@@ -4769,19 +4769,20 @@ TEST_F(RenameTableTest, SimpleRename) {
   sql("RENAME TABLE F TO A, G TO B, H TO C;");
 }
 
-TEST_F(RenameTableTest, RenameCalciteError) {
-  // Inject a calcite conenction issue so that updating calcite metadata will throw.
-  // TODO(Misiu): Replace this with proper Catalog unit tests.
+TEST_F(RenameTableTest, RenameCommitsDespiteMissingInvalidationReply) {
   auto& cat = getCatalog();
-  auto old_calcite = cat.getCalciteMgr();
-  cat.setCalciteMgr(std::make_shared<MockCalcite>());
-  ScopeGuard scope = [&] { cat.setCalciteMgr(old_calcite); };
-
-  queryAndAssertException("RENAME TABLE A to F;", "UpdateMetadataError");
+  const auto original = cat.getMetadataForTable("A", false);
+  ASSERT_NE(nullptr, original);
+  {
+    auto old_calcite = cat.getCalciteMgr();
+    cat.setCalciteMgr(std::make_shared<MockCalcite>());
+    ScopeGuard scope = [&] { cat.setCalciteMgr(old_calcite); };
+    ASSERT_NO_THROW(sql("RENAME TABLE A TO F;"));
+    EXPECT_EQ(nullptr, cat.getMetadataForTable("A", false));
+    EXPECT_EQ(original, cat.getMetadataForTable("F", false));
+  }
+  sql("RENAME TABLE F TO A;");
   sqlAndCompareResult("SELECT count(*) FROM A WHERE Name = 'A';", {{i(1)}});
-  queryAndAssertException(
-      "SELECT count(*) from F;",
-      "SQL Error: From line 2, column 6 to line 2, column 8: Object 'F' not found");
 }
 
 TEST_F(RenameTableTest, SwapRename) {

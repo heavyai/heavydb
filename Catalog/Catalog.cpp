@@ -5470,33 +5470,33 @@ void Catalog::deleteTableCatalogMetadata(
     const std::vector<const TableDescriptor*>& physical_tables) {
   cat_write_lock write_lock(this);
   cat_sqlite_lock sqlite_lock(this);
-  sqliteConnector_.query("BEGIN TRANSACTION");
-  try {
-    // remove corresponding record from the logicalToPhysicalTableMap in sqlite database
-    sqliteConnector_.query_with_text_param(
-        "DELETE FROM mapd_logical_to_physical WHERE logical_table_id = ?",
-        std::to_string(logical_table->tableId));
+  std::set<std::string> names;
+  for (const auto table : physical_tables) {
+    names.insert(table->tableName);
+  }
+  calciteMgr_->publishTablesMetadata(currentDB_.dbName, names, [&] {
+    sqliteConnector_.query("BEGIN TRANSACTION");
+    try {
+      sqliteConnector_.query_with_text_param(
+          "DELETE FROM mapd_logical_to_physical WHERE logical_table_id = ?",
+          std::to_string(logical_table->tableId));
+      for (auto table : physical_tables) {
+        executeDropTableSqliteQueries(table);
+      }
+      sqliteConnector_.query("END TRANSACTION");
+    } catch (...) {
+      end_transaction_or_abort(sqliteConnector_, "ROLLBACK TRANSACTION", "drop table");
+      throw;
+    }
     logicalToPhysicalTableMapById_.erase(logical_table->tableId);
     for (auto table : physical_tables) {
-      eraseTableMetadata(table);
+      if (g_serialize_temp_tables && table_is_temporary(table)) {
+        dropTableFromJsonUnlocked(table->tableName);
+      }
+      INJECT_TIMER(removeTableFromMap_);
+      removeTableFromMap(table->tableName, table->tableId);
     }
-  } catch (std::exception& e) {
-    sqliteConnector_.query("ROLLBACK TRANSACTION");
-    throw;
-  }
-  sqliteConnector_.query("END TRANSACTION");
-}
-
-void Catalog::eraseTableMetadata(const TableDescriptor* td) {
-  executeDropTableSqliteQueries(td);
-  if (g_serialize_temp_tables && table_is_temporary(td)) {
-    dropTableFromJsonUnlocked(td->tableName);
-  }
-  calciteMgr_->updateMetadata(currentDB_.dbName, td->tableName);
-  {
-    INJECT_TIMER(removeTableFromMap_);
-    removeTableFromMap(td->tableName, td->tableId);
-  }
+  });
 }
 
 void Catalog::executeDropTableSqliteQueries(const TableDescriptor* td) {
@@ -5534,32 +5534,6 @@ void Catalog::executeDropTableSqliteQueries(const TableDescriptor* td) {
   }
 }
 
-void Catalog::renamePhysicalTable(const TableDescriptor* td, const string& newTableName) {
-  cat_write_lock write_lock(this);
-  cat_sqlite_lock sqlite_lock(this);
-
-  sqliteConnector_.query("BEGIN TRANSACTION");
-  try {
-    sqliteConnector_.query_with_text_params(
-        "UPDATE mapd_tables SET name = ? WHERE tableid = ?",
-        std::vector<std::string>{newTableName, std::to_string(td->tableId)});
-  } catch (std::exception& e) {
-    sqliteConnector_.query("ROLLBACK TRANSACTION");
-    throw;
-  }
-  sqliteConnector_.query("END TRANSACTION");
-  TableDescriptorMap::iterator tableDescIt =
-      tableDescriptorMap_.find(to_upper(td->tableName));
-  CHECK(tableDescIt != tableDescriptorMap_.end());
-  calciteMgr_->updateMetadata(currentDB_.dbName, td->tableName);
-  // Get table descriptor to change it
-  TableDescriptor* changeTd = tableDescIt->second;
-  changeTd->tableName = newTableName;
-  tableDescriptorMap_.erase(tableDescIt);  // erase entry under old name
-  tableDescriptorMap_[to_upper(newTableName)] = changeTd;
-  calciteMgr_->updateMetadata(currentDB_.dbName, td->tableName);
-}
-
 namespace {
 void rename_column(const std::string& renamed_table,
                    const std::string& renamed_column,
@@ -5592,6 +5566,8 @@ void Catalog::renameTable(const TableDescriptor* td, const string& newTableName)
     cat_write_lock write_lock(this);
     cat_sqlite_lock sqlite_lock(this);
     // rename all corresponding physical tables if this is a logical table
+    std::vector<std::pair<std::string, std::string>> names;
+    std::vector<int> ids;
     const auto physicalTableIt = logicalToPhysicalTableMapById_.find(td->tableId);
     if (physicalTableIt != logicalToPhysicalTableMapById_.end()) {
       const auto physicalTables = physicalTableIt->second;
@@ -5603,10 +5579,13 @@ void Catalog::renameTable(const TableDescriptor* td, const string& newTableName)
         CHECK(phys_td);
         std::string newPhysTableName =
             generatePhysicalTableName(newTableName, static_cast<int32_t>(i + 1));
-        renamePhysicalTable(phys_td, newPhysTableName);
+        names.emplace_back(phys_td->tableName, newPhysTableName);
+        ids.push_back(phys_td->tableId);
       }
     }
-    renamePhysicalTable(td, newTableName);
+    names.emplace_back(td->tableName, newTableName);
+    ids.push_back(td->tableId);
+    renamePhysicalTables(names, ids);
   }
   {
     DBObject object(newTableName, TableDBObjectType);
@@ -5644,36 +5623,45 @@ void Catalog::renameTable(const TableDescriptor* td, const string& newTableName)
 }
 
 void Catalog::renamePhysicalTables(
-    std::vector<std::pair<std::string, std::string>>& names,
-    std::vector<int>& tableIds) {
+    const std::vector<std::pair<std::string, std::string>>& names,
+    const std::vector<int>& tableIds) {
   cat_write_lock write_lock(this);
   cat_sqlite_lock sqlite_lock(this);
 
-  // execute the SQL query
-  for (size_t i = 0; i < names.size(); i++) {
-    int tableId = tableIds[i];
-    const std::string& newTableName = names[i].second;
-    sqliteConnector_.query_with_text_params(
-        "UPDATE mapd_tables SET name = ? WHERE tableid = ?",
-        std::vector<std::string>{newTableName, std::to_string(tableId)});
+  std::set<std::string> changed;
+  for (const auto& [from, to] : names) {
+    changed.insert(from);
+    changed.insert(to);
   }
+  calciteMgr_->publishTablesMetadata(currentDB_.dbName, changed, [&] {
+    sqliteConnector_.query("BEGIN TRANSACTION");
+    try {
+      for (size_t i = 0; i < names.size(); i++) {
+        int tableId = tableIds[i];
+        const std::string& newTableName = names[i].second;
+        sqliteConnector_.query_with_text_params(
+            "UPDATE mapd_tables SET name = ? WHERE tableid = ?",
+            std::vector<std::string>{newTableName, std::to_string(tableId)});
+      }
+      sqliteConnector_.query("END TRANSACTION");
+    } catch (...) {
+      end_transaction_or_abort(sqliteConnector_, "ROLLBACK TRANSACTION", "rename tables");
+      throw;
+    }
+    for (size_t i = 0; i < names.size(); i++) {
+      const auto& [curTableName, newTableName] = names[i];
 
-  // reset the table descriptors, give Calcite a kick
-  for (size_t i = 0; i < names.size(); i++) {
-    const auto& [curTableName, newTableName] = names[i];
+      TableDescriptorMap::iterator tableDescIt =
+          tableDescriptorMap_.find(to_upper(curTableName));
+      CHECK(tableDescIt != tableDescriptorMap_.end());
 
-    TableDescriptorMap::iterator tableDescIt =
-        tableDescriptorMap_.find(to_upper(curTableName));
-    CHECK(tableDescIt != tableDescriptorMap_.end());
-    calciteMgr_->updateMetadata(currentDB_.dbName, curTableName);
-
-    // Get table descriptor to change it
-    TableDescriptor* changeTd = tableDescIt->second;
-    changeTd->tableName = newTableName;
-    tableDescriptorMap_.erase(tableDescIt);  // erase entry under old name
-    tableDescriptorMap_[to_upper(newTableName)] = changeTd;
-    calciteMgr_->updateMetadata(currentDB_.dbName, curTableName);
-  }
+      // Get table descriptor to change it
+      TableDescriptor* changeTd = tableDescIt->second;
+      changeTd->tableName = newTableName;
+      tableDescriptorMap_.erase(tableDescIt);  // erase entry under old name
+      tableDescriptorMap_[to_upper(newTableName)] = changeTd;
+    }
+  });
 }
 
 // Collect an 'overlay' mapping of the tableNames->tableId
@@ -5791,13 +5779,7 @@ void Catalog::renameTables(
       allTableIds.push_back(tableId);
     }
 
-    // rename all tables in one transaction
-    execInTransaction(std::bind(&Catalog::renamePhysicalTables,
-                                this,
-                                std::placeholders::_1,
-                                std::placeholders::_2),
-                      allNames,
-                      allTableIds);
+    renamePhysicalTables(allNames, allTableIds);
   }
 
   // now update the SysCatalog
@@ -5849,38 +5831,39 @@ void Catalog::renameColumn(const TableDescriptor* td,
   {
     cat_write_lock write_lock(this);
     cat_sqlite_lock sqlite_lock(this);
-    sqliteConnector_.query("BEGIN TRANSACTION");
-    try {
+    const auto old_prefix_size = cd->columnName.size();
+    calciteMgr_->publishTableMetadata(currentDB_.dbName, td->tableName, [&] {
+      sqliteConnector_.query("BEGIN TRANSACTION");
+      try {
+        for (int i = 0; i <= cd->columnType.get_physical_cols(); ++i) {
+          auto cdx = getMetadataForColumn(td->tableId, cd->columnId + i);
+          CHECK(cdx);
+          std::string new_column_name = cdx->columnName;
+          new_column_name.replace(0, cd->columnName.size(), newColumnName);
+          sqliteConnector_.query_with_text_params(
+              "UPDATE mapd_columns SET name = ? WHERE tableid = ? AND columnid = ?",
+              std::vector<std::string>{new_column_name,
+                                       std::to_string(td->tableId),
+                                       std::to_string(cdx->columnId)});
+        }
+      } catch (std::exception& e) {
+        sqliteConnector_.query("ROLLBACK TRANSACTION");
+        throw;
+      }
+      sqliteConnector_.query("END TRANSACTION");
       for (int i = 0; i <= cd->columnType.get_physical_cols(); ++i) {
         auto cdx = getMetadataForColumn(td->tableId, cd->columnId + i);
         CHECK(cdx);
-        std::string new_column_name = cdx->columnName;
-        new_column_name.replace(0, cd->columnName.size(), newColumnName);
-        sqliteConnector_.query_with_text_params(
-            "UPDATE mapd_columns SET name = ? WHERE tableid = ? AND columnid = ?",
-            std::vector<std::string>{new_column_name,
-                                     std::to_string(td->tableId),
-                                     std::to_string(cdx->columnId)});
+        ColumnDescriptorMap::iterator columnDescIt = columnDescriptorMap_.find(
+            std::make_tuple(td->tableId, to_upper(cdx->columnName)));
+        CHECK(columnDescIt != columnDescriptorMap_.end());
+        ColumnDescriptor* changeCd = columnDescIt->second;
+        changeCd->columnName.replace(0, old_prefix_size, newColumnName);
+        columnDescriptorMap_.erase(columnDescIt);  // erase entry under old name
+        columnDescriptorMap_[std::make_tuple(td->tableId,
+                                             to_upper(changeCd->columnName))] = changeCd;
       }
-    } catch (std::exception& e) {
-      sqliteConnector_.query("ROLLBACK TRANSACTION");
-      throw;
-    }
-    sqliteConnector_.query("END TRANSACTION");
-    calciteMgr_->updateMetadata(currentDB_.dbName, td->tableName);
-    for (int i = 0; i <= cd->columnType.get_physical_cols(); ++i) {
-      auto cdx = getMetadataForColumn(td->tableId, cd->columnId + i);
-      CHECK(cdx);
-      ColumnDescriptorMap::iterator columnDescIt = columnDescriptorMap_.find(
-          std::make_tuple(td->tableId, to_upper(cdx->columnName)));
-      CHECK(columnDescIt != columnDescriptorMap_.end());
-      ColumnDescriptor* changeCd = columnDescIt->second;
-      changeCd->columnName.replace(0, cd->columnName.size(), newColumnName);
-      columnDescriptorMap_.erase(columnDescIt);  // erase entry under old name
-      columnDescriptorMap_[std::make_tuple(td->tableId, to_upper(changeCd->columnName))] =
-          changeCd;
-    }
-    calciteMgr_->updateMetadata(currentDB_.dbName, td->tableName);
+    });
   }
   rename_column(
       td->tableName, newColumnName, cd->columnId, td->tableId, currentDB_.dbId, *this);
@@ -6293,13 +6276,18 @@ void Catalog::resetTableEpochFloor(const int logicalTableId) const {
 
 void Catalog::eraseDbMetadata() {
   const auto tables = getAllTableMetadata();
-  for (const auto table : tables) {
-    eraseTableMetadata(table);
-  }
-  // Physically erase database metadata
-  boost::filesystem::remove(basePath_ + "/" + shared::kCatalogDirectoryName + "/" +
-                            currentDB_.dbName);
-  calciteMgr_->updateMetadata(currentDB_.dbName, "");
+  calciteMgr_->publishTableMetadata(currentDB_.dbName, "", [&] {
+    for (const auto table : tables) {
+      executeDropTableSqliteQueries(table);
+      if (g_serialize_temp_tables && table_is_temporary(table)) {
+        dropTableFromJsonUnlocked(table->tableName);
+      }
+      removeTableFromMap(table->tableName, table->tableId);
+    }
+    // Physically erase database metadata
+    boost::filesystem::remove(basePath_ + "/" + shared::kCatalogDirectoryName + "/" +
+                              currentDB_.dbName);
+  });
 }
 
 void Catalog::eraseDbPhysicalData() {

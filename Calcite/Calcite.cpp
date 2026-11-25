@@ -424,26 +424,43 @@ void Calcite::updateMetadata(std::string catalog, std::string table) {
 void Calcite::publishTableMetadata(const std::string& catalog,
                                    const std::string& table,
                                    const std::function<void()>& publish) {
+  publishTablesMetadata(catalog, {table}, publish);
+}
+
+void Calcite::publishTablesMetadata(const std::string& catalog,
+                                    const std::set<std::string>& tables,
+                                    const std::function<void()>& publish) {
   std::lock_guard<std::mutex> lock(committed_metadata_mutex_);
-  const auto [marker, inserted] = pending_committed_metadata_.emplace(catalog, table);
-  has_pending_committed_metadata_ = true;
+  using Marker = decltype(pending_committed_metadata_)::iterator;
+  std::vector<std::pair<Marker, bool>> markers;
+  markers.reserve(tables.size());
   try {
+    for (const auto& table : tables) {
+      markers.emplace_back(pending_committed_metadata_.emplace(catalog, table));
+    }
+    has_pending_committed_metadata_ = !pending_committed_metadata_.empty();
     publish();
   } catch (...) {
-    if (inserted) {
-      pending_committed_metadata_.erase(marker);
+    for (const auto& [marker, inserted] : markers) {
+      if (inserted) {
+        pending_committed_metadata_.erase(marker);
+      }
     }
     has_pending_committed_metadata_ = !pending_committed_metadata_.empty();
     throw;
   }
-  try {
-    updateMetadata(catalog, table);
-  } catch (const std::exception& e) {
-    LOG(ERROR) << "Catalog change committed for " << catalog << "." << table
-               << "; Calcite invalidation must be retried before planning: " << e.what();
-    return;
+  for (const auto& entry : markers) {
+    auto marker = entry.first;
+    try {
+      updateMetadata(catalog, marker->second);
+    } catch (const std::exception& e) {
+      LOG(ERROR) << "Catalog change committed for " << catalog << "." << marker->second
+                 << "; Calcite invalidation must be retried before planning: "
+                 << e.what();
+      break;
+    }
+    pending_committed_metadata_.erase(marker);
   }
-  pending_committed_metadata_.erase(marker);
   has_pending_committed_metadata_ = !pending_committed_metadata_.empty();
 }
 

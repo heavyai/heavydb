@@ -230,6 +230,69 @@ class TableConstraintTransactionTest : public testing::Test {
   const TableDescriptor* td_{nullptr};
 };
 
+TEST_F(TableConstraintTransactionTest, RenameAndDropSurviveMissingCalciteReply) {
+  initializeCatalog(false);
+  const auto id = td_->tableId;
+  const auto original = td_->tableName;
+  const std::string renamed = "renamed_table";
+  calcite_->on_update = [] { throw std::runtime_error("no invalidation reply"); };
+  ASSERT_NO_THROW(catalog_->renameTable(td_, renamed));
+  EXPECT_EQ(nullptr, catalog_->getMetadataForTable(original, false));
+  ASSERT_EQ(td_, catalog_->getMetadataForTable(renamed, false));
+  ASSERT_NO_THROW(catalog_->renameColumn(
+      td_, catalog_->getMetadataForColumn(id, "other"), "renamed_column"));
+  ASSERT_NE(nullptr, catalog_->getMetadataForColumn(id, "renamed_column"));
+  catalog_.reset();
+  SysCatalog::destroy();
+  openCatalog(false);
+  td_ = catalog_->getMetadataForTable(renamed, false);
+  ASSERT_NE(nullptr, td_);
+  EXPECT_EQ(nullptr, catalog_->getMetadataForColumn(id, "other"));
+  ASSERT_NE(nullptr, catalog_->getMetadataForColumn(id, "renamed_column"));
+  calcite_->on_update = [] { throw std::runtime_error("no invalidation reply"); };
+  ASSERT_NO_THROW(catalog_->dropTable(td_));
+  EXPECT_EQ(nullptr, catalog_->getMetadataForTable(renamed, false));
+  catalog_.reset();
+  SysCatalog::destroy();
+  openCatalog(false);
+  EXPECT_EQ(nullptr, catalog_->getMetadataForTable(renamed, false));
+}
+
+TEST_F(TableConstraintTransactionTest, MultipleRenamesPublishOnlyAfterCommit) {
+  initializeCatalog(false);
+  const auto original = td_->tableName;
+  const auto second = createTable("second");
+  auto& sqlite = catalog_->getSqliteConnector();
+  sqlite.query(
+      "CREATE TEMP TRIGGER deny_second BEFORE UPDATE OF name ON mapd_tables "
+      "WHEN OLD.name = 'second' BEGIN SELECT RAISE(ABORT,'deny rename'); END");
+  const auto calls = calcite_->updates;
+  const std::vector<std::pair<std::string, std::string>> names{{original, "first_new"},
+                                                               {"second", "second_new"}};
+  EXPECT_THROW(catalog_->renameTables(names), std::runtime_error);
+  EXPECT_EQ(calls, calcite_->updates);
+  EXPECT_EQ(td_, catalog_->getMetadataForTable(original, false));
+  EXPECT_EQ(second, catalog_->getMetadataForTable("second", false));
+  EXPECT_EQ(nullptr, catalog_->getMetadataForTable("first_new", false));
+  sqlite.query("SELECT name FROM mapd_tables WHERE name IN ('first_new','second_new')");
+  EXPECT_EQ(0u, sqlite.getNumRows());
+  sqlite.query("DROP TRIGGER deny_second");
+  {
+    SqliteConnector reader(shared::kDefaultDbName, catalogDirectory());
+    reader.query("BEGIN TRANSACTION");
+    reader.query("SELECT name FROM mapd_tables");
+    EXPECT_THROW(catalog_->renameTables(names), std::runtime_error);
+    EXPECT_EQ(calls, calcite_->updates);
+    EXPECT_EQ(td_, catalog_->getMetadataForTable(original, false));
+    EXPECT_EQ(second, catalog_->getMetadataForTable("second", false));
+    reader.query("ROLLBACK TRANSACTION");
+  }
+  calcite_->on_update = [] { throw std::runtime_error("no invalidation reply"); };
+  ASSERT_NO_THROW(catalog_->renameTables(names));
+  EXPECT_EQ(td_, catalog_->getMetadataForTable("first_new", false));
+  EXPECT_EQ(second, catalog_->getMetadataForTable("second_new", false));
+}
+
 TEST_F(TableConstraintTransactionTest, AddConstraintAbortsWhenCommitIsBusy) {
   ASSERT_DEATH(failCommit(false),
                "END TRANSACTION failed during ALTER TABLE constraint_txn_test ADD "

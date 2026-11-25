@@ -792,12 +792,10 @@ class Catalog final {
   void removeTableFromMap(const std::string& tableName,
                           const int tableId,
                           const bool is_on_error = false);
-  void eraseTableMetadata(const TableDescriptor* td);
   void executeDropTableSqliteQueries(const TableDescriptor* td);
   void doTruncateTable(const TableDescriptor* td);
-  void renamePhysicalTable(const TableDescriptor* td, const std::string& newTableName);
-  void renamePhysicalTables(std::vector<std::pair<std::string, std::string>>& names,
-                            std::vector<int>& tableIds);
+  void renamePhysicalTables(const std::vector<std::pair<std::string, std::string>>& names,
+                            const std::vector<int>& tableIds);
   void instantiateFragmenter(TableDescriptor* td) const;
   void getAllColumnMetadataForTableImpl(const TableDescriptor* td,
                                         std::list<const ColumnDescriptor*>& colDescs,

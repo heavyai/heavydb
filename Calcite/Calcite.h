@@ -80,6 +80,9 @@ class Calcite {
   void publishTableMetadata(const std::string& catalog,
                             const std::string& table,
                             const std::function<void()>& publish);
+  void publishTablesMetadata(const std::string& catalog,
+                             const std::set<std::string>& tables,
+                             const std::function<void()>& publish);
   void markTableStatisticsDirty(const std::string& catalog, const std::string& table);
   void close_calcite_server(bool log = true);
   virtual ~Calcite();
