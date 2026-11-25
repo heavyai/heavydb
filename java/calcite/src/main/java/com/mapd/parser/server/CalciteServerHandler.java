@@ -262,6 +262,7 @@ public class CalciteServerHandler implements CalciteServer.Iface {
       throw new InvalidParseRequest(-4, msg);
     } finally {
       CURRENT_PARSER.set(null);
+      parser.setUser(null);
       try {
         // put parser object back in pool for others to use
         parserPool.returnObject(parser);
@@ -370,6 +371,7 @@ public class CalciteServerHandler implements CalciteServer.Iface {
       return new ArrayList<>();
     } finally {
       CURRENT_PARSER.set(null);
+      parser.setUser(null);
       try {
         // put parser object back in pool for others to use
         parserPool.returnObject(parser);

@@ -33,28 +33,21 @@ import java.util.Set;
 public class InjectFilterRule extends RelRule<InjectFilterRule.Config> {
   // goal: customer entitlements first swipe
 
-  public static Set<String> visitedMemo = new HashSet<>();
+  private final Set<String> visitedMemo = new HashSet<>();
   final static Logger HEAVYDBLOGGER = LoggerFactory.getLogger(InjectFilterRule.class);
   final List<Restriction> restrictions;
 
   public InjectFilterRule(Config config, List<Restriction> restrictions) {
     super(config);
     this.restrictions = restrictions;
-    clearMemo();
-  }
-
-  void clearMemo() {
-    visitedMemo.clear();
   }
 
   @Override
   public void onMatch(RelOptRuleCall call) {
     LogicalTableScan childScanNode = call.rel(0);
     String scanNodeString = childScanNode.toString();
-    if (visitedMemo.contains(scanNodeString)) {
+    if (!visitedMemo.add(scanNodeString)) {
       return;
-    } else {
-      visitedMemo.add(scanNodeString);
     }
     RelOptTable table = childScanNode.getTable();
     List<String> qname = table.getQualifiedName();
@@ -139,7 +132,7 @@ public class InjectFilterRule extends RelRule<InjectFilterRule.Config> {
     }
 
     if (found) {
-      RexNode relOr = builder.call(SqlStdOperatorTable.OR, orList);
+      RexNode relOr = builder.or(orList);
       final RelNode newNode = builder.filter(relOr).build();
       call.transformTo(newNode);
     }

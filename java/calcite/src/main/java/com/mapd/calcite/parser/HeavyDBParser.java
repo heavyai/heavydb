@@ -103,6 +103,8 @@ public final class HeavyDBParser {
   private int callCount = 0;
   private final int dbPort;
   private HeavyDBUser dbUser;
+  private final Map<HeavyDBView, HeavyDBView.Expansion> viewExpansions =
+          new IdentityHashMap<>();
   private SockTransportProperties sock_transport_properties = null;
 
   private static Map<String, Boolean> SubqueryCorrMemo = new ConcurrentHashMap<>();
@@ -507,7 +509,24 @@ public final class HeavyDBParser {
     return planner;
   }
 
+  HeavyDBView.Expansion expandView(HeavyDBView view) {
+    HeavyDBView.Expansion plan = viewExpansions.get(view);
+    if (plan == null) {
+      boolean restricted =
+              dbUser.getRestrictions() != null && !dbUser.getRestrictions().isEmpty();
+      plan = view.expand(this, restricted);
+      // Nested views can populate the same map while this one is being expanded.
+      viewExpansions.put(view, plan);
+    }
+    return plan;
+  }
+
+  boolean pinnedViewSourcesAreCurrent() {
+    return viewExpansions.values().stream().allMatch(plan -> plan.sources.isCurrent());
+  }
+
   public void setUser(HeavyDBUser dbUser) {
+    viewExpansions.clear();
     this.dbUser = dbUser;
   }
 

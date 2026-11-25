@@ -37,8 +37,10 @@ import java.lang.reflect.Field;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.Statement;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -360,8 +362,8 @@ public class MetaConnectTest {
     assertSame(unrelated, connection.getTable("unrelated"));
   }
 
-  @Test
-  public void expandedViewsFollowTheirBaseTableStatistics() throws Exception {
+  private MetaConnect nestedViews(AtomicInteger rows,
+          AtomicReference<Runnable> whileBindingScan) throws Exception {
     File catalog = new File(temporary.newFolder("catalogs"), DATABASE);
     try (Connection db = DriverManager.getConnection("jdbc:sqlite:" + catalog);
             Statement sql = db.createStatement()) {
@@ -372,8 +374,6 @@ public class MetaConnectTest {
       sql.execute("INSERT INTO mapd_views VALUES (2,'SELECT id FROM base_t;'),"
               + "(3,'SELECT id FROM inner_v;')");
     }
-    AtomicInteger rows = new AtomicInteger(0);
-    AtomicReference<Runnable> whileBindingScan = new AtomicReference<>();
     MetaConnect connection = connection(name -> {
       TTableDetails td = details(rows.get());
       if (name.equals("base_t")) {
@@ -393,14 +393,29 @@ public class MetaConnectTest {
     });
     connection.getTables();
     connection.getTable("base_t");
-    HeavyDBView inner = (HeavyDBView) connection.getTable("inner_v");
-    HeavyDBView outer = (HeavyDBView) connection.getTable("outer_v");
-    HeavyDBParser parser = new HeavyDBParser(temporary.getRoot().getPath(),
+    connection.getTable("inner_v");
+    return connection;
+  }
+
+  private HeavyDBParser viewParser() {
+    return new HeavyDBParser(temporary.getRoot().getPath(),
             ()
                     -> new HeavyDBSqlOperatorTable(SqlStdOperatorTable.instance()),
             -1,
             null);
-    parser.setUser(new HeavyDBUser("admin", "", DATABASE, -1, Collections.emptyList()));
+  }
+
+  @Test
+  public void expandedViewsFollowTheirBaseTableStatistics() throws Exception {
+    AtomicInteger rows = new AtomicInteger(0);
+    AtomicReference<Runnable> whileBindingScan = new AtomicReference<>();
+    MetaConnect connection = nestedViews(rows, whileBindingScan);
+    HeavyDBView inner = (HeavyDBView) connection.getTable("inner_v");
+    HeavyDBView outer = (HeavyDBView) connection.getTable("outer_v");
+    HeavyDBParser parser = viewParser();
+    HeavyDBUser admin =
+            new HeavyDBUser("admin", "", DATABASE, -1, Collections.emptyList());
+    parser.setUser(admin);
     HeavyDBParser.CURRENT_PARSER.set(parser);
     try {
       RelNode original = outer.toRel(null, null);
@@ -413,6 +428,8 @@ public class MetaConnectTest {
       invalidateStatistics(DATABASE, "BASE_T");
       assertEquals(Double.valueOf(6),
               connection.getTable("base_t").getStatistic().getRowCount());
+      assertSame(original, outer.toRel(null, null));
+      parser.setUser(admin); // Next request on the same pooled parser.
       RelNode refreshed = outer.toRel(null, null);
       assertEquals(Double.valueOf(6), scanRows(refreshed));
       assertEquals(Double.valueOf(6), scanRows(inner.toRel(null, null)));
@@ -424,6 +441,7 @@ public class MetaConnectTest {
       rows.set(7);
       invalidateStatistics(DATABASE, "base_t");
       connection.getTable("base_t");
+      parser.setUser(admin);
       whileBindingScan.set(() -> {
         rows.set(8);
         invalidateStatistics(DATABASE, "base_t");
@@ -431,7 +449,41 @@ public class MetaConnectTest {
       });
       outer.toRel(null, null);
       assertNull(whileBindingScan.get());
+      parser.setUser(admin);
       assertEquals(Double.valueOf(8), scanRows(outer.toRel(null, null)));
+    } finally {
+      HeavyDBParser.CURRENT_PARSER.remove();
+    }
+  }
+
+  @Test
+  public void restrictedViewPlansBelongToOneRequest() throws Exception {
+    MetaConnect connection = nestedViews(new AtomicInteger(), new AtomicReference<>());
+    HeavyDBView outer = (HeavyDBView) connection.getTable("outer_v");
+    HeavyDBParser parser = viewParser();
+    HeavyDBUser admin =
+            new HeavyDBUser("admin", "", DATABASE, -1, Collections.emptyList());
+    parser.setUser(admin);
+    HeavyDBParser.CURRENT_PARSER.set(parser);
+    try {
+      RelNode unrestricted = outer.toRel(null, null);
+      for (String value : Arrays.asList("47", "53")) {
+        parser.setUser(new HeavyDBUser("reader",
+                "",
+                DATABASE,
+                -1,
+                Collections.singletonList(new org.apache.calcite.rel.rules.Restriction(
+                        null, null, "id", Collections.singletonList(value)))));
+        RelNode restricted = outer.toRel(null, null);
+        assertNotSame(unrestricted, restricted);
+        String plan = RelOptUtil.toString(restricted);
+        assertTrue(plan, plan.contains("=($0, " + value + ")"));
+        assertFalse(
+                plan, plan.contains("=($0, " + (value.equals("47") ? "53" : "47") + ")"));
+        assertSame(restricted, outer.toRel(null, null));
+      }
+      parser.setUser(admin);
+      assertSame(unrestricted, outer.toRel(null, null));
     } finally {
       HeavyDBParser.CURRENT_PARSER.remove();
     }
@@ -445,6 +497,41 @@ public class MetaConnectTest {
             .unwrap(HeavyDBTable.class)
             .getStatistic()
             .getRowCount();
+  }
+
+  @Test
+  public void concurrentRestrictedViewPlansKeepTheirOwnPredicates() throws Exception {
+    MetaConnect connection = nestedViews(new AtomicInteger(), new AtomicReference<>());
+    HeavyDBView outer = (HeavyDBView) connection.getTable("outer_v");
+    CountDownLatch ready = new CountDownLatch(2);
+    ExecutorService workers = Executors.newFixedThreadPool(2);
+    try {
+      List<Future<String>> plans = new ArrayList<>();
+      for (String value : Arrays.asList("47", "53")) {
+        plans.add(workers.submit(() -> {
+          HeavyDBParser parser = viewParser();
+          parser.setUser(new HeavyDBUser("reader" + value,
+                  "",
+                  DATABASE,
+                  -1,
+                  Collections.singletonList(new org.apache.calcite.rel.rules.Restriction(
+                          null, null, "id", Collections.singletonList(value)))));
+          HeavyDBParser.CURRENT_PARSER.set(parser);
+          try {
+            ready.countDown();
+            await(ready);
+            return RelOptUtil.toString(outer.toRel(null, null));
+          } finally {
+            HeavyDBParser.CURRENT_PARSER.remove();
+          }
+        }));
+      }
+      assertTrue(plans.get(0).get(10, TimeUnit.SECONDS).contains("=($0, 47)"));
+      assertTrue(plans.get(1).get(10, TimeUnit.SECONDS).contains("=($0, 53)"));
+    } finally {
+      workers.shutdownNow();
+      assertTrue(workers.awaitTermination(10, TimeUnit.SECONDS));
+    }
   }
 
   @Test

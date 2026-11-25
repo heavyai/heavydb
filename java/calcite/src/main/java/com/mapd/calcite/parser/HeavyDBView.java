@@ -26,7 +26,7 @@ import ai.heavy.thrift.server.TTableDetails;
 public class HeavyDBView extends HeavyDBTable implements TranslatableTable {
   private final String viewSql;
   private final Object initLock = new Object();
-  private static final class Expansion {
+  static final class Expansion {
     final SqlIdentifierCapturer accessObjects;
     final RelRoot root;
     final ViewSources sources;
@@ -62,8 +62,7 @@ public class HeavyDBView extends HeavyDBTable implements TranslatableTable {
   }
 
   public SqlIdentifierCapturer getAccessedObjects() {
-    Expansion plan = expansion;
-    return (plan == null ? getExpansion() : plan).accessObjects;
+    return getExpansion().accessObjects;
   }
 
   String getViewSql() {
@@ -86,32 +85,42 @@ public class HeavyDBView extends HeavyDBTable implements TranslatableTable {
   }
 
   private Expansion getExpansion() {
+    HeavyDBParser parser = CURRENT_PARSER.get();
+    if (parser == null) {
+      throw new IllegalStateException("HeavyDBView expansion requires a parser context.");
+    }
+    return parser.expandView(this);
+  }
+
+  Expansion expand(HeavyDBParser parser, boolean restricted) {
+    // A restricted expansion belongs only to this request, never to the shared view.
+    if (restricted) return buildExpansion(parser, null);
     Expansion plan = expansion;
     if (plan != null && plan.sources.isCurrent()) return plan;
     synchronized (initLock) {
       plan = expansion;
       if (plan != null && plan.sources.isCurrent()) return plan;
 
-      HeavyDBParser parser = CURRENT_PARSER.get();
-      if (parser == null) {
-        throw new IllegalStateException(
-                "HeavyDBView initialization requires a parser context.");
-      }
+      plan = buildExpansion(parser, plan);
+      // A nested view pinned earlier in this request may have older source ordinals.
+      if (parser.pinnedViewSourcesAreCurrent()) expansion = plan;
+      return plan;
+    }
+  }
 
-      try {
-        HeavyDBParserOptions parserOptions = new HeavyDBParserOptions();
-        SqlIdentifierCapturer accessObjects = plan == null
-                ? parser.captureIdentifiers(viewSql, parserOptions.isLegacySyntax())
-                : plan.accessObjects;
-        ViewSources sources =
-                new ViewSources(parser.resolveSelectIdentifiers(accessObjects));
-        expansion = new Expansion(
-                accessObjects, parser.queryToRelNode(viewSql, parserOptions), sources);
-        return expansion;
-      } catch (SqlParseException | ValidationException | RelConversionException e) {
-        throw new IllegalStateException(
-                "Could not plan view SQL: " + viewSql + ": " + e.getMessage(), e);
-      }
+  private Expansion buildExpansion(HeavyDBParser parser, Expansion plan) {
+    try {
+      HeavyDBParserOptions parserOptions = new HeavyDBParserOptions();
+      SqlIdentifierCapturer accessObjects = plan == null
+              ? parser.captureIdentifiers(viewSql, parserOptions.isLegacySyntax())
+              : plan.accessObjects;
+      ViewSources sources =
+              new ViewSources(parser.resolveSelectIdentifiers(accessObjects));
+      return new Expansion(
+              accessObjects, parser.queryToRelNode(viewSql, parserOptions), sources);
+    } catch (SqlParseException | ValidationException | RelConversionException e) {
+      throw new IllegalStateException(
+              "Could not plan view SQL: " + viewSql + ": " + e.getMessage(), e);
     }
   }
 }
