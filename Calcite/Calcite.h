@@ -17,6 +17,7 @@
 #include <atomic>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -157,5 +158,6 @@ class Calcite {
   std::mutex metadata_refresh_mutex_;
   std::mutex statistics_mutex_;
   std::set<std::pair<std::string, std::string>> dirty_statistics_;
+  std::optional<std::pair<std::string, std::string>> last_failed_statistics_;
   std::once_flag shutdown_once_flag_;
 };

@@ -509,8 +509,13 @@ void Calcite::refreshTableStatistics() {
   // Drain only this snapshot. Writes during an RPC belong to the next refresh.
   MetadataConnection connection;
   try {
+    auto it = last_failed_statistics_ ? pending.upper_bound(*last_failed_statistics_)
+                                      : pending.begin();
+    last_failed_statistics_.reset();
     while (!pending.empty()) {
-      const auto it = pending.begin();
+      if (it == pending.end()) {
+        it = pending.begin();
+      }
       try {
         updateMetadataImpl(connection, it->first, it->second, true, pending.size() == 1);
       } catch (const apache::thrift::TException& e) {
@@ -518,9 +523,12 @@ void Calcite::refreshTableStatistics() {
         // Stop this snapshot so a failed service is not called once per dirty table.
         LOG(WARNING) << "Statistics refresh failed for " << it->first << "." << it->second
                      << ": " << e.what() << "; deferring unfinished refreshes";
+        if (connection.first) {
+          last_failed_statistics_ = *it;
+        }
         break;
       }
-      pending.erase(it);
+      it = pending.erase(it);
     }
   } catch (...) {
     std::lock_guard<std::mutex> lock(statistics_mutex_);

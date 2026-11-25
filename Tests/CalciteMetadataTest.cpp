@@ -247,7 +247,7 @@ TEST_F(CalciteMetadataTest, FailedRefreshRetainsOnlyUnfinishedTables) {
   EXPECT_EQ(1u, calcite_.connections_opened);
   refresh();
   refresh();
-  EXPECT_EQ((Tables{{"db", "a"}, {"db", "b"}, {"db", "b"}, {"db", "c"}}), updates);
+  EXPECT_EQ((Tables{{"db", "a"}, {"db", "b"}, {"db", "c"}, {"db", "b"}}), updates);
   EXPECT_EQ(2u, calcite_.connections_opened);
 }
 
@@ -283,7 +283,7 @@ TEST_F(CalciteMetadataTest, FailedRefreshMergesConcurrentWrites) {
   refresh();
   EXPECT_EQ(
       (Tables{
-          {"db", "a"}, {"db", "b"}, {"db", "a"}, {"db", "b"}, {"db", "c"}, {"db", "d"}}),
+          {"db", "a"}, {"db", "b"}, {"db", "c"}, {"db", "d"}, {"db", "a"}, {"db", "b"}}),
       updates);
 }
 
@@ -303,16 +303,17 @@ TEST_F(CalciteMetadataTest, RepeatedRpcFailureStopsSnapshotAndRecovers) {
   EXPECT_NO_THROW(refresh());
   EXPECT_EQ((Tables{{"db", "a"}, {"db", "b"}}), updates);
   EXPECT_NO_THROW(refresh());
-  EXPECT_EQ((Tables{{"db", "a"}, {"db", "b"}, {"db", "b"}}), updates);
+  EXPECT_EQ((Tables{{"db", "a"}, {"db", "b"}, {"db", "c"}, {"other", "d"}, {"db", "b"}}),
+            updates);
   fail = false;
   EXPECT_NO_THROW(refresh());
   refresh();
   EXPECT_EQ((Tables{{"db", "a"},
                     {"db", "b"},
-                    {"db", "b"},
-                    {"db", "b"},
                     {"db", "c"},
-                    {"other", "d"}}),
+                    {"other", "d"},
+                    {"db", "b"},
+                    {"db", "b"}}),
             updates);
 }
 
