@@ -485,10 +485,26 @@ TEST_F(TableConstraintTransactionTest, PreservesStorageDirectivesAndConstraintOr
         false,
         {{fk, "p", 0}, {uq, std::nullopt, 0}, {pk, std::nullopt, 1}},
         [](const auto&) { return 1; });
+    db.query("SELECT sql FROM sqlite_master WHERE name='mapd_table_key_metadata'");
+    auto unordered = db.getData<std::string>(0, 0);
+    const std::string order = " ORDER BY slot, directive, pos";
+    const auto pos = unordered.find(order);
+    ASSERT_NE(pos, std::string::npos);
+    unordered.erase(pos, order.size());
+    db.query("DROP VIEW mapd_table_key_metadata");
+    db.query(unordered);
   }
   {
     SqliteConnector db("legacy", dir_.string());
     Catalog_Namespace::initialize_constraint_storage(db);
+    db.query("SELECT sql FROM sqlite_master WHERE name='mapd_table_key_metadata'");
+    EXPECT_NE(db.getData<std::string>(0, 0).find(" ORDER BY slot, directive, pos"),
+              std::string::npos);
+    db.query("PRAGMA main.schema_version");
+    const auto version = db.getData<int>(0, 0);
+    Catalog_Namespace::initialize_constraint_storage(db);
+    db.query("PRAGMA main.schema_version");
+    EXPECT_EQ(version, db.getData<int>(0, 0));
     db.query("SELECT owner,parent FROM mapd_constraints WHERE parent IS NOT NULL");
     ASSERT_EQ(1u, db.getNumRows());
     EXPECT_EQ(2, db.getData<int>(0, 0));

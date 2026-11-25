@@ -287,9 +287,43 @@ void insert_constraint_records(
 }
 
 void initialize_constraint_storage(SqliteConnector& db) {
+  static constexpr char view_sql[] = R"sql(CREATE VIEW mapd_table_key_metadata AS
+      SELECT t.tableid, t.name,
+        CASE WHEN coalesce(t.key_metainfo,'') IN ('','[]') AND NOT EXISTS
+                    (SELECT 1 FROM mapd_constraints WHERE owner=coalesce(p.logical_table_id,t.tableid))
+                  THEN t.key_metainfo
+        WHEN NOT json_valid(coalesce(nullif(t.key_metainfo,''),'[]')) THEN t.key_metainfo
+        WHEN json_type(coalesce(nullif(t.key_metainfo,''),'[]')) != 'array' THEN t.key_metainfo
+        ELSE (SELECT json_group_array(json(value) ORDER BY slot, directive, pos) FROM (
+          SELECT t.key_metainfo -> d.key AS value, d.key AS slot, 1 AS directive, 0 AS pos
+            FROM json_each(coalesce(nullif(t.key_metainfo,''),'[]')) d
+            WHERE CASE WHEN d.type='object' THEN
+              coalesce(upper(d.value ->> 'type'),'') NOT IN ('FOREIGN KEY','PRIMARY KEY','UNIQUE')
+              ELSE 1 END
+          UNION ALL
+          SELECT definition, preceding_directives, 0, position FROM mapd_constraints
+            WHERE owner=coalesce(p.logical_table_id,t.tableid)))
+        END AS key_metainfo
+      FROM mapd_tables t LEFT JOIN mapd_logical_to_physical p
+        ON p.physical_table_id=t.tableid)sql";
   create_constraint_table(db, true);
   db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mapd_constraints'");
   if (db.getNumRows()) {
+    db.query(
+        "SELECT sql FROM sqlite_master WHERE type='view' "
+        "AND name='mapd_table_key_metadata'");
+    if (!db.getNumRows() || db.getData<std::string>(0, 0) != view_sql) {
+      db.query("BEGIN TRANSACTION");
+      try {
+        db.query("DROP VIEW IF EXISTS mapd_table_key_metadata");
+        db.query(view_sql);
+        db.query("END TRANSACTION");
+      } catch (...) {
+        end_transaction_or_abort(
+            db, "ROLLBACK TRANSACTION", "updating the key metadata view");
+        throw;
+      }
+    }
     return;
   }
   db.query("BEGIN TRANSACTION");
@@ -319,25 +353,7 @@ void initialize_constraint_storage(SqliteConnector& db) {
         "mapd_logical_to_physical(physical_table_id)");
     // The Thrift and embedded Calcite readers expose the original ordered JSON array.
     // Shards project the logical declaration, not another persisted copy.
-    db.query(R"sql(CREATE VIEW mapd_table_key_metadata AS
-      SELECT t.tableid, t.name,
-        CASE WHEN coalesce(t.key_metainfo,'') IN ('','[]') AND NOT EXISTS
-                    (SELECT 1 FROM mapd_constraints WHERE owner=coalesce(p.logical_table_id,t.tableid))
-                  THEN t.key_metainfo
-        WHEN NOT json_valid(coalesce(nullif(t.key_metainfo,''),'[]')) THEN t.key_metainfo
-        WHEN json_type(coalesce(nullif(t.key_metainfo,''),'[]')) != 'array' THEN t.key_metainfo
-        ELSE (SELECT json_group_array(json(value) ORDER BY slot, directive, pos) FROM (
-          SELECT t.key_metainfo -> d.key AS value, d.key AS slot, 1 AS directive, 0 AS pos
-            FROM json_each(coalesce(nullif(t.key_metainfo,''),'[]')) d
-            WHERE CASE WHEN d.type='object' THEN
-              coalesce(upper(d.value ->> 'type'),'') NOT IN ('FOREIGN KEY','PRIMARY KEY','UNIQUE')
-              ELSE 1 END
-          UNION ALL
-          SELECT definition, preceding_directives, 0, position FROM mapd_constraints
-            WHERE owner=coalesce(p.logical_table_id,t.tableid)))
-        END AS key_metainfo
-      FROM mapd_tables t LEFT JOIN mapd_logical_to_physical p
-        ON p.physical_table_id=t.tableid)sql");
+    db.query(view_sql);
     db.query("END TRANSACTION");
   } catch (...) {
     end_transaction_or_abort(db, "ROLLBACK TRANSACTION", "migrating table constraints");
