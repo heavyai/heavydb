@@ -796,6 +796,10 @@ HeavyDB validates the referenced tables, columns, types, and presence of a decla
 referenced unique key at DDL time. It also blocks schema operations that would leave
 recorded dependencies dangling.
 
+A referenced parent cannot be renamed, even when trust and experimental rewrites are
+off. A reload swap such as `RENAME TABLE parent TO parent_old, incoming TO parent`
+is rejected: reusing the name is not the same as preserving the referenced table.
+
 Persistent foreign keys work across servers sharing a catalog. In multi-instance mode,
 a temporary table cannot reference a persistent parent: another server could drop the
 parent without seeing the temporary child.
@@ -812,6 +816,11 @@ help establish whether a declaration is suitable for optimizer use.
 
 Calcite only exposes a primary or unique key as a key statistic when all participating
 columns are also `NOT NULL`.
+
+After writes, one planner refreshes the dirty row estimates in a batch. Other
+planners may use the previous estimates. A concurrent DDL invalidation waits for
+that batch and can hold the catalog write lock while it waits. Unlike a row-count
+estimate, a committed schema change must be acknowledged before planning resumes.
 
 ### Constraint validation queries
 
