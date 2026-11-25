@@ -244,8 +244,13 @@ TableLockMgrImpl<T>::getClusterTableMutex(const ChunkKey& table_key) const {
         std::filesystem::path(g_base_path) / shared::kLockfilesDirectoryName /
         shared::kDataDirectoryName /
         ("table_" + table_key_as_text + "." + T::kind.data() + ".lockfile")};
-    table_mutex =
-        std::make_unique<heavyai::DistributedSharedMutex>(table_lockfile.string(), cbs);
+    // A planner samples the count under a shared insert lock. Retaining it after
+    // the sample only delays the next writer; the rows lock handles cache reuse.
+    using Retention = heavyai::DistributedSharedMutex::ReadRetention;
+    table_mutex = std::make_unique<heavyai::DistributedSharedMutex>(
+        table_lockfile.string(),
+        cbs,
+        T::kind == "insert" ? Retention::Release : Retention::Extend);
   } else {
     UNREACHABLE() << "unexpected lockmgr kind: " << T::kind;
   }

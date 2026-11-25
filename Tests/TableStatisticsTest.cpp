@@ -25,6 +25,26 @@ using namespace TestHelpers;
 
 extern float g_vacuum_min_selectivity;
 
+TEST(StatisticsLockTest, SampleExcludesWriterOnlyWhileHeld) {
+  TempFile file;
+  file.close();
+  using Mutex = heavyai::DistributedSharedMutex;
+  Mutex mutex(file.path(), Mutex::Callbacks{}, Mutex::ReadRetention::Release);
+  auto writer_can_lock = [&] {
+    return std::async(
+               std::launch::async,
+               [&] {
+                 return std::unique_lock<Mutex>(mutex, std::try_to_lock).owns_lock();
+               })
+        .get();
+  };
+  std::shared_lock sample(mutex, std::try_to_lock);
+  ASSERT_TRUE(sample.owns_lock());
+  EXPECT_FALSE(writer_can_lock());
+  sample.unlock();
+  EXPECT_TRUE(writer_can_lock());
+}
+
 class TableStatisticsTest : public DBHandlerTestFixture,
                             public testing::WithParamInterface<std::tuple<bool, bool>> {
  protected:
