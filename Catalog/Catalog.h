@@ -183,6 +183,7 @@ class Catalog final {
   std::vector<TableConstraint> getTableConstraints(const TableDescriptor* td) const;
   std::vector<std::pair<std::string, TableConstraint>> getReferencingConstraints(
       int parent_id) const;
+  static void validateConstraintOwner(const TableDescriptor* td);
   std::map<std::string, std::vector<int32_t>> getForeignKeyColumnOrdinals(
       const TableDescriptor* td) const;
   void validateColumnConstraintDependencies(const TableDescriptor* td,

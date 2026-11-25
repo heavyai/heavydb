@@ -3355,6 +3355,7 @@ ExecutionResult AlterTableCommand::execute(bool read_only_mode) {
     }
     Parser::check_alter_table_privilege(*session_ptr_, td);
     validate_table_type(td, ddl_utils::TableType::TABLE, "ALTER");
+    catalog.validateConstraintOwner(td);
     const auto constraint =
         Parser::table_constraint_from_json(*ddl_payload["constraintData"].Begin());
     Parser::check_foreign_key_privilege(*session_ptr_, tableName, constraint);
@@ -3378,6 +3379,7 @@ ExecutionResult AlterTableCommand::execute(bool read_only_mode) {
     }
     Parser::check_alter_table_privilege(*session_ptr_, td);
     validate_table_type(td, ddl_utils::TableType::TABLE, "ALTER");
+    catalog.validateConstraintOwner(td);
     catalog.dropTableConstraint(td, json_str(ddl_payload["constraintName"]));
     return {};
   } else if (type == "ADD_COLUMN") {

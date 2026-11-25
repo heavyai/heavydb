@@ -938,6 +938,15 @@ TEST_F(TableConstraintTest, PhysicalShardCannotOwnForeignKey) {
       "Cannot alter constraints on physical shard constraint_review_child_shard_#1. "
       "Alter the logical table instead.");
   // A rejected declaration must not leave a dependency on the parent.
+  queryAndAssertException(
+      "ALTER TABLE \"constraint_review_child_shard_#1\" DROP CONSTRAINT unknown_key;",
+      "Cannot alter constraints on physical shard constraint_review_child_shard_#1. "
+      "Alter the logical table instead.");
+  queryAndAssertException(
+      "ALTER TABLE constraint_review_parent ADD FOREIGN KEY(id) REFERENCES "
+      "\"constraint_review_child_shard_#1\"(id);",
+      "A foreign key cannot reference physical shard constraint_review_child_shard_#1. "
+      "Reference the logical table instead.");
   sql("DROP TABLE constraint_review_parent;");
 }
 

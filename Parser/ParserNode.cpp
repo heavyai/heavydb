@@ -5134,6 +5134,10 @@ void check_foreign_key_privilege(const Catalog_Namespace::SessionInfo& session,
     throw std::runtime_error("Referenced table " + referenced_table +
                              " does not exist or is not readable with SELECT.");
   }
+  if (parent->shard >= 0) {
+    throw std::runtime_error("A foreign key cannot reference physical shard " +
+                             referenced_table + ". Reference the logical table instead.");
+  }
   if (parent->isView || parent->isForeignTable()) {
     throw std::runtime_error("A foreign key cannot reference " +
                              std::string(parent->isView ? "view " : "foreign table ") +
