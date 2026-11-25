@@ -135,6 +135,21 @@ TEST_P(TableStatisticsTest, TruncateInvalidatesBeforeNextRewrite) {
   expectDeferredRefresh(log, 2);
 }
 
+TEST_P(TableStatisticsTest, MaxRowsInvalidatesOnlyAfterRemovingFragments) {
+  if (std::get<0>(GetParam()))
+    GTEST_SKIP();  // Exercise a populated physical fragmenter.
+  system_parameters_.enable_experimental_query_rewrites = std::get<1>(GetParam());
+  {
+    LogCapture log;
+    sql("ALTER TABLE statistics_maintenance SET MAX_ROWS = 7;");
+    expectNoRefresh(log, 6, 6);
+  }
+  system_parameters_.enable_experimental_query_rewrites = std::get<1>(GetParam());
+  LogCapture log;
+  sql("ALTER TABLE statistics_maintenance SET MAX_ROWS = 4;");
+  expectDeferredRefresh(log, 2);
+}
+
 TEST_P(TableStatisticsTest, VacuumInvalidatesOnlyWhenPhysicalCountChanges) {
   sql("DELETE FROM statistics_maintenance WHERE id <= 2;");
   expectVisibleRows(4);

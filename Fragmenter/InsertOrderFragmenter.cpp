@@ -557,7 +557,12 @@ void InsertOrderFragmenter::getChunkMetadata() {
 
 void InsertOrderFragmenter::dropFragmentsToSize(const size_t max_rows) {
   heavyai::unique_lock<heavyai::shared_mutex> insert_lock(insertMutex_);
+  const auto previous_count = numTuples_;
   dropFragmentsToSizeNoInsertLock(max_rows);
+  if (numTuples_ != previous_count) {
+    insert_lock.unlock();
+    catalog_->markTableStatisticsDirty(chunkKeyPrefix_[1]);
+  }
 }
 
 void InsertOrderFragmenter::dropFragmentsToSizeNoInsertLock(const size_t max_rows) {
