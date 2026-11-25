@@ -98,8 +98,16 @@ public class MetaConnect {
 
   private static final class TableCacheGeneration {
     // Guarded by this generation's monitor, shared by connections to the database.
-    long value;
-    final Map<String, Long> statisticsVersions = new HashMap<>();
+    final Set<TableFetch> active = new HashSet<>();
+  }
+
+  private static final class TableFetch {
+    final String name;
+    final Set<String> changed = new HashSet<>();
+    boolean staleCount;
+    TableFetch(String name) {
+      this.name = name;
+    }
   }
 
   private static TableCacheGeneration tableCacheGeneration(String database) {
@@ -251,49 +259,52 @@ public class MetaConnect {
 
     TableCacheGeneration generation = tableCacheGeneration(default_db);
     for (int retries = 0;; ++retries) {
-      final long fetchedGeneration;
-      final long fetchedStatisticsGeneration;
+      TableFetch fetch = new TableFetch(dbTable.get(1));
       synchronized (generation) {
         cTable = DB_TABLE_DETAILS.get(dbTable);
         if (cTable != null) {
           return cTable;
         }
-        fetchedGeneration = generation.value;
-        fetchedStatisticsGeneration =
-                generation.statisticsVersions.getOrDefault(dbTable.get(1), 0L);
+        generation.active.add(fetch);
       }
+      try {
+        // Neither the metadata RPC nor view SQL lookup may hold the publication lock.
+        TTableDetails td = get_table_details(tableName);
+        String viewSql = td.getView_sql() == null || td.getView_sql().isEmpty()
+                ? null
+                : getViewSql(tableName);
 
-      // Neither the metadata RPC nor view SQL lookup may hold the publication lock.
-      TTableDetails td = get_table_details(tableName);
-      String viewSql = td.getView_sql() == null || td.getView_sql().isEmpty()
-              ? null
-              : getViewSql(tableName);
-
-      synchronized (generation) {
-        cTable = DB_TABLE_DETAILS.get(dbTable);
-        if (cTable != null) {
-          return cTable;
+        synchronized (generation) {
+          cTable = DB_TABLE_DETAILS.get(dbTable);
+          if (cTable != null) {
+            return cTable;
+          }
+          // View sources are resolved when the view expands, not when its SQL is read.
+          if (fetch.changed.contains("") || fetch.changed.contains(fetch.name)
+                  || HeavyDBTable.referencesAnyTable(td, tableName, fetch.changed)) {
+            if (retries < MAX_METADATA_REFETCHES) continue;
+            throw new IllegalStateException("Schema changed while fetching metadata for "
+                    + default_db + "." + tableName + "; retry the query.");
+          }
+          boolean currentStatistics = !fetch.staleCount;
+          if (!currentStatistics) {
+            if (retries < MAX_METADATA_REFETCHES) continue;
+            // Only the estimate changed. Use the schema for this lookup without
+            // publishing the invalidated count or caching a table without it.
+            td.unsetNum_rows();
+          }
+          Table rTable = viewSql == null
+                  ? new HeavyDBTable(td, default_db, tableName)
+                  : new HeavyDBView(viewSql, td, parser, default_db, tableName);
+          if (currentStatistics) {
+            DB_TABLE_DETAILS.put(dbTable, rTable);
+          }
+          return rTable;
         }
-        if (fetchedGeneration != generation.value) {
-          if (retries < MAX_METADATA_REFETCHES) continue;
-          throw new IllegalStateException("Schema changed while fetching metadata for "
-                  + default_db + "." + tableName + "; retry the query.");
+      } finally {
+        synchronized (generation) {
+          generation.active.remove(fetch);
         }
-        boolean currentStatistics = fetchedStatisticsGeneration
-                == generation.statisticsVersions.getOrDefault(dbTable.get(1), 0L);
-        if (!currentStatistics) {
-          if (retries < MAX_METADATA_REFETCHES) continue;
-          // Only the estimate changed. Use the schema for this lookup without
-          // publishing the invalidated count or caching a table without it.
-          td.unsetNum_rows();
-        }
-        Table rTable = viewSql == null
-                ? new HeavyDBTable(td, default_db, tableName)
-                : new HeavyDBView(viewSql, td, parser, default_db, tableName);
-        if (currentStatistics) {
-          DB_TABLE_DETAILS.put(dbTable, rTable);
-        }
-        return rTable;
       }
     }
   }
@@ -1022,15 +1033,18 @@ public class MetaConnect {
       if (statisticsOnly) {
         // Retire only this table's count, including fetches started before this write.
         // Names, view definitions and foreign-key column positions have not changed.
-        generation.statisticsVersions.merge(table.toUpperCase(), 1L, Long::sum);
+        for (TableFetch fetch : generation.active) {
+          if (fetch.name.equalsIgnoreCase(table)) fetch.staleCount = true;
+        }
         DB_TABLE_DETAILS.remove(
                 ImmutableList.of(schema.toUpperCase(), table.toUpperCase()));
         HeavyDBTable.invalidateMetadata(schema, table);
         return;
       }
       // Dependent tables and views can still be in flight and absent from the cache.
-      ++generation.value;
-      generation.statisticsVersions.clear();
+      for (TableFetch fetch : generation.active) {
+        fetch.changed.add(table.toUpperCase());
+      }
       invalidateMetadataCaches(schema, table);
     }
   }

@@ -227,7 +227,7 @@ public class MetaConnectTest {
       TTableDetails result = details(first ? 5 : 8);
       result.setView_sql("SELECT 1;");
       if (first) {
-        invalidate(DATABASE, "parent");
+        invalidate(DATABASE, "child");
       }
       return result;
     });
@@ -660,7 +660,7 @@ public class MetaConnectTest {
     AtomicInteger fetches = new AtomicInteger();
     MetaConnect connection = connection(name -> {
       assertTrue("lookup did not finish", fetches.incrementAndGet() < 32);
-      invalidate(DATABASE, "parent");
+      invalidate(DATABASE, "child");
       invalidateStatistics(DATABASE, "child");
       return details(5);
     });
@@ -672,6 +672,18 @@ public class MetaConnectTest {
     assertNull(HeavyDBTable.getRowCountEstimate(Arrays.asList(DATABASE, "child")));
     MetaConnect stable = connection(name -> details(8));
     assertCachedRows(stable, stable.getTable("child"), 8);
+  }
+
+  @Test
+  public void unrelatedDdlDoesNotRestartLookup() {
+    AtomicInteger fetches = new AtomicInteger();
+    MetaConnect connection = connection(name -> {
+      fetches.incrementAndGet();
+      invalidate(DATABASE, "temp_table");
+      return details(5);
+    });
+    assertCachedRows(connection, connection.getTable("child"), 5);
+    assertEquals(1, fetches.get());
   }
 
   @Test

@@ -37,6 +37,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
@@ -134,7 +135,7 @@ public class HeavyDBTable implements Table {
                                 .filter(row_desc -> row_desc.is_system)
                                 .map(row_desc -> row_desc.col_name)
                                 .collect(Collectors.toCollection(HashSet::new));
-    constraintObjects = parseConstraintObjects();
+    constraintObjects = parseConstraintObjects(ri, tableName);
   }
 
   @Override
@@ -172,7 +173,8 @@ public class HeavyDBTable implements Table {
     return constraintObjects;
   }
 
-  private List<JsonObject> parseConstraintObjects() {
+  private static List<JsonObject> parseConstraintObjects(
+          TTableDetails rowInfo, String tableName) {
     if (!rowInfo.isSetKey_metainfo() || rowInfo.getKey_metainfo() == null
             || rowInfo.getKey_metainfo().isEmpty()) {
       return Collections.emptyList();
@@ -387,10 +389,22 @@ public class HeavyDBTable implements Table {
   }
 
   public boolean referencesTable(String referencedTable) {
-    return constraintObjects.stream().anyMatch(constraint
+    return referencesTable(constraintObjects, referencedTable);
+  }
+
+  private static boolean referencesTable(
+          List<JsonObject> constraints, String referencedTable) {
+    return constraints.stream().anyMatch(constraint
             -> "FOREIGN KEY".equalsIgnoreCase(constraint.get("type").getAsString())
                     && referencedTable.equalsIgnoreCase(
                             constraint.get("foreign_table").getAsString()));
+  }
+
+  public static boolean referencesAnyTable(
+          TTableDetails details, String name, Set<String> changed) {
+    if (changed.isEmpty()) return false;
+    List<JsonObject> constraints = parseConstraintObjects(details, name);
+    return changed.stream().anyMatch(table -> referencesTable(constraints, table));
   }
 
   @Override
