@@ -18,7 +18,6 @@ import org.apache.calcite.schema.Table;
 import org.apache.calcite.sql.fun.SqlStdOperatorTable;
 import org.apache.calcite.util.mapping.IntPair;
 import org.apache.commons.pool.impl.GenericObjectPool;
-import org.apache.thrift.TApplicationException;
 import org.apache.thrift.protocol.TBinaryProtocol;
 import org.apache.thrift.protocol.TField;
 import org.apache.thrift.protocol.TMessage;
@@ -85,12 +84,11 @@ public class MetaConnectTest {
 
   private static void invalidate(String database, String table) {
     // Invalidation comes through another connection in the server as well.
-    new MetaConnect(-1, "", null, null, null, database).updateMetaData(database, table);
+    MetaConnect.updateMetaData(database, table);
   }
 
   private static void invalidateStatistics(String database, String table) {
-    new MetaConnect(-1, "", null, null, null, database)
-            .updateMetaData(database, table, true);
+    MetaConnect.updateMetaData(database, table, true);
   }
 
   private CalciteServerHandler newHandler() throws Exception {
@@ -263,11 +261,10 @@ public class MetaConnectTest {
   }
 
   @Test
-  public void invalidationReportsParserBorrowFailureAndCanBeRetried() throws Exception {
+  public void invalidationDoesNotRequireAnAvailableParser() throws Exception {
     AtomicInteger rows = new AtomicInteger(5);
     MetaConnect connection = connection(name -> details(rows.get()));
     Table cached = connection.getTable("child");
-    rows.set(8);
 
     CalciteServerHandler handler = newHandler();
     Field field = CalciteServerHandler.class.getDeclaredField("parserPool");
@@ -278,19 +275,16 @@ public class MetaConnectTest {
     Object parser = pool.borrowObject();
     try {
       for (boolean statisticsOnly : new boolean[] {true, false}) {
-        TApplicationException failure = assertThrows(TApplicationException.class,
-                () -> invalidateOverThrift(handler, "child", statisticsOnly));
-        assertEquals(TApplicationException.INTERNAL_ERROR, failure.getType());
-        assertCachedRows(connection, cached, 5);
+        rows.incrementAndGet();
+        invalidateOverThrift(handler, "child", statisticsOnly);
+        Table refreshed = connection.getTable("child");
+        assertNotSame(cached, refreshed);
+        assertCachedRows(connection, refreshed, rows.get());
+        cached = refreshed;
       }
     } finally {
       pool.returnObject(parser);
     }
-
-    invalidateOverThrift(handler, "child", true);
-    Table refreshed = connection.getTable("child");
-    assertNotSame(cached, refreshed);
-    assertCachedRows(connection, refreshed, 8);
   }
 
   @Test

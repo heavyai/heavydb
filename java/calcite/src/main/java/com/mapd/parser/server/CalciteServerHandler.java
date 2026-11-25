@@ -11,6 +11,7 @@ import com.mapd.calcite.parser.HeavyDBParser;
 import com.mapd.calcite.parser.HeavyDBParserOptions;
 import com.mapd.calcite.parser.HeavyDBUser;
 import com.mapd.common.SockTransportProperties;
+import com.mapd.metadata.MetaConnect;
 
 import org.apache.calcite.prepare.HeavyDBPlanner;
 import org.apache.calcite.prepare.SqlIdentifierCapturer;
@@ -314,30 +315,8 @@ public class CalciteServerHandler implements CalciteServer.Iface {
           throws TException {
     HEAVYDBLOGGER.debug(
             "Received invalidation from server for " + catalog + " : " + table);
-    long timer = System.currentTimeMillis();
     callCount++;
-    HeavyDBParser parser;
-    try {
-      parser = (HeavyDBParser) parserPool.borrowObject();
-    } catch (Exception ex) {
-      String msg = "Could not get Parse Item from pool: " + ex.getMessage();
-      HEAVYDBLOGGER.error(msg, ex);
-      throw new TApplicationException(TApplicationException.INTERNAL_ERROR, msg);
-    }
-    CURRENT_PARSER.set(parser);
-    try {
-      parser.updateMetaData(catalog, table, statisticsOnly);
-    } finally {
-      CURRENT_PARSER.set(null);
-      try {
-        // put parser object back in pool for others to use
-        HEAVYDBLOGGER.debug("Returning object to pool");
-        parserPool.returnObject(parser);
-      } catch (Exception ex) {
-        String msg = "Could not return parse object: " + ex.getMessage();
-        HEAVYDBLOGGER.error(msg, ex);
-      }
-    }
+    MetaConnect.updateMetaData(catalog, table, statisticsOnly);
   }
 
   @Override

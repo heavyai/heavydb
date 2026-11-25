@@ -1009,11 +1009,11 @@ public class MetaConnect {
     return dbSet;
   }
 
-  public void updateMetaData(String schema, String table) {
+  public static void updateMetaData(String schema, String table) {
     updateMetaData(schema, table, false);
   }
 
-  public void updateMetaData(String schema, String table, boolean statisticsOnly) {
+  public static void updateMetaData(String schema, String table, boolean statisticsOnly) {
     if (statisticsOnly && table.isEmpty()) {
       throw new IllegalArgumentException("Statistics invalidation requires a table name");
     }
@@ -1035,7 +1035,7 @@ public class MetaConnect {
     }
   }
 
-  private void invalidateMetadataCaches(String schema, String table) {
+  private static void invalidateMetadataCaches(String schema, String table) {
     HeavyDBTable.invalidateMetadata(schema, table);
     // Check if table is specified, if not we are dropping an entire DB so need to
     // remove all tables for that DB

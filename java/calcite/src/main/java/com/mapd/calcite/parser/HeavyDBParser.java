@@ -1850,13 +1850,6 @@ public final class HeavyDBParser {
     return callCount;
   }
 
-  public void updateMetaData(String schema, String table, boolean statisticsOnly) {
-    HEAVYDBLOGGER.debug("schema :" + schema + " table :" + table);
-    HeavyDBSchema db = new HeavyDBSchema(
-            dataDir, this, dbPort, null, sock_transport_properties, schema);
-    db.updateMetaData(schema, table, statisticsOnly);
-  }
-
   protected RelDataTypeSystem createTypeSystem() {
     final HeavyDBTypeSystem typeSystem = new HeavyDBTypeSystem();
     return typeSystem;

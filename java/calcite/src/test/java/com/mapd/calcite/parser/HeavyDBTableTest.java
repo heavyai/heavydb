@@ -263,7 +263,7 @@ public class HeavyDBTableTest {
       observed.add(reader.next());
 
       // Hold a planning reader across invalidation without relying on scheduling luck.
-      writer.submit(() -> connection.updateMetaData("constraint_test", "child"))
+      writer.submit(() -> MetaConnect.updateMetaData("constraint_test", "child"))
               .get(5, TimeUnit.SECONDS);
       while (reader.hasNext()) {
         observed.add(reader.next());
@@ -295,8 +295,7 @@ public class HeavyDBTableTest {
     Table oldOther = cache.put(
             otherKey, new HeavyDBTable(details("[]", false), "constraint_test", "other"));
     try {
-      new MetaConnect(0, "", null, null, null)
-              .updateMetaData("constraint_test", "parent");
+      MetaConnect.updateMetaData("constraint_test", "parent");
       assertFalse(cache.containsKey(childKey));
       assertTrue(cache.containsKey(otherKey));
       assertNull(HeavyDBTable.getRowCountEstimate(childKey));
