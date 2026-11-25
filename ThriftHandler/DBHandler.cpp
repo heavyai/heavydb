@@ -2451,7 +2451,8 @@ int64_t get_table_num_rows(const Catalog& cat, const TableDescriptor* td) {
     return -1;
   }
   // Inserts can replace a fragmenter on rollback; maintenance can change its count.
-  // Never wait in a metadata callback for the statement that requested the plan.
+  // Do not queue for a conflicting table lock. In multi-instance mode, acquiring
+  // an uncontended lock can still run a synchronous catalog reload callback.
   std::vector<lockmgr::ReadLockBase> locks;
   const auto try_lock_table = [&](int table_id) {
     const ChunkKey key{cat.getDatabaseId(), table_id};
@@ -2463,21 +2464,36 @@ int64_t get_table_num_rows(const Catalog& cat, const TableDescriptor* td) {
     return locks.emplace_back(*data, std::try_to_lock).owns_lock();
   };
   const int logical_id = td->shard < 0 ? td->tableId : cat.getLogicalTableId(td->tableId);
+  const auto try_schema = [&](int table_id) {
+    if (table_id == td->tableId) {
+      return true;  // Already held by get_table_details_impl.
+    }
+    auto* schema = lockmgr::TableSchemaLockMgr::instance().getTableMutex(
+        {cat.getDatabaseId(), table_id});
+    return locks.emplace_back(*schema, std::try_to_lock).owns_lock();
+  };
+  if (!try_schema(logical_id)) {
+    cat.markTableStatisticsDirty(logical_id);
+    return -1;
+  }
+  const auto table_ids = cat.getPhysicalTableIds(td->tableId);
+  for (const auto id : table_ids) {
+    if (id != logical_id && !try_schema(id)) {
+      cat.markTableStatisticsDirty(logical_id);
+      return -1;
+    }
+  }
   if (!try_lock_table(logical_id)) {
     cat.markTableStatisticsDirty(logical_id);
     return -1;
   }
-  const auto tables = cat.getPhysicalTablesDescriptors(td, false);
   int64_t total = 0;
-  for (const auto* table : tables) {
-    if (!table) {
-      return -1;
-    }
-    if (table->tableId != logical_id && !try_lock_table(table->tableId)) {
+  for (const auto id : table_ids) {
+    if (id != logical_id && !try_lock_table(id)) {
       cat.markTableStatisticsDirty(logical_id);
       return -1;
     }
-    const auto* populated = cat.getMetadataForTable(table->tableId, true);
+    const auto* populated = cat.getMetadataForTable(id, true);
     if (!populated || !populated->fragmenter) {
       return -1;
     }

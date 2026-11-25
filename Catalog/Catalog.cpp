@@ -6095,6 +6095,13 @@ const ColumnDescriptor* Catalog::getShardColumnMetadataForTable(
   return shard_cd;
 }
 
+std::vector<int32_t> Catalog::getPhysicalTableIds(int32_t table_id) const {
+  cat_read_lock lock(this);
+  auto it = logicalToPhysicalTableMapById_.find(table_id);
+  return it == logicalToPhysicalTableMapById_.end() ? std::vector<int32_t>{table_id}
+                                                    : it->second;
+}
+
 std::vector<const TableDescriptor*> Catalog::getPhysicalTablesDescriptors(
     const TableDescriptor* logical_table_desc,
     bool populate_fragmenter) const {

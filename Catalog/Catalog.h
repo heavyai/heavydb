@@ -273,6 +273,8 @@ class Catalog final {
 
   const ColumnDescriptor* getShardColumnMetadataForTable(const TableDescriptor* td) const;
 
+  std::vector<int32_t> getPhysicalTableIds(int32_t table_id) const;
+
   std::vector<const TableDescriptor*> getPhysicalTablesDescriptors(
       const TableDescriptor* logical_table_desc,
       bool populate_fragmenter = true) const;

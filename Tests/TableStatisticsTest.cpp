@@ -306,6 +306,33 @@ TEST_P(TableStatisticsTest, PlannerDefersRowCountWhileWriterOwnsTable) {
   }
 }
 
+TEST_P(TableStatisticsTest, ShardMetadataUsesBothSchemaLocks) {
+  if (!std::get<0>(GetParam()))
+    GTEST_SKIP();
+  auto& cat = getCatalog();
+  const auto* logical = cat.getMetadataForTable("statistics_maintenance", false);
+  const auto* shard = cat.getPhysicalTablesDescriptors(logical, false).front();
+  auto [handler, session] = getDbHandlerAndSessionId();
+  for (bool changing_shard : {false, true}) {
+    auto* target = changing_shard ? logical : shard;
+    auto* changing = changing_shard ? shard : logical;
+    std::optional<lockmgr::WriteLock> writer(
+        lockmgr::TableSchemaLockMgr::getWriteLockForTable(
+            {cat.getDatabaseId(), changing->tableId}));
+    auto reader = std::async(std::launch::async, [&] {
+      TTableDetails details;
+      handler->get_internal_table_details_for_database(
+          details, session, target->tableName, cat.getCurrentDB().dbName);
+      return details;
+    });
+    auto status = reader.wait_for(std::chrono::seconds(5));
+    writer.reset();
+    ASSERT_EQ(status, std::future_status::ready);
+    EXPECT_FALSE(reader.get().__isset.num_rows);
+  }
+  expectPhysicalRows(6);
+}
+
 TEST_P(TableStatisticsTest, FailedCopyRollsBackBeforeDeferredRefresh) {
   TempFile file;
   // With one worker and 16-byte buffers, earlier batches reach the fragmenter
