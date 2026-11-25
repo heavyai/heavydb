@@ -468,13 +468,31 @@ void Calcite::refreshCommittedMetadata() {
   if (!has_pending_committed_metadata_) {
     return;
   }
+  refreshCommittedMetadata(committed_failure_epoch_.load());
+}
+
+void Calcite::refreshCommittedMetadata(const uint64_t arrival_epoch) {
   std::lock_guard<std::mutex> lock(committed_metadata_mutex_);
+  if (!pending_committed_metadata_.empty() && last_committed_failure_ &&
+      arrival_epoch != committed_failure_epoch_) {
+    std::rethrow_exception(last_committed_failure_);
+  }
   while (!pending_committed_metadata_.empty()) {
     const auto it = pending_committed_metadata_.begin();
-    updateMetadata(it->first, it->second);
+    try {
+      updateMetadata(it->first, it->second);
+    } catch (const apache::thrift::TException& e) {
+      last_committed_failure_ =
+          std::make_exception_ptr(apache::thrift::TApplicationException(
+              "Pending schema invalidation for " + it->first + "." + it->second +
+              " not acknowledged: " + e.what()));
+      ++committed_failure_epoch_;
+      std::rethrow_exception(last_committed_failure_);
+    }
     pending_committed_metadata_.erase(it);
   }
   has_pending_committed_metadata_ = false;
+  last_committed_failure_ = nullptr;
 }
 
 Calcite::MetadataConnection Calcite::openMetadataConnection() {

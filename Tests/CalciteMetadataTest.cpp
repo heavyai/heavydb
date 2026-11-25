@@ -87,6 +87,8 @@ class CalciteMetadataTest : public testing::Test {
  protected:
   void refresh() { calcite_.refreshTableStatistics(); }
   void refreshCommitted() { calcite_.refreshCommittedMetadata(); }
+  auto arrivalEpoch() { return calcite_.committed_failure_epoch_.load(); }
+  void refreshAt(uint64_t epoch) { calcite_.refreshCommittedMetadata(epoch); }
 
   MetadataCalcite calcite_;
 };
@@ -114,6 +116,43 @@ TEST_F(CalciteMetadataTest, PlanningRequiresAcknowledgementOfCommittedSchema) {
   refreshCommitted();
   EXPECT_EQ(Tables(4, Table("db", "child")), calls);
   EXPECT_EQ(std::vector<bool>(4, false), calcite_.statistics_scopes);
+}
+
+TEST_F(CalciteMetadataTest, WaitingPlannersShareOneFailedAcknowledgement) {
+  int attempts = 0;
+  PausedUpdate paused;
+  calcite_.update = [&](const auto&, const auto&) {
+    if (++attempts == 2)
+      paused.pause();
+    throw apache::thrift::TApplicationException("service unavailable");
+  };
+  calcite_.publishTableMetadata("db", "child", [] {});
+  auto check = [&](uint64_t arrival) {
+    try {
+      refreshAt(arrival);
+      FAIL() << "Schema acknowledgement is required";
+    } catch (const apache::thrift::TApplicationException& e) {
+      EXPECT_NE(std::string(e.what()).find("db.child"), std::string::npos);
+    }
+  };
+  auto retry = std::async(std::launch::async, [&] { check(arrivalEpoch()); });
+  const bool entered = paused.waitForEntry();
+  std::promise<uint64_t> arrival;
+  auto queued = std::async(std::launch::async, [&] {
+    const auto epoch = arrivalEpoch();
+    arrival.set_value(epoch);
+    check(epoch);
+  });
+  const auto queued_epoch = arrival.get_future().get();
+  paused.release();
+  retry.get();
+  queued.get();
+  ASSERT_TRUE(entered);
+  EXPECT_EQ(2, attempts);  // Publication and one retry.
+  calcite_.update = [&](const auto&, const auto&) { ++attempts; };
+  refreshCommitted();
+  refreshAt(queued_epoch);
+  EXPECT_EQ(3, attempts);
 }
 
 TEST_F(CalciteMetadataTest, RolledBackDdlPreservesOnlyEarlierCommittedChanges) {

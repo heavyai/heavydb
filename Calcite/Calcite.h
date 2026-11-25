@@ -15,6 +15,7 @@
 #include "gen-cpp/extension_functions_types.h"
 
 #include <atomic>
+#include <exception>
 #include <functional>
 #include <mutex>
 #include <optional>
@@ -136,6 +137,7 @@ class Calcite {
                           bool last_update);
   void refreshTableStatistics();
   void refreshCommittedMetadata();
+  void refreshCommittedMetadata(uint64_t arrival_epoch);
   std::pair<std::shared_ptr<CalciteServerClient>, std::shared_ptr<TTransport>> getClient(
       int port);
 
@@ -157,6 +159,8 @@ class Calcite {
   std::mutex committed_metadata_mutex_;
   std::set<std::pair<std::string, std::string>> pending_committed_metadata_;
   std::atomic<bool> has_pending_committed_metadata_{false};
+  std::atomic<uint64_t> committed_failure_epoch_{0};
+  std::exception_ptr last_committed_failure_;
   // Acquire refresh before statistics; never hold statistics across an RPC.
   std::mutex metadata_refresh_mutex_;
   std::mutex statistics_mutex_;
