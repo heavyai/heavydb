@@ -820,6 +820,8 @@ class Catalog final {
 
   std::string basePath_;
   TableDescriptorMap tableDescriptorMap_;
+  mutable std::mutex planner_fk_warning_mutex_;
+  mutable std::map<int, std::set<std::string>> warned_planner_foreign_keys_;
   TableDescriptorMapById tableDescriptorMapById_;
   ColumnDescriptorMap columnDescriptorMap_;
   ColumnDescriptorMapById columnDescriptorMapById_;

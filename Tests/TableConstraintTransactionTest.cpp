@@ -230,6 +230,23 @@ class TableConstraintTransactionTest : public testing::Test {
   const TableDescriptor* td_{nullptr};
 };
 
+TEST_F(TableConstraintTransactionTest, RepeatedPlannerLoadsWarnOncePerMissingKey) {
+  initializeCatalog(false);
+  auto descriptor = *td_;
+  const TableConstraint unresolved{
+      TableConstraintType::ForeignKey,
+      "missing_parent_fk",
+      {"id"},
+      Catalog_Namespace::ForeignKeyReference{"missing_parent", {"id"}}};
+  descriptor.keyMetainfo =
+      Catalog_Namespace::append_table_constraint_to_key_metainfo("[]", unresolved);
+  LogCapture log;
+  EXPECT_TRUE(catalog_->getForeignKeyColumnOrdinals(&descriptor).empty());
+  EXPECT_TRUE(log.contains("Skipping foreign key missing_parent_fk"));
+  EXPECT_TRUE(catalog_->getForeignKeyColumnOrdinals(&descriptor).empty());
+  EXPECT_FALSE(log.contains("Skipping foreign key missing_parent_fk"));
+}
+
 TEST_F(TableConstraintTransactionTest, RenameAndDropSurviveMissingCalciteReply) {
   initializeCatalog(false);
   const auto id = td_->tableId;

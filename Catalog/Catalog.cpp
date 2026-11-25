@@ -1756,6 +1756,7 @@ void Catalog::removeTableFromMap(const string& tableName,
   }
 
   tableDescriptorMapById_.erase(tableDescIt);
+  warned_planner_foreign_keys_.erase(tableId);  // Exclusive catalog lock.
   tableDescriptorMap_.erase(to_upper(tableName));
   td->fragmenter = nullptr;
   dict_columns_by_table_id_.erase(tableId);
@@ -5156,6 +5157,13 @@ std::map<std::string, std::vector<int32_t>> Catalog::getForeignKeyColumnOrdinals
                                     *this, foreign_td, reference.column_names)
                               : std::nullopt;
     if (!columns) {
+      {
+        // Catalog readers can discover the same invalid declaration concurrently.
+        std::lock_guard<std::mutex> lock(planner_fk_warning_mutex_);
+        if (!warned_planner_foreign_keys_[td->tableId].insert(*constraint.name).second) {
+          continue;
+        }
+      }
       LOG(WARNING) << "Skipping foreign key " << *constraint.name << " on table "
                    << td->tableName << " in planner statistics: "
                    << (foreign_td ? "missing referenced column in "
@@ -5424,6 +5432,7 @@ void Catalog::updateTableConstraintMetadata(
     end_transaction_or_abort(sqliteConnector_, "END TRANSACTION", context);
     for (auto& [table_id, metadata] : updated_metadata) {
       tableDescriptorMapById_.at(table_id)->keyMetainfo.swap(metadata);
+      warned_planner_foreign_keys_.erase(table_id);
     }
   });
 }
