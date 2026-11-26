@@ -650,7 +650,7 @@ OPENJPEG_SOURCE_SHA256=a695fbe19c0165f295a8531b1e4e855cd94d0875d2f88ec4b61080677
 LCMS_VERSION=2.16
 WEBP_VERSION=1.4.0
 ZSTD_VERSION=1.5.6 # required by Arrow 16, also used by GDAL
-HDF5_VERSION=2.2.0
+HDF5_VERSION=2.3.0
 NETCDF_VERSION=4.10.0
 KML_VERSION=1.3.0
 
@@ -682,11 +682,11 @@ function install_gdal_and_pdal() {
     check_artifact_cleanup ${KML_VERSION}.tar.gz libkml-${KML_VERSION}
 
     # hdf5 (for gdal)
-    download https://support.hdfgroup.org/releases/hdf5/${HDF5_VERSION}/downloads/hdf5-${HDF5_VERSION}.tar.gz
-    tar xzvf hdf5-${HDF5_VERSION}.tar.gz
-    mkdir hdf5-${HDF5_VERSION}-build
-    pushd hdf5-${HDF5_VERSION}-build
-    cmake ../hdf5-${HDF5_VERSION} \
+    download https://github.com/HDFGroup/hdf5/archive/refs/tags/${HDF5_VERSION}.tar.gz
+    tar xzvf ${HDF5_VERSION}.tar.gz
+    mkdir -p hdf5-${HDF5_VERSION}/build
+    pushd hdf5-${HDF5_VERSION}/build
+    cmake .. \
       -DCMAKE_INSTALL_PREFIX=${PREFIX} \
       -DCMAKE_INSTALL_LIBDIR=lib \
       -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE} \
@@ -697,9 +697,11 @@ function install_gdal_and_pdal() {
       -DHDF5_BUILD_TOOLS:BOOL=OFF \
       -DHDF5_BUILD_FORTRAN:BOOL=OFF \
       -DHDF5_BUILD_JAVA:BOOL=OFF \
+      -DHDF5_ENABLE_THREADS:BOOL=OFF \
       -DHDF5_ENABLE_ZLIB_SUPPORT:BOOL=ON
     cmake_build_and_install          
     popd
+    check_artifact_cleanup ${HDF5_VERSION}.tar.gz hdf5-${HDF5_VERSION}
 
     # netcdf (for gdal)
     download https://github.com/Unidata/netcdf-c/archive/refs/tags/v${NETCDF_VERSION}.tar.gz
