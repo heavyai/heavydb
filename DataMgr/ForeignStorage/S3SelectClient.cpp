@@ -21,14 +21,18 @@ namespace foreign_storage {
 
 S3SelectClient::S3SelectClient(
     const std::string& obj_key,
-    const ForeignServer* foreign_server,
+    const ForeignServer* server_options,
     std::shared_ptr<Aws::Auth::AWSCredentialsProvider> aws_credentials,
     const import_export::CopyParams& copy_params)
     : obj_key_(obj_key), copy_params_(copy_params) {
-  CHECK(foreign_server);
+  CHECK(server_options);
   bucket_name_ =
-      foreign_server->options.find(AbstractFileStorageDataWrapper::S3_BUCKET_KEY)->second;
-  s3_client_ = create_s3_client(foreign_server, aws_credentials);
+      server_options->options.find(AbstractFileStorageDataWrapper::S3_BUCKET_KEY)->second;
+  auto s3_client_config = get_s3_client_config(server_options);
+  s3_client_config.payloadSigningPolicy =
+      Aws::Client::AWSAuthV4Signer::PayloadSigningPolicy::Never;
+  s3_client_ = std::make_shared<Aws::S3::S3Client>(
+      aws_credentials, get_endpoint_provider(s3_client_config), s3_client_config);
 }
 
 Aws::S3::Model::SelectObjectContentRequest S3SelectClient::createRequest(
@@ -82,7 +86,7 @@ std::string get_index_string(int index) {
 }
 
 Aws::S3::Model::SelectObjectContentOutcome s3_select_object_content(
-    const std::unique_ptr<Aws::S3::S3Client>& s3_client,
+    const std::shared_ptr<Aws::S3::S3Client>& s3_client,
     Aws::S3::Model::SelectObjectContentRequest& request) {
   auto timer = DEBUG_TIMER(__func__);
   return s3_client->SelectObjectContent(request);
