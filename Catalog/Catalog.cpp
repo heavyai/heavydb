@@ -15,6 +15,7 @@
 #include <boost/algorithm/string/predicate.hpp>
 #include <boost/filesystem.hpp>
 #include <boost/range/adaptor/map.hpp>
+#include <boost/range/combine.hpp>
 #include <boost/version.hpp>
 #include <cassert>
 #include <cerrno>
@@ -4834,17 +4835,23 @@ void validate_foreign_key_column_types(
   }
 }
 
-bool column_lists_match(const std::vector<std::string>& lhs,
-                        const std::vector<std::string>& rhs) {
-  if (lhs.size() != rhs.size()) {
+bool foreign_keys_match(const TableConstraint& lhs, const TableConstraint& rhs) {
+  const auto& lref = lhs.foreign_key_reference;
+  const auto& rref = rhs.foreign_key_reference;
+  // Duplicate detection runs before the referenced columns have been validated.
+  if (!lref || !rref || !boost::iequals(lref->table_name, rref->table_name) ||
+      lhs.column_names.size() != lref->column_names.size() ||
+      rhs.column_names.size() != rref->column_names.size()) {
     return false;
   }
-  for (size_t i = 0; i < lhs.size(); ++i) {
-    if (!boost::iequals(lhs[i], rhs[i])) {
-      return false;
-    }
-  }
-  return true;
+  const auto lpairs = boost::combine(lhs.column_names, lref->column_names);
+  const auto rpairs = boost::combine(rhs.column_names, rref->column_names);
+  const auto same_pair = [](const auto& l, const auto& r) {
+    return boost::iequals(boost::get<0>(l), boost::get<0>(r)) &&
+           boost::iequals(boost::get<1>(l), boost::get<1>(r));
+  };
+  return std::is_permutation(
+      lpairs.begin(), lpairs.end(), rpairs.begin(), rpairs.end(), same_pair);
 }
 
 bool column_sets_match(const std::vector<std::string>& lhs,
@@ -4923,24 +4930,12 @@ void validate_new_constraint_against_existing(
     if (existing_constraint.type != normalized_constraint.type) {
       continue;
     }
-    // Unique keys are column sets; foreign keys retain their source-to-target order.
-    const bool same_columns =
-        is_unique_constraint(normalized_constraint)
-            ? column_sets_match(existing_constraint.column_names,
-                                normalized_constraint.column_names)
-            : column_lists_match(existing_constraint.column_names,
-                                 normalized_constraint.column_names);
-    if (same_columns) {
-      if (normalized_constraint.type == TableConstraintType::ForeignKey) {
-        const auto& existing_reference = existing_constraint.foreign_key_reference;
-        const auto& new_reference = normalized_constraint.foreign_key_reference;
-        if (!existing_reference || !new_reference ||
-            !boost::iequals(existing_reference->table_name, new_reference->table_name) ||
-            !column_lists_match(existing_reference->column_names,
-                                new_reference->column_names)) {
-          continue;
-        }
-      }
+    const bool equivalent =
+        normalized_constraint.type == TableConstraintType::ForeignKey
+            ? foreign_keys_match(existing_constraint, normalized_constraint)
+            : column_sets_match(existing_constraint.column_names,
+                                normalized_constraint.column_names);
+    if (equivalent) {
       throw std::runtime_error(
           "Equivalent " + table_constraint_type_to_string(normalized_constraint.type) +
           " constraint already exists on table " + table_name + ".");

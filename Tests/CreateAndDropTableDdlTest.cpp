@@ -1520,6 +1520,27 @@ TEST_P(UniqueKeyMatchingTest, DifferentForeignKeyPairingsRemainDistinct) {
       "Equivalent FOREIGN KEY constraint already exists");
 }
 
+TEST_P(UniqueKeyMatchingTest, RejectsReorderedDuplicateForeignKeyPairs) {
+  sql("CREATE TABLE key_parent (a INT, b INT, PRIMARY KEY(a,b));");
+  const std::string first =
+      "CONSTRAINT fk_xy FOREIGN KEY(x,y) REFERENCES key_parent(a,b)";
+  const std::string reordered =
+      "CONSTRAINT fk_yx FOREIGN KEY(Y,X) REFERENCES KEY_PARENT(B,A)";
+  if (GetParam()) {
+    sql("CREATE TABLE key_child (x INT, y INT, " + first + ");");
+    const auto child = getCatalog().getMetadataForTable("key_child", false);
+    const auto metadata = child->keyMetainfo;
+    queryAndAssertPartialException("ALTER TABLE key_child ADD " + reordered + ";",
+                                   "Equivalent FOREIGN KEY constraint already exists");
+    EXPECT_EQ(metadata, child->keyMetainfo);
+  } else {
+    queryAndAssertPartialException(
+        "CREATE TABLE key_child (x INT, y INT, " + first + ", " + reordered + ");",
+        "Equivalent FOREIGN KEY constraint already exists");
+    EXPECT_EQ(nullptr, getCatalog().getMetadataForTable("key_child", false));
+  }
+}
+
 TEST_P(UniqueKeyMatchingTest, ReorderedSelfReferencePreservesColumnPairs) {
   createWithConstraints(
       "key_parent",
