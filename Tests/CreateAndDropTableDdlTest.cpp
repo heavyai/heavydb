@@ -7343,6 +7343,65 @@ TEST_F(JoinShapeExecutionTest, GroupedMembershipPreservesProbeRowsAcrossJoins) {
   }
 }
 
+class JoinCacheHistoryTest : public TableConstraintTest,
+                             public ::testing::WithParamInterface<bool> {};
+
+TEST_P(JoinCacheHistoryTest, DistinctJoinAfterGroupedExistsAndNotIn) {
+  const auto mode = getExecuteMode();
+  ScopeGuard restore = [&,
+                        rewrites = system_parameters_.enable_experimental_query_rewrites,
+                        recycler = g_enable_data_recycler,
+                        hash = g_use_hashtable_cache,
+                        results = g_use_query_resultset_cache] {
+    setExecuteMode(mode);
+    system_parameters_.enable_experimental_query_rewrites = rewrites;
+    g_enable_data_recycler = recycler;
+    g_use_hashtable_cache = hash;
+    g_use_query_resultset_cache = results;
+  };
+  ASSERT_TRUE(setExecuteMode(TExecuteMode::CPU));
+  system_parameters_.enable_experimental_query_rewrites = true;
+  g_enable_data_recycler = true;
+  g_use_hashtable_cache = GetParam();
+  g_use_query_resultset_cache = false;
+
+  sql("CREATE TABLE d (k1 INTEGER NOT NULL, k2 INTEGER NOT NULL, "
+      "name TEXT ENCODING DICT(32), dv DOUBLE, CONSTRAINT d_pk PRIMARY KEY (k1, k2));");
+  sql("CREATE TABLE f (id INTEGER NOT NULL, d_k1 INTEGER NOT NULL, "
+      "d_k2 INTEGER NOT NULL, a INTEGER, b INTEGER, v INTEGER);");
+  sql("CREATE TABLE g (d2_k INTEGER NOT NULL);");
+  sql("INSERT INTO d VALUES (3, 4, 'b', NULL);");
+  sql("INSERT INTO f VALUES (7, 4, 4, 6, 6, 4), (8, 1, 4, 1, 6, NULL);");
+  sql("INSERT INTO g VALUES (5), (3);");
+
+  // Keep these statements in one session, without clearing caches between them.
+  sqlAndCompareResult(
+      "SELECT d.name, COUNT(*) FROM f l1 JOIN d ON l1.d_k1 = d.k1 AND l1.d_k2 = d.k2 "
+      "WHERE EXISTS (SELECT 1 FROM f l2 WHERE l2.v = l1.v AND l2.b <> l1.b) "
+      "AND NOT EXISTS (SELECT 1 FROM f l3 WHERE l3.v = l1.v AND l3.b <> l1.b "
+      "AND l3.v > 1) GROUP BY d.name;",
+      {});
+  TQueryResult middle;
+  sql(middle, "SELECT o.d2_k FROM g o WHERE o.d2_k NOT IN (SELECT i.d_k2 FROM f i);");
+  ASSERT_EQ(middle.row_set.columns.size(), size_t(1));
+  const auto& column = middle.row_set.columns.front();
+  EXPECT_EQ(column.nulls, (std::vector<bool>{false, false}));
+  auto ids = column.data.int_col;
+  std::sort(ids.begin(), ids.end());
+  EXPECT_EQ(ids, (std::vector<int64_t>{3, 5}));
+  sqlAndCompareResult(
+      "SELECT DISTINCT f.a FROM f JOIN d ON f.d_k1 = d.k1 AND f.d_k2 = d.k2 "
+      "WHERE d.dv = 2.5;",
+      {});
+}
+
+INSTANTIATE_TEST_SUITE_P(HashCache,
+                         JoinCacheHistoryTest,
+                         ::testing::Bool(),
+                         [](const ::testing::TestParamInfo<bool>& info) {
+                           return info.param ? "Enabled" : "Disabled";
+                         });
+
 TEST_F(JoinShapeExecutionTest, FilteredJoinDoesNotReuseOtherBuildRows) {
   ScopeGuard restore = [recycler = g_enable_data_recycler,
                         hash = g_use_hashtable_cache,
