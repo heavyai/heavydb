@@ -7343,6 +7343,33 @@ TEST_F(JoinShapeExecutionTest, GroupedMembershipPreservesProbeRowsAcrossJoins) {
   }
 }
 
+TEST_F(JoinShapeExecutionTest, FilteredJoinDoesNotReuseOtherBuildRows) {
+  ScopeGuard restore = [recycler = g_enable_data_recycler,
+                        hash = g_use_hashtable_cache,
+                        results = g_use_query_resultset_cache] {
+    g_enable_data_recycler = recycler;
+    g_use_hashtable_cache = hash;
+    g_use_query_resultset_cache = results;
+  };
+  g_enable_data_recycler = true;
+  g_use_query_resultset_cache = false;
+  for (const bool hash : {false, true}) {
+    SCOPED_TRACE(hash);
+    g_use_hashtable_cache = hash;
+    for (const bool rewrites : {false, true}) {
+      SCOPED_TRACE(rewrites);
+      system_parameters_.enable_experimental_query_rewrites = rewrites;
+      const std::string prefix =
+          "SELECT d, COUNT(DISTINCT b) FROM jr_foo JOIN jr_bar ON a=d WHERE e=";
+      const std::string suffix = " GROUP BY d ORDER BY d;";
+      sqlAndCompareResult(prefix + "100" + suffix, {{i(1), i(1)}});
+      sqlAndCompareResult(prefix + "300" + suffix, {{i(3), i(2)}});
+      sqlAndCompareResult(prefix + "700" + suffix, {});
+      sqlAndCompareResult(prefix + "100" + suffix, {{i(1), i(1)}});
+    }
+  }
+}
+
 TEST_F(JoinShapeExecutionTest, PlansRejectMultipleOuterRowsInScalarProjection) {
   for (bool enabled : {false, true}) {
     system_parameters_.enable_experimental_query_rewrites = enabled;
