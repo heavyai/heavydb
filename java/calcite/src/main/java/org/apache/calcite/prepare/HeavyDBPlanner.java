@@ -469,6 +469,10 @@ public class HeavyDBPlanner extends PlannerImpl {
     final HepProgram aggregateFinalizeProgram =
             finalizeBuilder.addRuleInstance(HeavyDBScalarExtremaJoinToTopNRule.INSTANCE)
                     .addRuleInstance(HeavyDBFilteredUniqueKeysetJoinRule.INSTANCE)
+                    // Local filters can fold to empty Values after either
+                    // aggregate rewrite. Do not serialize it as a join leaf.
+                    .addRuleInstance(PruneEmptyRules.JOIN_LEFT_INSTANCE)
+                    .addRuleInstance(PruneEmptyRules.JOIN_RIGHT_INSTANCE)
                     .build();
     HepPlanner aggregateFinalizePlanner =
             HeavyDBPlanner.getHepPlanner(aggregateFinalizeProgram, true);

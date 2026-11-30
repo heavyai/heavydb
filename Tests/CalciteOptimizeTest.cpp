@@ -911,6 +911,28 @@ TEST_F(PlannerRuleCoverage,
   // The filtered dimension is already an inner join factor, so the fact table must not
   // also be wrapped in a semi join on the same keys.
   EXPECT_TRUE(has_join_with_leading_scan(plan, "inner", "planner_keyset_fact")) << plan;
+
+  // The reduced dimensions also need scheduled build results, not bare joins.
+  rapidjson::Document dag;
+  dag.Parse(rel_alg_plan(query).c_str());
+  ASSERT_FALSE(dag.HasParseError());
+  ASSERT_TRUE(dag.HasMember("rels") && dag["rels"].IsArray());
+  const auto nodes = dag["rels"].GetArray();
+  size_t materialized_builds = 0;
+  for (const auto& node : nodes) {
+    if (!node.HasMember("joinType") ||
+        std::string(node["joinType"].GetString()) != "inner") {
+      continue;
+    }
+    ASSERT_TRUE(node.HasMember("inputs") && node["inputs"].IsArray());
+    ASSERT_EQ(2u, node["inputs"].Size());
+    const auto build_id = std::stoul(node["inputs"][1].GetString());
+    ASSERT_LT(build_id, nodes.Size());
+    const auto& build = nodes[static_cast<rapidjson::SizeType>(build_id)];
+    EXPECT_FALSE(build.HasMember("joinType")) << plan;
+    materialized_builds += std::string(build["relOp"].GetString()) == "LogicalAggregate";
+  }
+  EXPECT_GE(materialized_builds, size_t{4}) << plan;
 }
 
 TEST_F(PlannerRuleCoverage, DistinctWindowKeepsCrossJoinMultiplicity) {
@@ -1061,6 +1083,37 @@ TEST_F(PlannerRuleCoverage, KeyPreservingAggregateTracksCompositeKeys) {
       GROUP BY c.c_custkey, c.c_name
   )sql");
   expect_plan_order(plan, "LogicalJoin(", "LogicalAggregate(");
+}
+
+TEST_F(PlannerRuleCoverage, KeyPreservingAggregateDoesNotJoinFoldedValues) {
+  for (const auto* predicate :
+       {"c.c_custkey IS NULL", "c.c_custkey BETWEEN 5 AND 3", "o.o_orderkey IS NULL"}) {
+    SCOPED_TRACE(predicate);
+    const auto plan = rel_alg_plan(
+        std::string("SELECT c.c_custkey, c.c_name, SUM(o.o_orderkey) "
+                    "FROM planner_customer_pk c JOIN planner_orders_not_null o "
+                    "ON c.c_custkey = o.o_custkey WHERE ") +
+        predicate + " GROUP BY c.c_custkey, c.c_name");
+    rapidjson::Document dag;
+    dag.Parse(plan.c_str());
+    ASSERT_FALSE(dag.HasParseError());
+    ASSERT_TRUE(dag.HasMember("rels") && dag["rels"].IsArray());
+    const auto nodes = dag["rels"].GetArray();
+    for (const auto& node : nodes) {
+      if (!node.HasMember("joinType")) {
+        continue;
+      }
+      ASSERT_TRUE(node.HasMember("inputs") && node["inputs"].IsArray());
+      for (const auto& input : node["inputs"].GetArray()) {
+        const auto id = std::stoul(input.GetString());
+        ASSERT_LT(id, nodes.Size());
+        // A folded root or an empty input to an aggregate is fine.
+        EXPECT_STRNE("LogicalValues",
+                     nodes[static_cast<rapidjson::SizeType>(id)]["relOp"].GetString())
+            << plan;
+      }
+    }
+  }
 }
 
 TEST_F(PlannerRuleCoverage, KeyPreservingAggregateRejectsUnsafeShapes) {

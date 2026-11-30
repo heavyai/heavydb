@@ -40,6 +40,7 @@ import org.apache.calcite.rel.core.Project;
 import org.apache.calcite.rel.core.RelFactories;
 import org.apache.calcite.rel.core.TableScan;
 import org.apache.calcite.rel.core.Values;
+import org.apache.calcite.rel.logical.LogicalAggregate;
 import org.apache.calcite.rel.logical.LogicalJoin;
 import org.apache.calcite.rel.logical.LogicalProject;
 import org.apache.calcite.rel.metadata.RelMetadataQuery;
@@ -53,6 +54,7 @@ import org.apache.calcite.rex.RexShuttle;
 import org.apache.calcite.rex.RexUtil;
 import org.apache.calcite.schema.Table;
 import org.apache.calcite.sql.SqlKind;
+import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.calcite.tools.RelBuilderFactory;
 import org.apache.calcite.util.ImmutableBitSet;
 import org.apache.calcite.util.mapping.Mappings;
@@ -66,6 +68,7 @@ import java.util.BitSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Queue;
@@ -177,6 +180,7 @@ public class HeavyDBJoinTreeKeysetReductionRule extends RelOptRule {
               originFactors);
     }
 
+    Integer drivingReduction = null;
     while (!workQueue.isEmpty()) {
       final int sourceFactor = workQueue.remove();
       for (KeysetEdge edge : keysetEdges) {
@@ -203,15 +207,30 @@ public class HeavyDBJoinTreeKeysetReductionRule extends RelOptRule {
                 !isMaterializableReduction(mq, targetBase)) {
           continue;
         }
-        final RelNode reducedTarget =
+        final RelNode semiJoin =
                 createReducedTarget(rexBuilder,
                         targetBase,
                         edge.targetKey,
                         keysetSource.rel,
                         keysetSource.key);
         if (!localSeedFactors.contains(sourceFactor) &&
-                !isMaterializableReduction(mq, reducedTarget)) {
+                !isMaterializableReduction(mq, semiJoin)) {
           continue;
+        }
+        // A reduced factor can also feed the next keyset. Establish its
+        // materialization boundary before publishing it as a source.
+        final RelNode reducedTarget =
+                createJoinReducedUniqueMaterializationBarrier(mq, semiJoin);
+        if (reducedTarget == null) {
+          continue;
+        }
+        if (reducedTarget == semiJoin) {
+          // Without a unique key, grouping would remove duplicate probe rows.
+          // Only the driving input may stay an unmaterialized semi join.
+          if (drivingReduction != null) {
+            continue;
+          }
+          drivingReduction = edge.targetFactor;
         }
         final ImmutableBitSet originFactors =
                 keysetSource.originFactors.rebuild().set(edge.targetFactor).build();
@@ -261,7 +280,8 @@ public class HeavyDBJoinTreeKeysetReductionRule extends RelOptRule {
                     rebuildConditions,
                     uniqueColumns,
                     prunedFactors,
-                    localSeedFactors);
+                    localSeedFactors,
+                    drivingReduction);
     final boolean localSeedOrderChange = parentProject != null &&
             !localSeedFactors.isEmpty() && !isIdentityJoinOrder(joinOrder, prunedFactors);
 
@@ -278,11 +298,8 @@ public class HeavyDBJoinTreeKeysetReductionRule extends RelOptRule {
       if (prunedFactors.get(factor)) {
         continue;
       }
-      RelNode newFactor = createFilteredUniqueMaterializationBarrier(
+      final RelNode newFactor = createFilteredUniqueMaterializationBarrier(
               mq, newFactors.get(factor), uniqueColumns.get(factor));
-      if (joinReducedFactors.contains(factor)) {
-        newFactor = createJoinReducedUniqueMaterializationBarrier(mq, newFactor);
-      }
       newFactors.set(factor, newFactor);
     }
     final JoinPlan plan =
@@ -705,20 +722,18 @@ public class HeavyDBJoinTreeKeysetReductionRule extends RelOptRule {
 
   private static RelNode createJoinReducedUniqueMaterializationBarrier(
           RelMetadataQuery mq, RelNode rel) {
-    if (!containsFilter(unwrap(rel)) || !containsJoinLikeNode(unwrap(rel)) ||
-            rowCount(mq, rel) < MIN_LOCAL_FILTERED_REDUCE_ROWS) {
-      return rel;
-    }
     if (!areColumnsUnique(mq,
                 rel,
                 ImmutableBitSet.range(0, rel.getRowType().getFieldCount()))) {
       return rel;
     }
-    final org.apache.calcite.tools.RelBuilder relBuilder =
-            RelFactories.LOGICAL_BUILDER.create(rel.getCluster(), null);
-    relBuilder.push(rel);
-    relBuilder.aggregate(relBuilder.groupKey(relBuilder.fields()));
-    return relBuilder.build();
+    if (!isMaterializableReduction(mq, rel) ||
+            rel.getRowType().getFieldList().stream().anyMatch(
+                    field -> !SqlTypeName.INT_TYPES.contains(field.getType().getSqlTypeName()))) {
+      return null;
+    }
+    return LogicalAggregate.create(rel, ImmutableList.of(),
+            ImmutableBitSet.range(rel.getRowType().getFieldCount()), null, ImmutableList.of());
   }
 
   private static boolean isWorthReducing(RelMetadataQuery mq,
@@ -789,14 +804,18 @@ public class HeavyDBJoinTreeKeysetReductionRule extends RelOptRule {
   private static List<KeysetEdge> getKeysetEdges(
           FlattenedJoin flattened, List<JoinCondition> conditions) {
     final EqualityClasses equalityClasses = new EqualityClasses();
+    // Prefer an explicit equality for the one unmaterialized driving
+    // reduction: a transitive edge cannot justify removing its seed join.
+    final Set<KeysetEdge> edges = new LinkedHashSet<>();
     for (JoinCondition condition : conditions) {
       final EqualityPair pair = equalityPairFromCondition(flattened, condition);
       if (pair != null) {
+        edges.add(new KeysetEdge(pair.left.factor, pair.right.factor, pair.left.key, pair.right.key));
+        edges.add(new KeysetEdge(pair.right.factor, pair.left.factor, pair.right.key, pair.left.key));
         equalityClasses.union(pair.left, pair.right);
       }
     }
 
-    final List<KeysetEdge> edges = new ArrayList<KeysetEdge>();
     for (Set<ColumnKey> columns : equalityClasses.groups()) {
       for (ColumnKey source : columns) {
         for (ColumnKey target : columns) {
@@ -807,7 +826,7 @@ public class HeavyDBJoinTreeKeysetReductionRule extends RelOptRule {
         }
       }
     }
-    return edges;
+    return new ArrayList<>(edges);
   }
 
   private static RelNode createReducedTarget(RexBuilder rexBuilder,
@@ -973,7 +992,8 @@ public class HeavyDBJoinTreeKeysetReductionRule extends RelOptRule {
           List<JoinCondition> conditions,
           Map<Integer, Set<Integer>> uniqueColumns,
           ImmutableBitSet prunedFactors,
-          Set<Integer> localSeedFactors) {
+          Set<Integer> localSeedFactors,
+          Integer drivingReduction) {
     final List<Integer> order = new ArrayList<Integer>();
     final BitSet remaining = new BitSet(flattened.factors.size());
     remaining.set(0, flattened.factors.size());
@@ -985,6 +1005,10 @@ public class HeavyDBJoinTreeKeysetReductionRule extends RelOptRule {
     for (int factor = remaining.nextSetBit(0);
             factor >= 0;
             factor = remaining.nextSetBit(factor + 1)) {
+      if (drivingReduction != null && factor == drivingReduction) {
+        seed = factor;
+        break;
+      }
       final double rows = rowCount(mq, flattened.factors.get(factor));
       if (seed < 0 || rows > seedRows) {
         seed = factor;

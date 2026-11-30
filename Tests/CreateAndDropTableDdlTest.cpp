@@ -470,6 +470,26 @@ class JoinRewriteRowsTest : public TableConstraintTest {
   }
 };
 
+TEST_F(JoinRewriteRowsTest, DifferentValueDoesNotCreatePeersForSingletonGroups) {
+  sql("CREATE TABLE rw_singleton (b INT, v INT);");
+  sql("INSERT INTO rw_singleton VALUES (4,0), (2,5), (3,4), (6,2), (5,7);");
+  checkResults(
+      "SELECT l.b, COUNT(*) FROM rw_singleton l WHERE EXISTS "
+      "(SELECT 1 FROM rw_singleton r WHERE r.b=l.b AND r.v<>l.v) GROUP BY l.b",
+      ExpectedResult{});
+}
+
+TEST_F(JoinRewriteRowsTest, AntiMembershipCountsOnlyGroupsWithNoPositivePeer) {
+  sql("CREATE TABLE rw_peer (a INT, b INT, v INT);");
+  sql("INSERT INTO rw_peer VALUES (2,3,1), (1,3,5), (6,3,6), (2,6,0), (3,6,0);");
+  checkResults(
+      "SELECT l.b, COUNT(*) FROM rw_peer l "
+      "WHERE EXISTS (SELECT 1 FROM rw_peer r WHERE r.b=l.b AND r.a<>l.a) "
+      "AND NOT EXISTS (SELECT 1 FROM rw_peer r WHERE r.b=l.b AND r.a<>l.a "
+      "AND r.v>0) GROUP BY l.b",
+      {{i(6), i(2)}});
+}
+
 TEST_F(JoinRewriteRowsTest, LeftJoinHavingPreservesMixedGroups) {
   sql("CREATE TABLE rw_left (id INT, k INT);");
   sql("INSERT INTO rw_left VALUES (1, 1), (2, 1), (3, 2);");
@@ -861,6 +881,17 @@ TEST_F(KeyRewriteExecutionTest, KeyPreservingAggregateRequiresUniqueDimension) {
       {{i(1), i(10), i(18)}, {i(2), i(20), i(13)}});
 }
 
+TEST_F(KeyRewriteExecutionTest, ContradictoryDimensionFilterProducesNoGroups) {
+  for (const std::string predicate : {"d.k IS NULL", "d.k BETWEEN 5 AND 3"}) {
+    SCOPED_TRACE(predicate);
+    checkResults(
+        "SELECT d.k, d.x, SUM(f.amt) FROM kr_dim1 d JOIN kr_fact f "
+        "ON f.f1=d.k WHERE " +
+            predicate + " GROUP BY d.k, d.x",
+        ExpectedResult{});
+  }
+}
+
 TEST_F(KeyRewriteExecutionTest, AggregateJoinReductionKeepsScalarSubqueryResults) {
   checkResults(
       "SELECT SUM(l.q) FROM kr_items l, kr_parts p WHERE p.pk = l.pk AND p.brand = 'B1' "
@@ -919,6 +950,53 @@ TEST_F(KeyRewriteExecutionTest, NotInToAntiJoinKeepsNullFreeRows) {
   checkResults(
       "SELECT a FROM kr_a WHERE a = 1 OR a NOT IN (SELECT b2 FROM kr_b) ORDER BY a",
       {{i(1)}, {i(4)}, {i(5)}});
+}
+
+TEST_F(JoinRewriteRowsTest, TrustedKeysetStarKeepsMatchingFactRows) {
+  sql("CREATE TABLE rw_fact (f1 INT, f2 INT, f3 INT, f4 INT, f5 INT, amount INT);");
+  sql("INSERT INTO rw_fact VALUES (1,1,1,1,1,5), (2,2,2,2,2,7), (1,2,1,2,1,11);");
+  for (int i = 1; i <= 5; ++i) {
+    const auto table = "rw_dimension" + std::to_string(i);
+    sql("CREATE TABLE " + table + " (k INT NOT NULL, x INT, PRIMARY KEY (k));");
+    sql("INSERT INTO " + table + " VALUES (1,20), (2,5);");
+  }
+  checkResults(
+      "SELECT COUNT(*), SUM(f.amount) FROM rw_fact f, rw_dimension1 d1, "
+      "rw_dimension2 d2, rw_dimension3 d3, rw_dimension4 d4, rw_dimension5 d5 "
+      "WHERE f.f1=d1.k AND f.f2=d2.k AND f.f3=d3.k AND f.f4=d4.k "
+      "AND f.f5=d5.k AND d1.x > 10",
+      {{i(2), i(16)}});
+}
+
+TEST_F(JoinRewriteRowsTest, KeysetDrivingInputKeepsDuplicateRows) {
+  sql("CREATE TABLE rw_seed (k INT NOT NULL, x INT, PRIMARY KEY (k));");
+  sql("INSERT INTO rw_seed VALUES (1,20), (2,5);");
+  for (int i = 1; i <= 5; ++i) {
+    const auto table = "rw_bag" + std::to_string(i);
+    sql("CREATE TABLE " + table + " (k INT NOT NULL, x INT);");
+    sql("INSERT INTO " + table + " VALUES (1,1), (2,5);");
+    sql("INSERT INTO " + table + " VALUES (1,1);");
+  }
+  // Each of the five non-unique inputs contributes two matching rows.
+  checkResults(
+      "SELECT COUNT(*) FROM rw_seed s, rw_bag1 a, rw_bag2 b, rw_bag3 c, "
+      "rw_bag4 d, rw_bag5 e WHERE s.k=a.k AND a.k=b.k AND b.k=c.k "
+      "AND c.k=d.k AND d.k=e.k AND s.x>10",
+      {{i(32)}});
+}
+
+TEST_F(JoinRewriteRowsTest, TrustedKeysetChainKeepsBothEndpoints) {
+  for (int i = 1; i <= 6; ++i) {
+    const auto table = "rw_link" + std::to_string(i);
+    sql("CREATE TABLE " + table + " (a INT NOT NULL, b INT, PRIMARY KEY (a));");
+    sql("INSERT INTO " + table + " VALUES (" + std::to_string(i) + "," +
+        std::to_string(i - 1) + ");");
+  }
+  checkResults(
+      "SELECT t1.a, t6.a FROM rw_link1 t1, rw_link2 t2, rw_link3 t3, "
+      "rw_link4 t4, rw_link5 t5, rw_link6 t6 WHERE t1.a=1 AND t2.b=t1.a "
+      "AND t3.b=t2.a AND t4.b=t3.a AND t5.b=t4.a AND t6.b=t5.a",
+      {{i(1), i(6)}});
 }
 
 TEST_F(KeyRewriteExecutionTest, SingleCountDistinctKeepsCounts) {

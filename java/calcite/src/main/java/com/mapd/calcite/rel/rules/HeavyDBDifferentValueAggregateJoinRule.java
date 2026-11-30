@@ -124,6 +124,17 @@ public class HeavyDBDifferentValueAggregateJoinRule extends RelOptRule {
       return;
     }
 
+    if (join.joinType == JoinRelType.INNER && outerRel instanceof TableScan &&
+            SqlTypeName.INT_TYPES.contains(outerRel.getRowType().getFieldList()
+                            .get(outerKeyBinding.keyIndex).getType().getSqlTypeName()) &&
+            RelOptUtil.conjunctions(join.condition).size() == 2 &&
+            (!(join.original instanceof MultiJoin) ||
+                    isTrivialPredicate(((MultiJoin) join.original).getPostJoinFilter()))) {
+      call.transformTo(joinOuterToStats(
+              call.builder(), join, aggregateShape, outerKeyBinding));
+      return;
+    }
+
     final RelNode reducedRight =
             createReducedDifferentValueRelation(
                     call.builder(), outerRel, aggregateShape, outerKeyBinding);
@@ -966,6 +977,32 @@ public class HeavyDBDifferentValueAggregateJoinRule extends RelOptRule {
     return left.index == right.index &&
             left.scan.getTable().getQualifiedName().equals(
                     right.scan.getTable().getQualifiedName());
+  }
+
+  private static RelNode joinOuterToStats(RelBuilder builder,
+          JoinShape join,
+          DifferentValueAggregate shape,
+          OuterKeyBinding binding) {
+    // The two equalities bind the entire pair. Probe one stats row per key
+    // directly, preserving duplicates of the outer row without a join-back.
+    final RelNode stats = createStatsAggregate(builder, cloneRel(shape.differentRel),
+            shape.differentKeyIndex, shape.differentValueIndex);
+    builder.push(join.left).push(stats);
+    final RexNode key = builder.field(2, 0, binding.keyIndex);
+    final RexNode value = builder.field(2, 0, binding.valueIndex);
+    builder.join(JoinRelType.INNER,
+            builder.equals(key, builder.field(2, 1, 0)),
+            builder.or(builder.notEquals(value, builder.field(2, 1, 1)),
+                    builder.notEquals(value, builder.field(2, 1, 2))));
+    final List<RexNode> outputs = new ArrayList<>(
+            builder.fields(ImmutableBitSet.range(join.left.getRowType().getFieldCount())));
+    final RelDataType rightType = shape.aggregate.getRowType();
+    final RexBuilder rex = builder.getRexBuilder();
+    outputs.add(ensureExactType(rex, rightType.getFieldList().get(0).getType(), key));
+    outputs.add(ensureExactType(rex, rightType.getFieldList().get(1).getType(), value));
+    outputs.add(ensureExactType(rex,
+            rightType.getFieldList().get(2).getType(), builder.literal(true)));
+    return builder.project(outputs, join.original.getRowType().getFieldNames()).build();
   }
 
   private static RelNode createReducedDifferentValueRelation(RelBuilder relBuilder,
