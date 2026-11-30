@@ -1492,7 +1492,12 @@ std::unique_ptr<const RexAgg> parse_aggregate_expr(const rapidjson::Value& expr)
   }
   const auto agg = to_agg_kind(agg_str);
   const auto distinct = json_bool(field(expr, "distinct"));
-  const auto agg_ti = parse_type(field(expr, "type"));
+  auto agg_ti = parse_type(field(expr, "type"));
+  // The DAG keys both result sets and their chunk statistics. COUNT's
+  // native result slot need not have the width reported by Calcite.
+  if (shared::is_any<kCOUNT, kCOUNT_IF>(agg)) {
+    agg_ti = distinct ? SQLTypeInfo(kBIGINT, true) : get_agg_type(agg, nullptr);
+  }
   const auto operands = indices_from_json_array(field(expr, "operands"));
   bool const allow_multiple_args =
       shared::is_any<kAPPROX_COUNT_DISTINCT, kAPPROX_QUANTILE, kSUM_IF>(agg);
