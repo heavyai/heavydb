@@ -11,6 +11,7 @@
 #include <gtest/gtest.h>
 
 #include "DBHandlerTestHelpers.h"
+#include "QueryEngine/RelAlgOptimizer.h"
 #include "Shared/SysDefinitions.h"
 #include "Shared/scope.h"
 #include "TestHelpers.h"
@@ -18,6 +19,184 @@
 #ifndef BASE_PATH
 #define BASE_PATH "./tmp"
 #endif
+
+class JoinNormalizationTest : public DBHandlerTestFixture {
+ public:
+  void SetUp() override {
+    DBHandlerTestFixture::SetUp();
+    saved_native_ = g_enable_experimental_query_rewrites;
+    saved_planner_ = system_parameters_.enable_experimental_query_rewrites;
+    setRewrites(false);
+    dropTables();
+    sql("create table join_norm_fact (id integer, x integer, y integer, g text);");
+    sql("create table join_norm_dim (id integer, z integer, h text);");
+    sql("insert into join_norm_fact values (1, 10, 1, 'p');");
+    sql("insert into join_norm_fact values (2, 20, 2, 'q');");
+    sql("insert into join_norm_fact values (3, 30, 3, 'p');");
+    sql("insert into join_norm_fact values (4, 40, 0, 'q');");
+    sql("insert into join_norm_fact values (5, 50, 5, 'r');");
+    sql("insert into join_norm_dim values (1, 100, 'u');");
+    sql("insert into join_norm_dim values (2, 200, 'v');");
+    sql("insert into join_norm_dim values (3, 300, 'u');");
+    sql("insert into join_norm_dim values (3, 301, 'v');");
+    sql("insert into join_norm_dim values (5, 500, 'w');");
+  }
+
+  void TearDown() override {
+    g_enable_experimental_query_rewrites = saved_native_;
+    system_parameters_.enable_experimental_query_rewrites = saved_planner_;
+    dropTables();
+    DBHandlerTestFixture::TearDown();
+  }
+
+  std::string explainPlan(const std::string& query) {
+    TQueryResult result;
+    sql(result, "EXPLAIN PLAN " + query);
+    return result.row_set.columns.at(0).data.str_col.at(0);
+  }
+
+  void setRewrites(bool enabled) {
+    g_enable_experimental_query_rewrites = enabled;
+    system_parameters_.enable_experimental_query_rewrites = enabled;
+  }
+
+ private:
+  bool saved_native_;
+  bool saved_planner_;
+  void dropTables() {
+    sql("drop table if exists join_norm_fact;");
+    sql("drop table if exists join_norm_dim;");
+  }
+};
+
+TEST_F(JoinNormalizationTest, FilteredDerivedTableIsFlattenedIntoJoin) {
+  for (const bool rewrites : {false, true}) {
+    SCOPED_TRACE(rewrites);
+    setRewrites(rewrites);
+    const auto plan = explainPlan(
+        "SELECT d.z, SUM(f.x) FROM (SELECT id, x FROM join_norm_fact WHERE y > 1) f "
+        "JOIN join_norm_dim d ON f.id = d.id GROUP BY d.z;");
+    EXPECT_NE(plan.find("RelLeftDeepInnerJoin"), std::string::npos) << plan;
+    // Only the optimized plan folds the derived table into the join.
+    EXPECT_NE(plan.find("RexOperator(GT"), std::string::npos) << plan;
+    size_t compounds = 0;
+    for (size_t pos = plan.find("RelCompound"); pos != std::string::npos;
+         pos = plan.find("RelCompound", pos + 1)) {
+      ++compounds;
+    }
+    EXPECT_EQ(compounds, rewrites ? size_t(1) : size_t(2)) << plan;
+  }
+}
+
+TEST_F(JoinNormalizationTest, AggregateOverFilteredDerivedTables) {
+  for (const bool rewrites : {false, true}) {
+    SCOPED_TRACE(rewrites);
+    setRewrites(rewrites);
+    sqlAndCompareResult(
+        "SELECT d.z, SUM(f.x) FROM (SELECT id, x FROM join_norm_fact WHERE y > 1) f "
+        "JOIN join_norm_dim d ON f.id = d.id GROUP BY d.z ORDER BY 1;",
+        {{i(200), i(20)}, {i(300), i(30)}, {i(301), i(30)}, {i(500), i(50)}});
+    sqlAndCompareResult(
+        "SELECT f.g, COUNT(*) FROM (SELECT id, g FROM join_norm_fact WHERE y > 1) f "
+        "JOIN join_norm_dim d ON f.id = d.id GROUP BY f.g ORDER BY 1;",
+        {{"p", i(2)}, {"q", i(1)}, {"r", i(1)}});
+    sqlAndCompareResult(
+        "SELECT f.g, SUM(d.z) FROM join_norm_fact f "
+        "JOIN (SELECT id, z FROM join_norm_dim WHERE z > 100) d ON f.id = d.id "
+        "WHERE f.x < 45 GROUP BY f.g ORDER BY 1;",
+        {{"p", i(601)}, {"q", i(200)}});
+    sqlAndCompareResult(
+        "SELECT f.id, COUNT(d.z), COUNT(*) FROM join_norm_fact f LEFT JOIN "
+        "join_norm_dim d ON f.id = d.id WHERE d.z IS NULL OR f.x >= 30 "
+        "GROUP BY f.id ORDER BY 1;",
+        {{i(3), i(2), i(2)}, {i(4), i(0), i(1)}, {i(5), i(1), i(1)}});
+  }
+}
+
+TEST_F(JoinNormalizationTest, MultipleExistsSubqueries) {
+  for (const bool rewrites : {false, true}) {
+    SCOPED_TRACE(rewrites);
+    setRewrites(rewrites);
+    sqlAndCompareResult(
+        "SELECT f.id FROM join_norm_fact f WHERE "
+        "EXISTS (SELECT 1 FROM join_norm_dim d WHERE d.id = f.id AND d.z > 250) AND "
+        "EXISTS (SELECT 1 FROM join_norm_dim d2 WHERE d2.id = f.id AND d2.z < 400) "
+        "ORDER BY 1;",
+        {{i(3)}});
+    sqlAndCompareResult(
+        "SELECT f.id FROM join_norm_fact f WHERE "
+        "EXISTS (SELECT 1 FROM join_norm_dim d WHERE d.id = f.id AND d.z > 150) AND "
+        "NOT EXISTS (SELECT 1 FROM join_norm_dim d2 WHERE d2.id = f.id AND d2.z > 400) "
+        "ORDER BY 1;",
+        {{i(2)}, {i(3)}});
+  }
+}
+
+TEST_F(JoinNormalizationTest, AggregateReadsBothDerivedInputs) {
+  for (const bool rewrites : {false, true}) {
+    SCOPED_TRACE(rewrites);
+    setRewrites(rewrites);
+    sqlAndCompareResult(
+        "SELECT SUM(f.x), SUM(d.z) FROM "
+        "(SELECT x FROM join_norm_fact WHERE y > 1) f, "
+        "(SELECT z FROM join_norm_dim WHERE z > 300) d;",
+        {{i(200), i(2403)}});
+  }
+}
+
+TEST_F(JoinNormalizationTest, AverageRetainsMixedWidthDerivedColumnOrdinals) {
+  sql("CREATE TABLE norm_avg_l (x INT NOT NULL, w TINYINT, y INT, z SMALLINT);");
+  ScopeGuard drop_l = [&] { sql("DROP TABLE norm_avg_l;"); };
+  sql("CREATE TABLE norm_avg_r (x INT NOT NULL, y INT, xx SMALLINT, s TEXT);");
+  ScopeGuard drop_r = [&] { sql("DROP TABLE norm_avg_r;"); };
+  sql("INSERT INTO norm_avg_l VALUES (7,-8,42,101), (8,-7,43,-78), (7,-7,43,102);");
+  sql("INSERT INTO norm_avg_r VALUES (7,43,7,'foo'), (-9,72,-9,'bars'), "
+      "(5,50,11,'baz');");
+  for (const bool rewrites : {false, true}) {
+    SCOPED_TRACE(rewrites);
+    setRewrites(rewrites);
+    sqlAndCompareResult(
+        "SELECT AVG(r.v1), AVG(s.v2) FROM (SELECT y v1 FROM norm_avg_l WHERE x > 0) r, "
+        "(SELECT xx v2 FROM norm_avg_r WHERE xx > 0) s;",
+        {{128.0 / 3.0, 9.0}});
+  }
+}
+
+TEST_F(JoinNormalizationTest, UnusedColumnsPreserveCardinality) {
+  for (const bool rewrites : {false, true}) {
+    SCOPED_TRACE(rewrites);
+    setRewrites(rewrites);
+    sqlAndCompareResult(
+        "SELECT COUNT(*) FROM (SELECT 1 FROM join_norm_fact f LEFT JOIN join_norm_dim d "
+        "ON f.id = d.id) s;",
+        {{i(6)}});
+    sqlAndCompareResult(
+        "SELECT COUNT(*) FROM join_norm_fact f LEFT JOIN join_norm_dim d ON FALSE "
+        "WHERE f.x > 0;",
+        {{i(5)}});
+    sqlAndCompareResult(
+        "SELECT d.z FROM join_norm_fact f JOIN "
+        "(SELECT d.id, d.z FROM join_norm_dim d LEFT JOIN join_norm_fact f ON d.id = "
+        "f.id) "
+        "d "
+        "ON f.id = d.id ORDER BY 1;",
+        {{i(100)}, {i(200)}, {i(300)}, {i(301)}, {i(500)}});
+  }
+}
+
+TEST_F(JoinNormalizationTest, FilteredComputedJoinKeys) {
+  sql("CREATE TABLE norm_keys AS SELECT CAST(generate_series AS INT) AS k "
+      "FROM TABLE(generate_series(1, 1024));");
+  ScopeGuard cleanup = [&] { sql("DROP TABLE norm_keys;"); };
+  for (const bool rewrites : {false, true}) {
+    SCOPED_TRACE(rewrites);
+    setRewrites(rewrites);
+    sqlAndCompareResult(
+        "SELECT COUNT(*) FROM (SELECT k + 1 key1 FROM norm_keys WHERE k > 0) a "
+        "JOIN (SELECT k - 1 key2 FROM norm_keys WHERE k > 0) b ON a.key1 = b.key2;",
+        {{i(1022)}});
+  }
+}
 
 class ExplainTest : public DBHandlerTestFixture {
  public:

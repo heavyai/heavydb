@@ -2846,6 +2846,36 @@ void append_projected_join_input(
   fields.emplace_back("");
 }
 
+void append_aggregate_join_inputs(
+    const RelAggregate* aggregate,
+    const RelAlgNode* join,
+    std::unordered_map<unsigned, unsigned>& old_to_new_index_map,
+    std::vector<std::unique_ptr<const RexScalar>>& scalar_exprs,
+    std::vector<std::string>& fields) {
+  if (!g_enable_experimental_query_rewrites) {
+    // Aggregate operands are positions in the join's visible output.
+    for (const auto& ref : get_node_output(join)) {
+      scalar_exprs.emplace_back(std::make_unique<RexInput>(ref));
+      fields.emplace_back("");
+    }
+    return;
+  }
+  for (size_t i = 0; i < aggregate->getGroupByCount(); ++i) {
+    append_projected_join_input(
+        join, static_cast<unsigned>(i), old_to_new_index_map, scalar_exprs, fields);
+  }
+  for (const auto& agg_expr : aggregate->getAggExprs()) {
+    for (size_t operand_idx = 0; operand_idx < agg_expr->size(); ++operand_idx) {
+      append_projected_join_input(
+          join,
+          static_cast<unsigned>(agg_expr->getOperand(operand_idx)),
+          old_to_new_index_map,
+          scalar_exprs,
+          fields);
+    }
+  }
+}
+
 void append_filter_condition_inputs(
     const RexInputPtrSet& filter_rex_ins,
     std::vector<std::unique_ptr<const RexScalar>>& scalar_exprs,
@@ -2924,23 +2954,8 @@ void insert_project_node_for_agg_filter_left_join_pattern(
   std::vector<std::string> fields;
   std::unordered_map<unsigned, unsigned> old_to_new_index_map;
 
-  for (size_t i = 0; i < agg_node->getGroupByCount(); ++i) {
-    append_projected_join_input(join_node.get(),
-                                static_cast<unsigned>(i),
-                                old_to_new_index_map,
-                                scalar_exprs,
-                                fields);
-  }
-  for (const auto& agg_expr : agg_node->getAggExprs()) {
-    for (size_t operand_idx = 0; operand_idx < agg_expr->size(); ++operand_idx) {
-      append_projected_join_input(
-          join_node.get(),
-          static_cast<unsigned>(agg_expr->getOperand(operand_idx)),
-          old_to_new_index_map,
-          scalar_exprs,
-          fields);
-    }
-  }
+  append_aggregate_join_inputs(
+      agg_node.get(), join_node.get(), old_to_new_index_map, scalar_exprs, fields);
 
   RexInputPtrCollector filter_rex_collector;
   // Preserve aggregate inputs first, then include any extra inputs needed to evaluate the
@@ -2965,7 +2980,9 @@ void insert_project_node_for_agg_filter_left_join_pattern(
     visitor.visitInput(rex_input);
     rex_input->setIndex(new_index_it->second);
   }
-  remap_aggregate_inputs(agg_node.get(), old_to_new_index_map);
+  if (g_enable_experimental_query_rewrites) {
+    remap_aggregate_inputs(agg_node.get(), old_to_new_index_map);
+  }
   node_list.insert(node_itr, new_project);
 }
 
@@ -3012,23 +3029,8 @@ void handle_agg_over_join(
       auto const input_node_ptr = agg_node->getAndOwnInput(0);
       if (auto join_node =
               std::dynamic_pointer_cast<RelLeftDeepInnerJoin const>(input_node_ptr)) {
-        for (size_t i = 0; i < agg_node->getGroupByCount(); ++i) {
-          append_projected_join_input(join_node.get(),
-                                      static_cast<unsigned>(i),
-                                      old_to_new_index_map,
-                                      scalar_exprs,
-                                      fields);
-        }
-        for (const auto& agg_expr : agg_node->getAggExprs()) {
-          for (size_t operand_idx = 0; operand_idx < agg_expr->size(); ++operand_idx) {
-            append_projected_join_input(
-                join_node.get(),
-                static_cast<unsigned>(agg_expr->getOperand(operand_idx)),
-                old_to_new_index_map,
-                scalar_exprs,
-                fields);
-          }
-        }
+        append_aggregate_join_inputs(
+            agg_node.get(), join_node.get(), old_to_new_index_map, scalar_exprs, fields);
         if (scalar_exprs.empty() && join_node->size() > 0) {
           append_projected_join_input(
               join_node.get(), 0, old_to_new_index_map, scalar_exprs, fields);
@@ -3037,7 +3039,9 @@ void handle_agg_over_join(
           replace_nodes = true;
           new_project = std::make_shared<RelProject>(scalar_exprs, fields, join_node);
           agg_node->replaceInput(join_node, new_project);
-          remap_aggregate_inputs(agg_node.get(), old_to_new_index_map);
+          if (g_enable_experimental_query_rewrites) {
+            remap_aggregate_inputs(agg_node.get(), old_to_new_index_map);
+          }
           node_list.insert(node_itr, new_project);
         }
       }
@@ -4541,6 +4545,7 @@ void RelAlgDagBuilder::optimizeDag(RelAlgDag& rel_alg_dag) {
   CHECK(nodes.back().use_count() == 1);
   handle_agg_filter_left_join(nodes);
   create_left_deep_join(nodes, query_hints);
+  // Bind aggregate operands to their columns before flattening can widen a join input.
   handle_agg_over_join(nodes, query_hints);
   flatten_left_deep_join_simple_project_inputs(nodes, query_hints);
   if (!skip_redundant_project_elimination) {

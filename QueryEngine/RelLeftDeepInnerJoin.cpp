@@ -6,6 +6,7 @@
 #include "RelLeftDeepInnerJoin.h"
 #include "Logger/Logger.h"
 #include "RelAlgDag.h"
+#include "RelAlgOptimizer.h"
 #include "RexVisitor.h"
 
 #include <unordered_map>
@@ -490,6 +491,31 @@ size_t reachable_direct_input_use_count(const RelAlgNode* root,
     }
   }
   return count;
+}
+
+bool supplies_computed_join_key(const RelCompound* compound, const RexScalar* condition) {
+  const auto op = dynamic_cast<const RexOperator*>(condition);
+  if (!op) {
+    return false;
+  }
+  if (op->getOperator() == kAND) {
+    for (size_t i = 0; i < op->size(); ++i) {
+      if (supplies_computed_join_key(compound, op->getOperand(i))) {
+        return true;
+      }
+    }
+  }
+  if ((op->getOperator() != kEQ && op->getOperator() != kBW_EQ) || op->size() != 2) {
+    return false;
+  }
+  for (size_t i = 0; i < 2; ++i) {
+    const auto key = dynamic_cast<const RexInput*>(op->getOperand(i));
+    if (key && key->getSourceNode() == compound &&
+        !dynamic_cast<const RexInput*>(compound->getScalarSource(key->getIndex()))) {
+      return true;
+    }
+  }
+  return false;
 }
 
 bool is_inlineable_scalar_compound(const RelCompound* compound) {
@@ -977,7 +1003,10 @@ flatten_simple_compound_inputs(const std::vector<std::shared_ptr<RelAlgNode>>& n
             input_idx, compound.get(), max_input_scan_rows);
     if (is_inlineable_scalar_compound(compound.get()) &&
         reachable_compound_use_count == size_t(1) &&
-        !blocked_filtered_build_side_compound) {
+        !blocked_filtered_build_side_compound &&
+        // A materialized key is a column. Substituting its expression can make a
+        // hash join impossible when neither side is a column anymore.
+        !supplies_computed_join_key(compound.get(), join->getInnerCondition())) {
       flattened_inputs.push_back(compound->getAndOwnInput(0));
       inlined_compounds.push_back(compound);
       changed = true;
@@ -1218,12 +1247,13 @@ void create_left_deep_join(
   // This is done to ensure all created RelAlgNodes exist in this list for later
   // visitation, such as RelAlgDag::resetQueryExecutionState.
   nodes.insert(nodes.begin(), new_nodes.begin(), new_nodes.end());
-  flatten_left_deep_join_simple_project_inputs_impl(nodes, query_hints);
 }
 
 void flatten_left_deep_join_simple_project_inputs(
     std::vector<std::shared_ptr<RelAlgNode>>& nodes,
     std::unordered_map<const RelAlgNode*,
                        std::unordered_map<unsigned, RegisteredQueryHint>>& query_hints) {
-  flatten_left_deep_join_simple_project_inputs_impl(nodes, query_hints);
+  if (g_enable_experimental_query_rewrites) {
+    flatten_left_deep_join_simple_project_inputs_impl(nodes, query_hints);
+  }
 }

@@ -607,12 +607,24 @@ void redirect_inputs_of(
         src_project == node->getAndOwnInput(0)
             ? std::dynamic_pointer_cast<const RelProject>(node->getAndOwnInput(1))
             : std::dynamic_pointer_cast<const RelProject>(node->getAndOwnInput(0));
-    const auto join_output_map =
-        make_join_output_map_after_project_redirect(join.get(), projects);
     auto usrs_it = du_web.find(join.get());
     CHECK(usrs_it != du_web.end());
+    std::unordered_map<unsigned, unsigned> join_output_map;
     for (auto usr : usrs_it->second) {
       if (const auto aggregate = dynamic_cast<const RelAggregate*>(usr)) {
+        if (!g_enable_experimental_query_rewrites) {
+          // The identity checks above preserve local ordinals. A wider left
+          // input would still move every right-side column in the join output.
+          const auto left = dynamic_cast<const RelProject*>(join->getInput(0));
+          if (left && projects.count(left) && left->size() != left->getInput(0)->size()) {
+            return;
+          }
+          continue;
+        }
+        if (join_output_map.empty()) {
+          join_output_map =
+              make_join_output_map_after_project_redirect(join.get(), projects);
+        }
         if (!aggregate_input_can_be_remapped(aggregate, join_output_map)) {
           return;
         }
@@ -632,10 +644,12 @@ void redirect_inputs_of(
         other_rebinder.visitNode(usr);
       }
     }
-    for (auto usr : usrs_it->second) {
-      if (auto aggregate =
-              const_cast<RelAggregate*>(dynamic_cast<const RelAggregate*>(usr))) {
-        remap_aggregate_input(aggregate, join_output_map);
+    if (!join_output_map.empty()) {
+      for (auto usr : usrs_it->second) {
+        if (auto aggregate =
+                const_cast<RelAggregate*>(dynamic_cast<const RelAggregate*>(usr))) {
+          remap_aggregate_input(aggregate, join_output_map);
+        }
       }
     }
     return;
