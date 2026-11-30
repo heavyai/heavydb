@@ -774,8 +774,14 @@ public class HeavyDBKeyPreservingAggregateRule extends RelOptRule {
     }
     factProjects.add(factRevenue);
     factProjectNames.add("aggregate_value");
-    relBuilder.push(fact.rel)
-            .project(factProjects, factProjectNames)
+    relBuilder.push(fact.rel);
+    if (!(rewrite.sumExpression instanceof RexInputRef)) {
+      // A unique dimension prevents duplicate matches, not missing matches.
+      // Evaluate a computed argument only on rows the original join admits.
+      relBuilder.push(dimension.rel).semiJoin(RelOptUtil.createEquiJoinCondition(
+              fact.rel, factKeys, dimension.rel, dimensionKeys, rexBuilder));
+    }
+    relBuilder.project(factProjects, factProjectNames)
             .aggregate(relBuilder.groupKey(ImmutableBitSet.range(factKeys.size())),
                     relBuilder.sum(false,
                             rewrite.aggregateCall.getName(),

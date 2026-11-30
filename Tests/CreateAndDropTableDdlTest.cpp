@@ -487,6 +487,30 @@ TEST_F(JoinRewriteRowsTest, PayloadGroupingPreservesWindowMultiplicity) {
       {{i(3)}});
 }
 
+TEST_F(JoinRewriteRowsTest, ComputedSumUsesOnlyMatchingFactRows) {
+  sql("CREATE TABLE rw_dim (k INT NOT NULL, x INT NOT NULL, PRIMARY KEY(k));");
+  sql("CREATE TABLE rw_fact (dk INT, a INT NOT NULL, b INT NOT NULL, "
+      "FOREIGN KEY(dk) REFERENCES rw_dim(k));");
+  sql("INSERT INTO rw_dim VALUES (1,10),(2,20);");
+  sql("INSERT INTO rw_fact VALUES (1,12,3),(1,6,2),(NULL,5,0);");
+  const std::string query =
+      "SELECT d.k,d.x,SUM(f.a/f.b) FROM rw_dim d JOIN rw_fact f "
+      "ON f.dk=d.k GROUP BY d.k,d.x";
+  checkResults(query, {{i(1), i(10), i(7)}});
+  sql("INSERT INTO rw_fact VALUES (1,5,0);");
+  const auto old = system_parameters_.enable_experimental_query_rewrites;
+  const auto trust = system_parameters_.trust_unenforced_table_constraints;
+  ScopeGuard restore = [&] {
+    system_parameters_.enable_experimental_query_rewrites = old;
+    system_parameters_.trust_unenforced_table_constraints = trust;
+  };
+  system_parameters_.trust_unenforced_table_constraints = true;
+  for (bool enabled : {false, true}) {
+    system_parameters_.enable_experimental_query_rewrites = enabled;
+    EXPECT_THROW(sql(query), TDBException);
+  }
+}
+
 TEST_F(JoinRewriteRowsTest, DifferentValueDoesNotCreatePeersForSingletonGroups) {
   sql("CREATE TABLE rw_singleton (b INT, v INT);");
   sql("INSERT INTO rw_singleton VALUES (4,0), (2,5), (3,4), (6,2), (5,7);");
