@@ -1545,6 +1545,15 @@ std::vector<llvm::Value*> CodeGenerator::codegenFunctionOperCastArgs(
                             cgen_state_->llInt(log2_bytes(elem_ti.get_logical_size()))});
       }
 
+      auto geo_component_buff = [&](size_t idx) {
+        auto component = orig_arg_lvs[idx];
+        if (const_arr_size.count(component)) {
+          return std::make_pair(component, const_arr_size.at(component));
+        }
+        return codegenArrayBuff(
+            component, posArg(arg), SQLTypes::kINT, /*cast_and_extend=*/false);
+      };
+
       if (is_ext_arg_type_geo(ext_func_arg)) {
         if (arg_ti.get_type() == kPOINT || arg_ti.get_type() == kLINESTRING ||
             arg_ti.get_type() == kMULTIPOINT) {
@@ -1606,10 +1615,7 @@ std::vector<llvm::Value*> CodeGenerator::codegenFunctionOperCastArgs(
             auto output_srid_val = cgen_state_->llInt(arg_ti.get_output_srid());
 
             auto [linestring_sizes, linestring_sizes_size] =
-                codegenArrayBuff(orig_arg_lvs[k + 1],
-                                 posArg(arg),
-                                 SQLTypes::kINT,
-                                 /*cast_and_extend=*/false);
+                geo_component_buff(k + 1);
             CHECK_EQ(k, ij);
             codegenGeoMultiLineStringArgs(ext_func_sig->getName(),
                                           ij + dj,
@@ -1645,11 +1651,7 @@ std::vector<llvm::Value*> CodeGenerator::codegenFunctionOperCastArgs(
             auto input_srid_val = cgen_state_->llInt(arg_ti.get_input_srid());
             auto output_srid_val = cgen_state_->llInt(arg_ti.get_output_srid());
 
-            auto [ring_size_buff, ring_size] =
-                codegenArrayBuff(orig_arg_lvs[k + 1],
-                                 posArg(arg),
-                                 SQLTypes::kINT,
-                                 /*cast_and_extend=*/false);
+            auto [ring_size_buff, ring_size] = geo_component_buff(k + 1);
             CHECK_EQ(k, ij);
             codegenGeoPolygonArgs(ext_func_sig->getName(),
                                   ij + dj,
@@ -1685,17 +1687,8 @@ std::vector<llvm::Value*> CodeGenerator::codegenFunctionOperCastArgs(
             auto input_srid_val = cgen_state_->llInt(arg_ti.get_input_srid());
             auto output_srid_val = cgen_state_->llInt(arg_ti.get_output_srid());
 
-            auto [ring_size_buff, ring_size] =
-                codegenArrayBuff(orig_arg_lvs[k + 1],
-                                 posArg(arg),
-                                 SQLTypes::kINT,
-                                 /*cast_and_extend=*/false);
-
-            auto [poly_bounds_buff, poly_bounds_size] =
-                codegenArrayBuff(orig_arg_lvs[k + 2],
-                                 posArg(arg),
-                                 SQLTypes::kINT,
-                                 /*cast_and_extend=*/false);
+            auto [ring_size_buff, ring_size] = geo_component_buff(k + 1);
+            auto [poly_bounds_buff, poly_bounds_size] = geo_component_buff(k + 2);
             CHECK_EQ(k, ij);
             codegenGeoMultiPolygonArgs(ext_func_sig->getName(),
                                        ij + dj,
