@@ -311,7 +311,10 @@ void redirect_inputs_of(
   }
   if (std::dynamic_pointer_cast<RelSort>(node)) {
     auto const src_project_input = src_project->getInput(0);
+    // Sort creates a work unit for its input. A join supplies the input rows
+    // to that work unit, but not the projection's ordered target list.
     if (dynamic_cast<const RelScan*>(src_project_input) ||
+        dynamic_cast<const RelJoin*>(src_project_input) ||
         dynamic_cast<const RelLogicalValues*>(src_project_input) ||
         dynamic_cast<const RelLogicalUnion*>(src_project_input)) {
       return;

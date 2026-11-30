@@ -806,6 +806,10 @@ inline void check_sort_node_source_constraint(const RelSort* sort) {
   if (dynamic_cast<const RelSort*>(source)) {
     throw std::runtime_error("Sort node not supported as input to another sort");
   }
+  if (dynamic_cast<const RelJoin*>(source) ||
+      dynamic_cast<const RelLeftDeepInnerJoin*>(source)) {
+    throw std::runtime_error("Sort over a join requires an executable projection");
+  }
 }
 
 class RexUsedInputsVisitor : public RexVisitor<std::unordered_set<const RexInput*>> {
@@ -1623,6 +1627,7 @@ void RelAlgExecutor::executeRelAlgStep(const RaExecutionSequence& seq,
   auto target_node = body;
   auto query_plan_dag_hash = body->getQueryPlanDagHash();
   if (auto sort_body = dynamic_cast<const RelSort*>(body)) {
+    check_sort_node_source_constraint(sort_body);
     target_node = sort_body->getInput(0);
     query_plan_dag_hash = QueryPlanDagExtractor::applyLimitClauseToCacheKey(
         target_node->getQueryPlanDagHash(), SortInfo::createFromSortNode(sort_body));

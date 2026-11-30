@@ -6430,6 +6430,41 @@ class JoinShapeExecutionTest : public TableConstraintTest {
   bool previous_rewrites_{};
 };
 
+TEST_F(JoinShapeExecutionTest, OrderedCrossProductKeepsWindowResults) {
+  const std::string side =
+      "(SELECT g, LAG(g) OVER (ORDER BY g) AS p FROM jr_baz WHERE g IS NOT NULL)";
+  const std::string query = "SELECT /*+ allow_loop_join */ x.g,x.p,y.g,y.p FROM " + side +
+                            " x, " + side + " y ORDER BY 1,3;";
+  const ExpectedResult expected{{i(1), Null, i(1), Null},
+                                {i(1), Null, i(3), i(1)},
+                                {i(1), Null, i(7), i(3)},
+                                {i(3), i(1), i(1), Null},
+                                {i(3), i(1), i(3), i(1)},
+                                {i(3), i(1), i(7), i(3)},
+                                {i(7), i(3), i(1), Null},
+                                {i(7), i(3), i(3), i(1)},
+                                {i(7), i(3), i(7), i(3)}};
+  expectSameResultWithAndWithoutRewrites(query, expected);
+}
+
+TEST_F(JoinShapeExecutionTest, OrderedValuesJoinKeepsNamedWindowResults) {
+  const std::string side =
+      "(SELECT i, LAG(i) OVER named_window FROM (VALUES (1), (2), (3)) AS t (i) "
+      "WINDOW named_window AS (ORDER BY i))";
+  const std::string query =
+      "SELECT * FROM " + side + " t1, " + side + " t2 ORDER BY 1,2,3,4;";
+  const ExpectedResult expected{{i(1), Null, i(1), Null},
+                                {i(1), Null, i(2), i(1)},
+                                {i(1), Null, i(3), i(2)},
+                                {i(2), i(1), i(1), Null},
+                                {i(2), i(1), i(2), i(1)},
+                                {i(2), i(1), i(3), i(2)},
+                                {i(3), i(2), i(1), Null},
+                                {i(3), i(2), i(2), i(1)},
+                                {i(3), i(2), i(3), i(2)}};
+  expectSameResultWithAndWithoutRewrites(query, expected);
+}
+
 TEST_F(JoinShapeExecutionTest, InnerJoinKeepsOrAcrossInputs) {
   const std::string query =
       "SELECT b, e FROM jr_foo JOIN jr_bar ON a = d AND (b > 10 OR e > 200) ORDER BY "
