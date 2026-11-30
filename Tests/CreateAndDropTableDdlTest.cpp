@@ -580,6 +580,30 @@ class JoinRewriteRowsTest : public TableConstraintTest {
   }
 };
 
+TEST_F(JoinRewriteRowsTest, MembershipReadsColumnarSubqueryKeys) {
+  const bool saved_layout = g_enable_columnar_output;
+  ScopeGuard restore = [&] { g_enable_columnar_output = saved_layout; };
+  sql("CREATE TABLE col_probe (id INT NOT NULL, k INT, s TEXT ENCODING DICT(32));");
+  sql("CREATE TABLE col_keys (k INT, s TEXT ENCODING DICT(32));");
+  sql("INSERT INTO col_probe VALUES (1,1,'z'),(2,2,'b'),(3,3,'a'),(4,NULL,NULL);");
+  sql("INSERT INTO col_keys VALUES (2,'b'),(4,'a');");
+  for (const bool global_layout : {false, true}) {
+    SCOPED_TRACE(global_layout);
+    g_enable_columnar_output = global_layout;
+    const std::string select =
+        global_layout ? "SELECT " : "SELECT /*+ columnar_output */ ";
+    checkResults("SELECT id FROM col_probe WHERE k NOT IN (" + select +
+                     "k FROM col_keys) ORDER BY 1",
+                 {{i(1)}, {i(3)}});
+    checkResults("SELECT id FROM col_probe WHERE s NOT IN (" + select +
+                     "s FROM col_keys) ORDER BY 1",
+                 {{i(1)}});
+  }
+  sql("INSERT INTO col_keys VALUES (NULL,NULL);");
+  checkResults("SELECT id FROM col_probe WHERE k NOT IN (SELECT k FROM col_keys)",
+               ExpectedResult{});
+}
+
 TEST_F(JoinRewriteRowsTest, PayloadGroupingPreservesWindowMultiplicity) {
   sql("CREATE TABLE rw_payload (k INT, a INT NOT NULL, b INT NOT NULL);");
   sql("INSERT INTO rw_payload VALUES (1,12,3), (1,6,2), (1,6,2), (NULL,5,0);");

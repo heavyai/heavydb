@@ -231,10 +231,28 @@ OneIntegerColumnRow ResultSet::getOneColRow(const size_t global_entry_idx) const
   }
   const auto buff = storage->buff_;
   CHECK(buff);
-  CHECK(!query_mem_desc_.didOutputColumnar());
-  const auto keys_ptr = row_ptr_rowwise(buff, query_mem_desc_, local_entry_idx);
+  const auto& storage_query_mem_desc = storage->query_mem_desc_;
+  if (storage_query_mem_desc.didOutputColumnar()) {
+    const auto col_ptr = get_cols_ptr(buff, storage_query_mem_desc);
+    const auto tv = getTargetValueFromBufferColwise(col_ptr,
+                                                    buff,
+                                                    storage_query_mem_desc,
+                                                    local_entry_idx,
+                                                    global_entry_idx,
+                                                    targets_.front(),
+                                                    0,
+                                                    0,
+                                                    false,
+                                                    false);
+    const auto scalar_tv = boost::get<ScalarTargetValue>(&tv);
+    CHECK(scalar_tv);
+    const auto ival_ptr = boost::get<int64_t>(scalar_tv);
+    CHECK(ival_ptr);
+    return {*ival_ptr, true};
+  }
+  const auto keys_ptr = row_ptr_rowwise(buff, storage_query_mem_desc, local_entry_idx);
   const auto key_bytes_with_padding =
-      align_to_int64(get_key_bytes_rowwise(query_mem_desc_));
+      align_to_int64(get_key_bytes_rowwise(storage_query_mem_desc));
   const auto rowwise_target_ptr = keys_ptr + key_bytes_with_padding;
   const auto tv = getTargetValueFromBufferRowwise(rowwise_target_ptr,
                                                   keys_ptr,
