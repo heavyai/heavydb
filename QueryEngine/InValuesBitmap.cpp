@@ -199,8 +199,15 @@ llvm::Value* InValuesBitmap::codegen(llvm::Value* needle, Executor* executor) co
     // Dictionary null group keys can be encoded as the first id outside the persisted
     // dictionary domain. Transient dictionary ids are negative below INVALID_STR_ID and
     // remain valid probe values.
-    auto* const is_past_generation = cgen_state->ir_builder_.CreateICmpSGE(
-        needle_i64, cgen_state->llInt(*dict_entry_count_));
+    CodeGenerator code_generator(executor);
+    auto generation =
+        CodegenUtil::hoistLiteral(&code_generator,
+                                  co_,
+                                  make_datum<int64_t>(*dict_entry_count_),
+                                  kBIGINT,
+                                  executor->getAvailableDevicesToProcessQuery());
+    auto* const is_past_generation =
+        cgen_state->ir_builder_.CreateICmpSGE(needle_i64, generation.begin()->second);
     bit_is_set = cgen_state->ir_builder_.CreateSelect(
         is_past_generation, cgen_state->llInt(null_bool_val), bit_is_set);
   }
