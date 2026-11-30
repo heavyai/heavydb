@@ -14,7 +14,9 @@
 #include <boost/algorithm/string/join.hpp>
 #include <boost/filesystem.hpp>
 #include <chrono>
+#include <cmath>
 #include <future>
+#include <limits>
 #include <set>
 #include <sstream>
 
@@ -835,6 +837,52 @@ class KeyRewriteExecutionTest : public JoinRewriteRowsTest {
   }
 };
 
+TEST_F(KeyRewriteExecutionTest, ScalarExtremaOverAntiJoinKeepsBothRewrites) {
+  const auto saved = system_parameters_.enable_experimental_query_rewrites;
+  ScopeGuard restore = [&] {
+    system_parameters_.enable_experimental_query_rewrites = saved;
+  };
+  sql("INSERT INTO kr_a VALUES (5, 51), (1, 11), (-1, -10), (9, 91);");
+  sql("INSERT INTO kr_b VALUES (-1, -1);");
+  for (bool rewrites : {false, true}) {
+    SCOPED_TRACE(rewrites);
+    system_parameters_.enable_experimental_query_rewrites = rewrites;
+    for (const std::string extrema : {"MAX", "MIN", "MAX"}) {
+      SCOPED_TRACE(extrema);
+      const auto query = "SELECT p.a2 FROM kr_a p INNER JOIN (SELECT " + extrema +
+                         "(s.a) AS k FROM kr_a s WHERE s.a NOT IN "
+                         "(SELECT b2 FROM kr_b)) d ON p.a=d.k ORDER BY p.a2;";
+      TQueryResult result;
+      sql(result, "EXPLAIN CALCITE " + query);
+      const auto& plan = result.row_set.columns.at(0).data.str_col.at(0);
+      ASSERT_EQ(rewrites, plan.find("joinType=[anti]") != std::string::npos) << plan;
+      ASSERT_EQ(rewrites, plan.find("fetch=[1]") != std::string::npos) << plan;
+      sqlAndCompareResult(query,
+                          extrema == "MAX" ? ExpectedResult{{i(5)}, {i(51)}}
+                                           : ExpectedResult{{i(1)}, {i(11)}});
+    }
+  }
+}
+
+TEST_F(KeyRewriteExecutionTest, TwoNotInPredicatesKeepProbeMultiplicity) {
+  sql("INSERT INTO kr_c VALUES (1), (5), (5);");
+  checkResults(
+      "SELECT a FROM kr_a "
+      "WHERE a NOT IN (SELECT b2 FROM kr_b WHERE b2 <> 3) "
+      "AND a NOT IN (SELECT b2 FROM kr_c) ORDER BY a;",
+      {{i(3)}, {i(3)}, {i(4)}});
+}
+
+TEST_F(KeyRewriteExecutionTest, NestedMarkerKeepsTheUnmatchedDomainKeys) {
+  const std::string joined =
+      " FROM kr_dim1 d LEFT JOIN "
+      "(SELECT d2.k, m.marker FROM kr_dim1 d2 "
+      " LEFT JOIN (SELECT b2, MIN(TRUE) AS marker FROM kr_b GROUP BY b2) m "
+      " ON d2.k = m.b2) r ON d.k = r.k WHERE r.marker IS NULL ORDER BY d.k;";
+  checkResults("SELECT d.k" + joined, {{i(1)}, {i(4)}, {i(5)}});
+  checkResults("SELECT d.k, r.k" + joined, {{i(1), i(1)}, {i(4), i(4)}, {i(5), i(5)}});
+}
+
 TEST_F(KeyRewriteExecutionTest, KeyPreservingAggregateKeepsGroupSums) {
   checkResults(
       "SELECT a1.k, a1.x, SUM(amt) FROM kr_fact f JOIN kr_dim1 a1 ON f1=a1.k GROUP BY "
@@ -1066,6 +1114,214 @@ TEST_F(JoinRewriteRowsTest, TrustedKeysetChainKeepsBothEndpoints) {
       {{i(1), i(6)}});
 }
 
+TEST_F(JoinRewriteRowsTest, NotInKeepsUnmatchedFloatingPointKeys) {
+  sql("CREATE TABLE rw_probe (d DOUBLE NOT NULL);");
+  sql("CREATE TABLE rw_build (d DOUBLE NOT NULL);");
+  sql("INSERT INTO rw_probe VALUES (0.5), (1.5), (5000.5);");
+  sql("INSERT INTO rw_build VALUES (0.5), (1.5), (2.5);");
+  const std::string query =
+      "SELECT d FROM rw_probe WHERE d NOT IN (SELECT d FROM rw_build)";
+  checkResults(query, {{double(5000.5)}});
+  sql("INSERT INTO rw_build SELECT CAST(s AS DOUBLE) + 0.5 "
+      "FROM TABLE(generate_series(3, 1999)) AS t(s);");
+  checkResults(query, {{double(5000.5)}});
+  checkResults(
+      "SELECT /*+ g_disable_loop_join */ d FROM rw_probe WHERE d NOT IN "
+      "(SELECT d FROM rw_build)",
+      {{double(5000.5)}});
+}
+
+TEST_F(JoinRewriteRowsTest, NotInLoopEmitsUnmatchedProbeRowsOnce) {
+  sql("CREATE TABLE rw_bool_probe (id INT NOT NULL, k BOOLEAN NOT NULL);");
+  sql("CREATE TABLE rw_bool_build (k BOOLEAN NOT NULL);");
+  sql("INSERT INTO rw_bool_probe VALUES (1, TRUE), (2, FALSE), (3, FALSE);");
+  sql("INSERT INTO rw_bool_build VALUES (TRUE), (TRUE);");
+  checkResults(
+      "SELECT id FROM rw_bool_probe WHERE k NOT IN "
+      "(SELECT DISTINCT k FROM rw_bool_build) ORDER BY id",
+      {{i(2)}, {i(3)}});
+}
+
+TEST_F(JoinRewriteRowsTest, NotInIgnoresOnlyDeletedBuildCandidates) {
+  sql("CREATE TABLE rw_del_probe (k INT NOT NULL);");
+  sql("CREATE TABLE rw_del_build (k INT NOT NULL, marker INT NOT NULL);");
+  sql("INSERT INTO rw_del_probe VALUES (1), (2), (3), (3), (4);");
+  sql("INSERT INTO rw_del_build VALUES (1,0), (1,1), (2,0), (4,1), (4,0);");
+  sql("DELETE FROM rw_del_build WHERE marker = 0;");
+  checkResults(
+      "SELECT k FROM rw_del_probe WHERE k NOT IN (SELECT k FROM rw_del_build) "
+      "ORDER BY k",
+      {{i(2)}, {i(3)}, {i(3)}});
+}
+
+TEST_F(JoinRewriteRowsTest, NotInUsesOrderedFloatingEquality) {
+  sql("CREATE TABLE rw_fp_probe (id INT NOT NULL, k DOUBLE NOT NULL);");
+  sql("CREATE TABLE rw_fp_build (k DOUBLE NOT NULL);");
+  const auto inf = std::numeric_limits<double>::infinity();
+  const auto nan = std::numeric_limits<double>::quiet_NaN();
+  TColumn ids, probes, build;
+  ids.data.int_col = {1, 2, 3, 4, 5, 6};
+  probes.data.real_col = {-0.0, nan, inf, -inf, 1.0, std::nextafter(1.0, inf)};
+  build.data.real_col = {0.0, 0.0, nan, -inf, 1.0};
+  ids.nulls.resize(ids.data.int_col.size(), false);
+  probes.nulls.resize(probes.data.real_col.size(), false);
+  build.nulls.resize(build.data.real_col.size(), false);
+  const auto [handler, session] = getDbHandlerAndSessionId();
+  handler->load_table_binary_columnar(session, "rw_fp_probe", {ids, probes}, {});
+  handler->load_table_binary_columnar(session, "rw_fp_build", {build}, {});
+  checkResults(
+      "SELECT id FROM rw_fp_probe WHERE k NOT IN "
+      "(SELECT k FROM rw_fp_build) ORDER BY id",
+      {{i(2)}, {i(3)}, {i(6)}});
+}
+
+TEST_F(JoinRewriteRowsTest, NotInPreservesTheValidatedFloatingComparisonType) {
+  sql("CREATE TABLE rw_mix_probe (id INT NOT NULL, w BIGINT NOT NULL, d DOUBLE NOT "
+      "NULL);");
+  sql("CREATE TABLE rw_mix_build (w BIGINT NOT NULL, f FLOAT NOT NULL, d DOUBLE NOT "
+      "NULL);");
+  sql("INSERT INTO rw_mix_probe VALUES (1, 9007199254740992, 1.0), "
+      "(2, 9007199254740993, 1.0000000000000002), (3, 9007199254740994, 2.0), "
+      "(4, 4, 9007199254740992.0);");
+  sql("INSERT INTO rw_mix_build VALUES (9007199254740993, 1.0, 9007199254740992.0);");
+  const auto previous = system_parameters_.enable_experimental_query_rewrites;
+  ScopeGuard restore = [&] {
+    system_parameters_.enable_experimental_query_rewrites = previous;
+  };
+  for (const auto& [condition, expected] :
+       std::vector<std::pair<std::string, ExpectedResult>>{
+           {"w NOT IN (SELECT d FROM rw_mix_build)", {{i(3)}, {i(4)}}},
+           {"d NOT IN (SELECT w FROM rw_mix_build)", {{i(1)}, {i(2)}, {i(3)}}},
+           {"d NOT IN (SELECT f FROM rw_mix_build)", {{i(3)}, {i(4)}}}}) {
+    const auto query = "SELECT id FROM rw_mix_probe WHERE " + condition + " ORDER BY id";
+    checkResults(query, expected);
+    system_parameters_.enable_experimental_query_rewrites = true;
+    TQueryResult plan;
+    sql(plan, "EXPLAIN CALCITE " + query);
+    EXPECT_NE(std::string::npos,
+              plan.row_set.columns.at(0).data.str_col.at(0).find("joinType=[anti]"));
+  }
+}
+
+TEST_F(JoinRewriteRowsTest, StackedNotInBindsEachBuildToItsOwnProbeKey) {
+  sql("CREATE TABLE rw_stack_probe (a INT NOT NULL, b INT NOT NULL, payload INT NOT "
+      "NULL);");
+  sql("CREATE TABLE rw_stack_a (k INT NOT NULL);");
+  sql("CREATE TABLE rw_stack_b (k INT NOT NULL);");
+  sql("INSERT INTO rw_stack_probe VALUES (11,101,1), (12,102,2), (13,103,3), "
+      "(13,103,3), (14,104,4);");
+  sql("INSERT INTO rw_stack_a VALUES (11), (19);");
+  sql("INSERT INTO rw_stack_b VALUES (102), (102), (107);");
+  const std::string a = "a NOT IN (SELECT k FROM rw_stack_a)";
+  const std::string b = "b NOT IN (SELECT k FROM rw_stack_b)";
+  const auto previous = system_parameters_.enable_experimental_query_rewrites;
+  ScopeGuard restore = [&] {
+    system_parameters_.enable_experimental_query_rewrites = previous;
+  };
+  for (const auto& [predicate, expected] :
+       std::vector<std::pair<std::string, ExpectedResult>>{
+           {a + " AND " + b, {{i(3)}, {i(3)}, {i(4)}}},
+           {b + " AND " + a, {{i(3)}, {i(3)}, {i(4)}}},
+           {"b NOT IN (SELECT k FROM rw_stack_a) AND a NOT IN (SELECT k FROM rw_stack_b)",
+            {{i(1)}, {i(2)}, {i(3)}, {i(3)}, {i(4)}}}}) {
+    const auto query =
+        "SELECT payload FROM rw_stack_probe WHERE " + predicate + " ORDER BY payload";
+    checkResults(query, expected);
+    system_parameters_.enable_experimental_query_rewrites = true;
+    TQueryResult result;
+    sql(result, "EXPLAIN CALCITE " + query);
+    const auto& plan = result.row_set.columns.at(0).data.str_col.at(0);
+    const auto first = plan.find("joinType=[anti]");
+    ASSERT_NE(first, std::string::npos) << plan;
+    EXPECT_NE(plan.find("joinType=[anti]", first + 1), std::string::npos) << plan;
+  }
+}
+
+TEST_F(JoinRewriteRowsTest, NotInKeepsNullableAndEmptyTruthTable) {
+  sql("CREATE TABLE rw_nullable_probe (k INT);");
+  sql("CREATE TABLE rw_nullable_build (k INT);");
+  sql("INSERT INTO rw_nullable_probe VALUES (NULL), (1), (1), (2);");
+  const std::string query =
+      "SELECT k FROM rw_nullable_probe WHERE k NOT IN "
+      "(SELECT k FROM rw_nullable_build) ORDER BY k NULLS FIRST";
+  checkResults(query, {{Null}, {i(1)}, {i(1)}, {i(2)}});
+  sql("INSERT INTO rw_nullable_build VALUES (2), (2);");
+  checkResults(query, {{i(1)}, {i(1)}});
+  sql("INSERT INTO rw_nullable_build VALUES (NULL), (9), (11);");
+  checkResults(query, ExpectedResult{});
+  checkResults(
+      "SELECT k, k IN (SELECT k FROM rw_nullable_build), "
+      "k NOT IN (SELECT k FROM rw_nullable_build) FROM rw_nullable_probe "
+      "ORDER BY k NULLS FIRST",
+      {{Null, Null, Null}, {i(1), Null, Null}, {i(1), Null, Null}, {i(2), i(1), i(0)}});
+}
+
+TEST_F(JoinRewriteRowsTest, NotInHashesNonNullDatesAndDecimals) {
+  sql("CREATE TABLE rw_typed_probe (id INT NOT NULL, d DATE NOT NULL, "
+      "n DECIMAL(12,2) NOT NULL);");
+  sql("CREATE TABLE rw_typed_build (d DATE NOT NULL, n DECIMAL(12,2) NOT NULL);");
+  sql("INSERT INTO rw_typed_probe VALUES (1,'2024-01-01',1.25), (2,'2024-01-02',2.50), "
+      "(3,'2024-01-02',2.50);");
+  sql("INSERT INTO rw_typed_build VALUES ('2024-01-01',1.25), ('2024-01-01',1.25);");
+  const auto previous = system_parameters_.enable_experimental_query_rewrites;
+  ScopeGuard restore = [&] {
+    system_parameters_.enable_experimental_query_rewrites = previous;
+  };
+  for (const std::string key : {"d", "n"}) {
+    const auto query = "SELECT /*+ g_disable_loop_join */ id FROM rw_typed_probe WHERE " +
+                       key + " NOT IN (SELECT " + key +
+                       " FROM rw_typed_build) ORDER BY id";
+    checkResults(query, {{i(2)}, {i(3)}});
+    system_parameters_.enable_experimental_query_rewrites = true;
+    TQueryResult plan;
+    sql(plan, "EXPLAIN CALCITE " + query);
+    EXPECT_NE(std::string::npos,
+              plan.row_set.columns.at(0).data.str_col.at(0).find("joinType=[anti]"));
+  }
+}
+
+TEST_F(JoinRewriteRowsTest, NotInComparesValuesAcrossStringDictionaries) {
+  sql("CREATE TABLE rw_text_probe (k TEXT NOT NULL ENCODING DICT(32));");
+  sql("CREATE TABLE rw_text_build (k TEXT NOT NULL ENCODING DICT(32));");
+  sql("INSERT INTO rw_text_probe VALUES ('red'), ('blue'), ('blue'), ('green');");
+  sql("INSERT INTO rw_text_build VALUES ('green'), ('red'), ('red');");
+  const std::string query =
+      "SELECT k FROM rw_text_probe WHERE k NOT IN (SELECT k FROM rw_text_build)";
+  checkResults(query, {{"blue"}, {"blue"}});
+  const auto previous = system_parameters_.enable_experimental_query_rewrites;
+  ScopeGuard restore = [&] {
+    system_parameters_.enable_experimental_query_rewrites = previous;
+  };
+  system_parameters_.enable_experimental_query_rewrites = true;
+  TQueryResult plan;
+  sql(plan, "EXPLAIN CALCITE " + query);
+  EXPECT_NE(std::string::npos,
+            plan.row_set.columns.at(0).data.str_col.at(0).find("joinType=[anti]"));
+}
+
+TEST_F(KeyRewriteExecutionTest, NotInKeepsFilteredAndEmptyKeysetSemantics) {
+  checkResults(
+      "SELECT a FROM kr_a WHERE a > 2 AND a NOT IN "
+      "(SELECT b2 FROM kr_c) ORDER BY a",
+      {{i(3)}, {i(3)}, {i(4)}, {i(5)}});
+  checkResults("SELECT COUNT(*) FROM kr_c WHERE b2 NOT IN (SELECT a FROM kr_a)",
+               {{i(0)}});
+  checkResults("SELECT b2 FROM kr_c WHERE b2 NOT IN (SELECT a FROM kr_a)",
+               ExpectedResult{});
+  checkResults(
+      "SELECT a FROM kr_a WHERE a NOT IN (SELECT b2 FROM kr_b "
+      "WHERE b3 BETWEEN 1 AND 4) ORDER BY a",
+      {{i(1)}, {i(4)}, {i(5)}});
+  for (const std::string subquery :
+       {"SELECT DISTINCT b2 FROM kr_b WHERE b3 BETWEEN 2 AND 1",
+        "SELECT b2 FROM kr_b WHERE b3 BETWEEN 2 AND 1",
+        "SELECT DISTINCT b2 FROM kr_b WHERE b3 > 100"}) {
+    SCOPED_TRACE(subquery);
+    checkResults("SELECT a FROM kr_a WHERE a NOT IN (" + subquery + ") ORDER BY a",
+                 {{i(1)}, {i(2)}, {i(3)}, {i(3)}, {i(4)}, {i(5)}});
+  }
+}
+
 TEST_F(KeyRewriteExecutionTest, SingleCountDistinctKeepsCounts) {
   checkResults("SELECT g, COUNT(DISTINCT d) FROM kr_values GROUP BY g ORDER BY g",
                {{i(1), i(2)}, {i(2), i(1)}, {i(3), i(1)}});
@@ -1093,11 +1349,21 @@ TEST_F(TableConstraintTest, ScalarMaxAndMinJoinsReturnTheirOwnExtremum) {
   const std::string min_query =
       "SELECT t.id FROM extrema_items t JOIN (SELECT MIN(v) AS m FROM extrema_values) a "
       "ON a.m = t.x ORDER BY 1";
-  for (const bool rewrites : {false, true}) {
-    system_parameters_.enable_experimental_query_rewrites = rewrites;
-    sqlAndCompareResult(max_query, {{i(1)}, {i(2)}});
-    sqlAndCompareResult(min_query, {{i(5)}});
-  }
+  const auto check_extrema = [&](const ExpectedResult& max_ids,
+                                 const ExpectedResult& min_ids) {
+    for (const bool rewrites : {false, true}) {
+      SCOPED_TRACE(rewrites);
+      system_parameters_.enable_experimental_query_rewrites = rewrites;
+      sqlAndCompareResult(max_query, max_ids);
+      sqlAndCompareResult(min_query, min_ids);
+      sqlAndCompareResult(max_query, max_ids);
+    }
+  };
+  check_extrema({{i(1)}, {i(2)}}, {{i(5)}});
+  sql("TRUNCATE TABLE extrema_values;");
+  check_extrema({}, {});
+  sql("INSERT INTO extrema_values VALUES (NULL), (NULL);");
+  check_extrema({}, {});
 }
 
 class ExtremaRewriteExecutionTest : public JoinRewriteRowsTest {

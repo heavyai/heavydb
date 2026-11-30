@@ -1049,6 +1049,34 @@ TEST_F(PlannerRuleCoverage, JoinFilterSplitDerivesDomainFiltersFromResiduals) {
   expect_plan_order(plan, "OR(AND(=($0, 1), =($", join);
 }
 
+TEST_F(PlannerRuleCoverage, ScalarExtremaJoinOrdersTheBuildInput) {
+  for (const std::string extrema : {"MAX", "MIN"}) {
+    SCOPED_TRACE(extrema);
+    const auto query = "SELECT c.c_custkey FROM planner_customer_pk c JOIN (SELECT " +
+                       extrema +
+                       "(o_orderkey) AS m FROM planner_orders) s ON c.c_custkey = s.m";
+    const auto original = calcite_explain_plan(query, false, false);
+    EXPECT_NE(std::string::npos, original.find(extrema + "(")) << original;
+    const auto plan = calcite_explain_plan(query, true, false);
+    expect_join_type(plan, "inner");
+    EXPECT_EQ(std::string::npos, plan.find(extrema + "(")) << plan;
+    EXPECT_NE(std::string::npos,
+              plan.find(extrema == "MAX" ? "dir0=[DESC-nulls-last], fetch=[1]"
+                                         : "dir0=[ASC], fetch=[1]"))
+        << plan;
+  }
+  for (const auto query :
+       {"SELECT c.c_custkey, s.m FROM planner_customer_pk c LEFT JOIN "
+        "(SELECT MAX(o_orderkey) AS m FROM planner_orders) s ON c.c_custkey = s.m",
+        "SELECT c.c_custkey FROM planner_customer_pk c JOIN "
+        "(SELECT MAX(CAST(o_orderkey AS DOUBLE)) AS m FROM planner_orders) s "
+        "ON CAST(c.c_custkey AS DOUBLE) = s.m"}) {
+    const auto plan = calcite_explain_plan(query, true, false);
+    EXPECT_NE(std::string::npos, plan.find("MAX(")) << plan;
+    EXPECT_EQ(std::string::npos, plan.find("fetch=[1]")) << plan;
+  }
+}
+
 TEST_F(PlannerRuleCoverage, KeyPreservingAggregateRequiresUniqueDimensionKey) {
   const std::string constrained_plan = calcite_explain_plan(R"sql(
       SELECT c.c_custkey, c.c_name, SUM(o.o_orderkey) AS total_orderkey
@@ -1956,18 +1984,21 @@ TEST_F(PlannerRuleCoverage, NotInToAntiJoinRejectsNullableKeys) {
   EXPECT_NE(std::string::npos, plan.find("LogicalAggregate(")) << plan;
 }
 
-TEST_F(PlannerRuleCoverage, NotInToAntiJoinRewritesNonNullKeys) {
-  const std::string plan = calcite_explain_plan(R"sql(
+TEST_F(PlannerRuleCoverage, NotInToAntiJoinRewritesNonNullKeysOnlyWhenEnabled) {
+  for (bool rewrites : {false, true}) {
+    SCOPED_TRACE(rewrites);
+    const std::string plan = calcite_explain_plan(R"sql(
       SELECT c.c_custkey
       FROM planner_customer_pk c
       WHERE c.c_custkey NOT IN (
         SELECT o.o_custkey
         FROM planner_orders_not_null o
       )
-  )sql");
-
-  expect_join_type(plan, "anti");
-  EXPECT_EQ(std::string::npos, plan.find("LogicalFilter(condition=[NOT(IN(")) << plan;
+  )sql",
+                                                  rewrites);
+    EXPECT_EQ(rewrites, plan.find("joinType=[anti]") != std::string::npos) << plan;
+    EXPECT_NE(rewrites, plan.find("NOT(IN(") != std::string::npos) << plan;
+  }
 }
 
 TEST_F(PlannerRuleCoverage, LeftJoinAntiSemiJoinRejectsNonMarkerShapes) {
