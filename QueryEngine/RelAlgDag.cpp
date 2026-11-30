@@ -4514,8 +4514,8 @@ void RelAlgDagBuilder::optimizeDag(RelAlgDag& rel_alg_dag) {
   fold_filters(nodes);
   if (g_enable_experimental_query_rewrites) {
     eliminate_lossless_fk_joins(nodes);
+    inline_geo_join_input_filters(nodes);
   }
-  inline_geo_join_input_filters(nodes);
   std::vector<const RelAlgNode*> filtered_left_deep_joins;
   std::vector<const RelAlgNode*> left_deep_joins;
   for (const auto& node : nodes) {

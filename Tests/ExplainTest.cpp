@@ -15,6 +15,7 @@
 #include "Shared/SysDefinitions.h"
 #include "Shared/scope.h"
 #include "TestHelpers.h"
+#include "ThriftHandler/CommandLineOptions.h"
 
 #ifndef BASE_PATH
 #define BASE_PATH "./tmp"
@@ -60,6 +61,30 @@ class JoinNormalizationTest : public DBHandlerTestFixture {
     system_parameters_.enable_experimental_query_rewrites = enabled;
   }
 
+  void checkFilteredGroupsInSpatialJoin() {
+    sql("CREATE TABLE norm_geo_polys (id INT, poly GEOMETRY(POLYGON, 4326));");
+    ScopeGuard drop_polys = [&] { sql("DROP TABLE norm_geo_polys;"); };
+    sql("CREATE TABLE norm_geo_pts (grp INT, x DOUBLE, y DOUBLE);");
+    ScopeGuard drop_pts = [&] { sql("DROP TABLE norm_geo_pts;"); };
+    sql("INSERT INTO norm_geo_polys VALUES "
+        "(1, 'POLYGON((0 0,10 0,10 10,0 10,0 0))'),"
+        "(2, 'POLYGON((-9 -9,-3 -9,-3 -3,-9 -3,-9 -9))');");
+    sql("INSERT INTO norm_geo_pts VALUES (1,1,1),(1,3,3),(2,-5,-5),(2,-7,-7),"
+        "(3,20,20);");
+    const std::string query =
+        "SELECT p.id, d.grp FROM norm_geo_polys p JOIN "
+        "(SELECT grp, AVG(x) ax, AVG(y) ay FROM norm_geo_pts "
+        " GROUP BY grp HAVING AVG(x) > 0) d "
+        "ON ST_Contains(p.poly, ST_SetSRID(ST_Point(d.ax, d.ay), 4326));";
+    for (const bool rewrites : {false, true}) {
+      SCOPED_TRACE(rewrites);
+      setRewrites(rewrites);
+      const auto plan = explainPlan(query);
+      EXPECT_EQ(plan.find("RelFilter(") == std::string::npos, rewrites) << plan;
+      sqlAndCompareResult(query, {{i(1), i(1)}});
+    }
+  }
+
  private:
   bool saved_native_;
   bool saved_planner_;
@@ -68,6 +93,29 @@ class JoinNormalizationTest : public DBHandlerTestFixture {
     sql("drop table if exists join_norm_dim;");
   }
 };
+
+TEST_F(JoinNormalizationTest, FilteredGroupsInSpatialJoinOnCpu) {
+  const auto old_mode = getExecuteMode();
+  ASSERT_TRUE(setExecuteMode(TExecuteMode::CPU));
+  ScopeGuard restore = [&] { setExecuteMode(old_mode); };
+  checkFilteredGroupsInSpatialJoin();
+}
+
+TEST_F(JoinNormalizationTest, FilteredGroupsInSpatialJoinOnGpu) {
+  const auto old_mode = getExecuteMode();
+  if (!setExecuteMode(TExecuteMode::GPU)) {
+    GTEST_SKIP() << "GPU not available";
+  }
+  ScopeGuard restore =
+      [&, whole = g_allow_cpu_retry, step = g_allow_query_step_cpu_retry] {
+        g_allow_cpu_retry = whole;
+        g_allow_query_step_cpu_retry = step;
+        setExecuteMode(old_mode);
+      };
+  g_allow_cpu_retry = false;
+  g_allow_query_step_cpu_retry = false;
+  checkFilteredGroupsInSpatialJoin();
+}
 
 TEST_F(JoinNormalizationTest, FilteredDerivedTableIsFlattenedIntoJoin) {
   for (const bool rewrites : {false, true}) {
