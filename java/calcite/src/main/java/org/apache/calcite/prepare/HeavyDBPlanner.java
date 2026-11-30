@@ -240,7 +240,7 @@ public class HeavyDBPlanner extends PlannerImpl {
           boolean bigintCount,
           boolean windowFunctions) {
     return optimizeRATree(rootNode, viewOptimizationEnabled, foundView,
-            enableExperimentalQueryRewrites, bigintCount, windowFunctions, true);
+            enableExperimentalQueryRewrites, bigintCount, windowFunctions, true, false);
   }
 
   public RelNode optimizeRATree(RelNode rootNode,
@@ -249,13 +249,16 @@ public class HeavyDBPlanner extends PlannerImpl {
           boolean enableExperimentalQueryRewrites,
           boolean bigintCount,
           boolean windowFunctions,
-          boolean unionEnabled) {
+          boolean unionEnabled,
+          boolean nullDivByZero) {
     HepProgramBuilder firstOptPhaseProgram = HepProgram.builder();
     firstOptPhaseProgram.addRuleInstance(CoreRules.AGGREGATE_MERGE)
             .addRuleInstance(
                     new OuterJoinOptViaNullRejectionRule(RelFactories.LOGICAL_BUILDER));
     if (enableExperimentalQueryRewrites) {
-      firstOptPhaseProgram.addRuleInstance(HeavyDBNotInToAntiJoinRule.INSTANCE);
+      firstOptPhaseProgram.addRuleInstance(nullDivByZero
+              ? HeavyDBNotInToAntiJoinRule.NULL_ON_DIVISION
+              : HeavyDBNotInToAntiJoinRule.INSTANCE);
     }
     firstOptPhaseProgram
             .addRuleInstance(CoreRules.AGGREGATE_UNION_TRANSPOSE)
@@ -288,7 +291,7 @@ public class HeavyDBPlanner extends PlannerImpl {
     firstPlanner.setRoot(rootNode);
     final RelNode firstOptimizedPlanRoot = firstPlanner.findBestExp();
     final RelNode optimizedPlanRoot = enableExperimentalQueryRewrites
-            ? cleanupUnsupportedMultiJoins(firstOptimizedPlanRoot, bigintCount, windowFunctions, unionEnabled)
+            ? cleanupUnsupportedMultiJoins(firstOptimizedPlanRoot, bigintCount, windowFunctions, unionEnabled, nullDivByZero)
             : firstOptimizedPlanRoot;
 
     boolean hasRLSFilter = null != restrictions && !restrictions.isEmpty();
@@ -361,7 +364,8 @@ public class HeavyDBPlanner extends PlannerImpl {
   }
 
   private RelNode cleanupUnsupportedMultiJoins(
-          RelNode rootNode, boolean bigintCount, boolean windowFunctions, boolean unionEnabled) {
+          RelNode rootNode, boolean bigintCount, boolean windowFunctions, boolean unionEnabled,
+          boolean nullDivByZero) {
     final HepProgramBuilder cleanup =
             HepProgram.builder()
                     .addRuleInstance(HeavyDBDifferentValueAggregateJoinRule.INSTANCE)
@@ -421,7 +425,8 @@ public class HeavyDBPlanner extends PlannerImpl {
                     .addRuleInstance(HeavyDBLeftJoinAntiSemiJoinRule.INSTANCE)
                     .addRuleInstance(HeavyDBAggregateJoinReductionRule.INSTANCE)
                     .addRuleInstance(HeavyDBLargeFilteredTableJoinRule.INSTANCE)
-                    .addRuleInstance(HeavyDBNotInToAntiJoinRule.INSTANCE)
+                    .addRuleInstance(nullDivByZero ? HeavyDBNotInToAntiJoinRule.NULL_ON_DIVISION
+                                                   : HeavyDBNotInToAntiJoinRule.INSTANCE)
                     .addRuleInstance(HeavyDBJoinToMultiJoinRule.INSTANCE)
                     .addRuleInstance(HeavyDBFilterMultiJoinMergeRule.INSTANCE)
                     .addRuleInstance(HeavyDBConnectedJoinOptimizeRule.INSTANCE)

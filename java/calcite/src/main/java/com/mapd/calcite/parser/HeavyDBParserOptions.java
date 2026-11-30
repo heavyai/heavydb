@@ -25,6 +25,15 @@ public final class HeavyDBParserOptions {
   private boolean bigintCount;
   private boolean windowFunctions;
   private boolean unionEnabled = true;
+  private boolean nullDivByZero;
+
+  public boolean nullDivByZero() {
+    return nullDivByZero;
+  }
+
+  public void setNullDivByZero(boolean enabled) {
+    nullDivByZero = enabled;
+  }
 
   public boolean isUnionEnabled() {
     return unionEnabled;

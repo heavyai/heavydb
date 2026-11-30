@@ -74,6 +74,7 @@
 bool g_test_drop_column_rollback{false};
 bool g_enable_legacy_raster_import{true};
 extern bool g_enable_string_functions;
+extern bool g_null_div_by_zero;
 extern bool g_enable_fsi;
 
 bool g_enable_legacy_delimited_import{true};
@@ -399,6 +400,9 @@ std::shared_ptr<Analyzer::Expr> OperExpr::normalize(
   SQLTypeInfo new_right_type;
   auto result_type = Analyzer::BinOper::analyze_type_info(
       optype, left_type, right_type, &new_left_type, &new_right_type);
+  if (optype == kDIVIDE && g_null_div_by_zero) {
+    result_type.set_notnull(false);
+  }
   if (result_type.is_timeinterval()) {
     return makeExpr<Analyzer::BinOper>(
         result_type, false, optype, qual, left_expr, right_expr);

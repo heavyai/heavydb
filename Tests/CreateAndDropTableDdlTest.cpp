@@ -511,6 +511,19 @@ TEST_F(JoinRewriteRowsTest, ComputedSumUsesOnlyMatchingFactRows) {
   }
 }
 
+TEST_F(JoinRewriteRowsTest, DivisionCanProduceNullMembershipKeys) {
+  const bool old = g_null_div_by_zero;
+  ScopeGuard restore = [&] { g_null_div_by_zero = old; };
+  g_null_div_by_zero = true;
+  sql("CREATE TABLE rw_div (x INT NOT NULL, y INT NOT NULL);");
+  sql("CREATE TABLE rw_probe (k INT NOT NULL);");
+  sql("INSERT INTO rw_div VALUES (4,2), (1,0);");
+  sql("INSERT INTO rw_probe VALUES (2),(7);");
+  checkResults("SELECT x/y FROM rw_div ORDER BY x", {{Null}, {i(2)}});
+  checkResults("SELECT k FROM rw_probe WHERE k NOT IN (SELECT x/y FROM rw_div)",
+               ExpectedResult{});
+}
+
 TEST_F(JoinRewriteRowsTest, DifferentValueDoesNotCreatePeersForSingletonGroups) {
   sql("CREATE TABLE rw_singleton (b INT, v INT);");
   sql("INSERT INTO rw_singleton VALUES (4,0), (2,5), (3,4), (6,2), (5,7);");

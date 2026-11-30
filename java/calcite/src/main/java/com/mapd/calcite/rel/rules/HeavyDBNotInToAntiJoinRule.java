@@ -51,6 +51,7 @@ import org.apache.calcite.tools.RelBuilderFactory;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 
 /**
  * Rewrites provably null-safe single-column {@code NOT IN} filters to anti joins.
@@ -63,6 +64,9 @@ import java.util.List;
 public class HeavyDBNotInToAntiJoinRule extends RelOptRule {
   public static final HeavyDBNotInToAntiJoinRule INSTANCE =
           new HeavyDBNotInToAntiJoinRule(RelFactories.LOGICAL_BUILDER);
+  public static final HeavyDBNotInToAntiJoinRule NULL_ON_DIVISION =
+          new HeavyDBNotInToAntiJoinRule(RelFactories.LOGICAL_BUILDER, true);
+  private final boolean nullDivByZero;
 
   // Internal operators: key equality is ordered floating equality, not bit equality.
   private static SqlFunction floatingKey(String side) {
@@ -74,9 +78,14 @@ public class HeavyDBNotInToAntiJoinRule extends RelOptRule {
   private static final SqlFunction PROBE_KEY = floatingKey("PROBE");
 
   public HeavyDBNotInToAntiJoinRule(RelBuilderFactory relBuilderFactory) {
+    this(relBuilderFactory, false);
+  }
+
+  private HeavyDBNotInToAntiJoinRule(RelBuilderFactory relBuilderFactory, boolean nullDivByZero) {
     super(operand(Filter.class, any()),
             relBuilderFactory,
             "HeavyDBNotInToAntiJoinRule");
+    this.nullDivByZero = nullDivByZero;
   }
 
   @Override
@@ -123,7 +132,7 @@ public class HeavyDBNotInToAntiJoinRule extends RelOptRule {
             JoinRelType.ANTI));
   }
 
-  private static Rewrite analyze(Filter filter) {
+  private Rewrite analyze(Filter filter) {
     if (!RexUtil.isDeterministic(filter.getCondition())) {
       return null;
     }
@@ -143,7 +152,7 @@ public class HeavyDBNotInToAntiJoinRule extends RelOptRule {
     return new Rewrite(selected.leftKey, selected.right, remainingConjuncts);
   }
 
-  private static Candidate analyzeNotIn(RexNode node, RelNode input) {
+  private Candidate analyzeNotIn(RexNode node, RelNode input) {
     if (!(node instanceof RexCall) || node.getKind() != SqlKind.NOT) {
       return null;
     }
@@ -194,7 +203,24 @@ public class HeavyDBNotInToAntiJoinRule extends RelOptRule {
                                         || SqlTypeName.APPROX_TYPES.contains(buildType))) {
       return null;
     }
+    if (nullDivByZero && (!hasDivisionFreeLineage(input, leftRef)
+            || !hasDivisionFreeLineage(subQuery.rel, RexInputRef.of(0, subQuery.rel.getRowType())))) {
+      return null;
+    }
     return new Candidate(probe, subQuery.rel);
+  }
+
+  private static boolean hasDivisionFreeLineage(RelNode input, RexInputRef key) {
+    final Set<RexNode> sources =
+            input.getCluster().getMetadataQuery().getExpressionLineage(input, key);
+    return sources != null && !sources.isEmpty()
+            && sources.stream().allMatch(HeavyDBNotInToAntiJoinRule::isDivisionFree);
+  }
+
+  private static boolean isDivisionFree(RexNode expr) {
+    return expr.getKind() != SqlKind.DIVIDE && (!(expr instanceof RexCall)
+            || ((RexCall) expr).getOperands().stream().allMatch(
+                    HeavyDBNotInToAntiJoinRule::isDivisionFree));
   }
 
   private static class Candidate {

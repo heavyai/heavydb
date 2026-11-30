@@ -59,6 +59,7 @@ struct TOptimizationOption {
   6: optional bool bigint_count;
   7: optional bool enable_window_functions;
   8: optional bool enable_union;
+  9: optional bool null_div_by_zero;
 }
 
 service CalciteServer {
