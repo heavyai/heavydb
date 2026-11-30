@@ -513,6 +513,30 @@ TEST_F(JoinRewriteRowsTest, LeftJoinHavingPreservesMixedGroups) {
       {{i(1), i(10)}});
 }
 
+TEST_F(JoinRewriteRowsTest, DistinctWindowCountsCrossJoinRows) {
+  sql("CREATE TABLE rw_window_rows (k INTEGER, v INTEGER);");
+  sql("INSERT INTO rw_window_rows VALUES (1,5), (1,6), (2,1);");
+  const std::string from = " FROM rw_window_rows, (VALUES (1), (2)) AS v(x)";
+  ScopeGuard restore = [&,
+                        rewrites = system_parameters_.enable_experimental_query_rewrites,
+                        cache = g_use_query_resultset_cache] {
+    system_parameters_.enable_experimental_query_rewrites = rewrites;
+    g_use_query_resultset_cache = cache;
+  };
+  g_use_query_resultset_cache = false;
+  for (const bool enabled : {false, true}) {
+    SCOPED_TRACE(enabled);
+    system_parameters_.enable_experimental_query_rewrites = enabled;
+    sqlAndCompareResult("SELECT DISTINCT COUNT(*) OVER () AS c" + from, {{i(6)}});
+    sqlAndCompareResult("SELECT COUNT(*) OVER () AS c" + from,
+                        {{i(6)}, {i(6)}, {i(6)}, {i(6)}, {i(6)}, {i(6)}});
+    sqlAndCompareResult("SELECT DISTINCT COUNT(*) OVER () AS c" + from + " WHERE k=9",
+                        ExpectedResult{});
+    sqlAndCompareResult("SELECT DISTINCT COUNT(*) OVER () FROM rw_window_rows WHERE k=1",
+                        {{i(2)}});
+  }
+}
+
 TEST_F(JoinRewriteRowsTest, AggregateKeysetDoesNotTrimWindowInput) {
   sql("CREATE TABLE rw_fact (k INT, g INT, v INT);");
   sql("INSERT INTO rw_fact VALUES (1, 1, 10), (2, 1, 20);");
