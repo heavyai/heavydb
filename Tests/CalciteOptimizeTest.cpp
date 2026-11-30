@@ -49,6 +49,8 @@ std::string rel_alg_plan(const std::string& query,
                                               {},
                                               enable_experimental_query_rewrites,
                                               trust_unenforced_table_constraints);
+  calciteOptimizationOption.__set_bigint_count(true);
+  calciteOptimizationOption.__set_enable_window_functions(true);
   auto query_state = QR::create_query_state(session, query);
   auto result = query_parsing::process_and_check_access_privileges(
       g_calcite.get(),
@@ -73,6 +75,8 @@ std::string calcite_explain_plan(const std::string& query,
                                               {},
                                               enable_experimental_query_rewrites,
                                               trust_unenforced_table_constraints);
+  calciteOptimizationOption.__set_bigint_count(true);
+  calciteOptimizationOption.__set_enable_window_functions(true);
   auto query_state = QR::create_query_state(session, query);
   auto result = query_parsing::process_and_check_access_privileges(
       g_calcite.get(),

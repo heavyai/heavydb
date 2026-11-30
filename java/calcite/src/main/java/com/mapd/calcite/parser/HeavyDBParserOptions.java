@@ -22,6 +22,21 @@ public final class HeavyDBParserOptions {
   private boolean isWatchdogEnabled;
   private boolean experimentalQueryRewritesEnabled;
   private boolean trustUnenforcedTableConstraints;
+  private boolean bigintCount;
+  private boolean windowFunctions;
+
+  public void setExecutionFeatures(boolean bigintCount, boolean windowFunctions) {
+    this.bigintCount = bigintCount;
+    this.windowFunctions = windowFunctions;
+  }
+
+  public boolean hasBigintCount() {
+    return bigintCount;
+  }
+
+  public boolean hasWindowFunctions() {
+    return windowFunctions;
+  }
 
   public HeavyDBParserOptions(List<FilterPushDownInfo> inFilterPushDownInfo,
           boolean inLegacySyntax,

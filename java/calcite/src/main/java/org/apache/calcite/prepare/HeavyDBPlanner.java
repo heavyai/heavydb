@@ -233,7 +233,9 @@ public class HeavyDBPlanner extends PlannerImpl {
   public RelNode optimizeRATree(RelNode rootNode,
           boolean viewOptimizationEnabled,
           boolean foundView,
-          boolean enableExperimentalQueryRewrites) {
+          boolean enableExperimentalQueryRewrites,
+          boolean bigintCount,
+          boolean windowFunctions) {
     HepProgramBuilder firstOptPhaseProgram = HepProgram.builder();
     firstOptPhaseProgram.addRuleInstance(CoreRules.AGGREGATE_MERGE)
             .addRuleInstance(
@@ -272,7 +274,7 @@ public class HeavyDBPlanner extends PlannerImpl {
     firstPlanner.setRoot(rootNode);
     final RelNode firstOptimizedPlanRoot = firstPlanner.findBestExp();
     final RelNode optimizedPlanRoot = enableExperimentalQueryRewrites
-            ? cleanupUnsupportedMultiJoins(firstOptimizedPlanRoot)
+            ? cleanupUnsupportedMultiJoins(firstOptimizedPlanRoot, bigintCount, windowFunctions)
             : firstOptimizedPlanRoot;
 
     boolean hasRLSFilter = null != restrictions && !restrictions.isEmpty();
@@ -346,8 +348,9 @@ public class HeavyDBPlanner extends PlannerImpl {
             .addRuleInstance(HeavyDBJoinFilterSplitRule.INSTANCE);
   }
 
-  private RelNode cleanupUnsupportedMultiJoins(RelNode rootNode) {
-    final HepProgram cleanupProgram =
+  private RelNode cleanupUnsupportedMultiJoins(
+          RelNode rootNode, boolean bigintCount, boolean windowFunctions) {
+    final HepProgramBuilder cleanup =
             HepProgram.builder()
                     .addRuleInstance(HeavyDBDifferentValueAggregateJoinRule.INSTANCE)
                     .addRuleInstance(
@@ -442,16 +445,19 @@ public class HeavyDBPlanner extends PlannerImpl {
                     .addRuleInstance(HeavyDBLeftJoinAntiSemiJoinRule.INSTANCE)
                     .addRuleInstance(CoreRules.PROJECT_MERGE)
                     // Pruning needs binary joins and merged projections after lowering.
-                    .addRuleInstance(HeavyDBDistinctAggregateJoinPruneRule.INSTANCE)
-                    .addRuleInstance(HeavyDBLeftJoinCountDistributionRule.INSTANCE)
-                    .addRuleInstance(HeavyDBSingleCountDistinctToGroupByRule.INSTANCE)
-                    .addRuleInstance(HeavyDBAggregateOuterJoinStrengthReductionRule.INSTANCE)
+                    .addRuleInstance(HeavyDBDistinctAggregateJoinPruneRule.INSTANCE);
+    cleanup.addRuleInstance(bigintCount ? HeavyDBLeftJoinCountDistributionRule.INSTANCE
+                                        : HeavyDBLeftJoinCountDistributionRule.NARROW_COUNT)
+            .addRuleInstance(bigintCount ? HeavyDBSingleCountDistinctToGroupByRule.INSTANCE
+                                         : HeavyDBSingleCountDistinctToGroupByRule.NARROW_COUNT);
+    final HepProgram cleanupProgram =
+            cleanup.addRuleInstance(HeavyDBAggregateOuterJoinStrengthReductionRule.INSTANCE)
                     .build();
     HepPlanner cleanupPlanner = HeavyDBPlanner.getHepPlanner(cleanupProgram, true);
     cleanupPlanner.setRoot(rootNode);
     final RelNode cleanedRoot = cleanupPlanner.findBestExp();
 
-    final HepProgram aggregateFinalizeProgram =
+    final HepProgramBuilder finalizeBuilder =
             HepProgram.builder()
                     .addRuleInstance(HeavyDBKeyPreservingAggregateRule.INSTANCE)
                     .addRuleInstance(HeavyDBAggregateJoinReductionRule.INSTANCE)
@@ -460,10 +466,13 @@ public class HeavyDBPlanner extends PlannerImpl {
                     .addRuleInstance(CoreRules.PROJECT_MERGE)
                     .addRuleInstance(HeavyDBAggregateJoinPayloadDeferralRule.PROJECT_INSTANCE)
                     .addRuleInstance(HeavyDBAggregateJoinPayloadDeferralRule.INSTANCE)
-                    .addRuleInstance(HeavyDBAggregateJoinPayloadKeysetRule.INSTANCE)
-                    .addRuleInstance(HeavyDBAggregateJoinWindowExtremaRule.PROJECT_INSTANCE)
-                    .addRuleInstance(HeavyDBAggregateJoinWindowExtremaRule.INSTANCE)
-                    .addRuleInstance(HeavyDBScalarExtremaJoinToTopNRule.INSTANCE)
+                    .addRuleInstance(HeavyDBAggregateJoinPayloadKeysetRule.INSTANCE);
+    if (windowFunctions) {
+      finalizeBuilder.addRuleInstance(HeavyDBAggregateJoinWindowExtremaRule.PROJECT_INSTANCE)
+              .addRuleInstance(HeavyDBAggregateJoinWindowExtremaRule.INSTANCE);
+    }
+    final HepProgram aggregateFinalizeProgram =
+            finalizeBuilder.addRuleInstance(HeavyDBScalarExtremaJoinToTopNRule.INSTANCE)
                     .addRuleInstance(HeavyDBFilteredUniqueKeysetJoinRule.INSTANCE)
                     .build();
     HepPlanner aggregateFinalizePlanner =

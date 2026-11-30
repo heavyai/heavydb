@@ -29,7 +29,9 @@ import org.apache.calcite.rel.core.AggregateCall;
 import org.apache.calcite.rel.core.RelFactories;
 import org.apache.calcite.rel.metadata.RelColumnOrigin;
 import org.apache.calcite.rel.type.RelDataType;
+import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.sql.SqlKind;
+import org.apache.calcite.sql.fun.SqlStdOperatorTable;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.calcite.tools.RelBuilder;
 import org.apache.calcite.tools.RelBuilderFactory;
@@ -37,6 +39,9 @@ import org.apache.calcite.util.ImmutableBitSet;
 
 import com.google.common.collect.ImmutableList;
 
+import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.SortedSet;
 import java.util.TreeSet;
 
@@ -55,11 +60,21 @@ public class HeavyDBSingleCountDistinctToGroupByRule extends RelOptRule {
   public static final HeavyDBSingleCountDistinctToGroupByRule INSTANCE =
           new HeavyDBSingleCountDistinctToGroupByRule(RelFactories.LOGICAL_BUILDER);
 
-  public HeavyDBSingleCountDistinctToGroupByRule(
-          RelBuilderFactory relBuilderFactory) {
+  public static final HeavyDBSingleCountDistinctToGroupByRule NARROW_COUNT =
+          new HeavyDBSingleCountDistinctToGroupByRule(RelFactories.LOGICAL_BUILDER, false);
+
+  private final boolean bigintCount;
+
+  public HeavyDBSingleCountDistinctToGroupByRule(RelBuilderFactory relBuilderFactory) {
+    this(relBuilderFactory, true);
+  }
+
+  private HeavyDBSingleCountDistinctToGroupByRule(
+          RelBuilderFactory relBuilderFactory, boolean bigintCount) {
     super(operand(Aggregate.class, any()),
             relBuilderFactory,
             "HeavyDBSingleCountDistinctToGroupByRule");
+    this.bigintCount = bigintCount;
   }
 
   @Override
@@ -137,6 +152,29 @@ public class HeavyDBSingleCountDistinctToGroupByRule extends RelOptRule {
     final SortedSet<Integer> topGroups = new TreeSet<Integer>();
     for (int groupKey : aggregate.getGroupSet()) {
       topGroups.add(bottomGroups.headSet(groupKey).size());
+    }
+    if (!bigintCount) {
+      // Native COUNT(DISTINCT) is always BIGINT. Casting a plain COUNT after
+      // aggregation cannot recover an overflowed 32-bit partial.
+      relBuilder.push(bottomAggregate);
+      final List<RexNode> groups = new ArrayList<>();
+      for (int key : topGroups) {
+        groups.add(relBuilder.field(key));
+      }
+      final RexNode one = relBuilder.getRexBuilder().makeBigintLiteral(BigDecimal.ONE);
+      relBuilder.aggregate(relBuilder.groupKey(groups),
+              relBuilder.sum(false, aggregateCall.getName(), one));
+      final RexNode sum = relBuilder.field(groups.size());
+      final RexNode zero =
+              relBuilder.getRexBuilder().makeBigintLiteral(BigDecimal.ZERO);
+      final List<RexNode> outputs =
+              new ArrayList<>(relBuilder.fields(ImmutableBitSet.range(groups.size())));
+      outputs.add(relBuilder.getRexBuilder().makeCall(aggregateCall.getType(),
+              SqlStdOperatorTable.CASE,
+              ImmutableList.of(relBuilder.isNull(sum), zero, sum)));
+      call.transformTo(
+              relBuilder.project(outputs, aggregate.getRowType().getFieldNames()).build());
+      return;
     }
     final int topDistinctArg = bottomGroups.headSet(distinctArg).size();
     final AggregateCall topCount =

@@ -31,6 +31,7 @@
 #include "Shared/SysDefinitions.h"
 #include "Shared/scope.h"
 #include "TestHelpers.h"
+#include "ThriftHandler/CommandLineOptions.h"
 #include "Utils/DdlUtils.h"
 
 class MockCalcite : public Calcite {
@@ -543,6 +544,153 @@ TEST_F(JoinRewriteRowsTest, ForeignKeyAggregateWindowSeesOnlyJoinedRows) {
       "(SELECT d.k, d.name, SUM(f.b) OVER (PARTITION BY f.a) AS w "
       "FROM rw_dim d JOIN rw_fact f ON f.dk = d.k) t GROUP BY k, name;",
       {{i(1), "c", i(2)}});
+}
+
+TEST_F(JoinRewriteRowsTest, CountDistributionMatchesNativeCountWidth) {
+  const bool old_width = g_bigint_count;
+  const auto old_rewrites = system_parameters_.enable_experimental_query_rewrites;
+  const auto old_trust = system_parameters_.trust_unenforced_table_constraints;
+  ScopeGuard restore = [&] {
+    g_bigint_count = old_width;
+    system_parameters_.enable_experimental_query_rewrites = old_rewrites;
+    system_parameters_.trust_unenforced_table_constraints = old_trust;
+  };
+  sql("CREATE TABLE rw_parent (id INT NOT NULL, PRIMARY KEY(id));");
+  sql("CREATE TABLE rw_child (id INT, pid INT, FOREIGN KEY(pid) REFERENCES "
+      "rw_parent(id));");
+  sql("INSERT INTO rw_parent VALUES (1), (2), (3), (4), (5), (6);");
+  // Parent 3 has only NULL payloads; 5 and 6 have no eligible children.
+  sql("INSERT INTO rw_child VALUES (10,1),(11,1),(12,2),(NULL,3),(13,4),(14,4),"
+      "(-1,5),(15,NULL);");
+  const std::string query =
+      "SELECT n, COUNT(*) FROM (SELECT p.id, COUNT(c.id) AS n FROM rw_parent p "
+      "LEFT JOIN rw_child c ON p.id=c.pid AND (c.id>=0 OR c.id IS NULL) "
+      "GROUP BY p.id) ctr GROUP BY n ORDER BY n;";
+  system_parameters_.trust_unenforced_table_constraints = true;
+  for (const bool wide : {false, true, false}) {
+    g_bigint_count = wide;
+    for (const bool enabled : {false, true}) {
+      SCOPED_TRACE(testing::Message() << "wide=" << wide << " rewrites=" << enabled);
+      system_parameters_.enable_experimental_query_rewrites = enabled;
+      TQueryResult explanation;
+      sql(explanation, "EXPLAIN CALCITE " + query);
+      const auto& plan = explanation.row_set.columns.at(0).data.str_col.at(0);
+      EXPECT_EQ(enabled, plan.find("LogicalUnion") != std::string::npos) << plan;
+      EXPECT_NE(enabled, plan.find("joinType=[left]") != std::string::npos) << plan;
+      if (enabled && !wide) {
+        EXPECT_NE(std::string::npos, plan.find("MAX(")) << plan;
+        EXPECT_NE(std::string::npos, plan.find("left_count=[SUM(")) << plan;
+      }
+      TQueryResult result;
+      sql(result, query);
+      ASSERT_EQ(2U, result.row_set.row_desc.size());
+      for (const auto& field : result.row_set.row_desc) {
+        EXPECT_EQ(wide ? TDatumType::BIGINT : TDatumType::INT, field.col_type.type);
+      }
+      assertResultSetEqual({{i(0), i(3)}, {i(1), i(1)}, {i(2), i(2)}}, result);
+    }
+  }
+}
+
+TEST_F(JoinRewriteRowsTest, CountDistributionKeepsCompositeForeignKeys) {
+  const bool width = g_bigint_count;
+  ScopeGuard restore = [&] { g_bigint_count = width; };
+  const auto rewrites = system_parameters_.enable_experimental_query_rewrites;
+  const auto trust = system_parameters_.trust_unenforced_table_constraints;
+  ScopeGuard restore_options = [&] {
+    system_parameters_.enable_experimental_query_rewrites = rewrites;
+    system_parameters_.trust_unenforced_table_constraints = trust;
+  };
+  sql("CREATE TABLE rw_parent (a INT NOT NULL, b TEXT NOT NULL, PRIMARY KEY(a,b));");
+  sql("CREATE TABLE rw_child (x INT ENCODING FIXED(16), y TEXT, payload INT NOT NULL, "
+      "FOREIGN KEY(x,y) REFERENCES rw_parent(a,b));");
+  const std::string query =
+      "SELECT n, COUNT(*) FROM (SELECT p.b, p.a, COUNT(c.payload) AS n FROM "
+      "rw_parent p LEFT JOIN rw_child c ON c.y=p.b AND c.x=p.a "
+      "GROUP BY p.b,p.a) ctr GROUP BY n ORDER BY n;";
+  system_parameters_.trust_unenforced_table_constraints = true;
+  system_parameters_.enable_experimental_query_rewrites = true;
+  for (const bool wide : {false, true}) {
+    g_bigint_count = wide;
+    checkResults(query, ExpectedResult{});
+  }
+  sql("INSERT INTO rw_parent VALUES (1,'A'),(1,'B'),(2,'C'),(3,'D');");
+  for (const bool wide : {false, true}) {
+    g_bigint_count = wide;
+    checkResults(query, {{i(0), i(4)}});
+  }
+  // Without dictionary translation the first child would seed a spurious (2,A).
+  sql("INSERT INTO rw_child VALUES (2,'C',10),(1,'A',10),(1,'A',10),"
+      "(NULL,'D',10),(2,NULL,10);");
+  for (const bool wide : {false, true}) {
+    g_bigint_count = wide;
+    TQueryResult explanation;
+    sql(explanation, "EXPLAIN CALCITE " + query);
+    const auto& plan = explanation.row_set.columns.at(0).data.str_col.at(0);
+    EXPECT_NE(std::string::npos, plan.find("LogicalUnion")) << plan;
+    checkResults(query, {{i(0), i(2)}, {i(1), i(1)}, {i(2), i(1)}});
+  }
+}
+
+TEST_F(JoinRewriteRowsTest, CountDistinctKeepsBigintOutput) {
+  auto rewrites = system_parameters_.enable_experimental_query_rewrites;
+  const bool width = g_bigint_count;
+  ScopeGuard restore = [&] {
+    system_parameters_.enable_experimental_query_rewrites = rewrites;
+    g_bigint_count = width;
+  };
+  sql("CREATE TABLE rw_null_counts (k INT, d DOUBLE);");
+  sql("INSERT INTO rw_null_counts VALUES (1,NULL),(1,NULL),(2,NULL),(2,1.5),(2,1.5);");
+  sql("CREATE TABLE rw_counts (k INT NOT NULL, d DOUBLE NOT NULL);");
+  sql("INSERT INTO rw_counts VALUES (1,0.5), (1,1.5), (1,1.5), (2,2.5);");
+  for (const bool wide : {false, true}) {
+    g_bigint_count = wide;
+    for (const bool enabled : {false, true}) {
+      SCOPED_TRACE(testing::Message() << "wide=" << wide << " rewrites=" << enabled);
+      system_parameters_.enable_experimental_query_rewrites = enabled;
+      for (const auto query :
+           {"SELECT COUNT(DISTINCT d) FROM rw_counts;",
+            "SELECT k, COUNT(DISTINCT d) FROM rw_counts GROUP BY k ORDER BY k;"}) {
+        TQueryResult explanation;
+        sql(explanation, std::string("EXPLAIN CALCITE ") + query);
+        const auto& plan = explanation.row_set.columns.at(0).data.str_col.at(0);
+        EXPECT_NE(enabled, plan.find("COUNT(DISTINCT") != std::string::npos) << plan;
+        if (enabled && !wide) {
+          EXPECT_NE(std::string::npos, plan.find("SUM(")) << plan;
+          EXPECT_EQ(std::string::npos, plan.find("COUNT(")) << plan;
+        }
+        TQueryResult result;
+        sql(result, query);
+        EXPECT_EQ(TDatumType::BIGINT, result.row_set.row_desc.back().col_type.type);
+      }
+      sqlAndCompareResult("SELECT COUNT(DISTINCT d) FROM rw_counts;", {{i(3)}});
+      sqlAndCompareResult("SELECT COUNT(DISTINCT d) FROM rw_counts WHERE k>2;", {{i(0)}});
+      sqlAndCompareResult("SELECT COUNT(DISTINCT d) FROM rw_null_counts WHERE k=1;",
+                          {{i(0)}});
+      sqlAndCompareResult(
+          "SELECT k, COUNT(DISTINCT d) FROM rw_null_counts "
+          "GROUP BY k ORDER BY k;",
+          {{i(1), i(0)}, {i(2), i(1)}});
+      sqlAndCompareResult(
+          "SELECT k, COUNT(DISTINCT d) FROM rw_counts GROUP BY k ORDER BY k;",
+          {{i(1), i(2)}, {i(2), i(1)}});
+    }
+  }
+}
+
+TEST_F(JoinRewriteRowsTest, ScalarMinimumDoesNotRequireWindowFunctions) {
+  const bool windows = g_enable_window_functions;
+  ScopeGuard restore = [&] { g_enable_window_functions = windows; };
+  g_enable_window_functions = false;
+  sql("CREATE TABLE rw_part (k INT NOT NULL, size_col INT, PRIMARY KEY(k));");
+  sql("CREATE TABLE rw_supply (k INT NOT NULL, s INT NOT NULL, price INT);");
+  sql("INSERT INTO rw_part VALUES (1,15), (2,15);");
+  sql("INSERT INTO rw_supply VALUES (1,1,10), (1,2,20), (2,3,7);");
+  checkResults(
+      "SELECT s.k, s.s FROM rw_part p, rw_supply s WHERE p.k=s.k "
+      "AND p.size_col=15 AND s.price=(SELECT MIN(m.price) FROM rw_supply m "
+      "WHERE m.k=p.k) ORDER BY s.k;",
+      {{i(1), i(1)}, {i(2), i(3)}});
 }
 
 class ForeignKeyReferenceColumnsTest

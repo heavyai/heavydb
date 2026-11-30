@@ -56,6 +56,8 @@ struct TOptimizationOption {
   3: list<TFilterPushDownInfo> filter_push_down_info;
   4: bool enable_experimental_query_rewrites;
   5: bool trust_unenforced_table_constraints;
+  6: optional bool bigint_count;
+  7: optional bool enable_window_functions;
 }
 
 service CalciteServer {

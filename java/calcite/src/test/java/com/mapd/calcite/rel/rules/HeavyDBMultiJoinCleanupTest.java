@@ -44,7 +44,7 @@ public class HeavyDBMultiJoinCleanupTest {
 
       final RelNode input = builder.build();
       final String disabledPlan = RelOptUtil.toString(
-              new HeavyDBPlanner(config).optimizeRATree(input, true, false, false));
+              new HeavyDBPlanner(config).optimizeRATree(input, true, false, false, true, true));
       assertTrue(disabledPlan, disabledPlan.contains("table=[[b]]"));
       final String plan = optimize(config, input);
       assertFalse(plan, plan.contains("LogicalJoin("));
@@ -183,7 +183,7 @@ public class HeavyDBMultiJoinCleanupTest {
     String plan = "";
     for (boolean enabled : new boolean[] {false, true}) {
       final RelNode optimized =
-              new HeavyDBPlanner(config).optimizeRATree(input, true, false, enabled);
+              new HeavyDBPlanner(config).optimizeRATree(input, true, false, enabled, true, true);
       plan = RelOptUtil.toString(optimized);
       assertFalse(plan, plan.contains("MultiJoin"));
       assertEquals(input.getRowType(), optimized.getRowType());

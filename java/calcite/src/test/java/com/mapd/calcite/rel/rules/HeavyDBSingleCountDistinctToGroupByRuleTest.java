@@ -90,6 +90,34 @@ public class HeavyDBSingleCountDistinctToGroupByRuleTest {
   }
 
   @Test
+  public void narrowNativeCountUsesBigintInputsAndAccumulatorAfterDeduplication() {
+    for (boolean grouped : new boolean[] {false, true}) {
+      final HepPlanner planner = new HepPlanner(new HepProgramBuilder()
+                      .addRuleInstance(HeavyDBSingleCountDistinctToGroupByRule.NARROW_COUNT)
+                      .build());
+      planner.setRoot(countDistinct(SqlTypeName.DOUBLE, false, grouped, false));
+      RelNode node = planner.findBestExp();
+      while (!(node instanceof Aggregate)) {
+        node = node.getInput(0);
+      }
+      final Aggregate aggregate = (Aggregate) node;
+      final AggregateCall accumulator = aggregate.getAggCallList().get(0);
+      assertEquals(SqlStdOperatorTable.SUM, accumulator.getAggregation());
+      assertEquals(SqlTypeName.BIGINT, accumulator.getType().getSqlTypeName());
+      assertEquals(SqlTypeName.BIGINT,
+              aggregate.getInput().getRowType().getFieldList()
+                      .get(accumulator.getArgList().get(0)).getType().getSqlTypeName());
+      node = aggregate.getInput();
+      while (!(node instanceof Aggregate)) {
+        node = node.getInput(0);
+      }
+      final Aggregate dedup = (Aggregate) node;
+      assertTrue(dedup.getAggCallList().isEmpty());
+      assertEquals(grouped ? 2 : 1, dedup.getGroupCount());
+    }
+  }
+
+  @Test
   public void scalarExpressionsStillUseGroupedStages() {
     for (boolean nullable : new boolean[] {false, true}) {
       final Aggregate result =

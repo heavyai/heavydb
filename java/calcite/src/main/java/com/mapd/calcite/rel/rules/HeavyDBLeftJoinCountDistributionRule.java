@@ -38,6 +38,7 @@ import org.apache.calcite.rel.core.Project;
 import org.apache.calcite.rel.core.RelFactories;
 import org.apache.calcite.rel.core.TableScan;
 import org.apache.calcite.rel.core.Values;
+import org.apache.calcite.rel.logical.LogicalUnion;
 import org.apache.calcite.rel.metadata.RelMetadataQuery;
 import org.apache.calcite.rel.metadata.RelColumnOrigin;
 import org.apache.calcite.rex.RexCall;
@@ -52,6 +53,7 @@ import org.apache.calcite.tools.RelBuilderFactory;
 import org.apache.calcite.util.ImmutableBitSet;
 import org.apache.calcite.util.mapping.IntPair;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -60,15 +62,26 @@ import java.util.List;
  *
  * <p>The input shape counts right-side rows per unique left key, then counts
  * how many left keys produced each count. Building the left join first can
- * require a hash table over the full right table. This rule computes the
- * positive count distribution from the right table directly, then adds the
- * zero-count bucket as left-key count minus matched right-key count.
+ * require a hash table over the full right table. With BIGINT counts, compute
+ * the positive distribution from the right table and add the zero bucket by
+ * subtraction. With INT counts, keep positive buckets disjoint from zero,
+ * compute the correction in BIGINT, and preserve the native bucket widths.
  */
 public class HeavyDBLeftJoinCountDistributionRule extends RelOptRule {
   public static final HeavyDBLeftJoinCountDistributionRule INSTANCE =
           new HeavyDBLeftJoinCountDistributionRule(RelFactories.LOGICAL_BUILDER);
 
+  public static final HeavyDBLeftJoinCountDistributionRule NARROW_COUNT =
+          new HeavyDBLeftJoinCountDistributionRule(RelFactories.LOGICAL_BUILDER, false);
+
+  private final boolean bigintCount;
+
   public HeavyDBLeftJoinCountDistributionRule(RelBuilderFactory relBuilderFactory) {
+    this(relBuilderFactory, true);
+  }
+
+  private HeavyDBLeftJoinCountDistributionRule(
+          RelBuilderFactory relBuilderFactory, boolean bigintCount) {
     super(operand(Aggregate.class,
                   operand(Project.class,
                           operand(Aggregate.class,
@@ -76,6 +89,7 @@ public class HeavyDBLeftJoinCountDistributionRule extends RelOptRule {
                                           operand(Join.class, any()))))),
             relBuilderFactory,
             "HeavyDBLeftJoinCountDistributionRule");
+    this.bigintCount = bigintCount;
   }
 
   @Override
@@ -97,7 +111,8 @@ public class HeavyDBLeftJoinCountDistributionRule extends RelOptRule {
       return;
     }
 
-    call.transformTo(createDistributionPlan(call.builder(), shape));
+    call.transformTo(bigintCount ? createDistributionPlan(call.builder(), shape)
+                                 : createNarrowDistribution(call.builder(), shape));
   }
 
   private static DistributionShape analyzeShape(RelMetadataQuery mq,
@@ -511,6 +526,42 @@ public class HeavyDBLeftJoinCountDistributionRule extends RelOptRule {
             .project(relBuilder.fields(ImmutableBitSet.range(shape.outputFieldNames.size())),
                     shape.outputFieldNames);
     return relBuilder.build();
+  }
+
+  private static RelNode createNarrowDistribution(
+          RelBuilder builder, DistributionShape shape) {
+    // Filter zero-count groups so that the synthetic zero bucket is disjoint.
+    builder.push(createPositiveDistribution(builder, shape));
+    builder.filter(builder.greaterThan(builder.field(0), builder.literal(0)));
+    final RelNode positive = builder.build();
+
+    // The total can exceed INT_MAX even if every individual bucket fits.
+    final RexNode one = builder.getRexBuilder().makeBigintLiteral(BigDecimal.ONE);
+    final RexNode wideZero = builder.getRexBuilder().makeBigintLiteral(BigDecimal.ZERO);
+    builder.push(shape.left);
+    builder.aggregate(builder.groupKey(), builder.sum(false, "left_count", one));
+    final RelNode total = builder.build();
+    final RelNode matched = createMatchedRightKeyCount(builder, positive);
+    builder.push(total).push(matched).join(JoinRelType.INNER, builder.literal(true));
+    final RexNode frequency = builder.call(SqlStdOperatorTable.MINUS,
+            builder.field(0),
+            builder.call(SqlStdOperatorTable.CASE,
+                    builder.isNull(builder.field(1)), wideZero, builder.field(1)));
+    builder.project(frequency);
+    builder.filter(builder.greaterThan(builder.field(0), wideZero));
+    final RexNode zero = builder.literal(0);
+    builder.project(zero, builder.getRexBuilder().makeCast(zero.getType(), builder.field(0)));
+
+    // Calcite declares the positive COUNT columns BIGINT; HeavyDB emits INT.
+    // RelBuilder.union inserts logical coercions, undoing the actual INT cast.
+    final RelNode union =
+            LogicalUnion.create(ImmutableList.of(positive, builder.build()), true);
+    // Retain a grouped producer for downstream sort; MAX is an identity on
+    // the disjoint buckets and preserves their actual native integer width.
+    builder.push(union);
+    builder.aggregate(builder.groupKey(0),
+            builder.max(shape.outerCountCall.getName(), builder.field(1)));
+    return builder.project(builder.fields(), shape.outputFieldNames).build();
   }
 
   private static RelNode createPositiveDistribution(
