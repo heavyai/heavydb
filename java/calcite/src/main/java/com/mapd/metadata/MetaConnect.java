@@ -249,10 +249,19 @@ public class MetaConnect {
     connectToCatalog(default_db);
   }
 
+  private Table cachedTable(List<String> key) {
+    final Table table = DB_TABLE_DETAILS.get(key);
+    if (dbPort == -1 && HeavyDBTable.needsForeignKeyStatistics() && table instanceof HeavyDBTable
+            && ((HeavyDBTable) table).hasUnloadedForeignKeyOrdinals()) {
+      return null;
+    }
+    return table;
+  }
+
   public Table getTable(String tableName) {
     List<String> dbTable =
             ImmutableList.of(default_db.toUpperCase(), tableName.toUpperCase());
-    Table cTable = DB_TABLE_DETAILS.get(dbTable);
+    Table cTable = cachedTable(dbTable);
     if (cTable != null) {
       HEAVYDBLOGGER.debug("Metaconnect DB " + default_db + " get table " + tableName
               + " details " + cTable);
@@ -263,7 +272,7 @@ public class MetaConnect {
     for (int retries = 0;; ++retries) {
       TableFetch fetch = new TableFetch(dbTable.get(1));
       synchronized (generation) {
-        cTable = DB_TABLE_DETAILS.get(dbTable);
+        cTable = cachedTable(dbTable);
         if (cTable != null) {
           return cTable;
         }
@@ -277,7 +286,7 @@ public class MetaConnect {
                 : getViewSql(tableName);
 
         synchronized (generation) {
-          cTable = DB_TABLE_DETAILS.get(dbTable);
+          cTable = cachedTable(dbTable);
           if (cTable != null) {
             return cTable;
           }
@@ -509,7 +518,8 @@ public class MetaConnect {
     String keyMetainfo = getKeyMetainfo(id);
     if (keyMetainfo != null) {
       td.setKey_metainfo(keyMetainfo);
-      if (!keyMetainfo.isEmpty() && !keyMetainfo.equals("[]")) {
+      if (HeavyDBTable.needsForeignKeyStatistics()
+              && !keyMetainfo.isEmpty() && !keyMetainfo.equals("[]")) {
         loadForeignKeyOrdinals(id, td);
       }
     }
@@ -634,9 +644,7 @@ public class MetaConnect {
           keys.computeIfAbsent(rs.getString(2), ignored -> new ArrayList<>())
                   .add(ordinals.getOrDefault(rs.getString(3).toUpperCase(Locale.ROOT), -1));
         }
-        if (!keys.isEmpty()) {
-          td.setForeign_key_column_ordinals(keys);
-        }
+        td.setForeign_key_column_ordinals(keys);
       }
     } catch (SQLException ex) {
       throw new RuntimeException("Error reading foreign key ordinals for table " + id, ex);

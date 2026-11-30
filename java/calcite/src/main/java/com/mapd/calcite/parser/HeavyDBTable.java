@@ -112,6 +112,15 @@ public class HeavyDBTable implements Table {
     return previous;
   }
 
+  public static boolean needsForeignKeyStatistics() {
+    return OPTIMIZER_METADATA_ENABLED.get() && TRUST_UNENFORCED_TABLE_CONSTRAINTS.get();
+  }
+
+  public boolean hasUnloadedForeignKeyOrdinals() {
+    return !rowInfo.isSetForeign_key_column_ordinals() && constraintObjects.stream().anyMatch(
+            c -> "FOREIGN KEY".equalsIgnoreCase(c.get("type").getAsString()));
+  }
+
   public static void invalidateMetadata(String schemaName, String tableName) {
     if (schemaName == null) {
       return;

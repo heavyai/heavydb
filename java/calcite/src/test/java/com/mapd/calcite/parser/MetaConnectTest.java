@@ -189,6 +189,41 @@ public class MetaConnectTest {
   }
 
   @Test
+  public void embeddedOrdinalsAreLoadedOnlyForTrustedPlans() throws Exception {
+    File catalog = new File(temporary.newFolder("catalogs"), DATABASE);
+    MetaConnect connection =
+            new MetaConnect(-1, temporary.getRoot().getPath(), null, null, null, DATABASE);
+    try (Connection db = DriverManager.getConnection("jdbc:sqlite:" + catalog);
+            Statement sql = db.createStatement()) {
+      sql.execute("CREATE TABLE mapd_tables(tableid, name, isview)");
+      sql.execute("INSERT INTO mapd_tables VALUES (1,'child',0)");
+      sql.execute("CREATE TABLE mapd_columns(tableid,columnid,name,coltype,colsubtype,"
+              + "compression,comp_param,size,coldim,colscale,is_notnull,is_systemcol,"
+              + "is_virtualcol,is_deletedcol)");
+      sql.execute("INSERT INTO mapd_columns VALUES(1,1,'id',6,0,0,0,4,0,0,1,0,0,0)");
+      sql.execute("CREATE TABLE mapd_table_key_metadata(tableid,key_metainfo)");
+      sql.execute("INSERT INTO mapd_table_key_metadata VALUES(1,'[{\"type\":\"FOREIGN KEY\","
+              + "\"name\":\"fk\",\"columns\":[\"id\"],\"foreign_table\":\"child\","
+              + "\"foreign_columns\":[\"id\"]}]')");
+      HeavyDBTable.setOptimizerMetadataEnabled(false);
+      Table initial = connection.getTable("child");
+      HeavyDBTable.setTrustUnenforcedTableConstraints(false);
+      HeavyDBTable.setOptimizerMetadataEnabled(true);
+      assertSame(initial, connection.getTable("child"));
+      sql.execute("CREATE TABLE mapd_constraints(owner,parent,position,definition)");
+      sql.execute("CREATE TABLE mapd_logical_to_physical(logical_table_id,physical_table_id)");
+      sql.execute("INSERT INTO mapd_constraints VALUES(1,1,0,"
+              + "'{\"name\":\"fk\",\"foreign_columns\":[\"id\"]}')");
+      HeavyDBTable.setTrustUnenforcedTableConstraints(true);
+      Table trusted = connection.getTable("child");
+      assertNotSame(initial, trusted);
+      assertEquals(Collections.singletonList(IntPair.of(0, 0)),
+              trusted.getStatistic().getReferentialConstraints().get(0).getColumnPairs());
+      assertSame(trusted, connection.getTable("child"));
+    }
+  }
+
+  @Test
   public void parentInvalidationRejectsInFlightForeignKeyOrdinals() {
     AtomicInteger fetches = new AtomicInteger();
     MetaConnect connection = connection(name -> {
