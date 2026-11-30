@@ -789,7 +789,9 @@ public class HeavyDBAggregateJoinWindowExtremaRule extends RelOptRule {
       return leftLiteral.getTypeName() == rightLiteral.getTypeName() &&
               Objects.equals(leftLiteral.getValue3(), rightLiteral.getValue3());
     }
-    if (lhs instanceof RexCall && rhs instanceof RexCall) {
+    // Subqueries and windows carry state outside the operand list. Only their
+    // own equals implementation above can establish equality.
+    if (lhs.getClass() == RexCall.class && rhs.getClass() == RexCall.class) {
       final RexCall leftCall = (RexCall) lhs;
       final RexCall rightCall = (RexCall) rhs;
       if (!leftCall.getOperator().equals(rightCall.getOperator())) {

@@ -851,6 +851,77 @@ TEST_F(PlannerRuleCoverage, SingleCountDistinctRejectsUnsupportedShapes) {
       << string_arg_plan;
 }
 
+TEST_F(PlannerRuleCoverage,
+       JoinTreeKeysetReductionKeepsDimensionReductionsOnLargeJoinTrees) {
+  ScopeGuard drop_tables = [] {
+    for (int i = 5; i >= 1; --i) {
+      run_ddl_statement("DROP TABLE IF EXISTS planner_keyset_d" + std::to_string(i) +
+                        ";");
+    }
+    run_ddl_statement("DROP TABLE IF EXISTS planner_keyset_fact;");
+  };
+  run_ddl_statement(
+      "CREATE TABLE planner_keyset_fact(f1 INTEGER, f2 INTEGER, f3 INTEGER, "
+      "f4 INTEGER, f5 INTEGER, amount INTEGER);");
+  for (int i = 1; i <= 5; ++i) {
+    run_ddl_statement("CREATE TABLE planner_keyset_d" + std::to_string(i) +
+                      "(k INTEGER NOT NULL, x INTEGER, CONSTRAINT planner_keyset_d" +
+                      std::to_string(i) + "_key PRIMARY KEY (k));");
+  }
+
+  const std::string query = R"sql(
+      SELECT COUNT(*), SUM(amount)
+      FROM planner_keyset_fact f, planner_keyset_d1 a1, planner_keyset_d2 a2,
+           planner_keyset_d3 a3, planner_keyset_d4 a4, planner_keyset_d5 a5
+      WHERE f.f1 = a1.k AND f.f2 = a2.k AND f.f3 = a3.k AND f.f4 = a4.k
+        AND f.f5 = a5.k AND a1.x > 10
+  )sql";
+
+  const std::string unrewritten_plan = calcite_explain_plan(query, false, false);
+  EXPECT_EQ(size_t{0}, count_occurrences(unrewritten_plan, "joinType=[semi]"))
+      << unrewritten_plan;
+
+  // True if the plan has a join of the given type whose first input is a scan of the
+  // table.
+  const auto has_join_with_leading_scan = [](const std::string& plan,
+                                             const std::string& join_type,
+                                             const std::string& table) {
+    const std::string join = "joinType=[" + join_type + "])\n";
+    const std::string scan = "LogicalTableScan(table=[[test_db, " + table + "]])";
+    for (size_t pos = plan.find(join); pos != std::string::npos;
+         pos = plan.find(join, pos + 1)) {
+      const size_t scan_pos = plan.find_first_not_of(' ', pos + join.size());
+      if (scan_pos != std::string::npos &&
+          plan.compare(scan_pos, scan.size(), scan) == 0) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // Each dimension that is not filtered is reduced to the keys that survive the filtered
+  // dimension.
+  const std::string plan = calcite_explain_plan(query);
+  for (int i = 2; i <= 5; ++i) {
+    EXPECT_TRUE(
+        has_join_with_leading_scan(plan, "semi", "planner_keyset_d" + std::to_string(i)))
+        << plan;
+  }
+
+  // The filtered dimension is already an inner join factor, so the fact table must not
+  // also be wrapped in a semi join on the same keys.
+  EXPECT_TRUE(has_join_with_leading_scan(plan, "inner", "planner_keyset_fact")) << plan;
+}
+
+TEST_F(PlannerRuleCoverage, DistinctWindowKeepsCrossJoinMultiplicity) {
+  const auto plan = calcite_explain_plan(R"sql(
+      SELECT DISTINCT COUNT(*) OVER () AS c
+      FROM planner_orders CROSS JOIN (VALUES (1), (2)) AS v(x)
+  )sql");
+  EXPECT_NE(std::string::npos, plan.find("LogicalValues(")) << plan;
+  EXPECT_NE(std::string::npos, plan.find("LogicalJoin(")) << plan;
+}
+
 TEST_F(PlannerRuleCoverage, DistinctAggregateJoinPruneRequiresNonEmptyUnusedSide) {
   const std::string guaranteed_non_empty_plan = calcite_explain_plan(R"sql(
       SELECT DISTINCT c.c_custkey

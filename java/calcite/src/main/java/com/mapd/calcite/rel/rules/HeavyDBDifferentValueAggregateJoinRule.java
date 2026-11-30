@@ -466,11 +466,24 @@ public class HeavyDBDifferentValueAggregateJoinRule extends RelOptRule {
     final ColumnSource outerValue = traceColumn(outerRel, outerKeyBinding.valueIndex);
     if (pairKey == null || pairValue == null || outerKey == null ||
             outerValue == null || !sameColumn(pairKey, outerKey) ||
-            !sameColumn(pairValue, outerValue)) {
+            !sameColumn(pairValue, outerValue) ||
+            !HeavyDBPairedDifferentValueStatsRule.sameInputOccurrence(
+                    pairRel, pairKeyIndex, pairValueIndex) ||
+            !HeavyDBPairedDifferentValueStatsRule.sameInputOccurrence(
+                    outerRel, outerKeyBinding.keyIndex, outerKeyBinding.valueIndex)) {
       return false;
     }
 
     final RelNode pairBase = stripPairProjectionAndDistinct(pairRel);
+    if (pairBase instanceof TableScan) {
+      // All pairs from any single occurrence of this table are present. This
+      // includes matched rows from the nullable side of an outer self join.
+      return true;
+    }
+    if (HeavyDBPairedDifferentValueStatsRule.countMatchingScans(pairRel, pairKey.scan) != 1 ||
+            HeavyDBPairedDifferentValueStatsRule.countMatchingScans(outerRel, outerKey.scan) != 1) {
+      return false;
+    }
     final RelNode outerBase = stripProjects(outerRel);
     if (relSignature(pairBase).equals(relSignature(outerBase)) ||
             isRelationalSuperset(pairBase, outerBase) ||
@@ -483,9 +496,9 @@ public class HeavyDBDifferentValueAggregateJoinRule extends RelOptRule {
 
     final List<RexNode> pairPredicates = new ArrayList<RexNode>();
     final List<RexNode> outerPredicates = new ArrayList<RexNode>();
-    if (!collectGuaranteedScanPredicates(pairRel, pairKey.scan, pairPredicates) ||
+    if (!collectGuaranteedScanPredicates(pairRel, pairKey.scan, pairPredicates, true) ||
             !collectGuaranteedScanPredicates(
-                    outerRel, outerKey.scan, outerPredicates)) {
+                    outerRel, outerKey.scan, outerPredicates, false)) {
       return false;
     }
     for (RexNode required : pairPredicates) {
@@ -717,7 +730,7 @@ public class HeavyDBDifferentValueAggregateJoinRule extends RelOptRule {
   }
 
   private static boolean collectGuaranteedScanPredicates(
-          RelNode rel, TableScan targetScan, List<RexNode> predicates) {
+          RelNode rel, TableScan targetScan, List<RexNode> predicates, boolean requireAll) {
     final RelNode currentRel = unwrap(rel);
     if (currentRel instanceof TableScan) {
       return currentRel == targetScan;
@@ -729,18 +742,20 @@ public class HeavyDBDifferentValueAggregateJoinRule extends RelOptRule {
                 rewriteToScan(conjunct, filter.getInput(), targetScan);
         if (rewritten != null) {
           predicates.add(rewritten);
+        } else if (requireAll) {
+          return false;
         }
       }
       return collectGuaranteedScanPredicates(
-              filter.getInput(), targetScan, predicates);
+              filter.getInput(), targetScan, predicates, requireAll);
     }
     if (currentRel instanceof Project) {
       return collectGuaranteedScanPredicates(
-              ((Project) currentRel).getInput(), targetScan, predicates);
+              ((Project) currentRel).getInput(), targetScan, predicates, requireAll);
     }
     if (currentRel instanceof Aggregate) {
       return collectGuaranteedScanPredicates(
-              ((Aggregate) currentRel).getInput(), targetScan, predicates);
+              ((Aggregate) currentRel).getInput(), targetScan, predicates, requireAll);
     }
     if (currentRel instanceof Join) {
       final Join join = (Join) currentRel;
@@ -753,7 +768,7 @@ public class HeavyDBDifferentValueAggregateJoinRule extends RelOptRule {
         return false;
       }
       return collectGuaranteedScanPredicates(
-              inLeft ? join.getLeft() : join.getRight(), targetScan, predicates);
+              inLeft ? join.getLeft() : join.getRight(), targetScan, predicates, requireAll);
     }
     return false;
   }
@@ -784,7 +799,7 @@ public class HeavyDBDifferentValueAggregateJoinRule extends RelOptRule {
     if (node instanceof RexLiteral) {
       return node;
     }
-    if (node instanceof RexCall) {
+    if (node.getClass() == RexCall.class) {
       final RexCall call = (RexCall) node;
       final List<RexNode> operands = new ArrayList<RexNode>();
       for (RexNode operand : call.getOperands()) {
@@ -816,7 +831,7 @@ public class HeavyDBDifferentValueAggregateJoinRule extends RelOptRule {
       return leftLiteral.getTypeName() == rightLiteral.getTypeName() &&
               Objects.equals(leftLiteral.getValue3(), rightLiteral.getValue3());
     }
-    if (left instanceof RexCall && right instanceof RexCall) {
+    if (left.getClass() == RexCall.class && right.getClass() == RexCall.class) {
       final RexCall leftCall = (RexCall) left;
       final RexCall rightCall = (RexCall) right;
       if (!leftCall.getOperator().equals(rightCall.getOperator())) {

@@ -454,6 +454,7 @@ class TableConstraintTest : public CreateAndDropTableDdlTest {
 class JoinRewriteRowsTest : public TableConstraintTest {
  protected:
   void checkResults(const std::string& query, const ExpectedResult& expected) {
+    SCOPED_TRACE(query);
     const auto rewrites = system_parameters_.enable_experimental_query_rewrites;
     const auto trust = system_parameters_.trust_unenforced_table_constraints;
     ScopeGuard restore = [&] {
@@ -544,6 +545,92 @@ TEST_F(JoinRewriteRowsTest, ForeignKeyAggregateWindowSeesOnlyJoinedRows) {
       "(SELECT d.k, d.name, SUM(f.b) OVER (PARTITION BY f.a) AS w "
       "FROM rw_dim d JOIN rw_fact f ON f.dk = d.k) t GROUP BY k, name;",
       {{i(1), "c", i(2)}});
+}
+
+TEST_F(JoinRewriteRowsTest, ScalarCountOfMembershipCountsRowsNotKeys) {
+  sql("CREATE TABLE rw_candidates (k INT);");
+  sql("CREATE TABLE rw_keys (k INT);");
+  sql("INSERT INTO rw_candidates VALUES (1), (1), (2), (NULL);");
+  sql("INSERT INTO rw_keys VALUES (1), (1), (3);");
+  checkResults("SELECT COUNT(*) FROM rw_candidates WHERE k IN (SELECT k FROM rw_keys);",
+               {{i(2)}});
+}
+
+TEST_F(JoinRewriteRowsTest, PairSupersetMustPreserveItsOwnFiltersAndScan) {
+  sql("CREATE TABLE rw_pair (k INT, v INT, quantity INT);");
+  sql("INSERT INTO rw_pair VALUES (1,10,10), (1,20,1);");
+  checkResults(
+      "SELECT a.k,a.v FROM rw_pair a JOIN ("
+      "SELECT p.k,p.v,MIN(TRUE) marker FROM "
+      "(SELECT k,v,quantity*2 AS q FROM rw_pair) p JOIN rw_pair d "
+      "ON p.k=d.k AND p.v<>d.v WHERE p.q>10 GROUP BY p.k,p.v) e "
+      "ON a.k=e.k AND a.v=e.v ORDER BY a.v;",
+      {{i(1), i(10)}});
+  checkResults(
+      "SELECT o.k,o.v FROM (SELECT b.k,b.v FROM rw_pair a JOIN rw_pair b "
+      "ON a.k=b.k WHERE a.quantity>5) o JOIN "
+      "(SELECT p.k,p.v,MIN(TRUE) marker FROM rw_pair p JOIN rw_pair d "
+      "ON p.k=d.k AND p.v<>d.v WHERE p.quantity>5 GROUP BY p.k,p.v) e "
+      "ON o.k=e.k AND o.v=e.v ORDER BY o.v;",
+      {{i(1), i(10)}});
+  sql("CREATE TABLE rw_alias (k INT,v INT);");
+  sql("INSERT INTO rw_alias VALUES (1,2), (2,9), (1,3);");
+  checkResults(
+      "SELECT o.k,o.v FROM "
+      "(SELECT t1.k,t1.v FROM rw_alias t1 JOIN rw_alias t2 ON t1.v=t2.k) o "
+      "JOIN (SELECT p.k,p.v,MIN(TRUE) marker FROM "
+      "(SELECT t2.k,t2.v FROM rw_alias t1 JOIN rw_alias t2 ON t1.v=t2.k) p "
+      "JOIN rw_alias d ON p.k=d.k AND p.v<>d.v GROUP BY p.k,p.v) a "
+      "ON o.k=a.k AND o.v=a.v;",
+      {});
+}
+
+TEST_F(JoinRewriteRowsTest, ExtremaDoesNotEquateDistinctScalarSubqueries) {
+  sql("CREATE TABLE rw_part (k INT NOT NULL, sz INT, PRIMARY KEY(k));");
+  sql("CREATE TABLE rw_price (pk INT NOT NULL, sk INT NOT NULL, price INT);");
+  sql("INSERT INTO rw_part VALUES (1,15);");
+  sql("INSERT INTO rw_price VALUES (1,1,10), (1,2,20), (1,3,30);");
+  checkResults(
+      "SELECT ps.pk,ps.sk,p.sz FROM rw_part p,rw_price ps "
+      "WHERE p.k=ps.pk AND p.sz=15 "
+      "AND ps.price>(SELECT AVG(price) FROM rw_price) "
+      "AND ps.price=(SELECT MIN(ps2.price) FROM rw_price ps2 WHERE ps2.pk=p.k "
+      "AND ps2.price>(SELECT AVG(price) FROM rw_price WHERE sk=1));",
+      {});
+}
+
+TEST_F(JoinRewriteRowsTest, PairedExistsCountsOnlySurvivingCandidateRows) {
+  sql("CREATE TABLE rw_line (k INT,v INT,received INT,committed INT);");
+  sql("CREATE TABLE rw_dim (k INT NOT NULL, label TEXT, PRIMARY KEY(k));");
+  sql("CREATE TABLE rw_match (k INT);");
+  sql("INSERT INTO rw_dim VALUES (10,'A'), (20,'B'), (30,'C');");
+  const auto query = [](const std::string& group,
+                        const std::string& base,
+                        const std::string& correlated_key,
+                        bool filtered) {
+    const auto correlation = "l." + correlated_key + "=f.k AND l.v<>f.v";
+    return "SELECT " + group + ", COUNT(*) FROM rw_line f " + base + " WHERE " +
+           (filtered ? "f.received>f.committed AND " : "") +
+           "EXISTS (SELECT 1 FROM rw_line l WHERE " + correlation +
+           ") AND "
+           "NOT EXISTS (SELECT 1 FROM rw_line l WHERE " +
+           correlation + " AND l.received>l.committed) GROUP BY " + group +
+           " ORDER BY 1;";
+  };
+  const std::string dimension = "JOIN rw_dim d ON f.v=d.k";
+  sql("INSERT INTO rw_line VALUES (1,10,5,2), (7,20,0,1);");
+  checkResults(query("d.label", dimension, "committed", true), {{"A", i(1)}});
+  sql("TRUNCATE TABLE rw_line;");
+  sql("INSERT INTO rw_line VALUES (1,10,5,1), (1,10,6,1), (1,20,0,1);");
+  sql("INSERT INTO rw_match VALUES (5);");
+  checkResults(
+      query("d.label", dimension + " JOIN rw_match x ON x.k=f.received", "k", true),
+      {{"A", i(1)}});
+  sql("TRUNCATE TABLE rw_line;");
+  sql("INSERT INTO rw_line VALUES (1,10,0,30), (1,20,0,30);");
+  checkResults(
+      query("e.label", dimension + " JOIN rw_dim e ON e.k=f.committed", "k", false),
+      {{"C", i(2)}});
 }
 
 TEST_F(JoinRewriteRowsTest, CountDistributionMatchesNativeCountWidth) {
@@ -691,6 +778,509 @@ TEST_F(JoinRewriteRowsTest, ScalarMinimumDoesNotRequireWindowFunctions) {
       "AND p.size_col=15 AND s.price=(SELECT MIN(m.price) FROM rw_supply m "
       "WHERE m.k=p.k) ORDER BY s.k;",
       {{i(1), i(1)}, {i(2), i(3)}});
+}
+
+class KeyRewriteExecutionTest : public JoinRewriteRowsTest {
+ protected:
+  void SetUp() override {
+    TableConstraintTest::SetUp();
+    for (const auto* dimension : {"kr_dim1", "kr_dim2"}) {
+      sql("CREATE TABLE " + std::string(dimension) +
+          " (k INT NOT NULL, x INT, CONSTRAINT " + dimension + "_pk PRIMARY KEY (k));");
+      sql("INSERT INTO " + std::string(dimension) +
+          " VALUES (1, 10), (2, 20), (3, 30), (4, 40), (5, 50);");
+    }
+    sql("CREATE TABLE kr_dim_duplicates (k INT NOT NULL, x INT);");
+    sql("INSERT INTO kr_dim_duplicates VALUES (1, 10), (1, 10), (2, 20);");
+    sql("CREATE TABLE kr_fact (f1 INT, f2 INT, amt INT);");
+    sql("INSERT INTO kr_fact VALUES (1, 1, 5), (2, 2, 7), (2, 3, NULL), (3, 3, NULL), "
+        "(4, 4, 9), (4, 1, 11), (5, 5, 2), (NULL, 1, 3), (1, 2, 4), (6, 1, 8), "
+        "(3, 1, 1), (2, 5, 6);");
+    sql("CREATE TABLE kr_a (a INT NOT NULL, a2 SMALLINT NOT NULL);");
+    sql("INSERT INTO kr_a VALUES (1, 1), (2, 2), (3, 3), (3, 3), (4, 4), (5, 5);");
+    sql("CREATE TABLE kr_b (b2 INT NOT NULL, b3 INT NOT NULL);");
+    sql("INSERT INTO kr_b VALUES (2, 2), (3, 3), (3, 3), (9, 9);");
+    sql("CREATE TABLE kr_c (b2 INT NOT NULL);");
+    sql("CREATE TABLE kr_values (g INT NOT NULL, d DOUBLE NOT NULL, i INT NOT NULL);");
+    sql("INSERT INTO kr_values VALUES (1, 0.0, 1), (1, -0.0, 1), (1, 1.5, 2), "
+        "(1, 1.5, 2), (2, 2.5, 3), (2, 2.5, 3), (3, 7.0, 4);");
+    sql("CREATE TABLE kr_items (pk INT, q INT);");
+    sql("INSERT INTO kr_items VALUES (1, 1), (1, 10), (1, 20), (1, 30), (3, 5), (3, 50), "
+        "(3, 2), (5, 7), (5, 70), (2, 1), (2, 100), (4, 4), (NULL, 9);");
+    sql("CREATE TABLE kr_parts (pk INT NOT NULL, brand TEXT, CONSTRAINT kr_parts_pk "
+        "PRIMARY KEY (pk));");
+    sql("INSERT INTO kr_parts VALUES (1, 'B1'), (2, 'B2'), (3, 'B1'), (4, 'B2'), "
+        "(5, 'B1'), (6, 'B2');");
+  }
+};
+
+TEST_F(KeyRewriteExecutionTest, KeyPreservingAggregateKeepsGroupSums) {
+  checkResults(
+      "SELECT a1.k, a1.x, SUM(amt) FROM kr_fact f JOIN kr_dim1 a1 ON f1=a1.k GROUP BY "
+      "a1.k, a1.x ORDER BY 1",
+      {{i(1), i(10), i(9)},
+       {i(2), i(20), i(13)},
+       {i(3), i(30), i(1)},
+       {i(4), i(40), i(20)},
+       {i(5), i(50), i(2)}});
+  checkResults(
+      "SELECT a1.k, a1.x, SUM(amt*2) FROM kr_fact f JOIN kr_dim1 a1 ON f1=a1.k GROUP BY "
+      "a1.k, a1.x ORDER BY 1",
+      {{i(1), i(10), i(18)},
+       {i(2), i(20), i(26)},
+       {i(3), i(30), i(2)},
+       {i(4), i(40), i(40)},
+       {i(5), i(50), i(4)}});
+  checkResults(
+      "SELECT a1.k, a1.x, SUM(amt) FROM kr_fact f JOIN kr_dim1 a1 ON f1=a1.k WHERE amt > "
+      "3 GROUP BY a1.k, a1.x ORDER BY 1",
+      {{i(1), i(10), i(9)}, {i(2), i(20), i(13)}, {i(4), i(40), i(20)}});
+  checkResults(
+      "SELECT a1.k, a1.x, a2.x, SUM(amt) FROM kr_fact f, kr_dim1 a1, kr_dim2 a2 WHERE "
+      "f1=a1.k AND f2=a2.k GROUP BY a1.k, a1.x, a2.x ORDER BY 1,3",
+      {{i(1), i(10), i(10), i(5)},
+       {i(1), i(10), i(20), i(4)},
+       {i(2), i(20), i(20), i(7)},
+       {i(2), i(20), i(30), Null},
+       {i(2), i(20), i(50), i(6)},
+       {i(3), i(30), i(10), i(1)},
+       {i(3), i(30), i(30), Null},
+       {i(4), i(40), i(10), i(11)},
+       {i(4), i(40), i(40), i(9)},
+       {i(5), i(50), i(50), i(2)}});
+  checkResults(
+      "SELECT a1.k, a1.x, SUM(amt) FROM kr_fact f JOIN kr_dim1 a1 ON f1=a1.k WHERE "
+      "f.f2=3 GROUP BY a1.k, a1.x ORDER BY 1",
+      {{i(2), i(20), Null}, {i(3), i(30), Null}});
+}
+
+TEST_F(KeyRewriteExecutionTest, KeyPreservingAggregateRequiresUniqueDimension) {
+  checkResults(
+      "SELECT d.k, d.x, SUM(amt) FROM kr_fact f JOIN kr_dim_duplicates d ON f1 = d.k "
+      "GROUP BY d.k, d.x ORDER BY 1",
+      {{i(1), i(10), i(18)}, {i(2), i(20), i(13)}});
+}
+
+TEST_F(KeyRewriteExecutionTest, AggregateJoinReductionKeepsScalarSubqueryResults) {
+  checkResults(
+      "SELECT SUM(l.q) FROM kr_items l, kr_parts p WHERE p.pk = l.pk AND p.brand = 'B1' "
+      "AND l.q < (SELECT 0.5 * AVG(l2.q) FROM kr_items l2 WHERE l2.pk = p.pk)",
+      {{i(15)}});
+  checkResults(
+      "SELECT p.pk, l.q FROM kr_items l, kr_parts p WHERE p.pk = l.pk AND p.brand = 'B1' "
+      "AND l.q = (SELECT MIN(l2.q) FROM kr_items l2 WHERE l2.pk = p.pk) ORDER BY 1,2",
+      {{i(1), i(1)}, {i(3), i(2)}, {i(5), i(7)}});
+  checkResults(
+      "SELECT p.pk FROM kr_parts p WHERE p.brand='B1' AND p.pk IN (SELECT pk FROM "
+      "kr_items GROUP BY pk HAVING SUM(q) > 20) ORDER BY 1",
+      {{i(1)}, {i(3)}, {i(5)}});
+}
+
+TEST_F(KeyRewriteExecutionTest, DistinctAggregateJoinPruneOnlyDropsNonEmptyInputs) {
+  checkResults(
+      "SELECT DISTINCT a FROM kr_a, (SELECT COUNT(*) AS c FROM kr_b) s ORDER BY a",
+      {{i(1)}, {i(2)}, {i(3)}, {i(4)}, {i(5)}});
+  checkResults(
+      "SELECT DISTINCT a FROM kr_a, (SELECT COUNT(*) AS c FROM kr_c) s ORDER BY a",
+      {{i(1)}, {i(2)}, {i(3)}, {i(4)}, {i(5)}});
+  checkResults("SELECT DISTINCT 1 FROM kr_a, (SELECT COUNT(*) AS c FROM kr_b) s",
+               {{i(1)}});
+  checkResults("SELECT DISTINCT 1 FROM kr_c, (SELECT COUNT(*) AS c FROM kr_b) s",
+               ExpectedResult{});
+  checkResults(
+      "SELECT DISTINCT a FROM kr_a, (SELECT COUNT(*) AS c FROM kr_b WHERE b2 > 100) s "
+      "WHERE c > 0 ORDER BY a",
+      ExpectedResult{});
+}
+
+TEST_F(KeyRewriteExecutionTest, ExistenceCountKeepsDuplicateLeftRows) {
+  checkResults(
+      "SELECT a2, COUNT(*) FROM kr_a WHERE EXISTS (SELECT 1 FROM kr_b WHERE kr_b.b2 = "
+      "kr_a.a) GROUP BY a2 ORDER BY a2",
+      {{i(2), i(1)}, {i(3), i(2)}});
+  checkResults(
+      "SELECT a, COUNT(*) FROM kr_a WHERE a IN (SELECT b2 FROM kr_b) GROUP BY a ORDER BY "
+      "a",
+      {{i(2), i(1)}, {i(3), i(2)}});
+  checkResults(
+      "SELECT COUNT(*) FROM kr_b WHERE EXISTS (SELECT 1 FROM kr_a WHERE kr_a.a = "
+      "kr_b.b2)",
+      {{i(3)}});
+}
+
+TEST_F(KeyRewriteExecutionTest, NotInToAntiJoinKeepsNullFreeRows) {
+  checkResults("SELECT a FROM kr_a WHERE a NOT IN (SELECT b2 FROM kr_b) ORDER BY a",
+               {{i(1)}, {i(4)}, {i(5)}});
+  checkResults(
+      "SELECT a FROM kr_a WHERE a > 1 AND a NOT IN (SELECT b2 FROM kr_b) ORDER BY a",
+      {{i(4)}, {i(5)}});
+  checkResults("SELECT a2 FROM kr_a WHERE a NOT IN (SELECT b2 FROM kr_b) ORDER BY a2",
+               {{i(1)}, {i(4)}, {i(5)}});
+  checkResults(
+      "SELECT a FROM kr_a WHERE a = 1 OR a NOT IN (SELECT b2 FROM kr_b) ORDER BY a",
+      {{i(1)}, {i(4)}, {i(5)}});
+}
+
+TEST_F(KeyRewriteExecutionTest, SingleCountDistinctKeepsCounts) {
+  checkResults("SELECT g, COUNT(DISTINCT d) FROM kr_values GROUP BY g ORDER BY g",
+               {{i(1), i(2)}, {i(2), i(1)}, {i(3), i(1)}});
+  checkResults("SELECT g, COUNT(DISTINCT i) FROM kr_values GROUP BY g ORDER BY g",
+               {{i(1), i(2)}, {i(2), i(1)}, {i(3), i(1)}});
+  checkResults("SELECT COUNT(DISTINCT d) FROM kr_values", {{i(4)}});
+  checkResults("SELECT g, COUNT(DISTINCT d) FROM kr_values WHERE g > 100 GROUP BY g",
+               ExpectedResult{});
+  checkResults("SELECT COUNT(DISTINCT d) FROM kr_values WHERE g > 100", {{i(0)}});
+}
+
+TEST_F(TableConstraintTest, ScalarMaxAndMinJoinsReturnTheirOwnExtremum) {
+  const auto previous_rewrites = system_parameters_.enable_experimental_query_rewrites;
+  ScopeGuard restore = [&] {
+    system_parameters_.enable_experimental_query_rewrites = previous_rewrites;
+  };
+  sql("CREATE TABLE extrema_items (id INT, x INT);");
+  sql("INSERT INTO extrema_items VALUES (1, 5), (2, 5), (3, 7), (4, NULL), (5, 2);");
+  sql("CREATE TABLE extrema_values (v INT);");
+  sql("INSERT INTO extrema_values VALUES (5), (5), (2), (NULL), (4);");
+
+  const std::string max_query =
+      "SELECT t.id FROM extrema_items t JOIN (SELECT MAX(v) AS m FROM extrema_values) a "
+      "ON t.x = a.m ORDER BY 1";
+  const std::string min_query =
+      "SELECT t.id FROM extrema_items t JOIN (SELECT MIN(v) AS m FROM extrema_values) a "
+      "ON a.m = t.x ORDER BY 1";
+  for (const bool rewrites : {false, true}) {
+    system_parameters_.enable_experimental_query_rewrites = rewrites;
+    sqlAndCompareResult(max_query, {{i(1)}, {i(2)}});
+    sqlAndCompareResult(min_query, {{i(5)}});
+  }
+}
+
+class ExtremaRewriteExecutionTest : public JoinRewriteRowsTest {
+ protected:
+  void SetUp() override {
+    TableConstraintTest::SetUp();
+    sql("CREATE TABLE xr_li (ok INT, sk INT, pk INT, r INT, c INT);");
+    sql("INSERT INTO xr_li VALUES (1, 1, 1, 2, 1), (1, 2, 1, 1, 2), (2, 1, 2, 3, 1), (2, "
+        "1, 3, 3, 1), (3, 1, 1, 2, 1), (3, 2, 2, 2, 1), (3, 3, 3, 1, 2), (4, 1, 1, 5, "
+        "1), (4, NULL, 1, 5, 1), (5, 2, 2, 1, 1), (5, 3, 2, 1, 1), (6, 1, 1, 2, 1), "
+        "(NULL, 1, 1, 2, 1), (7, 1, 1, 2, 1), (7, 2, 1, 2, 1), (7, 2, 2, 2, 1);");
+    sql("CREATE TABLE xr_sup (sk INT NOT NULL, nk INT, CONSTRAINT xr_sup_pk PRIMARY KEY "
+        "(sk));");
+    sql("INSERT INTO xr_sup VALUES (1, 10), (2, 10), (3, 20), (4, 30);");
+    sql("CREATE TABLE xr_flags (pk INT NOT NULL, flag INT, CONSTRAINT xr_flags_pk "
+        "PRIMARY KEY (pk));");
+    sql("INSERT INTO xr_flags VALUES (1, 1), (2, 0), (3, 1);");
+    sql("CREATE TABLE xr_orders (o_orderkey INT NOT NULL, o_status INT, CONSTRAINT "
+        "xr_orders_pk PRIMARY KEY (o_orderkey));");
+    sql("INSERT INTO xr_orders VALUES (1, 1), (2, 1), (3, 0), (4, 1), (5, 1), (7, 1);");
+    sql("CREATE TABLE xr_items (id INT, x INT);");
+    sql("INSERT INTO xr_items VALUES (1, 5), (2, 5), (3, 7), (4, NULL), (5, 2);");
+    sql("CREATE TABLE xr_values (v INT);");
+    sql("INSERT INTO xr_values VALUES (5), (5), (2), (NULL), (4);");
+    sql("CREATE TABLE xr_nulls (v INT);");
+    sql("INSERT INTO xr_nulls VALUES (NULL), (NULL);");
+    sql("CREATE TABLE xr_empty (v INT);");
+    sql("CREATE TABLE xr_ps (pk INT, sk INT, qty INT, cost INT, junk INT);");
+    sql("INSERT INTO xr_ps VALUES (1, 1, 10, 1, 0), (1, 2, 3, 1, 0), (2, 1, 8, 2, 0), "
+        "(2, 1, 8, 3, 0), (3, 2, NULL, 1, 0), (3, 3, 20, 5, 0), (4, 4, 1, 1, 0);");
+    sql("CREATE TABLE xr_lines (pk INT, sk INT, q INT);");
+    sql("INSERT INTO xr_lines VALUES (1, 1, 4), (1, 1, 6), (1, 2, 8), (2, 1, 2), (2, 1, "
+        "NULL), (3, 3, 10), (3, 3, 10), (3, 2, NULL);");
+    sql("CREATE TABLE xr_parts (pk INT, nm INT);");
+    sql("INSERT INTO xr_parts VALUES (1, 1), (2, 1), (3, 0), (4, 1);");
+    sql("CREATE TABLE xr_fact (k INT, v INT, x INT);");
+    sql("INSERT INTO xr_fact VALUES (1, 5, 100), (1, 6, 101), (2, 3, 102), (2, 3, 103), "
+        "(3, 9, 104), (NULL, 5, 105), (1, 5, 106);");
+    sql("CREATE TABLE xr_dim (k INT NOT NULL, p INT, CONSTRAINT xr_dim_pk PRIMARY KEY "
+        "(k));");
+    sql("INSERT INTO xr_dim VALUES (1, 15), (2, 15), (3, 20);");
+    sql("CREATE TABLE xr_src (g INT, m INT);");
+    sql("INSERT INTO xr_src VALUES (1, 5), (1, 7), (2, 3), (2, 3), (2, 4), (3, 9), (3, "
+        "NULL), (4, 1);");
+    sql("CREATE TABLE xr_extra (k INT NOT NULL, q INT, CONSTRAINT xr_extra_pk PRIMARY "
+        "KEY (k));");
+    sql("INSERT INTO xr_extra VALUES (100, 7), (101, 8), (102, 9), (103, 9), (104, 1), "
+        "(106, 2), (105, 3);");
+  }
+};
+
+TEST_F(ExtremaRewriteExecutionTest, DifferentValueKeepsExistsResults) {
+  checkResults(
+      "SELECT l1.ok, l1.sk FROM xr_li l1 WHERE EXISTS (SELECT 1 FROM xr_li l2 WHERE "
+      "l2.ok=l1.ok AND l2.sk<>l1.sk) ORDER BY 1,2",
+      {{i(1), i(1)},
+       {i(1), i(2)},
+       {i(3), i(1)},
+       {i(3), i(2)},
+       {i(3), i(3)},
+       {i(5), i(2)},
+       {i(5), i(3)},
+       {i(7), i(1)},
+       {i(7), i(2)},
+       {i(7), i(2)}});
+  checkResults(
+      "SELECT l1.ok FROM xr_li l1 WHERE l1.r>l1.c AND EXISTS (SELECT 1 FROM xr_li l2 "
+      "WHERE l2.ok=l1.ok AND l2.sk<>l1.sk) ORDER BY 1",
+      {{i(1)}, {i(3)}, {i(3)}, {i(7)}, {i(7)}, {i(7)}});
+  checkResults(
+      "SELECT l1.sk FROM xr_li l1 JOIN xr_orders ON o_orderkey=l1.ok WHERE o_status=1 "
+      "AND EXISTS (SELECT 1 FROM xr_li l2 WHERE l2.ok=l1.ok AND l2.sk<>l1.sk) ORDER BY 1",
+      {{i(1)}, {i(1)}, {i(2)}, {i(2)}, {i(2)}, {i(2)}, {i(3)}});
+  checkResults(
+      "SELECT l1.ok FROM xr_li l1 WHERE EXISTS (SELECT 1 FROM xr_li l2 WHERE l2.ok=l1.ok "
+      "AND l2.sk<>l1.sk AND l2.r>l1.c) ORDER BY 1",
+      {{i(3)}, {i(3)}, {i(7)}, {i(7)}, {i(7)}});
+  checkResults(
+      "SELECT l1.ok FROM xr_li l1 WHERE EXISTS (SELECT 1 FROM xr_li l2 WHERE l2.ok=l1.ok "
+      "AND l2.c=l1.c AND l2.sk<>l1.sk) ORDER BY 1",
+      {{i(3)}, {i(3)}, {i(5)}, {i(5)}, {i(7)}, {i(7)}, {i(7)}});
+  checkResults(
+      "SELECT l1.ok, l1.sk FROM xr_li l1 JOIN (SELECT p.ok, p.sk, MIN(1) m FROM xr_li p "
+      "JOIN xr_li d ON p.ok=d.ok AND p.sk<>d.sk WHERE p.r>p.c GROUP BY p.ok, p.sk) e ON "
+      "l1.ok=e.ok AND l1.sk=e.sk ORDER BY 1,2",
+      {{i(1), i(1)},
+       {i(3), i(1)},
+       {i(3), i(2)},
+       {i(7), i(1)},
+       {i(7), i(2)},
+       {i(7), i(2)}});
+  checkResults(
+      "SELECT b.ok, b.sk FROM xr_li a JOIN xr_li b ON a.pk=b.pk AND a.r=b.r WHERE "
+      "a.r>a.c AND EXISTS (SELECT 1 FROM xr_li d WHERE d.ok=b.ok AND d.sk<>b.sk) ORDER "
+      "BY 1,2",
+      {{i(1), i(1)}, {i(1), i(1)}, {i(1), i(1)}, {i(1), i(1)}, {i(1), i(1)}, {i(1), i(1)},
+       {i(3), i(1)}, {i(3), i(1)}, {i(3), i(1)}, {i(3), i(1)}, {i(3), i(1)}, {i(3), i(1)},
+       {i(3), i(2)}, {i(3), i(2)}, {i(7), i(1)}, {i(7), i(1)}, {i(7), i(1)}, {i(7), i(1)},
+       {i(7), i(1)}, {i(7), i(1)}, {i(7), i(2)}, {i(7), i(2)}, {i(7), i(2)}, {i(7), i(2)},
+       {i(7), i(2)}, {i(7), i(2)}, {i(7), i(2)}, {i(7), i(2)}});
+}
+
+TEST_F(ExtremaRewriteExecutionTest, PairedDifferentValueKeepsCounts) {
+  checkResults(
+      "SELECT l1.ok, COUNT(*) FROM xr_li l1 WHERE l1.r>l1.c AND EXISTS (SELECT 1 FROM "
+      "xr_li l2 WHERE l2.ok=l1.ok AND l2.sk<>l1.sk) AND NOT EXISTS (SELECT 1 FROM xr_li "
+      "l3 WHERE l3.ok=l1.ok AND l3.sk<>l1.sk AND l3.r>l3.c) GROUP BY l1.ok ORDER BY 1",
+      {{i(1), i(1)}});
+  checkResults(
+      "SELECT l1.ok, COUNT(*) FROM xr_li l1 WHERE EXISTS (SELECT 1 FROM xr_li l2 WHERE "
+      "l2.ok=l1.ok AND l2.sk<>l1.sk) AND NOT EXISTS (SELECT 1 FROM xr_li l3 WHERE "
+      "l3.ok=l1.ok AND l3.sk<>l1.sk AND l3.r>l3.c) GROUP BY l1.ok ORDER BY 1",
+      {{i(1), i(1)}, {i(5), i(2)}});
+  checkResults(
+      "SELECT s.nk, COUNT(*) FROM xr_li l1 JOIN xr_sup s ON s.sk=l1.sk WHERE l1.r>l1.c "
+      "AND EXISTS (SELECT 1 FROM xr_li l2 WHERE l2.ok=l1.ok AND l2.sk<>l1.sk) AND NOT "
+      "EXISTS (SELECT 1 FROM xr_li l3 WHERE l3.ok=l1.ok AND l3.sk<>l1.sk AND l3.r>l3.c) "
+      "GROUP BY s.nk ORDER BY 1",
+      {{i(10), i(1)}});
+  checkResults(
+      "SELECT s.nk, COUNT(*) FROM xr_li l1 JOIN xr_sup s ON s.sk=l1.sk WHERE l1.r>l1.c "
+      "AND l1.c=1 AND EXISTS (SELECT 1 FROM xr_li l2 WHERE l2.ok=l1.ok AND l2.sk<>l1.sk) "
+      "AND NOT EXISTS (SELECT 1 FROM xr_li l3 WHERE l3.ok=l1.ok AND l3.sk<>l1.sk AND "
+      "l3.r>l3.c) GROUP BY s.nk ORDER BY 1",
+      {{i(10), i(1)}});
+  checkResults(
+      "SELECT s.nk, COUNT(*) FROM xr_li l1 JOIN xr_sup s ON s.sk=l1.sk JOIN xr_flags p "
+      "ON p.pk=l1.pk AND p.flag=1 WHERE l1.r>l1.c AND EXISTS (SELECT 1 FROM xr_li l2 "
+      "WHERE l2.ok=l1.ok AND l2.sk<>l1.sk) AND NOT EXISTS (SELECT 1 FROM xr_li l3 WHERE "
+      "l3.ok=l1.ok AND l3.sk<>l1.sk AND l3.r>l3.c) GROUP BY s.nk ORDER BY 1",
+      {{i(10), i(1)}});
+  checkResults(
+      "SELECT s.nk, COUNT(*) FROM xr_li l1 JOIN xr_sup s ON s.sk=l1.sk JOIN xr_orders o "
+      "ON o.o_orderkey=l1.ok AND o.o_status=1 WHERE l1.r>l1.c AND EXISTS (SELECT 1 FROM "
+      "xr_li l2 WHERE l2.ok=l1.ok AND l2.sk<>l1.sk) AND NOT EXISTS (SELECT 1 FROM xr_li "
+      "l3 WHERE l3.ok=l1.ok AND l3.sk<>l1.sk AND l3.r>l3.c) GROUP BY s.nk ORDER BY 1",
+      {{i(10), i(1)}});
+  checkResults(
+      "SELECT l1.ok, COUNT(*) FROM xr_li l1 WHERE EXISTS (SELECT 1 FROM xr_li l2 WHERE "
+      "l2.ok=l1.ok AND l2.sk<>l1.sk) AND NOT EXISTS (SELECT 1 FROM xr_li l3 WHERE "
+      "l3.ok=l1.ok AND l3.sk<>l1.sk AND l3.r>l1.c) GROUP BY l1.ok ORDER BY 1",
+      {{i(1), i(2)}, {i(3), i(1)}, {i(5), i(2)}});
+  checkResults(
+      "SELECT l1.ok, COUNT(*) FROM xr_li l1 WHERE EXISTS (SELECT 1 FROM xr_li l2 WHERE "
+      "l2.ok=l1.ok AND l2.sk<>l1.sk) AND NOT EXISTS (SELECT 1 FROM xr_li l3 WHERE "
+      "l3.ok=l1.ok AND l3.sk<>l1.sk) GROUP BY l1.ok ORDER BY 1",
+      ExpectedResult{});
+  checkResults(
+      "SELECT l1.ok, COUNT(*) FROM xr_li l1 WHERE EXISTS (SELECT 1 FROM xr_li l2 WHERE "
+      "l2.ok=l1.ok AND l2.sk<>l1.sk) AND NOT EXISTS (SELECT 1 FROM xr_li l3 WHERE "
+      "l3.ok=l1.ok AND l3.pk<>l1.pk AND l3.r>l3.c) GROUP BY l1.ok ORDER BY 1",
+      {{i(1), i(2)}, {i(5), i(2)}});
+}
+
+TEST_F(ExtremaRewriteExecutionTest, PayloadRulesKeepAggregateJoinResults) {
+  checkResults(
+      "SELECT DISTINCT ps.sk FROM xr_ps ps JOIN xr_parts p ON ps.pk=p.pk JOIN (SELECT "
+      "pk,sk,MIN(q) m FROM xr_lines GROUP BY pk,sk) a ON ps.pk=a.pk AND ps.sk=a.sk WHERE "
+      "ps.qty > a.m ORDER BY 1",
+      {{i(1)}, {i(3)}});
+  checkResults(
+      "SELECT ps.sk FROM xr_ps ps JOIN xr_parts p ON ps.pk=p.pk JOIN (SELECT "
+      "pk,sk,MAX(q) m FROM xr_lines GROUP BY pk,sk) a ON ps.pk=a.pk AND ps.sk=a.sk WHERE "
+      "ps.qty > a.m AND p.nm=1 GROUP BY ps.sk ORDER BY 1",
+      {{i(1)}});
+  checkResults(
+      "SELECT sk FROM xr_ps WHERE qty > (SELECT 0.5*SUM(q) FROM xr_lines WHERE "
+      "xr_lines.pk=xr_ps.pk AND xr_lines.sk=xr_ps.sk) GROUP BY sk ORDER BY 1",
+      {{i(1)}, {i(3)}});
+  checkResults(
+      "SELECT ps.sk, COUNT(*) FROM xr_ps ps JOIN xr_parts p ON ps.pk=p.pk JOIN (SELECT "
+      "pk,sk,MIN(q) m FROM xr_lines GROUP BY pk,sk) a ON ps.pk=a.pk AND ps.sk=a.sk WHERE "
+      "ps.qty > a.m GROUP BY ps.sk ORDER BY 1",
+      {{i(1), i(3)}, {i(3), i(1)}});
+  checkResults(
+      "SELECT f.x, d.p FROM xr_fact f JOIN xr_dim d ON f.k=d.k JOIN (SELECT g, MIN(m) mm "
+      "FROM xr_src GROUP BY g) a ON d.k=a.g AND f.v=a.mm ORDER BY 1",
+      {{i(100), i(15)},
+       {i(102), i(15)},
+       {i(103), i(15)},
+       {i(104), i(20)},
+       {i(106), i(15)}});
+  checkResults(
+      "SELECT f.x FROM xr_fact f JOIN xr_dim d ON f.k=d.k JOIN (SELECT g, MIN(m) mm FROM "
+      "xr_src GROUP BY g) a ON a.g=d.k AND f.v=a.mm WHERE d.p=15 ORDER BY 1",
+      {{i(100)}, {i(102)}, {i(103)}, {i(106)}});
+  checkResults(
+      "SELECT f.x, d.p, e.q FROM xr_fact f JOIN xr_extra e ON f.x=e.k JOIN xr_dim d ON "
+      "f.k=d.k JOIN (SELECT g, MAX(m) mm FROM xr_src GROUP BY g) a ON a.g=d.k AND "
+      "f.v=a.mm ORDER BY 1",
+      {{i(104), i(20), i(1)}});
+  checkResults(
+      "SELECT f.x FROM xr_fact f JOIN xr_dim d ON f.k=d.k JOIN (SELECT g, MIN(m) mm FROM "
+      "xr_src GROUP BY g) a ON a.g=d.k AND f.v=a.mm AND d.p=a.mm ORDER BY 1",
+      ExpectedResult{});
+}
+
+TEST_F(ExtremaRewriteExecutionTest, ScalarMaxJoinKeepsTiesAndNulls) {
+  checkResults(
+      "SELECT t.id FROM xr_items t JOIN (SELECT MAX(v) AS m FROM xr_values) a ON t.x=a.m "
+      "ORDER BY 1",
+      {{i(1)}, {i(2)}});
+  checkResults(
+      "SELECT t.id FROM xr_items t JOIN (SELECT MAX(v) AS m FROM xr_empty) a ON t.x=a.m "
+      "ORDER BY 1",
+      ExpectedResult{});
+  checkResults(
+      "SELECT t.id FROM xr_items t JOIN (SELECT MAX(v) AS m FROM xr_nulls) a ON t.x=a.m "
+      "ORDER BY 1",
+      ExpectedResult{});
+  checkResults(
+      "SELECT t.id FROM xr_items t JOIN (SELECT MAX(v) AS m FROM xr_values WHERE v<5) a "
+      "ON t.x=a.m ORDER BY 1",
+      ExpectedResult{});
+  checkResults(
+      "SELECT id FROM xr_items WHERE x = (SELECT MAX(v) FROM xr_values) ORDER BY 1",
+      {{i(1)}, {i(2)}});
+  checkResults(
+      "SELECT t.id, a.m FROM xr_items t LEFT JOIN (SELECT MAX(v) AS m FROM xr_values) a "
+      "ON t.x=a.m ORDER BY 1",
+      {{i(1), i(5)}, {i(2), i(5)}, {i(3), Null}, {i(4), Null}, {i(5), Null}});
+  checkResults(
+      "SELECT t.id FROM xr_items t JOIN (SELECT MAX(v) AS m, MIN(v) AS n FROM xr_values) "
+      "a ON t.x=a.m ORDER BY 1",
+      {{i(1)}, {i(2)}});
+}
+
+class OuterJoinRewriteExecutionTest : public JoinRewriteRowsTest {
+ protected:
+  void SetUp() override {
+    TableConstraintTest::SetUp();
+    sql("CREATE TABLE oj_l (id INT, k INT, v INT);");
+    sql("INSERT INTO oj_l VALUES (1, 1, 5), (2, 1, 6), (3, 2, 7), (NULL, 3, 8);");
+    sql("CREATE TABLE oj_o (id INT, x INT, y INT);");
+    sql("INSERT INTO oj_o VALUES (1, 10, 1), (1, NULL, 2), (3, -5, 3), (NULL, 4, 4);");
+    sql("CREATE TABLE oj_c (k INT, v INT);");
+    sql("INSERT INTO oj_c VALUES (1, 10), (1, 11), (2, 20), (3, 30), (NULL, 40);");
+    sql("CREATE TABLE oj_ord (k INT, w INT);");
+    sql("INSERT INTO oj_ord VALUES (1, 100), (1, 101), (1, 102), (NULL, 200), (5, 500);");
+    sql("CREATE TABLE oj_cpk (k INT NOT NULL, v INT, CONSTRAINT oj_cpk_pk PRIMARY KEY "
+        "(k));");
+    sql("INSERT INTO oj_cpk VALUES (1, 10), (2, 20), (3, 30);");
+    sql("CREATE TABLE oj_c2 (a INT, b INT);");
+    sql("INSERT INTO oj_c2 VALUES (1, 1), (1, 2), (2, 1), (NULL, 1);");
+    sql("CREATE TABLE oj_o2 (a INT, b INT);");
+    sql("INSERT INTO oj_o2 VALUES (1, 1), (1, 1), (2, 2), (NULL, 1);");
+  }
+};
+
+TEST_F(OuterJoinRewriteExecutionTest, StrengthReductionKeepsFilteredAggregateGroups) {
+  checkResults(
+      "SELECT l.k, SUM(o.x) FROM oj_l l LEFT JOIN oj_o o ON l.id=o.id GROUP BY l.k "
+      "HAVING SUM(o.x) > 0 ORDER BY 1 NULLS FIRST",
+      {{i(1), i(10)}});
+  checkResults(
+      "SELECT l.id, MAX(o.x) FROM oj_l l LEFT JOIN oj_o o ON l.id=o.id GROUP BY l.id "
+      "HAVING MAX(o.x) IS NOT NULL ORDER BY 1 NULLS FIRST",
+      {{i(1), i(10)}, {i(3), i(-5)}});
+  checkResults(
+      "SELECT id FROM (SELECT l.id, AVG(o.x) a FROM oj_l l LEFT JOIN oj_o o ON l.id=o.id "
+      "GROUP BY l.id) t WHERE a >= 1 AND id > 0 ORDER BY 1 NULLS FIRST",
+      {{i(1)}});
+  checkResults(
+      "SELECT * FROM (SELECT l.id, MIN(CAST(o.x AS BIGINT)) m FROM oj_l l LEFT JOIN oj_o "
+      "o ON l.id=o.id GROUP BY l.id) t WHERE m < 100 ORDER BY 1 NULLS FIRST",
+      {{i(1), i(10)}, {i(3), i(-5)}});
+  checkResults(
+      "SELECT l.id, SUM(o.x), MAX(o.y) FROM oj_l l LEFT JOIN oj_o o ON l.id=o.id GROUP "
+      "BY l.id HAVING NOT (SUM(o.x) IS NULL) ORDER BY 1 NULLS FIRST",
+      {{i(1), i(10), i(2)}, {i(3), i(-5), i(3)}});
+  checkResults(
+      "SELECT l.id, COUNT(o.x) FROM oj_l l LEFT JOIN oj_o o ON l.id=o.id GROUP BY l.id "
+      "HAVING COUNT(o.x) > 0 ORDER BY 1 NULLS FIRST",
+      {{i(1), i(1)}, {i(3), i(1)}});
+  checkResults(
+      "SELECT l.id, SUM(o.x) FROM oj_l l LEFT JOIN oj_o o ON l.id=o.id GROUP BY l.id "
+      "HAVING SUM(o.x) > 0 OR l.id > 1 ORDER BY 1 NULLS FIRST",
+      {{i(1), i(10)}, {i(2), Null}, {i(3), i(-5)}});
+  checkResults(
+      "SELECT l.id, SUM(l.v) FROM oj_l l LEFT JOIN oj_o o ON l.id=o.id GROUP BY l.id "
+      "HAVING SUM(l.v) > 0 ORDER BY 1 NULLS FIRST",
+      {{Null, i(8)}, {i(1), i(10)}, {i(2), i(6)}, {i(3), i(7)}});
+}
+
+TEST_F(OuterJoinRewriteExecutionTest, AntiJoinKeepsNotExistsResults) {
+  checkResults(
+      "SELECT c.k, c.v FROM oj_c c WHERE NOT EXISTS (SELECT 1 FROM oj_ord o WHERE o.k = "
+      "c.k) ORDER BY 1 NULLS FIRST, 2 NULLS FIRST",
+      {{Null, i(40)}, {i(2), i(20)}, {i(3), i(30)}});
+  checkResults(
+      "SELECT COUNT(*) FROM oj_c c LEFT JOIN (SELECT k, MIN(TRUE) AS m FROM oj_ord GROUP "
+      "BY k) x ON c.k = x.k WHERE x.m IS NULL",
+      {{i(3)}});
+  checkResults(
+      "SELECT * FROM oj_c2 c WHERE NOT EXISTS (SELECT 1 FROM oj_o2 o WHERE o.a = c.a AND "
+      "o.b = c.b) ORDER BY 1 NULLS FIRST, 2 NULLS FIRST",
+      {{Null, i(1)}, {i(1), i(2)}, {i(2), i(1)}});
+  checkResults(
+      "SELECT k FROM oj_c c WHERE NOT EXISTS (SELECT 1 FROM oj_ord o WHERE o.k = c.k AND "
+      "o.w > 100) ORDER BY 1 NULLS FIRST",
+      {{Null}, {i(2)}, {i(3)}});
+  checkResults(
+      "SELECT COUNT(*), SUM(v) FROM oj_c c WHERE NOT EXISTS (SELECT 1 FROM oj_ord o "
+      "WHERE o.k = c.k)",
+      {{i(3), i(90)}});
+  checkResults(
+      "SELECT c.k FROM oj_c c LEFT JOIN (SELECT k, COUNT(*) AS n FROM oj_ord GROUP BY k) "
+      "x ON c.k = x.k WHERE x.n IS NULL ORDER BY 1 NULLS FIRST",
+      {{Null}, {i(2)}, {i(3)}});
+  checkResults(
+      "SELECT c.k FROM oj_c c WHERE EXISTS (SELECT 1 FROM oj_ord o WHERE o.k = c.k) "
+      "ORDER BY 1 NULLS FIRST",
+      {{i(1)}, {i(1)}});
+  checkResults(
+      "SELECT c.k, c.v FROM oj_c c LEFT JOIN (SELECT k, MIN(TRUE) AS m FROM oj_ord GROUP "
+      "BY k) x ON c.k = x.k AND c.v < 11 WHERE x.m IS NULL ORDER BY 1 NULLS FIRST, 2 "
+      "NULLS FIRST",
+      {{Null, i(40)}, {i(1), i(11)}, {i(2), i(20)}, {i(3), i(30)}});
+  checkResults(
+      "SELECT c.k FROM oj_c c LEFT JOIN (SELECT k, MIN(TRUE) AS m FROM oj_ord GROUP BY "
+      "k) x ON c.k = x.k WHERE x.m IS NULL OR c.v = 10 ORDER BY 1 NULLS FIRST",
+      {{Null}, {i(1)}, {i(2)}, {i(3)}});
+}
+
+TEST_F(OuterJoinRewriteExecutionTest, NotInWithNullableSubqueryReturnsNoRows) {
+  checkResults(
+      "SELECT k FROM oj_c WHERE k NOT IN (SELECT k FROM oj_ord) ORDER BY 1 NULLS FIRST",
+      ExpectedResult{});
 }
 
 class ForeignKeyReferenceColumnsTest

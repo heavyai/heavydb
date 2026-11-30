@@ -107,28 +107,20 @@ public class HeavyDBLargeFilteredTableJoinRule extends RelOptRule {
     // Keep selective filters below that input so the hash table is built from
     // the reduced relation rather than from the full table plus a residual
     // predicate evaluated during probing.
-    final PulledFilter rightPulled = new PulledFilter(right);
-    if (!leftPulled.hasPulledConditions() && !rightPulled.hasPulledConditions()) {
+    if (!leftPulled.hasPulledConditions()) {
       return;
     }
-
-    final RelNode newLeft = leftPulled.rel;
-    final RelNode newRight = rightPulled.rel;
-    final int leftFieldCount = newLeft.getRowType().getFieldCount();
 
     final List<RexNode> conditions = new ArrayList<RexNode>();
     conditions.addAll(RelOptUtil.conjunctions(join.getCondition()));
     conditions.addAll(leftPulled.pulledConditions);
-    for (RexNode condition : rightPulled.pulledConditions) {
-      conditions.add(RexUtil.shift(condition, leftFieldCount));
-    }
 
     final RexNode newCondition =
             RexUtil.composeConjunction(join.getCluster().getRexBuilder(), conditions);
     final Join newJoin = join.copy(join.getTraitSet(),
             newCondition,
-            newLeft,
-            newRight,
+            leftPulled.rel,
+            right,
             join.getJoinType(),
             join.isSemiJoinDone());
     call.transformTo(newJoin);
@@ -137,10 +129,8 @@ public class HeavyDBLargeFilteredTableJoinRule extends RelOptRule {
   private RelNode createSwappedJoin(
           Join join, RelNode originalLeft, RelNode originalRight, RelMetadataQuery mq) {
     final PulledFilter newLeftPulled = pullableFilter(originalRight, mq);
-    final PulledFilter newRightPulled = new PulledFilter(originalLeft);
     final int originalLeftFieldCount = originalLeft.getRowType().getFieldCount();
     final int originalRightFieldCount = originalRight.getRowType().getFieldCount();
-    final int newLeftFieldCount = newLeftPulled.rel.getRowType().getFieldCount();
 
     final RexNode swappedCondition = join.getCondition().accept(
             RexPermuteInputsShuttle.of(
@@ -148,16 +138,13 @@ public class HeavyDBLargeFilteredTableJoinRule extends RelOptRule {
     final List<RexNode> conditions = new ArrayList<RexNode>();
     conditions.addAll(RelOptUtil.conjunctions(swappedCondition));
     conditions.addAll(newLeftPulled.pulledConditions);
-    for (RexNode condition : newRightPulled.pulledConditions) {
-      conditions.add(RexUtil.shift(condition, newLeftFieldCount));
-    }
 
     final RexNode newCondition =
             RexUtil.composeConjunction(join.getCluster().getRexBuilder(), conditions);
     final Join swappedJoin = join.copy(join.getTraitSet(),
             newCondition,
             newLeftPulled.rel,
-            newRightPulled.rel,
+            originalLeft,
             join.getJoinType(),
             join.isSemiJoinDone());
 

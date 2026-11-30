@@ -226,7 +226,12 @@ public class HeavyDBExistenceCountToGroupByRule extends RelOptRule {
     for (int i = 0; i < groupOuterRefs.size(); ++i) {
       countProjects.add(rexBuilder.makeInputRef(join, groupOuterRefs.get(i)));
     }
-    final RelNode countInput = createProject(join, countProjects, groupNames);
+    // COUNT(*) has no group keys, but each qualifying input row still has to
+    // reach the aggregate. The executor cannot materialize a zero-column row.
+    final RelNode countInput = countProjects.isEmpty()
+            ? createProject(join, ImmutableList.of(rexBuilder.makeLiteral(true)),
+                    ImmutableList.of("match"))
+            : createProject(join, countProjects, groupNames);
 
     return LogicalAggregate.create(countInput,
             ImmutableList.of(),

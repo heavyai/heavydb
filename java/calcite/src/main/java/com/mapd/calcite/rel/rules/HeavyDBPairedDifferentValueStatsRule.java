@@ -681,7 +681,9 @@ public class HeavyDBPairedDifferentValueStatsRule extends RelOptRule {
           RelDataType aggregateOutputType,
           Project project,
           PairedDifferentValueShape shape) {
-    if (!baseRowsMatchFilteredPredicate(shape)) {
+    final ValueLookup valueLookup = createValueLookup(shape);
+    if (valueLookup == null || !baseRowsMatchFilteredPredicate(shape, valueLookup) ||
+            !areColumnsUnique(valueLookup.rel, ImmutableBitSet.of(valueLookup.keyIndex))) {
       return null;
     }
 
@@ -712,12 +714,6 @@ public class HeavyDBPairedDifferentValueStatsRule extends RelOptRule {
                     relBuilder.sum(false, "partial_count", relBuilder.field(1)));
     final RelNode partialCounts = relBuilder.build();
 
-    final ValueLookup valueLookup = createValueLookup(shape);
-    if (valueLookup == null ||
-            !areColumnsUnique(
-                    valueLookup.rel, ImmutableBitSet.of(valueLookup.keyIndex))) {
-      return null;
-    }
     final RelNode valueToGroup = valueLookup.rel;
     final RexNode valueJoinCondition = RelOptUtil.createEquiJoinCondition(partialCounts,
             ImmutableList.of(0),
@@ -777,6 +773,9 @@ public class HeavyDBPairedDifferentValueStatsRule extends RelOptRule {
 
   private static boolean baseRowsGuaranteeFilteredPredicate(
           PairedDifferentValueShape shape) {
+    if (candidateStatsScan(shape) == null) {
+      return false;
+    }
     final RexNode basePredicate = findFilterOnScan(shape.baseRel, shape.statsScan);
     final RexNode requiredPredicate = RexUtil.composeConjunction(
             shape.statsScan.getCluster().getRexBuilder(),
@@ -788,8 +787,93 @@ public class HeavyDBPairedDifferentValueStatsRule extends RelOptRule {
   }
 
   private static boolean baseRowsMatchFilteredPredicate(
-          PairedDifferentValueShape shape) {
-    final RexNode basePredicate = findFilterOnScan(shape.baseRel, shape.statsScan);
+          PairedDifferentValueShape shape, ValueLookup lookup) {
+    final TableScan scan = candidateStatsScan(shape);
+    final ColumnSource value = traceColumn(shape.baseRel, shape.baseValueIndex);
+    if (scan == null) {
+      return false;
+    }
+    // The replacement only rejoins the value lookup. Account for every other
+    // operation on the fact rows, not just predicates we can trace to the scan.
+    final List<RexNode> local = new ArrayList<>();
+    final List<RexNode> joinTerms = new ArrayList<>();
+    boolean joined = false;
+    RelNode node = unwrap(shape.baseRel);
+    while (node != scan) {
+      if (node instanceof Project && !((Project) node).containsOver()) {
+        node = unwrap(node.getInput(0));
+        continue;
+      }
+      if (node instanceof Filter) {
+        final Filter filter = (Filter) node;
+        final RelNode input = filter.getInput();
+        for (RexNode term : RelOptUtil.conjunctions(filter.getCondition())) {
+          final RexNode p = rewriteRexToExactScan(term, input, scan);
+          if (p == null) {
+            return false;
+          }
+          local.add(p);
+        }
+        node = unwrap(input);
+        continue;
+      }
+      if (joined || node.getInputs().size() != 2) {
+        return false;
+      }
+      if (node instanceof Join && ((Join) node).getJoinType() == JoinRelType.INNER) {
+        joinTerms.addAll(RelOptUtil.conjunctions(((Join) node).getCondition()));
+      } else if (node instanceof MultiJoin && isInnerEquivalenceMultiJoin((MultiJoin) node)) {
+        final MultiJoin join = (MultiJoin) node;
+        joinTerms.addAll(RelOptUtil.conjunctions(join.getJoinFilter()));
+        if (join.getPostJoinFilter() != null) {
+          joinTerms.addAll(RelOptUtil.conjunctions(join.getPostJoinFilter()));
+        }
+      } else {
+        return false;
+      }
+      boolean matched = false;
+      for (RexNode term : joinTerms) {
+        if (term.isAlwaysTrue()) {
+          continue;
+        }
+        final RexNode p = rewriteRexToExactScan(term, node, scan);
+        if (p != null) {
+          local.add(p);
+          continue;
+        }
+        if (term.getKind() != SqlKind.EQUALS || !(term instanceof RexCall)) {
+          return false;
+        }
+        final List<RexNode> operands = ((RexCall) term).getOperands();
+        final RexInputRef a = asInputRef(operands.get(0)), b = asInputRef(operands.get(1));
+        if (a == null || b == null) {
+          return false;
+        }
+        final ColumnSource x = traceColumn(node, a.getIndex()), y = traceColumn(node, b.getIndex());
+        if (x == null || y == null ||
+                !((sameColumn(x, value) && sameColumn(y, lookup.source)) ||
+                        (sameColumn(y, value) && sameColumn(x, lookup.source)))) {
+          return false;
+        }
+        matched = true;
+      }
+      if (!matched) {
+        return false;
+      }
+      joined = true;
+      if (unwrap(node.getInput(0)) == lookup.root) {
+        node = unwrap(node.getInput(1));
+      } else if (unwrap(node.getInput(1)) == lookup.root) {
+        node = unwrap(node.getInput(0));
+      } else {
+        return false;
+      }
+    }
+    if (!joined) {
+      return false;
+    }
+    final RexNode basePredicate = RexUtil.composeConjunction(
+            shape.statsScan.getCluster().getRexBuilder(), local, false);
     final RexNode requiredPredicate = RexUtil.composeConjunction(
             shape.statsScan.getCluster().getRexBuilder(),
             ImmutableList.of(
@@ -798,6 +882,15 @@ public class HeavyDBPairedDifferentValueStatsRule extends RelOptRule {
     return basePredicate != null &&
             conjunctionContainsAll(basePredicate, requiredPredicate) &&
             conjunctionContainsAll(requiredPredicate, basePredicate);
+  }
+
+  private static TableScan candidateStatsScan(PairedDifferentValueShape shape) {
+    final ColumnSource key = traceColumn(shape.baseRel, shape.baseKeyIndex);
+    final ColumnSource value = traceColumn(shape.baseRel, shape.baseValueIndex);
+    return key != null && value != null && key.scan == value.scan &&
+                    sameTable(key.scan, shape.statsScan) && key.index == shape.statsKeyIndex &&
+                    value.index == shape.statsValueIndex && countMatchingScans(shape.baseRel, key.scan) == 1
+            ? key.scan : null;
   }
 
   private static boolean conjunctionContainsAll(RexNode knownCondition,
@@ -830,7 +923,8 @@ public class HeavyDBPairedDifferentValueStatsRule extends RelOptRule {
     final ColumnSource baseKeySource = traceColumn(shape.baseRel, shape.baseKeyIndex);
     final ColumnSource baseValueSource = traceColumn(shape.baseRel, shape.baseValueIndex);
     final ColumnSource groupSource = traceColumn(shape.baseRel, groupRef.getIndex());
-    if (baseKeySource == null || baseValueSource == null || groupSource == null) {
+    if (baseKeySource == null || baseValueSource == null || groupSource == null ||
+            countMatchingScans(shape.baseRel, groupSource.scan) != 1) {
       return null;
     }
 
@@ -856,7 +950,7 @@ public class HeavyDBPairedDifferentValueStatsRule extends RelOptRule {
 
     final ProjectionResult projectedLookup =
             pruneRel(lookupRoot, ImmutableList.of(keyOutputIndex, groupOutputIndex));
-    return new ValueLookup(projectedLookup.rel,
+    return new ValueLookup(lookupRoot, lookupKeySource, projectedLookup.rel,
             projectedLookup.mapping.get(keyOutputIndex),
             projectedLookup.mapping.get(groupOutputIndex));
   }
@@ -2150,7 +2244,7 @@ public class HeavyDBPairedDifferentValueStatsRule extends RelOptRule {
     if (node instanceof RexLiteral) {
       return node;
     }
-    if (!(node instanceof RexCall)) {
+    if (node.getClass() != RexCall.class) {
       return null;
     }
     final RexCall call = (RexCall) node;
@@ -2223,6 +2317,12 @@ public class HeavyDBPairedDifferentValueStatsRule extends RelOptRule {
       }
     }
     return null;
+  }
+
+  static boolean sameInputOccurrence(RelNode rel, int a, int b) {
+    final ColumnPath x = traceColumnPath(rel, a);
+    final ColumnPath y = traceColumnPath(rel, b);
+    return x != null && y != null && sameRelationPath(x, y);
   }
 
   private static ColumnPath traceColumnPath(RelNode rel, int index) {
@@ -2500,7 +2600,7 @@ public class HeavyDBPairedDifferentValueStatsRule extends RelOptRule {
     }
   }
 
-  private static int countMatchingScans(RelNode rel, TableScan scan) {
+  static int countMatchingScans(RelNode rel, TableScan scan) {
     final RelNode current = unwrap(rel);
     if (current instanceof TableScan) {
       return sameTable((TableScan) current, scan) ? 1 : 0;
@@ -2879,7 +2979,7 @@ public class HeavyDBPairedDifferentValueStatsRule extends RelOptRule {
       return leftLiteral.getTypeName() == rightLiteral.getTypeName() &&
               Objects.equals(leftLiteral.getValue3(), rightLiteral.getValue3());
     }
-    if (lhs instanceof RexCall && rhs instanceof RexCall) {
+    if (lhs.getClass() == RexCall.class && rhs.getClass() == RexCall.class) {
       final RexCall leftCall = (RexCall) lhs;
       final RexCall rightCall = (RexCall) rhs;
       if (!leftCall.getOperator().equals(rightCall.getOperator())) {
@@ -3168,11 +3268,15 @@ public class HeavyDBPairedDifferentValueStatsRule extends RelOptRule {
   }
 
   private static class ValueLookup {
+    final RelNode root;
+    final ColumnSource source;
     final RelNode rel;
     final int keyIndex;
     final int groupIndex;
 
-    ValueLookup(RelNode rel, int keyIndex, int groupIndex) {
+    ValueLookup(RelNode root, ColumnSource source, RelNode rel, int keyIndex, int groupIndex) {
+      this.root = root;
+      this.source = source;
       this.rel = rel;
       this.keyIndex = keyIndex;
       this.groupIndex = groupIndex;
