@@ -51,6 +51,7 @@ import org.apache.calcite.plan.hep.HepProgram;
 import org.apache.calcite.plan.hep.HepProgramBuilder;
 import org.apache.calcite.plan.volcano.VolcanoPlanner;
 import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.rel.rules.MultiJoin;
 import org.apache.calcite.rel.RelRoot;
 import org.apache.calcite.rel.core.RelFactories;
 import org.apache.calcite.rel.externalize.HeavyDBRelJsonReader;
@@ -80,6 +81,8 @@ import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Properties;
+import java.util.concurrent.CancellationException;
+import java.util.function.Supplier;
 
 /**
  * Customised version of the PlannerImpl for HEAVY.AI. Used to be a copy of
@@ -251,7 +254,79 @@ public class HeavyDBPlanner extends PlannerImpl {
           boolean windowFunctions,
           boolean unionEnabled,
           boolean nullDivByZero) {
+    final Supplier<RelNode> standard = () -> optimizeBeforePolicy(rootNode,
+            viewOptimizationEnabled, foundView, false, bigintCount, windowFunctions,
+            unionEnabled, nullDivByZero);
+    final RelNode optimizedPlanRoot = enableExperimentalQueryRewrites
+            ? experimentalOrStandard(() -> optimizeBeforePolicy(rootNode, viewOptimizationEnabled,
+                      foundView, true, bigintCount, windowFunctions, unionEnabled, nullDivByZero),
+                    standard)
+            : standard.get();
+
+    boolean hasRLSFilter = null != restrictions && !restrictions.isEmpty();
+    boolean needsSecondOptPhase = hasRLSFilter || !filterPushDownInfo.isEmpty();
+    if (needsSecondOptPhase) {
+      HepProgramBuilder secondOptPhaseProgram = HepProgram.builder();
+      if (hasRLSFilter) {
+        final InjectFilterRule injectFilterRule =
+                InjectFilterRule.Config.DEFAULT.toRule(restrictions);
+        secondOptPhaseProgram.addRuleInstance(injectFilterRule);
+      }
+      if (!filterPushDownInfo.isEmpty()) {
+        final DynamicFilterJoinRule dynamicFilterJoinRule =
+                new DynamicFilterJoinRule(true,
+                        RelFactories.LOGICAL_BUILDER,
+                        FilterJoinRule.TRUE_PREDICATE,
+                        filterPushDownInfo);
+        secondOptPhaseProgram.addRuleInstance(dynamicFilterJoinRule);
+      }
+
+      HepProgram secondOptPhase = secondOptPhaseProgram.build();
+      HepPlanner secondPlanner = HeavyDBPlanner.getHepPlanner(secondOptPhase, true);
+      secondPlanner.setRoot(optimizedPlanRoot);
+      final RelNode secondOptimizedPlanRoot = secondPlanner.findBestExp();
+      if (!filterPushDownInfo.isEmpty()) {
+        filterPushDownInfo.clear();
+      }
+      return secondOptimizedPlanRoot;
+    } else {
+      return optimizedPlanRoot;
+    }
+  }
+
+  // Per HEP instruction; a large statement can legitimately match a rule many times.
+  private static final int MAX_EXPERIMENTAL_MATCHES = 1024;
+
+  static RelNode experimentalOrStandard(Supplier<RelNode> experimental, Supplier<RelNode> standard) {
+    try {
+      RelNode result = experimental.get();
+      if (!containsMultiJoin(result)) {
+        return result;
+      }
+      HEAVYDBLOGGER.warn("Experimental plan contains an unlowered MultiJoin; replanning");
+    } catch (RuntimeException failure) {
+      for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+        if (Thread.currentThread().isInterrupted() || cause instanceof InterruptedException
+                || cause instanceof CancellationException || cause instanceof Error) {
+          throw failure;
+        }
+      }
+      HEAVYDBLOGGER.warn("Experimental planning failed; retrying the standard rules", failure);
+    }
+    return standard.get();
+  }
+
+  private static boolean containsMultiJoin(RelNode node) {
+    return node instanceof MultiJoin || node.getInputs().stream().anyMatch(HeavyDBPlanner::containsMultiJoin);
+  }
+
+  private RelNode optimizeBeforePolicy(RelNode rootNode, boolean viewOptimizationEnabled,
+          boolean foundView, boolean enableExperimentalQueryRewrites, boolean bigintCount,
+          boolean windowFunctions, boolean unionEnabled, boolean nullDivByZero) {
     HepProgramBuilder firstOptPhaseProgram = HepProgram.builder();
+    if (enableExperimentalQueryRewrites) {
+      firstOptPhaseProgram.addMatchLimit(MAX_EXPERIMENTAL_MATCHES);
+    }
     firstOptPhaseProgram.addRuleInstance(CoreRules.AGGREGATE_MERGE)
             .addRuleInstance(
                     new OuterJoinOptViaNullRejectionRule(RelFactories.LOGICAL_BUILDER));
@@ -290,39 +365,9 @@ public class HeavyDBPlanner extends PlannerImpl {
     HepPlanner firstPlanner = HeavyDBPlanner.getHepPlanner(firstOptPhase, true);
     firstPlanner.setRoot(rootNode);
     final RelNode firstOptimizedPlanRoot = firstPlanner.findBestExp();
-    final RelNode optimizedPlanRoot = enableExperimentalQueryRewrites
+    return enableExperimentalQueryRewrites
             ? cleanupUnsupportedMultiJoins(firstOptimizedPlanRoot, bigintCount, windowFunctions, unionEnabled, nullDivByZero)
             : firstOptimizedPlanRoot;
-
-    boolean hasRLSFilter = null != restrictions && !restrictions.isEmpty();
-    boolean needsSecondOptPhase = hasRLSFilter || !filterPushDownInfo.isEmpty();
-    if (needsSecondOptPhase) {
-      HepProgramBuilder secondOptPhaseProgram = HepProgram.builder();
-      if (hasRLSFilter) {
-        final InjectFilterRule injectFilterRule =
-                InjectFilterRule.Config.DEFAULT.toRule(restrictions);
-        secondOptPhaseProgram.addRuleInstance(injectFilterRule);
-      }
-      if (!filterPushDownInfo.isEmpty()) {
-        final DynamicFilterJoinRule dynamicFilterJoinRule =
-                new DynamicFilterJoinRule(true,
-                        RelFactories.LOGICAL_BUILDER,
-                        FilterJoinRule.TRUE_PREDICATE,
-                        filterPushDownInfo);
-        secondOptPhaseProgram.addRuleInstance(dynamicFilterJoinRule);
-      }
-
-      HepProgram secondOptPhase = secondOptPhaseProgram.build();
-      HepPlanner secondPlanner = HeavyDBPlanner.getHepPlanner(secondOptPhase, true);
-      secondPlanner.setRoot(optimizedPlanRoot);
-      final RelNode secondOptimizedPlanRoot = secondPlanner.findBestExp();
-      if (!filterPushDownInfo.isEmpty()) {
-        filterPushDownInfo.clear();
-      }
-      return secondOptimizedPlanRoot;
-    } else {
-      return optimizedPlanRoot;
-    }
   }
 
   private static void addExperimentalFirstPhaseRules(HepProgramBuilder program) {
@@ -368,6 +413,7 @@ public class HeavyDBPlanner extends PlannerImpl {
           boolean nullDivByZero) {
     final HepProgramBuilder cleanup =
             HepProgram.builder()
+                    .addMatchLimit(MAX_EXPERIMENTAL_MATCHES)
                     .addRuleInstance(HeavyDBDifferentValueAggregateJoinRule.INSTANCE)
                     .addRuleInstance(
                             HeavyDBDifferentValueAggregateJoinRule.MULTI_JOIN_INSTANCE)
@@ -475,6 +521,7 @@ public class HeavyDBPlanner extends PlannerImpl {
 
     final HepProgramBuilder finalizeBuilder =
             HepProgram.builder()
+                    .addMatchLimit(MAX_EXPERIMENTAL_MATCHES)
                     .addRuleInstance(HeavyDBKeyPreservingAggregateRule.INSTANCE)
                     .addRuleInstance(HeavyDBAggregateJoinReductionRule.INSTANCE)
                     .addRuleInstance(HeavyDBLargeFilteredTableJoinRule.BUILD_SIDE_INSTANCE)
