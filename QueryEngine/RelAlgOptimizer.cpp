@@ -110,7 +110,16 @@ bool safe_to_redirect(
   auto usrs_it = du_web.find(project);
   CHECK(usrs_it != du_web.end());
   for (auto usr : usrs_it->second) {
-    if (!dynamic_cast<const RelProject*>(usr) && !dynamic_cast<const RelFilter*>(usr)) {
+    // Renumbering can follow a filter chain, but needs a project to absorb the
+    // changed column order before a sort, join, or other consumer sees it.
+    while (dynamic_cast<const RelFilter*>(usr)) {
+      const auto next = du_web.find(usr);
+      if (next == du_web.end() || next->second.size() != 1) {
+        return false;
+      }
+      usr = *next->second.begin();
+    }
+    if (!dynamic_cast<const RelProject*>(usr)) {
       return false;
     }
   }

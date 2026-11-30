@@ -7370,6 +7370,22 @@ TEST_F(JoinShapeExecutionTest, FilteredJoinDoesNotReuseOtherBuildRows) {
   }
 }
 
+TEST_F(JoinShapeExecutionTest, SingleScopeScalarKeepsLeftColumnAfterFiltering) {
+  const ExpectedResult expected{{i(1), i(1), i(1)},
+                                {i(1), i(3), i(1)},
+                                {i(1), i(7), i(1)},
+                                {i(3), i(1), i(3)},
+                                {i(3), i(3), i(3)},
+                                {i(3), i(7), i(3)},
+                                {i(7), i(1), i(7)},
+                                {i(7), i(3), i(7)},
+                                {i(7), i(7), i(7)}};
+  expectSameResultWithAndWithoutRewrites(
+      "SELECT x.g, y.g, (SELECT x.g) FROM jr_baz x, jr_baz y "
+      "WHERE x.g IS NOT NULL AND y.g IS NOT NULL ORDER BY 1, 2;",
+      expected);
+}
+
 TEST_F(JoinShapeExecutionTest, PlansRejectMultipleOuterRowsInScalarProjection) {
   for (bool enabled : {false, true}) {
     system_parameters_.enable_experimental_query_rewrites = enabled;
