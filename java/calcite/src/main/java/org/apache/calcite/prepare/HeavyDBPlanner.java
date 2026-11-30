@@ -51,6 +51,8 @@ import org.apache.calcite.plan.hep.HepProgram;
 import org.apache.calcite.plan.hep.HepProgramBuilder;
 import org.apache.calcite.plan.volcano.VolcanoPlanner;
 import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.rel.hint.Hintable;
+import org.apache.calcite.rel.hint.RelHint;
 import org.apache.calcite.rel.rules.MultiJoin;
 import org.apache.calcite.rel.RelRoot;
 import org.apache.calcite.rel.core.RelFactories;
@@ -79,6 +81,10 @@ import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.Set;
+import java.util.function.Function;
 import java.util.List;
 import java.util.Properties;
 import java.util.concurrent.CancellationException;
@@ -257,10 +263,20 @@ public class HeavyDBPlanner extends PlannerImpl {
     final Supplier<RelNode> standard = () -> optimizeBeforePolicy(rootNode,
             viewOptimizationEnabled, foundView, false, bigintCount, windowFunctions,
             unionEnabled, nullDivByZero);
+    final Function<RelNode, RelNode> experimental = node -> optimizeBeforePolicy(node,
+            viewOptimizationEnabled, foundView, true, bigintCount, windowFunctions, unionEnabled,
+            nullDivByZero);
     final RelNode optimizedPlanRoot = enableExperimentalQueryRewrites
-            ? experimentalOrStandard(() -> optimizeBeforePolicy(rootNode, viewOptimizationEnabled,
-                      foundView, true, bigintCount, windowFunctions, unionEnabled, nullDivByZero),
-                    standard)
+            ? experimentalOrStandard(() -> {
+              Set<RelNode> pinned = Collections.newSetFromMap(new IdentityHashMap<>());
+              if (collectPinnedPaths(rootNode, pinned)) return standard.get();
+              if (pinned.isEmpty()) return experimental.apply(rootNode);
+              // Optimize independent siblings, then run only ordinary rules across the
+              // pinned boundary. Native execution cannot undo an earlier Calcite swap.
+              RelNode separated = optimizeUnpinned(rootNode, pinned, experimental);
+              return optimizeBeforePolicy(separated, viewOptimizationEnabled, foundView,
+                      false, bigintCount, windowFunctions, unionEnabled, nullDivByZero);
+            }, standard)
             : standard.get();
 
     boolean hasRLSFilter = null != restrictions && !restrictions.isEmpty();
@@ -314,6 +330,40 @@ public class HeavyDBPlanner extends PlannerImpl {
       HEAVYDBLOGGER.warn("Experimental planning failed; retrying the standard rules", failure);
     }
     return standard.get();
+  }
+
+  public static boolean pinsJoinOrder(RelHint hint) {
+    return "table_reordering_off".equalsIgnoreCase(hint.hintName)
+            || "g_table_reordering_off".equalsIgnoreCase(hint.hintName);
+  }
+
+  private static boolean pinnedHere(RelNode node) {
+    return node instanceof Hintable && ((Hintable) node).getHints().stream()
+            .anyMatch(HeavyDBPlanner::pinsJoinOrder);
+  }
+
+  private static boolean collectPinnedPaths(RelNode node, Set<RelNode> pinned) {
+    if (pinnedHere(node)) {
+      pinned.add(node);
+      if (((Hintable) node).getHints().stream()
+              .anyMatch(h -> "g_table_reordering_off".equalsIgnoreCase(h.hintName))) return true;
+    }
+    for (RelNode input : node.getInputs()) {
+      if (collectPinnedPaths(input, pinned)) return true;
+      if (pinned.contains(input)) pinned.add(node);
+    }
+    return false;
+  }
+
+  private static RelNode optimizeUnpinned(RelNode node, Set<RelNode> pinned,
+          Function<RelNode, RelNode> experimental) {
+    if (!pinned.contains(node)) return experimental.apply(node);
+    if (pinnedHere(node)) return node;
+    List<RelNode> inputs = new ArrayList<>();
+    for (RelNode input : node.getInputs()) {
+      inputs.add(optimizeUnpinned(input, pinned, experimental));
+    }
+    return inputs.equals(node.getInputs()) ? node : node.copy(node.getTraitSet(), inputs);
   }
 
   private static boolean containsMultiJoin(RelNode node) {

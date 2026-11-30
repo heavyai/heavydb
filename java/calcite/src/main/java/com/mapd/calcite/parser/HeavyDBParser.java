@@ -28,6 +28,7 @@ import org.apache.calcite.prepare.SqlIdentifierCapturer;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.RelRoot;
 import org.apache.calcite.rel.RelShuttleImpl;
+import org.apache.calcite.rel.hint.RelHint;
 import org.apache.calcite.rel.RelVisitor;
 import org.apache.calcite.rel.RelWriter;
 import org.apache.calcite.rel.core.AggregateCall;
@@ -1205,11 +1206,10 @@ public final class HeavyDBParser {
   }
 
   RelRoot convertSqlToRelNode(final SqlNode sqlNode,
-          final HeavyDBPlanner HeavyDBPlanner,
+          HeavyDBPlanner planner,
           final HeavyDBParserOptions parserOptions)
           throws SqlParseException, ValidationException, RelConversionException {
     SqlNode node = sqlNode;
-    HeavyDBPlanner planner = HeavyDBPlanner;
     boolean allowCorrelatedSubQueryExpansion = true;
     boolean patchUpdateToDelete = false;
     if (node.isA(DELETE)) {
@@ -1273,8 +1273,14 @@ public final class HeavyDBParser {
     }
     RelRoot relRootNode = planner.getRelRoot(validateR);
     relRootNode = replaceIsTrue(planner.getTypeFactory(), relRootNode);
+    RelNode planningInput = relRootNode.project();
+    final List<RelHint> rootHints = relRootNode.hints;
+    if (rootHints.stream().anyMatch(HeavyDBPlanner::pinsJoinOrder)) {
+      planningInput = HeavyDBSqlToRelConverter.attachHintsToFirstHintable(
+              planningInput, rootHints);
+    }
     RelNode rootNode = planner.optimizeRATree(
-            relRootNode.project(),
+            planningInput,
             parserOptions.isViewOptimizeEnabled(),
             foundView,
             allowExperimentalRewrites(parserOptions),

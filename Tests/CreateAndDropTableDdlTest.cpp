@@ -7095,6 +7095,24 @@ TEST_F(JoinShapeExecutionTest, GroupedLeftJoinWithEmptyDerivedInput) {
                                          {{i(1), i(2)}, {i(2), i(0)}});
 }
 
+TEST_F(JoinShapeExecutionTest, CalciteRespectsExplicitJoinOrder) {
+  const std::string query =
+      "SELECT /*+ table_reordering_off */ d.b FROM jr_baz c "
+      "JOIN jr_bar f ON f.f=c.g JOIN jr_foo d ON f.d=d.a AND d.a=c.g "
+      "ORDER BY d.b";
+  for (bool enabled : {false, true}) {
+    system_parameters_.enable_experimental_query_rewrites = enabled;
+    auto plan = explain("EXPLAIN CALCITE", query);
+    const auto first = plan.find("jr_baz");
+    const auto second = plan.find("jr_bar");
+    const auto third = plan.find("jr_foo");
+    ASSERT_NE(std::string::npos, third) << plan;
+    EXPECT_LT(first, second) << plan;
+    EXPECT_LT(second, third) << plan;
+    sqlAndCompareResult(query, {{i(10)}, {i(30)}, {i(31)}});
+  }
+}
+
 TEST_F(JoinShapeExecutionTest, NullRejectedJoinRetainsPhysicalPayloadTypes) {
   sql("CREATE TABLE jr_typed (k INT NOT NULL, g POINT NOT NULL, a INT[] NOT NULL, "
       "s TEXT NOT NULL);");
