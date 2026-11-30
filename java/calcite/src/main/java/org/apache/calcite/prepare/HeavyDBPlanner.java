@@ -20,6 +20,7 @@ import com.mapd.calcite.rel.rules.HeavyDBDifferentValueAggregateJoinRule;
 import com.mapd.calcite.rel.rules.HeavyDBDistinctAggregateJoinPruneRule;
 import com.mapd.calcite.rel.rules.HeavyDBExistenceCountToGroupByRule;
 import com.mapd.calcite.rel.rules.HeavyDBFilterMultiJoinMergeRule;
+import com.mapd.calcite.rel.rules.HeavyDBProjectMergeRule;
 import com.mapd.calcite.rel.rules.HeavyDBJoinTreeKeysetReductionRule;
 import com.mapd.calcite.rel.rules.HeavyDBJoinFilterSplitRule;
 import com.mapd.calcite.rel.rules.HeavyDBJoinToMultiJoinRule;
@@ -386,7 +387,7 @@ public class HeavyDBPlanner extends PlannerImpl {
                                     .MERGED_FILTER_MULTI_JOIN_INSTANCE)
                     .addRuleInstance(HeavyDBConnectedJoinOptimizeRule.INSTANCE)
                     .addRuleInstance(HeavyDBOuterJoinMultiJoinDecomposeRule.INSTANCE)
-                    .addRuleInstance(CoreRules.PROJECT_MERGE)
+                    .addRuleInstance(HeavyDBProjectMergeRule.INSTANCE)
                     .addRuleInstance(HeavyDBDistinctAggregateJoinPruneRule.INSTANCE)
                     .addRuleInstance(HeavyDBAggregateJoinReductionRule.INSTANCE)
                     .addRuleInstance(HeavyDBKeyPreservingAggregateRule.INSTANCE)
@@ -439,7 +440,7 @@ public class HeavyDBPlanner extends PlannerImpl {
                     .addRuleInstance(HeavyDBJoinFilterSplitRule.INSTANCE)
                     .addRuleInstance(HeavyDBLeftJoinAntiSemiJoinRule.PROJECT_INSTANCE)
                     .addRuleInstance(HeavyDBLeftJoinAntiSemiJoinRule.INSTANCE)
-                    .addRuleInstance(CoreRules.PROJECT_MERGE)
+                    .addRuleInstance(HeavyDBProjectMergeRule.INSTANCE)
                     // Pruning needs binary joins and merged projections after lowering.
                     .addRuleInstance(HeavyDBDistinctAggregateJoinPruneRule.INSTANCE);
     cleanup.addRuleInstance(bigintCount ? HeavyDBLeftJoinCountDistributionRule.INSTANCE
@@ -458,7 +459,7 @@ public class HeavyDBPlanner extends PlannerImpl {
                     .addRuleInstance(HeavyDBKeyPreservingAggregateRule.INSTANCE)
                     .addRuleInstance(HeavyDBAggregateJoinReductionRule.INSTANCE)
                     .addRuleInstance(HeavyDBLargeFilteredTableJoinRule.BUILD_SIDE_INSTANCE)
-                    .addRuleInstance(CoreRules.PROJECT_MERGE)
+                    .addRuleInstance(HeavyDBProjectMergeRule.INSTANCE)
                     .addRuleInstance(HeavyDBAggregateJoinPayloadDeferralRule.PROJECT_INSTANCE)
                     .addRuleInstance(HeavyDBAggregateJoinPayloadDeferralRule.INSTANCE)
                     .addRuleInstance(HeavyDBAggregateJoinPayloadKeysetRule.INSTANCE);

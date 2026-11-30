@@ -9,10 +9,14 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
+import com.google.common.collect.ImmutableList;
+import com.mapd.parser.hint.HeavyDBHintStrategyTable;
 import org.apache.calcite.plan.RelOptUtil;
 import org.apache.calcite.prepare.HeavyDBPlanner;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.core.JoinRelType;
+import org.apache.calcite.rel.hint.RelHint;
+import org.apache.calcite.rel.logical.LogicalProject;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
 import org.apache.calcite.schema.impl.AbstractTable;
@@ -23,6 +27,37 @@ import org.apache.calcite.tools.RelBuilder;
 import org.junit.Test;
 
 public class HeavyDBMultiJoinCleanupTest {
+  @Test
+  public void mergesOnlyProjectsWithoutQueryBlockHints() {
+    final FrameworkConfig config = config();
+    final RelBuilder b = RelBuilder.create(config);
+    final RelNode scan = b.scan("a").build();
+    scan.getCluster().setHintStrategies(HeavyDBHintStrategyTable.HINT_STRATEGY_TABLE);
+    final RelHint hint = RelHint.builder("bbox_intersect_no_cache").build();
+    for (int hinted = -1; hinted <= 1; ++hinted) {
+      final LogicalProject inner = LogicalProject.create(scan,
+              hinted == 0 ? ImmutableList.of(hint) : ImmutableList.of(),
+              ImmutableList.of(scan.getCluster().getRexBuilder().makeInputRef(scan, 1)),
+              ImmutableList.of("inner_value"));
+      final LogicalProject outer = LogicalProject.create(inner,
+              hinted == 1 ? ImmutableList.of(hint) : ImmutableList.of(),
+              ImmutableList.of(b.call(org.apache.calcite.sql.fun.SqlStdOperatorTable.PLUS,
+                      inner.getCluster().getRexBuilder().makeInputRef(inner, 0),
+                      b.literal(1))),
+              ImmutableList.of("outer_value"));
+      final RelNode result = new HeavyDBPlanner(config).optimizeRATree(
+              outer, true, false, true, true, true);
+      assertTrue(result instanceof LogicalProject);
+      if (hinted < 0) {
+        assertFalse(result.getInput(0) instanceof LogicalProject);
+      } else {
+        assertTrue(result.getInput(0) instanceof LogicalProject);
+        assertEquals(outer.getHints(), ((LogicalProject) result).getHints());
+        assertEquals(inner.getHints(), ((LogicalProject) result.getInput(0)).getHints());
+      }
+    }
+  }
+
   @Test
   public void prunesUnusedScalarAggregateBelowDistinct() {
     for (boolean scalarFirst : new boolean[] {false, true}) {
