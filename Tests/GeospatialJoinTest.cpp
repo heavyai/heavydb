@@ -2655,10 +2655,12 @@ TEST_F(BoundingBoxIntersectRewriteTest, TemporaryTable) {
       "st_distance(R.p1, S.p2) < 0.01;"};
   for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
     SKIP_NO_GPU();
-    g_from_table_reordering = true;
-    EXPECT_NO_THROW(execSQL(query, dt));
-    g_from_table_reordering = false;
-    EXPECT_ANY_THROW(execSQL(query, dt));
+    for (bool const table_reordering : {true, false}) {
+      // Both table-ordering paths should now lower to executable geospatial
+      // join plans; previously the non-reordered temporary-table shape failed.
+      g_from_table_reordering = table_reordering;
+      EXPECT_EQ(int64_t(1), v<int64_t>(execSQL(query, dt)));
+    }
   }
 }
 
