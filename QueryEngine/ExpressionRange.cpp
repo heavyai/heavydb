@@ -572,13 +572,13 @@ ExpressionRange getLeafColumnRange(const Analyzer::ColumnVar* col_expr,
             0, std::max(num_tuples - 1, int64_t(0)), 0, has_nulls);
       }
       if (query_info.getNumTuples() == 0) {
-        // The column doesn't contain any values, synthesize an empty range.
+        // No stored values, but an unmatched outer row still contributes NULL.
         if (col_ti.is_fp()) {
           return col_ti.get_type() == kFLOAT
-                     ? ExpressionRange::makeFloatRange(0, -1, false)
-                     : ExpressionRange::makeDoubleRange(0, -1, false);
+                     ? ExpressionRange::makeFloatRange(0, -1, has_nulls)
+                     : ExpressionRange::makeDoubleRange(0, -1, has_nulls);
         }
-        return ExpressionRange::makeIntRange(0, -1, 0, false);
+        return ExpressionRange::makeIntRange(0, -1, 0, has_nulls);
       }
       const int64_t bucket =
           col_ti.get_type() == kDATE ? get_conservative_datetrunc_bucket(dtDAY) : 0;

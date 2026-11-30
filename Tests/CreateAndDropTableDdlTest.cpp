@@ -7007,6 +7007,24 @@ TEST_F(JoinShapeExecutionTest, EmptyBuildKeepsPreservedGroups) {
       {{i(0), i(4)}});
 }
 
+TEST_F(JoinShapeExecutionTest, GroupedLeftJoinWithEmptyDerivedInput) {
+  sql("CREATE TABLE jr_d (k INT);");
+  sql("CREATE TABLE jr_f (dk INT, a INT);");
+  sql("INSERT INTO jr_d VALUES (1),(2);");
+  sql("INSERT INTO jr_f VALUES (1,3);");
+  const std::string groups =
+      "SELECT d.k, COUNT(f.a) AS n FROM jr_d d LEFT JOIN "
+      "(SELECT * FROM jr_f WHERE a > 6) f ON f.dk=d.k GROUP BY d.k";
+  expectSameResultWithAndWithoutRewrites(groups + " ORDER BY d.k;",
+                                         {{i(1), i(0)}, {i(2), i(0)}});
+  expectSameResultWithAndWithoutRewrites(
+      "SELECT n, COUNT(*) FROM (" + groups + ") g GROUP BY n;", {{i(0), i(2)}});
+
+  sql("INSERT INTO jr_f VALUES (1,7),(1,8);");
+  expectSameResultWithAndWithoutRewrites(groups + " ORDER BY d.k;",
+                                         {{i(1), i(2)}, {i(2), i(0)}});
+}
+
 TEST_F(JoinShapeExecutionTest, NestedFullJoinFiltersUseParentOrdinals) {
   const ExpectedResult rows{{i(1), i(1), i(1)},
                             {i(3), i(3), i(3)},

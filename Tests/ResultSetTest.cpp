@@ -183,6 +183,28 @@ TEST(TemporaryColumnRange, CountMetadataFollowsNativeResultSchema) {
   }
 }
 
+TEST(TemporaryColumnRange, EmptyInputCanContributeOuterJoinNulls) {
+  const auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+  const InputTableInfo table{{0, -1}, {}};
+  for (const auto type : {kINT, kFLOAT, kDOUBLE}) {
+    const Analyzer::ColumnVar column(SQLTypeInfo(type, false), {0, -1, 0}, 0);
+    for (const bool null_extended : {false, true}) {
+      const auto range =
+          getLeafColumnRange(&column, {table}, executor.get(), null_extended);
+      EXPECT_EQ(null_extended, range.hasNulls());
+      if (type == kINT) {
+        ASSERT_EQ(ExpressionRangeType::Integer, range.getType());
+        EXPECT_LT(range.getIntMax(), range.getIntMin());
+      } else {
+        ASSERT_EQ(
+            type == kFLOAT ? ExpressionRangeType::Float : ExpressionRangeType::Double,
+            range.getType());
+        EXPECT_LT(range.getFpMax(), range.getFpMin());
+      }
+    }
+  }
+}
+
 TEST(TemporaryColumnRange, UsesProducerTypeAndRequiresCompleteBounds) {
   const SQLTypeInfo int_type(kINT, false);
   const SQLTypeInfo wide_type(kBIGINT, false);
