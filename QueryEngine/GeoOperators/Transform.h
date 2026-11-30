@@ -153,7 +153,17 @@ class Transform : public Codegen {
     auto const srid_out = static_cast<unsigned>(transform_operator_->getOutputSRID());
     if (srid_in == srid_out) {
       // noop
-      return {args.front()};
+      auto ret = arr_buff_ptr;
+      const auto& geo_ti = transform_operator_->get_type_info();
+      CHECK_EQ(geo_ti.get_compression(), kENCODING_NONE);
+      if (is_nullable_) {
+        CHECK(nullcheck_codegen);
+        ret = nullcheck_codegen->finalize(
+            llvm::ConstantPointerNull::get(
+                llvm::PointerType::get(llvm::Type::getDoubleTy(cgen_state->context_), 0)),
+            ret);
+      }
+      return {ret, cgen_state->llInt(int32_t(16))};
     }
 
     // transform in place
