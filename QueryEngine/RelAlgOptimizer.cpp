@@ -262,6 +262,21 @@ void redirect_inputs_of(
     return;
   }
   if (auto join = std::dynamic_pointer_cast<RelJoin>(node)) {
+    // Join replacement rebinds the source pointer without changing the ordinal.
+    // Earlier redirects can expose a project whose RexInputs name a join child.
+    for (size_t side = 0; side < join->inputCount(); ++side) {
+      const auto project = dynamic_cast<const RelProject*>(join->getInput(side));
+      if (!project || !projects.count(project)) {
+        continue;
+      }
+      for (size_t i = 0; i < project->size(); ++i) {
+        const auto ref = dynamic_cast<const RexInput*>(project->getProjectAt(i));
+        if (!ref || ref->getSourceNode() != project->getInput(0) ||
+            ref->getIndex() != i) {
+          return;
+        }
+      }
+    }
     auto other_project =
         src_project == node->getAndOwnInput(0)
             ? std::dynamic_pointer_cast<const RelProject>(node->getAndOwnInput(1))

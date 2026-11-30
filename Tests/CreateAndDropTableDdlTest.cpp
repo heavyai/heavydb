@@ -7085,6 +7085,24 @@ TEST_F(JoinShapeExecutionTest, GroupedCorrelatedViewsRetainBothGroupKeys) {
   }
 }
 
+TEST_F(JoinShapeExecutionTest, GroupedLeftJoinKeepsUnmatchedGroupKey) {
+  sql("CREATE TABLE jr_left_key (x INT);");
+  sql("CREATE TABLE jr_right_key (x INT);");
+  sql("INSERT INTO jr_left_key VALUES (1), (2);");
+  sql("INSERT INTO jr_right_key VALUES (1);");
+  const std::string query =
+      "SELECT v.g, w.g, COUNT(*) FROM "
+      "(SELECT MAX(x) AS g FROM jr_left_key GROUP BY x) v LEFT JOIN "
+      "(SELECT MAX(x) AS g FROM jr_right_key GROUP BY x) w ON v.g=w.g "
+      "WHERE w.g IS NULL GROUP BY 1,2;";
+  for (bool enabled : {false, true}) {
+    SCOPED_TRACE(enabled);
+    system_parameters_.enable_experimental_query_rewrites = enabled;
+    ASSERT_FALSE(explain("EXPLAIN PLAN", query).empty());
+    sqlAndCompareResult(query, {{i(2), Null, i(1)}});
+  }
+}
+
 TEST_F(JoinShapeExecutionTest, PlansRejectMultipleOuterRowsInScalarProjection) {
   for (bool enabled : {false, true}) {
     system_parameters_.enable_experimental_query_rewrites = enabled;
