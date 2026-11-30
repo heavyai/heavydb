@@ -47,6 +47,13 @@ public class HeavyDBRedundantSemiJoinPruneRuleTest {
   }
 
   @Test
+  public void keepsSemiJoinWhenFiltersOnSameSourceDiffer() {
+    final RelNode optimized = optimize(redundantSemiJoin(true, true, false, 11),
+            HeavyDBRedundantSemiJoinPruneRule.INSTANCE);
+    assertTrue(RelOptUtil.toString(optimized).contains("joinType=[semi]"));
+  }
+
+  @Test
   public void keepsSemiJoinWhenSourceKeyIsNotUnique() {
     final RelNode optimized =
             optimize(redundantSemiJoin(false, true),
@@ -92,6 +99,11 @@ public class HeavyDBRedundantSemiJoinPruneRuleTest {
 
   private static RelNode redundantSemiJoin(
           boolean uniqueSource, boolean includeSourceJoinFactor, boolean hintedSemiJoin) {
+    return redundantSemiJoin(uniqueSource, includeSourceJoinFactor, hintedSemiJoin, 10);
+  }
+
+  private static RelNode redundantSemiJoin(boolean uniqueSource,
+          boolean includeSourceJoinFactor, boolean hintedSemiJoin, int innerThreshold) {
     final RelBuilder relBuilder = relBuilder(uniqueSource);
     relBuilder.scan("target_table");
     pushFilteredSource(relBuilder);
@@ -104,7 +116,7 @@ public class HeavyDBRedundantSemiJoinPruneRuleTest {
     }
 
     if (includeSourceJoinFactor) {
-      pushFilteredSource(relBuilder);
+      pushFilteredSource(relBuilder, innerThreshold);
     } else {
       relBuilder.scan("other_table");
     }
@@ -134,16 +146,21 @@ public class HeavyDBRedundantSemiJoinPruneRuleTest {
   }
 
   private static void pushFilteredSource(RelBuilder relBuilder) {
+    pushFilteredSource(relBuilder, 10);
+  }
+
+  private static void pushFilteredSource(RelBuilder relBuilder, int threshold) {
     relBuilder.scan("source_table");
     relBuilder.filter(relBuilder.call(SqlStdOperatorTable.GREATER_THAN,
             relBuilder.field("payload"),
-            relBuilder.literal(10)));
+            relBuilder.literal(threshold)));
   }
 
   private static RelNode optimize(RelNode rel, RelOptRule rule) {
     final HepProgramBuilder programBuilder = new HepProgramBuilder();
     programBuilder.addRuleInstance(rule);
-    final HepPlanner planner = new HepPlanner(programBuilder.build());
+    final HepPlanner planner = org.apache.calcite.prepare.HeavyDBPlanner.getHepPlanner(
+            programBuilder.build(), true);
     planner.setRoot(rel);
     return planner.findBestExp();
   }

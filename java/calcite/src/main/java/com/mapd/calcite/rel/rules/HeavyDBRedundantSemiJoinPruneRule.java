@@ -124,14 +124,31 @@ public class HeavyDBRedundantSemiJoinPruneRule extends RelOptRule {
 
   private static Integer findEquivalentFactor(
           List<RelNode> factors, RelNode source, int excludedFactor) {
-    final RelNode unwrappedSource = unwrap(source);
+    final RelNode unwrappedSource = withoutPlannerVertices(source);
     for (int factor = 0; factor < factors.size(); ++factor) {
       if (factor != excludedFactor &&
-              unwrappedSource.deepEquals(unwrap(factors.get(factor)))) {
+              unwrappedSource.deepEquals(withoutPlannerVertices(factors.get(factor)))) {
         return factor;
       }
     }
     return null;
+  }
+
+  // Hep can give equivalent inputs distinct vertices, including below a filter.
+  private static RelNode withoutPlannerVertices(RelNode rel) {
+    final RelNode node = unwrap(rel);
+    final List<RelNode> inputs = node.getInputs();
+    List<RelNode> replacements = null;
+    for (int i = 0; i < inputs.size(); ++i) {
+      final RelNode child = withoutPlannerVertices(inputs.get(i));
+      if (child != inputs.get(i)) {
+        if (replacements == null) {
+          replacements = new ArrayList<>(inputs);
+        }
+        replacements.set(i, child);
+      }
+    }
+    return replacements == null ? node : node.copy(node.getTraitSet(), replacements);
   }
 
   private static FlattenedJoin flattenJoinTree(
