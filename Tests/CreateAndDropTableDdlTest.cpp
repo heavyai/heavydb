@@ -531,6 +531,19 @@ TEST_F(JoinRewriteRowsTest, ValueIdentifierInAggregateExpression) {
   checkResults("SELECT SUM(value + 1) FROM rw_value", {{i(13)}});
 }
 
+TEST_F(JoinRewriteRowsTest, WrittenPairJoinPreservesDuplicateCandidates) {
+  sql("CREATE TABLE rw_pairs (k INT, v INT);");
+  sql("INSERT INTO rw_pairs VALUES (1,10),(1,10),(1,20),(2,30);");
+  const std::string pairs =
+      "SELECT a.k,a.v FROM rw_pairs a JOIN rw_pairs b ON a.k=b.k AND a.v<>b.v";
+  const auto query = [&](const std::string& distinct) {
+    return "SELECT t.v,COUNT(*) FROM rw_pairs t JOIN (" + pairs + distinct +
+           ") p ON p.k=t.k AND p.v=t.v GROUP BY t.v ORDER BY t.v";
+  };
+  checkResults(query(" GROUP BY a.k,a.v"), {{i(10), i(2)}, {i(20), i(1)}});
+  checkResults(query(""), {{i(10), i(4)}, {i(20), i(2)}});
+}
+
 TEST_F(JoinRewriteRowsTest, DifferentValueDoesNotCreatePeersForSingletonGroups) {
   sql("CREATE TABLE rw_singleton (b INT, v INT);");
   sql("INSERT INTO rw_singleton VALUES (4,0), (2,5), (3,4), (6,2), (5,7);");
