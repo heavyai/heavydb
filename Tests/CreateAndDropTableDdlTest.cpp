@@ -7305,6 +7305,44 @@ TEST_F(JoinShapeExecutionTest, GroupedLeftJoinKeepsUnmatchedGroupKey) {
   }
 }
 
+TEST_F(JoinShapeExecutionTest, GroupedMembershipPreservesProbeRowsAcrossJoins) {
+  sql("CREATE TABLE jr_membership_probe (k INT NOT NULL);");
+  sql("INSERT INTO jr_membership_probe VALUES (1), (3), (3), (5);");
+  sql("CREATE TABLE jr_membership_build (k INT NOT NULL, active INT NOT NULL);");
+  sql("INSERT INTO jr_membership_build VALUES (1, 100), (3, 300), (7, 700);");
+  ScopeGuard restore = [recycler = g_enable_data_recycler,
+                        hash = g_use_hashtable_cache,
+                        results = g_use_query_resultset_cache] {
+    g_enable_data_recycler = recycler;
+    g_use_hashtable_cache = hash;
+    g_use_query_resultset_cache = results;
+  };
+  g_enable_data_recycler = true;
+  g_use_query_resultset_cache = false;
+  for (const bool hash : {false, true}) {
+    SCOPED_TRACE(hash);
+    g_use_hashtable_cache = hash;
+    for (const bool rewrites : {false, true}) {
+      SCOPED_TRACE(rewrites);
+      system_parameters_.enable_experimental_query_rewrites = rewrites;
+      const std::string grouped =
+          "SELECT p.k, COUNT(*) FROM jr_membership_probe p JOIN jr_baz ON p.k=g "
+          "WHERE p.k NOT IN (SELECT k FROM jr_membership_build WHERE active > ";
+      const std::string suffix = ") GROUP BY p.k ORDER BY p.k;";
+      if (rewrites) {
+        const auto plan = explain("EXPLAIN CALCITE", grouped + "0" + suffix);
+        ASSERT_NE(plan.find("joinType=[anti]"), std::string::npos) << plan;
+      }
+      sqlAndCompareResult(grouped + "0" + suffix, {});
+      sqlAndCompareResult(grouped + "500" + suffix, {{i(1), i(1)}, {i(3), i(2)}});
+      sqlAndCompareResult(
+          "SELECT DISTINCT b FROM jr_foo JOIN jr_bar ON a=d WHERE e=301 ORDER BY b;",
+          {{i(30)}, {i(31)}});
+      sqlAndCompareResult(grouped + "0" + suffix, {});
+    }
+  }
+}
+
 TEST_F(JoinShapeExecutionTest, PlansRejectMultipleOuterRowsInScalarProjection) {
   for (bool enabled : {false, true}) {
     system_parameters_.enable_experimental_query_rewrites = enabled;

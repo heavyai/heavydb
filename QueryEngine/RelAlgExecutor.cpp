@@ -4628,6 +4628,12 @@ std::vector<JoinType> left_deep_join_types(const RelLeftDeepInnerJoin* left_deep
   return join_types;
 }
 
+bool only_inner_joins(const std::vector<JoinType>& join_types) {
+  return std::all_of(join_types.begin(), join_types.end(), [](const auto join_type) {
+    return join_type == JoinType::INNER;
+  });
+}
+
 template <class RA>
 std::vector<size_t> do_table_reordering(
     std::vector<InputDescriptor>& input_descs,
@@ -4698,9 +4704,7 @@ RelAlgExecutor::WorkUnit RelAlgExecutor::createCompoundWorkUnit(
     left_deep_join_input_sizes = get_left_deep_join_input_sizes(left_deep_join);
     left_deep_join_quals = translateLeftDeepJoinFilter(
         left_deep_join, input_descs, input_to_nest_level, eo.just_explain);
-    if (eo.table_reordering &&
-        std::find(join_types.begin(), join_types.end(), JoinType::LEFT) ==
-            join_types.end()) {
+    if (eo.table_reordering && only_inner_joins(join_types)) {
       input_permutation = do_table_reordering(input_descs,
                                               input_col_descs,
                                               left_deep_join_quals,
@@ -5089,7 +5093,7 @@ RelAlgExecutor::WorkUnit RelAlgExecutor::createProjectWorkUnit(
     left_deep_join_input_sizes = get_left_deep_join_input_sizes(left_deep_join);
     left_deep_join_quals = translateLeftDeepJoinFilter(
         left_deep_join, input_descs, input_to_nest_level, eo.just_explain);
-    if (eo.table_reordering) {
+    if (eo.table_reordering && only_inner_joins(join_types)) {
       input_permutation = do_table_reordering(input_descs,
                                               input_col_descs,
                                               left_deep_join_quals,
