@@ -226,6 +226,24 @@ llvm::Value* CodeGenerator::codegenFunctionOper(
     const Analyzer::FunctionOper* function_oper,
     const CompilationOptions& co) {
   AUTOMATIC_IR_METADATA(cgen_state_);
+  const auto& name = function_oper->getName();
+  if (name == "$ANTI_BUILD_FP_KEY" || name == "$ANTI_PROBE_FP_KEY") {
+    auto& ir = cgen_state_->ir_builder_;
+    auto value = codegen(function_oper->getArg(0), true, co).front();
+    if (value->getType()->isFloatTy()) {
+      value = ir.CreateFPExt(value, ir.getDoubleTy());
+    }
+    auto bits = ir.CreateBitCast(value, ir.getInt64Ty());
+    auto magnitude = ir.CreateAnd(bits, INT64_MAX);
+    // Signed zero compares equal. NaNs never compare equal, even to themselves.
+    // Use distinct NaN bit patterns on either side, outside all ordered keys.
+    auto key =
+        ir.CreateSelect(ir.CreateICmpEQ(magnitude, ir.getInt64(0)), ir.getInt64(0), bits);
+    return ir.CreateSelect(ir.CreateICmpUGT(magnitude, ir.getInt64(0x7ff0000000000000)),
+                           ir.getInt64(name == "$ANTI_BUILD_FP_KEY" ? 0x7ff8000000000001
+                                                                    : 0x7ff8000000000002),
+                           key);
+  }
   ExtensionFunction ext_func_sig = [=]() {
     if (co.device_type == ExecutorDeviceType::GPU) {
       try {

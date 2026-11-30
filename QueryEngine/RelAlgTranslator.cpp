@@ -2089,6 +2089,14 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateFunction(
   }
 
   auto arg_expr_list = translateFunctionArgs(rex_function);
+  if (rex_function->getName() == "$ANTI_BUILD_FP_KEY" ||
+      rex_function->getName() == "$ANTI_PROBE_FP_KEY") {
+    if (arg_expr_list.size() != 1 || !arg_expr_list.front()->get_type_info().is_fp()) {
+      throw std::runtime_error("Expected one floating-point anti join key");
+    }
+    return makeExpr<Analyzer::FunctionOper>(
+        SQLTypeInfo(kBIGINT, true), rex_function->getName(), arg_expr_list);
+  }
   if (rex_function->getName() == std::string("||") ||
       rex_function->getName() == std::string("SUBSTRING")) {
     SQLTypeInfo ret_ti(kTEXT, false);

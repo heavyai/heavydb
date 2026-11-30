@@ -693,7 +693,8 @@ std::vector<JoinLoop> Executor::buildJoinLoops(
               return domain;
             },
             /*outer_condition_match=*/
-            current_level_join_conditions.type == JoinType::LEFT &&
+            (current_level_join_conditions.type == JoinType::LEFT ||
+             current_level_join_conditions.type == JoinType::ANTI) &&
                     has_remaining_left_join_quals
                 ? std::function<llvm::Value*(const std::vector<llvm::Value*>&)>(
                       outer_join_condition_remaining_quals_cb)
@@ -754,7 +755,9 @@ std::vector<JoinLoop> Executor::buildJoinLoops(
               return domain;
             },
             /*outer_condition_match=*/
-            current_level_join_conditions.type == JoinType::LEFT
+            (current_level_join_conditions.type == JoinType::LEFT ||
+             current_level_join_conditions.type == JoinType::ANTI) &&
+                    has_remaining_left_join_quals
                 ? std::function<llvm::Value*(const std::vector<llvm::Value*>&)>(
                       outer_join_condition_remaining_quals_cb)
                 : nullptr,
@@ -813,7 +816,8 @@ std::vector<JoinLoop> Executor::buildJoinLoops(
             return domain;
           },
           /*outer_condition_match=*/
-          current_level_join_conditions.type == JoinType::LEFT
+          (current_level_join_conditions.type == JoinType::LEFT ||
+           current_level_join_conditions.type == JoinType::ANTI)
               ? std::function<llvm::Value*(const std::vector<llvm::Value*>&)>(
                     outer_join_condition_cb)
               : nullptr,
@@ -1051,12 +1055,19 @@ std::shared_ptr<HashJoin> Executor::buildCurrentLevelHashTable(
   auto handleNonHashtableQual = [&ra_exe_unit, &level_idx, this](
                                     JoinType join_type,
                                     std::shared_ptr<Analyzer::Expr> qual) {
-    if (join_type == JoinType::LEFT) {
+    if (join_type == JoinType::LEFT || join_type == JoinType::ANTI) {
       plan_state_->addNonHashtableQualForLeftJoin(level_idx, qual);
     } else {
       add_qualifier_to_execution_unit(ra_exe_unit, qual);
     }
   };
+  // Membership tables can collapse duplicate keys. If visibility or another
+  // ON predicate distinguishes candidates, retain the ordinary row-id lists.
+  const bool retain_anti_candidates =
+      current_level_join_conditions.type == JoinType::ANTI &&
+      (current_level_join_conditions.quals.size() > 1 ||
+       plan_state_->getDeletedColForTable(
+           ra_exe_unit.input_descs.at(level_idx + 1).getTableKey()));
   for (const auto& join_qual : current_level_join_conditions.quals) {
     auto qual_bin_oper = std::dynamic_pointer_cast<Analyzer::BinOper>(join_qual);
     if (current_level_hash_table || !qual_bin_oper ||
@@ -1075,7 +1086,7 @@ std::shared_ptr<HashJoin> Executor::buildCurrentLevelHashTable(
           query_infos,
           co.device_type == ExecutorDeviceType::GPU ? MemoryLevel::GPU_LEVEL
                                                     : MemoryLevel::CPU_LEVEL,
-          current_level_join_conditions.type,
+          retain_anti_candidates ? JoinType::INNER : current_level_join_conditions.type,
           HashType::OneToOne,
           column_cache,
           ra_exe_unit.hash_table_build_plan_dag,

@@ -197,7 +197,9 @@ create_left_deep_join(const std::shared_ptr<RelAlgNode>& left_deep_join_root) {
   std::vector<std::shared_ptr<const RelAlgNode>> inputs(inputs_deque.begin(),
                                                         inputs_deque.end());
   return {std::make_shared<RelLeftDeepInnerJoin>(
-              left_deep_join_filter, inputs, original_joins),
+              join->getJoinType() == JoinType::ANTI ? nullptr : left_deep_join_filter,
+              inputs,
+              original_joins),
           old_root};
 }
 
@@ -254,8 +256,8 @@ std::shared_ptr<const RelAlgNode> get_left_deep_join_root(
     if (!join) {
       return nullptr;
     }
-    if (join->getJoinType() == JoinType::INNER || join->getJoinType() == JoinType::SEMI ||
-        join->getJoinType() == JoinType::ANTI) {
+    // A filter above ANTI rejects probe rows; it is not a match predicate.
+    if (join->getJoinType() == JoinType::INNER || join->getJoinType() == JoinType::SEMI) {
       return node;
     }
   }

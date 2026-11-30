@@ -32,7 +32,8 @@ JoinLoop::JoinLoop(const JoinLoopKind kind,
     , is_deleted_(is_deleted)
     , nested_loop_join_(nested_loop_join)
     , name_(name) {
-  CHECK(outer_condition_match == nullptr || type == JoinType::LEFT);
+  CHECK(outer_condition_match == nullptr || type == JoinType::LEFT ||
+        type == JoinType::ANTI);
   CHECK_EQ(static_cast<bool>(found_outer_matches), (type == JoinType::LEFT));
 }
 
@@ -155,6 +156,14 @@ llvm::BasicBlock* JoinLoop::codegen(
             "have_more_inner_rows");
         const auto iter_advance_bb = llvm::BasicBlock::Create(
             context, "ub_iter_advance_" + join_loop.name_, parent_func);
+        llvm::BasicBlock* anti_miss_bb{nullptr};
+        if (join_loop.type_ == JoinType::ANTI) {
+          anti_miss_bb = llvm::BasicBlock::Create(context, "anti_miss", parent_func);
+          const auto candidate_bb =
+              llvm::BasicBlock::Create(context, "anti_candidate", parent_func);
+          builder.CreateCondBr(have_more_inner_rows, candidate_bb, anti_miss_bb);
+          builder.SetInsertPoint(candidate_bb);
+        }
         llvm::BasicBlock* row_not_deleted_bb{nullptr};
         if (join_loop.is_deleted_) {
           row_not_deleted_bb = llvm::BasicBlock::Create(
@@ -164,7 +173,15 @@ llvm::BasicBlock* JoinLoop::codegen(
           builder.CreateCondBr(row_is_deleted, iter_advance_bb, row_not_deleted_bb);
           builder.SetInsertPoint(row_not_deleted_bb);
         }
-        if (join_loop.type_ == JoinType::LEFT) {
+        if (anti_miss_bb) {
+          // A live match rejects this probe. Only exhaustion reaches the output.
+          const auto match = join_loop.outer_condition_match_
+                                 ? join_loop.outer_condition_match_(iterators)
+                                 : ll_bool(true, context);
+          builder.CreateCondBr(match, prev_exit_bb, iter_advance_bb);
+          last_head_bb = anti_miss_bb;
+          prev_comparison_result = ll_bool(true, context);
+        } else if (join_loop.type_ == JoinType::LEFT) {
           std::tie(last_head_bb, prev_comparison_result) =
               evaluateOuterJoinCondition(join_loop,
                                          iteration_domain,
@@ -194,7 +211,7 @@ llvm::BasicBlock* JoinLoop::codegen(
           builder.CreateBr(head_bb);
         }
         builder.SetInsertPoint(last_head_bb);
-        prev_iter_advance_bb = iter_advance_bb;
+        prev_iter_advance_bb = anti_miss_bb ? prev_exit_bb : iter_advance_bb;
         break;
       }
       case JoinLoopKind::Singleton: {
@@ -229,7 +246,7 @@ llvm::BasicBlock* JoinLoop::codegen(
             get_int_type(1, context), nullptr, "remaining_outer_cond_match");
         builder.CreateStore(ll_bool(true, context), remaining_cond_match);
 
-        if (join_loop.type_ == JoinType::LEFT && join_loop.outer_condition_match_) {
+        if (join_loop.outer_condition_match_) {
           const auto parent_func = builder.GetInsertBlock()->getParent();
           const auto evaluate_remaining_outer_cond_bb = llvm::BasicBlock::Create(
               context, "eval_remaining_outer_cond_" + join_loop.name_, parent_func);
@@ -263,9 +280,7 @@ llvm::BasicBlock* JoinLoop::codegen(
             break;
           }
           case JoinType::ANTI: {
-            auto match_found_for_anti_join = builder.CreateICmpSLT(
-                iteration_domain.slot_lookup_result, ll_int<int64_t>(0, context));
-            prev_comparison_result = match_found_for_anti_join;
+            prev_comparison_result = builder.CreateNot(match_found);
             break;
           }
           case JoinType::LEFT: {

@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <future>
+#include <limits>
 #include <numeric>
 #include <optional>
 #include <thread>
@@ -38,6 +39,18 @@ std::pair<InnerOuter, InnerOuterStringOpInfos> get_cols(
   return HashJoin::normalizeColumnPair(lhs, rhs, temporary_tables);
 }
 
+size_t nonempty_hash_entry_count(const int64_t min,
+                                 const int64_t max,
+                                 const bool is_bw_eq) {
+  // IEEE membership keys and unrestricted BIGINTs can span more than INT64_MAX.
+  const uint64_t distance = static_cast<uint64_t>(max) - static_cast<uint64_t>(min);
+  const size_t extra = is_bw_eq ? 2 : 1;
+  if (distance > std::numeric_limits<size_t>::max() - extra) {
+    throw TooManyHashEntries();
+  }
+  return distance + extra;
+}
+
 BucketizedHashEntryInfo get_bucketized_hash_entry_info(SQLTypeInfo const& context_ti,
                                                        ExpressionRange const& col_range,
                                                        bool const is_bw_eq) {
@@ -65,7 +78,7 @@ BucketizedHashEntryInfo get_bucketized_hash_entry_info(SQLTypeInfo const& contex
   CHECK_GT(bucket_normalization, 0);
   auto const normalized_max = col_range.getIntMax() / bucket_normalization;
   auto const normalized_min = col_range.getIntMin() / bucket_normalization;
-  return {size_t(normalized_max - normalized_min + 1 + (is_bw_eq ? 1 : 0)),
+  return {nonempty_hash_entry_count(normalized_min, normalized_max, is_bw_eq),
           bucket_normalization};
 }
 
@@ -75,7 +88,8 @@ size_t get_hash_entry_count(const ExpressionRange& col_range, const bool is_bw_e
     CHECK_EQ(col_range.getIntMax(), int64_t(-1));
     return is_bw_eq ? 1 : 0;
   }
-  return col_range.getIntMax() - col_range.getIntMin() + 1 + (is_bw_eq ? 1 : 0);
+  return nonempty_hash_entry_count(
+      col_range.getIntMin(), col_range.getIntMax(), is_bw_eq);
 }
 
 }  // namespace
@@ -1008,11 +1022,13 @@ std::vector<llvm::Value*> PerfectJoinHashTable::getHashJoinArgs(
         executor_->cgen_state_->llInt<uint32_t>(device_ids_.size()));
   }
   auto key_col_logical_ti = get_logical_type_info(key_col->get_type_info());
-  if (!key_col_logical_ti.get_notnull() || isBitwiseEq()) {
+  const bool special_date_bucketization_case = key_col_ti.get_type() == kDATE;
+  // Even the non-null bucketized probe takes a sentinel before the bucket size.
+  if (special_date_bucketization_case || !key_col_logical_ti.get_notnull() ||
+      isBitwiseEq()) {
     hash_join_idx_args.push_back(executor_->cgen_state_->llInt(
         inline_fixed_encoding_null_val(key_col_logical_ti)));
   }
-  auto special_date_bucketization_case = key_col_ti.get_type() == kDATE;
   if (isBitwiseEq()) {
     if (special_date_bucketization_case) {
       hash_join_idx_args.push_back(executor_->cgen_state_->llInt(

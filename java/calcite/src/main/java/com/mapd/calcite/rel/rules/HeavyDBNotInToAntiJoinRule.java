@@ -39,7 +39,13 @@ import org.apache.calcite.rex.RexInputRef;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.rex.RexSubQuery;
 import org.apache.calcite.rex.RexUtil;
+import org.apache.calcite.sql.SqlFunction;
+import org.apache.calcite.sql.SqlFunctionCategory;
 import org.apache.calcite.sql.SqlKind;
+import org.apache.calcite.sql.fun.SqlStdOperatorTable;
+import org.apache.calcite.sql.type.OperandTypes;
+import org.apache.calcite.sql.type.ReturnTypes;
+import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.calcite.tools.RelBuilder;
 import org.apache.calcite.tools.RelBuilderFactory;
 
@@ -57,6 +63,15 @@ import java.util.List;
 public class HeavyDBNotInToAntiJoinRule extends RelOptRule {
   public static final HeavyDBNotInToAntiJoinRule INSTANCE =
           new HeavyDBNotInToAntiJoinRule(RelFactories.LOGICAL_BUILDER);
+
+  // Internal operators: key equality is ordered floating equality, not bit equality.
+  private static SqlFunction floatingKey(String side) {
+    return new SqlFunction("$ANTI_" + side + "_FP_KEY", SqlKind.OTHER_FUNCTION,
+            ReturnTypes.BIGINT, null, OperandTypes.NUMERIC, SqlFunctionCategory.SYSTEM);
+  }
+
+  private static final SqlFunction BUILD_KEY = floatingKey("BUILD");
+  private static final SqlFunction PROBE_KEY = floatingKey("PROBE");
 
   public HeavyDBNotInToAntiJoinRule(RelBuilderFactory relBuilderFactory) {
     super(operand(Filter.class, any()),
@@ -82,13 +97,26 @@ public class HeavyDBNotInToAntiJoinRule extends RelOptRule {
     }
 
     final RexBuilder rexBuilder = filter.getCluster().getRexBuilder();
-    final RexNode antiCondition = RelOptUtil.createEquiJoinCondition(left,
-            ImmutableList.of(rewrite.leftKey),
-            rewrite.right,
-            ImmutableList.of(0),
-            rexBuilder);
+    RelNode right = rewrite.right;
+    final RexNode antiCondition;
+    final SqlTypeName keyType =
+            right.getRowType().getFieldList().get(0).getType().getSqlTypeName();
+    if (SqlTypeName.APPROX_TYPES.contains(keyType)) {
+      // A grouped build materializes the computed key as a hashable column.
+      relBuilder.push(right);
+      relBuilder.project(rexBuilder.makeCall(BUILD_KEY, relBuilder.field(0)));
+      right = relBuilder.aggregate(relBuilder.groupKey(0)).build();
+      final RexNode probeKey = rexBuilder.makeCall(PROBE_KEY, rewrite.leftKey);
+      antiCondition = rexBuilder.makeCall(SqlStdOperatorTable.EQUALS, probeKey,
+              rexBuilder.makeInputRef(right.getRowType().getFieldList().get(0).getType(),
+                      left.getRowType().getFieldCount()));
+    } else {
+      antiCondition = RelOptUtil.createEquiJoinCondition(left,
+              ImmutableList.of(((RexInputRef) rewrite.leftKey).getIndex()), right,
+              ImmutableList.of(0), rexBuilder);
+    }
     call.transformTo(LogicalJoin.create(left,
-            rewrite.right,
+            right,
             ImmutableList.of(),
             antiCondition,
             ImmutableSet.<CorrelationId>of(),
@@ -125,15 +153,28 @@ public class HeavyDBNotInToAntiJoinRule extends RelOptRule {
       return null;
     }
     final RexSubQuery subQuery = (RexSubQuery) notCall.getOperands().get(0);
-    if (subQuery.getKind() != SqlKind.IN || subQuery.operands.size() != 1 ||
-            !(subQuery.operands.get(0) instanceof RexInputRef)) {
+    if (subQuery.getKind() != SqlKind.IN || subQuery.operands.size() != 1) {
       return null;
     }
     if (!RelOptUtil.getVariablesUsed(subQuery.rel).isEmpty()) {
       return null;
     }
 
-    final RexInputRef leftRef = (RexInputRef) subQuery.operands.get(0);
+    final RexNode probe = subQuery.operands.get(0);
+    final SqlTypeName keyType = probe.getType().getSqlTypeName();
+    RexNode source = probe;
+    if (probe.getKind() == SqlKind.CAST && SqlTypeName.APPROX_TYPES.contains(keyType)) {
+      // Use the IN comparison domain chosen by validation, even when it
+      // narrows DOUBLE to FLOAT. Do not strip the cast from the emitted key.
+      source = ((RexCall) probe).getOperands().get(0);
+      if (!SqlTypeName.NUMERIC_TYPES.contains(source.getType().getSqlTypeName())) {
+        return null;
+      }
+    }
+    if (!(source instanceof RexInputRef) || probe.getType().isNullable()) {
+      return null;
+    }
+    final RexInputRef leftRef = (RexInputRef) source;
     if (leftRef.getIndex() < 0 ||
             leftRef.getIndex() >= input.getRowType().getFieldCount() ||
             input.getRowType()
@@ -147,25 +188,31 @@ public class HeavyDBNotInToAntiJoinRule extends RelOptRule {
             subQuery.rel.getRowType().getFieldList().get(0).getType().isNullable()) {
       return null;
     }
-    return new Candidate(leftRef.getIndex(), subQuery.rel);
+    final SqlTypeName buildType =
+            subQuery.rel.getRowType().getFieldList().get(0).getType().getSqlTypeName();
+    if (keyType != buildType && (SqlTypeName.APPROX_TYPES.contains(keyType)
+                                        || SqlTypeName.APPROX_TYPES.contains(buildType))) {
+      return null;
+    }
+    return new Candidate(probe, subQuery.rel);
   }
 
   private static class Candidate {
-    final int leftKey;
+    final RexNode leftKey;
     final RelNode right;
 
-    Candidate(int leftKey, RelNode right) {
+    Candidate(RexNode leftKey, RelNode right) {
       this.leftKey = leftKey;
       this.right = right;
     }
   }
 
   private static class Rewrite {
-    final int leftKey;
+    final RexNode leftKey;
     final RelNode right;
     final List<RexNode> remainingConjuncts;
 
-    Rewrite(int leftKey, RelNode right, List<RexNode> remainingConjuncts) {
+    Rewrite(RexNode leftKey, RelNode right, List<RexNode> remainingConjuncts) {
       this.leftKey = leftKey;
       this.right = right;
       this.remainingConjuncts = remainingConjuncts;
