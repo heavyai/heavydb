@@ -16,6 +16,7 @@
 #include "QueryEngine/Execute.h"
 #include "QueryEngine/ExpressionRange.h"
 #include "QueryEngine/InputMetadata.h"
+#include "QueryEngine/QueryPlanDagExtractor.h"
 #include "QueryEngine/ResultSet.h"
 #include "QueryEngine/ResultSetReductionJIT.h"
 #include "QueryEngine/RuntimeFunctions.h"
@@ -52,6 +53,76 @@ bool skip_tests(const ExecutorDeviceType device_type) {
     LOG(WARNING) << "GPU not available, skipping GPU tests"; \
     continue;                                                \
   }
+
+TEST(SortedInputCache, IdentityIncludesLogicalOrderAndSlice) {
+  const auto key = [](std::list<Analyzer::OrderEntry> entries,
+                      std::optional<size_t> limit,
+                      size_t offset = 0,
+                      SortAlgorithm algorithm = SortAlgorithm::Default) {
+    return QueryPlanDagExtractor::applyLimitClauseToCacheKey(
+        123, SortInfo(entries, algorithm, limit, offset));
+  };
+  const Analyzer::OrderEntry asc(1, false, false);
+  const Analyzer::OrderEntry secondary(2, false, false);
+  const auto top = key({asc}, 1);
+  EXPECT_EQ(top, key({asc}, 1, 0, SortAlgorithm::StreamingTopN));
+  EXPECT_NE(top, key({{1, true, false}}, 1));
+  EXPECT_NE(top, key({{1, false, true}}, 1));
+  EXPECT_NE(top, key({secondary}, 1));
+  EXPECT_NE(key({asc, secondary}, 1), key({secondary, asc}, 1));
+  EXPECT_NE(top, key({asc}, 1, 1));
+  EXPECT_NE(top, key({asc}, 2));
+  EXPECT_NE(key({}, std::nullopt), key({}, 0));
+}
+
+TEST(SortedInputCache, RetainsOppositeTopRowsIndependently) {
+  ScopeGuard restore = [recycler = g_enable_data_recycler,
+                        results = g_use_query_resultset_cache,
+                        chunks = g_use_chunk_metadata_cache,
+                        pushdown = g_enable_filter_push_down] {
+    g_enable_data_recycler = recycler;
+    g_use_query_resultset_cache = results;
+    g_use_chunk_metadata_cache = chunks;
+    g_enable_filter_push_down = pushdown;
+  };
+  g_enable_data_recycler = g_use_query_resultset_cache = g_use_chunk_metadata_cache =
+      true;
+  g_enable_filter_push_down = false;
+  auto* qr = QR::get();
+  const auto dt = ExecutorDeviceType::CPU;
+  qr->runDDLStatement("DROP TABLE IF EXISTS sorted_input_cache;");
+  qr->runDDLStatement("CREATE TABLE sorted_input_cache(k INT);");
+  ScopeGuard cleanup = [qr] { qr->runDDLStatement("DROP TABLE sorted_input_cache;"); };
+  qr->runSQL("INSERT INTO sorted_input_cache VALUES(4),(9),(2),(NULL),(9);", dt);
+  std::map<bool, QueryPlanHash> keys;
+  for (bool desc : {true, false, true, false}) {
+    const auto result = qr->runSQL(
+        std::string("SELECT /*+ keep_result */ k FROM sorted_input_cache ORDER BY k ") +
+            (desc ? "DESC" : "ASC") + " NULLS LAST LIMIT 1;",
+        dt);
+    ASSERT_EQ(size_t(1), result->rowCount());
+    const auto row = result->getNextRow(false, false);
+    ASSERT_EQ(size_t(1), row.size());
+    EXPECT_EQ(desc ? 9 : 2, v<int64_t>(row.front()));
+    const auto key = result->getQueryPlanHash();
+    ASSERT_NE(EMPTY_HASHED_PLAN_DAG_KEY, key);
+    auto& recycler = qr->getExecutor()->getResultSetRecyclerHolder();
+    ASSERT_TRUE(recycler.hasCachedQueryResultSet(key));
+    Fragmenter_Namespace::FragmentInfo fragment;
+    fragment.resultSet = result.get();
+    fragment.resultSetMutex = std::make_shared<std::mutex>();
+    const auto& metadata = fragment.getChunkMetadataMap();
+    ASSERT_TRUE(metadata.count(0));
+    const auto& col = *metadata.at(0);
+    EXPECT_EQ(desc ? 9 : 2, extract_min_stat_int_type(col.chunkStats, col.sqlType));
+    EXPECT_EQ(desc ? 9 : 2, extract_max_stat_int_type(col.chunkStats, col.sqlType));
+    const auto cached = recycler.getCachedChunkMetadata(key);
+    ASSERT_TRUE(cached);
+    EXPECT_EQ(metadata.at(0), cached->at(0));
+    EXPECT_EQ(keys.emplace(desc, key).first->second, key);
+  }
+  EXPECT_NE(keys.at(false), keys.at(true));
+}
 
 TEST(TemporaryColumnRange, CountMetadataFollowsNativeResultSchema) {
   const auto restore = ScopeGuard([width = g_bigint_count,
