@@ -722,7 +722,7 @@ public class HeavyDBAggregateJoinReductionRule extends RelOptRule {
     if (currentInput instanceof Project) {
       final Project project = (Project) currentInput;
       final RexNode projectKey = project.getProjects().get(inputKey);
-      if (projectKey instanceof RexInputRef) {
+      if (projectKey instanceof RexInputRef && !project.containsOver()) {
         final RelNode reducedChild = createReducedInput(relBuilder,
                 project.getInput(),
                 ((RexInputRef) projectKey).getIndex(),
@@ -773,7 +773,7 @@ public class HeavyDBAggregateJoinReductionRule extends RelOptRule {
     if (currentInput instanceof Project) {
       final Project project = (Project) currentInput;
       final RexNode projectKey = project.getProjects().get(inputKey);
-      if (!(projectKey instanceof RexInputRef)) {
+      if (!(projectKey instanceof RexInputRef) || project.containsOver()) {
         return null;
       }
       final RelNode replacedChild = replaceExistingKeysetInput(project.getInput(),
@@ -1245,15 +1245,14 @@ public class HeavyDBAggregateJoinReductionRule extends RelOptRule {
 
   private static void collectProjectedInputs(
           RexNode node, LinkedHashMap<Integer, Integer> inputMapping) {
-    if (node instanceof RexInputRef) {
-      addProjectedInput(inputMapping, ((RexInputRef) node).getIndex());
-      return;
-    }
-    if (node instanceof RexCall) {
-      for (RexNode operand : ((RexCall) node).getOperands()) {
-        collectProjectedInputs(operand, inputMapping);
+    // Visit exactly the references remapInputRefs will rewrite, including window keys.
+    node.accept(new RexShuttle() {
+      @Override
+      public RexNode visitInputRef(RexInputRef ref) {
+        addProjectedInput(inputMapping, ref.getIndex());
+        return ref;
       }
-    }
+    });
   }
 
   private static void addProjectedInput(

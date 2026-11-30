@@ -43,6 +43,7 @@ import org.apache.calcite.rex.RexBuilder;
 import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexInputRef;
 import org.apache.calcite.rex.RexNode;
+import org.apache.calcite.rex.RexOver;
 import org.apache.calcite.rex.RexShuttle;
 import org.apache.calcite.rex.RexUtil;
 import org.apache.calcite.schema.Table;
@@ -518,7 +519,7 @@ public class HeavyDBKeyPreservingAggregateRule extends RelOptRule {
     }
 
     final RexNode sumExpression = project.getProjects().get(sumProjectIndex);
-    if (!RexUtil.isDeterministic(sumExpression)) {
+    if (!RexUtil.isDeterministic(sumExpression) || RexOver.containsOver(sumExpression)) {
       return null;
     }
     final Set<Integer> sumRefs = inputRefs(sumExpression);

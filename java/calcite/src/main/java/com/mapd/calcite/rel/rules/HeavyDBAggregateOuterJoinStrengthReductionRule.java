@@ -59,8 +59,8 @@ import java.util.List;
  *
  * <p>For unmatched left rows, the right side is NULL-extended. Nullable
  * aggregates such as SUM over a right-side expression produce NULL for those
- * rows, and an upper comparison or IS NOT NULL filter rejects them. Since no
- * NULL-extended row can survive, the left join is equivalent to an inner join.
+ * rows. The filter must reject a group consisting only of misses, and every
+ * aggregate must ignore a miss even in a group that also has matched rows.
  */
 public class HeavyDBAggregateOuterJoinStrengthReductionRule extends RelOptRule {
   public static final HeavyDBAggregateOuterJoinStrengthReductionRule INSTANCE =
@@ -102,7 +102,10 @@ public class HeavyDBAggregateOuterJoinStrengthReductionRule extends RelOptRule {
             joinInput.join.isSemiJoinDone());
     final RelNode aggregateInput;
     if (joinInput.project == null) {
-      aggregateInput = innerJoin;
+      aggregateInput = call.builder()
+                               .push(innerJoin)
+                               .convert(joinInput.join.getRowType(), false)
+                               .build();
     } else {
       aggregateInput = joinInput.project.copy(joinInput.project.getTraitSet(),
               innerJoin,
@@ -124,6 +127,9 @@ public class HeavyDBAggregateOuterJoinStrengthReductionRule extends RelOptRule {
     if (project == null) {
       return true;
     }
+    if (project.containsOver()) {
+      return false;
+    }
     for (RexNode expression : project.getProjects()) {
       if (!RexUtil.isDeterministic(expression)) {
         return false;
@@ -135,22 +141,30 @@ public class HeavyDBAggregateOuterJoinStrengthReductionRule extends RelOptRule {
   private static boolean hasNullRejectedNullableAggregate(
           Filter filter, Aggregate aggregate, LeftJoinInput joinInput) {
     final List<AggregateCall> calls = aggregate.getAggCallList();
+    boolean rejectsUnmatchedGroup = false;
     for (int i = 0; i < calls.size(); ++i) {
-      if (!isNullableOnLeftJoinMiss(calls.get(i), joinInput)) {
-        continue;
+      final AggregateCall call = calls.get(i);
+      final SqlKind kind = call.getAggregation().getKind();
+      final boolean nullOnEmpty = isNullableAggregateKind(kind);
+      if ((!nullOnEmpty && kind != SqlKind.COUNT) ||
+              !hasNullArgumentOnLeftJoinMiss(call, joinInput)) {
+        // A surviving group can contain both matched and unmatched left rows.
+        // Dropping the latter would change COUNT(*) or SUM(left_column).
+        return false;
       }
       final int aggregateOutputIndex = aggregate.getGroupCount() + i;
-      if (isNullRejectedByTargetNull(filter.getCondition(), aggregateOutputIndex)) {
-        return true;
+      // COUNT(NULL) ignores a miss, but yields zero, not NULL, for an all-miss group.
+      if (nullOnEmpty && !call.isDistinct() &&
+              isNullRejectedByTargetNull(filter.getCondition(), aggregateOutputIndex)) {
+        rejectsUnmatchedGroup = true;
       }
     }
-    return false;
+    return rejectsUnmatchedGroup;
   }
 
-  private static boolean isNullableOnLeftJoinMiss(
+  private static boolean hasNullArgumentOnLeftJoinMiss(
           AggregateCall aggregateCall, LeftJoinInput joinInput) {
-    if (!isNullableAggregateKind(aggregateCall.getAggregation().getKind()) ||
-            aggregateCall.isDistinct() || aggregateCall.filterArg >= 0 ||
+    if (aggregateCall.filterArg >= 0 ||
             HeavyDBAggregateCallUtils.hasExtendedOperands(aggregateCall) ||
             aggregateCall.getArgList().size() != 1) {
       return false;

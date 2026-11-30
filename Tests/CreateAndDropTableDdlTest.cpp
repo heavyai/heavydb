@@ -450,6 +450,101 @@ class TableConstraintTest : public CreateAndDropTableDdlTest {
   std::set<int> existing_tables_;
 };
 
+class JoinRewriteRowsTest : public TableConstraintTest {
+ protected:
+  void checkResults(const std::string& query, const ExpectedResult& expected) {
+    const auto rewrites = system_parameters_.enable_experimental_query_rewrites;
+    const auto trust = system_parameters_.trust_unenforced_table_constraints;
+    ScopeGuard restore = [&] {
+      system_parameters_.enable_experimental_query_rewrites = rewrites;
+      system_parameters_.trust_unenforced_table_constraints = trust;
+    };
+    for (const bool enabled : {false, true}) {
+      SCOPED_TRACE(enabled);
+      system_parameters_.enable_experimental_query_rewrites = enabled;
+      system_parameters_.trust_unenforced_table_constraints = enabled;
+      sqlAndCompareResult(query, expected);
+    }
+  }
+};
+
+TEST_F(JoinRewriteRowsTest, LeftJoinHavingPreservesMixedGroups) {
+  sql("CREATE TABLE rw_left (id INT, k INT);");
+  sql("INSERT INTO rw_left VALUES (1, 1), (2, 1), (3, 2);");
+  sql("CREATE TABLE rw_right (id INT NOT NULL, v INT);");
+  sql("INSERT INTO rw_right VALUES (1, 10), (1, NULL), (3, -5);");
+  checkResults(
+      "SELECT l.k, SUM(r.v), COUNT(*), SUM(l.id) FROM rw_left l "
+      "LEFT JOIN rw_right r ON l.id = r.id GROUP BY l.k HAVING SUM(r.v) > 0;",
+      {{i(1), i(10), i(3), i(4)}});
+  checkResults(
+      "SELECT r.id, SUM(r.v) FROM rw_left l LEFT JOIN rw_right r "
+      "ON l.id = r.id GROUP BY r.id HAVING SUM(r.v) > 0;",
+      {{i(1), i(10)}});
+}
+
+TEST_F(JoinRewriteRowsTest, AggregateKeysetDoesNotTrimWindowInput) {
+  sql("CREATE TABLE rw_fact (k INT, g INT, v INT);");
+  sql("INSERT INTO rw_fact VALUES (1, 1, 10), (2, 1, 20);");
+  sql("CREATE TABLE rw_keys (x INT, keep INT);");
+  sql("INSERT INTO rw_keys VALUES (2, 1), (1, 0);");
+  checkResults(
+      "SELECT s.x, a.m FROM rw_keys s JOIN "
+      "(SELECT k, MAX(w) AS m FROM "
+      "(SELECT k, SUM(v) OVER (PARTITION BY g) AS w FROM rw_fact) t "
+      "GROUP BY k) a ON s.x = a.k WHERE s.keep = 1;",
+      {{i(2), i(30)}});
+}
+
+TEST_F(JoinRewriteRowsTest, LeftJoinWindowSeesUnmatchedRows) {
+  sql("CREATE TABLE rw_left (k INT NOT NULL, PRIMARY KEY(k));");
+  sql("INSERT INTO rw_left VALUES (1), (2);");
+  sql("CREATE TABLE rw_right (id INT, k INT);");
+  sql("INSERT INTO rw_right VALUES (10, 1);");
+  checkResults(
+      "SELECT n, SUM(id) FROM (SELECT COUNT(*) OVER () AS n, r.id "
+      "FROM rw_left l LEFT JOIN rw_right r ON l.k = r.k) t "
+      "GROUP BY n HAVING SUM(id) > 0;",
+      {{i(2), i(10)}});
+}
+
+TEST_F(JoinRewriteRowsTest, CompositeKeyPruningRetainsWindowPartition) {
+  sql("CREATE TABLE rw_fact (k1 INT, k2 INT, v INT, g INT);");
+  sql("INSERT INTO rw_fact VALUES (1,1,10,1), (1,2,20,1), (2,2,30,2);");
+  sql("CREATE TABLE rw_dim (k1 INT NOT NULL, k2 INT NOT NULL, p INT, PRIMARY "
+      "KEY(k1,k2));");
+  sql("INSERT INTO rw_dim VALUES (1,1,1), (2,2,0);");
+  checkResults(
+      "SELECT a.k1, a.k2, a.s FROM (SELECT k1, k2, SUM(w) AS s FROM "
+      "(SELECT k1, k2, SUM(v) OVER (PARTITION BY g) AS w FROM rw_fact) t "
+      "GROUP BY k1, k2) a JOIN rw_dim d ON a.k1=d.k1 AND a.k2=d.k2 WHERE d.p=1;",
+      {{i(1), i(1), i(30)}});
+}
+
+TEST_F(JoinRewriteRowsTest, DifferentValueKeysetPreservesRankedRows) {
+  sql("CREATE TABLE rw_pair (k INT, v INT);");
+  sql("INSERT INTO rw_pair VALUES (1,5), (1,6), (2,1);");
+  checkResults(
+      "SELECT o.k, o.v FROM rw_pair o WHERE o.k=1 AND EXISTS ("
+      "SELECT 1 FROM (SELECT k, v FROM (SELECT k, v, ROW_NUMBER() OVER "
+      "(ORDER BY v) AS rn FROM rw_pair) w WHERE rn=1) d "
+      "WHERE d.k=o.k AND d.v<>o.v);",
+      {});
+}
+
+TEST_F(JoinRewriteRowsTest, ForeignKeyAggregateWindowSeesOnlyJoinedRows) {
+  sql("CREATE TABLE rw_dim (k INT NOT NULL, name TEXT, PRIMARY KEY(k));");
+  sql("CREATE TABLE rw_fact (id INT NOT NULL, dk INT, a INT, b INT, PRIMARY KEY(id), "
+      "FOREIGN KEY(dk) REFERENCES rw_dim(k));");
+  sql("INSERT INTO rw_dim VALUES (1, 'c');");
+  sql("INSERT INTO rw_fact VALUES (5, 1, 4, 2), (7, NULL, 4, 6);");
+  checkResults(
+      "SELECT k, name, SUM(w) FROM "
+      "(SELECT d.k, d.name, SUM(f.b) OVER (PARTITION BY f.a) AS w "
+      "FROM rw_dim d JOIN rw_fact f ON f.dk = d.k) t GROUP BY k, name;",
+      {{i(1), "c", i(2)}});
+}
+
 class ForeignKeyReferenceColumnsTest
     : public TableConstraintTest,
       public testing::WithParamInterface<std::tuple<bool, bool>> {};

@@ -33,6 +33,7 @@ import org.apache.calcite.rel.core.Project;
 import org.apache.calcite.rel.core.RelFactories;
 import org.apache.calcite.rel.core.Values;
 import org.apache.calcite.rex.RexNode;
+import org.apache.calcite.rex.RexOver;
 import org.apache.calcite.rex.RexPermuteInputsShuttle;
 import org.apache.calcite.rex.RexUtil;
 import org.apache.calcite.tools.RelBuilder;
@@ -83,7 +84,7 @@ public class HeavyDBDistinctAggregateJoinPruneRule extends RelOptRule {
       groupNames.add(project.getRowType().getFieldNames().get(groupIndex));
     }
     for (RexNode groupExpr : groupExprs) {
-      if (!RexUtil.isDeterministic(groupExpr)) {
+      if (!RexUtil.isDeterministic(groupExpr) || RexOver.containsOver(groupExpr)) {
         return;
       }
     }

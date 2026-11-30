@@ -1055,7 +1055,7 @@ public class HeavyDBDifferentValueAggregateJoinRule extends RelOptRule {
           List<Integer> inputKeys,
           RelNode keyRel) {
     final RelNode currentInput = unwrap(input);
-    if (currentInput instanceof Project) {
+    if (currentInput instanceof Project && !((Project) currentInput).containsOver()) {
       final Project project = (Project) currentInput;
       final List<Integer> childKeys = new ArrayList<Integer>();
       for (int inputKey : inputKeys) {
