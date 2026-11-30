@@ -851,7 +851,7 @@ public class SqlToRelConverter {
     return ((Hintable) rel).attachHints(mergedHints);
   }
 
-  private static RelNode attachHintsToFirstHintable(RelNode root, List<RelHint> hints) {
+  public static RelNode attachHintsToFirstHintable(RelNode root, List<RelHint> hints) {
     if (hints.isEmpty()) {
       return root;
     }
@@ -865,7 +865,9 @@ public class SqlToRelConverter {
       public RelNode visitChild(RelNode parent, int i, RelNode child) {
         if (child instanceof Hintable && !attached) {
           attached = true;
-          return attachHintList(child, hints);
+          List<RelNode> inputs = new ArrayList<>(parent.getInputs());
+          inputs.set(i, attachHintList(child, hints));
+          return parent.copy(parent.getTraitSet(), inputs);
         } else {
           return super.visitChild(parent, i, child);
         }

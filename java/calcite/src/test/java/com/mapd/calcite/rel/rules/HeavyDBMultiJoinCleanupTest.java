@@ -16,6 +16,9 @@ import org.apache.calcite.prepare.HeavyDBPlanner;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.core.JoinRelType;
 import org.apache.calcite.rel.hint.RelHint;
+import org.apache.calcite.rel.hint.Hintable;
+import org.apache.calcite.rel.stream.LogicalDelta;
+import org.apache.calcite.sql2rel.SqlToRelConverter;
 import org.apache.calcite.rel.logical.LogicalProject;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
@@ -27,6 +30,18 @@ import org.apache.calcite.tools.RelBuilder;
 import org.junit.Test;
 
 public class HeavyDBMultiJoinCleanupTest {
+  @Test
+  public void hintingAChildRetainsItsNonHintableAncestors() {
+    final RelNode scan = RelBuilder.create(config()).scan("a").build();
+    final RelNode root = LogicalDelta.create(LogicalDelta.create(scan));
+    final RelHint hint = RelHint.builder("keep_result").build();
+    final RelNode result = SqlToRelConverter.attachHintsToFirstHintable(root, ImmutableList.of(hint));
+    assertTrue(result instanceof LogicalDelta);
+    assertTrue(result.getInput(0) instanceof LogicalDelta);
+    assertEquals(ImmutableList.of(hint), ((Hintable) result.getInput(0).getInput(0)).getHints());
+    assertTrue(((Hintable) scan).getHints().isEmpty());
+  }
+
   @Test
   public void mergesOnlyProjectsWithoutQueryBlockHints() {
     final FrameworkConfig config = config();
