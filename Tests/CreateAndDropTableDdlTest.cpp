@@ -7025,6 +7025,22 @@ TEST_F(JoinShapeExecutionTest, GroupedLeftJoinWithEmptyDerivedInput) {
                                          {{i(1), i(2)}, {i(2), i(0)}});
 }
 
+TEST_F(JoinShapeExecutionTest, NullRejectedJoinRetainsPhysicalPayloadTypes) {
+  sql("CREATE TABLE jr_typed (k INT NOT NULL, g POINT NOT NULL, a INT[] NOT NULL, "
+      "s TEXT NOT NULL);");
+  sql("INSERT INTO jr_typed VALUES (1, 'POINT (1 2)', ARRAY[7], 'abc');");
+  const std::string query =
+      "SELECT ST_X(t.g), t.a[1], t.s FROM jr_foo d LEFT JOIN jr_typed t ON d.a=t.k "
+      "WHERE t.k>0;";
+  for (bool enabled : {false, true}) {
+    system_parameters_.enable_experimental_query_rewrites = enabled;
+    const auto plan = explain("EXPLAIN CALCITE", query);
+    ASSERT_EQ(std::string::npos, plan.find("):GEOMETRY")) << plan;
+    ASSERT_EQ(std::string::npos, plan.find("):INTEGER ARRAY")) << plan;
+    sqlAndCompareResult(query, {{1.0, i(7), "abc"}});
+  }
+}
+
 TEST_F(JoinShapeExecutionTest, NestedFullJoinFiltersUseParentOrdinals) {
   const ExpectedResult rows{{i(1), i(1), i(1)},
                             {i(3), i(3), i(3)},

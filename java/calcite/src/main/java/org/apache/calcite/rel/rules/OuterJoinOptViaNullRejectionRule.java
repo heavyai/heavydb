@@ -16,11 +16,13 @@ import org.apache.calcite.rel.logical.LogicalFilter;
 import org.apache.calcite.rel.logical.LogicalJoin;
 import org.apache.calcite.rel.logical.LogicalProject;
 import org.apache.calcite.rel.logical.LogicalTableScan;
+import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexInputRef;
 import org.apache.calcite.rex.RexLiteral;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.sql.SqlKind;
+import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.calcite.tools.RelBuilder;
 import org.apache.calcite.tools.RelBuilderFactory;
 import org.apache.calcite.util.mapping.Mappings;
@@ -290,7 +292,7 @@ public class OuterJoinOptViaNullRejectionRule extends QueryOptimizationRules {
         needTransform = true;
       }
     }
-    if (needTransform) {
+    if (needTransform && canRestoreRowType(join, newJoinNode)) {
       final LogicalFilter parentFilter = (LogicalFilter) parentNode;
       final RelBuilder relBuilder = call.builder();
       relBuilder.push(newJoinNode).convert(join.getRowType(), false);
@@ -299,6 +301,20 @@ public class OuterJoinOptViaNullRejectionRule extends QueryOptimizationRules {
               parentFilter.getCondition()));
     }
     return;
+  }
+
+  // Calcite gives geometry one logical type and arrays a logical element
+  // type; a native CAST cannot reconstruct the original physical layout.
+  public static boolean canRestoreRowType(RelNode original, RelNode replacement) {
+    for (int i = 0; i < original.getRowType().getFieldCount(); ++i) {
+      RelDataType field = original.getRowType().getFieldList().get(i).getType();
+      if ((field.getSqlTypeName() == SqlTypeName.GEOMETRY
+                  || field.getSqlTypeName() == SqlTypeName.ARRAY)
+              && !field.equals(replacement.getRowType().getFieldList().get(i).getType())) {
+        return false;
+      }
+    }
+    return true;
   }
 
   private void reduceFullJoinInput(RelOptRuleCall call, LogicalFilter filter,
@@ -327,6 +343,10 @@ public class OuterJoinOptViaNullRejectionRule extends QueryOptimizationRules {
                     full.getLeft(), full.getRight(),
                     rejectRight ? JoinRelType.INNER : JoinRelType.LEFT,
                     full.isSemiJoinDone());
+            if (!canRestoreRowType(full, reduced)) {
+              offset = end;
+              continue;
+            }
             final RelNode typed = call.builder().push(reduced).convert(full.getRowType(), false).build();
             final Join replacement = parent.copy(parent.getTraitSet(), parent.getCondition(),
                     i == 0 ? typed : parent.getLeft(), i == 1 ? typed : parent.getRight(),

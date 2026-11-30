@@ -32,6 +32,7 @@ import org.apache.calcite.rel.core.Join;
 import org.apache.calcite.rel.core.JoinRelType;
 import org.apache.calcite.rel.core.Project;
 import org.apache.calcite.rel.core.RelFactories;
+import org.apache.calcite.rel.rules.OuterJoinOptViaNullRejectionRule;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rex.RexBuilder;
 import org.apache.calcite.rex.RexCall;
@@ -100,6 +101,9 @@ public class HeavyDBAggregateOuterJoinStrengthReductionRule extends RelOptRule {
             joinInput.join.getRight(),
             JoinRelType.INNER,
             joinInput.join.isSemiJoinDone());
+    if (!OuterJoinOptViaNullRejectionRule.canRestoreRowType(joinInput.join, innerJoin)) {
+      return;
+    }
     final RelNode aggregateInput;
     if (joinInput.project == null) {
       aggregateInput = call.builder()
