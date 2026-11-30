@@ -6301,6 +6301,363 @@ INSTANTIATE_TEST_SUITE_P(OptionTypeValidation,
                                            "shard_count",
                                            "max_rollback_epochs"));
 
+class JoinShapeExecutionTest : public TableConstraintTest {
+ protected:
+  void SetUp() override {
+    TableConstraintTest::SetUp();
+    previous_rewrites_ = system_parameters_.enable_experimental_query_rewrites;
+    sql("CREATE TABLE jr_foo (a INT, b INT, c INT);");
+    sql("CREATE TABLE jr_bar (d INT, e INT, f INT);");
+    sql("CREATE TABLE jr_baz (g INT, h INT);");
+    sql("CREATE TABLE jr_qux (i INT, j INT);");
+    sql("INSERT INTO jr_foo VALUES (1, 10, 1), (2, 20, 2), (3, 30, 3), (3, 31, NULL), "
+        "(NULL, 40, 4), (5, 50, 5);");
+    sql("INSERT INTO jr_bar VALUES (1, 100, 1), (2, 200, NULL), (3, 300, 3), "
+        "(3, 301, 4), (NULL, 400, 5), (7, 700, 7);");
+    sql("INSERT INTO jr_baz VALUES (1, 1), (3, 3), (7, 7), (NULL, 9);");
+    sql("INSERT INTO jr_qux VALUES (1, 5), (3, 6), (3, 7), (NULL, 8), (9, 9);");
+  }
+
+  void TearDown() override {
+    system_parameters_.enable_experimental_query_rewrites = previous_rewrites_;
+    TableConstraintTest::TearDown();
+  }
+
+  std::string explain(const std::string& mode, const std::string& query) {
+    TQueryResult result;
+    sql(result, mode + " " + query);
+    return result.row_set.columns.at(0).data.str_col.at(0);
+  }
+
+  // The rewritten plan must return the same rows as the unrewritten one.
+  void expectSameResultWithAndWithoutRewrites(
+      const std::string& query,
+      const std::vector<std::vector<NullableTargetValue>>& expected) {
+    for (bool enabled : {false, true}) {
+      SCOPED_TRACE(enabled);
+      system_parameters_.enable_experimental_query_rewrites = enabled;
+      sqlAndCompareResult(query, expected);
+    }
+  }
+
+  // For shapes the unrewritten plan does not execute correctly.
+  void expectResultWithRewrites(
+      const std::string& query,
+      const std::vector<std::vector<NullableTargetValue>>& expected) {
+    system_parameters_.enable_experimental_query_rewrites = true;
+    sqlAndCompareResult(query, expected);
+  }
+
+ private:
+  bool previous_rewrites_{};
+};
+
+TEST_F(JoinShapeExecutionTest, InnerJoinKeepsOrAcrossInputs) {
+  const std::string query =
+      "SELECT b, e FROM jr_foo JOIN jr_bar ON a = d AND (b > 10 OR e > 200) ORDER BY "
+      "b, e";
+  const ExpectedResult expected{{i(20), i(200)},
+                                {i(30), i(300)},
+                                {i(30), i(301)},
+                                {i(31), i(300)},
+                                {i(31), i(301)}};
+  expectSameResultWithAndWithoutRewrites(query, expected);
+}
+
+TEST_F(JoinShapeExecutionTest, InnerJoinDerivesDomainFiltersFromDisjunction) {
+  const std::string query =
+      "SELECT b, e FROM jr_foo JOIN jr_bar ON a = d WHERE (a = 1 AND e = 100) OR (a = "
+      "3 AND e = 300) ORDER BY b, e";
+  const ExpectedResult expected{{i(10), i(100)}, {i(30), i(300)}, {i(31), i(300)}};
+  expectSameResultWithAndWithoutRewrites(query, expected);
+}
+
+TEST_F(JoinShapeExecutionTest, LeftJoinKeepsRightOnlyConditions) {
+  const std::string query =
+      "SELECT b, e FROM jr_foo LEFT JOIN jr_bar ON a = d AND e > 100 ORDER BY b, e";
+  const ExpectedResult expected{{i(10), Null},
+                                {i(20), i(200)},
+                                {i(30), i(300)},
+                                {i(30), i(301)},
+                                {i(31), i(300)},
+                                {i(31), i(301)},
+                                {i(40), Null},
+                                {i(50), Null}};
+  expectSameResultWithAndWithoutRewrites(query, expected);
+}
+
+TEST_F(JoinShapeExecutionTest, LeftJoinKeepsLeftOnlyConditions) {
+  const std::string query =
+      "SELECT b, e FROM jr_foo LEFT JOIN jr_bar ON a = d AND b > 20 ORDER BY b, e";
+  const ExpectedResult expected{{i(10), Null},
+                                {i(20), Null},
+                                {i(30), i(300)},
+                                {i(30), i(301)},
+                                {i(31), i(300)},
+                                {i(31), i(301)},
+                                {i(40), Null},
+                                {i(50), Null}};
+  expectSameResultWithAndWithoutRewrites(query, expected);
+}
+
+TEST_F(JoinShapeExecutionTest, LeftJoinMixesLeftOnlyAndRightOnlyConditions) {
+  const std::string query =
+      "SELECT b, e, f FROM jr_foo LEFT JOIN jr_bar ON a = d AND e >= 100 AND b > 10 AND "
+      "c = f ORDER BY b, e";
+  const ExpectedResult expected{{i(10), Null, Null},
+                                {i(20), Null, Null},
+                                {i(30), i(300), i(3)},
+                                {i(31), Null, Null},
+                                {i(40), Null, Null},
+                                {i(50), Null, Null}};
+  expectSameResultWithAndWithoutRewrites(query, expected);
+}
+
+TEST_F(JoinShapeExecutionTest, ConnectedJoinChain) {
+  const std::string query =
+      "SELECT b, e, h, j FROM jr_foo, jr_bar, jr_baz, jr_qux WHERE a = d AND d = g "
+      "AND g = i ORDER BY b, e, h, j";
+  const ExpectedResult expected{{i(10), i(100), i(1), i(5)},
+                                {i(30), i(300), i(3), i(6)},
+                                {i(30), i(300), i(3), i(7)},
+                                {i(30), i(301), i(3), i(6)},
+                                {i(30), i(301), i(3), i(7)},
+                                {i(31), i(300), i(3), i(6)},
+                                {i(31), i(300), i(3), i(7)},
+                                {i(31), i(301), i(3), i(6)},
+                                {i(31), i(301), i(3), i(7)}};
+  expectSameResultWithAndWithoutRewrites(query, expected);
+}
+
+TEST_F(JoinShapeExecutionTest, ConnectedJoinStarWithFilters) {
+  const std::string query =
+      "SELECT b, e, h, j FROM jr_foo, jr_bar, jr_baz, jr_qux WHERE a = d AND a = g "
+      "AND a = i AND e > 100 AND j > 5 ORDER BY b, e, h, j";
+  const ExpectedResult expected{{i(30), i(300), i(3), i(6)},
+                                {i(30), i(300), i(3), i(7)},
+                                {i(30), i(301), i(3), i(6)},
+                                {i(30), i(301), i(3), i(7)},
+                                {i(31), i(300), i(3), i(6)},
+                                {i(31), i(300), i(3), i(7)},
+                                {i(31), i(301), i(3), i(6)},
+                                {i(31), i(301), i(3), i(7)}};
+  expectSameResultWithAndWithoutRewrites(query, expected);
+}
+
+TEST_F(JoinShapeExecutionTest, ConnectedJoinWithAggregateFactors) {
+  const std::string query =
+      "SELECT a, m, c2 FROM jr_foo, (SELECT d, MAX(e) AS m FROM jr_bar GROUP BY d) t, "
+      "(SELECT g, COUNT(*) AS c2 FROM jr_baz GROUP BY g) u WHERE a = d AND d = g "
+      "ORDER BY a";
+  const ExpectedResult expected{
+      {i(1), i(100), i(1)}, {i(3), i(301), i(1)}, {i(3), i(301), i(1)}};
+  expectSameResultWithAndWithoutRewrites(query, expected);
+}
+
+TEST_F(JoinShapeExecutionTest, ConnectedJoinSelfJoins) {
+  const std::string query =
+      "SELECT x.b, y.b, z.b FROM jr_foo x, jr_foo y, jr_foo z WHERE x.a = y.c AND y.a "
+      "= z.c ORDER BY x.b, y.b, z.b";
+  const ExpectedResult expected{{i(10), i(10), i(10)},
+                                {i(20), i(20), i(20)},
+                                {i(30), i(30), i(30)},
+                                {i(31), i(30), i(30)},
+                                {i(50), i(50), i(50)}};
+  expectSameResultWithAndWithoutRewrites(query, expected);
+}
+
+TEST_F(JoinShapeExecutionTest, NestedJoinSyntax) {
+  const std::string query =
+      "SELECT b, e, h, j FROM jr_foo JOIN (jr_bar JOIN jr_baz ON d = g) ON a = d JOIN "
+      "jr_qux ON a = i ORDER BY b, e, h, j";
+  const ExpectedResult expected{{i(10), i(100), i(1), i(5)},
+                                {i(30), i(300), i(3), i(6)},
+                                {i(30), i(300), i(3), i(7)},
+                                {i(30), i(301), i(3), i(6)},
+                                {i(30), i(301), i(3), i(7)},
+                                {i(31), i(300), i(3), i(6)},
+                                {i(31), i(300), i(3), i(7)},
+                                {i(31), i(301), i(3), i(6)},
+                                {i(31), i(301), i(3), i(7)}};
+  expectResultWithRewrites(query, expected);
+}
+
+TEST_F(JoinShapeExecutionTest, EmptyBuildKeepsPreservedGroups) {
+  expectSameResultWithAndWithoutRewrites(
+      "SELECT a, COUNT(e) FROM jr_foo LEFT JOIN jr_bar ON a=d AND e>900 "
+      "WHERE a IS NOT NULL GROUP BY a ORDER BY a;",
+      {{i(1), i(0)}, {i(2), i(0)}, {i(3), i(0)}, {i(5), i(0)}});
+  expectSameResultWithAndWithoutRewrites(
+      "SELECT n, COUNT(*) FROM (SELECT a, COUNT(e) AS n FROM jr_foo "
+      "LEFT JOIN jr_bar ON a=d AND e>900 WHERE a IS NOT NULL GROUP BY a) t "
+      "GROUP BY n;",
+      {{i(0), i(4)}});
+}
+
+TEST_F(JoinShapeExecutionTest, NestedFullJoinFiltersUseParentOrdinals) {
+  const ExpectedResult rows{{i(1), i(1), i(1)},
+                            {i(3), i(3), i(3)},
+                            {i(3), i(3), i(3)},
+                            {i(3), i(3), i(3)},
+                            {i(3), i(3), i(3)}};
+  for (const std::string from : {"(jr_foo FULL JOIN jr_bar ON a=d) JOIN jr_baz ON d=g",
+                                 "jr_baz JOIN (jr_foo FULL JOIN jr_bar ON a=d) ON d=g"}) {
+    expectSameResultWithAndWithoutRewrites(
+        "SELECT a,d,g FROM " + from +
+            " WHERE a IS NOT NULL AND d IS NOT NULL ORDER BY a,d,g;",
+        rows);
+  }
+}
+
+TEST_F(JoinShapeExecutionTest, PreservedFilterAndPartialCrossProduct) {
+  expectSameResultWithAndWithoutRewrites(
+      "SELECT COUNT(*) FROM jr_foo LEFT JOIN jr_bar ON a=d WHERE b>40;", {{i(1)}});
+  expectResultWithRewrites(
+      "SELECT /*+ allow_loop_join */ COUNT(*) FROM jr_baz x, jr_baz y, jr_baz z "
+      "WHERE x.g=y.g AND z.h=1;",
+      {{i(3)}});
+  expectSameResultWithAndWithoutRewrites(
+      "SELECT /*+ allow_loop_join */ a,b FROM (SELECT SUM(g) AS a FROM jr_baz) x, "
+      "(SELECT MAX(j) AS b FROM jr_qux) y;",
+      {{i(11), i(9)}});
+}
+TEST_F(JoinShapeExecutionTest, JoinPredicatesRunInOneStep) {
+  const std::string left =
+      "SELECT COUNT(*) FROM jr_foo LEFT JOIN jr_bar ON a=d WHERE b>40;";
+  const std::string inner =
+      "SELECT b FROM jr_foo, jr_bar WHERE a=d AND f IS NOT NULL AND b>30;";
+  for (bool enabled : {false, true}) {
+    SCOPED_TRACE(enabled);
+    system_parameters_.enable_experimental_query_rewrites = enabled;
+    for (const auto& query : {left, inner}) {
+      const auto plan = explain("EXPLAIN PLAN", query);
+      // RelAlgDagViewer only prints the step column for multi-step plans.
+      EXPECT_NE(std::string::npos, plan.find("RelLeftDeepInnerJoin")) << plan;
+      EXPECT_EQ(std::string::npos, plan.find("STEP ")) << plan;
+    }
+    EXPECT_NE(std::string::npos,
+              explain("EXPLAIN", left).find("hoisted_left_join_filters_"));
+    sqlAndCompareResult(left, {{i(1)}});
+    sqlAndCompareResult(inner, {{i(31)}, {i(31)}});
+  }
+}
+
+TEST_F(JoinShapeExecutionTest, GeoPayloadStaysOnScan) {
+  sql("CREATE TABLE jr_geo (k INT, v INT, p GEOMETRY(POLYGON, 4326));");
+  sql("INSERT INTO jr_geo VALUES (1, 10, 'POLYGON((0 0,4 0,4 4,0 0))'), "
+      "(1, 20, 'POLYGON((0 0,4 0,4 4,0 0))');");
+  const std::string query = "SELECT v,p FROM jr_geo, jr_baz WHERE k=g AND v<20;";
+  std::string expected_polygon;
+  for (bool enabled : {false, true}) {
+    system_parameters_.enable_experimental_query_rewrites = enabled;
+    TQueryResult result;
+    sql(result, query);
+    ASSERT_EQ(std::vector<int64_t>{10}, result.row_set.columns.at(0).data.int_col);
+    const auto& polygons = result.row_set.columns.at(1).data.str_col;
+    ASSERT_EQ(size_t(1), polygons.size());
+    EXPECT_EQ(size_t(0), polygons.front().find("POLYGON"));
+    if (enabled) {
+      EXPECT_EQ(expected_polygon, polygons.front());
+    } else {
+      expected_polygon = polygons.front();
+    }
+  }
+}
+
+TEST_F(JoinShapeExecutionTest, MixedAndDisconnectedJoinGraphs) {
+  expectSameResultWithAndWithoutRewrites(
+      "SELECT COUNT(*) FROM jr_foo LEFT JOIN jr_bar ON a=d "
+      "LEFT JOIN jr_baz ON d=g WHERE h=1;",
+      {{i(1)}});
+  expectSameResultWithAndWithoutRewrites(
+      "SELECT COUNT(*) FROM jr_foo LEFT JOIN jr_bar ON a=d "
+      "JOIN jr_baz ON d=g;",
+      {{i(5)}});
+  expectSameResultWithAndWithoutRewrites(
+      "SELECT /*+ allow_loop_join */ COUNT(*) FROM jr_foo,jr_bar,jr_baz,jr_qux "
+      "WHERE a=d AND g=i;",
+      {{i(18)}});
+  expectSameResultWithAndWithoutRewrites(
+      "SELECT /*+ allow_loop_join */ COUNT(*) FROM jr_baz,jr_foo,jr_bar,jr_qux "
+      "WHERE a=d AND e IS NULL;",
+      {{i(0)}});
+  expectSameResultWithAndWithoutRewrites(
+      "SELECT /*+ allow_loop_join */ COUNT(*) FROM jr_baz x,jr_baz y,jr_baz z;",
+      {{i(64)}});
+  expectSameResultWithAndWithoutRewrites(
+      "SELECT /*+ allow_loop_join */ COUNT(*) FROM jr_baz u,jr_baz v,jr_baz w,jr_baz x "
+      "WHERE u.g=v.g AND u.g=3 AND v.g=3 AND w.g=x.g AND u.h=w.g;",
+      {{i(1)}});
+  expectSameResultWithAndWithoutRewrites(
+      "SELECT COUNT(*) FROM jr_baz a,jr_baz b,jr_baz c,jr_baz d,jr_baz e,jr_baz f "
+      "WHERE a.g=b.g AND b.g=c.g AND c.g=d.g AND d.g=e.g AND e.g=f.g AND f.h>1;",
+      {{i(2)}});
+}
+
+TEST_F(JoinShapeExecutionTest, SortKeepsWindowCrossProductProjection) {
+  const std::string side =
+      "(SELECT g, LAG(g) OVER (ORDER BY g) AS p FROM jr_baz WHERE g IS NOT NULL)";
+  const std::string query = "SELECT /*+ allow_loop_join */ x.g,x.p,y.g,y.p FROM " + side +
+                            " x, " + side + " y ORDER BY 1,3;";
+  for (bool enabled : {false, true}) {
+    system_parameters_.enable_experimental_query_rewrites = enabled;
+    const auto plan = explain("EXPLAIN CALCITE", query);
+    ASSERT_NE(std::string::npos, plan.find("LogicalSort")) << plan;
+    ASSERT_NE(std::string::npos, plan.find("\n  LogicalProject")) << plan;
+  }
+}
+
+TEST_F(JoinShapeExecutionTest, CountMembershipPreservesDuplicateProbeRows) {
+  const std::string query =
+      "SELECT COUNT(*) FROM jr_foo WHERE a IN "
+      "(SELECT k FROM (SELECT d AS k FROM jr_bar WHERE e<302) t)";
+  // A zero-column Project cannot supply a native input to the scalar count.
+  system_parameters_.enable_experimental_query_rewrites = true;
+  const auto plan = explain("EXPLAIN CALCITE", query + ";");
+  ASSERT_EQ(std::string::npos, plan.find("LogicalProject\n")) << plan;
+  // Both sides contain key 3 twice. Count both probe rows, once each.
+  expectSameResultWithAndWithoutRewrites(query + ";", {{i(4)}});
+  expectSameResultWithAndWithoutRewrites(query + " AND b>10;", {{i(3)}});
+}
+
+TEST_F(JoinShapeExecutionTest, GroupedCorrelatedViewsRetainBothGroupKeys) {
+  const std::string query =
+      "WITH keys AS (SELECT a FROM jr_foo), "
+      "v AS (SELECT (SELECT MAX(a) FROM keys WHERE a < x.a) AS k "
+      "FROM jr_foo x JOIN jr_bar y ON x.a=y.d WHERE y.e=-8), "
+      "w AS (SELECT (SELECT MAX(a) FROM keys WHERE a < x.a) AS k "
+      "FROM jr_foo x JOIN jr_bar y ON x.a=y.d WHERE y.e=-9) "
+      "SELECT v.k,w.k,COUNT(*) FROM v LEFT JOIN w ON v.k=w.k "
+      "WHERE w.k IS NULL GROUP BY 1,2;";
+  for (bool enabled : {false, true}) {
+    system_parameters_.enable_experimental_query_rewrites = enabled;
+    const auto plan = explain("EXPLAIN CALCITE", query);
+    ASSERT_NE(std::string::npos, plan.find("group=[{0, 1}]")) << plan;
+    ASSERT_NE(std::string::npos, plan.find("LogicalProject(k=[$0], k0=[$1])")) << plan;
+    ASSERT_NE(std::string::npos, plan.find("joinType=[left]")) << plan;
+    sqlAndCompareResult(query, {});
+  }
+}
+
+TEST_F(JoinShapeExecutionTest, PlansRejectMultipleOuterRowsInScalarProjection) {
+  for (bool enabled : {false, true}) {
+    system_parameters_.enable_experimental_query_rewrites = enabled;
+    for (const std::string query :
+         {"SELECT g, (SELECT SUM(l.g) FROM jr_baz l JOIN jr_baz r "
+          "ON (SELECT o.g+l.g)=(SELECT o.g+r.g)) FROM jr_baz o;",
+          "SELECT g, (SELECT SUM(w) FROM (SELECT SUM((SELECT x.g+o.g)) OVER () w "
+          "FROM jr_baz x) t) FROM jr_baz o;"}) {
+      queryAndAssertPartialException(
+          "EXPLAIN CALCITE " + query,
+          "Scalar SELECT without FROM referencing multiple outer scopes");
+    }
+    // Both aliases belong to the same outer row type.
+    EXPECT_NO_THROW(
+        explain("EXPLAIN CALCITE",
+                "SELECT (SELECT x.g+y.g) FROM jr_baz x JOIN jr_baz y ON x.g=y.g;"));
+  }
+}
+
 int main(int argc, char** argv) {
   g_enable_fsi = true;
   TestHelpers::init_logger_stderr_only(argc, argv);

@@ -6,6 +6,8 @@
 package org.apache.calcite.rel.rules;
 
 import org.apache.calcite.plan.RelOptRuleCall;
+import org.apache.calcite.plan.RelOptUtil;
+import org.apache.calcite.plan.Strong;
 import org.apache.calcite.plan.hep.HepRelVertex;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.core.Join;
@@ -22,6 +24,7 @@ import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.tools.RelBuilder;
 import org.apache.calcite.tools.RelBuilderFactory;
 import org.apache.calcite.util.mapping.Mappings;
+import org.apache.calcite.util.ImmutableBitSet;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -75,6 +78,11 @@ public class OuterJoinOptViaNullRejectionRule extends QueryOptimizationRules {
       return;
     }
     LogicalJoin join = call.rel(1);
+    if (parentNode instanceof LogicalFilter && join.getJoinType() == JoinRelType.INNER
+            && join.getSystemFieldList().isEmpty()) {
+      reduceFullJoinInput(call, (LogicalFilter) parentNode, join);
+      return;
+    }
     if (!(join.getCondition() instanceof RexCall)) {
       return; // an inner join
     }
@@ -291,6 +299,45 @@ public class OuterJoinOptViaNullRejectionRule extends QueryOptimizationRules {
               parentFilter.getCondition()));
     }
     return;
+  }
+
+  private void reduceFullJoinInput(RelOptRuleCall call, LogicalFilter filter,
+          LogicalJoin parent) {
+    // An ordinary inner join concatenates its two inputs unchanged. Express
+    // each null-generating side's mask in the filter's coordinate system;
+    // predicates on the sibling must never count against the nested join.
+    int offset = 0;
+    for (int i = 0; i < 2; ++i) {
+      final RelNode input = unwrap(parent.getInput(i));
+      final int end = offset + input.getRowType().getFieldCount();
+      if (input instanceof LogicalJoin) {
+        final LogicalJoin full = (LogicalJoin) input;
+        if (full.getJoinType() == JoinRelType.FULL && full.getSystemFieldList().isEmpty()) {
+          final int split = offset + full.getLeft().getRowType().getFieldCount();
+          final ImmutableBitSet left = ImmutableBitSet.range(offset, split);
+          final ImmutableBitSet right = ImmutableBitSet.range(split, end);
+          boolean rejectLeft = false;
+          boolean rejectRight = false;
+          for (RexNode conjunct : RelOptUtil.conjunctions(filter.getCondition())) {
+            rejectLeft |= Strong.isNotTrue(conjunct, left);
+            rejectRight |= Strong.isNotTrue(conjunct, right);
+          }
+          if (rejectLeft) {
+            final Join reduced = full.copy(full.getTraitSet(), full.getCondition(),
+                    full.getLeft(), full.getRight(),
+                    rejectRight ? JoinRelType.INNER : JoinRelType.LEFT,
+                    full.isSemiJoinDone());
+            final RelNode typed = call.builder().push(reduced).convert(full.getRowType(), false).build();
+            final Join replacement = parent.copy(parent.getTraitSet(), parent.getCondition(),
+                    i == 0 ? typed : parent.getLeft(), i == 1 ? typed : parent.getRight(),
+                    parent.getJoinType(), parent.isSemiJoinDone());
+            call.transformTo(filter.copy(filter.getTraitSet(), replacement, filter.getCondition()));
+            return;
+          }
+        }
+      }
+      offset = end;
+    }
   }
 
   void addJoinCols(RexCall joinCond,

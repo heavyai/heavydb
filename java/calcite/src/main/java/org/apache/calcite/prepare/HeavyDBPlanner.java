@@ -19,8 +19,10 @@ import com.mapd.calcite.rel.rules.HeavyDBConnectedJoinOptimizeRule;
 import com.mapd.calcite.rel.rules.HeavyDBDifferentValueAggregateJoinRule;
 import com.mapd.calcite.rel.rules.HeavyDBDistinctAggregateJoinPruneRule;
 import com.mapd.calcite.rel.rules.HeavyDBExistenceCountToGroupByRule;
+import com.mapd.calcite.rel.rules.HeavyDBFilterMultiJoinMergeRule;
 import com.mapd.calcite.rel.rules.HeavyDBJoinTreeKeysetReductionRule;
 import com.mapd.calcite.rel.rules.HeavyDBJoinFilterSplitRule;
+import com.mapd.calcite.rel.rules.HeavyDBJoinToMultiJoinRule;
 import com.mapd.calcite.rel.rules.HeavyDBKeyPreservingAggregateRule;
 import com.mapd.calcite.rel.rules.HeavyDBLargeFilteredTableJoinRule;
 import com.mapd.calcite.rel.rules.HeavyDBLeftJoinAntiSemiJoinRule;
@@ -309,10 +311,10 @@ public class HeavyDBPlanner extends PlannerImpl {
   }
 
   private static void addExperimentalFirstPhaseRules(HepProgramBuilder program) {
-    program.addRuleInstance(CoreRules.FILTER_INTO_JOIN)
-            .addRuleInstance(CoreRules.JOIN_TO_MULTI_JOIN)
-            .addRuleInstance(CoreRules.FILTER_MULTI_JOIN_MERGE)
-            .addRuleInstance(CoreRules.PROJECT_MULTI_JOIN_MERGE)
+    // Keep output projects and leave single-input filters above the join: native
+    // execution can evaluate those predicates without materializing child rows.
+    program.addRuleInstance(HeavyDBJoinToMultiJoinRule.INSTANCE)
+            .addRuleInstance(HeavyDBFilterMultiJoinMergeRule.INSTANCE)
             .addRuleInstance(HeavyDBDifferentValueAggregateJoinRule.INSTANCE)
             .addRuleInstance(HeavyDBDifferentValueAggregateJoinRule.MULTI_JOIN_INSTANCE)
             .addRuleInstance(HeavyDBPairedDifferentValueStatsRule.INSTANCE)
@@ -340,10 +342,8 @@ public class HeavyDBPlanner extends PlannerImpl {
             .addRuleInstance(HeavyDBLeftJoinAntiSemiJoinRule.PROJECT_INSTANCE)
             .addRuleInstance(HeavyDBLeftJoinAntiSemiJoinRule.INSTANCE)
             .addRuleInstance(HeavyDBAggregateJoinReductionRule.INSTANCE)
-            .addRuleInstance(CoreRules.FILTER_INTO_JOIN)
-            .addRuleInstance(CoreRules.JOIN_TO_MULTI_JOIN)
-            .addRuleInstance(CoreRules.FILTER_MULTI_JOIN_MERGE)
-            .addRuleInstance(CoreRules.PROJECT_MULTI_JOIN_MERGE)
+            .addRuleInstance(HeavyDBJoinToMultiJoinRule.INSTANCE)
+            .addRuleInstance(HeavyDBFilterMultiJoinMergeRule.INSTANCE)
             .addRuleInstance(HeavyDBConnectedJoinOptimizeRule.INSTANCE)
             .addRuleInstance(HeavyDBJoinFilterSplitRule.INSTANCE);
   }
@@ -367,12 +367,9 @@ public class HeavyDBPlanner extends PlannerImpl {
                             HeavyDBPairedDifferentValueStatsRule
                                     .MERGED_FILTER_MULTI_JOIN_INSTANCE)
                     .addRuleInstance(HeavyDBOuterJoinMultiJoinDecomposeRule.INSTANCE)
-                    .addRuleInstance(CoreRules.FILTER_INTO_JOIN)
                     .addRuleInstance(CoreRules.FILTER_PROJECT_TRANSPOSE)
-                    .addRuleInstance(CoreRules.FILTER_INTO_JOIN)
-                    .addRuleInstance(CoreRules.JOIN_TO_MULTI_JOIN)
-                    .addRuleInstance(CoreRules.FILTER_MULTI_JOIN_MERGE)
-                    .addRuleInstance(CoreRules.PROJECT_MULTI_JOIN_MERGE)
+                    .addRuleInstance(HeavyDBJoinToMultiJoinRule.INSTANCE)
+                    .addRuleInstance(HeavyDBFilterMultiJoinMergeRule.INSTANCE)
                     .addRuleInstance(HeavyDBDifferentValueAggregateJoinRule.INSTANCE)
                     .addRuleInstance(
                             HeavyDBDifferentValueAggregateJoinRule.MULTI_JOIN_INSTANCE)
@@ -411,12 +408,10 @@ public class HeavyDBPlanner extends PlannerImpl {
                     .addRuleInstance(HeavyDBLeftJoinAntiSemiJoinRule.PROJECT_INSTANCE)
                     .addRuleInstance(HeavyDBLeftJoinAntiSemiJoinRule.INSTANCE)
                     .addRuleInstance(HeavyDBAggregateJoinReductionRule.INSTANCE)
-                    .addRuleInstance(CoreRules.FILTER_INTO_JOIN)
                     .addRuleInstance(HeavyDBLargeFilteredTableJoinRule.INSTANCE)
                     .addRuleInstance(HeavyDBNotInToAntiJoinRule.INSTANCE)
-                    .addRuleInstance(CoreRules.JOIN_TO_MULTI_JOIN)
-                    .addRuleInstance(CoreRules.FILTER_MULTI_JOIN_MERGE)
-                    .addRuleInstance(CoreRules.PROJECT_MULTI_JOIN_MERGE)
+                    .addRuleInstance(HeavyDBJoinToMultiJoinRule.INSTANCE)
+                    .addRuleInstance(HeavyDBFilterMultiJoinMergeRule.INSTANCE)
                     .addRuleInstance(HeavyDBConnectedJoinOptimizeRule.INSTANCE)
                     .addRuleInstance(HeavyDBDifferentValueAggregateJoinRule.INSTANCE)
                     .addRuleInstance(
@@ -439,6 +434,7 @@ public class HeavyDBPlanner extends PlannerImpl {
                     .addRuleInstance(HeavyDBRedundantSemiJoinPruneRule.INSTANCE)
                     .addRuleInstance(HeavyDBOuterJoinMultiJoinDecomposeRule.INSTANCE)
                     // Lower graphs declined by the specialized rules before serialization.
+                    .addRuleInstance(HeavyDBConnectedJoinOptimizeRule.LEFT_DEEP_FALLBACK)
                     .addRuleInstance(CoreRules.MULTI_JOIN_OPTIMIZE)
                     .addRuleInstance(HeavyDBJoinFilterSplitRule.INSTANCE)
                     .addRuleInstance(HeavyDBLeftJoinAntiSemiJoinRule.PROJECT_INSTANCE)
@@ -461,7 +457,6 @@ public class HeavyDBPlanner extends PlannerImpl {
             HepProgram.builder()
                     .addRuleInstance(HeavyDBKeyPreservingAggregateRule.INSTANCE)
                     .addRuleInstance(HeavyDBAggregateJoinReductionRule.INSTANCE)
-                    .addRuleInstance(CoreRules.FILTER_INTO_JOIN)
                     .addRuleInstance(HeavyDBLargeFilteredTableJoinRule.BUILD_SIDE_INSTANCE)
                     .addRuleInstance(CoreRules.PROJECT_MERGE)
                     .addRuleInstance(HeavyDBAggregateJoinPayloadDeferralRule.PROJECT_INSTANCE)

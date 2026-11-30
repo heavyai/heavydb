@@ -28,7 +28,6 @@ import org.apache.calcite.plan.hep.HepRelVertex;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.core.Filter;
 import org.apache.calcite.rel.core.Join;
-import org.apache.calcite.rel.core.JoinRelType;
 import org.apache.calcite.rel.core.RelFactories;
 import org.apache.calcite.rex.RexBuilder;
 import org.apache.calcite.rex.RexCall;
@@ -56,10 +55,8 @@ import java.util.Set;
  * containing an OR or non-equality expression, the physical planner may reject
  * the join before seeing the usable equality.
  *
- * <p>For left joins, predicates that reference only the right input are safe to
- * push into the right child. They limit which right rows can match while still
- * preserving unmatched left rows as NULL-extended rows. This also leaves the
- * left join condition hashable.
+ * <p>Keep outer ON predicates in the join: materializing a filtered build input
+ * can lose the preserved rows when that input is empty.
  */
 public class HeavyDBJoinFilterSplitRule extends RelOptRule {
   public static final HeavyDBJoinFilterSplitRule INSTANCE =
@@ -72,17 +69,8 @@ public class HeavyDBJoinFilterSplitRule extends RelOptRule {
   @Override
   public void onMatch(RelOptRuleCall call) {
     final Join join = call.rel(0);
-    if (!join.getHints().isEmpty() || !join.getSystemFieldList().isEmpty() ||
-            !RexUtil.isDeterministic(join.getCondition()) ||
-            !RelOptUtil.getVariablesUsed(join).isEmpty()) {
-      return;
-    }
-    if (join.getJoinType() == JoinRelType.INNER) {
+    if (HeavyDBJoinToMultiJoinRule.canFlatten(join)) {
       splitInnerJoin(call, join);
-      return;
-    }
-    if (join.getJoinType() == JoinRelType.LEFT) {
-      pushRightOnlyLeftJoinFilters(call, join);
     }
   }
 
@@ -90,7 +78,6 @@ public class HeavyDBJoinFilterSplitRule extends RelOptRule {
     final RelNode left = unwrap(join.getLeft());
     final RelNode right = unwrap(join.getRight());
     final int leftFieldCount = left.getRowType().getFieldCount();
-    final int rightFieldCount = right.getRowType().getFieldCount();
     final List<RexNode> hashableJoinConds = new ArrayList<RexNode>();
     final List<RexNode> leftOnlyConds = new ArrayList<RexNode>();
     final List<RexNode> rightOnlyConds = new ArrayList<RexNode>();
@@ -121,77 +108,19 @@ public class HeavyDBJoinFilterSplitRule extends RelOptRule {
     }
 
     final RexBuilder rexBuilder = join.getCluster().getRexBuilder();
-    final RelNode filteredLeft = leftOnlyConds.isEmpty()
-            ? left
-            : call.builder().push(left).filter(leftOnlyConds).build();
-    final RelNode filteredRight = rightOnlyConds.isEmpty()
-            ? right
-            : call.builder()
-                    .push(right)
-                    .filter(shiftRightFilter(rexBuilder,
-                            join,
-                            right,
-                            leftFieldCount,
-                            rightFieldCount,
-                            rightOnlyConds))
-                    .build();
     final RexNode hashableCondition = RexUtil.composeConjunction(
             rexBuilder, hashableJoinConds);
     final Join hashableJoin = join.copy(join.getTraitSet(),
             hashableCondition,
-            filteredLeft,
-            filteredRight,
-            join.getJoinType(),
-            join.isSemiJoinDone());
-    if (crossResidualConds.isEmpty()) {
-      call.transformTo(hashableJoin);
-    } else {
-      call.transformTo(call.builder().push(hashableJoin).filter(crossResidualConds).build());
-    }
-  }
-
-  private void pushRightOnlyLeftJoinFilters(RelOptRuleCall call, Join join) {
-    final RelNode left = unwrap(join.getLeft());
-    final RelNode right = unwrap(join.getRight());
-    final int leftFieldCount = left.getRowType().getFieldCount();
-    final int rightFieldCount = right.getRowType().getFieldCount();
-    final List<RexNode> hashableJoinConds = new ArrayList<RexNode>();
-    final List<RexNode> rightOnlyConds = new ArrayList<RexNode>();
-    final List<RexNode> remainingJoinConds = new ArrayList<RexNode>();
-    for (RexNode conjunct : RelOptUtil.conjunctions(join.getCondition())) {
-      if (isCrossInputEquiJoin(conjunct, leftFieldCount)) {
-        hashableJoinConds.add(conjunct);
-      } else if (referencesOnlyRightInput(conjunct, leftFieldCount)) {
-        rightOnlyConds.add(conjunct);
-      } else {
-        remainingJoinConds.add(conjunct);
-      }
-    }
-
-    if (hashableJoinConds.isEmpty() || rightOnlyConds.isEmpty()) {
-      return;
-    }
-
-    final RexBuilder rexBuilder = join.getCluster().getRexBuilder();
-    final RexNode rightFilter = shiftRightFilter(rexBuilder,
-            join,
-            right,
-            leftFieldCount,
-            rightFieldCount,
-            rightOnlyConds);
-    final RelNode filteredRight = call.builder().push(right).filter(rightFilter).build();
-
-    final List<RexNode> newJoinConds = new ArrayList<RexNode>();
-    newJoinConds.addAll(hashableJoinConds);
-    newJoinConds.addAll(remainingJoinConds);
-    final RexNode newJoinCondition = RexUtil.composeConjunction(rexBuilder, newJoinConds);
-    final Join newJoin = join.copy(join.getTraitSet(),
-            newJoinCondition,
             left,
-            filteredRight,
+            right,
             join.getJoinType(),
             join.isSemiJoinDone());
-    call.transformTo(newJoin);
+    // Native execution folds a filter above the join into its work unit.
+    // Pushing it to either child needlessly materializes the entire child.
+    crossResidualConds.addAll(leftOnlyConds);
+    crossResidualConds.addAll(rightOnlyConds);
+    call.transformTo(call.builder().push(hashableJoin).filter(crossResidualConds).build());
   }
 
   private static boolean isCrossInputEquiJoin(RexNode node, int leftFieldCount) {
@@ -376,24 +305,6 @@ public class HeavyDBJoinFilterSplitRule extends RelOptRule {
       }
     }
     return true;
-  }
-
-  private static RexNode shiftRightFilter(RexBuilder rexBuilder,
-          Join join,
-          RelNode right,
-          int leftFieldCount,
-          int rightFieldCount,
-          List<RexNode> rightOnlyConds) {
-    final int totalFieldCount = leftFieldCount + rightFieldCount;
-    final int[] adjustments = new int[totalFieldCount];
-    for (int i = leftFieldCount; i < totalFieldCount; ++i) {
-      adjustments[i] = -leftFieldCount;
-    }
-    return RexUtil.composeConjunction(rexBuilder, rightOnlyConds)
-            .accept(new RelOptUtil.RexInputConverter(rexBuilder,
-                    join.getRowType().getFieldList(),
-                    right.getRowType().getFieldList(),
-                    adjustments));
   }
 
   private static RelNode unwrap(RelNode rel) {

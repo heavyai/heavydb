@@ -17,6 +17,7 @@ import org.apache.calcite.plan.hep.HepPlanner;
 import org.apache.calcite.plan.hep.HepProgramBuilder;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.core.CorrelationId;
+import org.apache.calcite.rel.core.Filter;
 import org.apache.calcite.rel.core.Join;
 import org.apache.calcite.rel.core.JoinRelType;
 import org.apache.calcite.rel.core.TableScan;
@@ -37,13 +38,14 @@ import org.junit.Test;
 public class HeavyDBJoinFilterSplitRuleTest {
   @Test
   public void splitsOrdinaryInnerJoinConditions() {
-    final Join optimized = (Join) optimize(joinWithRightFilter(),
+    final Filter optimized = (Filter) optimize(joinWithRightFilter(),
             HeavyDBJoinFilterSplitRule.INSTANCE);
     final String plan = RelOptUtil.toString(optimized);
 
-    assertTrue(plan, plan.contains("LogicalFilter(condition=[>($1, 10)])"));
-    assertFalse(optimized.getCondition().toString(),
-            optimized.getCondition().toString().contains(">"));
+    assertTrue(plan, plan.contains("LogicalFilter(condition=[>($3, 10)])"));
+    final Join join = (Join) optimized.getInput();
+    assertFalse(plan, join.getCondition().toString().contains(">"));
+    assertTrue(plan, join.getRight() instanceof TableScan);
   }
 
   @Test

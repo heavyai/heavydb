@@ -5208,6 +5208,7 @@ public class SqlToRelConverter {
      */
     public final SqlValidatorScope scope;
     private final @Nullable Map<String, RexNode> nameToNodeMap;
+    private @Nullable SqlValidatorScope scalarOuterScope;
     public @Nullable RelNode root;
     private @Nullable List<RelNode> inputs;
     private final Map<CorrelationId, RexFieldAccess> mapCorrelateToRex =
@@ -5522,6 +5523,17 @@ public class SqlToRelConverter {
       // preserved.
       final SqlValidatorScope ancestorScope = resolve.scope;
       boolean isParent = ancestorScope != scope;
+      // A scalar SELECT without FROM has no local row against which to
+      // rebind two different outer rows. Reject this before decorrelation
+      // can collapse those scopes into a valid-looking but incorrect join.
+      if (isParent && scope.getNode() instanceof SqlSelect
+          && ((SqlSelect) scope.getNode()).getFrom() == null) {
+        if (scalarOuterScope != null && scalarOuterScope != ancestorScope) {
+          throw new UnsupportedOperationException(
+              "Scalar SELECT without FROM referencing multiple outer scopes is not supported");
+        }
+        scalarOuterScope = ancestorScope;
+      }
       if ((inputs != null) && !isParent) {
         final LookupContext rels =
             new LookupContext(this, inputs, systemFieldList.size());

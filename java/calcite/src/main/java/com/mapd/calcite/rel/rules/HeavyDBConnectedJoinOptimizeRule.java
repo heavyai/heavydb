@@ -69,17 +69,29 @@ import java.util.List;
  * <p>Calcite 1.25's default Lopt rule can choose an early Cartesian product
  * even when the join graph is connected. HeavyDB's execution engine then has
  * to reject or materialize a huge non-equi intermediate. This rule handles a
- * conservative relational subset: inner joins whose factors are connected by
- * predicates. Unsupported shapes are left to the stock rules.
+ * conservative inner-join subset. Early phases require a connected graph;
+ * final lowering may join disconnected components without a right-deep tree.
  */
 public class HeavyDBConnectedJoinOptimizeRule extends RelOptRule {
   public static final HeavyDBConnectedJoinOptimizeRule INSTANCE =
           new HeavyDBConnectedJoinOptimizeRule(RelFactories.LOGICAL_BUILDER);
 
+  // Give specialized rules their chance before lowering a disconnected graph.
+  public static final HeavyDBConnectedJoinOptimizeRule LEFT_DEEP_FALLBACK =
+          new HeavyDBConnectedJoinOptimizeRule(RelFactories.LOGICAL_BUILDER, true);
+
+  private final boolean allowCartesian;
+
   public HeavyDBConnectedJoinOptimizeRule(RelBuilderFactory relBuilderFactory) {
+    this(relBuilderFactory, false);
+  }
+
+  private HeavyDBConnectedJoinOptimizeRule(RelBuilderFactory relBuilderFactory,
+          boolean allowCartesian) {
     super(operand(MultiJoin.class, any()),
             relBuilderFactory,
-            "HeavyDBConnectedJoinOptimizeRule");
+            allowCartesian ? "HeavyDBLeftDeepJoinFallback" : "HeavyDBConnectedJoinOptimizeRule");
+    this.allowCartesian = allowCartesian;
   }
 
   @Override
@@ -102,7 +114,7 @@ public class HeavyDBConnectedJoinOptimizeRule extends RelOptRule {
     addAggregateKeyTransitiveConditions(call.getMetadataQuery(),
             multiJoin,
             conditions);
-    if (!isConnectedJoinGraph(factorCount, conditions)) {
+    if (!allowCartesian && !isConnectedJoinGraph(factorCount, conditions)) {
       return;
     }
     final JoinPlan plan = buildJoinPlan(call.getMetadataQuery(),
@@ -201,11 +213,7 @@ public class HeavyDBConnectedJoinOptimizeRule extends RelOptRule {
     }
 
     if (currentInput instanceof Join &&
-            ((Join) currentInput).getJoinType() == JoinRelType.INNER &&
-            ((Join) currentInput).getHints().isEmpty() &&
-            ((Join) currentInput).getSystemFieldList().isEmpty() &&
-            ((Join) currentInput).getVariablesSet().isEmpty() &&
-            RexUtil.isDeterministic(((Join) currentInput).getCondition())) {
+            HeavyDBJoinToMultiJoinRule.canFlatten((Join) currentInput)) {
       final Join join = (Join) currentInput;
       flattenInput(join.getLeft(), inputStart, inputs, joinFilters, postJoinFilters);
       flattenInput(join.getRight(),

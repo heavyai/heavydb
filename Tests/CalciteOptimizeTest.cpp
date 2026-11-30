@@ -977,13 +977,13 @@ TEST_F(PlannerRuleCoverage, JoinFilterSplitSeparatesInnerJoinFilters) {
        AND c.c_custkey < o.o_orderkey
   )sql");
 
-  EXPECT_NE(std::string::npos, plan.find("LogicalJoin(condition=[AND(=($0, $")) << plan;
-  EXPECT_NE(std::string::npos, plan.find(", <($0, $")) << plan;
-  EXPECT_NE(std::string::npos, plan.find("LogicalFilter(condition=[>($0, 10)]")) << plan;
-  EXPECT_NE(std::string::npos, plan.find("LogicalFilter(condition=[<($0, 100)]")) << plan;
+  const std::string join{"LogicalJoin(condition=[=($0, $4)]"};
+  expect_plan_order(plan, ">($0, 10)", join);
+  expect_plan_order(plan, "<($3, 100)", join);
+  expect_plan_order(plan, "<($0, $3)", join);
 }
 
-TEST_F(PlannerRuleCoverage, JoinFilterSplitPushesOnlyRightSideLeftJoinFilters) {
+TEST_F(PlannerRuleCoverage, JoinFilterSplitKeepsLeftJoinFiltersInOn) {
   const std::string right_side_plan = calcite_explain_plan(R"sql(
       SELECT c.c_custkey, o.o_orderkey
       FROM planner_customer_pk c
@@ -991,12 +991,10 @@ TEST_F(PlannerRuleCoverage, JoinFilterSplitPushesOnlyRightSideLeftJoinFilters) {
         ON c.c_custkey = o.o_custkey
        AND o.o_orderkey > 10
   )sql");
-  EXPECT_NE(std::string::npos, right_side_plan.find("LogicalJoin(condition=[=($0, $"))
+  EXPECT_NE(std::string::npos, right_side_plan.find("AND(=($0, $4), >($3, 10))"))
       << right_side_plan;
   expect_join_type(right_side_plan, "left");
-  EXPECT_NE(std::string::npos,
-            right_side_plan.find("LogicalFilter(condition=[>($0, 10)]"))
-      << right_side_plan;
+  EXPECT_EQ(std::string::npos, right_side_plan.find("LogicalFilter(")) << right_side_plan;
 
   const std::string left_side_plan = calcite_explain_plan(R"sql(
       SELECT c.c_custkey, o.o_orderkey
@@ -1023,15 +1021,10 @@ TEST_F(PlannerRuleCoverage, JoinFilterSplitDerivesDomainFiltersFromResiduals) {
        )
   )sql");
 
-  EXPECT_NE(std::string::npos, plan.find("LogicalJoin(condition=[AND(=($0, $")) << plan;
-  // Calcite 1.41 normalizes equality OR domains into SEARCH/Sarg filters.
-  EXPECT_LE(size_t{1},
-            count_occurrences(plan, "LogicalFilter(condition=[SEARCH($0, Sarg[1, 2])]"))
-      << plan;
-  EXPECT_LE(size_t{1},
-            count_occurrences(plan, "LogicalFilter(condition=[SEARCH($0, Sarg[10, 20])]"))
-      << plan;
-  EXPECT_NE(std::string::npos, plan.find("OR(AND(=($0, 1), =($")) << plan;
+  const std::string join{"LogicalJoin(condition=[=($0, $4)]"};
+  expect_plan_order(plan, "SEARCH($0, Sarg[1, 2])", join);
+  expect_plan_order(plan, "SEARCH($3, Sarg[10, 20])", join);
+  expect_plan_order(plan, "OR(AND(=($0, 1), =($", join);
 }
 
 TEST_F(PlannerRuleCoverage, KeyPreservingAggregateRequiresUniqueDimensionKey) {
@@ -1416,18 +1409,33 @@ TEST_F(PlannerRuleCoverage, ExistenceCountToGroupByRewritesCountStarExistenceSet
 }
 
 TEST_F(PlannerRuleCoverage, ExistenceCountDoesNotIntroduceOuterKeyReduction) {
+  const std::string probe{"LogicalTableScan(table=[[test_db, planner_orders]])"};
+  const std::string build{"LogicalTableScan(table=[[test_db, planner_customer_no_key]])"};
+  const std::string distinct_build_key{"LogicalAggregate(group=[{0}])"};
+  const std::string key_join{"LogicalJoin(condition=[=($1, $4)]"};
+  const std::string probe_filter{"LogicalFilter(condition=[>($0, 10)])"};
   for (const std::string outer_filter : {"", "o_orderkey > 10 AND "}) {
+    SCOPED_TRACE(outer_filter);
     const auto plan =
         calcite_explain_plan("SELECT COUNT(*) FROM planner_orders WHERE " + outer_filter +
                              "o_custkey IN (SELECT k FROM (SELECT c_custkey AS k "
                              "FROM planner_customer_no_key WHERE c_custkey < 500) d);");
-    expect_join_type(plan, "semi");
     EXPECT_EQ(size_t{1}, count_occurrences(plan, "LogicalJoin(")) << plan;
     EXPECT_EQ(size_t{2}, count_occurrences(plan, "LogicalAggregate(")) << plan;
-    EXPECT_EQ(
-        size_t{1},
-        count_occurrences(plan, "LogicalTableScan(table=[[test_db, planner_orders]])"))
-        << plan;
+    EXPECT_EQ(size_t{1}, count_occurrences(plan, probe)) << plan;
+    expect_plan_order(plan, key_join, probe);
+    // In a preorder dump this distinct grouping follows the probe leaf and
+    // precedes the customer scan: the build, not the probe, is deduplicated.
+    expect_plan_order(plan, probe, distinct_build_key);
+    expect_plan_order(plan, distinct_build_key, build);
+    if (!outer_filter.empty()) {
+      expect_plan_order(plan, probe_filter, probe);
+      if (plan.find("joinType=[inner]") != std::string::npos) {
+        expect_plan_order(plan, probe_filter, key_join);
+        continue;
+      }
+    }
+    expect_join_type(plan, "semi");
   }
 }
 
