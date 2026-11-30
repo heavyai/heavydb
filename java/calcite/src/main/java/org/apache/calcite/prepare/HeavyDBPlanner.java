@@ -575,6 +575,7 @@ public class HeavyDBPlanner extends PlannerImpl {
                     .addRuleInstance(HeavyDBKeyPreservingAggregateRule.INSTANCE)
                     .addRuleInstance(HeavyDBAggregateJoinReductionRule.INSTANCE)
                     .addRuleInstance(HeavyDBLargeFilteredTableJoinRule.BUILD_SIDE_INSTANCE)
+                    .addRuleInstance(HeavyDBLargeFilteredTableJoinRule.RESTORE_CHAIN)
                     .addRuleInstance(HeavyDBProjectMergeRule.INSTANCE)
                     .addRuleInstance(HeavyDBAggregateJoinPayloadDeferralRule.PROJECT_INSTANCE)
                     .addRuleInstance(HeavyDBAggregateJoinPayloadDeferralRule.INSTANCE)

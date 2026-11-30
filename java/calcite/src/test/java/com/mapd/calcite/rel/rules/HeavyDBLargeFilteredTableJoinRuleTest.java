@@ -133,6 +133,24 @@ public class HeavyDBLargeFilteredTableJoinRuleTest {
     assertEquals("=($2, $0)", swappedJoin.getCondition().toString());
   }
 
+  @Test
+  public void swappedRightBuildDoesNotSplitTheJoinChain() {
+    final RelBuilder b = relBuilder(SMALL_ROW_COUNT, LARGE_ROW_COUNT);
+    b.scan("left_table").scan("right_table").join(JoinRelType.INNER,
+            b.equals(b.field(2, 0, 0), b.field(2, 1, 0)));
+    b.scan("left_table").join(JoinRelType.INNER,
+            b.equals(b.field(2, 0, 3), b.field(2, 1, 0)));
+    final RelNode original = b.build();
+    final RelNode swapped = optimize(original, HeavyDBLargeFilteredTableJoinRule.BUILD_SIDE_INSTANCE);
+    assertTrue(swapped.getInput(0) instanceof Project);
+    final RelNode result = optimize(swapped, HeavyDBLargeFilteredTableJoinRule.RESTORE_CHAIN);
+    assertTrue(RelOptUtil.toString(result), result instanceof Project);
+    assertEquals(original.getRowType(), result.getRowType());
+    assertTrue(result.getInput(0) instanceof Join);
+    assertTrue(result.getInput(0).getInput(0) instanceof Join);
+    assertProjectInputRefs((Project) result, 2, 3, 0, 1, 4, 5);
+  }
+
   private static RelNode joinWithLeftFilter(double leftRowCount) {
     final RelBuilder relBuilder = relBuilder(leftRowCount, SMALL_ROW_COUNT);
     relBuilder.scan("left_table");

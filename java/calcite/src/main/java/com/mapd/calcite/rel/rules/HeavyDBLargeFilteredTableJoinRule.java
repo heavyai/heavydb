@@ -31,9 +31,11 @@ import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.core.Filter;
 import org.apache.calcite.rel.core.Join;
 import org.apache.calcite.rel.core.JoinRelType;
+import org.apache.calcite.rel.core.Project;
 import org.apache.calcite.rel.core.RelFactories;
 import org.apache.calcite.rel.core.TableScan;
 import org.apache.calcite.rel.metadata.RelMetadataQuery;
+import org.apache.calcite.rel.rules.JoinProjectTransposeRule;
 import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexInputRef;
 import org.apache.calcite.rex.RexLiteral;
@@ -67,6 +69,23 @@ public class HeavyDBLargeFilteredTableJoinRule extends RelOptRule {
           new HeavyDBLargeFilteredTableJoinRule(RelFactories.LOGICAL_BUILDER, false);
   public static final HeavyDBLargeFilteredTableJoinRule BUILD_SIDE_INSTANCE =
           new HeavyDBLargeFilteredTableJoinRule(RelFactories.LOGICAL_BUILDER, true);
+  // The swap restores the original output order with a permutation. Move that
+  // permutation above an enclosing inner join rather than materializing it.
+  public static final RelOptRule RESTORE_CHAIN =
+          new JoinProjectTransposeRule(JoinProjectTransposeRule.Config.LEFT) {
+            @Override
+            public void onMatch(RelOptRuleCall call) {
+              final Join parent = call.rel(0);
+              final Project project = call.rel(1);
+              final RelNode child = unwrap(project.getInput());
+              if (parent.getJoinType() == JoinRelType.INNER && parent.getHints().isEmpty()
+                      && project.getHints().isEmpty() && project.getPermutation() != null
+                      && child instanceof Join && ((Join) child).getJoinType() == JoinRelType.INNER
+                      && ((Join) child).getHints().isEmpty()) {
+                super.onMatch(call);
+              }
+            }
+          };
 
   private static final double MIN_FILTER_INPUT_ROW_COUNT = 1_000_000.0;
   private final boolean enableBuildSideSwap;
