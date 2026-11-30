@@ -35,9 +35,21 @@ import org.apache.calcite.util.ImmutableIntList;
 import org.junit.Test;
 
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
 
 public class HeavyDBPairedDifferentValueStatsRuleTest {
+  @Test
+  public void windowDependenciesIncludePartitionAndOrderKeys() {
+    final RelBuilder b = relBuilder(true, SqlTypeName.INTEGER);
+    b.values(new String[] {"v", "k", "seq"}, 1, 2, 3);
+    final RexNode window = b.sum(b.field(0)).over().partitionBy(b.field(1))
+            .orderBy(b.field(2)).toRex();
+    final LinkedHashMap<Integer, Integer> refs = new LinkedHashMap<>();
+    HeavyDBPairedDifferentValueStatsRule.collectProjectedInputs(window, refs);
+    org.junit.Assert.assertEquals(ImmutableBitSet.of(0, 1, 2), ImmutableBitSet.of(refs.keySet()));
+  }
+
   @Test
   public void preaggregatesOnlyWithUniqueValueLookup() {
     final RelNode originalPlan = createPairedStatsPlan(true);

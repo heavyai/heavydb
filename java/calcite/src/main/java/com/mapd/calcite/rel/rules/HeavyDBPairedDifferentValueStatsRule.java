@@ -1455,17 +1455,16 @@ public class HeavyDBPairedDifferentValueStatsRule extends RelOptRule {
     return mapping;
   }
 
-  private static void collectProjectedInputs(
+  static void collectProjectedInputs(
           RexNode node, LinkedHashMap<Integer, Integer> inputMapping) {
-    if (node instanceof RexInputRef) {
-      addProjectedInput(inputMapping, ((RexInputRef) node).getIndex());
-      return;
-    }
-    if (node instanceof RexCall) {
-      for (RexNode operand : ((RexCall) node).getOperands()) {
-        collectProjectedInputs(operand, inputMapping);
+    // Collect the same references that remapInputRefs visits, including window keys.
+    node.accept(new RexShuttle() {
+      @Override
+      public RexNode visitInputRef(RexInputRef ref) {
+        addProjectedInput(inputMapping, ref.getIndex());
+        return ref;
       }
-    }
+    });
   }
 
   private static void addProjectedInput(

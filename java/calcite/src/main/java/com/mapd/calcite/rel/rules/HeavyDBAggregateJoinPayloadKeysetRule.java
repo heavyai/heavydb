@@ -91,6 +91,9 @@ public class HeavyDBAggregateJoinPayloadKeysetRule extends RelOptRule {
       return;
     }
     final Project aggregateProject = (Project) aggregateInput;
+    if (aggregateProject.containsOver()) {
+      return;
+    }
     final RelNode filterInput = unwrap(aggregateProject.getInput());
     if (!(filterInput instanceof Filter)) {
       return;
@@ -101,6 +104,9 @@ public class HeavyDBAggregateJoinPayloadKeysetRule extends RelOptRule {
     final RelNode joinInput;
     if (joinProjectInput instanceof Project) {
       joinProject = (Project) joinProjectInput;
+      if (joinProject.containsOver()) {
+        return;
+      }
       joinInput = unwrap(joinProject.getInput());
     } else {
       joinProject = null;

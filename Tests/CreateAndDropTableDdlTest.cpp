@@ -478,6 +478,15 @@ class JoinRewriteRowsTest : public TableConstraintTest {
   }
 };
 
+TEST_F(JoinRewriteRowsTest, PayloadGroupingPreservesWindowMultiplicity) {
+  sql("CREATE TABLE rw_payload (k INT, a INT NOT NULL, b INT NOT NULL);");
+  sql("INSERT INTO rw_payload VALUES (1,12,3), (1,6,2), (1,6,2), (NULL,5,0);");
+  checkResults(
+      "SELECT DISTINCT COUNT(*) OVER () FROM rw_payload f JOIN "
+      "(SELECT k, MIN(b) AS v FROM rw_payload GROUP BY k) s ON f.k=s.k WHERE f.a>s.v",
+      {{i(3)}});
+}
+
 TEST_F(JoinRewriteRowsTest, DifferentValueDoesNotCreatePeersForSingletonGroups) {
   sql("CREATE TABLE rw_singleton (b INT, v INT);");
   sql("INSERT INTO rw_singleton VALUES (4,0), (2,5), (3,4), (6,2), (5,7);");
