@@ -5,6 +5,7 @@
 
 package com.mapd.calcite.rel.rules;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
@@ -15,9 +16,15 @@ import org.apache.calcite.plan.RelOptUtil;
 import org.apache.calcite.plan.hep.HepPlanner;
 import org.apache.calcite.plan.hep.HepProgramBuilder;
 import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.rel.core.Join;
 import org.apache.calcite.rel.core.JoinRelType;
+import org.apache.calcite.rel.core.Project;
+import org.apache.calcite.rel.core.RelFactories;
+import org.apache.calcite.rel.core.TableScan;
+import org.apache.calcite.rel.metadata.RelMetadataQuery;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
+import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.schema.Statistic;
 import org.apache.calcite.schema.Statistics;
 import org.apache.calcite.schema.impl.AbstractTable;
@@ -29,8 +36,109 @@ import org.apache.calcite.tools.RelBuilder;
 import org.apache.calcite.util.ImmutableBitSet;
 import org.junit.Test;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+
 public class HeavyDBJoinTreeKeysetReductionRuleTest {
   private static final double LARGE_ROW_COUNT = 2_000_000.0;
+
+  @Test
+  public void sizesUniqueLookupByItsMatchingKeyDomain() {
+    for (Double estimate : new Double[]{null, 128_000_001.0}) {
+      for (boolean fixedSourceKey : new boolean[]{true, false}) {
+        for (boolean uniqueTargetKey : new boolean[]{true, false}) {
+          checkLookupSize(LARGE_ROW_COUNT, estimate, null, fixedSourceKey, uniqueTargetKey,
+                  fixedSourceKey && uniqueTargetKey);
+        }
+      }
+    }
+  }
+
+  @Test
+  public void respectsLookupAndScanBudgetsIndependently() {
+    checkLookupSize(Double.POSITIVE_INFINITY, null, null, true, true, true);
+    checkLookupSize(Double.POSITIVE_INFINITY, null, null, false, true, false);
+    checkLookupSize(9_000_000_000.0, null, null, true, true, false);
+    checkLookupSize(LARGE_ROW_COUNT, null, 128_000_000.0, false, true, true);
+    checkLookupSize(LARGE_ROW_COUNT, null, 128_000_001.0, false, true, false);
+  }
+
+  private static void checkLookupSize(double targetRows, Double semiRows,
+          Double maxSourceRows, boolean fixedSourceKey, boolean uniqueTargetKey,
+          boolean expectedBarrier) {
+    final FrameworkConfig config = Frameworks.newConfigBuilder()
+            .defaultSchema(Frameworks.createRootSchema(true)).build();
+    config.getDefaultSchema().add(tableName(0), new TestTable(LARGE_ROW_COUNT, true));
+    config.getDefaultSchema().add(tableName(1), new TestTable(targetRows,
+            ImmutableList.of(ImmutableBitSet.of(uniqueTargetKey ? 0 : 2))) {
+      @Override
+      public RelDataType getRowType(RelDataTypeFactory types) {
+        return types.builder().add("id", SqlTypeName.INTEGER)
+                .add("payload", SqlTypeName.DOUBLE)
+                .add("other_key", SqlTypeName.INTEGER).build();
+      }
+    });
+    for (int i = 2; i < 6; ++i) {
+      config.getDefaultSchema().add(tableName(i), new TestTable(LARGE_ROW_COUNT, false));
+    }
+    final RelBuilder rb = RelBuilder.create(config);
+    rb.scan(tableName(0));
+    rb.filter(rb.equals(rb.field(fixedSourceKey ? 0 : 1), rb.literal(7)));
+    for (int i = 1; i < 6; ++i) {
+      rb.scan(tableName(i)).join(JoinRelType.INNER,
+              rb.equals(rb.field(2, 0, 0), rb.field(2, 1, 0)));
+    }
+    final RelNode tree = rb.build();
+    tree.getCluster().setMetadataQuerySupplier(() -> new RelMetadataQuery() {
+      @Override
+      public Double getRowCount(RelNode rel) {
+        if (!Double.isFinite(targetRows) && rel instanceof TableScan
+                && ((TableScan) rel).getTable().getQualifiedName().contains(tableName(1))) {
+          return null;
+        }
+        return rel instanceof Join && ((Join) rel).getJoinType() == JoinRelType.SEMI
+                ? semiRows : super.getRowCount(rel);
+      }
+
+      @Override
+      public Double getMaxRowCount(RelNode rel) {
+        return maxSourceRows != null && rel instanceof Project
+                        && rel.getRowType().getFieldCount() == 1
+                ? maxSourceRows : super.getMaxRowCount(rel);
+      }
+    });
+    tree.getCluster().invalidateMetadataQuery();
+    final RelNode result = optimize(tree, HeavyDBJoinTreeKeysetReductionRule.INSTANCE);
+    final String plan = RelOptUtil.toString(result);
+    assertEquals(plan, tree.getRowType(), result.getRowType());
+    assertEquals(plan, expectedBarrier, plan.contains("payload=[ANY_VALUE($1)]"));
+  }
+
+  @Test
+  public void seedsFromOutputPredicateOnlyWhenOrdinalsStillMatch() {
+    for (boolean swap : new boolean[]{false, true}) {
+      final RelNode join = starJoin(6, false, true, JoinRelType.INNER, false);
+      final RelBuilder rb = RelFactories.LOGICAL_BUILDER.create(join.getCluster(), null);
+      rb.push(join);
+      if (swap) {
+        final List<RexNode> fields = new ArrayList<>(rb.fields());
+        Collections.swap(fields, 0, 1);
+        rb.project(fields);
+      }
+      rb.filter(rb.call(SqlStdOperatorTable.GREATER_THAN, rb.field(1), rb.literal(10)));
+      final RelNode before = rb.build();
+      final RelNode after =
+              optimize(before, HeavyDBJoinTreeKeysetReductionRule.FILTER_INSTANCE);
+      final String plan = RelOptUtil.toString(after);
+      assertTrue(plan, before.getRowType().equals(after.getRowType()));
+      if (swap) {
+        assertFalse(plan, plan.contains("joinType=[semi]"));
+      } else {
+        assertTrue(plan, plan.contains("joinType=[semi]"));
+      }
+    }
+  }
 
   @Test
   public void reducesLargeJoinTreeFromFilteredUniqueSeed() {

@@ -43,17 +43,21 @@ import org.apache.calcite.rel.core.Values;
 import org.apache.calcite.rel.logical.LogicalAggregate;
 import org.apache.calcite.rel.logical.LogicalJoin;
 import org.apache.calcite.rel.logical.LogicalProject;
+import org.apache.calcite.rel.metadata.RelColumnOrigin;
 import org.apache.calcite.rel.metadata.RelMetadataQuery;
 import org.apache.calcite.rel.rules.MultiJoin;
+import org.apache.calcite.rel.type.RelDataTypeField;
 import org.apache.calcite.rex.RexBuilder;
 import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexInputRef;
+import org.apache.calcite.rex.RexLiteral;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.rex.RexPermuteInputsShuttle;
 import org.apache.calcite.rex.RexShuttle;
 import org.apache.calcite.rex.RexUtil;
 import org.apache.calcite.schema.Table;
 import org.apache.calcite.sql.SqlKind;
+import org.apache.calcite.sql.fun.SqlStdOperatorTable;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.calcite.tools.RelBuilderFactory;
 import org.apache.calcite.util.ImmutableBitSet;
@@ -85,6 +89,11 @@ import java.util.Set;
 public class HeavyDBJoinTreeKeysetReductionRule extends RelOptRule {
   public static final HeavyDBJoinTreeKeysetReductionRule INSTANCE =
           new HeavyDBJoinTreeKeysetReductionRule(RelFactories.LOGICAL_BUILDER);
+  public static final HeavyDBJoinTreeKeysetReductionRule FILTER_INSTANCE =
+          new HeavyDBJoinTreeKeysetReductionRule(operand(Filter.class, any()),
+                  RelFactories.LOGICAL_BUILDER,
+                  "HeavyDBFilteredJoinTreeKeysetReductionRule",
+                  false);
   public static final HeavyDBJoinTreeKeysetReductionRule PROJECT_INSTANCE =
           new HeavyDBJoinTreeKeysetReductionRule(
                   operand(Project.class, operand(Join.class, any())),
@@ -117,17 +126,53 @@ public class HeavyDBJoinTreeKeysetReductionRule extends RelOptRule {
   @Override
   public void onMatch(RelOptRuleCall call) {
     final Project parentProject = matchProject ? call.rel(0) : null;
-    final Join rootJoin = matchProject ? call.rel(1) : call.rel(0);
+    final Filter seed = call.rel(0) instanceof Filter ? call.rel(0) : null;
+    final Join rootJoin = seed == null ? (matchProject ? call.rel(1) : call.rel(0))
+                                       : joinBelowSeed(seed);
+    if (rootJoin == null) {
+      return;
+    }
     if (rootJoin.getJoinType() != JoinRelType.INNER ||
             !rootJoin.getSystemFieldList().isEmpty() ||
             !RelOptUtil.getVariablesUsed(rootJoin).isEmpty()) {
       return;
     }
-    optimizeJoinTree(call, rootJoin, parentProject);
+    optimizeJoinTree(call, rootJoin, parentProject, seed);
+  }
+
+  // Graph lowering may leave a dimension predicate above one or more renames.
+  // Cross only projections that preserve every ordinal. An expression, reordered
+  // field, hint or correlation belongs to its original query block.
+  private static Join joinBelowSeed(Filter filter) {
+    if (!filter.getVariablesSet().isEmpty() || !filter.getHints().isEmpty()) {
+      return null;
+    }
+    for (RexNode conjunct : RelOptUtil.conjunctions(filter.getCondition())) {
+      if (!(conjunct instanceof RexCall)
+              || !SqlKind.BINARY_COMPARISON.contains(conjunct.getKind())) {
+        return null;
+      }
+      final List<RexNode> args = ((RexCall) conjunct).getOperands();
+      if (args.size() != 2
+              || !((args.get(0) instanceof RexInputRef && args.get(1) instanceof RexLiteral)
+                      || (args.get(1) instanceof RexInputRef && args.get(0) instanceof RexLiteral))) {
+        return null;
+      }
+    }
+    RelNode node = unwrap(filter.getInput());
+    while (node instanceof Project) {
+      final Project project = (Project) node;
+      if (!project.getVariablesSet().isEmpty() || !project.getHints().isEmpty()
+              || !RexUtil.isIdentity(project.getProjects(), project.getInput().getRowType())) {
+        return null;
+      }
+      node = unwrap(project.getInput());
+    }
+    return node instanceof Join ? (Join) node : null;
   }
 
   private static void optimizeJoinTree(
-          RelOptRuleCall call, Join rootJoin, Project parentProject) {
+          RelOptRuleCall call, Join rootJoin, Project parentProject, Filter seed) {
     final RexBuilder rexBuilder = rootJoin.getCluster().getRexBuilder();
     final FlattenedJoin flattened = flattenJoinTree(rootJoin, rexBuilder, 0);
     if (flattened == null || flattened.factors.size() < MIN_JOIN_FACTOR_COUNT ||
@@ -135,6 +180,12 @@ public class HeavyDBJoinTreeKeysetReductionRule extends RelOptRule {
       return;
     }
 
+    if (seed != null) {
+      for (RexNode conjunct : RelOptUtil.conjunctions(seed.getCondition())) {
+        flattened.conditions.add(
+                rewriteInputRefs(rexBuilder, conjunct, flattened.outputToGlobal));
+      }
+    }
     final List<JoinCondition> conditions = getJoinConditions(flattened);
     final Set<Integer> filteredInputSeeds = getFilteredInputSeeds(flattened.factors);
     final Map<Integer, List<RexNode>> localConditions =
@@ -196,8 +247,10 @@ public class HeavyDBJoinTreeKeysetReductionRule extends RelOptRule {
         if (keysetSource.originFactors.get(edge.targetFactor)) {
           continue;
         }
-        if (!isWorthReducing(
-                    mq, flattened, sourceFactor, edge.targetFactor, localSeedFactors)) {
+        final boolean targetKeyUnique =
+                isKnownUnique(uniqueColumns, edge.targetFactor, edge.targetKey);
+        if (!isWorthReducing(mq, flattened, sourceFactor, edge.targetFactor,
+                    localSeedFactors, targetKeyUnique, keysetSource)) {
           continue;
         }
         final RelNode targetBase = reducedFactors.containsKey(edge.targetFactor)
@@ -213,14 +266,18 @@ public class HeavyDBJoinTreeKeysetReductionRule extends RelOptRule {
                         edge.targetKey,
                         keysetSource.rel,
                         keysetSource.key);
-        if (!localSeedFactors.contains(sourceFactor) &&
-                !isMaterializableReduction(mq, semiJoin)) {
+        final boolean fits = isMaterializableReduction(mq, semiJoin)
+                || (targetKeyUnique && hasBoundedKeyDomain(mq, keysetSource));
+        if (!localSeedFactors.contains(sourceFactor) && !fits) {
           continue;
         }
         // A reduced factor can also feed the next keyset. Establish its
         // materialization boundary before publishing it as a source.
         final RelNode reducedTarget =
-                createJoinReducedUniqueMaterializationBarrier(mq, semiJoin);
+                createJoinReducedUniqueMaterializationBarrier(mq,
+                        semiJoin,
+                        fits,
+                        uniqueColumns.get(edge.targetFactor));
         if (reducedTarget == null) {
           continue;
         }
@@ -314,7 +371,8 @@ public class HeavyDBJoinTreeKeysetReductionRule extends RelOptRule {
                     joinOrder);
     if (plan != null) {
       call.transformTo(parentProject == null
-                      ? createTopProject(plan, rootJoin.getRowType())
+                      ? createTopProject(plan,
+                                seed == null ? rootJoin.getRowType() : seed.getRowType())
                       : createParentProject(plan, parentProject));
     }
   }
@@ -699,8 +757,25 @@ public class HeavyDBJoinTreeKeysetReductionRule extends RelOptRule {
   private static boolean isMaterializableReduction(RelMetadataQuery mq, RelNode rel) {
     try {
       final Double rowCount = mq.getRowCount(rel);
-      return rowCount != null &&
+      return rowCount != null && rowCount >= 0 &&
               rowCount.doubleValue() <= MAX_MATERIALIZED_KEYSET_REDUCTION_ROWS;
+    } catch (RuntimeException ex) {
+      return false;
+    }
+  }
+
+  // An equality SEMI on a unique target key returns at most one row per
+  // distinct non-null build key. Neither a small estimate on an unrelated
+  // column nor uniqueness of some other target column establishes this.
+  private static boolean hasBoundedKeyDomain(RelMetadataQuery mq, KeysetSource source) {
+    try {
+      final Double maxRows = mq.getMaxRowCount(source.rel);
+      if (maxRows != null && maxRows >= 0
+              && maxRows <= MAX_MATERIALIZED_KEYSET_REDUCTION_ROWS) {
+        return true;
+      }
+      return mq.getPulledUpPredicates(source.rel).constantMap.containsKey(
+              source.rel.getCluster().getRexBuilder().makeInputRef(source.rel, source.key));
     } catch (RuntimeException ex) {
       return false;
     }
@@ -721,32 +796,92 @@ public class HeavyDBJoinTreeKeysetReductionRule extends RelOptRule {
   }
 
   private static RelNode createJoinReducedUniqueMaterializationBarrier(
-          RelMetadataQuery mq, RelNode rel) {
+          RelMetadataQuery mq, RelNode rel, boolean fits, Set<Integer> uniqueColumns) {
     if (!areColumnsUnique(mq,
                 rel,
                 ImmutableBitSet.range(0, rel.getRowType().getFieldCount()))) {
       return rel;
     }
-    if (!isMaterializableReduction(mq, rel) ||
-            rel.getRowType().getFieldList().stream().anyMatch(
-                    field -> !SqlTypeName.INT_TYPES.contains(field.getType().getSqlTypeName()))) {
+    if (!fits) {
       return null;
     }
-    return LogicalAggregate.create(rel, ImmutableList.of(),
-            ImmutableBitSet.range(rel.getRowType().getFieldCount()), null, ImmutableList.of());
+    final List<RelDataTypeField> fields = rel.getRowType().getFieldList();
+    if (fields.stream().allMatch(
+                field -> SqlTypeName.INT_TYPES.contains(field.getType().getSqlTypeName()))) {
+      return LogicalAggregate.create(rel, ImmutableList.of(),
+              ImmutableBitSet.range(fields.size()), null, ImmutableList.of());
+    }
+    // The executor needs a scheduled build, not a DISTINCT on its payload.
+    // Group by one proven integral key; there is exactly one payload per
+    // surviving group, even if that payload is NULL.
+    int key = -1;
+    for (RelDataTypeField field : fields) {
+      final SqlTypeName type = field.getType().getSqlTypeName();
+      if (key < 0 && uniqueColumns.contains(field.getIndex())
+              && SqlTypeName.INT_TYPES.contains(type)) {
+        key = field.getIndex();
+      }
+      if (!SqlTypeName.NUMERIC_TYPES.contains(type) && !SqlTypeName.DATETIME_TYPES.contains(type)
+              && type != SqlTypeName.BOOLEAN && !(SqlTypeName.CHAR_TYPES.contains(type)
+                      && isDictionaryEncodedString(mq, rel, field.getIndex()))) {
+        return null;
+      }
+    }
+    if (key < 0) {
+      return null;
+    }
+    final List<AggregateCall> calls = new ArrayList<>();
+    final List<Integer> ordinals = new ArrayList<>();
+    for (RelDataTypeField field : fields) {
+      if (field.getIndex() == key) {
+        ordinals.add(0);
+      } else {
+        calls.add(AggregateCall.create(SqlStdOperatorTable.ANY_VALUE, false,
+                ImmutableList.of(field.getIndex()), 1, rel, field.getType(), field.getName()));
+        ordinals.add(calls.size());
+      }
+    }
+    final RelNode grouped = LogicalAggregate.create(
+            rel, ImmutableList.of(), ImmutableBitSet.of(key), null, calls);
+    final org.apache.calcite.tools.RelBuilder builder =
+            RelFactories.LOGICAL_BUILDER.create(rel.getCluster(), null);
+    builder.push(grouped);
+    return builder.project(builder.fields(ordinals), rel.getRowType().getFieldNames()).build();
+  }
+
+  // Calcite exposes both dictionary ids and variable-length text as VARCHAR.
+  private static boolean isDictionaryEncodedString(RelMetadataQuery mq, RelNode rel, int field) {
+    try {
+      final RelColumnOrigin origin = mq.getColumnOrigin(rel, field);
+      if (origin == null || origin.isDerived()) {
+        return false;
+      }
+      final HeavyDBTable table = origin.getOriginTable().unwrap(HeavyDBTable.class);
+      return table != null && table.isDictionaryEncodedString(origin.getOriginColumnOrdinal());
+    } catch (RuntimeException ex) {
+      return false;
+    }
   }
 
   private static boolean isWorthReducing(RelMetadataQuery mq,
           FlattenedJoin flattened,
           int sourceFactor,
           int targetFactor,
-          Set<Integer> localSeedFactors) {
+          Set<Integer> localSeedFactors,
+          boolean targetKeyUnique,
+          KeysetSource source) {
     final RelNode target = flattened.factors.get(targetFactor);
     final double rowCount = rowCount(mq, target);
     final double maxTargetRows = localSeedFactors.contains(sourceFactor)
             ? MAX_SEED_REDUCIBLE_TARGET_ROWS
             : MAX_REDUCIBLE_TARGET_ROWS;
-    if (rowCount > maxTargetRows || containsJoinLikeNode(unwrap(target))) {
+    if (containsJoinLikeNode(unwrap(target))) {
+      return false;
+    }
+    // Keep the scan-cost cutoff for known large tables. An unknown scan can
+    // still serve a reduction whose surviving rows have an independent bound.
+    if (Double.isFinite(rowCount) ? rowCount > maxTargetRows
+            : !(targetKeyUnique && hasBoundedKeyDomain(mq, source))) {
       return false;
     }
     return !localSeedFactors.contains(targetFactor) ||

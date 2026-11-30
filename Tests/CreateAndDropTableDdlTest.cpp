@@ -16,6 +16,7 @@
 #include <chrono>
 #include <future>
 #include <set>
+#include <sstream>
 
 #include "Calcite/Calcite.h"
 #include "Catalog/DdlCommandExecutor.h"
@@ -966,6 +967,72 @@ TEST_F(JoinRewriteRowsTest, TrustedKeysetStarKeepsMatchingFactRows) {
       "WHERE f.f1=d1.k AND f.f2=d2.k AND f.f3=d3.k AND f.f4=d4.k "
       "AND f.f5=d5.k AND d1.x > 10",
       {{i(2), i(16)}});
+}
+
+TEST_F(JoinRewriteRowsTest, KeysetReductionCarriesUniqueDimensionPayload) {
+  sql("CREATE TABLE rw_fact (f1 INT, f2 INT, f3 INT, f4 INT, f5 INT, amt INT);");
+  sql("INSERT INTO rw_fact VALUES (1,1,1,1,1,5),(1,1,1,1,1,5),"
+      "(1,2,1,2,1,11),(2,2,2,2,2,7);");
+  for (int n : {1, 3, 4, 5}) {
+    const auto name = "rw_d" + std::to_string(n);
+    sql("CREATE TABLE " + name + " (k INT NOT NULL, x INT, PRIMARY KEY (k));");
+    sql("INSERT INTO " + name + " VALUES (1,20),(2,5);");
+  }
+  const auto old_rewrites = system_parameters_.enable_experimental_query_rewrites;
+  const auto old_trust = system_parameters_.trust_unenforced_table_constraints;
+  ScopeGuard restore = [&] {
+    system_parameters_.enable_experimental_query_rewrites = old_rewrites;
+    system_parameters_.trust_unenforced_table_constraints = old_trust;
+  };
+  for (const std::string shape : {"primary", "duplicate", "unencoded"}) {
+    SCOPED_TRACE(shape);
+    const bool unique = shape != "duplicate";
+    const bool dictionary = shape != "unencoded";
+    sql(std::string("CREATE TABLE rw_d2 (price DOUBLE, k INT NOT NULL, label TEXT") +
+        (dictionary ? " ENCODING DICT(32)" : " ENCODING NONE") +
+        (unique ? ", PRIMARY KEY (k));" : ");"));
+    sql("INSERT INTO rw_d2 VALUES (1.5,1,'red'),(NULL,2,'blue');");
+    ExpectedResult expected{
+        {i(5), 1.5, "red"}, {i(5), 1.5, "red"}, {i(11), Null, "blue"}};
+    if (!unique) {
+      sql("INSERT INTO rw_d2 VALUES (1.5,1,'red');");
+      expected.insert(expected.begin(), 2, expected.front());
+    }
+    const std::string query =
+        "SELECT f.amt,d2.price,d2.label FROM rw_fact f,rw_d1 d1,rw_d2 d2,rw_d3 d3,"
+        "rw_d4 d4,rw_d5 d5 WHERE f.f1=d1.k AND f.f2=d2.k AND f.f3=d3.k "
+        "AND f.f4=d4.k AND f.f5=d5.k AND d1.x>10 ORDER BY 1,2,3;";
+    for (bool enabled : {false, true}) {
+      SCOPED_TRACE(enabled);
+      system_parameters_.enable_experimental_query_rewrites = enabled;
+      system_parameters_.trust_unenforced_table_constraints = enabled;
+      TQueryResult explain;
+      sql(explain, "EXPLAIN CALCITE " + query);
+      const auto& plan = explain.row_set.columns.at(0).data.str_col.at(0);
+      const auto leads_join = [&](const std::string& table, const std::string& type) {
+        std::istringstream lines(plan);
+        std::string line, previous;
+        while (std::getline(lines, line)) {
+          if (previous.find("joinType=[" + type + "]") != std::string::npos &&
+              line.find("LogicalTableScan(") != std::string::npos &&
+              line.find(", " + table + "]])") != std::string::npos) {
+            return true;
+          }
+          previous = line;
+        }
+        return false;
+      };
+      const bool reduced = enabled && unique && dictionary;
+      ASSERT_TRUE(leads_join("rw_fact", "inner")) << plan;
+      ASSERT_EQ(reduced, leads_join("rw_d2", "semi")) << plan;
+      ASSERT_EQ(reduced, plan.find("price=[ANY_VALUE(") != std::string::npos) << plan;
+      ASSERT_EQ(reduced, plan.find("label=[ANY_VALUE(") != std::string::npos) << plan;
+      if (dictionary) {
+        sqlAndCompareResult(query, expected);
+      }
+    }
+    sql("DROP TABLE rw_d2;");
+  }
 }
 
 TEST_F(JoinRewriteRowsTest, KeysetDrivingInputKeepsDuplicateRows) {

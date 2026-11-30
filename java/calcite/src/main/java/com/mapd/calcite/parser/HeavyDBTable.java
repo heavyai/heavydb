@@ -44,6 +44,7 @@ import java.util.stream.Collectors;
 
 import ai.heavy.thrift.server.TColumnType;
 import ai.heavy.thrift.server.TDatumType;
+import ai.heavy.thrift.server.TEncodingType;
 import ai.heavy.thrift.server.TTableDetails;
 import ai.heavy.thrift.server.TTypeInfo;
 
@@ -66,6 +67,14 @@ public class HeavyDBTable implements Table {
 
   public long getVersion() {
     return version;
+  }
+
+  public boolean isDictionaryEncodedString(int ordinal) {
+    if (ordinal < 0 || ordinal >= rowInfo.getRow_descSize()) {
+      return false;
+    }
+    final TTypeInfo type = rowInfo.getRow_desc().get(ordinal).getCol_type();
+    return type.type == TDatumType.STR && !type.is_array && type.encoding == TEncodingType.DICT;
   }
 
   public Double getRowCountEstimate() {

@@ -431,6 +431,7 @@ public class HeavyDBPlanner extends PlannerImpl {
                     .addRuleInstance(HeavyDBConnectedJoinOptimizeRule.INSTANCE)
                     .addRuleInstance(HeavyDBRedundantSemiJoinPruneRule.INSTANCE)
                     .addRuleInstance(HeavyDBJoinTreeKeysetReductionRule.PROJECT_INSTANCE)
+                    .addRuleInstance(HeavyDBJoinTreeKeysetReductionRule.FILTER_INSTANCE)
                     .addRuleInstance(HeavyDBJoinTreeKeysetReductionRule.INSTANCE)
                     .addRuleInstance(HeavyDBRedundantSemiJoinPruneRule.INSTANCE)
                     .addRuleInstance(HeavyDBOuterJoinMultiJoinDecomposeRule.INSTANCE)
