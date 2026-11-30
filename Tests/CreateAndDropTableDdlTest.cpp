@@ -31,6 +31,7 @@
 #include "Fragmenter/FragmentDefaultValues.h"
 #include "LockMgr/LockMgr.h"
 #include "Parser/ParserNode.h"
+#include "QueryEngine/RelAlgOptimizer.h"
 #include "Shared/JsonUtils.h"
 #include "Shared/SysDefinitions.h"
 #include "Shared/scope.h"
@@ -457,6 +458,106 @@ class TableConstraintTest : public CreateAndDropTableDdlTest {
  private:
   std::set<int> existing_tables_;
 };
+
+class ForeignKeyJoinEliminationTest : public TableConstraintTest {
+ protected:
+  template <class Check>
+  void forEachMode(Check check) {
+    const bool native_rewrite = g_enable_experimental_query_rewrites;
+    const bool native_trust = g_trust_unenforced_table_constraints;
+    const bool planner_rewrite = system_parameters_.enable_experimental_query_rewrites;
+    const bool planner_trust = system_parameters_.trust_unenforced_table_constraints;
+    ScopeGuard restore = [&] {
+      g_enable_experimental_query_rewrites = native_rewrite;
+      g_trust_unenforced_table_constraints = native_trust;
+      system_parameters_.enable_experimental_query_rewrites = planner_rewrite;
+      system_parameters_.trust_unenforced_table_constraints = planner_trust;
+    };
+    for (bool rewrite : {false, true}) {
+      for (bool trust : {false, true}) {
+        SCOPED_TRACE(::testing::Message()
+                     << "rewrites=" << rewrite << ", trust=" << trust);
+        g_enable_experimental_query_rewrites = rewrite;
+        g_trust_unenforced_table_constraints = trust;
+        system_parameters_.enable_experimental_query_rewrites = rewrite;
+        system_parameters_.trust_unenforced_table_constraints = trust;
+        check(rewrite && trust);
+      }
+    }
+  }
+
+  bool hasJoin(const std::string& query) {
+    TQueryResult result;
+    sql(result, "EXPLAIN PLAN " + query);
+    const auto& plan = result.row_set.columns.at(0).data.str_col.at(0);
+    return plan.find("RelLeftDeepInnerJoin") != std::string::npos ||
+           plan.find("RelJoin(") != std::string::npos;
+  }
+};
+
+TEST_F(ForeignKeyJoinEliminationTest, NullExtendedForeignKeyMustStillMatch) {
+  sql("CREATE TABLE elim_dim (id INT NOT NULL, PRIMARY KEY (id));");
+  sql("CREATE TABLE elim_left (id INT NOT NULL);");
+  sql("CREATE TABLE elim_fact (id INT NOT NULL, fk INT NOT NULL, "
+      "FOREIGN KEY (fk) REFERENCES elim_dim(id));");
+  sql("INSERT INTO elim_dim VALUES (10), (11);");
+  sql("INSERT INTO elim_left VALUES (1), (2), (3);");
+  sql("INSERT INTO elim_fact VALUES (1,10), (2,11);");
+  forEachMode([&](bool) {
+    sqlAndCompareResult(
+        "SELECT l.id FROM elim_left l LEFT JOIN elim_fact f ON f.id=l.id "
+        "JOIN elim_dim d ON f.fk=d.id ORDER BY 1",
+        {{i(1)}, {i(2)}});
+  });
+}
+
+TEST_F(ForeignKeyJoinEliminationTest, EliminateOnlyLosslessUnusedDimension) {
+  sql("CREATE TABLE elim_dim (id INT NOT NULL, label INT, PRIMARY KEY (id));");
+  sql("CREATE TABLE elim_fact (id INT NOT NULL, fk INT NOT NULL, "
+      "FOREIGN KEY (fk) REFERENCES elim_dim(id));");
+  sql("CREATE TABLE elim_nullable (fk INT, FOREIGN KEY (fk) REFERENCES elim_dim(id));");
+  sql("INSERT INTO elim_dim VALUES (10,1),(11,2);");
+  sql("INSERT INTO elim_fact VALUES (1,10),(2,10),(3,11);");
+  sql("INSERT INTO elim_nullable VALUES (10),(NULL);");
+  const std::string join = " FROM elim_fact f JOIN elim_dim d ON f.fk=d.id";
+  forEachMode([&](bool can_eliminate) {
+    EXPECT_EQ(!can_eliminate, hasJoin("SELECT f.id" + join));
+    sqlAndCompareResult("SELECT f.id" + join + " ORDER BY 1", {{i(1)}, {i(2)}, {i(3)}});
+    EXPECT_TRUE(hasJoin("SELECT d.label" + join));
+    EXPECT_TRUE(hasJoin("SELECT f.id" + join + " AND d.label=1"));
+    EXPECT_TRUE(
+        hasJoin("SELECT f.id FROM elim_fact f "
+                "JOIN (SELECT id FROM elim_dim WHERE id>10) d ON f.fk=d.id"));
+    const std::string nullable =
+        "SELECT f.fk FROM elim_nullable f JOIN elim_dim d ON f.fk=d.id";
+    EXPECT_TRUE(hasJoin(nullable));
+    sqlAndCompareResult(nullable, {{i(10)}});
+  });
+}
+
+TEST_F(ForeignKeyJoinEliminationTest, SameTableNameInAnotherDatabaseIsNotTheParent) {
+  sql("CREATE TABLE elim_parent (id INT NOT NULL, PRIMARY KEY (id));");
+  sql("CREATE TABLE elim_child (fk INT NOT NULL, FOREIGN KEY (fk) REFERENCES "
+      "elim_parent(id));");
+  sql("INSERT INTO elim_parent VALUES (10),(11);");
+  sql("INSERT INTO elim_child VALUES (10),(11);");
+  sql("CREATE DATABASE elim_other_db;");
+  ScopeGuard cleanup = [&] {
+    loginAdmin();
+    sql("DROP DATABASE IF EXISTS elim_other_db;");
+  };
+  login(getCurrentUser().userName, "", "elim_other_db");
+  sql("CREATE TABLE elim_parent (id INT NOT NULL, PRIMARY KEY (id));");
+  sql("INSERT INTO elim_parent VALUES (11);");
+  loginAdmin();
+
+  const std::string foreign_join =
+      "SELECT c.fk FROM elim_child c JOIN elim_other_db.elim_parent p ON c.fk=p.id";
+  forEachMode([&](bool) {
+    EXPECT_TRUE(hasJoin(foreign_join));
+    sqlAndCompareResult(foreign_join, {{i(11)}});
+  });
+}
 
 class JoinRewriteRowsTest : public TableConstraintTest {
  protected:

@@ -1456,7 +1456,7 @@ std::optional<BaseColumnRef> resolve_base_column(const RelAlgNode* node,
   }
   if (auto project = dynamic_cast<const RelProject*>(node)) {
     auto input = dynamic_cast<const RexInput*>(project->getProjectAt(index));
-    if (!input) {
+    if (!input || input->getSourceNode() != project->getInput(0)) {
       return std::nullopt;
     }
     return resolve_base_column(input->getSourceNode(), input->getIndex());
@@ -1471,6 +1471,10 @@ std::optional<BaseColumnRef> resolve_base_column(const RelAlgNode* node,
     const auto lhs_size = join->getInput(0)->size();
     if (index < lhs_size) {
       return resolve_base_column(join->getInput(0), index);
+    }
+    // The scan's NOT NULL contract does not survive null extension.
+    if (join->getJoinType() != JoinType::INNER) {
+      return std::nullopt;
     }
     return resolve_base_column(join->getInput(1), index - lhs_size);
   }
@@ -1500,18 +1504,6 @@ bool is_unfiltered_key_domain(const RelAlgNode* node) {
     return aggregate->getAggExprsCount() == 0 &&
            aggregate->getGroupByCount() == aggregate->size() &&
            is_unfiltered_key_domain(aggregate->getInput(0));
-  }
-  return false;
-}
-
-bool subtree_contains(const RelAlgNode* root, const RelAlgNode* needle) {
-  if (root == needle) {
-    return true;
-  }
-  for (size_t i = 0; i < root->inputCount(); ++i) {
-    if (subtree_contains(root->getInput(i), needle)) {
-      return true;
-    }
   }
   return false;
 }
@@ -1560,6 +1552,9 @@ bool matches_foreign_key(const std::vector<ColumnRefPair>& fk_to_ref_pairs) {
   const auto fk_td = fk_scan->getTableDescriptor();
   const auto ref_td = ref_scan->getTableDescriptor();
   const auto& catalog = fk_scan->getCatalog();
+  if (&catalog != &ref_scan->getCatalog()) {
+    return false;
+  }
   for (const auto& constraint : catalog.getTableConstraints(fk_td)) {
     if (constraint.type != Catalog_Namespace::TableConstraintType::ForeignKey ||
         !Catalog_Namespace::table_constraint_is_trusted(
@@ -1929,12 +1924,11 @@ bool can_eliminate_right_fk_join(
   for (const auto& [left_input, right_input] : input_pairs) {
     const RexInput* fk_input = nullptr;
     const RexInput* ref_input = nullptr;
-    if (subtree_contains(lhs, left_input->getSourceNode()) &&
-        subtree_contains(rhs, right_input->getSourceNode())) {
+    if (lhs == left_input->getSourceNode() && rhs == right_input->getSourceNode()) {
       fk_input = left_input;
       ref_input = right_input;
-    } else if (subtree_contains(lhs, right_input->getSourceNode()) &&
-               subtree_contains(rhs, left_input->getSourceNode())) {
+    } else if (lhs == right_input->getSourceNode() &&
+               rhs == left_input->getSourceNode()) {
       fk_input = right_input;
       ref_input = left_input;
     } else {
