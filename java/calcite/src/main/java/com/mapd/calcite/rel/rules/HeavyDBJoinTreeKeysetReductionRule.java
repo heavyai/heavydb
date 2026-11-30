@@ -357,6 +357,9 @@ public class HeavyDBJoinTreeKeysetReductionRule extends RelOptRule {
       }
       final RelNode newFactor = createFilteredUniqueMaterializationBarrier(
               mq, newFactors.get(factor), uniqueColumns.get(factor));
+      if (newFactor == null) {
+        return;
+      }
       newFactors.set(factor, newFactor);
     }
     final JoinPlan plan =
@@ -788,11 +791,7 @@ public class HeavyDBJoinTreeKeysetReductionRule extends RelOptRule {
             rowCount(mq, rel) < MIN_LOCAL_FILTERED_REDUCE_ROWS) {
       return rel;
     }
-    final org.apache.calcite.tools.RelBuilder relBuilder =
-            RelFactories.LOGICAL_BUILDER.create(rel.getCluster(), null);
-    relBuilder.push(rel);
-    relBuilder.aggregate(relBuilder.groupKey(relBuilder.fields()));
-    return relBuilder.build();
+    return materializeUniqueRows(mq, rel, uniqueColumns);
   }
 
   private static RelNode createJoinReducedUniqueMaterializationBarrier(
@@ -805,6 +804,11 @@ public class HeavyDBJoinTreeKeysetReductionRule extends RelOptRule {
     if (!fits) {
       return null;
     }
+    return materializeUniqueRows(mq, rel, uniqueColumns);
+  }
+
+  private static RelNode materializeUniqueRows(
+          RelMetadataQuery mq, RelNode rel, Set<Integer> uniqueColumns) {
     final List<RelDataTypeField> fields = rel.getRowType().getFieldList();
     if (fields.stream().allMatch(
                 field -> SqlTypeName.INT_TYPES.contains(field.getType().getSqlTypeName()))) {
@@ -1219,12 +1223,18 @@ public class HeavyDBJoinTreeKeysetReductionRule extends RelOptRule {
 
   private static boolean hasConnectingCondition(
           ImmutableBitSet joined, int factor, List<JoinCondition> conditions) {
+    final ImmutableBitSet available = joined.set(factor);
     for (JoinCondition condition : conditions) {
-      if (condition.factors.get(factor) && condition.factors.intersects(joined)) {
+      if (connectsAvailableFactors(condition.factors, factor, available)) {
         return true;
       }
     }
     return false;
+  }
+
+  static boolean connectsAvailableFactors(ImmutableBitSet predicate, int next,
+          ImmutableBitSet available) {
+    return predicate.get(next) && predicate.cardinality() > 1 && available.contains(predicate);
   }
 
   private static boolean hasUniqueLookupCondition(FlattenedJoin flattened,

@@ -41,6 +41,18 @@ import java.util.Collections;
 import java.util.List;
 
 public class HeavyDBJoinTreeKeysetReductionRuleTest {
+  @Test
+  public void chooseAnExecutableEdgeBeforeAPartiallyBoundPredicate() {
+    final ImmutableBitSet ternary = ImmutableBitSet.of(0, 1, 2);
+    final ImmutableBitSet binary = ImmutableBitSet.of(0, 2);
+    assertFalse(HeavyDBJoinTreeKeysetReductionRule.connectsAvailableFactors(
+            ternary, 1, ImmutableBitSet.of(0, 1)));
+    assertTrue(HeavyDBJoinTreeKeysetReductionRule.connectsAvailableFactors(binary, 2, binary));
+    assertTrue(HeavyDBJoinTreeKeysetReductionRule.connectsAvailableFactors(ternary, 1, ternary));
+    assertFalse(HeavyDBJoinTreeKeysetReductionRule.connectsAvailableFactors(
+            ImmutableBitSet.of(2), 2, binary));
+  }
+
   private static final double LARGE_ROW_COUNT = 2_000_000.0;
 
   @Test
@@ -149,6 +161,37 @@ public class HeavyDBJoinTreeKeysetReductionRuleTest {
 
     assertTrue(plan, plan.contains("joinType=[semi]"));
     assertTrue(plan, plan.contains("LogicalFilter(condition=[>($1, 10)])"));
+  }
+
+  @Test
+  public void filteredUniqueSeedDoesNotGroupComplexPayloads() {
+    for (SqlTypeName payload : new SqlTypeName[] {
+            SqlTypeName.DOUBLE, SqlTypeName.VARCHAR, SqlTypeName.GEOMETRY, SqlTypeName.ARRAY}) {
+      final FrameworkConfig config = Frameworks.newConfigBuilder()
+              .defaultSchema(Frameworks.createRootSchema(true)).build();
+      config.getDefaultSchema().add(tableName(0), new TestTable(LARGE_ROW_COUNT, true) {
+        @Override
+        public RelDataType getRowType(RelDataTypeFactory types) {
+          return types.builder().add("id", SqlTypeName.INTEGER).add("attr",
+                  payload == SqlTypeName.ARRAY
+                          ? types.createArrayType(types.createSqlType(SqlTypeName.INTEGER), -1)
+                          : types.createSqlType(payload)).build();
+        }
+      });
+      final RelBuilder rb = RelBuilder.create(config);
+      rb.scan(tableName(0)).filter(rb.call(SqlStdOperatorTable.GREATER_THAN, rb.field(0), rb.literal(1)));
+      for (int i = 1; i < 6; ++i) {
+        config.getDefaultSchema().add(tableName(i), new TestTable(LARGE_ROW_COUNT, true));
+        rb.scan(tableName(i)).join(JoinRelType.INNER,
+                rb.equals(rb.field(2, 0, 0), rb.field(2, 1, 0)));
+      }
+      RelNode before = rb.build();
+      RelNode after = optimize(before, HeavyDBJoinTreeKeysetReductionRule.INSTANCE);
+      String plan = RelOptUtil.toString(after);
+      assertEquals(before.getRowType(), after.getRowType());
+      assertEquals(plan, payload == SqlTypeName.DOUBLE, plan.contains("attr=[ANY_VALUE("));
+      if (payload != SqlTypeName.DOUBLE) assertFalse(plan, plan.contains("joinType=[semi]"));
+    }
   }
 
   @Test
