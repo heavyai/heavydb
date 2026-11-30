@@ -63,7 +63,8 @@ InValuesBitmap::InValuesBitmap(const std::vector<int64_t>& values,
     CHECK(rhs_has_null_);
     return;
   }
-  uint64_t const bitmap_sz_bits_minus_one = max_val_ - min_val_;
+  uint64_t const bitmap_sz_bits_minus_one =
+      static_cast<uint64_t>(max_val_) - static_cast<uint64_t>(min_val_);
   if (static_cast<uint64_t>(g_bitmap_memory_limit) <= bitmap_sz_bits_minus_one) {
     throw FailedToCreateBitmap();
   }
