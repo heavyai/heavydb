@@ -733,6 +733,9 @@ TEST_F(JoinRewriteRowsTest, PairedExistsCountsOnlySurvivingCandidateRowsOnGpu) {
 }
 
 TEST_F(JoinRewriteRowsTest, CountDistributionMatchesNativeCountWidth) {
+  const bool old_union = g_enable_union;
+  ScopeGuard restore_union = [&] { g_enable_union = old_union; };
+  g_enable_union = true;
   const bool old_width = g_bigint_count;
   const auto old_rewrites = system_parameters_.enable_experimental_query_rewrites;
   const auto old_trust = system_parameters_.trust_unenforced_table_constraints;
@@ -776,6 +779,20 @@ TEST_F(JoinRewriteRowsTest, CountDistributionMatchesNativeCountWidth) {
       assertResultSetEqual({{i(0), i(3)}, {i(1), i(1)}, {i(2), i(2)}}, result);
     }
   }
+}
+
+TEST_F(JoinRewriteRowsTest, CountDistributionDoesNotRequireDisabledUnion) {
+  const bool old_union = g_enable_union;
+  ScopeGuard restore = [&] { g_enable_union = old_union; };
+  g_enable_union = false;
+  sql("CREATE TABLE rw_parent (k INT NOT NULL, PRIMARY KEY(k));");
+  sql("CREATE TABLE rw_child (k INT, v INT, FOREIGN KEY(k) REFERENCES rw_parent(k));");
+  sql("INSERT INTO rw_parent VALUES (1),(2),(3);");
+  sql("INSERT INTO rw_child VALUES (1,1),(1,2),(1,3);");
+  checkResults(
+      "SELECT n, COUNT(*) FROM (SELECT p.k, COUNT(c.v) AS n FROM rw_parent p "
+      "LEFT JOIN rw_child c ON p.k=c.k GROUP BY p.k) t GROUP BY n ORDER BY n",
+      {{i(0), i(2)}, {i(3), i(1)}});
 }
 
 TEST_F(JoinRewriteRowsTest, CountDistributionKeepsCompositeForeignKeys) {

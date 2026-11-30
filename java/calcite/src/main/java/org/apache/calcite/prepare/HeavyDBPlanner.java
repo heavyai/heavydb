@@ -239,6 +239,17 @@ public class HeavyDBPlanner extends PlannerImpl {
           boolean enableExperimentalQueryRewrites,
           boolean bigintCount,
           boolean windowFunctions) {
+    return optimizeRATree(rootNode, viewOptimizationEnabled, foundView,
+            enableExperimentalQueryRewrites, bigintCount, windowFunctions, true);
+  }
+
+  public RelNode optimizeRATree(RelNode rootNode,
+          boolean viewOptimizationEnabled,
+          boolean foundView,
+          boolean enableExperimentalQueryRewrites,
+          boolean bigintCount,
+          boolean windowFunctions,
+          boolean unionEnabled) {
     HepProgramBuilder firstOptPhaseProgram = HepProgram.builder();
     firstOptPhaseProgram.addRuleInstance(CoreRules.AGGREGATE_MERGE)
             .addRuleInstance(
@@ -277,7 +288,7 @@ public class HeavyDBPlanner extends PlannerImpl {
     firstPlanner.setRoot(rootNode);
     final RelNode firstOptimizedPlanRoot = firstPlanner.findBestExp();
     final RelNode optimizedPlanRoot = enableExperimentalQueryRewrites
-            ? cleanupUnsupportedMultiJoins(firstOptimizedPlanRoot, bigintCount, windowFunctions)
+            ? cleanupUnsupportedMultiJoins(firstOptimizedPlanRoot, bigintCount, windowFunctions, unionEnabled)
             : firstOptimizedPlanRoot;
 
     boolean hasRLSFilter = null != restrictions && !restrictions.isEmpty();
@@ -350,7 +361,7 @@ public class HeavyDBPlanner extends PlannerImpl {
   }
 
   private RelNode cleanupUnsupportedMultiJoins(
-          RelNode rootNode, boolean bigintCount, boolean windowFunctions) {
+          RelNode rootNode, boolean bigintCount, boolean windowFunctions, boolean unionEnabled) {
     final HepProgramBuilder cleanup =
             HepProgram.builder()
                     .addRuleInstance(HeavyDBDifferentValueAggregateJoinRule.INSTANCE)
@@ -444,9 +455,11 @@ public class HeavyDBPlanner extends PlannerImpl {
                     .addRuleInstance(HeavyDBProjectMergeRule.INSTANCE)
                     // Pruning needs binary joins and merged projections after lowering.
                     .addRuleInstance(HeavyDBDistinctAggregateJoinPruneRule.INSTANCE);
-    cleanup.addRuleInstance(bigintCount ? HeavyDBLeftJoinCountDistributionRule.INSTANCE
-                                        : HeavyDBLeftJoinCountDistributionRule.NARROW_COUNT)
-            .addRuleInstance(bigintCount ? HeavyDBSingleCountDistinctToGroupByRule.INSTANCE
+    if (unionEnabled) {
+      cleanup.addRuleInstance(bigintCount ? HeavyDBLeftJoinCountDistributionRule.INSTANCE
+                                         : HeavyDBLeftJoinCountDistributionRule.NARROW_COUNT);
+    }
+    cleanup.addRuleInstance(bigintCount ? HeavyDBSingleCountDistinctToGroupByRule.INSTANCE
                                          : HeavyDBSingleCountDistinctToGroupByRule.NARROW_COUNT);
     final HepProgram cleanupProgram =
             cleanup.addRuleInstance(HeavyDBAggregateOuterJoinStrengthReductionRule.INSTANCE)

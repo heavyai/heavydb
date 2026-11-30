@@ -201,6 +201,8 @@ public class CalciteServerHandler implements CalciteServer.Iface {
               optimizationOption.trust_unenforced_table_constraints);
       parserOptions.setExecutionFeatures(
               optimizationOption.bigint_count, optimizationOption.enable_window_functions);
+      parserOptions.setUnionEnabled(
+              !optimizationOption.isSetEnable_union() || optimizationOption.enable_union);
 
       if (!buildRATreeFromRAString) {
         HeavyDBParser.ProcessResult res;

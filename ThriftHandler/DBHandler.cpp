@@ -7067,6 +7067,7 @@ TPlanResult DBHandler::processCalciteRequest(
 
   optimization_option.__set_bigint_count(g_bigint_count);
   optimization_option.__set_enable_window_functions(g_enable_window_functions);
+  optimization_option.__set_enable_union(g_enable_union);
   TPlanResult result = query_parsing::process_and_check_access_privileges(
       calcite_.get(),
       timer.createQueryStateProxy(),

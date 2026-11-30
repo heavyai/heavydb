@@ -24,6 +24,15 @@ public final class HeavyDBParserOptions {
   private boolean trustUnenforcedTableConstraints;
   private boolean bigintCount;
   private boolean windowFunctions;
+  private boolean unionEnabled = true;
+
+  public boolean isUnionEnabled() {
+    return unionEnabled;
+  }
+
+  public void setUnionEnabled(boolean enabled) {
+    unionEnabled = enabled;
+  }
 
   public void setExecutionFeatures(boolean bigintCount, boolean windowFunctions) {
     this.bigintCount = bigintCount;

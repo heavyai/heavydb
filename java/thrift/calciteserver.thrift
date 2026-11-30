@@ -58,6 +58,7 @@ struct TOptimizationOption {
   5: bool trust_unenforced_table_constraints;
   6: optional bool bigint_count;
   7: optional bool enable_window_functions;
+  8: optional bool enable_union;
 }
 
 service CalciteServer {

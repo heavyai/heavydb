@@ -1281,7 +1281,8 @@ public final class HeavyDBParser {
             foundView,
             allowExperimentalRewrites(parserOptions),
             parserOptions.hasBigintCount(),
-            parserOptions.hasWindowFunctions());
+            parserOptions.hasWindowFunctions(),
+            parserOptions.isUnionEnabled());
     relRootNode = replaceIsTrue(planner.getTypeFactory(),
             new RelRoot(rootNode,
                     relRootNode.validatedRowType,
