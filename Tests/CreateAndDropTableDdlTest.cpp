@@ -50,6 +50,9 @@ class MockCalcite : public Calcite {
 extern bool g_enable_fsi;
 extern bool g_enable_s3_fsi;
 extern bool g_enable_column_level_security;
+extern bool g_allow_cpu_retry;
+extern bool g_allow_query_step_cpu_retry;
+extern bool g_use_query_resultset_cache;
 
 using namespace std;
 using namespace TestHelpers;
@@ -456,6 +459,8 @@ class TableConstraintTest : public CreateAndDropTableDdlTest {
 
 class JoinRewriteRowsTest : public TableConstraintTest {
  protected:
+  void checkPairedExistsCounts();
+
   void checkResults(const std::string& query, const ExpectedResult& expected) {
     SCOPED_TRACE(query);
     const auto rewrites = system_parameters_.enable_experimental_query_rewrites;
@@ -622,7 +627,25 @@ TEST_F(JoinRewriteRowsTest, ExtremaDoesNotEquateDistinctScalarSubqueries) {
       {});
 }
 
-TEST_F(JoinRewriteRowsTest, PairedExistsCountsOnlySurvivingCandidateRows) {
+void JoinRewriteRowsTest::checkPairedExistsCounts() {
+  const auto old_rewrites = system_parameters_.enable_experimental_query_rewrites;
+  const auto old_trust = system_parameters_.trust_unenforced_table_constraints;
+  ScopeGuard restore_options = [&, use_cache = g_use_query_resultset_cache] {
+    system_parameters_.enable_experimental_query_rewrites = old_rewrites;
+    system_parameters_.trust_unenforced_table_constraints = old_trust;
+    g_use_query_resultset_cache = use_cache;
+  };
+  g_use_query_resultset_cache = false;
+  const auto check_counts = [&](const std::string& query,
+                                const ExpectedResult& expected) {
+    for (const auto& [rewrites, trust] :
+         {std::pair{false, false}, std::pair{true, false}, std::pair{true, true}}) {
+      SCOPED_TRACE(testing::Message() << "rewrites=" << rewrites << " trust=" << trust);
+      system_parameters_.enable_experimental_query_rewrites = rewrites;
+      system_parameters_.trust_unenforced_table_constraints = trust;
+      sqlAndCompareResult(query, expected);
+    }
+  };
   sql("CREATE TABLE rw_line (k INT,v INT,received INT,committed INT);");
   sql("CREATE TABLE rw_dim (k INT NOT NULL, label TEXT, PRIMARY KEY(k));");
   sql("CREATE TABLE rw_match (k INT);");
@@ -642,18 +665,38 @@ TEST_F(JoinRewriteRowsTest, PairedExistsCountsOnlySurvivingCandidateRows) {
   };
   const std::string dimension = "JOIN rw_dim d ON f.v=d.k";
   sql("INSERT INTO rw_line VALUES (1,10,5,2), (7,20,0,1);");
-  checkResults(query("d.label", dimension, "committed", true), {{"A", i(1)}});
+  check_counts(query("d.label", dimension, "committed", true), {{"A", i(1)}});
   sql("TRUNCATE TABLE rw_line;");
   sql("INSERT INTO rw_line VALUES (1,10,5,1), (1,10,6,1), (1,20,0,1);");
   sql("INSERT INTO rw_match VALUES (5);");
-  checkResults(
+  check_counts(
       query("d.label", dimension + " JOIN rw_match x ON x.k=f.received", "k", true),
       {{"A", i(1)}});
   sql("TRUNCATE TABLE rw_line;");
   sql("INSERT INTO rw_line VALUES (1,10,0,30), (1,20,0,30);");
-  checkResults(
+  check_counts(
       query("e.label", dimension + " JOIN rw_dim e ON e.k=f.committed", "k", false),
       {{"C", i(2)}});
+}
+
+TEST_F(JoinRewriteRowsTest, PairedExistsCountsOnlySurvivingCandidateRows) {
+  checkPairedExistsCounts();
+}
+
+TEST_F(JoinRewriteRowsTest, PairedExistsCountsOnlySurvivingCandidateRowsOnGpu) {
+  const auto old_mode = getExecuteMode();
+  if (!setExecuteMode(TExecuteMode::GPU)) {
+    GTEST_SKIP() << "GPU not available";
+  }
+  ScopeGuard restore =
+      [&, whole = g_allow_cpu_retry, step = g_allow_query_step_cpu_retry] {
+        g_allow_cpu_retry = whole;
+        g_allow_query_step_cpu_retry = step;
+        setExecuteMode(old_mode);
+      };
+  g_allow_cpu_retry = false;
+  g_allow_query_step_cpu_retry = false;
+  checkPairedExistsCounts();
 }
 
 TEST_F(JoinRewriteRowsTest, CountDistributionMatchesNativeCountWidth) {
