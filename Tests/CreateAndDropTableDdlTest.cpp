@@ -524,6 +524,13 @@ TEST_F(JoinRewriteRowsTest, DivisionCanProduceNullMembershipKeys) {
                ExpectedResult{});
 }
 
+TEST_F(JoinRewriteRowsTest, ValueIdentifierInAggregateExpression) {
+  sql("CREATE TABLE rw_value (value INT);");
+  sql("INSERT INTO rw_value VALUES (3),(8);");
+  checkResults("SELECT SUM(value) FROM rw_value", {{i(11)}});
+  checkResults("SELECT SUM(value + 1) FROM rw_value", {{i(13)}});
+}
+
 TEST_F(JoinRewriteRowsTest, DifferentValueDoesNotCreatePeersForSingletonGroups) {
   sql("CREATE TABLE rw_singleton (b INT, v INT);");
   sql("INSERT INTO rw_singleton VALUES (4,0), (2,5), (3,4), (6,2), (5,7);");
