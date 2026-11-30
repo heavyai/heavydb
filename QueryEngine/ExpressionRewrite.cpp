@@ -881,7 +881,9 @@ bool is_supported_range_join_probe_expr(const Analyzer::Expr* expr) {
   ColvarSet colvar_set(Analyzer::ColumnVar::colvar_comp);
   geo_expr->collect_column_var(colvar_set, /*include_agg=*/true);
   return std::all_of(colvar_set.begin(), colvar_set.end(), [](const auto column) {
-    return column->getColumnKey().table_id >= 0;
+    // A computed point can read scalar coordinates from an intermediate result.
+    // Reading a stored geometry still requires its physical coordinate columns.
+    return column->getColumnKey().table_id >= 0 || column->get_type_info().is_number();
   });
 }
 
