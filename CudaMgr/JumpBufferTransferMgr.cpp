@@ -5,6 +5,8 @@
 
 #include "JumpBufferTransferMgr.h"
 
+#include <optional>
+
 #include "CudaMgr/CudaShared.h"
 #include "Logger/Logger.h"
 
@@ -18,6 +20,7 @@ size_t g_jump_buffer_size{128 * 1024 * 1024};  // 128MB
 size_t g_jump_buffer_parallel_copy_threads{4};
 size_t g_jump_buffer_slots_per_device{1};
 bool g_enable_lazy_jump_buffer_allocation{false};
+bool g_enable_numa_local_jump_buffers{false};
 bool g_enable_background_jump_buffer_allocation{false};
 
 // We use a larger default minimum transfer size for D2H transfers because host memory
@@ -38,6 +41,10 @@ JumpBufferTransferMgr::JumpBufferTransferMgr(
     try {
       jump_buffers_.resize(device_count_);
       for (size_t device_num = 0; device_num < device_count_; device_num++) {
+        VLOG(1) << "Initializing jump buffers: device=" << device_num
+                << " slots=" << slot_count << " bytes_per_slot=" << g_jump_buffer_size
+                << " lazy=" << g_enable_lazy_jump_buffer_allocation
+                << " prefer_local_numa=" << g_enable_numa_local_jump_buffers;
         auto& device_jump_buffers = jump_buffers_[device_num];
         device_jump_buffers.reserve(slot_count);
         for (size_t slot_idx = 0; slot_idx < slot_count; ++slot_idx) {
@@ -155,7 +162,8 @@ class ScopedNumaPolicy {
     target_mask[static_cast<size_t>(numa_node) / kBitsPerMaskWord] |=
         1UL << (static_cast<size_t>(numa_node) % kBitsPerMaskWord);
     restore_ =
-        syscall(SYS_set_mempolicy, MPOL_BIND, target_mask.data(), kMaxNumaNodes) == 0;
+        syscall(SYS_set_mempolicy, MPOL_PREFERRED, target_mask.data(), kMaxNumaNodes) ==
+        0;
   }
 
   ~ScopedNumaPolicy() {
@@ -470,16 +478,6 @@ std::thread JumpBufferTransferMgr::createHostToDeviceProducer(
       jump_buffer.write_finished = true;
     }
     jump_buffer.reader_cv.notify_one();
-  });
-}
-
-std::thread JumpBufferTransferMgr::createHostToDeviceProducer(
-    QueuedJumpBuffer& jump_buffer,
-    size_t num_bytes,
-    const std::function<void(int8_t* host_ptr, size_t num_bytes, size_t offset)>&
-        producer) {
-  return std::thread([this, &jump_buffer, num_bytes, producer]() {
-    runHostToDeviceProducer(jump_buffer, num_bytes, producer);
   });
 }
 
@@ -816,16 +814,22 @@ int8_t* JumpBufferTransferMgr::allocatePinnedHostMem(int32_t device_num,
   set_context(device_contexts_, device_num);
 
 #if defined(__linux__) && CUDA_VERSION >= 12090
-  CUdevice device;
-  check_error(cuCtxGetDevice(&device));
-  int host_numa_id{-1};
-  const auto numa_status =
-      cuDeviceGetAttribute(&host_numa_id, CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, device);
-  ScopedNumaPolicy numa_policy(numa_status == CUDA_SUCCESS ? host_numa_id : -1);
+  std::optional<ScopedNumaPolicy> numa_policy;
+  if (g_enable_numa_local_jump_buffers) {
+    CUdevice device;
+    check_error(cuCtxGetDevice(&device));
+    int host_numa_id{-1};
+    if (cuDeviceGetAttribute(&host_numa_id, CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, device) ==
+        CUDA_SUCCESS) {
+      numa_policy.emplace(host_numa_id);
+    }
+  }
 #endif
 
   void* host_ptr;
   check_error(cuMemHostAlloc(&host_ptr, num_bytes, CU_MEMHOSTALLOC_PORTABLE));
+  VLOG(1) << "Allocated pinned jump buffer: device=" << device_num
+          << " bytes=" << num_bytes;
   return reinterpret_cast<int8_t*>(host_ptr);
 }
 
@@ -836,6 +840,7 @@ void JumpBufferTransferMgr::freePinnedHostMem(int32_t device_num, int8_t* host_p
 
   set_context(device_contexts_, device_num);
   check_error(cuMemFreeHost(host_ptr));
+  VLOG(1) << "Freed pinned jump buffer: device=" << device_num;
 }
 
 void JumpBufferTransferMgr::startBackgroundAllocation(QueuedJumpBuffer& jump_buffer,

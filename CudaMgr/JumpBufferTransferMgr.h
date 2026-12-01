@@ -88,11 +88,6 @@ class JumpBufferTransferMgr {
   std::thread createHostToDeviceProducer(QueuedJumpBuffer& jump_buffer,
                                          const int8_t* host_ptr,
                                          size_t num_bytes);
-  std::thread createHostToDeviceProducer(
-      QueuedJumpBuffer& jump_buffer,
-      size_t num_bytes,
-      const std::function<void(int8_t* host_ptr, size_t num_bytes, size_t offset)>&
-          producer);
   void runHostToDeviceProducer(
       QueuedJumpBuffer& jump_buffer,
       size_t num_bytes,

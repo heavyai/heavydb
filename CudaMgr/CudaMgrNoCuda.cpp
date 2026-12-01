@@ -15,6 +15,7 @@ size_t g_peer_copy_staging_buffer_size{256 * 1024 * 1024};
 size_t g_jump_buffer_size{0};
 size_t g_jump_buffer_parallel_copy_threads{4};
 size_t g_jump_buffer_slots_per_device{1};
+bool g_enable_numa_local_jump_buffers{false};
 bool g_enable_lazy_jump_buffer_allocation{false};
 bool g_enable_background_jump_buffer_allocation{false};
 size_t g_jump_buffer_min_h2d_transfer_threshold{0};
