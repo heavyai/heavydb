@@ -681,7 +681,7 @@ std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoFunct
       }
       arg_ti.set_subtype(kGEOGRAPHY);
       return arg0;
-    } else if (rex_function->getName() == "ST_Point"sv) {
+    } else if (func_resolve(rex_function->getName(), "ST_Point"sv, "ST_MakePoint"sv)) {
       CHECK_EQ(size_t(2), rex_function->size());
       arg_ti.set_type(kPOINT);
       arg_ti.set_subtype(kGEOMETRY);
@@ -719,7 +719,7 @@ std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoFunct
         }
         return {makeExpr<Analyzer::GeoOperator>(
             arg_ti,
-            rex_function->getName(),
+            std::string("ST_Point"),  // MakePoint aliases the same codegen name
             std::vector<std::shared_ptr<Analyzer::Expr>>{folded_coord1, folded_coord2})};
       }
       // Couldn't fold to geo literal, construct [and compress] on the fly
@@ -810,6 +810,87 @@ std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoFunct
       RexLiteral rex_literal{ss.str(), kTEXT, kNULLT, 0, 0, 0, 0};
       auto args = translateGeoLiteral(&rex_literal, arg_ti, false);
       CHECK(arg_ti.get_type() == kPOLYGON);
+      return args;
+    } else if (rex_function->getName() == "ST_MakeLine"sv) {
+      // ST_MakeLine(pt, pt) -> LINESTRING. Operands must be literal points in
+      // any supported form: ST_Point/ST_MakePoint calls with constant args,
+      // text literals carrying point WKT/WKB-hex/GeoJSON, or ST_GeomFrom*
+      // wrappers around such literals. Column-driven point expressions would
+      // need a linestring constructor codegen that does not exist.
+      CHECK_EQ(size_t(2), rex_function->size());
+      auto point_xy = [this](const RexScalar* rex)
+          -> std::optional<std::pair<double, double>> {
+        auto from_text = [](const std::string& s)
+            -> std::optional<std::pair<double, double>> {
+          SQLTypeInfo tti(kGEOMETRY, kGEOMETRY, true);
+          std::vector<double> coords;
+          std::vector<double> bounds;
+          std::vector<int> ring_sizes;
+          std::vector<int> poly_rings;
+          if (!Geospatial::GeoTypesFactory::getGeoColumns(
+                  s, tti, coords, bounds, ring_sizes, poly_rings, false)) {
+            return std::nullopt;
+          }
+          if (tti.get_type() != kPOINT || coords.size() < 2) {
+            return std::nullopt;
+          }
+          return std::make_pair(coords[0], coords[1]);
+        };
+        if (const auto lit = dynamic_cast<const RexLiteral*>(rex)) {
+          if (lit->getType() != kTEXT) {
+            return std::nullopt;
+          }
+          return from_text(lit->getVal<std::string>());
+        }
+        if (const auto fn = dynamic_cast<const RexFunctionOperator*>(rex)) {
+          if (func_resolve(fn->getName(), "ST_Point"sv, "ST_MakePoint"sv) &&
+              fn->size() == size_t(2)) {
+            double xy[2];
+            for (size_t i = 0; i < 2; ++i) {
+              auto coord = translateScalarRex(fn->getOperand(i));
+              auto cast_coord = coord->add_cast(SQLTypeInfo(kDOUBLE, false));
+              auto folded = fold_expr(cast_coord.get());
+              auto cc = std::dynamic_pointer_cast<Analyzer::Constant>(folded);
+              if (!cc || cc->get_type_info().get_type() != kDOUBLE) {
+                return std::nullopt;
+              }
+              xy[i] = cc->get_constval().doubleval;
+            }
+            return std::make_pair(xy[0], xy[1]);
+          }
+          if (func_resolve(fn->getName(),
+                           "ST_GeomFromText"sv,
+                           "ST_GeogFromText"sv,
+                           "ST_GeomFromWKB"sv,
+                           "ST_GeomFromGeoJSON"sv) &&
+              fn->size() >= size_t(1)) {
+            const auto lit = dynamic_cast<const RexLiteral*>(fn->getOperand(0));
+            if (!lit || lit->getType() != kTEXT) {
+              return std::nullopt;
+            }
+            return from_text(lit->getVal<std::string>());
+          }
+        }
+        return std::nullopt;
+      };
+      auto p1 = point_xy(rex_function->getOperand(0));
+      auto p2 = point_xy(rex_function->getOperand(1));
+      if (!p1 || !p2) {
+        throw QueryNotSupported(
+            rex_function->getName() + ": operands must be literal points");
+      }
+      arg_ti.set_type(kLINESTRING);
+      arg_ti.set_subtype(kGEOMETRY);
+      arg_ti.set_input_srid(0);
+      arg_ti.set_output_srid(0);
+      arg_ti.set_compression(kENCODING_NONE);
+      std::ostringstream ss;
+      ss << std::setprecision(std::numeric_limits<double>::digits10 + 1) << std::fixed;
+      ss << "LINESTRING(" << p1->first << " " << p1->second << "," << p2->first << " "
+         << p2->second << ")";
+      RexLiteral rex_literal{ss.str(), kTEXT, kNULLT, 0, 0, 0, 0};
+      auto args = translateGeoLiteral(&rex_literal, arg_ti, false);
+      CHECK(arg_ti.get_type() == kLINESTRING);
       return args;
     } else if (func_resolve(rex_function->getName(),
                             "H3_CellToBoundary_POLYGON"sv,
