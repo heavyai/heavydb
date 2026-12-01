@@ -374,6 +374,51 @@ TEST_F(StringDictionaryTest, LazyHashRecoveryDefersLookupIndex) {
   EXPECT_GT(lazy_union_dictionary->computeCacheSize(), lazy_union_cache_size);
 }
 
+TEST_F(StringDictionaryTest, AppendAcrossEagerAndLazyReopens) {
+  ScopeGuard restore = [old = g_enable_lazy_string_dictionary_hash_recovery] {
+    g_enable_lazy_string_dictionary_hash_recovery = old;
+  };
+  const auto path = std::string(BASE_PATH1) + "_reopen_append";
+  std::filesystem::remove_all(path);
+  std::filesystem::create_directories(path);
+  ScopeGuard cleanup = [&] { std::filesystem::remove_all(path); };
+  const DictRef key(-1, 107);
+  std::vector<std::string> expected;
+  for (int id = 0; id < 4101; ++id) {
+    expected.emplace_back(std::string(id % 43, 'p') + std::to_string(id));
+  }
+  {
+    StringDictionary dict(key, path, false, false, g_cache_string_hash);
+    std::vector<int32_t> ids(expected.size());
+    dict.getOrAddBulk(expected, ids.data());
+    ASSERT_TRUE(dict.checkpoint());
+  }
+
+  for (bool lazy : {false, true, false}) {
+    SCOPED_TRACE(testing::Message() << "lazy=" << lazy << " count=" << expected.size());
+    g_enable_lazy_string_dictionary_hash_recovery = lazy;
+    StringDictionary dict(key, path, false, true, g_cache_string_hash);
+    ASSERT_EQ(expected.size(), dict.storageEntryCount());
+    const auto cache_before_lookup = dict.computeCacheSize();
+    ASSERT_EQ(0, dict.getIdOfString(std::string_view(expected.front())));
+    if (lazy) {
+      EXPECT_GT(dict.computeCacheSize(), cache_before_lookup);
+    } else {
+      EXPECT_EQ(dict.computeCacheSize(), cache_before_lookup);
+    }
+    const auto next_id = static_cast<int32_t>(expected.size());
+    expected.push_back("appended-" + std::to_string(next_id));
+    ASSERT_EQ(next_id, dict.getOrAdd(expected.back()));
+    ASSERT_EQ(next_id, dict.getOrAdd(expected.back()));
+    ASSERT_EQ(expected.size(), dict.storageEntryCount());
+    for (int32_t id = 0; id <= next_id; ++id) {
+      ASSERT_EQ(expected[id], dict.getString(id)) << id;
+      ASSERT_EQ(id, dict.getIdOfString(std::string_view(expected[id]))) << id;
+    }
+    ASSERT_TRUE(dict.checkpoint());
+  }
+}
+
 TEST_F(StringDictionaryProxyTest, LazySelfStringOpUnionPreservesCanonicalPersistedIds) {
   ScopeGuard restore_translation = [old = g_enable_fast_string_op_translation] {
     g_enable_fast_string_op_translation = old;
