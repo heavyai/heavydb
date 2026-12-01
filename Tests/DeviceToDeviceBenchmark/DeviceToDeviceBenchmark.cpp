@@ -39,18 +39,25 @@ class GlobalBenchmarkEnvironment {
   GlobalBenchmarkEnvironment()
       : min_transfer_buffer_size_{getParam("MIN_TRANSFER_BUFFER_SIZE_MB", 64) * kOneMb}
       , max_transfer_buffer_size_{getParam("MAX_TRANSFER_BUFFER_SIZE_MB", 1024) * kOneMb}
-      , transfer_buffer_size_multiplier_{getParam("TRANSFER_BUFFER_SIZE_MULTIPLIER", 2)}
-      , host_buffer_(max_transfer_buffer_size_) {
-    std::iota(host_buffer_.begin(), host_buffer_.end(), 1);
+      , transfer_buffer_size_multiplier_{getParam("TRANSFER_BUFFER_SIZE_MULTIPLIER", 2)} {
+    const auto status = cuInit(0);
+    if (status != CUDA_ERROR_NO_DEVICE) {
+      checkCuda(status, "initializing CUDA");
+      checkCuda(cuDeviceGetCount(&device_count_), "counting CUDA devices");
+    }
+    benchmark::AddCustomContext("device_count", std::to_string(device_count_));
+    if (device_count_ < 2) {
+      return;
+    }
 
+    CHECK_GT(min_transfer_buffer_size_, int64_t(0));
+    CHECK_GE(max_transfer_buffer_size_, min_transfer_buffer_size_);
+    CHECK_GT(transfer_buffer_size_multiplier_, int64_t(1));
+    host_buffer_.resize(max_transfer_buffer_size_);
+    std::iota(host_buffer_.begin(), host_buffer_.end(), 1u);
     cuda_mgr_ = std::make_unique<CudaMgr_Namespace::CudaMgr>(0);
-    device_count_ = cuda_mgr_->getDeviceCount();
 
     std::stringstream ss;
-    ss << device_count_;
-    benchmark::AddCustomContext("device_count", ss.str());
-    ss.str("");
-
     ss << cuda_mgr_->getDeviceArch();
     benchmark::AddCustomContext("gpu_arch", ss.str());
 
@@ -62,10 +69,6 @@ class GlobalBenchmarkEnvironment {
       ss << cuda_mgr_->getGranularity(0);
       benchmark::AddCustomContext("gpu0_alloc_granularity", ss.str());
     }
-
-    CHECK_GT(min_transfer_buffer_size_, int64_t(0));
-    CHECK_GE(max_transfer_buffer_size_, min_transfer_buffer_size_);
-    CHECK_GT(transfer_buffer_size_multiplier_, int64_t(1));
   }
 
   int32_t device_count_{0};
@@ -83,6 +86,10 @@ class DeviceToDeviceBenchmark : public benchmark::Fixture {
   void SetUp(benchmark::State& state) override {
     benchmark::Fixture::SetUp(state);
 
+    if (g_benchmark_env.device_count_ < 2) {
+      state.SkipWithMessage("device-to-device benchmark requires at least two GPUs");
+      return;
+    }
     num_transfer_bytes_ = state.range(0);
     src_device_id_ = state.range(1);
     dest_device_id_ = state.range(2);
@@ -90,11 +97,6 @@ class DeviceToDeviceBenchmark : public benchmark::Fixture {
     state.counters["transfer_buffer_size"] = num_transfer_bytes_;
     state.counters["src_device"] = src_device_id_;
     state.counters["dest_device"] = dest_device_id_;
-
-    if (g_benchmark_env.device_count_ < 2) {
-      state.SkipWithError("device-to-device benchmark requires at least two GPUs");
-      return;
-    }
 
     cuda_mgr_ = g_benchmark_env.cuda_mgr_.get();
     if (!cuda_mgr_->canAccessPeer(dest_device_id_, src_device_id_)) {
@@ -198,6 +200,10 @@ class PeerStagingBenchmark : public benchmark::Fixture {
   void SetUp(benchmark::State& state) override {
     benchmark::Fixture::SetUp(state);
 
+    if (g_benchmark_env.device_count_ < 2) {
+      state.SkipWithMessage("peer staging benchmark requires at least two GPUs");
+      return;
+    }
     num_transfer_bytes_ = state.range(0);
     src_device_id_ = state.range(1);
     dest_device_id_ = state.range(2);
@@ -205,11 +211,6 @@ class PeerStagingBenchmark : public benchmark::Fixture {
     state.counters["transfer_buffer_size"] = num_transfer_bytes_;
     state.counters["src_device"] = src_device_id_;
     state.counters["dest_device"] = dest_device_id_;
-
-    if (g_benchmark_env.device_count_ < 2) {
-      state.SkipWithError("peer staging benchmark requires at least two GPUs");
-      return;
-    }
 
     cuda_mgr_ = g_benchmark_env.cuda_mgr_.get();
     if (!cuda_mgr_->canAccessPeer(dest_device_id_, src_device_id_)) {
