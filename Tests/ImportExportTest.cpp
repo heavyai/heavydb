@@ -3425,36 +3425,48 @@ TEST_F(ImportTest, OneParquetFileWithUniqueRowGroups) {
       "Parquet file: ../../Tests/Import/datafiles/unique_rowgroups.parquet.");
 }
 
-TEST_F(ImportTest, ExplicitThreadsPopulateParquetFragmentsConcurrently) {
+TEST_F(ImportTest, ExplicitThreadsImportAllParquetFragments) {
   const auto saved_legacy_parquet_import = g_enable_legacy_parquet_import;
   const auto saved_proxy_fragment_size =
       import_export::ForeignDataImporter::proxy_foreign_table_fragment_size_;
   const auto saved_max_fragments_buffered = g_max_import_num_fragment_buffered;
   g_enable_legacy_parquet_import = false;
   import_export::ForeignDataImporter::proxy_foreign_table_fragment_size_ = 1;
-  g_max_import_num_fragment_buffered = 4;
+  const auto old_schedule = g_enable_parquet_import_scheduling;
   ScopeGuard restore_import_settings = [&] {
+    g_enable_parquet_import_scheduling = old_schedule;
     g_enable_legacy_parquet_import = saved_legacy_parquet_import;
     import_export::ForeignDataImporter::proxy_foreign_table_fragment_size_ =
         saved_proxy_fragment_size;
     g_max_import_num_fragment_buffered = saved_max_fragments_buffered;
   };
 
-  sql("DROP TABLE IF EXISTS concurrent_parquet_fragments;");
-  sql("CREATE TABLE concurrent_parquet_fragments "
-      "(a BIGINT, b BIGINT, c TEXT ENCODING NONE, d DOUBLE);");
-  sql("COPY concurrent_parquet_fragments FROM "
-      "'../../Tests/Import/datafiles/unique_rowgroups.parquet' "
-      "WITH (source_type='parquet_file', threads=8);");
+  for (bool schedule : {false, true}) {
+    g_enable_parquet_import_scheduling = schedule;
+    for (const auto& [buffers, explicit_threads] :
+         {std::pair{2u, true}, std::pair{4u, true}, std::pair{4u, false}}) {
+      SCOPED_TRACE(testing::Message() << "schedule=" << schedule << " buffers=" << buffers
+                                      << " explicit_threads=" << explicit_threads);
+      g_max_import_num_fragment_buffered = buffers;
+      sql("DROP TABLE IF EXISTS concurrent_parquet_fragments;");
+      sql("CREATE TABLE concurrent_parquet_fragments "
+          "(a BIGINT, b BIGINT, c TEXT ENCODING NONE, d DOUBLE);");
+      sql("COPY concurrent_parquet_fragments FROM "
+          "'../../Tests/Import/datafiles/unique_rowgroups.parquet' "
+          "WITH (source_type='parquet_file'" +
+          std::string(explicit_threads ? ", threads=8);" : ");"));
 
-  sqlAndCompareResult("SELECT a, b, c, d FROM concurrent_parquet_fragments ORDER BY a;",
-                      {{1L, 3L, "6", 7.1},
-                       {2L, 4L, "7", 0.000591},
-                       {3L, 5L, "8", 1.1},
-                       {4L, 6L, "9", 0.022123},
-                       {5L, 7L, "10", -1.0},
-                       {6L, 8L, "1", -100.0}});
-  sql("DROP TABLE concurrent_parquet_fragments;");
+      sqlAndCompareResult(
+          "SELECT a, b, c, d FROM concurrent_parquet_fragments ORDER BY rowid;",
+          {{1L, 3L, "6", 7.1},
+           {2L, 4L, "7", 0.000591},
+           {3L, 5L, "8", 1.1},
+           {4L, 6L, "9", 0.022123},
+           {5L, 7L, "10", -1.0},
+           {6L, 8L, "1", -100.0}});
+      sql("DROP TABLE concurrent_parquet_fragments;");
+    }
+  }
 }
 
 TEST_F(ImportTest, LegacyParquetReadsAllRowGroupsOnce) {

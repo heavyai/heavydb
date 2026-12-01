@@ -10,6 +10,8 @@
 #include "CopyParams.h"
 #include "ParserNode.h"
 
+extern bool g_enable_parquet_import_scheduling;
+
 namespace import_export {
 
 class ForeignDataImporter : public AbstractImporter {

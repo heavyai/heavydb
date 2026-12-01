@@ -38,6 +38,7 @@ extern bool g_enable_fsi_odbc_import;
 extern bool g_enable_fsi_regex_import;
 
 size_t g_max_import_fragment_byte_size = 200 * 1024UL * 1024UL;
+bool g_enable_parquet_import_scheduling{false};
 size_t g_max_import_num_fragment_buffered = 2;
 size_t g_import_heuristic_varlen_column_byte_size = 256;
 
@@ -899,7 +900,8 @@ ImportStatus ForeignDataImporter::importGeneralNoFinalize(
   size_t num_fragment_loaders = 1;
   size_t num_insert_threads = 1;
 #ifdef ENABLE_IMPORT_PARQUET
-  if (copy_params.source_type == SourceType::kParquetFile && copy_params.threads > 0 &&
+  if (g_enable_parquet_import_scheduling &&
+      copy_params.source_type == SourceType::kParquetFile && copy_params.threads > 0 &&
       max_fragment_id != std::numeric_limits<int32_t>::max()) {
     const auto logical_columns =
         catalog.getAllColumnMetadataForTable(table_->tableId, false, false, false);
