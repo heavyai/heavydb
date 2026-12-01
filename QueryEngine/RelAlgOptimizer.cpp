@@ -149,38 +149,39 @@ bool has_same_structural_signature(const RelAlgNode* lhs, const RelAlgNode* rhs)
              rhs->toString(RelRexToStringConfig::defaults());
 }
 
-using ReachableNodesByHash = std::unordered_map<size_t, std::vector<const RelAlgNode*>>;
-
 class RebindUnreachableRexInputSourcesVisitor : public RelAlgDagNode::Visitor {
  public:
   RebindUnreachableRexInputSourcesVisitor(
-      const std::unordered_set<const RelAlgNode*>& structurally_reachable_nodes,
-      const std::unordered_set<const RelAlgNode*>& nodes_owned_by_dag,
-      const ReachableNodesByHash& reachable_nodes_by_hash,
-      const std::vector<const RelAlgNode*>& materializable_reachable_nodes)
-      : structurally_reachable_nodes_(structurally_reachable_nodes)
-      , nodes_owned_by_dag_(nodes_owned_by_dag)
-      , reachable_nodes_by_hash_(reachable_nodes_by_hash)
-      , materializable_reachable_nodes_(materializable_reachable_nodes) {}
+      const RelAlgNode* consumer,
+      const std::unordered_set<const RelAlgNode*>& reachable,
+      const std::unordered_set<const RelAlgNode*>& owned)
+      : consumer_(consumer), reachable_(reachable), owned_(owned) {}
 
-  bool visit(RexInput const* rex_input, std::string) override {
-    const auto source = rex_input->getSourceNode();
-    if (!source || structurally_reachable_nodes_.count(source)) {
+  bool visit(RexInput const* ref, std::string) override {
+    const auto source = ref->getSourceNode();
+    if (!owned_.count(source) || reachable_.count(source)) {
       return false;
     }
-
-    // Avoid touching pointers that are not owned by this DAG.  Those are outside the
-    // scope of dead-node cleanup and may already have a different lifetime contract.
-    if (!nodes_owned_by_dag_.count(source)) {
-      return false;
+    const RelAlgNode* replacement{nullptr};
+    for (size_t i = 0; i < consumer_->inputCount(); ++i) {
+      const auto input = consumer_->getInput(i);
+      // Equal schemas and plan text do not distinguish aliases of the same table.
+      if (!is_materializable_rex_input_source(input) ||
+          source->getInputs() != input->getInputs() ||
+          !has_same_structural_signature(source, input)) {
+        continue;
+      }
+      if (replacement) {
+        return false;
+      }
+      replacement = input;
     }
-
-    const auto replacement = findUniqueStructuralReplacement(source);
-    if (!replacement || rex_input->getIndex() >= replacement->size()) {
-      return false;
+    if (replacement && ref->getIndex() < replacement->size()) {
+      VLOG(1) << "Rebinding column " << ref->getIndex() << " of node "
+              << consumer_->getId() << " from " << source->getId() << " to "
+              << replacement->getId();
+      ref->setSourceNode(replacement);
     }
-
-    rex_input->setSourceNode(replacement);
     return false;
   }
 
@@ -190,28 +191,9 @@ class RebindUnreachableRexInputSourcesVisitor : public RelAlgDagNode::Visitor {
   }
 
  private:
-  const RelAlgNode* findUniqueStructuralReplacement(const RelAlgNode* source) const {
-    const RelAlgNode* replacement{nullptr};
-    const auto hash_it = reachable_nodes_by_hash_.find(source->toHash());
-    const auto& candidates = hash_it == reachable_nodes_by_hash_.end()
-                                 ? materializable_reachable_nodes_
-                                 : hash_it->second;
-    for (const auto candidate : candidates) {
-      if (!has_same_structural_signature(source, candidate)) {
-        continue;
-      }
-      if (replacement) {
-        return nullptr;
-      }
-      replacement = candidate;
-    }
-    return replacement;
-  }
-
-  const std::unordered_set<const RelAlgNode*>& structurally_reachable_nodes_;
-  const std::unordered_set<const RelAlgNode*>& nodes_owned_by_dag_;
-  const ReachableNodesByHash& reachable_nodes_by_hash_;
-  const std::vector<const RelAlgNode*>& materializable_reachable_nodes_;
+  const RelAlgNode* consumer_;
+  const std::unordered_set<const RelAlgNode*>& reachable_;
+  const std::unordered_set<const RelAlgNode*>& owned_;
 };
 
 std::unordered_set<const RelAlgNode*> rebind_rex_input_sources_before_cleanup(
@@ -248,20 +230,9 @@ std::unordered_set<const RelAlgNode*> rebind_rex_input_sources_before_cleanup(
     }
   }
 
-  ReachableNodesByHash reachable_nodes_by_hash;
-  std::vector<const RelAlgNode*> materializable_reachable_nodes;
   for (const auto node : structurally_reachable_nodes) {
-    if (is_materializable_rex_input_source(node)) {
-      reachable_nodes_by_hash[node->toHash()].push_back(node);
-      materializable_reachable_nodes.push_back(node);
-    }
-  }
-
-  RebindUnreachableRexInputSourcesVisitor rebind_visitor(structurally_reachable_nodes,
-                                                         nodes_owned_by_dag,
-                                                         reachable_nodes_by_hash,
-                                                         materializable_reachable_nodes);
-  for (const auto node : structurally_reachable_nodes) {
+    RebindUnreachableRexInputSourcesVisitor rebind_visitor(
+        node, structurally_reachable_nodes, nodes_owned_by_dag);
     node->acceptChildren(rebind_visitor);
   }
 
@@ -2181,6 +2152,11 @@ void propagate_input_renumbering(
 }
 
 }  // namespace
+
+void rebind_dangling_rex_inputs_to_reachable_nodes(
+    const std::vector<std::shared_ptr<RelAlgNode>>& nodes) {
+  rebind_rex_input_sources_before_cleanup(nodes);
+}
 
 void eliminate_lossless_fk_joins(std::vector<std::shared_ptr<RelAlgNode>>& nodes) {
   if (nodes.empty()) {

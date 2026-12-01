@@ -267,6 +267,31 @@ TEST_F(JoinNormalizationTest, CleanupHashesOnlyForDetachedColumnSources) {
   }
 }
 
+TEST_F(JoinNormalizationTest, DetachedColumnCannotBindToASiblingBranch) {
+  auto& catalog = getCatalog();
+  const std::vector<std::string> fields{"id"};
+  auto scan = std::make_shared<RelScan>(
+      catalog.getMetadataForTable("join_norm_dim", false), fields, catalog);
+  auto make_project = [&] {
+    std::vector<std::unique_ptr<const RexScalar>> exprs;
+    exprs.emplace_back(std::make_unique<RexInput>(scan.get(), 0));
+    return std::make_shared<RelProject>(exprs, fields, scan);
+  };
+  auto detached = make_project();
+  auto sibling = make_project();
+  auto ref = std::make_unique<RexInput>(detached.get(), 0);
+  const auto* column = ref.get();
+  std::vector<std::unique_ptr<const RexScalar>> exprs;
+  exprs.emplace_back(std::move(ref));
+  auto consumer = std::make_shared<RelProject>(exprs, fields, scan);
+  std::unique_ptr<const RexScalar> yes =
+      std::make_unique<RexLiteral>(true, kBOOLEAN, kBOOLEAN, 0, 0, 0, 0);
+  auto join = std::make_shared<RelJoin>(consumer, sibling, yes, JoinType::INNER);
+  rebind_dangling_rex_inputs_to_reachable_nodes(
+      {scan, detached, consumer, sibling, join});
+  EXPECT_EQ(detached.get(), column->getSourceNode());
+}
+
 TEST_F(JoinNormalizationTest, EmptyProjectionKeepsOnlyRightCardinalityInput) {
   auto& catalog = getCatalog();
   const std::vector<std::string> fields{"id", "z"};

@@ -20,6 +20,8 @@ extern bool g_trust_unenforced_table_constraints;
 std::unordered_map<const RelAlgNode*, std::unordered_set<const RelAlgNode*>> build_du_web(
     const std::vector<std::shared_ptr<RelAlgNode>>& nodes) noexcept;
 void eliminate_identical_copy(std::vector<std::shared_ptr<RelAlgNode>>& nodes) noexcept;
+void rebind_dangling_rex_inputs_to_reachable_nodes(
+    const std::vector<std::shared_ptr<RelAlgNode>>& nodes);
 void eliminate_lossless_fk_joins(std::vector<std::shared_ptr<RelAlgNode>>& nodes);
 void eliminate_dead_columns(std::vector<std::shared_ptr<RelAlgNode>>& nodes) noexcept;
 void eliminate_dead_subqueries(std::vector<std::shared_ptr<RexSubQuery>>& subqueries,
