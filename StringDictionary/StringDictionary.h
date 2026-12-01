@@ -314,10 +314,8 @@ class StringDictionary {
     bool canary;
   };
 
-  void processDictionaryFutures(
-      std::vector<std::future<std::vector<std::pair<string_dict_hash_t, unsigned int>>>>&
-          dictionary_futures);
-  void recoverHashTableFromStorageUnlocked();
+  enum class RecoveryMode { RecoverDictionary, RebuildHashOnly };
+  void recoverHashTableFromStorageUnlocked(size_t scan_count, RecoveryMode mode);
   void ensureHashTableRecovered() const;
   bool isHashTableRecovered() const noexcept;
   size_t lookupStringsByScanWithoutHash(

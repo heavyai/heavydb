@@ -305,17 +305,16 @@ StringDictionary::StringDictionary(const shared::StringDictKey& dict_key,
       if (bytes % sizeof(StringIdxEntry) != 0) {
         LOG(WARNING) << "Offsets " << offsets_path_ << " file is truncated";
       }
-      str_count_ =
+      const auto scan_count =
           storage_is_empty ? 0 : getNumStringsFromStorage(bytes / sizeof(StringIdxEntry));
-      if (str_count_ > 0) {
+      if (g_enable_lazy_string_dictionary_hash_recovery && scan_count > 0) {
+        str_count_ = scan_count;
         const auto& final_entry = offset_map_[str_count_ - 1];
         payload_file_off_ = final_entry.off + final_entry.size;
-      }
-      if (g_enable_lazy_string_dictionary_hash_recovery && str_count_ > 0) {
         hash_table_recovered_.store(false, std::memory_order_relaxed);
         return;
       }
-      recoverHashTableFromStorageUnlocked();
+      recoverHashTableFromStorageUnlocked(scan_count, RecoveryMode::RecoverDictionary);
       VLOG(1) << "Opened string dictionary " << folder << " # Strings: " << str_count_
               << " Hash table size: " << string_id_string_dict_hash_table_.size()
               << " Fill rate: "
@@ -337,28 +336,11 @@ void StringDictionary::eachStringSerially(int64_t const generation,
   }
 }
 
-void StringDictionary::processDictionaryFutures(
-    std::vector<std::future<std::vector<std::pair<string_dict_hash_t, unsigned int>>>>&
-        dictionary_futures) {
-  for (auto& dictionary_future : dictionary_futures) {
-    dictionary_future.wait();
-    const auto hashVec = dictionary_future.get();
-    for (const auto& hash : hashVec) {
-      const uint32_t bucket =
-          computeUniqueBucketWithHash(hash.first, string_id_string_dict_hash_table_);
-      string_id_string_dict_hash_table_[bucket] = static_cast<int32_t>(hash.second);
-      if (materialize_hashes_) {
-        hash_cache_[hash.second] = hash.first;
-      }
-    }
-  }
-  dictionary_futures.clear();
-}
-
-void StringDictionary::recoverHashTableFromStorageUnlocked() {
+void StringDictionary::recoverHashTableFromStorageUnlocked(const size_t scan_count,
+                                                           const RecoveryMode mode) {
   collisions_ = 0;
   const uint64_t max_entries = std::max(
-      round_up_p2(str_count_ * 2 + 1),
+      round_up_p2(scan_count * 2 + 1),
       round_up_p2(std::max(string_id_string_dict_hash_table_.size(), size_t(1))));
   std::vector<int32_t> new_str_ids(max_entries, INVALID_STR_ID);
   string_id_string_dict_hash_table_.swap(new_str_ids);
@@ -366,39 +348,62 @@ void StringDictionary::recoverHashTableFromStorageUnlocked() {
     std::vector<string_dict_hash_t> new_hash_cache(max_entries / 2);
     hash_cache_.swap(new_hash_cache);
   }
-  if (str_count_ == 0) {
+  if (scan_count == 0) {
     hash_table_recovered_.store(true, std::memory_order_release);
     return;
   }
 
   const auto thread_count = std::max(1u, std::thread::hardware_concurrency());
   const uint32_t items_per_thread = std::max<uint32_t>(
-      2000, std::min<uint32_t>(200000, (str_count_ / thread_count) + 1));
-  std::vector<std::future<std::vector<std::pair<string_dict_hash_t, unsigned int>>>>
-      dictionary_futures;
+      2000, std::min<uint32_t>(200000, (scan_count / thread_count) + 1));
+  struct RecoveredBatch {
+    uint32_t first_id;
+    std::vector<std::pair<string_dict_hash_t, uint32_t>> hashes_and_lengths;
+  };
+  std::vector<std::future<RecoveredBatch>> dictionary_futures;
+  auto install_batches = [&] {
+    for (auto& future : dictionary_futures) {
+      auto batch = future.get();
+      for (const auto& [hash, length] : batch.hashes_and_lengths) {
+        const auto bucket =
+            computeUniqueBucketWithHash(hash, string_id_string_dict_hash_table_);
+        const auto id =
+            mode == RecoveryMode::RecoverDictionary ? str_count_++ : batch.first_id++;
+        string_id_string_dict_hash_table_[bucket] = static_cast<int32_t>(id);
+        if (materialize_hashes_) {
+          hash_cache_[id] = hash;
+        }
+        if (mode == RecoveryMode::RecoverDictionary) {
+          payload_file_off_ += length;
+        }
+      }
+    }
+    dictionary_futures.clear();
+  };
   uint32_t thread_inits{0};
-  for (uint32_t string_id = 0; string_id < str_count_; string_id += items_per_thread) {
+  for (uint32_t string_id = 0; string_id < scan_count; string_id += items_per_thread) {
     dictionary_futures.emplace_back(
-        std::async(std::launch::async, [string_id, items_per_thread, this] {
-          std::vector<std::pair<string_dict_hash_t, unsigned int>> hash_vec;
+        std::async(std::launch::async, [string_id, scan_count, items_per_thread, this] {
+          RecoveredBatch batch{string_id, {}};
           for (uint32_t curr_id = string_id;
-               curr_id < string_id + items_per_thread && curr_id < str_count_;
+               curr_id < string_id + items_per_thread && curr_id < scan_count;
                ++curr_id) {
             const auto recovered = getStringFromStorage(curr_id);
             if (recovered.canary) {
               break;
             }
             const std::string_view string_view(recovered.c_str_ptr, recovered.size);
-            hash_vec.emplace_back(hash_string(string_view), curr_id);
+            batch.hashes_and_lengths.emplace_back(hash_string(string_view),
+                                                  recovered.size);
           }
-          return hash_vec;
+          return batch;
         }));
     if (++thread_inits % thread_count == 0) {
-      processDictionaryFutures(dictionary_futures);
+      install_batches();
     }
   }
   if (!dictionary_futures.empty()) {
-    processDictionaryFutures(dictionary_futures);
+    install_batches();
   }
   hash_table_recovered_.store(true, std::memory_order_release);
 }
@@ -410,7 +415,8 @@ void StringDictionary::ensureHashTableRecovered() const {
   auto mutable_this = const_cast<StringDictionary*>(this);
   std::lock_guard<std::shared_mutex> write_lock(mutable_this->rw_mutex_);
   if (!mutable_this->hash_table_recovered_.load(std::memory_order_relaxed)) {
-    mutable_this->recoverHashTableFromStorageUnlocked();
+    mutable_this->recoverHashTableFromStorageUnlocked(str_count_,
+                                                      RecoveryMode::RebuildHashOnly);
   }
 }
 
