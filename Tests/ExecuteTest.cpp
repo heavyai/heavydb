@@ -12646,6 +12646,176 @@ TEST_F(Select, ExistenceCountPreservesDuplicatesNullsAndEmptyInputs) {
   }
 }
 
+TEST_F(Select, BitmapJoinsMatchSqliteForNullsDuplicatesAndRanges) {
+  SKIP_WITH_TEMP_TABLES();
+  BitmapHashJoinTestMode bitmap_mode;
+  RankedBitmapHashJoinTestMode ranked_bitmap_mode;
+
+  const std::vector<std::string> tables{
+      "bitmap_probe", "bitmap_build", "bitmap_empty", "bitmap_nulls", "bitmap_sparse"};
+  for (const auto& table : tables) {
+    run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
+    g_sqlite_comparator.query("DROP TABLE IF EXISTS " + table + ";");
+  }
+  ScopeGuard drop_tables = [&] {
+    if (!g_keep_test_data) {
+      for (const auto& table : tables) {
+        run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
+        g_sqlite_comparator.query("DROP TABLE IF EXISTS " + table + ";");
+      }
+    }
+  };
+  const auto create_table = [](const std::string& table,
+                               const std::string& columns,
+                               const std::string& heavy_options) {
+    run_ddl_statement("CREATE TABLE " + table + " (" + columns + ")" + heavy_options +
+                      ";");
+    g_sqlite_comparator.query("CREATE TABLE " + table + " (" + columns + ");");
+  };
+  create_table("bitmap_probe",
+               "id INT, k INT, k8 SMALLINT, kb BIGINT",
+               " WITH (FRAGMENT_SIZE=200)");
+  create_table("bitmap_build", "k INT, k8 SMALLINT, kb BIGINT, v INT", "");
+  create_table("bitmap_empty", "k INT", "");
+  create_table("bitmap_nulls", "k INT", "");
+  create_table("bitmap_sparse", "k BIGINT", "");
+
+  const auto insert_rows = [](const std::string& table,
+                              const std::vector<std::string>& rows) {
+    for (size_t begin = 0; begin < rows.size(); begin += 100) {
+      std::string values;
+      for (size_t i = begin; i < std::min(rows.size(), begin + 100); ++i) {
+        values += (values.empty() ? "" : ",") + rows[i];
+      }
+      const std::string insert_query{"INSERT INTO " + table + " VALUES " + values + ";"};
+      run_multiple_agg(insert_query, ExecutorDeviceType::CPU);
+      g_sqlite_comparator.query(insert_query);
+    }
+  };
+  const auto value_or_null = [](const bool is_null, const int64_t value) {
+    return is_null ? std::string("NULL") : std::to_string(value);
+  };
+  std::vector<std::string> probe_rows;
+  for (int64_t i = 1; i <= 600; ++i) {
+    probe_rows.push_back("(" + std::to_string(i) + "," +
+                         value_or_null(i % 13 == 0, (i * 37) % 1700 - 400) + "," +
+                         value_or_null(i % 17 == 0, (i * 7) % 201 - 100) + "," +
+                         value_or_null(i % 19 == 0, (i * 104729) % 3000) + ")");
+  }
+  insert_rows("bitmap_probe", probe_rows);
+  std::vector<std::string> build_rows;
+  for (int64_t i = 1; i <= 150; ++i) {
+    build_rows.push_back("(" + value_or_null(i % 29 == 0, (i * 53) % 1500 - 300) + "," +
+                         value_or_null(i % 31 == 0, (i * 11) % 161 - 80) + "," +
+                         value_or_null(i % 37 == 0, (i * 7919) % 3000) + "," +
+                         std::to_string(i) + ")");
+  }
+  // Both build rows match probe id 1, but carry different payloads.
+  build_rows.emplace_back("(-363,-93,2729,151)");
+  build_rows.emplace_back("(-363,-93,2729,152)");
+  insert_rows("bitmap_build", build_rows);
+  insert_rows("bitmap_nulls", {"(NULL)", "(NULL)"});
+  insert_rows("bitmap_sparse", {"(1)", "(2)", "(9000000000)", "(-9000000000)"});
+
+  const std::string membership_query =
+      "SELECT COUNT(*) FROM bitmap_probe WHERE k IN (SELECT k FROM bitmap_build);";
+  const std::string payload_query =
+      "SELECT b.v FROM bitmap_probe p JOIN bitmap_build b ON p.k = b.k "
+      "WHERE p.id = 1 ORDER BY b.v;";
+  const std::vector<std::string> queries{
+      membership_query,
+      payload_query,
+      "SELECT COUNT(*) FROM bitmap_probe WHERE k NOT IN (SELECT k FROM bitmap_build);",
+      "SELECT COUNT(*) FROM bitmap_probe WHERE EXISTS (SELECT 1 FROM bitmap_build b "
+      "WHERE b.k = bitmap_probe.k);",
+      "SELECT COUNT(*) FROM bitmap_probe WHERE NOT EXISTS (SELECT 1 FROM bitmap_build "
+      "b WHERE b.k = bitmap_probe.k);",
+      "SELECT COUNT(*) FROM bitmap_probe WHERE EXISTS (SELECT 1 FROM bitmap_build b "
+      "WHERE b.k = bitmap_probe.k AND b.v < 60);",
+      "SELECT COUNT(*) FROM bitmap_probe WHERE NOT EXISTS (SELECT 1 FROM bitmap_build "
+      "b WHERE b.k = bitmap_probe.k AND b.v < 60);",
+      "SELECT COUNT(*) FROM bitmap_probe WHERE EXISTS (SELECT 1 FROM bitmap_build b "
+      "WHERE b.k8 = bitmap_probe.k8);",
+      "SELECT COUNT(*) FROM bitmap_probe WHERE NOT EXISTS (SELECT 1 FROM bitmap_build "
+      "b WHERE b.kb = bitmap_probe.kb);",
+      "SELECT COUNT(*) FROM bitmap_probe WHERE EXISTS (SELECT 1 FROM bitmap_build b "
+      "WHERE b.k = bitmap_probe.k8);",
+      "SELECT COUNT(*) FROM bitmap_probe WHERE k IN (SELECT k FROM bitmap_empty);",
+      "SELECT COUNT(*) FROM bitmap_probe WHERE NOT EXISTS (SELECT 1 FROM bitmap_empty "
+      "e WHERE e.k = bitmap_probe.k);",
+      "SELECT COUNT(*) FROM bitmap_probe WHERE NOT EXISTS (SELECT 1 FROM bitmap_nulls "
+      "n WHERE n.k = bitmap_probe.k);",
+      "SELECT COUNT(*) FROM bitmap_probe WHERE EXISTS (SELECT 1 FROM bitmap_sparse s "
+      "WHERE s.k = bitmap_probe.kb);",
+      "SELECT COUNT(*) FROM bitmap_probe WHERE NOT EXISTS (SELECT 1 FROM "
+      "bitmap_sparse s WHERE s.k = bitmap_probe.kb);",
+      "SELECT id FROM bitmap_probe WHERE NOT EXISTS (SELECT 1 FROM bitmap_build b "
+      "WHERE b.k = bitmap_probe.k) AND id < 120 ORDER BY id;",
+      "SELECT COUNT(*), SUM(b.v) FROM bitmap_probe p JOIN bitmap_build b ON p.k = b.k;",
+      "SELECT COUNT(*) FROM bitmap_probe p JOIN bitmap_build b ON p.kb = b.kb;",
+      "SELECT p.k8, COUNT(*) FROM bitmap_probe p JOIN bitmap_build b ON p.k8 = b.k8 "
+      "GROUP BY p.k8 ORDER BY p.k8;",
+      "SELECT COUNT(*) FROM bitmap_probe p JOIN bitmap_build b ON p.k = b.k AND b.v > "
+      "90;",
+      "SELECT p.id, b.v FROM bitmap_probe p JOIN bitmap_build b ON p.k = b.k WHERE "
+      "p.id < 80 ORDER BY p.id, b.v;",
+      "SELECT COUNT(*) FROM bitmap_probe p LEFT JOIN bitmap_build b ON p.k = b.k;",
+      "SELECT COUNT(*) FROM bitmap_probe p JOIN bitmap_nulls n ON p.k = n.k;"};
+  for (const bool bitmaps : {false, true}) {
+    ExperimentalConstraintTrustTestMode default_planner(false, false);
+    g_enable_bitmap_hashjoin = bitmaps;
+    g_enable_ranked_bitmap_hashjoin = bitmaps;
+    for (const auto& query : queries) {
+      for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+        SKIP_NO_GPU();
+        SCOPED_TRACE(::testing::Message()
+                     << query << " device=" << dt << " bitmaps=" << bitmaps);
+        c(query, dt);
+      }
+    }
+  }
+#ifdef HAVE_CUDA
+  if (QR::get()->gpusPresent() && g_enable_data_recycler && g_use_hashtable_cache) {
+    ScopeGuard restore = [retry = g_allow_cpu_retry,
+                          step_retry = g_allow_query_step_cpu_retry,
+                          reuse_result = g_use_query_resultset_cache] {
+      g_allow_cpu_retry = retry;
+      g_allow_query_step_cpu_retry = step_retry;
+      g_use_query_resultset_cache = reuse_result;
+    };
+    g_allow_cpu_retry = g_allow_query_step_cpu_retry = g_use_query_resultset_cache =
+        false;
+    const auto gpu_entries = [](const auto* cache, const CacheItemType type) {
+      size_t count = 0;
+      for (int id = 1; id <= DataRecyclerUtil::MAX_GPU_CACHE_DEVICE_COUNT; ++id) {
+        count += cache->getCurrentNumCachedItems(type, id);
+      }
+      return count;
+    };
+    // The ranked layout must retrieve both payloads for a duplicate build key.
+    // The plain layout needs only membership in the rewritten SEMI join.
+    for (const bool semi_join : {false, true}) {
+      ExperimentalConstraintTrustTestMode planner(semi_join, false);
+      for (const bool enable_layout : {false, true}) {
+        SCOPED_TRACE(::testing::Message()
+                     << "semi_join=" << semi_join << " enable_layout=" << enable_layout);
+        g_enable_bitmap_hashjoin = semi_join && enable_layout;
+        g_enable_ranked_bitmap_hashjoin = !semi_join && enable_layout;
+        BitmapJoinHashTable::invalidateCache();
+        RankedBitmapJoinHashTable::invalidateCache();
+        c(semi_join ? membership_query : payload_query, ExecutorDeviceType::GPU);
+        EXPECT_EQ(g_enable_bitmap_hashjoin,
+                  gpu_entries(BitmapJoinHashTable::getHashTableCache(),
+                              CacheItemType::BITMAP_HT) > 0);
+        EXPECT_EQ(g_enable_ranked_bitmap_hashjoin,
+                  gpu_entries(RankedBitmapJoinHashTable::getHashTableCache(),
+                              CacheItemType::RANKED_BITMAP_HT) > 0);
+      }
+    }
+  }
+#endif
+}
+
 TEST_F(Select, CorrelatedExistsPreservesEmptyInputs) {
   SKIP_WITH_TEMP_TABLES();
 
