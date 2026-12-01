@@ -1599,8 +1599,7 @@ const RelAlgNode* get_body_for_device_selection_metadata(const RelAlgNode* body)
   }
   if (const auto aggregate = dynamic_cast<const RelAggregate*>(body)) {
     const auto input_project = dynamic_cast<const RelProject*>(aggregate->getInput(0));
-    if (g_enable_result_reduction_pipeline &&
-        can_fuse_aggregate_input_project(aggregate, input_project)) {
+    if (can_fuse_aggregate_input_project(aggregate, input_project)) {
       return input_project;
     }
   }
@@ -2380,8 +2379,7 @@ void RelAlgExecutor::executeRelAlgStep(const RaExecutionSequence& seq,
                                     ? dynamic_cast<const RelAggregate*>(
                                           seq.getDescriptor(next_step_idx)->getBody())
                                     : nullptr;
-    if (g_enable_result_reduction_pipeline &&
-        can_fuse_aggregate_input_project(next_aggregate, project_body)) {
+    if (can_fuse_aggregate_input_project(next_aggregate, project_body)) {
       createProjectWorkUnit(project_body, SortInfo(), eo_copied);
       return;
     }
@@ -7685,10 +7683,11 @@ std::vector<std::shared_ptr<Analyzer::Expr>> synthesize_inputs(
 
 bool can_fuse_aggregate_input_project(const RelAggregate* aggregate,
                                       const RelProject* project) {
-  if (!aggregate || !project || aggregate->inputCount() != size_t(1) ||
-      project->inputCount() != size_t(1) || aggregate->getInput(0) != project ||
-      !project->isSimple() || project->hasWindowFunctionExpr() ||
-      project->isUpdateViaSelect() || project->isDeleteViaSelect()) {
+  if (!g_enable_result_reduction_pipeline || !aggregate || !project ||
+      aggregate->inputCount() != size_t(1) || project->inputCount() != size_t(1) ||
+      aggregate->getInput(0) != project || !project->isSimple() ||
+      project->hasWindowFunctionExpr() || project->isUpdateViaSelect() ||
+      project->isDeleteViaSelect()) {
     return false;
   }
 
