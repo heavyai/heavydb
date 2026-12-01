@@ -5778,7 +5778,8 @@ ResultSetPtr Executor::executeWorkUnit(size_t& max_groups_buffer_entry_guess,
     return result;
   } catch (const CompilationRetryNewScanLimit& e) {
     auto retry_max_groups_buffer_entry_guess = max_groups_buffer_entry_guess;
-    if (e.new_scan_limit_ && retry_max_groups_buffer_entry_guess &&
+    if (g_enable_result_reduction_pipeline && e.new_scan_limit_ &&
+        retry_max_groups_buffer_entry_guess &&
         e.new_scan_limit_ < retry_max_groups_buffer_entry_guess) {
       retry_max_groups_buffer_entry_guess = e.new_scan_limit_;
     }
@@ -5936,7 +5937,8 @@ ResultSetPtr Executor::executeWorkUnitImpl(
 
     const auto device_type = query_comp_desc_owned->getDeviceType();
     bool uses_lazy_fetch = false;
-    if (plan_state_ && plan_state_->allow_lazy_fetch_) {
+    if (g_enable_result_reduction_pipeline && plan_state_ &&
+        plan_state_->allow_lazy_fetch_) {
       for (const auto& col :
            getColLazyFetchInfo(ra_exe_unit.target_exprs,
                                may_use_storage_local_lazy_fetch_rowid(ra_exe_unit))) {
@@ -5949,8 +5951,9 @@ ResultSetPtr Executor::executeWorkUnitImpl(
     const bool uses_multifrag_gpu_kernel = device_type == ExecutorDeviceType::GPU &&
                                            eo.allow_multifrag &&
                                            (!uses_lazy_fetch || is_agg);
-    const bool can_use_per_device_cardinality =
-        device_type != ExecutorDeviceType::GPU || uses_multifrag_gpu_kernel;
+    const bool can_use_per_device_cardinality = !g_enable_result_reduction_pipeline ||
+                                                device_type != ExecutorDeviceType::GPU ||
+                                                uses_multifrag_gpu_kernel;
     if (can_use_per_device_cardinality &&
         query_mem_desc_owned->canUsePerDeviceCardinality(ra_exe_unit)) {
       auto const max_rows_per_device =

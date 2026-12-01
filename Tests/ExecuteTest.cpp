@@ -9354,6 +9354,67 @@ TEST_F(Select, PerDeviceCardinalityShardedTable) {
   run_ddl_statement("DROP TABLE IF EXISTS pdc_test;");
 }
 
+TEST_F(Select, FilteredProjectionSizingPreservesRowsAcrossDispatches) {
+  run_ddl_statement("DROP TABLE IF EXISTS pdc_payload;");
+  run_ddl_statement("DROP TABLE IF EXISTS pdc_keys;");
+  run_ddl_statement("CREATE TABLE pdc_payload (id INT, k INT) WITH (FRAGMENT_SIZE=4);");
+  ScopeGuard drop_payload = [] { run_ddl_statement("DROP TABLE pdc_payload;"); };
+  run_ddl_statement("CREATE TABLE pdc_keys (k INT, v INT);");
+  ScopeGuard drop_keys = [] { run_ddl_statement("DROP TABLE pdc_keys;"); };
+  run_multiple_agg(
+      "INSERT INTO pdc_payload VALUES "
+      "(1,1),(2,1),(3,1),(4,1),(5,2),(6,3),(7,3),(8,3);",
+      ExecutorDeviceType::CPU);
+  run_multiple_agg("INSERT INTO pdc_keys VALUES (1,1),(1,2),(1,3),(2,4);",
+                   ExecutorDeviceType::CPU);
+  ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline,
+                        whole = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry] {
+    g_enable_result_reduction_pipeline = pipeline;
+    g_allow_cpu_retry = whole;
+    g_allow_query_step_cpu_retry = step;
+  };
+  g_allow_cpu_retry = false;
+  g_allow_query_step_cpu_retry = false;
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    for (bool pipeline : {false, true}) {
+      g_enable_result_reduction_pipeline = pipeline;
+      const auto check = [&](const std::string& sql,
+                             std::vector<int64_t> expected,
+                             bool multifrag,
+                             bool ordered) {
+        SCOPED_TRACE(::testing::Message() << sql << " device=" << dt << " pipeline="
+                                          << pipeline << " multifrag=" << multifrag);
+        auto eo = QR::defaultExecutionOptionsForRunSQL();
+        eo.allow_multifrag = multifrag;
+        const auto result = QR::get()->runSQL(sql, CompilationOptions::defaults(dt), eo);
+        std::vector<int64_t> actual;
+        for (size_t i = 0; i < result->rowCount(); ++i) {
+          const auto row = result->getNextRow(true, true);
+          ASSERT_EQ(size_t(1), row.size());
+          actual.push_back(v<int64_t>(row.front()));
+        }
+        if (!ordered) {
+          std::sort(actual.begin(), actual.end());
+        }
+        EXPECT_EQ(expected, actual);
+      };
+      check("SELECT id FROM pdc_payload WHERE k<=2;", {1, 2, 3, 4, 5}, false, false);
+      check("SELECT id FROM pdc_payload WHERE k<=2 ORDER BY id DESC;",
+            {5, 4, 3, 2, 1},
+            true,
+            true);
+      check(
+          "SELECT p.id*10+b.v FROM pdc_payload p JOIN pdc_keys b ON p.k=b.k "
+          "WHERE p.k<=2;",
+          {11, 12, 13, 21, 22, 23, 31, 32, 33, 41, 42, 43, 54},
+          true,
+          false);
+    }
+  }
+}
+
 TEST_F(Select, FilteredCountallWithLimit) {
   ScopeGuard reset = [old_val = g_preflight_count_query_threshold] {
     g_preflight_count_query_threshold = old_val;
