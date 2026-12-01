@@ -236,6 +236,7 @@ bool SortedStringPermutation::operator()(const int32_t lhs, const int32_t rhs) c
   return sort_descending != lhs_lt_rhs;
 }
 
+bool g_enable_stringdict_mremap_growth{false};
 bool g_enable_stringdict_parallel{false};
 bool g_enable_stringdict_parallel_sort{false};
 bool g_enable_fast_string_op_translation{false};
@@ -2101,21 +2102,24 @@ void StringDictionary::checkAndConditionallyIncreasePayloadCapacity(
     if (!isTemp_) {
       CHECK_GE(payload_fd_, 0);
 #ifdef __linux__
-      const auto old_payload_file_size = payload_file_size_;
-      addPayloadCapacity(min_capacity_needed);
-      CHECK(payload_file_off_ + write_length <= payload_file_size_);
-      payload_map_ = reinterpret_cast<char*>(heavyai::checked_mremap(
-          payload_map_, old_payload_file_size, payload_file_size_));
-      total_mmap_size += payload_file_size_ - old_payload_file_size;
-#else
-      heavyai::checked_munmap(payload_map_, payload_file_size_);
-      total_mmap_size -= payload_file_size_;
-      addPayloadCapacity(min_capacity_needed);
-      CHECK(payload_file_off_ + write_length <= payload_file_size_);
-      payload_map_ =
-          reinterpret_cast<char*>(heavyai::checked_mmap(payload_fd_, payload_file_size_));
-      total_mmap_size += payload_file_size_;
+      if (g_enable_stringdict_mremap_growth) {
+        const auto old_payload_file_size = payload_file_size_;
+        addPayloadCapacity(min_capacity_needed);
+        CHECK(payload_file_off_ + write_length <= payload_file_size_);
+        payload_map_ = reinterpret_cast<char*>(heavyai::checked_mremap(
+            payload_map_, old_payload_file_size, payload_file_size_));
+        total_mmap_size += payload_file_size_ - old_payload_file_size;
+      } else
 #endif
+      {
+        heavyai::checked_munmap(payload_map_, payload_file_size_);
+        total_mmap_size -= payload_file_size_;
+        addPayloadCapacity(min_capacity_needed);
+        CHECK(payload_file_off_ + write_length <= payload_file_size_);
+        payload_map_ = reinterpret_cast<char*>(
+            heavyai::checked_mmap(payload_fd_, payload_file_size_));
+        total_mmap_size += payload_file_size_;
+      }
     } else {
       addPayloadCapacity(min_capacity_needed);
       CHECK(payload_file_off_ + write_length <= payload_file_size_);
@@ -2132,21 +2136,24 @@ void StringDictionary::checkAndConditionallyIncreaseOffsetCapacity(
     if (!isTemp_) {
       CHECK_GE(offset_fd_, 0);
 #ifdef __linux__
-      const auto old_offset_file_size = offset_file_size_;
-      addOffsetCapacity(min_capacity_needed);
-      CHECK(offset_file_off + write_length <= offset_file_size_);
-      offset_map_ = reinterpret_cast<StringIdxEntry*>(
-          heavyai::checked_mremap(offset_map_, old_offset_file_size, offset_file_size_));
-      total_mmap_size += offset_file_size_ - old_offset_file_size;
-#else
-      heavyai::checked_munmap(offset_map_, offset_file_size_);
-      total_mmap_size -= offset_file_size_;
-      addOffsetCapacity(min_capacity_needed);
-      CHECK(offset_file_off + write_length <= offset_file_size_);
-      offset_map_ = reinterpret_cast<StringIdxEntry*>(
-          heavyai::checked_mmap(offset_fd_, offset_file_size_));
-      total_mmap_size += offset_file_size_;
+      if (g_enable_stringdict_mremap_growth) {
+        const auto old_offset_file_size = offset_file_size_;
+        addOffsetCapacity(min_capacity_needed);
+        CHECK(offset_file_off + write_length <= offset_file_size_);
+        offset_map_ = reinterpret_cast<StringIdxEntry*>(heavyai::checked_mremap(
+            offset_map_, old_offset_file_size, offset_file_size_));
+        total_mmap_size += offset_file_size_ - old_offset_file_size;
+      } else
 #endif
+      {
+        heavyai::checked_munmap(offset_map_, offset_file_size_);
+        total_mmap_size -= offset_file_size_;
+        addOffsetCapacity(min_capacity_needed);
+        CHECK(offset_file_off + write_length <= offset_file_size_);
+        offset_map_ = reinterpret_cast<StringIdxEntry*>(
+            heavyai::checked_mmap(offset_fd_, offset_file_size_));
+        total_mmap_size += offset_file_size_;
+      }
     } else {
       addOffsetCapacity(min_capacity_needed);
       CHECK(offset_file_off + write_length <= offset_file_size_);

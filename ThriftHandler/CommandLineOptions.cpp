@@ -879,6 +879,13 @@ void CommandLineOptions::fillOptions() {
           ->default_value(false)
           ->implicit_value(true),
       "Use deduplicated string-operation translation and tight output ID ranges.");
+#ifdef __linux__
+  desc.add_options()("enable-stringdict-mremap-growth",
+                     po::value<bool>(&g_enable_stringdict_mremap_growth)
+                         ->default_value(false)
+                         ->implicit_value(true),
+                     "Grow persistent string dictionary mappings with mremap.");
+#endif
   desc.add_options()(
       "stringdict-parallelizm",
       po::value<bool>(&g_enable_stringdict_parallel)

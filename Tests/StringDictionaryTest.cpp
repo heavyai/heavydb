@@ -275,36 +275,59 @@ TEST_F(StringDictionaryTest, RecoverAfterPersistentMappingGrowth) {
     strings.emplace_back("mapping-growth-value-" + std::to_string(string_id));
   }
 
-  const auto initial_mmap_size = StringDictionary::getTotalMmapSize();
-  const DictRef dict_ref(-1, 106);
-  {
-    StringDictionary dictionary(
-        dict_ref, dictionary_path, false, false, g_cache_string_hash);
-    std::vector<int32_t> string_ids(string_count);
-    for (size_t batch_begin = 0; batch_begin < strings.size();
-         batch_begin += batch_size) {
-      const auto batch_end = std::min(batch_begin + batch_size, strings.size());
-      std::vector<std::string> batch_strings(strings.begin() + batch_begin,
-                                             strings.begin() + batch_end);
-      dictionary.getOrAddBulk(batch_strings, string_ids.data() + batch_begin);
+  ScopeGuard restore = [old = g_enable_stringdict_mremap_growth] {
+    g_enable_stringdict_mremap_growth = old;
+  };
+#ifdef __linux__
+  const auto growth_modes = {false, true};
+#else
+  const auto growth_modes = {false};
+#endif
+  for (bool use_mremap : growth_modes) {
+    SCOPED_TRACE(use_mremap);
+    g_enable_stringdict_mremap_growth = use_mremap;
+    const auto initial_mmap_size = StringDictionary::getTotalMmapSize();
+    const DictRef dict_ref(-1, 106);
+    {
+      StringDictionary dictionary(
+          dict_ref, dictionary_path, false, false, g_cache_string_hash);
+      const auto payload = std::filesystem::path(dictionary_path) / "DictPayload";
+      const auto offsets = std::filesystem::path(dictionary_path) / "DictOffsets";
+      const auto initial_payload = std::filesystem::file_size(payload);
+      const auto initial_offsets = std::filesystem::file_size(offsets);
+      std::vector<int32_t> string_ids(string_count);
+      for (size_t batch_begin = 0; batch_begin < strings.size();
+           batch_begin += batch_size) {
+        const auto batch_end = std::min(batch_begin + batch_size, strings.size());
+        std::vector<std::string> batch_strings(strings.begin() + batch_begin,
+                                               strings.begin() + batch_end);
+        dictionary.getOrAddBulk(batch_strings, string_ids.data() + batch_begin);
+      }
+      EXPECT_EQ(0, string_ids.front());
+      EXPECT_EQ(static_cast<int32_t>(string_count - 1), string_ids.back());
+      EXPECT_EQ(strings.back(), dictionary.getString(string_ids.back()));
+      ASSERT_TRUE(dictionary.checkpoint());
+      EXPECT_GT(std::filesystem::file_size(payload), initial_payload);
+      EXPECT_GT(std::filesystem::file_size(offsets), initial_offsets);
+      EXPECT_EQ(initial_mmap_size + std::filesystem::file_size(payload) +
+                    std::filesystem::file_size(offsets),
+                StringDictionary::getTotalMmapSize());
     }
-    EXPECT_EQ(0, string_ids.front());
-    EXPECT_EQ(static_cast<int32_t>(string_count - 1), string_ids.back());
-    EXPECT_EQ(strings.back(), dictionary.getString(string_ids.back()));
-    ASSERT_TRUE(dictionary.checkpoint());
-    EXPECT_GT(StringDictionary::getTotalMmapSize(), initial_mmap_size);
-  }
-  EXPECT_EQ(initial_mmap_size, StringDictionary::getTotalMmapSize());
+    EXPECT_EQ(initial_mmap_size, StringDictionary::getTotalMmapSize());
 
-  {
-    StringDictionary recovered_dictionary(
-        dict_ref, dictionary_path, false, true, g_cache_string_hash);
-    EXPECT_EQ(string_count, recovered_dictionary.storageEntryCount());
-    EXPECT_EQ(strings.front(), recovered_dictionary.getString(0));
-    EXPECT_EQ(strings.back(),
-              recovered_dictionary.getString(static_cast<int32_t>(string_count - 1)));
+    {
+      StringDictionary recovered_dictionary(
+          dict_ref, dictionary_path, false, true, g_cache_string_hash);
+      EXPECT_EQ(string_count, recovered_dictionary.storageEntryCount());
+      EXPECT_EQ(static_cast<int32_t>(string_count),
+                recovered_dictionary.getOrAdd("tail"));
+      EXPECT_EQ("tail", recovered_dictionary.getString(string_count));
+      EXPECT_EQ(strings.front(), recovered_dictionary.getString(0));
+      EXPECT_EQ(strings.back(),
+                recovered_dictionary.getString(static_cast<int32_t>(string_count - 1)));
+    }
+    EXPECT_EQ(initial_mmap_size, StringDictionary::getTotalMmapSize());
   }
-  EXPECT_EQ(initial_mmap_size, StringDictionary::getTotalMmapSize());
 }
 
 TEST_F(StringDictionaryTest, LazyHashRecoveryDefersLookupIndex) {

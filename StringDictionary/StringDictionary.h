@@ -25,6 +25,7 @@
 #include "Shared/DbObjectKeys.h"
 #include "Shared/heavyai_fs.h"
 
+extern bool g_enable_stringdict_mremap_growth;
 extern bool g_enable_stringdict_parallel;
 extern bool g_enable_stringdict_parallel_sort;
 extern bool g_enable_fast_string_op_translation;
