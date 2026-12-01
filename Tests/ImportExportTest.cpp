@@ -3383,6 +3383,25 @@ TEST_F(ImportTest, One_parquet_file_with_geo_multilinestring) {
   EXPECT_NO_THROW(
       sqlAndCompareResult("SELECT COUNT(*) FROM parquet_multilinestring;", {{2L}}));
 }
+TEST_F(ImportTest, ParquetImportRequiresFragmentBuffer) {
+  const auto saved_buffers = g_max_import_num_fragment_buffered;
+  const auto saved_legacy = g_enable_legacy_parquet_import;
+  ScopeGuard restore = [&] {
+    g_max_import_num_fragment_buffered = saved_buffers;
+    g_enable_legacy_parquet_import = saved_legacy;
+  };
+  g_enable_legacy_parquet_import = false;
+  g_max_import_num_fragment_buffered = 0;
+  sql("DROP TABLE IF EXISTS zero_buffers;");
+  sql("CREATE TABLE zero_buffers (a BIGINT, b BIGINT, c TEXT ENCODING NONE, d DOUBLE);");
+  queryAndAssertException(
+      "COPY zero_buffers FROM '../../Tests/Import/datafiles/unique_rowgroups.parquet' "
+      "WITH (source_type='parquet_file', threads=8);",
+      "Import requires at least one fragment buffer");
+  sqlAndCompareResult("SELECT COUNT(*) FROM zero_buffers;", {{0L}});
+  sql("DROP TABLE zero_buffers;");
+}
+
 TEST_F(ImportTest, OneParquetFileWithUniqueRowGroups) {
   executeLambdaAndAssertException(
       [&]() {
