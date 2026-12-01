@@ -2307,6 +2307,100 @@ TEST_F(FileMgrTest, native_storage_gdeflate_sidecar_checkpoint_reopens) {
 #endif
 
 #ifdef HAVE_NVCOMP_BITCOMP
+TEST_F(FileMgrTest, bitcomp_frame_must_match_its_checkpoint) {
+  int col = 90;
+  for (const auto* codec : {"bitcomp-default", "bitcomp-sparse"}) {
+    SCOPED_TRACE(codec);
+    NativeStorageCompressionGuard compression{true, codec, 1024};
+    const ChunkKey key{db_id, tb_id, col++, 0};
+    TestHelpers::TestBuffer first{std::vector<int32_t>(512, 41)};
+    TestHelpers::TestBuffer second{std::vector<int32_t>(512, 42)};
+    auto* fm = getFileMgr();
+    auto* a = fm->putBuffer(key, &first);
+    auto* b = fm->putBuffer({db_id, tb_id, col++, 0}, &second);
+    fm->checkpoint();
+    ASSERT_TRUE(a->isBitcompStorageCompressed());
+    ASSERT_TRUE(b->isBitcompStorageCompressed());
+    const auto sizes = a->storageCompressedFrameSizes();
+    ASSERT_EQ(sizes.size(), size_t{2});
+    ASSERT_EQ(sizes, b->storageCompressedFrameSizes());
+    // Substitute one complete, valid frame. Its decoded value differs, not its size.
+    std::vector<int8_t> encoded(b->storageCompressedSize());
+    b->readCompressedPayloadWithReaderThreads(encoded.data(), 1);
+    const auto spans = a->getCompressedReadSpans();
+    ASSERT_EQ(spans.size(), size_t{1});
+    ASSERT_EQ(spans[0].height, size_t{1});
+    ASSERT_EQ(spans[0].width_bytes, encoded.size());
+    ASSERT_EQ(spans[0].file_info->write(
+                  spans[0].file_offset + sizes[0], sizes[1], encoded.data() + sizes[0]),
+              sizes[1]);
+    ASSERT_EQ(spans[0].file_info->syncToDisk(), 0);
+    global_file_mgr_->closeFileMgr(db_id, tb_id);
+    fn::g_enable_native_storage_compression = false;
+    a = getFileMgr()->getBuffer(key);
+    int32_t value{0};
+    auto* bytes = reinterpret_cast<int8_t*>(&value);
+    a->read(bytes, sizeof(value));
+    EXPECT_EQ(value, 41);
+    try {
+      a->read(bytes, sizeof(value), 1024);
+      ADD_FAILURE() << "Returned " << value << " from the substituted frame";
+    } catch (const std::runtime_error& e) {
+      EXPECT_NE(std::string(e.what()).find("frame checksum mismatch"), std::string::npos);
+    }
+    run_and_catch([&] { a->readCompressedPayloadWithReaderThreads(encoded.data(), 1); },
+                  "frame checksum mismatch");
+  }
+}
+
+TEST_F(FileMgrTest, bitcomp_frame_without_checksum_is_not_decoded) {
+  NativeStorageCompressionGuard compression{true, "bitcomp-default", 1024};
+  FileBufferMetadataSidecarOnlyGuard sidecar{false};
+  const ChunkKey key{db_id, tb_id, 83, 0};
+  TestHelpers::TestBuffer src{std::vector<int32_t>(4096, 42)};
+  auto* fm = getFileMgr();
+  auto* buf = fm->putBuffer(key, &src);
+  fm->checkpoint();
+  ASSERT_TRUE(buf->isBitcompStorageCompressed());
+  ASSERT_GT(buf->numMetadataPages(), size_t{0});
+  // Write the old frame table (version 1, lengths only). Leave the payload intact.
+  const auto page = buf->getMetadataPage().current().page;
+  auto* info = fm->getFileInfoForFileId(page.fileId);
+  std::vector<int8_t> metadata(fm->getMetadataPageSize());
+  const size_t start = page.pageNum * metadata.size();
+  ASSERT_EQ(info->read(start, metadata.size(), metadata.data()), metadata.size());
+  constexpr uint32_t magic = 0x48435331;
+  const auto* marker = reinterpret_cast<const int8_t*>(&magic);
+  const auto it = std::search(metadata.begin() + buf->reservedHeaderSize(),
+                              metadata.end(),
+                              marker,
+                              marker + sizeof(magic));
+  ASSERT_NE(it, metadata.end());
+  size_t pos = it - metadata.begin() + sizeof(magic);
+  const uint32_t version = 1;
+  ASSERT_LE(pos + sizeof(version), metadata.size());
+  std::memcpy(metadata.data() + pos, &version, sizeof(version));
+  pos += 2 * sizeof(uint32_t) + 4 * sizeof(uint64_t);
+  for (uint64_t length : buf->storageCompressedFrameSizes()) {
+    ASSERT_LE(pos + sizeof(length), metadata.size());
+    std::memcpy(metadata.data() + pos, &length, sizeof(length));
+    pos += sizeof(length);
+  }
+  ASSERT_EQ(info->write(start, metadata.size(), metadata.data()), metadata.size());
+  ASSERT_EQ(info->syncToDisk(), 0);
+  fs::remove(fm->getFilePath(kFileBufferMetadataManifestFilename).string());
+  for (bool writes_enabled : {true, false}) {
+    global_file_mgr_->closeFileMgr(db_id, tb_id);
+    fn::g_enable_native_storage_compression = writes_enabled;
+    buf = getFileMgr()->getBuffer(key);
+    std::vector<int8_t> bytes(buf->size());
+    run_and_catch([&] { buf->read(bytes.data(), bytes.size()); },
+                  "no integrity checksum");
+    run_and_catch([&] { buf->readCompressedPayloadWithReaderThreads(bytes.data(), 1); },
+                  "no integrity checksum");
+  }
+}
+
 TEST_F(FileMgrTest, native_storage_adaptive_frame_growth_preserves_value_alignment) {
   setMaxRollbackEpochs(3);
   constexpr size_t requested_frame_size = 64;

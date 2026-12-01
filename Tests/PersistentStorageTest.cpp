@@ -8,6 +8,7 @@
 #include <thread>
 
 #include <boost/filesystem.hpp>
+#include "DataMgr/FileMgr/FileInfo.h"
 #include "DataMgr/PersistentStorageMgr/PersistentStorageMgr.h"
 #include "DataMgrTestHelpers.h"
 #include "Shared/scope.h"
@@ -233,7 +234,13 @@ TEST_P(GpuInputCpuBufferBypassTest, DisabledBypassStagesThroughCpuBufferPool) {
 TEST_P(GpuInputCpuBufferBypassTest, CompressedChunksMatchStoredValues) {
   g_enable_gpu_input_cpu_buffer_bypass = true;
   int32_t column_id = 0;
-  for (const auto& codec : {"lz4", "snappy"}) {
+  std::vector<std::string> codecs{"lz4", "snappy"};
+#ifdef HAVE_NVCOMP_BITCOMP
+  codecs.emplace_back("bitcomp-default");
+  codecs.emplace_back("bitcomp-sparse");
+#endif
+  for (const auto& codec : codecs) {
+    SCOPED_TRACE(codec);
     const ChunkKey key{7, 11, 13, column_id++};
     const auto expected_values = writeChunk(key, codec, 512 * 1024 + 17);
     auto* gpu_buffer = data_mgr_->getChunkBuffer(
@@ -241,6 +248,58 @@ TEST_P(GpuInputCpuBufferBypassTest, CompressedChunksMatchStoredValues) {
     checkAndUnpin(gpu_buffer, expected_values);
   }
 }
+
+#ifdef HAVE_NVCOMP_BITCOMP
+TEST_P(GpuInputCpuBufferBypassTest, BitcompRejectsMismatchedFrameBeforeTransfer) {
+  g_enable_gpu_input_cpu_buffer_bypass = true;
+  g_enable_native_storage_compression = true;
+  g_native_storage_compression_codec = "bitcomp-default";
+  const ChunkKey a{7, 11, 70, 0}, b{7, 11, 71, 0};
+  const std::vector<int32_t> expected_a(2048, 41), expected_b(2048, 42);
+  const size_t nbytes = expected_a.size() * sizeof(int32_t);
+  TestBuffer src_a{expected_a}, src_b{expected_b};
+  auto* storage = data_mgr_->getPersistentStorageMgr();
+  auto* first = dynamic_cast<FileBuffer*>(storage->putBuffer(a, &src_a, nbytes));
+  auto* second = dynamic_cast<FileBuffer*>(storage->putBuffer(b, &src_b, nbytes));
+  ASSERT_TRUE(first && second);
+  ASSERT_TRUE(first->isBitcompStorageCompressed() &&
+              second->isBitcompStorageCompressed());
+  storage->checkpoint(a[CHUNK_KEY_DB_IDX], a[CHUNK_KEY_TABLE_IDX]);
+  ASSERT_EQ(first->storageCompressedFrameSizes().size(), size_t{1});
+  ASSERT_EQ(first->storageCompressedFrameSizes(), second->storageCompressedFrameSizes());
+  const auto spans = first->getCompressedReadSpans();
+  ASSERT_EQ(spans.size(), size_t{1});
+  ASSERT_EQ(spans.front().height, size_t{1});
+  const auto& span = spans.front();
+  ASSERT_EQ(span.width_bytes, first->storageCompressedSize());
+  std::vector<int8_t> original(span.width_bytes), replacement(span.width_bytes);
+  first->readCompressedPayloadWithReaderThreads(original.data(), 1);
+  second->readCompressedPayloadWithReaderThreads(replacement.data(), 1);
+  ASSERT_NE(original, replacement);
+  ASSERT_EQ(span.file_info->write(span.file_offset, span.width_bytes, replacement.data()),
+            span.width_bytes);
+  ASSERT_EQ(span.file_info->syncToDisk(), 0);
+  const std::vector<Data_Namespace::BufferFetchRequest> requests{{b, nbytes},
+                                                                 {a, nbytes}};
+  EXPECT_THROW(data_mgr_->getChunkBuffer(a, Data_Namespace::CPU_LEVEL, 0, nbytes),
+               FileBufferIntegrityError);
+  EXPECT_THROW(data_mgr_->getChunkBuffer(a, Data_Namespace::GPU_LEVEL, 0, nbytes),
+               FileBufferIntegrityError);
+  EXPECT_THROW(data_mgr_->getChunkBuffers(requests, Data_Namespace::GPU_LEVEL, 0),
+               FileBufferIntegrityError);
+  ASSERT_FALSE(data_mgr_->isBufferOnDevice(a, Data_Namespace::CPU_LEVEL, 0));
+  ASSERT_FALSE(data_mgr_->isBufferOnDevice(a, Data_Namespace::GPU_LEVEL, 0));
+  ASSERT_FALSE(data_mgr_->isBufferOnDevice(b, Data_Namespace::GPU_LEVEL, 0));
+  ASSERT_EQ(span.file_info->write(span.file_offset, span.width_bytes, original.data()),
+            span.width_bytes);
+  ASSERT_EQ(span.file_info->syncToDisk(), 0);
+  const auto buffers = data_mgr_->getChunkBuffers(requests, Data_Namespace::GPU_LEVEL, 0);
+  ASSERT_EQ(buffers.size(), size_t{2});
+  checkAndUnpin(buffers[0], expected_b);
+  checkAndUnpin(buffers[1], expected_a);
+  EXPECT_FALSE(data_mgr_->isBufferOnDevice(a, Data_Namespace::CPU_LEVEL, 0));
+}
+#endif
 
 TEST_P(GpuInputCpuBufferBypassTest, BatchedFetchMatchesStoredValuesForMixedCodecs) {
   const std::vector<std::pair<std::string, size_t>> chunk_specs{

@@ -14,6 +14,7 @@
 #include <limits>
 
 #include "DataMgr/BufferMgr/Buffer.h"
+#include "DataMgr/FileMgr/FileBuffer.h"
 #include "DataMgr/ForeignStorage/ForeignStorageException.h"
 #include "Logger/Logger.h"
 #include "Shared/measure.h"
@@ -831,6 +832,9 @@ AbstractBuffer* BufferMgr::getBuffer(const ChunkKey& key, const size_t num_bytes
               << num_bytes << ", chunk key: " << key_to_string(key);
       fetchFromParent(
           key, buffer, num_bytes);  // this should put buffer in a BufferSegment
+    } catch (const File_Namespace::FileBufferIntegrityError&) {
+      deleteBufferUnlocked(key);
+      throw;
     } catch (const foreign_storage::ForeignStorageException& error) {
       deleteBufferUnlocked(key);  // buffer failed to load, ensure it is cleaned up
       LOG(WARNING) << "Get chunk - Could not load chunk " << key_to_string(key)
@@ -956,6 +960,9 @@ void BufferMgr::fetchBuffer(const ChunkKey& key,
                  "to fetch: "
               << num_bytes << ", chunk key: " << key_to_string(key);
       fetchFromParent(key, buffer, num_bytes);
+    } catch (const File_Namespace::FileBufferIntegrityError&) {
+      deleteBufferUnlocked(key);
+      throw;
     } catch (const foreign_storage::ForeignStorageException& error) {
       deleteBufferUnlocked(key);  // buffer failed to load, ensure it is cleaned up
       LOG(WARNING) << "Could not fetch parent chunk " << key_to_string(key)
@@ -979,6 +986,9 @@ void BufferMgr::fetchBuffer(const ChunkKey& key,
                 << buffer_size << ", num bytes to fetch: " << num_bytes
                 << ", chunk key: " << key_to_string(key);
         fetchFromParent(key, buffer, num_bytes);
+      } catch (const File_Namespace::FileBufferIntegrityError&) {
+        buffer->unPin();
+        throw;
       } catch (const foreign_storage::ForeignStorageException& error) {
         buffer->unPin();
         LOG(WARNING) << "Could not fetch parent chunk " << key_to_string(key)

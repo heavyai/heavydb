@@ -664,6 +664,9 @@ list(APPEND SANITY_TESTS ParallelExecutorsResourceMgrTest)
 
 add_executable(PersistentStorageTest PersistentStorageTest.cpp)
 target_link_libraries(PersistentStorageTest gtest ${MAPD_LIBRARIES} ${CURL_LIBRARY})
+if(ENABLE_CUDA AND nvcomp_BITCOMP_FOUND)
+  target_compile_definitions(PersistentStorageTest PRIVATE HAVE_NVCOMP_BITCOMP)
+endif()
 add_test(PersistentStorageTest PersistentStorageTest ${TEST_ARGS})
 list(APPEND SANITY_TEST_PROGRAMS PersistentStorageTest)
 

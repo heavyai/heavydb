@@ -28,6 +28,11 @@ using namespace Data_Namespace;
 
 namespace File_Namespace {
 
+class FileBufferIntegrityError : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
+};
+
 extern bool g_enable_native_storage_compression;
 extern bool g_enable_file_buffer_metadata_sidecar_only;
 extern std::string g_native_storage_compression_codec;
@@ -310,6 +315,8 @@ class FileBuffer : public AbstractBuffer {
   size_t storageCompressionFrameSize_{0};
   size_t compressedSize_{0};
   std::vector<size_t> compressedFrameSizes_;
+  std::vector<uint32_t> bitcompFrameChecksums_;
+  void verifyBitcompFrame(size_t frame_idx, const int8_t* bytes) const;
   std::optional<NativeStorageCompressionConfig> pendingStorageCompressionConfig_;
   bool metadataSidecarOnly_{false};
 };

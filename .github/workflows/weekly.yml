@@ -160,7 +160,7 @@ jobs:
           source /usr/local/mapd-deps/mapd-deps.sh
           bin="$PWD/build/Tests"
           cd "$(mktemp -d)"
-          "$bin/FileMgrTest" --gtest_filter='*native_storage_gdeflate_sidecar_checkpoint_reopens:*native_storage_bitcomp_codecs_checkpoint_reopen:DiskLayouts/*' --gtest_output=xml:files.xml
+          "$bin/FileMgrTest" --gtest_filter='*native_storage_gdeflate_sidecar_checkpoint_reopens:*native_storage_bitcomp_codecs_checkpoint_reopen:*bitcomp_frame_*:DiskLayouts/*' --gtest_output=xml:files.xml
           "$bin/PersistentStorageTest" --gtest_filter='BypassModes/*' --gtest_output=xml:gpu.xml
           python3 - <<'PY'
           import xml.etree.ElementTree as ET

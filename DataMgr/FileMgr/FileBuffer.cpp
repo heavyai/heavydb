@@ -12,6 +12,7 @@
 #include "DataMgr/FileMgr/FileBuffer.h"
 #include <lz4.h>
 #include <snappy.h>
+#include <boost/crc.hpp>
 #ifdef HAVE_NVCOMP_GDEFLATE
 #include <nvcomp/native/gdeflate_cpu.h>
 #endif
@@ -163,12 +164,19 @@ void FileBuffer::reserve(const size_t numBytes) {
 namespace {
 constexpr uint32_t kNativeStorageCompressionMagic{0x48435331};  // "HCS1"
 constexpr uint32_t kNativeStorageCompressionVersion{1};
+constexpr uint32_t kChecksummedBitcompVersion{2};
 constexpr uint32_t kNativeStorageCompressionNone{0};
 constexpr uint32_t kNativeStorageCompressionLz4{1};
 constexpr uint32_t kNativeStorageCompressionSnappy{2};
 constexpr uint32_t kNativeStorageCompressionGdeflate{3};
 constexpr uint32_t kNativeStorageCompressionBitcompSparse{4};
 constexpr uint32_t kNativeStorageCompressionBitcompDefault{5};
+
+uint32_t frame_checksum(const int8_t* bytes, size_t size) {
+  boost::crc_32_type crc;
+  crc.process_bytes(bytes, size);
+  return crc.checksum();
+}
 constexpr size_t kNativeStorageCompressionSnappyMaxFrameSize{1ULL << 24};
 constexpr size_t kNativeStorageCompressionGdeflateMaxFrameSize{1ULL << 16};
 constexpr size_t kNativeStorageCompressionBitcompMaxFrameSize{1ULL << 24};
@@ -735,6 +743,7 @@ void FileBuffer::clearStorageCompressionMetadata() {
   storageCompressionFrameSize_ = 0;
   compressedSize_ = 0;
   compressedFrameSizes_.clear();
+  bitcompFrameChecksums_.clear();
 }
 
 size_t FileBuffer::getMinPageSize() {
@@ -1008,12 +1017,33 @@ void FileBuffer::readWithReaderThreads(int8_t* const dst,
   readPhysicalWithReaderThreads(dst, logical_num_bytes, offset, numReaderThreads);
 }
 
+void FileBuffer::verifyBitcompFrame(size_t frame_idx, const int8_t* bytes) const {
+  if (bitcompFrameChecksums_.empty()) {
+    throw FileBufferIntegrityError(
+        "Legacy Bitcomp frame has no integrity checksum for chunk " +
+        show_chunk(chunkKey_));
+  }
+  if (frame_checksum(bytes, compressedFrameSizes_.at(frame_idx)) !=
+      bitcompFrameChecksums_.at(frame_idx)) {
+    throw FileBufferIntegrityError("Bitcomp frame checksum mismatch for chunk " +
+                                   show_chunk(chunkKey_) + ", frame " +
+                                   std::to_string(frame_idx));
+  }
+}
+
 void FileBuffer::readCompressedPayloadWithReaderThreads(int8_t* const dst,
                                                         const size_t numReaderThreads) {
   CHECK(isStorageCompressed());
   CHECK_GT(compressedSize_, size_t(0));
   readPhysicalWithReaderThreads(
       dst, compressedSize_, 0, std::max<size_t>(numReaderThreads, size_t(1)));
+  if (isBitcompStorageCompressed()) {
+    size_t offset = 0;
+    for (size_t i = 0; i < compressedFrameSizes_.size(); ++i) {
+      verifyBitcompFrame(i, dst + offset);
+      offset += compressedFrameSizes_[i];
+    }
+  }
 }
 
 void FileBuffer::readPhysicalWithReaderThreads(int8_t* const dst,
@@ -1261,6 +1291,7 @@ void FileBuffer::readCompressedWithReaderThreads(int8_t* const dst,
                storageCompressionCodec_ == kNativeStorageCompressionBitcompDefault) {
 #ifdef HAVE_NVCOMP_BITCOMP
       const auto* const frame_input = compressed.data() + selected_compressed_offset;
+      verifyBitcompFrame(frame_idx, frame_input);
       if (reinterpret_cast<uintptr_t>(frame_input) % alignof(uint64_t) != 0) {
         throw compression_error("Native storage Bitcomp frame is misaligned");
       }
@@ -1502,7 +1533,10 @@ void FileBuffer::readMetadataPayload(FILE* f, const size_t payload_capacity) {
         read_pod(f, frame_uncompressed_size) && read_pod(f, frame_count))) {
     throw metadata_error("Truncated native storage compression metadata");
   }
-  if (compression_version != kNativeStorageCompressionVersion) {
+  const bool checksummed = compression_version == kChecksummedBitcompVersion &&
+                           (compression_codec == kNativeStorageCompressionBitcompSparse ||
+                            compression_codec == kNativeStorageCompressionBitcompDefault);
+  if (compression_version != kNativeStorageCompressionVersion && !checksummed) {
     throw metadata_error("Unsupported native storage compression metadata version " +
                          std::to_string(compression_version));
   }
@@ -1564,7 +1598,15 @@ void FileBuffer::readMetadataPayload(FILE* f, const size_t payload_capacity) {
   compressed_frame_sizes.reserve(disk_frame_sizes.size());
   uint64_t compressed_size_sum = 0;
   size_t logical_offset = 0;
-  for (const auto frame_size_on_disk : disk_frame_sizes) {
+  std::vector<uint32_t> checksums;
+  if (checksummed) {
+    checksums.reserve(disk_frame_sizes.size());
+  }
+  for (const auto entry : disk_frame_sizes) {
+    const auto frame_size_on_disk = checksummed ? static_cast<uint32_t>(entry) : entry;
+    if (checksummed) {
+      checksums.push_back(static_cast<uint32_t>(entry >> 32));
+    }
     if (frame_size_on_disk == 0 || compressed_size_sum > compressed_size ||
         frame_size_on_disk > compressed_size - compressed_size_sum) {
       throw metadata_error(
@@ -1627,6 +1669,7 @@ void FileBuffer::readMetadataPayload(FILE* f, const size_t payload_capacity) {
   compressedSize_ = static_cast<size_t>(compressed_size);
   storageCompressionFrameSize_ = frame_size;
   compressedFrameSizes_ = std::move(compressed_frame_sizes);
+  bitcompFrameChecksums_ = std::move(checksums);
 }
 
 void FileBuffer::writeMetadataBasePayload(FILE* f, const int32_t metadata_version) const {
@@ -1683,14 +1726,22 @@ void FileBuffer::writeMetadataPayload(FILE* f) const {
         << "Native storage compression metadata exceeds payload capacity";
 
     write_pod(f, kNativeStorageCompressionMagic);
-    write_pod(f, kNativeStorageCompressionVersion);
+    const bool checksummed = !bitcompFrameChecksums_.empty();
+    write_pod(
+        f, checksummed ? kChecksummedBitcompVersion : kNativeStorageCompressionVersion);
     write_pod(f, storageCompressionCodec_);
     write_pod(f, static_cast<uint64_t>(size_));
     write_pod(f, static_cast<uint64_t>(compressedSize_));
     write_pod(f, static_cast<uint64_t>(storageCompressionFrameSize_));
     write_pod(f, static_cast<uint64_t>(compressedFrameSizes_.size()));
-    for (const auto frame_size : compressedFrameSizes_) {
-      write_pod(f, static_cast<uint64_t>(frame_size));
+    // Bitcomp frames are bounded to 16 MiB of input. Use the same eight-byte
+    // table entry for the stored length and CRC so metadata page budgets don't change.
+    for (size_t i = 0; i < compressedFrameSizes_.size(); ++i) {
+      uint64_t entry = compressedFrameSizes_[i];
+      if (checksummed) {
+        entry |= static_cast<uint64_t>(bitcompFrameChecksums_.at(i)) << 32;
+      }
+      write_pod(f, entry);
     }
   }
   const auto payload_end = ftell(f);
@@ -2137,7 +2188,19 @@ bool FileBuffer::writeCompressedPayload(
     return false;
   }
 
+  std::vector<uint32_t> checksums;
+  if (codec == kNativeStorageCompressionBitcompSparse ||
+      codec == kNativeStorageCompressionBitcompDefault) {
+    checksums.reserve(frame_sizes.size());
+    size_t frame_offset = 0;
+    for (const auto bytes : frame_sizes) {
+      CHECK_LE(bytes, std::numeric_limits<uint32_t>::max());
+      checksums.push_back(frame_checksum(compressed.data() + frame_offset, bytes));
+      frame_offset += bytes;
+    }
+  }
   replacePhysicalPages(compressed.data(), compressed.size(), epoch);
+  bitcompFrameChecksums_ = std::move(checksums);
   size_ = numBytes;
   storageCompressionCodec_ = codec;
   storageCompressionFrameSize_ = frame_size;

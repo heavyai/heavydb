@@ -1030,35 +1030,36 @@ bool copy_compressed_file_buffer_to_gpu_with_nvcomp(
   }
 
   bool copied_compressed_payload = false;
-  const auto spans = source_file_buffer->getCompressedReadSpans();
   size_t copied_bytes = 0;
   const std::string compressed_copy_label =
       std::string("GpuInputCompressed") +
       (use_snappy ? "Snappy" : (use_bitcomp ? "Bitcomp" : "Gdeflate"));
-  const auto pinned_copy_label = compressed_copy_label + "Pinned";
-  copied_compressed_payload =
-      copy_read_spans_to_gpu_with_pinned_producer(spans,
-                                                  compressed_device,
-                                                  compressed_size,
-                                                  device_id,
-                                                  cuda_mgr,
-                                                  transfer_stream,
-                                                  pinned_copy_label.c_str(),
-                                                  copied_bytes);
-  if (copied_compressed_payload) {
-    CHECK_EQ(copied_bytes, compressed_size);
-  }
-
-  if (!copied_compressed_payload && use_mmap_gpu_input_bypass()) {
-    copied_bytes = 0;
-    const auto mmap_copy_label = compressed_copy_label + "Mmap";
-    copied_compressed_payload = copy_read_spans_to_gpu_with_mmap(spans,
-                                                                 compressed_device,
-                                                                 compressed_size,
-                                                                 device_id,
-                                                                 cuda_mgr,
-                                                                 mmap_copy_label.c_str(),
-                                                                 copied_bytes);
+  // Bitcomp must verify the bytes actually uploaded. The staging read below
+  // does that before handing them to nvCOMP; direct disk spans bypass it.
+  if (!use_bitcomp) {
+    const auto spans = source_file_buffer->getCompressedReadSpans();
+    const auto pinned_copy_label = compressed_copy_label + "Pinned";
+    copied_compressed_payload =
+        copy_read_spans_to_gpu_with_pinned_producer(spans,
+                                                    compressed_device,
+                                                    compressed_size,
+                                                    device_id,
+                                                    cuda_mgr,
+                                                    transfer_stream,
+                                                    pinned_copy_label.c_str(),
+                                                    copied_bytes);
+    if (!copied_compressed_payload && use_mmap_gpu_input_bypass()) {
+      copied_bytes = 0;
+      const auto mmap_copy_label = compressed_copy_label + "Mmap";
+      copied_compressed_payload =
+          copy_read_spans_to_gpu_with_mmap(spans,
+                                           compressed_device,
+                                           compressed_size,
+                                           device_id,
+                                           cuda_mgr,
+                                           mmap_copy_label.c_str(),
+                                           copied_bytes);
+    }
     if (copied_compressed_payload) {
       CHECK_EQ(copied_bytes, compressed_size);
     }
@@ -1267,13 +1268,15 @@ bool copy_compressed_file_buffers_to_gpu_with_nvcomp(
       return false;
     }
 
-    auto spans = source_file_buffer->getCompressedReadSpans();
-    for (auto& span : spans) {
-      span.destination_offset = checked_size_add(span.destination_offset,
-                                                 total_compressed_size,
-                                                 "Compressed GPU input span overflow");
+    if (!use_bitcomp) {
+      auto spans = source_file_buffer->getCompressedReadSpans();
+      for (auto& span : spans) {
+        span.destination_offset = checked_size_add(span.destination_offset,
+                                                   total_compressed_size,
+                                                   "Compressed GPU input span overflow");
+      }
+      compressed_chunk_read_spans.push_back(std::move(spans));
     }
-    compressed_chunk_read_spans.push_back(std::move(spans));
 
     total_compressed_size = checked_size_add(
         total_compressed_size, compressed_size, "Batched compressed input size overflow");
@@ -1452,11 +1455,13 @@ bool copy_compressed_file_buffers_to_gpu_with_nvcomp(
     CHECK_GT(range_bytes, size_t{0});
 
     std::vector<File_Namespace::FileBufferReadSpan> range_read_spans;
-    for (size_t chunk_idx = chunk_begin; chunk_idx < chunk_end; ++chunk_idx) {
-      for (auto span : compressed_chunk_read_spans[chunk_idx]) {
-        CHECK_GE(span.destination_offset, range_device_offset);
-        span.destination_offset -= range_device_offset;
-        range_read_spans.push_back(std::move(span));
+    if (!use_bitcomp) {
+      for (size_t chunk_idx = chunk_begin; chunk_idx < chunk_end; ++chunk_idx) {
+        for (auto span : compressed_chunk_read_spans[chunk_idx]) {
+          CHECK_GE(span.destination_offset, range_device_offset);
+          span.destination_offset -= range_device_offset;
+          range_read_spans.push_back(std::move(span));
+        }
       }
     }
 
@@ -1464,20 +1469,21 @@ bool copy_compressed_file_buffers_to_gpu_with_nvcomp(
     bool copied_compressed_payload{false};
     size_t copied_bytes{0};
     const auto pinned_copy_label = compressed_copy_label + "Pinned";
-    copied_compressed_payload = copy_read_spans_to_gpu_with_pinned_producer(
-        range_read_spans,
-        compressed_device + range_device_offset,
-        range_bytes,
-        device_id,
-        cuda_mgr,
-        transfer_stream,
-        pinned_copy_label.c_str(),
-        copied_bytes);
+    copied_compressed_payload =
+        !use_bitcomp && copy_read_spans_to_gpu_with_pinned_producer(
+                            range_read_spans,
+                            compressed_device + range_device_offset,
+                            range_bytes,
+                            device_id,
+                            cuda_mgr,
+                            transfer_stream,
+                            pinned_copy_label.c_str(),
+                            copied_bytes);
     if (copied_compressed_payload) {
       CHECK_EQ(copied_bytes, range_bytes);
     }
 
-    if (!copied_compressed_payload && use_mmap_gpu_input_bypass()) {
+    if (!use_bitcomp && !copied_compressed_payload && use_mmap_gpu_input_bypass()) {
       copied_bytes = 0;
       const auto mmap_copy_label = compressed_copy_label + "Mmap";
       copied_compressed_payload =
