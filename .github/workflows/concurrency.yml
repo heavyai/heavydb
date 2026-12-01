@@ -158,6 +158,8 @@ jobs:
       # THRIFT_EAGAIN 6s after the start barrier), so raise it to 2 minutes.
       SERVER_FLAGS: "--verbose --allowed-import-paths='[\"..\"]' --enable-seconds-refresh-interval --calcite-service-timeout=120000"
       TSAN_OPTIONS: "suppressions=/workspace/config/tsan.suppressions:second_deadlock_stack=true:detect_deadlocks=true:history_size=7:halt_on_error=0"
+      # Dump thread stacks (client + server) just before the 20 min step timeout.
+      CLIENT_TIMEOUT_SECS: "1080"
       CLIENT_CMD: >-
         java -Dfile.encoding=UTF-8
         -cp ../java/utility/target/utility-1.0-SNAPSHOT-jar-with-dependencies.jar
@@ -175,5 +177,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: concurrency-${{ matrix.key }}
-          path: /workspace/${{ matrix.key }}.log
+          path: |
+            /workspace/${{ matrix.key }}.log
+            /workspace/build/chaos/log/
           if-no-files-found: ignore

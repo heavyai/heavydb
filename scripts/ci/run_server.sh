@@ -29,6 +29,12 @@
 #   EXTRA_ARGS   - extra args for BINARY
 #   RESULTS_FILE - gtest XML output filename (BINARY mode), written into BUILD_DIR
 #   MAPD_DEPS_SH - mapd-deps env file (default: /usr/local/mapd-deps/mapd-deps.sh)
+#   CLIENT_TIMEOUT_SECS - (CLIENT_CMD mode) if the client is still running after
+#                  this many seconds, dump the client's (jstack) and server's (gdb)
+#                  thread stacks into the output, then kill the client and fail.
+#                  Set this a little below any CI step timeout so a hang leaves
+#                  evidence instead of just being killed. Best effort: missing
+#                  jstack/gdb are skipped.
 #   NO_ASLR      - if "true", launch the server under `setarch -R`
 #                  (ADDR_NO_RANDOMIZE). A TSAN-instrumented heavydb FATALs at
 #                  startup on randomized address space ("unexpected memory
@@ -82,8 +88,36 @@ if [ -n "${BINARY:-}" ]; then
   # shellcheck disable=SC2086    # intentional word-splitting for EXTRA_ARGS
   "./$(basename "$BINARY")" $EXTRA_ARGS "${gtest_out[@]}" || rc=$?
 else
-  # shellcheck disable=SC2086
-  bash -c "$CLIENT_CMD" || rc=$?
+  if [ -n "${CLIENT_TIMEOUT_SECS:-}" ]; then
+    bash -c "$CLIENT_CMD" &
+    CLIENT_PID=$!
+    waited=0
+    while kill -0 "$CLIENT_PID" 2>/dev/null && [ "$waited" -lt "$CLIENT_TIMEOUT_SECS" ]; do
+      sleep 5
+      waited=$((waited + 5))
+    done
+    if kill -0 "$CLIENT_PID" 2>/dev/null; then
+      echo "!!! client still running after ${CLIENT_TIMEOUT_SECS}s; dumping thread stacks" >&2
+      # The client is `bash -c java ...`; jstack wants the JVM's pid.
+      for pid in $(pgrep -P "$CLIENT_PID" java) $(pgrep -x java); do
+        echo "=== jstack $pid ===" >&2
+        jstack "$pid" >&2 2>&1 || true
+      done
+      # SERVER_PID is the setarch/bash wrapper; find the real heavydb process.
+      for pid in $(pgrep -x heavydb); do
+        echo "=== gdb thread apply all bt $pid ===" >&2
+        gdb -p "$pid" -batch -ex "set pagination off" -ex "thread apply all bt" >&2 2>&1 || true
+      done
+      kill "$CLIENT_PID" 2>/dev/null || true
+      pkill -P "$CLIENT_PID" 2>/dev/null || true
+      rc=124
+    else
+      wait "$CLIENT_PID" || rc=$?
+    fi
+  else
+    # shellcheck disable=SC2086
+    bash -c "$CLIENT_CMD" || rc=$?
+  fi
 fi
 
 exit "$rc"
