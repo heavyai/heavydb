@@ -1376,7 +1376,11 @@ TEST_F(FileMgrTest, native_storage_compression_preserves_rollback_epoch) {
 
 TEST_F(FileMgrTest, file_mgr_manifests_are_opt_in) {
   FileMgrManifestsGuard manifests_guard{false};
+  FileBufferMetadataSidecarOnlyGuard sidecar_guard{false};
+  setMaxRollbackEpochs(0);
   auto file_mgr = getFileMgr();
+  file_mgr->checkpoint();
+  ASSERT_EQ(readFileMgrVersion(), fn::FileMgr::DEFAULT_FILE_MGR_VERSION);
   const auto page_header_manifest_path =
       fs::path(file_mgr->getFilePath(kPageHeaderManifestFilename).string());
   const auto metadata_manifest_path =
@@ -1391,6 +1395,7 @@ TEST_F(FileMgrTest, file_mgr_manifests_are_opt_in) {
   EXPECT_FALSE(fs::exists(metadata_manifest_path));
   auto file_buffer = file_mgr->getBuffer(default_key, sizeof(int32_t));
   ASSERT_NE(file_buffer, nullptr);
+  EXPECT_GT(file_buffer->numMetadataPages(), size_t{0});
   std::vector<int32_t> value(1);
   file_buffer->read(reinterpret_cast<int8_t*>(value.data()), sizeof(int32_t));
   EXPECT_EQ(value, std::vector<int32_t>({1}));
@@ -3793,7 +3798,7 @@ TEST_P(ParamReadOnlyFileMgrUnitTest, maxRollbackEpochs) {
 }
 
 TEST_P(ParamReadOnlyFileMgrUnitTest, getNumReaderThreads) {
-  file_mgr_->getNumReaderThreads();
+  EXPECT_GE(file_mgr_->getNumReaderThreads(), size_t{1});
 }
 
 TEST_P(ParamReadOnlyFileMgrUnitTest, getFileForFileId) {

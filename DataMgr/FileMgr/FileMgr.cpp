@@ -197,6 +197,11 @@ FileMetadata FileMgr::getMetadataForFile(
 }
 
 namespace {
+constexpr unsigned file_io_thread_limit(unsigned hardware_hint) {
+  return std::max(1u, hardware_hint);
+}
+static_assert(file_io_thread_limit(0) == 1 && file_io_thread_limit(8) == 8);
+
 bool is_compaction_status_file(const std::string& file_name) {
   return (file_name == FileMgr::COPY_PAGES_STATUS ||
           file_name == FileMgr::UPDATE_PAGE_VISIBILITY_STATUS ||
@@ -490,6 +495,49 @@ bool sync_directory(const std::string& path) {
 OpenFilesResult FileMgr::openFiles() {
   OpenFilesResult result;
   result.max_file_id = -1;
+  const auto clock_begin = timer_start();
+  const auto thread_count = file_io_thread_limit(std::thread::hardware_concurrency());
+  std::vector<std::future<std::vector<HeaderInfo>>> file_futures;
+  auto scan = [&](const FileMetadata& file_metadata) {
+    file_futures.emplace_back(std::async(std::launch::async, [file_metadata, this] {
+      std::vector<HeaderInfo> temp_header_vec;
+      openExistingFile(file_metadata.file_path,
+                       file_metadata.file_id,
+                       file_metadata.page_size,
+                       file_metadata.num_pages,
+                       temp_header_vec);
+      return temp_header_vec;
+    }));
+    if (file_futures.size() >= thread_count) {
+      processFileFutures(file_futures, result.header_infos);
+    }
+  };
+
+  // A version-3 table may depend on the sidecar even after writes are disabled.
+  const bool use_manifests =
+      hasFileMgrKey() && (g_enable_file_mgr_manifests ||
+                          fileMgrVersion_ == SIDECAR_METADATA_FILE_MGR_VERSION);
+  if (!use_manifests) {
+    boost::filesystem::directory_iterator end;
+    for (boost::filesystem::directory_iterator it(fileMgrBasePath_); it != end; ++it) {
+      const auto metadata = getMetadataForFile(it);
+      if (metadata.is_data_file) {
+        result.max_file_id = std::max(result.max_file_id, metadata.file_id);
+        ++result.file_count;
+        scan(metadata);
+      } else if (is_compaction_status_file(it->path().filename().string())) {
+        CHECK(result.compaction_status_file_name.empty());
+        result.compaction_status_file_name = it->path().filename().string();
+      }
+    }
+    processFileFutures(file_futures, result.header_infos);
+    LOG(INFO) << "Completed Reading table's file metadata, Elapsed time : "
+              << timer_stop(clock_begin) << "ms Epoch: " << epoch_.ceiling()
+              << " files read: " << result.file_count << " table location: '"
+              << fileMgrBasePath_ << "'";
+    return result;
+  }
+
   auto data_files = getSortedDataFileMetadata(result.compaction_status_file_name);
   result.file_count = data_files.size();
   for (const auto& data_file : data_files) {
@@ -505,31 +553,10 @@ OpenFilesResult FileMgr::openFiles() {
     return result;
   }
 
-  int32_t thread_count = std::thread::hardware_concurrency();
-  if (thread_count <= 0) {
-    thread_count = 1;
-  }
-  std::vector<std::future<std::vector<HeaderInfo>>> file_futures;
-  int32_t file_count = 0;
   for (const auto& file_metadata : data_files) {
-    file_futures.emplace_back(std::async(std::launch::async, [file_metadata, this] {
-      std::vector<HeaderInfo> temp_header_vec;
-      openExistingFile(file_metadata.file_path,
-                       file_metadata.file_id,
-                       file_metadata.page_size,
-                       file_metadata.num_pages,
-                       temp_header_vec);
-      return temp_header_vec;
-    }));
-    file_count++;
-    if (file_count % thread_count == 0) {
-      processFileFutures(file_futures, result.header_infos);
-    }
+    scan(file_metadata);
   }
-
-  if (file_futures.size() > 0) {
-    processFileFutures(file_futures, result.header_infos);
-  }
+  processFileFutures(file_futures, result.header_infos);
 
   writePageHeaderManifest(data_files, result);
   loadFileBufferMetadataManifest(data_files, result);
@@ -1342,8 +1369,7 @@ void FileMgr::init(const std::string& dataPathToConvertFrom,
     boost::filesystem::directory_iterator
         endItr;  // default construction yields past-the-end
     int32_t maxFileId = -1;
-    int32_t fileCount = 0;
-    int32_t threadCount = std::thread::hardware_concurrency();
+    const auto thread_count = file_io_thread_limit(std::thread::hardware_concurrency());
     std::vector<HeaderInfo> headerVec;
     std::vector<std::future<std::vector<HeaderInfo>>> file_futures;
     for (boost::filesystem::directory_iterator fileIt(path); fileIt != endItr; ++fileIt) {
@@ -1359,8 +1385,7 @@ void FileMgr::init(const std::string& dataPathToConvertFrom,
                            tempHeaderVec);
           return tempHeaderVec;
         }));
-        fileCount++;
-        if (fileCount % threadCount) {
+        if (file_futures.size() >= thread_count) {
           processFileFutures(file_futures, headerVec);
         }
       }
@@ -2585,7 +2610,8 @@ void FileMgr::syncFilesToDisk() {
 
 void FileMgr::initializeNumThreads(size_t num_reader_threads) {
   // # of threads is based on # of cores on the host
-  size_t num_hardware_based_threads = std::thread::hardware_concurrency();
+  const auto num_hardware_based_threads =
+      file_io_thread_limit(std::thread::hardware_concurrency());
   if (num_reader_threads == 0 || num_reader_threads > num_hardware_based_threads) {
     // # of threads has not been defined by user
     num_reader_threads_ = num_hardware_based_threads;
