@@ -195,6 +195,27 @@ TEST_F(CachingFileMgrTest, InitializeFromCheckpointedData) {
   ASSERT_EQ(read_buffer, small_buffer_);
 }
 
+TEST_F(CachingFileMgrTest, ReopenUsesDiskCachePagesWithTableManifestsOnOrOff) {
+  const bool saved = fn::g_enable_file_mgr_manifests;
+  ScopeGuard restore = [&] { fn::g_enable_file_mgr_manifests = saved; };
+  fn::g_enable_file_mgr_manifests = true;
+  {
+    auto cfm = initializeCFM(1);
+    ASSERT_EQ(cfm->getBuffer(key_)->pageCount(), 1U);
+  }
+  for (const bool enabled : {true, false}) {
+    SCOPED_TRACE(enabled);
+    fn::g_enable_file_mgr_manifests = enabled;
+    auto cfm = initializeCFM();
+    auto* buffer = cfm->getBuffer(key_);
+    ASSERT_EQ(buffer->size(), page_data_size_);
+    std::vector<int8_t> actual(page_data_size_);
+    buffer->read(actual.data(), actual.size());
+    EXPECT_EQ(actual, full_page_buffer_);
+    EXPECT_FALSE(bf::exists(bf::path(test_path) / "file_buffer_metadata_manifest_v1"));
+  }
+}
+
 TEST_F(CachingFileMgrTest, InitializeFromUncheckpointedData) {
   std::vector<int8_t> read_buffer(4);
   {

@@ -424,7 +424,7 @@ class FileMgr : public AbstractBufferMgr {  // implements
   PageSizeFileMMap fileIndex_;  /// Maps page sizes to FileInfo objects.
   size_t num_reader_threads_;   /// number of threads used when loading data
   unsigned nextFileId_;         /// the index of the next file id
-  int32_t fileMgrVersion_;
+  int32_t fileMgrVersion_{DEFAULT_FILE_MGR_VERSION};
   FILE* DBMetaFile_ = nullptr;  /// pointer to DB level metadata
   std::mutex getPageMutex_;
   mutable heavyai::shared_mutex chunkIndexMutex_;

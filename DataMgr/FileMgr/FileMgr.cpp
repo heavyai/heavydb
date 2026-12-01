@@ -956,11 +956,10 @@ void FileMgr::writePageHeaderManifest(const std::vector<FileMetadata>& data_file
 
 bool FileMgr::loadFileBufferMetadataManifest(const std::vector<FileMetadata>& data_files,
                                              OpenFilesResult& result) {
-  const bool manifest_is_required_by_storage =
-      fileMgrVersion_ == SIDECAR_METADATA_FILE_MGR_VERSION;
-  if ((!g_enable_file_mgr_manifests && !manifest_is_required_by_storage) ||
-      !hasFileMgrKey() || !result.compaction_status_file_name.empty() ||
-      result.header_infos.empty()) {
+  if (!hasFileMgrKey() ||
+      (!g_enable_file_mgr_manifests &&
+       fileMgrVersion_ != SIDECAR_METADATA_FILE_MGR_VERSION) ||
+      !result.compaction_status_file_name.empty() || result.header_infos.empty()) {
     return false;
   }
 
