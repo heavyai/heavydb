@@ -106,8 +106,8 @@ TEMPLATE_NOINLINE int32_t tf_geo_collect__cpu_template(
 
 // clang-format off
 /*
-  UDTF: tf_geo_makeline__cpu_(TableFunctionManager,
-  Cursor<Column<GeoPoint> points>) -> Column<GeoLineString> line
+  UDTF: tf_geo_makeline__cpu_template(TableFunctionManager,
+  Cursor<Column<T> points>) -> Column<GeoLineString> line, T=[GeoPoint]
 
   ST_MakeLine aggregate analogue: concatenates all non-null input points
   (in cursor scan order) into a single LINESTRING. NULL points skipped;
@@ -115,9 +115,11 @@ TEMPLATE_NOINLINE int32_t tf_geo_collect__cpu_template(
 */
 // clang-format on
 
-EXTENSION_NOINLINE int32_t tf_geo_makeline__cpu_(TableFunctionManager& mgr,
-                                               const Column<GeoPoint>& points,
-                                               Column<GeoLineString>& line) {
+template <typename T>
+TEMPLATE_NOINLINE int32_t tf_geo_makeline__cpu_template(
+    TableFunctionManager& mgr,
+    const Column<T>& points,
+    Column<GeoLineString>& line) {
   std::vector<double> coords;
   for (int64_t i = 0; i < points.size(); ++i) {
     if (points.isNull(i)) {
