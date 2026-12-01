@@ -1778,7 +1778,7 @@ std::vector<int32_t> StringDictionary::getRegexpLike(const std::string& pattern,
                                                      const char escape,
                                                      const size_t generation) const {
   std::lock_guard<std::shared_mutex> write_lock(rw_mutex_);
-  const auto cache_key = std::make_pair(pattern, escape);
+  const auto cache_key = std::make_tuple(pattern, escape, generation);
   const auto it = regex_cache_.find(cache_key);
   if (it != regex_cache_.end()) {
     return it->second;
@@ -1813,7 +1813,8 @@ std::vector<int32_t> StringDictionary::getRegexpLike(const std::string& pattern,
     result.insert(result.end(), worker_result.begin(), worker_result.end());
   }
   const auto it_ok = regex_cache_.insert(std::make_pair(cache_key, result));
-  regex_cache_size_ += (pattern.size() + 1 + (result.size() * sizeof(int32_t)));
+  regex_cache_size_ +=
+      (pattern.size() + 1 + sizeof(generation) + (result.size() * sizeof(int32_t)));
   CHECK(it_ok.second);
 
   return result;
