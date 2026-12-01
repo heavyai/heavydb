@@ -10555,7 +10555,7 @@ TEST_F(Select, PerDeviceCardinality) {
         run_multiple_agg("SELECT v1 FROM pdc_test WHERE v2 <= 2;", dt);
     ASSERT_EQ(res->rowCount(), num_fragments * 2)
         << "Expected: " << num_fragments * 2 << ", Actual: " << res->rowCount();
-    ASSERT_GE(res->entryCount(), res->rowCount());
+    ASSERT_EQ(num_fragments * 2, res->entryCount());
   }
   run_ddl_statement("DROP TABLE IF EXISTS pdc_test;");
 }
