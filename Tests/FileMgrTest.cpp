@@ -1492,12 +1492,18 @@ TEST_F(FileMgrTest, file_buffer_metadata_manifest_falls_back_to_metadata_pages) 
   fs::remove(manifest_path);
   ASSERT_FALSE(fs::exists(manifest_path));
 
-  global_file_mgr_->closeFileMgr(db_id, tb_id);
-
-  file_mgr = getFileMgr();
-  file_buffer = file_mgr->getBuffer(compressed_key, source_buffer.size());
-  ASSERT_TRUE(file_buffer->isStorageCompressed());
-  compare_buffers_and_metadata(&source_buffer, file_buffer);
+  for (const bool rejected_manifest : {false, true}) {
+    SCOPED_TRACE(rejected_manifest);
+    global_file_mgr_->closeFileMgr(db_id, tb_id);
+    if (rejected_manifest) {
+      std::ofstream empty_manifest(manifest_path, std::ios::binary | std::ios::trunc);
+      ASSERT_TRUE(empty_manifest.is_open());
+    }
+    file_mgr = getFileMgr();
+    file_buffer = file_mgr->getBuffer(compressed_key, source_buffer.size());
+    ASSERT_TRUE(file_buffer->isStorageCompressed());
+    compare_buffers_and_metadata(&source_buffer, file_buffer);
+  }
 }
 
 TEST_F(FileMgrTest, page_header_manifest_rejects_same_timestamp_file_change) {
@@ -1710,7 +1716,7 @@ TEST_F(FileMgrTest, file_buffer_metadata_sidecar_rejects_oversized_payload) {
   }
   fs::resize_file(manifest_path, manifest_size - sizeof(uint64_t));
 
-  EXPECT_THROW((void)getFileMgr(), std::runtime_error);
+  run_and_catch([&] { getFileMgr(); }, "invalid metadata payload size");
 }
 
 TEST_F(FileMgrTest, file_buffer_metadata_sidecar_version_downgrades_after_restore) {
@@ -1840,7 +1846,9 @@ TEST_F(FileMgrTest, file_buffer_metadata_sidecar_requires_sidecar_file_mgr_versi
                        sizeof(legacy_file_mgr_version));
   }
 
-  EXPECT_THROW((void)getFileMgr(), std::runtime_error);
+  FileMgrManifestsGuard manifests_guard{true};
+  run_and_catch([&] { getFileMgr(); },
+                "sidecar-only metadata record requires the sidecar FileMgr version");
 }
 
 TEST_F(FileMgrTest, file_buffer_metadata_sidecar_only_checkpoint_converts_clean_chunk) {
@@ -1942,15 +1950,21 @@ TEST_F(FileMgrTest, file_buffer_metadata_sidecar_only_recovers_pending_manifest)
       file_mgr->getFilePath(kFileBufferMetadataPendingManifestFilename).string());
   ASSERT_TRUE(fs::exists(manifest_path));
   ASSERT_FALSE(fs::exists(pending_manifest_path));
-  fs::rename(manifest_path, pending_manifest_path);
-  global_file_mgr_->closeFileMgr(db_id, tb_id);
-
-  file_mgr = getFileMgr();
-  file_buffer = file_mgr->getBuffer(key, source_buffer.size());
-  ASSERT_EQ(file_buffer->numMetadataPages(), size_t(0));
-  compare_buffers_and_metadata(&source_buffer, file_buffer);
-  ASSERT_TRUE(fs::exists(manifest_path));
-  ASSERT_FALSE(fs::exists(pending_manifest_path));
+  for (const bool rejected_manifest : {false, true}) {
+    SCOPED_TRACE(rejected_manifest);
+    global_file_mgr_->closeFileMgr(db_id, tb_id);
+    fs::rename(manifest_path, pending_manifest_path);
+    if (rejected_manifest) {
+      std::ofstream empty_manifest(manifest_path, std::ios::binary | std::ios::trunc);
+      ASSERT_TRUE(empty_manifest.is_open());
+    }
+    file_mgr = getFileMgr();
+    file_buffer = file_mgr->getBuffer(key, source_buffer.size());
+    ASSERT_EQ(file_buffer->numMetadataPages(), size_t(0));
+    compare_buffers_and_metadata(&source_buffer, file_buffer);
+    ASSERT_TRUE(fs::exists(manifest_path));
+    ASSERT_FALSE(fs::exists(pending_manifest_path));
+  }
 }
 
 TEST_F(FileMgrTest, native_storage_compression_adapts_frame_size_to_metadata_page) {

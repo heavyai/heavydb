@@ -479,7 +479,8 @@ class FileMgr : public AbstractBufferMgr {  // implements
                                       OpenFilesResult& result);
   bool loadFileBufferMetadataManifestAtPath(const std::vector<FileMetadata>& data_files,
                                             const std::string& manifest_path,
-                                            OpenFilesResult& result);
+                                            OpenFilesResult& result,
+                                            std::string& rejections);
   bool writeFileBufferMetadataManifest(const std::vector<FileMetadata>& data_files,
                                        const int32_t manifest_epoch,
                                        const std::string& manifest_path) const;

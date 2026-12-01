@@ -993,7 +993,9 @@ bool FileMgr::loadFileBufferMetadataManifest(const std::vector<FileMetadata>& da
   const auto manifest_path = getFilePath(FILE_BUFFER_METADATA_MANIFEST_FILENAME).string();
   const auto pending_manifest_path =
       getFilePath(FILE_BUFFER_METADATA_PENDING_MANIFEST_FILENAME).string();
-  if (loadFileBufferMetadataManifestAtPath(data_files, manifest_path, result)) {
+  std::string rejections;
+  if (loadFileBufferMetadataManifestAtPath(
+          data_files, manifest_path, result, rejections)) {
     if (!g_read_only && !g_multi_instance &&
         boost::filesystem::exists(pending_manifest_path)) {
       boost::filesystem::remove(pending_manifest_path);
@@ -1002,9 +1004,20 @@ bool FileMgr::loadFileBufferMetadataManifest(const std::vector<FileMetadata>& da
     return true;
   }
 
-  if (loadFileBufferMetadataManifestAtPath(data_files, pending_manifest_path, result)) {
+  if (loadFileBufferMetadataManifestAtPath(
+          data_files, pending_manifest_path, result, rejections)) {
     publishPendingFileBufferMetadataManifest();
     return true;
+  }
+  // A rejected optional manifest can still be recovered from physical metadata pages.
+  if (!rejections.empty()) {
+    const auto metadata_pages = current_metadata_pages_by_chunk(result.header_infos);
+    for (const auto& header : result.header_infos) {
+      if (header.pageId >= 0 && !metadata_pages.count(header.chunkKey)) {
+        throw std::runtime_error("Missing durable FileBuffer metadata for chunk " +
+                                 show_chunk(header.chunkKey) + rejections);
+      }
+    }
   }
   return false;
 }
@@ -1012,12 +1025,16 @@ bool FileMgr::loadFileBufferMetadataManifest(const std::vector<FileMetadata>& da
 bool FileMgr::loadFileBufferMetadataManifestAtPath(
     const std::vector<FileMetadata>& data_files,
     const std::string& manifest_path,
-    OpenFilesResult& result) {
+    OpenFilesResult& result,
+    std::string& rejections) {
   if (!boost::filesystem::exists(manifest_path)) {
     return false;
   }
 
-  auto invalid_manifest = [](const std::string&) { return false; };
+  auto invalid_manifest = [&](const char* reason) {
+    rejections += "; rejected " + manifest_path + ": " + reason;
+    return false;
+  };
 
   std::ifstream manifest_file{manifest_path, std::ios::in | std::ios::binary};
   if (!manifest_file.is_open()) {
