@@ -191,6 +191,7 @@ set(query_engine_cuda_source_files
   InPlaceSortImpl.cu
   ResultSetSortImpl.cu
   GpuInitGroups.cu
+  GpuReductionKernels.cu
   WindowGpu.cu
   JoinHashTable/Runtime/HashJoinRuntimeGpu.cu)
 
