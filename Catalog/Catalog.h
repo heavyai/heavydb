@@ -225,10 +225,15 @@ class Catalog final {
   const ColumnDescriptor* getMetadataForColumnBySpi(const int tableId,
                                                     const size_t spi) const;
 
-  const DashboardDescriptor* getMetadataForDashboard(const std::string& userId,
-                                                     const std::string& dashName) const;
+  // These return shared ownership of the descriptor. replaceDashboard() and
+  // deleteMetadataForDashboards() erase the map entry, so a raw pointer handed out
+  // under the read lock would dangle as soon as the lock is released.
+  std::shared_ptr<const DashboardDescriptor> getMetadataForDashboard(
+      const std::string& userId,
+      const std::string& dashName) const;
 
-  const DashboardDescriptor* getMetadataForDashboard(const int32_t dashboard_id) const;
+  std::shared_ptr<const DashboardDescriptor> getMetadataForDashboard(
+      const int32_t dashboard_id) const;
   void deleteMetadataForDashboards(const std::vector<int32_t> ids,
                                    const UserMetadata& user);
 
@@ -258,7 +263,7 @@ class Catalog final {
   std::list<const TableDescriptor*> getAllTableMetadata() const;
   std::vector<TableDescriptor> getAllTableMetadataCopy() const;
   std::vector<ColumnDescriptor> getAllColumnMetadataCopyForColumnsSystemTable() const;
-  std::list<const DashboardDescriptor*> getAllDashboardsMetadata() const;
+  std::list<std::shared_ptr<const DashboardDescriptor>> getAllDashboardsMetadata() const;
   std::vector<DashboardDescriptor> getAllDashboardsMetadataForSysTable() const;
   const DBMetadata& getCurrentDB() const { return currentDB_; }
   Data_Namespace::DataMgr& getDataMgr() const { return *dataMgr_; }

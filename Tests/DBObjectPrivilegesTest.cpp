@@ -3945,7 +3945,7 @@ class ReassignOwnedTest : public DBHandlerTestFixture {
     loginAdmin();
     const auto& [db_handler, session_id] = getDbHandlerAndSessionId();
     auto dashboards = getCatalog().getAllDashboardsMetadata();
-    for (const auto dashboard : dashboards) {
+    for (const auto& dashboard : dashboards) {
       db_handler->delete_dashboard(session_id, dashboard->dashboardId);
     }
     sql("DROP TABLE IF EXISTS test_table_1;");
@@ -4171,7 +4171,7 @@ class ReassignOwnedTest : public DBHandlerTestFixture {
     for (const auto& user_name : user_names) {
       UserMetadata user;
       SysCatalog::instance().getMetadataForUser(user_name, user);
-      for (const auto dashboard : catalog.getAllDashboardsMetadata()) {
+      for (const auto& dashboard : catalog.getAllDashboardsMetadata()) {
         ASSERT_NE(dashboard->userId, user.userId);
         ASSERT_NE(dashboard->user, user_name);
         ASSERT_EQ(catalog.getMetadataForDashboard(std::to_string(user.userId),

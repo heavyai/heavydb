@@ -99,6 +99,28 @@ TEST_F(DashboardBasicTest, CreateReplaceDelete) {
   ASSERT_EQ(getNumDashboards(), size_t(0));
 }
 
+// replace_dashboard() erases the catalog's descriptor and inserts a new one. A
+// descriptor obtained before the replace must stay valid and unchanged; with raw
+// pointers this was a use-after-free for concurrent get_dashboard() calls.
+TEST_F(DashboardBasicTest, DescriptorOutlivesReplace) {
+  const auto& [db_handler, session_id] = getDbHandlerAndSessionId();
+  auto db_id =
+      db_handler->create_dashboard(session_id, "old_name", "state", "image", "metadata");
+  const auto old_descriptor = getCatalog().getMetadataForDashboard(db_id);
+  ASSERT_NE(old_descriptor, nullptr);
+
+  db_handler->replace_dashboard(
+      session_id, db_id, "new_name", "test_user", "state", "image", "metadata");
+
+  ASSERT_EQ(old_descriptor->dashboardName, "old_name");
+  const auto new_descriptor = getCatalog().getMetadataForDashboard(db_id);
+  ASSERT_NE(new_descriptor, nullptr);
+  ASSERT_EQ(new_descriptor->dashboardName, "new_name");
+  ASSERT_NE(old_descriptor, new_descriptor);
+
+  db_handler->delete_dashboard(session_id, db_id);
+}
+
 TEST_F(DashboardBasicTest, ReplaceWithTableChange) {
   const auto& [db_handler, session_id] = getDbHandlerAndSessionId();
   auto db_id = db_handler->create_dashboard(

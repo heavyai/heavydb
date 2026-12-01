@@ -2229,7 +2229,7 @@ void Catalog::deleteMetadataForDashboards(const std::vector<int32_t> dashboard_i
   }
 }
 
-const DashboardDescriptor* Catalog::getMetadataForDashboard(
+std::shared_ptr<const DashboardDescriptor> Catalog::getMetadataForDashboard(
     const string& userId,
     const string& dashName) const {
   cat_read_lock read_lock(this);
@@ -2238,10 +2238,11 @@ const DashboardDescriptor* Catalog::getMetadataForDashboard(
   if (viewDescIt == dashboardDescriptorMap_.end()) {  // check to make sure view exists
     return nullptr;
   }
-  return viewDescIt->second.get();  // returns pointer to view descriptor
+  return viewDescIt->second;  // shares ownership of the view descriptor
 }
 
-const DashboardDescriptor* Catalog::getMetadataForDashboard(const int32_t id) const {
+std::shared_ptr<const DashboardDescriptor> Catalog::getMetadataForDashboard(
+    const int32_t id) const {
   cat_read_lock read_lock(this);
   std::string userId;
   std::string name;
@@ -2393,11 +2394,12 @@ std::vector<TableDescriptor> Catalog::getAllTableMetadataCopy() const {
   return tables;
 }
 
-list<const DashboardDescriptor*> Catalog::getAllDashboardsMetadata() const {
+list<std::shared_ptr<const DashboardDescriptor>> Catalog::getAllDashboardsMetadata()
+    const {
   cat_read_lock read_lock(this);
-  list<const DashboardDescriptor*> dashboards;
-  for (auto dashboard_entry : dashboardDescriptorMap_) {
-    dashboards.push_back(dashboard_entry.second.get());
+  list<std::shared_ptr<const DashboardDescriptor>> dashboards;
+  for (const auto& dashboard_entry : dashboardDescriptorMap_) {
+    dashboards.push_back(dashboard_entry.second);
   }
   return dashboards;
 }

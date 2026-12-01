@@ -157,7 +157,7 @@ namespace {
 bool dashboard_exists(const Catalog_Namespace::Catalog& cat,
                       const int32_t user_id,
                       const std::string& dashboard_name) {
-  return (cat.getMetadataForDashboard(std::to_string(user_id), dashboard_name));
+  return cat.getMetadataForDashboard(std::to_string(user_id), dashboard_name) != nullptr;
 }
 
 struct ForceDisconnect : public std::runtime_error {
@@ -4869,7 +4869,7 @@ void DBHandler::get_dashboard(TDashboard& dashboard,
   }
   user_meta.userName = "";
   SysCatalog::instance().getMetadataForUserById(dash->userId, user_meta);
-  dashboard = get_dashboard_impl(session_ptr, user_meta, dash);
+  dashboard = get_dashboard_impl(session_ptr, user_meta, dash.get());
 }
 
 void DBHandler::get_dashboards(std::vector<TDashboard>& dashboards,
@@ -4883,13 +4883,13 @@ void DBHandler::get_dashboards(std::vector<TDashboard>& dashboards,
   Catalog_Namespace::UserMetadata user_meta;
   const auto dashes = cat.getAllDashboardsMetadata();
   user_meta.userName = "";
-  for (const auto dash : dashes) {
+  for (const auto& dash : dashes) {
     if (is_allowed_on_dashboard(
             *session_ptr, dash->dashboardId, AccessPrivileges::VIEW_DASHBOARD)) {
       // dashboardState is intentionally not populated here
       // for payload reasons
       // use get_dashboard call to get state
-      dashboards.push_back(get_dashboard_impl(session_ptr, user_meta, dash, false));
+      dashboards.push_back(get_dashboard_impl(session_ptr, user_meta, dash.get(), false));
     }
   }
 }
