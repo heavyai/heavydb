@@ -33,10 +33,10 @@
 #include "DataMgrTestHelpers.h"
 #include "Shared/File.h"
 #include "Shared/file_delete.h"
+#include "Shared/scope.h"
 #include "TestHelpers.h"
 
 extern bool g_read_only;
-extern bool g_enable_gpu_input_cpu_buffer_bypass;
 
 namespace fs = std::filesystem;
 namespace fn = File_Namespace;
@@ -357,7 +357,7 @@ class FileInfoTest : public testing::Test {
     fn::FileMgr::setNumPagesPerMetadataFile(num_pages);
   }
 
-  static void TearDownTestSute() {
+  static void TearDownTestSuite() {
     fn::FileMgr::setNumPagesPerDataFile(fn::FileMgr::DEFAULT_NUM_PAGES_PER_DATA_FILE);
     fn::FileMgr::setNumPagesPerMetadataFile(
         fn::FileMgr::DEFAULT_NUM_PAGES_PER_METADATA_FILE);
@@ -865,25 +865,7 @@ TEST_F(FileInfoTest, SyncToDisk) {
   }
 }
 
-class FileInfoBypassTest : public FileInfoTest, public testing::WithParamInterface<bool> {
- protected:
-  // This suite creates an explicitly sized file and needs no global page-count override.
-  static void SetUpTestSuite() {}
-
-  void SetUp() override {
-    g_enable_gpu_input_cpu_buffer_bypass = GetParam();
-    FileInfoTest::SetUp();
-  }
-  void TearDown() override {
-    FileInfoTest::TearDown();
-    g_enable_gpu_input_cpu_buffer_bypass = saved_bypass_;
-  }
-
- private:
-  const bool saved_bypass_{g_enable_gpu_input_cpu_buffer_bypass};
-};
-
-TEST_P(FileInfoBypassTest, ReadersUseTheirOwnOffsets) {
+TEST_F(FileInfoTest, ReadersUseTheirOwnOffsets) {
   std::array<int8_t, num_pages * page_size> expected;
   for (size_t i = 0; i < expected.size(); ++i) {
     expected[i] = (i / page_size + i % page_size) % 113;
@@ -923,11 +905,6 @@ TEST_P(FileInfoBypassTest, ReadersUseTheirOwnOffsets) {
   const auto persisted = readFromFile<int8_t>(data_file_name, 0, expected.size());
   EXPECT_TRUE(std::equal(persisted.begin(), persisted.end(), expected.begin()));
 }
-
-INSTANTIATE_TEST_SUITE_P(GpuInputBypass,
-                         FileInfoBypassTest,
-                         testing::Bool(),
-                         [](const auto& p) { return p.param ? "On" : "Off"; });
 
 class AbstractFileMgrTest : public testing::Test {
  public:
@@ -1030,6 +1007,80 @@ class FileBufferLayoutTest : public FileMgrTest {
 
   const bool old_read_only_{g_read_only};
 };
+
+TEST_F(FileBufferLayoutTest, ReadersShareAFileWithCheckpointedWrites) {
+  constexpr size_t disk_page_size = 4096;
+  constexpr size_t count = 512;
+  const ChunkKey updated_key{db_id, tb_id, 2, 0};
+  auto open = [&] {
+    global_file_mgr_ = std::make_unique<fn::GlobalFileMgr>(
+        0, kTestDataDir, 1, disk_page_size, 2 * disk_page_size);
+  };
+  open();
+  auto* mgr = getFileMgr();
+  auto* stable = mgr->createBuffer(default_key, disk_page_size);
+  auto* updated = mgr->createBuffer(updated_key, disk_page_size);
+  std::vector<int32_t> expected(count), changing(count);
+  std::iota(expected.begin(), expected.end(), 100);
+  for (auto* buf : {stable, updated}) {
+    buf->initEncoder(SQLTypeInfo{kINT});
+  }
+  write_data(stable, expected, 0);
+  write_data(updated, changing, 0);
+  mgr->checkpoint();
+  const auto page = stable->getMultiPage().front().current().page;
+  ASSERT_EQ(page.fileId, updated->getMultiPage().front().current().page.fileId);
+  auto* info = mgr->getFileInfoForFileId(page.fileId);
+  const auto offset = page.pageNum * disk_page_size + stable->reservedHeaderSize();
+  const auto bytes = count * sizeof(int32_t);
+  for (int generation = 1; generation <= 5; ++generation) {
+    std::atomic<bool> done{false};
+    std::array<std::future<bool>, 4> readers;
+    std::array<std::future<void>, 4> started;
+    // A writer exception must not strand a reader while its future is being joined.
+    ScopeGuard release_readers = [&] { done.store(true); };
+    for (size_t i = 0; i < readers.size(); ++i) {
+      std::promise<void> ready;
+      started[i] = ready.get_future();
+      readers[i] =
+          std::async(std::launch::async, [&, ready = std::move(ready)]() mutable {
+            std::array<int32_t, count> result;
+            auto read_page = [&] {
+              return info->read(offset,
+                                bytes,
+                                reinterpret_cast<int8_t*>(result.data())) == bytes &&
+                     std::equal(result.begin(), result.end(), expected.begin());
+            };
+            bool correct = read_page();
+            ready.set_value();
+            do {
+              correct = read_page() && correct;
+            } while (!done.load());
+            return correct;
+          });
+    }
+    for (auto& first_read : started) {
+      first_read.get();
+    }
+    std::iota(changing.begin(), changing.end(), -1000 * generation);
+    write_data(updated, changing, 0);
+    EXPECT_EQ(page.fileId, updated->getMultiPage().front().current().page.fileId);
+    mgr->checkpoint();
+    done.store(true);
+    for (auto& reader : readers) {
+      EXPECT_TRUE(reader.get());
+    }
+  }
+  global_file_mgr_.reset();
+  open();
+  auto check_reopened = [&](const ChunkKey& key, const std::vector<int32_t>& values) {
+    std::vector<int32_t> result(count);
+    getFileMgr()->getBuffer(key)->read(get_data_ptr(result), bytes);
+    EXPECT_EQ(values, result);
+  };
+  check_reopened(default_key, expected);
+  check_reopened(updated_key, changing);
+}
 
 class FileBufferModelTest
     : public FileBufferLayoutTest,
@@ -3774,16 +3825,9 @@ TEST_F(FileMgrUnitTest, SimulateReadError) {
   FILE* f = heavyai::fopen(data_file.c_str(), "r");
   ASSERT_NE(f, nullptr);
   int8_t buf;
-  for (const bool bypass : {false, true}) {
-    SCOPED_TRACE(bypass);
-    ASSERT_DEATH(
-        {
-          g_enable_gpu_input_cpu_buffer_bypass = bypass;
-          fn::read(f, 0, 1, &buf, data_file);
-        },
-        "Error trying to read file: .*test_file, offset: 0, size: 1, error was: "
-        "Is a directory");
-  }
+  ASSERT_DEATH(fn::read(f, 0, 1, &buf, data_file),
+               "Error trying to read file: .*test_file, offset: 0, size: 1, error was: "
+               "Is a directory");
   EXPECT_EQ(std::fclose(f), 0);
 }
 
