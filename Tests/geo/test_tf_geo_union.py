@@ -180,6 +180,42 @@ def main():
     except ValueError:
         probe("makeline-length", False, r[:60])
 
+    # --- tf_geo_dump / tf_geo_geometryn: member accessors ---
+    # u_mp holds one MULTIPOLYGON with 2 overlapping parts (created above)
+    r = run_sql(a.heavysql, a.port,
+        "SELECT COUNT(polys) FROM TABLE(tf_geo_dump("
+        "cursor(SELECT geom FROM u_mp))) t(pts,lns,polys);", a.db)
+    probe("dump-multipoly-part-count", r.strip() == "2", r[:40])
+
+    r = run_sql(a.heavysql, a.port,
+        "SELECT COUNT(*) FROM TABLE(tf_geo_dump("
+        "cursor(SELECT geom FROM u_t WHERE grp=1))) t(pts,lns,polys);", a.db)
+    probe("dump-polygons-passthrough", r.strip() == "2", r[:40])
+
+    r = run_sql(a.heavysql, a.port,
+        "SELECT MIN(ST_Area(polys,false)) FROM TABLE(tf_geo_dump("
+        "cursor(SELECT geom FROM u_mp))) t(pts,lns,polys);", a.db)
+    try:
+        probe("dump-member-area", abs(float(r) - 1.0) < 1e-9, r[:30])
+    except ValueError:
+        probe("dump-member-area", False, r[:60])
+
+    r = run_sql(a.heavysql, a.port,
+        "SELECT ST_AsText(polys) FROM TABLE(tf_geo_geometryn("
+        "cursor(SELECT geom, 2 FROM u_mp))) t(pts,lns,polys);", a.db)
+    probe("geometryn-second-member",
+          r.startswith("POLYGON"), r[:60])
+
+    r = run_sql(a.heavysql, a.port,
+        "SELECT COUNT(polys) FROM TABLE(tf_geo_geometryn("
+        "cursor(SELECT geom, 5 FROM u_mp))) t(pts,lns,polys);", a.db)
+    probe("geometryn-out-of-range-null", r.strip() == "0", r[:40])
+
+    r = run_sql(a.heavysql, a.port,
+        "SELECT ST_AsText(pts) FROM TABLE(tf_geo_dump("
+        "cursor(SELECT pt FROM m_t WHERE ord=1))) t(pts,lns,polys);", a.db)
+    probe("dump-point-passthrough", r.startswith("POINT"), r[:50])
+
     # liveness
     r = run_sql(a.heavysql, a.port, "SELECT 1;", a.db)
     probe("server-alive-after-tf", r.strip() == "1", r[:30])

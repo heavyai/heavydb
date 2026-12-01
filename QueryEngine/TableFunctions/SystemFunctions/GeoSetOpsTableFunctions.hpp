@@ -234,17 +234,17 @@ TEMPLATE_NOINLINE int32_t tf_geo_makeline_ordered__cpu_template(
 /*
   UDTF: tf_geo_dump__cpu_template(TableFunctionManager,
   Cursor<Column<T> geoms>) ->
-  Column<GeoPoint> pt, Column<GeoLineString> ln, Column<GeoPolygon> py,
+  Column<GeoPoint> pts, Column<GeoLineString> lns, Column<GeoPolygon> polys,
   T=[GeoPoint, GeoMultiPoint, GeoLineString, GeoMultiLineString,
      GeoPolygon, GeoMultiPolygon]
 
   ST_Dump analogue: explodes every input geometry into one output row per
   member. Each row fills exactly the column matching its member type
-  (points -> pt, linestrings -> ln, polygons -> py); the other two are
+  (points -> pts, linestrings -> lns, polygons -> polys); the other two are
   NULL. Simple (non-multi) inputs pass through as a single row.
 
-    SELECT py FROM TABLE(tf_geo_dump(cursor(SELECT geom FROM t)))
-    WHERE py IS NOT NULL;
+    SELECT polys FROM TABLE(tf_geo_dump(cursor(SELECT geom FROM t)))
+    WHERE polys IS NOT NULL;
 */
 // clang-format on
 
@@ -341,7 +341,7 @@ TEMPLATE_NOINLINE int32_t tf_geo_dump__cpu_template(TableFunctionManager& mgr,
 /*
   UDTF: tf_geo_geometryn__cpu_template(TableFunctionManager,
   Cursor<Column<T> geoms, Column<int32_t> n>) ->
-  Column<GeoPoint> pt, Column<GeoLineString> ln, Column<GeoPolygon> py,
+  Column<GeoPoint> pts, Column<GeoLineString> lns, Column<GeoPolygon> polys,
   T=[GeoPoint, GeoMultiPoint, GeoLineString, GeoMultiLineString,
      GeoPolygon, GeoMultiPolygon]
 
