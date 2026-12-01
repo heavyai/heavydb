@@ -9,6 +9,8 @@
  */
 
 #include <gtest/gtest.h>
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <boost/filesystem.hpp>  // TODO(Misiu): Update FileMgr API to remove this.
 #include <chrono>
@@ -16,6 +18,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <limits>
 #include <numeric>
 #include <thread>
@@ -28,6 +31,7 @@
 #include "TestHelpers.h"
 
 extern bool g_read_only;
+extern bool g_enable_gpu_input_cpu_buffer_bypass;
 
 namespace fs = std::filesystem;
 namespace fn = File_Namespace;
@@ -856,7 +860,69 @@ TEST_F(FileInfoTest, SyncToDisk) {
   }
 }
 
-// TODO(Misiu): Add concurrency tests for FileInfo.
+class FileInfoBypassTest : public FileInfoTest, public testing::WithParamInterface<bool> {
+ protected:
+  // This suite creates an explicitly sized file and needs no global page-count override.
+  static void SetUpTestSuite() {}
+
+  void SetUp() override {
+    g_enable_gpu_input_cpu_buffer_bypass = GetParam();
+    FileInfoTest::SetUp();
+  }
+  void TearDown() override {
+    FileInfoTest::TearDown();
+    g_enable_gpu_input_cpu_buffer_bypass = saved_bypass_;
+  }
+
+ private:
+  const bool saved_bypass_{g_enable_gpu_input_cpu_buffer_bypass};
+};
+
+TEST_P(FileInfoBypassTest, ReadersUseTheirOwnOffsets) {
+  std::array<int8_t, num_pages * page_size> expected;
+  for (size_t i = 0; i < expected.size(); ++i) {
+    expected[i] = (i / page_size + i % page_size) % 113;
+  }
+  // Leave the stream positioned somewhere other than any of the page offsets.
+  ASSERT_EQ(std::fseek(file_info_->f, 3, SEEK_SET), 0);
+  for (size_t page = 0; page < num_pages; ++page) {
+    const auto offset = page * page_size;
+    ASSERT_EQ(file_info_->write(offset, page_size, expected.data() + offset), page_size);
+  }
+  EXPECT_EQ(std::ftell(file_info_->f), 3L);
+  ASSERT_EQ(file_info_->syncToDisk(), 0);
+
+  std::vector<std::future<bool>> readers;
+  std::promise<void> start;
+  auto go = start.get_future().share();
+  for (size_t worker = 0; worker < 4; ++worker) {
+    readers.push_back(std::async(std::launch::async, [&, go, worker] {
+      std::array<int8_t, page_size> bytes;
+      go.wait();
+      for (size_t i = 0; i < num_pages * 8; ++i) {
+        const auto offset = ((i + worker) % num_pages) * page_size;
+        if (file_info_->read(offset, bytes.size(), bytes.data()) != bytes.size() ||
+            !std::equal(bytes.begin(), bytes.end(), expected.begin() + offset)) {
+          return false;
+        }
+      }
+      return true;
+    }));
+  }
+  start.set_value();
+  for (auto& reader : readers) {
+    EXPECT_TRUE(reader.get());
+  }
+  EXPECT_EQ(std::ftell(file_info_->f), 3L);
+  file_info_.reset();
+  const auto persisted = readFromFile<int8_t>(data_file_name, 0, expected.size());
+  EXPECT_TRUE(std::equal(persisted.begin(), persisted.end(), expected.begin()));
+}
+
+INSTANTIATE_TEST_SUITE_P(GpuInputBypass,
+                         FileInfoBypassTest,
+                         testing::Bool(),
+                         [](const auto& p) { return p.param ? "On" : "Off"; });
 
 class AbstractFileMgrTest : public testing::Test {
  public:
@@ -3371,9 +3437,17 @@ TEST_F(FileMgrUnitTest, SimulateReadError) {
   FILE* f = heavyai::fopen(data_file.c_str(), "r");
   ASSERT_NE(f, nullptr);
   int8_t buf;
-  ASSERT_DEATH(fn::read(f, 0, 1, &buf, data_file),
-               "Error trying to read file: .*test_file, offset: 0, size: 1, error was: "
-               "Is a directory");
+  for (const bool bypass : {false, true}) {
+    SCOPED_TRACE(bypass);
+    ASSERT_DEATH(
+        {
+          g_enable_gpu_input_cpu_buffer_bypass = bypass;
+          fn::read(f, 0, 1, &buf, data_file);
+        },
+        "Error trying to read file: .*test_file, offset: 0, size: 1, error was: "
+        "Is a directory");
+  }
+  EXPECT_EQ(std::fclose(f), 0);
 }
 
 TEST_F(FileMgrUnitTest, InitializeWithUncheckpointedFreedFirstPage) {
