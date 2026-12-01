@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -784,6 +785,77 @@ TEST_F(StringDictionaryTest, BuildTranslationMap) {
 
 static shared::StringDictKey test_source_dict_key{1, 1};
 static shared::StringDictKey test_dest_dict_key{1, 2};
+
+TEST_F(StringDictionaryProxyTest, GetStringsDecodesPersistedTransientAndNullIds) {
+  const DictRef ref(-1, 4);
+  auto dict =
+      std::make_shared<StringDictionary>(ref, "", true, false, g_cache_string_hash);
+  std::vector<std::string> stored;
+  for (size_t i = 0; i < 3000; ++i) {
+    stored.push_back("persisted-" + std::to_string(i));
+  }
+  std::vector<int32_t> ids(stored.size());
+  dict->getOrAddBulk(stored, ids.data());
+  StringDictionaryProxy proxy(dict, ref, dict->storageEntryCount());
+  const auto first = proxy.getOrAddTransient(std::string("first"));
+  const auto second = proxy.getOrAddTransient(std::string("second"));
+  ASSERT_LT(first, StringDictionary::INVALID_STR_ID);
+  ASSERT_LT(second, StringDictionary::INVALID_STR_ID);
+  ASSERT_NE(first, second);
+
+  ScopeGuard restore = [old = g_enable_stringdict_parallel] {
+    g_enable_stringdict_parallel = old;
+  };
+  for (bool parallel : {false, true}) {
+    g_enable_stringdict_parallel = parallel;
+    for (size_t n : {0, 17, 9999, 10000, 25000}) {
+      SCOPED_TRACE(::testing::Message() << "parallel=" << parallel << ", size=" << n);
+      std::vector<int32_t> request;
+      std::vector<std::string> expected;
+      for (size_t i = 0; i < n; ++i) {
+        const auto idx = i * 7 % stored.size();
+        switch (i % 5) {
+          case 0:
+            request.push_back(inline_int_null_value<int32_t>());
+            expected.emplace_back();
+            break;
+          case 1:
+            request.push_back(first);
+            expected.emplace_back("first");
+            break;
+          case 2:
+            request.push_back(second);
+            expected.emplace_back("second");
+            break;
+          default:
+            request.push_back(ids[idx]);
+            expected.push_back(stored[idx]);
+        }
+      }
+      ASSERT_EQ(expected, proxy.getStrings(request));
+    }
+  }
+}
+
+TEST_F(StringDictionaryProxyTest, DecodeWhilePublishingTransient) {
+  const DictRef ref(-1, 8);
+  auto dict =
+      std::make_shared<StringDictionary>(ref, "", true, false, g_cache_string_hash);
+  const auto stored = dict->getOrAdd("stored");
+  StringDictionaryProxy proxy(dict, ref, dict->storageEntryCount());
+  const auto first = proxy.getOrAddTransient(std::string("first"));
+
+  std::promise<void> start;
+  auto reader = std::async(std::launch::async, [&, ready = start.get_future()] {
+    ready.wait();
+    return proxy.getStrings({first, stored, first});
+  });
+  start.set_value();
+  const auto second = proxy.getOrAddTransient(std::string("second"));
+  EXPECT_EQ((std::vector<std::string>{"first", "stored", "first"}), reader.get());
+  EXPECT_EQ((std::vector<std::string>{"first", "second"}),
+            proxy.getStrings({first, second}));
+}
 
 TEST_F(StringDictionaryProxyTest, GetOrAddTransient) {
   const DictRef dict_ref(-1, 1);
