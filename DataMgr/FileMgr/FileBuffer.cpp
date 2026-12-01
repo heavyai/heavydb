@@ -591,8 +591,9 @@ NativeStorageCompressionConfig configured_native_storage_compression() {
                                         g_native_storage_compression_gdeflate_level};
 }
 
-void validate_native_storage_compression_config(
-    const NativeStorageCompressionConfig& config) {
+namespace {
+void validate_compression_options(const NativeStorageCompressionConfig& config,
+                                  const bool sidecar_allowed) {
   if (is_adaptive_native_storage_compression_codec(config.codec)) {
 #ifdef HAVE_NVCOMP_BITCOMP
     if (config.frame_size == 0 ||
@@ -622,7 +623,7 @@ void validate_native_storage_compression_config(
         config.codec + "': " + std::to_string(config.frame_size));
   }
   if (config.enabled && codec == kNativeStorageCompressionGdeflate) {
-    if (!g_enable_file_buffer_metadata_sidecar_only) {
+    if (!sidecar_allowed) {
       throw std::invalid_argument(
           "Native GDeflate storage requires "
           "--enable-file-buffer-metadata-sidecar-only=true");
@@ -632,6 +633,13 @@ void validate_native_storage_compression_config(
           "Native GDeflate compression level must be between 0 and 12");
     }
   }
+}
+
+}  // namespace
+
+void validate_native_storage_compression_config(
+    const NativeStorageCompressionConfig& config) {
+  validate_compression_options(config, g_enable_file_buffer_metadata_sidecar_only);
 }
 
 void FileBuffer::setBufferHeaderSize() {
@@ -1787,7 +1795,9 @@ bool FileBuffer::shouldWriteCompressedPayload(
   if (codec == kNativeStorageCompressionNone) {
     return false;
   }
-  validate_native_storage_compression_config(compression_config);
+  validate_compression_options(
+      compression_config,
+      metadataSidecarOnly_ || g_enable_file_buffer_metadata_sidecar_only);
   if (codec == kNativeStorageCompressionGdeflate && !canWriteMetadataSidecarOnly()) {
     throw std::runtime_error(
         "Native GDeflate storage requires sidecar-only metadata and zero rollback "
@@ -2219,7 +2229,7 @@ void FileBuffer::append(int8_t* src,
     appendToCompressedPayload(src, numBytes, epoch);
     return;
   }
-  if (size_ == 0) {
+  if (g_enable_native_storage_compression && size_ == 0) {
     const auto compression_config = configured_native_storage_compression();
     if (shouldWriteCompressedPayload(numBytes, compression_config)) {
       replacePhysicalPayload(src, numBytes, epoch, compression_config);
@@ -2306,7 +2316,7 @@ void FileBuffer::write(int8_t* src,
     writeToCompressedPayload(src, numBytes, offset, epoch);
     return;
   }
-  if (offset == 0 && size_ == 0) {
+  if (g_enable_native_storage_compression && offset == 0 && size_ == 0) {
     const auto compression_config = configured_native_storage_compression();
     if (shouldWriteCompressedPayload(numBytes, compression_config)) {
       replacePhysicalPayload(src, numBytes, epoch, compression_config);

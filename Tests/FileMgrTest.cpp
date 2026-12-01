@@ -1927,6 +1927,7 @@ TEST_F(FileMgrTest, native_storage_gdeflate_rejects_invalid_compression_level) {
 
 TEST_F(FileMgrTest, native_storage_gdeflate_sidecar_checkpoint_reopens) {
   setMaxRollbackEpochs(0);
+  FileMgrManifestsGuard manifests_guard{false};
   constexpr size_t frame_size = 64 * 1024;
   NativeStorageCompressionGuard compression_guard{true, "gdeflate", frame_size, 1};
   FileBufferMetadataSidecarOnlyGuard sidecar_only_guard{true};
@@ -1952,6 +1953,8 @@ TEST_F(FileMgrTest, native_storage_gdeflate_sidecar_checkpoint_reopens) {
     global_file_mgr_->closeFileMgr(db_id, tb_id);
   }
 
+  fn::g_enable_native_storage_compression = false;
+  fn::g_enable_file_buffer_metadata_sidecar_only = false;
   {
     auto file_mgr = getFileMgr();
     auto file_buffer = file_mgr->getBuffer(compressed_key, source_buffer.size());
@@ -1966,6 +1969,17 @@ TEST_F(FileMgrTest, native_storage_gdeflate_sidecar_checkpoint_reopens) {
     file_buffer->readWithReaderThreads(actual.data(), length, offset, 4);
     const auto* expected = reinterpret_cast<const int8_t*>(data.data());
     EXPECT_EQ(std::memcmp(actual.data(), expected + offset, length), 0);
+
+    data.front() = -7;
+    file_buffer->write(reinterpret_cast<int8_t*>(data.data()), sizeof(int32_t), 0);
+    file_mgr->checkpoint();
+    global_file_mgr_->closeFileMgr(db_id, tb_id);
+    file_buffer = getFileMgr()->getBuffer(compressed_key);
+    ASSERT_TRUE(file_buffer->isGdeflateStorageCompressed());
+    ASSERT_EQ(file_buffer->numMetadataPages(), size_t{0});
+    std::vector<int32_t> recovered(data.size());
+    file_buffer->read(reinterpret_cast<int8_t*>(recovered.data()), source_buffer.size());
+    EXPECT_EQ(recovered, data);
   }
 }
 #endif
@@ -2375,6 +2389,12 @@ TEST_F(FileMgrTest, native_storage_compression_rewrite_uses_explicit_codec) {
   ASSERT_TRUE(file_buffer->isSnappyStorageCompressed());
   file_mgr->checkpoint();
 
+  fn::g_enable_native_storage_compression = false;
+  TestHelpers::TestBuffer new_buffer{SQLTypeInfo{kINT}};
+  append_data(&new_buffer, data);
+  const ChunkKey raw_key{db_id, tb_id, 55, 0};
+  ASSERT_FALSE(file_mgr->putBuffer(raw_key, &new_buffer)->isStorageCompressed());
+
   const fn::NativeStorageCompressionConfig lz4_config{true, "lz4", 1024};
   const auto lz4_stats =
       file_mgr->rewriteStoragePayloadsWithPrefix(compressed_key, lz4_config);
@@ -2411,6 +2431,11 @@ TEST_F(FileMgrTest, native_storage_compression_update_preserves_existing_codec) 
   file_mgr->checkpoint();
 
   fn::g_enable_native_storage_compression = false;
+  global_file_mgr_->closeFileMgr(db_id, tb_id);
+  file_mgr = getFileMgr();
+  file_buffer = file_mgr->getBuffer(compressed_key, source_buffer.size());
+  ASSERT_TRUE(file_buffer->isSnappyStorageCompressed());
+  compare_buffers_and_metadata(&source_buffer, file_buffer);
   std::vector<int32_t> update_values(64, 61);
   const size_t update_element_offset = 128;
   std::copy(
