@@ -499,6 +499,39 @@ def main():
                 FROM geo_literal_probe WHERE id = 1""",
              lambda v: len(v) > 0)
 
+    # ST_MakePoint / ST_MakeLine: MakePoint aliases the ST_Point codegen
+    # (columns fine); MakeLine(pt,pt) folds literal point operands in any
+    # supported form — ST_Point calls, text literals, or ST_GeomFrom*
+    # wrappers — to LINESTRING WKT. Non-literal operands error cleanly.
+    h.record("makepoint-basic", "result",
+             "SELECT ST_AsText(ST_MakePoint(1,2))",
+             lambda v: v.startswith("POINT (1 2"))
+    h.record("makepoint-column", "result",
+             """SELECT ST_AsText(ST_MakePoint(id, 2))
+                FROM geo_literal_probe WHERE id = 1""",
+             lambda v: v.startswith("POINT (1 2"))
+    h.record("makeline-two-ctors", "result",
+             "SELECT ST_AsText(ST_MakeLine(ST_Point(0,0), ST_Point(1,1)))",
+             lambda v: v.startswith("LINESTRING (0 0, 1 1"))
+    h.record("makeline-text-literals", "result",
+             "SELECT ST_AsText(ST_MakeLine('POINT(0 0)','POINT(1 1)'))",
+             lambda v: v.startswith("LINESTRING (0 0, 1 1"))
+    h.record("makeline-fromstar-wrapped", "result",
+             f"""SELECT ST_AsText(ST_MakeLine(
+                  ST_GeomFromText('POINT(0 0)'),
+                  ST_GeomFromWKB('{wkb_pt}')))""",
+             lambda v: v.startswith("LINESTRING (0 0, 1 2"))
+    h.record("makeline-length", "result",
+             "SELECT ST_Length(ST_MakeLine(ST_MakePoint(0,0), ST_MakePoint(3,4)))",
+             lambda v: is_number(v) and abs(float(v) - 5.0) < 1e-9)
+    h.record("makeline-nonconst-controlled", "error",
+             """SELECT ST_AsText(ST_MakeLine(pt_none, pt_none))
+                FROM geo_literal_probe WHERE id = 1""",
+             lambda v: len(v) > 0)
+    h.record("makeline-nonpoint-controlled", "error",
+             "SELECT ST_AsText(ST_MakeLine('LINESTRING(0 0,1 1)','POINT(1 1)'))",
+             lambda v: len(v) > 0)
+
     if not args.skip_fixtures:
         h.sql("DROP VIEW IF EXISTS geo_dyn_union_view")
         h.sql("DROP VIEW IF EXISTS geo_dyn_view")
