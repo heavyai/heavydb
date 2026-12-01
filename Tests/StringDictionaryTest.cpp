@@ -121,6 +121,40 @@ TEST_F(StringDictionaryTest, LikeCacheSharesResultsPerGeneration) {
             string_dict.getLikeShared<int64_t>("%a%", false, false, '\\', 2));
 }
 
+TEST_F(StringDictionaryProxyTest, PatternCachesRespectVisibleGeneration) {
+  ScopeGuard restore_threads = [old = g_cpu_threads_override] {
+    g_cpu_threads_override = old;
+  };
+  g_cpu_threads_override = 2;
+  const DictRef key(-1, 108);
+  auto dictionary =
+      std::make_shared<StringDictionary>(key, "", true, false, g_cache_string_hash);
+  ASSERT_EQ(0, dictionary->getOrAdd("alpha"));
+  ASSERT_EQ(1, dictionary->getOrAdd("beta"));
+  StringDictionaryProxy one(dictionary, key, 1);
+  StringDictionaryProxy two(dictionary, key, 2);
+  // Different spellings give each traversal its own cold pattern cache.
+  for (bool smaller_first : {true, false}) {
+    const std::string like_pattern = smaller_first ? "%a%" : "%a";
+    const std::string regex_pattern = smaller_first ? ".*a.*" : ".*a";
+    for (const auto* proxy : {smaller_first ? &one : &two,
+                              smaller_first ? &two : &one,
+                              smaller_first ? &one : &two}) {
+      const std::vector<int32_t> expected =
+          proxy == &one ? std::vector<int32_t>{0} : std::vector<int32_t>{0, 1};
+      auto ids32 = proxy->getLike<int32_t>(like_pattern, false, false, '\\');
+      auto ids64 = proxy->getLike<int64_t>(like_pattern, false, false, '\\');
+      auto regex_ids = proxy->getRegexpLike(regex_pattern, '\\');
+      std::sort(ids32.begin(), ids32.end());
+      std::sort(ids64.begin(), ids64.end());
+      std::sort(regex_ids.begin(), regex_ids.end());
+      EXPECT_EQ(expected, ids32);
+      EXPECT_EQ(std::vector<int64_t>(expected.begin(), expected.end()), ids64);
+      EXPECT_EQ(expected, regex_ids) << "visible=" << proxy->storageEntryCount();
+    }
+  }
+}
+
 TEST_F(StringDictionaryTest, PercentLiteralLikeMatchesCanonicalMatcher) {
   ScopeGuard restore_test_state = [original_flag =
                                        g_enable_lazy_string_dictionary_hash_recovery,

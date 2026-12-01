@@ -430,7 +430,8 @@ class StringDictionary {
   mutable std::map<LikeCacheKey, std::shared_ptr<const std::vector<int64_t>>>
       like_i64_cache_;
   mutable size_t like_cache_size_;
-  mutable std::map<std::pair<std::string, char>, std::vector<int32_t>> regex_cache_;
+  mutable std::map<std::tuple<std::string, char, size_t>, std::vector<int32_t>>
+      regex_cache_;
   mutable size_t regex_cache_size_;
   mutable std::map<std::string, int32_t> equal_cache_;
   mutable size_t equal_cache_size_;
