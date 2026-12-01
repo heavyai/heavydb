@@ -12,6 +12,7 @@
 #include <vector>
 
 class RelAlgNode;
+class RexScalar;
 class RexSubQuery;
 
 extern bool g_enable_experimental_query_rewrites;
@@ -31,6 +32,7 @@ void hoist_filter_cond_to_cross_join(
     std::vector<std::shared_ptr<RelAlgNode>>& nodes) noexcept;
 void inline_geo_join_input_filters(
     std::vector<std::shared_ptr<RelAlgNode>>& nodes) noexcept;
+bool can_repeat_join_input_expr(const RexScalar* expr);
 void simplify_sort(std::vector<std::shared_ptr<RelAlgNode>>& nodes) noexcept;
 void sink_projected_boolean_expr_to_join(
     std::vector<std::shared_ptr<RelAlgNode>>& nodes) noexcept;

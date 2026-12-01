@@ -541,13 +541,14 @@ bool is_inlineable_scalar_compound(const RelCompound* compound) {
   }
   // The parent join consumes this work unit's columns, not its join's inputs.
   if (dynamic_cast<const RelJoin*>(compound->getInput(0)) ||
-      dynamic_cast<const RelLeftDeepInnerJoin*>(compound->getInput(0))) {
+      dynamic_cast<const RelLeftDeepInnerJoin*>(compound->getInput(0)) ||
+      !can_repeat_join_input_expr(compound->getFilterExpr())) {
     return false;
   }
   for (size_t scalar_idx = 0; scalar_idx < compound->getScalarSourcesSize();
        ++scalar_idx) {
     if (!compound->getScalarSource(scalar_idx) ||
-        dynamic_cast<const RexSubQuery*>(compound->getScalarSource(scalar_idx))) {
+        !can_repeat_join_input_expr(compound->getScalarSource(scalar_idx))) {
       return false;
     }
   }

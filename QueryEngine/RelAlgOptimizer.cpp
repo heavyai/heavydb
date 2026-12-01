@@ -2945,6 +2945,20 @@ class GeoFilterInputUseVisitor : public RexVisitor<GeoFilterInputUse> {
 
 }  // namespace
 
+bool can_repeat_join_input_expr(const RexScalar* expr) {
+  // Native function calls have no determinism metadata. In particular, SAMPLE_RATIO
+  // must be evaluated once per input row, not once per matching pair.
+  class RepeatabilityVisitor final : public RexVisitor<bool> {
+    bool visitSubQuery(const RexSubQuery*) const override { return true; }
+    bool visitOperator(const RexOperator* op) const override {
+      return dynamic_cast<const RexFunctionOperator*>(op) ||
+             RexVisitor<bool>::visitOperator(op);
+    }
+    bool aggregateResult(const bool& a, const bool& b) const override { return a || b; }
+  };
+  return !expr || !RepeatabilityVisitor().visit(expr);
+}
+
 void inline_geo_join_input_filters(
     std::vector<std::shared_ptr<RelAlgNode>>& nodes) noexcept {
   bool changed = false;
@@ -2957,7 +2971,8 @@ void inline_geo_join_input_filters(
     for (size_t input_idx = 0; input_idx < join->inputCount(); ++input_idx) {
       auto filter =
           std::dynamic_pointer_cast<const RelFilter>(join->getAndOwnInput(input_idx));
-      if (!filter || !filter->getCondition()) {
+      if (!filter || !filter->getCondition() ||
+          !can_repeat_join_input_expr(filter->getCondition())) {
         continue;
       }
 

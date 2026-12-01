@@ -95,6 +95,49 @@ class JoinNormalizationTest : public DBHandlerTestFixture {
   }
 };
 
+TEST_F(JoinNormalizationTest, GeoJoinDoesNotRepeatAnInputSample) {
+  auto& catalog = getCatalog();
+  const std::vector<std::string> fields{"id"};
+  auto scan = [&](const char* name) {
+    return std::make_shared<RelScan>(
+        catalog.getMetadataForTable(name, false), fields, catalog);
+  };
+  for (const bool sample : {false, true}) {
+    for (const bool build_side : {false, true}) {
+      auto a = scan("join_norm_fact"), b = scan("join_norm_dim");
+      std::vector<std::unique_ptr<const RexScalar>> args;
+      args.emplace_back(std::make_unique<RexInput>(a.get(), 0));
+      std::unique_ptr<const RexScalar> pred =
+          std::make_unique<RexOperator>(kISNOTNULL, args, SQLTypeInfo(kBOOLEAN, true));
+      if (sample) {
+        std::vector<std::unique_ptr<const RexScalar>> sampling;
+        sampling.emplace_back(
+            std::make_unique<RexLiteral>(0.5, kDOUBLE, kDOUBLE, 0, 0, 0, 0));
+        std::vector<std::unique_ptr<const RexScalar>> both;
+        both.emplace_back(std::move(pred));
+        both.emplace_back(std::make_unique<RexFunctionOperator>(
+            "SAMPLE_RATIO", sampling, SQLTypeInfo(kBOOLEAN, true)));
+        pred = std::make_unique<RexOperator>(kAND, both, SQLTypeInfo(kBOOLEAN, true));
+      }
+      auto filtered = std::make_shared<RelFilter>(pred, a);
+      std::vector<std::unique_ptr<const RexScalar>> geo;
+      geo.emplace_back(std::make_unique<RexInput>(filtered.get(), 0));
+      geo.emplace_back(std::make_unique<RexInput>(b.get(), 0));
+      std::unique_ptr<const RexScalar> match = std::make_unique<RexOperator>(
+          kBBOX_INTERSECT, geo, SQLTypeInfo(kBOOLEAN, true));
+      std::shared_ptr<const RelAlgNode> left = filtered, right = b;
+      if (build_side) {
+        std::swap(left, right);
+      }
+      auto join = std::make_shared<RelJoin>(left, right, match, JoinType::INNER);
+      std::vector<std::shared_ptr<RelAlgNode>> nodes{a, b, filtered, join};
+      inline_geo_join_input_filters(nodes);
+      EXPECT_EQ(join->getInput(build_side ? 1 : 0),
+                sample ? static_cast<const RelAlgNode*>(filtered.get()) : a.get());
+    }
+  }
+}
+
 TEST_F(JoinNormalizationTest, FilteredGroupsInSpatialJoinOnCpu) {
   const auto old_mode = getExecuteMode();
   ASSERT_TRUE(setExecuteMode(TExecuteMode::CPU));
