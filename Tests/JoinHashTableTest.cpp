@@ -11,6 +11,7 @@
 #include "QueryEngine/ExtensionFunctionsWhitelist.h"
 #include "QueryEngine/ExternalCacheInvalidators.h"
 #include "QueryEngine/JoinHashTable/BoundingBoxIntersectJoinHashTable.h"
+#include "QueryEngine/JoinHashTable/Builders/BaselineHashTableBuilder.h"
 #include "QueryEngine/JoinHashTable/Runtime/HashJoinRuntime.h"
 #include "QueryEngine/ResultSet.h"
 #include "QueryRunner/QueryRunner.h"
@@ -25,6 +26,7 @@
 
 #include <array>
 #include <csignal>
+#include <cstring>
 #include <exception>
 #include <limits>
 #include <memory>
@@ -48,6 +50,93 @@ ExecutorDeviceType g_device_type;
 class Build : public TestHelpers::TbbPrivateServerKiller {};
 class MultiFragmentTest : public TestHelpers::TbbPrivateServerKiller {};
 class Other : public TestHelpers::TbbPrivateServerKiller {};
+
+template <typename Key>
+void checkEmptyBaselineSlots(Executor* executor, const bool gpu) {
+  constexpr size_t slots = 2;
+  for (const auto layout : {HashType::OneToOne, HashType::OneToMany}) {
+    SCOPED_TRACE(::testing::Message()
+                 << "gpu=" << gpu << " key bytes=" << sizeof(Key)
+                 << " one-to-one=" << (layout == HashType::OneToOne));
+    const BaselineHashTableEntryInfo info(slots, 0, 4, 2, sizeof(Key), layout);
+    const auto size = info.computeHashTableSize();
+    const auto copy_out = [&](void* dst, const void* src, size_t bytes) {
+      if (gpu) {
+        executor->getCudaAllocator(0)->copyFromDevice(dst, src, bytes, "empty table");
+      } else {
+        std::memcpy(dst, src, bytes);
+      }
+    };
+    // Recycle storage with live-looking keys. The assertions do not depend on the
+    // allocator returning this particular block.
+    {
+      BaselineHashTable prior(gpu ? MemoryLevel::GPU_LEVEL : MemoryLevel::CPU_LEVEL,
+                              info,
+                              executor->maxCpuSlabSize(),
+                              gpu ? executor->getDataMgr() : nullptr,
+                              gpu ? 0 : -1);
+      const std::vector<Key> stale(size / sizeof(Key), Key{3});
+      if (gpu) {
+        executor->getCudaAllocator(0)->copyToDevice(
+            prior.getGpuBuffer(), stale.data(), size, "prior table");
+      } else {
+        std::memcpy(prior.getCpuBuffer(), stale.data(), size);
+      }
+    }
+    BaselineJoinHashTableBuilder builder;
+    if (gpu) {
+      ASSERT_EQ(0,
+                builder.initHashTableOnGpu<GenericKeyHandler>(
+                    nullptr, {}, JoinType::INNER, info, 0, executor, {}));
+    } else {
+      ASSERT_EQ(0,
+                builder.initHashTableOnCpu<GenericKeyHandler>(
+                    nullptr, {}, {}, {}, {}, {}, info, JoinType::INNER, executor, {}));
+    }
+    const auto table = builder.getHashTable();
+    ASSERT_EQ(slots, table->getEntryCount());
+    const auto* buffer = gpu ? table->getGpuBuffer() : table->getCpuBuffer();
+    ASSERT_NE(nullptr, buffer);
+    const auto stride = info.computeKeySize() / sizeof(Key);
+    std::vector<Key> keys(slots * stride);
+    copy_out(keys.data(), buffer, keys.size() * sizeof(Key));
+    for (size_t i = 0; i < keys.size(); i += stride) {
+      EXPECT_EQ(std::numeric_limits<Key>::max(), keys[i]);
+      EXPECT_EQ(std::numeric_limits<Key>::max(), keys[i + 1]);
+      if (layout == HashType::OneToOne) {
+        EXPECT_EQ(-1, keys[i + 2]);
+      }
+    }
+    if (layout == HashType::OneToMany) {
+      std::array<int32_t, 2 * slots> offsets_and_counts;
+      copy_out(offsets_and_counts.data(),
+               buffer + keys.size() * sizeof(Key),
+               sizeof(offsets_and_counts));
+      EXPECT_EQ((std::array<int32_t, 4>{-1, -1, 0, 0}), offsets_and_counts);
+    }
+  }
+}
+
+TEST_F(Build, EmptyBaselineTableInitializesAllocatedSlots) {
+  auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+  checkEmptyBaselineSlots<int32_t>(executor.get(), false);
+  checkEmptyBaselineSlots<int64_t>(executor.get(), false);
+}
+
+#ifdef HAVE_CUDA
+TEST_F(Build, EmptyGpuBaselineTableInitializesAllocatedSlots) {
+  if (!QR::get()->gpusPresent()) {
+    GTEST_SKIP() << "No GPU available";
+  }
+  auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+  if (!executor->isDevicesToUseInitialized()) {
+    executor->mockDeviceIdSelectionLogicToOnlyUseSingleDevice();
+  }
+  executor->initializeCudaAllocator();
+  checkEmptyBaselineSlots<int32_t>(executor.get(), true);
+  checkEmptyBaselineSlots<int64_t>(executor.get(), true);
+}
+#endif
 
 TEST_F(Build, PerfectOneToOneNullSlotBoundary) {
   constexpr int32_t null_value = std::numeric_limits<int32_t>::min();

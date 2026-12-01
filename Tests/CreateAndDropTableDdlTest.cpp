@@ -10,6 +10,7 @@
  */
 
 #include <gtest/gtest.h>
+#include <array>
 #include <boost/algorithm/string/case_conv.hpp>
 #include <boost/algorithm/string/join.hpp>
 #include <boost/filesystem.hpp>
@@ -7346,6 +7347,8 @@ TEST_F(JoinShapeExecutionTest, GroupedMembershipPreservesProbeRowsAcrossJoins) {
 class JoinCacheHistoryTest : public TableConstraintTest,
                              public ::testing::WithParamInterface<bool> {
  protected:
+  void createFilteredGroupTables();
+  static const std::array<std::string, 9> filteredGroupQueries;
   [[nodiscard]] ScopeGuard configureSession() {
     ScopeGuard restore = [this,
                           mode = getExecuteMode(),
@@ -7402,8 +7405,7 @@ TEST_P(JoinCacheHistoryTest, DistinctJoinAfterGroupedExistsAndNotIn) {
       {});
 }
 
-TEST_P(JoinCacheHistoryTest, FilteredGroupAfterEightWarmups) {
-  const auto restore = configureSession();
+void JoinCacheHistoryTest::createFilteredGroupTables() {
   sql("CREATE TABLE d0 (k1 INTEGER NOT NULL, k2 INTEGER NOT NULL, name TEXT "
       "ENCODING DICT(32), grp INTEGER, v INTEGER);");
   sql("CREATE TABLE d1 (k1 INTEGER NOT NULL, k2 INTEGER NOT NULL, name TEXT "
@@ -7413,54 +7415,97 @@ TEST_P(JoinCacheHistoryTest, FilteredGroupAfterEightWarmups) {
       "INTEGER, b INTEGER NOT NULL, v INTEGER, s TEXT ENCODING DICT(32));");
   sql("CREATE TABLE f1 (id INTEGER NOT NULL, d0_k1 INTEGER NOT NULL, d0_k2 "
       "INTEGER NOT NULL, d1_k1 INTEGER NOT NULL, a INTEGER, v INTEGER);");
+}
+
+const std::array<std::string, 9> JoinCacheHistoryTest::filteredGroupQueries{
+    "SELECT d.name, COUNT(DISTINCT f.a) FROM f1 f JOIN d0 d ON f.d0_k1 = d.k1 "
+    "AND f.d0_k2 = d.k2 WHERE f.d0_k2 > 0 GROUP BY d.name;",
+    "SELECT f.s, COUNT(DISTINCT f.a) FROM f0 f JOIN d0 d ON f.d0_k1 = d.k1 AND "
+    "f.d0_k2 = d.k2 GROUP BY f.s;",
+    "SELECT d.name, f1.id, f1.v FROM f0 f1 JOIN d1 d ON f1.d1_k1 = d.k1 AND "
+    "f1.d1_k2 = d.k2 WHERE f1.v = (SELECT MIN(f2.v) FROM f0 f2 WHERE f2.d1_k1 "
+    "= f1.d1_k1);",
+    "SELECT DISTINCT d.grp, d.name FROM d1 d JOIN f0 n ON TRUE WHERE d.dv "
+    "BETWEEN 3.0 AND 3.0;",
+    "SELECT f1.id, f1.d1_k1, f1.v FROM f1 f1 WHERE f1.v = (SELECT MIN(f2.v) "
+    "FROM f1 f2 WHERE f2.d1_k1 = f1.d1_k1);",
+    "SELECT f1.id, f1.d1_k1, f1.v FROM f0 f1 WHERE f1.v = (SELECT MIN(f2.v) "
+    "FROM f0 f2 WHERE f2.d1_k1 = f1.d1_k1 AND f2.b IS NOT NULL);",
+    "SELECT d.k1, d.k2, COUNT(f.id) FROM d0 d LEFT JOIN f1 f ON f.d0_k1 = d.k1 "
+    "AND f.d0_k2 = d.k2 GROUP BY d.k1, d.k2 HAVING COUNT(f.id) IS NOT NULL;",
+    "SELECT d.k1, d.k2, d.grp, COUNT(DISTINCT f.d1_k1) FROM d0 d JOIN f0 f ON "
+    "f.d0_k1 = d.k1 AND f.d0_k2 = d.k2 WHERE d.v IS NOT NULL GROUP BY d.k1, d.k2, "
+    "d.grp;",
+    "SELECT d.k1, d.k2, d.name, COUNT(f.b) FROM d1 d JOIN f0 f ON f.d1_k1 = "
+    "d.k1 AND f.d1_k2 = d.k2 WHERE d.dv = 2.5 GROUP BY d.k1, d.k2, d.name;"};
+
+TEST_P(JoinCacheHistoryTest, FilteredGroupAfterEightWarmups) {
+  const auto restore = configureSession();
+  createFilteredGroupTables();
   sql("INSERT INTO d0 VALUES (1, 1, 'one', 2, 3);");
   sql("INSERT INTO d1 VALUES (10, 20, 'ten', 3, 3.0);");
   sql("INSERT INTO f0 VALUES (21,1,1,10,20,7,1,8,'u'), (22,1,1,10,20,7,2,5,'u'), "
       "(23,1,1,10,20,NULL,2,NULL,'u');");
   sql("INSERT INTO f1 VALUES (31,1,1,10,7,6), (32,1,1,10,7,4);");
 
-  const std::string final_query =
-      "SELECT d.k1, d.k2, d.name, COUNT(f.b) FROM d1 d JOIN f0 f ON f.d1_k1 = "
-      "d.k1 AND f.d1_k2 = d.k2 WHERE d.dv = 2.5 GROUP BY d.k1, d.k2, d.name;";
   TQueryResult plan;
-  sql(plan, "EXPLAIN PLAN " + final_query);
+  sql(plan, "EXPLAIN PLAN " + filteredGroupQueries.back());
   const auto& steps = plan.row_set.columns.at(0).data.str_col.at(0);
   ASSERT_NE(steps.find("RelLeftDeepInnerJoin"), std::string::npos) << steps;
   ASSERT_EQ(steps.find("STEP "), std::string::npos) << steps;
 
   // No ORDER BY, cache clearing, or extra SQL between the eight warmups and the read.
-  const std::vector<std::pair<std::string, ExpectedResult>> history{
-      {"SELECT d.name, COUNT(DISTINCT f.a) FROM f1 f JOIN d0 d ON f.d0_k1 = d.k1 "
-       "AND f.d0_k2 = d.k2 WHERE f.d0_k2 > 0 GROUP BY d.name;",
-       {{"one", i(1)}}},
-      {"SELECT f.s, COUNT(DISTINCT f.a) FROM f0 f JOIN d0 d ON f.d0_k1 = d.k1 AND "
-       "f.d0_k2 = d.k2 GROUP BY f.s;",
-       {{"u", i(1)}}},
-      {"SELECT d.name, f1.id, f1.v FROM f0 f1 JOIN d1 d ON f1.d1_k1 = d.k1 AND "
-       "f1.d1_k2 = d.k2 WHERE f1.v = (SELECT MIN(f2.v) FROM f0 f2 WHERE f2.d1_k1 "
-       "= f1.d1_k1);",
-       {{"ten", i(22), i(5)}}},
-      {"SELECT DISTINCT d.grp, d.name FROM d1 d JOIN f0 n ON TRUE WHERE d.dv "
-       "BETWEEN 3.0 AND 3.0;",
-       {{i(3), "ten"}}},
-      {"SELECT f1.id, f1.d1_k1, f1.v FROM f1 f1 WHERE f1.v = (SELECT MIN(f2.v) "
-       "FROM f1 f2 WHERE f2.d1_k1 = f1.d1_k1);",
-       {{i(32), i(10), i(4)}}},
-      {"SELECT f1.id, f1.d1_k1, f1.v FROM f0 f1 WHERE f1.v = (SELECT MIN(f2.v) "
-       "FROM f0 f2 WHERE f2.d1_k1 = f1.d1_k1 AND f2.b IS NOT NULL);",
-       {{i(22), i(10), i(5)}}},
-      {"SELECT d.k1, d.k2, COUNT(f.id) FROM d0 d LEFT JOIN f1 f ON f.d0_k1 = d.k1 "
-       "AND f.d0_k2 = d.k2 GROUP BY d.k1, d.k2 HAVING COUNT(f.id) IS NOT NULL;",
-       {{i(1), i(1), i(2)}}},
-      {"SELECT d.k1, d.k2, d.grp, COUNT(DISTINCT f.d1_k1) FROM d0 d JOIN f0 f ON "
-       "f.d0_k1 = d.k1 AND f.d0_k2 = d.k2 WHERE d.v IS NOT NULL GROUP BY d.k1, "
-       "d.k2, d.grp;",
-       {{i(1), i(1), i(2), i(1)}}},
-      {final_query, {}}};
-  for (const auto& [query, expected] : history) {
-    SCOPED_TRACE(query);
-    ASSERT_NO_FATAL_FAILURE(sqlAndCompareResult(query, expected));
+  const std::array<ExpectedResult, 9> expected{{{{"one", i(1)}},
+                                                {{"u", i(1)}},
+                                                {{"ten", i(22), i(5)}},
+                                                {{i(3), "ten"}},
+                                                {{i(32), i(10), i(4)}},
+                                                {{i(22), i(10), i(5)}},
+                                                {{i(1), i(1), i(2)}},
+                                                {{i(1), i(1), i(2), i(1)}},
+                                                {}}};
+  for (size_t n = 0; n < filteredGroupQueries.size(); ++n) {
+    SCOPED_TRACE(filteredGroupQueries[n]);
+    ASSERT_NO_FATAL_FAILURE(sqlAndCompareResult(filteredGroupQueries[n], expected[n]));
   }
+}
+
+TEST_P(JoinCacheHistoryTest, EmptyBuildAfterEightWarmups) {
+  const auto restore = configureSession();
+  createFilteredGroupTables();
+  sql("INSERT INTO d0 VALUES (3,4,'d',2,3), (1,3,NULL,NULL,5), "
+      "(2,4,'d',0,4), (2,2,'d',1,3);");
+  sql("INSERT INTO d1 VALUES (2,3,'d',3,3.0);");
+  sql("INSERT INTO f0 VALUES (16,2,1,1,1,3,3,4,NULL), (17,3,4,2,3,6,1,NULL,'c');");
+  sql("INSERT INTO f1 VALUES (12,2,4,3,NULL,6), (13,3,1,3,4,0);");
+
+  const auto& q = filteredGroupQueries;
+  sqlAndCompareResult(q[0], {{"d", i(0)}});
+  sqlAndCompareResult(q[1], {{"c", i(1)}});
+  sqlAndCompareResult(q[2], {});
+  sqlAndCompareResult(q[3], {{i(3), "d"}});
+  sqlAndCompareResult(q[4], {{i(13), i(3), i(0)}});
+  sqlAndCompareResult(q[5], {{i(16), i(1), i(4)}});
+
+  // Compare the four groups without adding an ORDER BY to the warmup.
+  TQueryResult groups;
+  sql(groups, q[6]);
+  const auto& cols = groups.row_set.columns;
+  ASSERT_EQ(3u, cols.size());
+  for (const auto& c : cols) {
+    ASSERT_EQ((std::vector<bool>(4, false)), c.nulls);
+    ASSERT_EQ(4u, c.data.int_col.size());
+  }
+  std::vector<std::array<int64_t, 3>> rows;
+  for (size_t r = 0; r < 4; ++r) {
+    rows.push_back(
+        {cols[0].data.int_col[r], cols[1].data.int_col[r], cols[2].data.int_col[r]});
+  }
+  std::sort(rows.begin(), rows.end());
+  EXPECT_EQ((decltype(rows){{1, 3, 0}, {2, 2, 0}, {2, 4, 1}, {3, 4, 0}}), rows);
+
+  sqlAndCompareResult(q[7], {{i(3), i(4), i(2), i(1)}});
+  sqlAndCompareResult(q[8], {});
 }
 
 INSTANTIATE_TEST_SUITE_P(HashCache,
