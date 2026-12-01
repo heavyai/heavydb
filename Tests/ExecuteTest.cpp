@@ -25195,6 +25195,68 @@ TEST_F(Select, WindowFunctionAggregate) {
   run_ddl_statement("DROP TABLE IF EXISTS empty_tbl;");
 }
 
+TEST_F(Select, WindowFunctionRankGpuOrderColumnTypes) {
+  const auto dt = ExecutorDeviceType::GPU;
+  SKIP_NO_GPU_P(dt);
+
+  const std::string table{"window_rank_gpu_types"};
+  const auto drop = "DROP TABLE IF EXISTS " + table + ";";
+  run_ddl_statement(drop);
+  g_sqlite_comparator.query(drop);
+  ScopeGuard cleanup = [&] {
+    run_ddl_statement(drop);
+    g_sqlite_comparator.query(drop);
+  };
+  run_ddl_statement(
+      "CREATE TABLE " + table +
+      " (id INT, p INT, q INT, i INT, i8 INT ENCODING FIXED(8), i16 INT ENCODING "
+      "FIXED(16), s SMALLINT, s8 SMALLINT ENCODING FIXED(8), t TINYINT, k BIGINT, c "
+      "BIGINT ENCODING FIXED(32));");
+  g_sqlite_comparator.query(
+      "CREATE TABLE " + table +
+      " (id INT, p INT, q INT, i INT, i8 INT, i16 INT, s SMALLINT, s8 SMALLINT, t "
+      "TINYINT, k BIGINT, c BIGINT);");
+  // p has two partitions larger than one warp and q has partitions that fit in one.
+  for (int id = 0; id < 80; ++id) {
+    const auto value =
+        id % 11 == 0 ? std::string{"NULL"} : std::to_string(id * 7 % 13 - 6);
+    std::string row = "INSERT INTO " + table + " VALUES (" + std::to_string(id) + "," +
+                      std::to_string(id % 2) + "," + std::to_string(id / 8);
+    for (int col = 0; col < 8; ++col) {
+      row += "," + value;
+    }
+    row += ");";
+    run_multiple_agg(row, ExecutorDeviceType::CPU);
+    g_sqlite_comparator.query(row);
+  }
+  ScopeGuard restore_flags = [retry = g_allow_cpu_retry,
+                              step_retry = g_allow_query_step_cpu_retry,
+                              pipeline = g_enable_result_reduction_pipeline] {
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step_retry;
+    g_enable_result_reduction_pipeline = pipeline;
+  };
+  g_allow_cpu_retry = false;
+  g_allow_query_step_cpu_retry = false;
+  g_enable_result_reduction_pipeline = true;
+
+  for (const auto& column : {"i", "i8", "i16", "s", "s8", "t", "k", "c"}) {
+    for (const auto& partition : {"p", "q"}) {
+      for (const auto& order :
+           {"ASC NULLS FIRST", "ASC NULLS LAST", "DESC NULLS FIRST", "DESC NULLS LAST"}) {
+        SCOPED_TRACE(::testing::Message() << "column=" << column << " partition="
+                                          << partition << " order=" << order);
+        const std::string over = std::string{"OVER (PARTITION BY "} + partition +
+                                 " ORDER BY " + column + " " + order + ")";
+        const auto query = "SELECT id, RANK() " + over + ", DENSE_RANK() " + over +
+                           " FROM " + table + " ORDER BY id;";
+        c(query, query, ExecutorDeviceType::CPU);
+        c(query, query, dt);
+      }
+    }
+  }
+}
+
 TEST_F(Select, WindowFunctionAggregateNoOrder) {
   auto dt = ExecutorDeviceType::CPU;
   for (std::string table_name : {"test_window_func", "test_window_func_multi_frag"}) {

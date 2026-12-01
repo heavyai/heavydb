@@ -558,70 +558,9 @@ bool compute_window_rank_on_gpu(const int32_t* payload,
   switch (order_type) {
     case kBOOLEAN:
     case kTINYINT:
-      return compute_window_rank_on_gpu_typed<int8_t, int8_t>(payload,
-                                                              offsets,
-                                                              counts,
-                                                              elem_count,
-                                                              partition_count,
-                                                              max_partition_count,
-                                                              order_col,
-                                                              order_col_nullable,
-                                                              order_null_pattern,
-                                                              desc,
-                                                              nulls_first,
-                                                              rank_kind,
-                                                              output,
-                                                              allocator,
-                                                              cuda_stream);
     case kSMALLINT:
-      return compute_window_rank_on_gpu_typed<int16_t, int16_t>(payload,
-                                                                offsets,
-                                                                counts,
-                                                                elem_count,
-                                                                partition_count,
-                                                                max_partition_count,
-                                                                order_col,
-                                                                order_col_nullable,
-                                                                order_null_pattern,
-                                                                desc,
-                                                                nulls_first,
-                                                                rank_kind,
-                                                                output,
-                                                                allocator,
-                                                                cuda_stream);
     case kINT:
     case kDATE:
-      return order_type_size == 2
-                 ? compute_window_rank_on_gpu_typed<int16_t, int16_t>(payload,
-                                                                      offsets,
-                                                                      counts,
-                                                                      elem_count,
-                                                                      partition_count,
-                                                                      max_partition_count,
-                                                                      order_col,
-                                                                      order_col_nullable,
-                                                                      order_null_pattern,
-                                                                      desc,
-                                                                      nulls_first,
-                                                                      rank_kind,
-                                                                      output,
-                                                                      allocator,
-                                                                      cuda_stream)
-                 : compute_window_rank_on_gpu_typed<int32_t, int32_t>(payload,
-                                                                      offsets,
-                                                                      counts,
-                                                                      elem_count,
-                                                                      partition_count,
-                                                                      max_partition_count,
-                                                                      order_col,
-                                                                      order_col_nullable,
-                                                                      order_null_pattern,
-                                                                      desc,
-                                                                      nulls_first,
-                                                                      rank_kind,
-                                                                      output,
-                                                                      allocator,
-                                                                      cuda_stream);
     case kBIGINT:
     case kTIME:
     case kTIMESTAMP:
