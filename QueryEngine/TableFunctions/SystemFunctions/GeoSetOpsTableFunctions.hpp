@@ -6,12 +6,12 @@
 /*
   Geo set-operation table functions: aggregate-style set operations over
   geometry columns via the TF cursor mechanism. Emulates the PostGIS
-  ST_Union aggregate — dissolves all geometries in the input column into a
-  single output geometry — which the grouped-aggregate machinery cannot
-  carry (variable-length aggregate state, see ledger D2).
+  ST_Union / ST_Collect aggregates — which the grouped-aggregate machinery
+  cannot carry (variable-length aggregate state, see ledger D2).
 
   Usage:
     SELECT * FROM TABLE(tf_geo_union(cursor(SELECT geom FROM parcels)));
+    SELECT * FROM TABLE(tf_geo_collect(cursor(SELECT geom FROM parcels)));
 
   Input column type: GeoPolygon or GeoMultiPolygon (the dissolve case).
   Output: a single row, GeoMultiPolygon (a polygon union can split).
@@ -27,6 +27,82 @@
 #pragma once
 
 #include "../../heavydbTypes.h"
+
+#ifndef __CUDACC__
+
+#include <iterator>
+
+namespace tf_geo_setops_detail {
+
+// Polygon element -> list-of-polygons coords (always 3-level internally).
+inline std::vector<std::vector<std::vector<double>>> asPolygonList(
+    const Geo::Polygon& poly) {
+  return {poly.toCoords()};
+}
+inline std::vector<std::vector<std::vector<double>>> asPolygonList(
+    const Geo::MultiPolygon& mpoly) {
+  return mpoly.toCoords();
+}
+
+}  // namespace tf_geo_setops_detail
+
+// clang-format off
+/*
+  UDTF: tf_geo_collect__cpu_template(TableFunctionManager,
+  Cursor<Column<T> geoms>) -> Column<GeoMultiPolygon> collected,
+  T=[GeoPolygon, GeoMultiPolygon]
+
+  ST_Collect analogue: concatenates all polygon components into one
+  MULTIPOLYGON with NO dissolving (overlap preserved). Pure coordinate
+  repack — no GEOS dependency.
+*/
+// clang-format on
+
+template <typename T>
+TEMPLATE_NOINLINE int32_t tf_geo_collect__cpu_template(
+    TableFunctionManager& mgr,
+    const Column<T>& geoms,
+    Column<GeoMultiPolygon>& collected) {
+  std::vector<std::vector<std::vector<double>>> out;
+  for (int64_t i = 0; i < geoms.size(); ++i) {
+    if (geoms.isNull(i)) {
+      continue;
+    }
+    try {
+      auto polys = tf_geo_setops_detail::asPolygonList(geoms[i]);
+      out.insert(out.end(),
+                 std::make_move_iterator(polys.begin()),
+                 std::make_move_iterator(polys.end()));
+    } catch (const std::exception& e) {
+      return mgr.ERROR_MESSAGE(std::string("tf_geo_collect: toCoords failed: ") +
+                               e.what());
+    }
+  }
+
+  if (out.empty()) {
+    mgr.set_output_item_values_total_number(0, 0);
+    mgr.set_output_row_size(1);
+    collected.setNull(0);
+    return 1;
+  }
+
+  int64_t total_points = 0;
+  for (const auto& poly : out) {
+    for (const auto& ring : poly) {
+      total_points += static_cast<int64_t>(ring.size() / 2);
+    }
+  }
+  mgr.set_output_item_values_total_number(0, total_points);
+  mgr.set_output_row_size(1);
+  const auto status = collected[0].fromCoords(out);
+  if (status != FlatBufferManager::Status::Success) {
+    return mgr.ERROR_MESSAGE("tf_geo_collect: fromCoords failed: " +
+                             ::toString(status));
+  }
+  return 1;
+}
+
+#endif  // !__CUDACC__
 
 #if defined(ENABLE_GEOS) && !defined(__CUDACC__)
 
@@ -178,16 +254,6 @@ inline GEOSGeometry* geosPolygonFromRings(
     }
   }
   return g.geom_createpolygon_r(ctx, shell, holes.data(), nholes);
-}
-
-// Polygon element -> list-of-polygons coords (always 3-level internally).
-inline std::vector<std::vector<std::vector<double>>> asPolygonList(
-    const Geo::Polygon& poly) {
-  return {poly.toCoords()};
-}
-inline std::vector<std::vector<std::vector<double>>> asPolygonList(
-    const Geo::MultiPolygon& mpoly) {
-  return mpoly.toCoords();
 }
 
 inline std::vector<double> flatCoordsFromRing(const GeosApi& g,
