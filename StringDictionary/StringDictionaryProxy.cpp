@@ -490,7 +490,8 @@ StringDictionaryProxy::IdMap StringDictionaryProxy::buildUnionTranslationMapToOt
       source_dict_id, dest_dict_id, source_proxy_read_lock, dest_proxy_write_lock);
 
   const bool has_string_ops = string_ops.size();
-  if (g_enable_lazy_string_dictionary_hash_recovery && has_string_ops &&
+  const bool use_fast_translation = g_enable_fast_string_op_translation && has_string_ops;
+  if (use_fast_translation && g_enable_lazy_string_dictionary_hash_recovery &&
       this == dest_proxy && generation_ >= 0 && transientEntryCountUnlocked() <= 1024 &&
       !string_dict_->isHashTableRecovered()) {
     auto id_map = initIdMap();
@@ -593,24 +594,73 @@ StringDictionaryProxy::IdMap StringDictionaryProxy::buildUnionTranslationMapToOt
     // Process stored strings
     {
       auto stored_timer = DEBUG_TIMER("UnionTranslationMapToOtherProxy:StoredStrings");
-      auto* translation_map_stored_entries_ptr = id_map.storageData();
+      if (use_fast_translation) {
+        auto* translation_map_stored_entries_ptr = id_map.storageData();
 
-      string_dict_->fillStringOpUnionTranslationMap(
-          translation_map_stored_entries_ptr,
-          map_domain_end,
-          string_ops,
-          mask_functor,
-          [dest_proxy](std::string_view processed_string) {
-            dest_proxy->getOrAddTransientUnlocked(processed_string);
-          },
-          [dest_proxy](std::string_view processed_string) {
-            return dest_proxy->lookupTransientStringUnlocked(processed_string);
-          });
+        string_dict_->fillStringOpUnionTranslationMap(
+            translation_map_stored_entries_ptr,
+            map_domain_end,
+            string_ops,
+            mask_functor,
+            [dest_proxy](std::string_view processed_string) {
+              dest_proxy->getOrAddTransientUnlocked(processed_string);
+            },
+            [dest_proxy](std::string_view processed_string) {
+              return dest_proxy->lookupTransientStringUnlocked(processed_string);
+            });
+      } else {
+        // Use getStringsForRange to safely retrieve strings with masking
+        std::vector<std::string> processed_strings =
+            string_dict_->getStringsForRange(0, map_domain_end, string_ops, mask_functor);
+
+        tbb::concurrent_unordered_set<std::string> unique_strings;
+
+        tbb::parallel_for(tbb::blocked_range<int32_t>(0, map_domain_end),
+                          [&](const tbb::blocked_range<int32_t>& range) {
+                            for (int32_t source_string_id = range.begin();
+                                 source_string_id != range.end();
+                                 ++source_string_id) {
+                              const auto& processed_string =
+                                  processed_strings[source_string_id];
+                              if (!processed_string.empty()) {
+                                unique_strings.insert(processed_string);
+                              }
+                            }
+                          });
+
+        // Insert unique strings into destination proxy
+        {
+          auto dedup_timer = DEBUG_TIMER("UnionTranslationMapToOtherProxy:DedupStrings");
+          for (const auto& str : unique_strings) {
+            dest_proxy->getOrAddTransientUnlocked(str);
+          }
+        }
+
+        // Map processed strings to destination IDs
+        {
+          auto map_timer = DEBUG_TIMER("UnionTranslationMapToOtherProxy:MapStrings");
+          tbb::parallel_for(
+              tbb::blocked_range<int32_t>(0, map_domain_end),
+              [&](const tbb::blocked_range<int32_t>& range) {
+                for (int32_t source_string_id = range.begin();
+                     source_string_id != range.end();
+                     ++source_string_id) {
+                  if (id_map[source_string_id] == StringDictionary::INVALID_STR_ID) {
+                    const auto& processed_string = processed_strings[source_string_id];
+                    if (!processed_string.empty()) {
+                      id_map[source_string_id] =
+                          dest_proxy->lookupTransientStringUnlocked(processed_string);
+                    }
+                  }
+                }
+              });
+        }
+      }
     }
   }
 
   // Update id_map range
-  if (has_string_ops) {
+  if (use_fast_translation) {
     tightenStringOpTranslationMapRange(id_map);
   } else {
     const size_t num_dest_transients = dest_proxy->transientEntryCountUnlocked();

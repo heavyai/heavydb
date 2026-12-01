@@ -374,6 +374,10 @@ TEST_F(StringDictionaryTest, LazyHashRecoveryDefersLookupIndex) {
 }
 
 TEST_F(StringDictionaryProxyTest, LazySelfStringOpUnionPreservesCanonicalPersistedIds) {
+  ScopeGuard restore_translation = [old = g_enable_fast_string_op_translation] {
+    g_enable_fast_string_op_translation = old;
+  };
+  g_enable_fast_string_op_translation = true;
   ScopeGuard restore_flag = [original = g_enable_lazy_string_dictionary_hash_recovery] {
     g_enable_lazy_string_dictionary_hash_recovery = original;
   };
@@ -428,6 +432,10 @@ TEST_F(StringDictionaryProxyTest, LazySelfStringOpUnionPreservesCanonicalPersist
 }
 
 TEST_F(StringDictionaryProxyTest, LazySelfSubstringUnionHandlesAbsentSourceLengths) {
+  ScopeGuard restore_translation = [old = g_enable_fast_string_op_translation] {
+    g_enable_fast_string_op_translation = old;
+  };
+  g_enable_fast_string_op_translation = true;
   ScopeGuard restore_flag = [original = g_enable_lazy_string_dictionary_hash_recovery] {
     g_enable_lazy_string_dictionary_hash_recovery = original;
   };
@@ -476,6 +484,10 @@ TEST_F(StringDictionaryProxyTest, LazySelfSubstringUnionHandlesAbsentSourceLengt
 }
 
 TEST_F(StringDictionaryProxyTest, LazySelfStringOpUnionCoalescesParallelCandidates) {
+  ScopeGuard restore_translation = [old = g_enable_fast_string_op_translation] {
+    g_enable_fast_string_op_translation = old;
+  };
+  g_enable_fast_string_op_translation = true;
   ScopeGuard restore_flag = [original = g_enable_lazy_string_dictionary_hash_recovery] {
     g_enable_lazy_string_dictionary_hash_recovery = original;
   };
@@ -1371,6 +1383,109 @@ TEST_F(StringDictionaryTest, TransientUnion) {
     ASSERT_EQ(4, sdp_lhs.getIdOfString("g"));
     ASSERT_EQ(5, sdp_lhs.getIdOfString("h"));
     ASSERT_EQ(6, sdp_lhs.getIdOfString("i"));
+  }
+}
+
+TEST_F(StringDictionaryProxyTest, StringOpTranslationMapRangeCoversTranslatedIds) {
+  const DictRef dict_ref(-1, 6);
+  auto dictionary =
+      std::make_shared<StringDictionary>(dict_ref, "", true, false, g_cache_string_hash);
+  const std::vector<std::string> strings{"13-555", "31-555", "13-777", "a", "13"};
+  std::vector<int32_t> string_ids(strings.size());
+  dictionary->getOrAddBulk(strings, string_ids.data());
+
+  const auto make_substring_op = [](const int64_t start_value,
+                                    const int64_t length_value) {
+    Datum start;
+    start.bigintval = start_value;
+    Datum length;
+    length.bigintval = length_value;
+    return StringOps_Namespace::StringOps({StringOps_Namespace::StringOpInfo(
+        SqlStringOpKind::SUBSTRING,
+        SQLTypeInfo(kTEXT),
+        {{1, {kBIGINT, start}}, {2, {kBIGINT, length}}})});
+  };
+  // The range must be exactly the span of the translated ids that are not null.
+  const auto expect_tight_range = [&](const auto& id_map) {
+    bool has_translated_id = false;
+    int32_t min_id{0};
+    int32_t max_id{0};
+    for (size_t i = 0; i < strings.size(); ++i) {
+      const auto id = id_map[i];
+      ASSERT_NE(StringDictionary::INVALID_STR_ID, id);
+      if (id == inline_int_null_value<int32_t>()) {
+        continue;
+      }
+      min_id = has_translated_id ? std::min(min_id, id) : id;
+      max_id = has_translated_id ? std::max(max_id, id) : id;
+      has_translated_id = true;
+    }
+    EXPECT_EQ(has_translated_id ? min_id : 0, id_map.rangeStart());
+    EXPECT_EQ(has_translated_id ? max_id + 1 : 0, id_map.rangeEnd());
+  };
+
+  ScopeGuard restore = [old = g_enable_fast_string_op_translation] {
+    g_enable_fast_string_op_translation = old;
+  };
+  g_enable_fast_string_op_translation = false;
+  StringDictionaryProxy default_proxy(
+      dictionary, dict_ref, dictionary->storageEntryCount());
+  const auto default_map = default_proxy.buildUnionTranslationMapToOtherProxy(
+      &default_proxy, make_substring_op(50, 3));
+  EXPECT_EQ(inline_int_null_value<int32_t>(), default_map[0]);
+  EXPECT_EQ(0, default_map.rangeStart());
+  EXPECT_EQ(static_cast<int32_t>(strings.size()), default_map.rangeEnd());
+
+  g_enable_fast_string_op_translation = true;
+  // Transient and persisted results, with no nulls.
+  StringDictionaryProxy all_translated_proxy(
+      dictionary, dict_ref, dictionary->storageEntryCount());
+  const auto all_translated_map =
+      all_translated_proxy.buildUnionTranslationMapToOtherProxy(&all_translated_proxy,
+                                                                make_substring_op(1, 2));
+  EXPECT_EQ(string_ids.back(), all_translated_map[0]);
+  EXPECT_LT(all_translated_map[1], StringDictionary::INVALID_STR_ID);
+  expect_tight_range(all_translated_map);
+
+  // Strings that the operation maps to null do not widen the range.
+  StringDictionaryProxy some_null_proxy(
+      dictionary, dict_ref, dictionary->storageEntryCount());
+  const auto some_null_map = some_null_proxy.buildUnionTranslationMapToOtherProxy(
+      &some_null_proxy, make_substring_op(5, 3));
+  EXPECT_EQ(inline_int_null_value<int32_t>(), some_null_map[3]);
+  expect_tight_range(some_null_map);
+
+  // No translated ids at all gives an empty range.
+  StringDictionaryProxy all_null_proxy(
+      dictionary, dict_ref, dictionary->storageEntryCount());
+  const auto all_null_map = all_null_proxy.buildUnionTranslationMapToOtherProxy(
+      &all_null_proxy, make_substring_op(50, 3));
+  EXPECT_EQ(0, all_null_map.rangeStart());
+  EXPECT_EQ(0, all_null_map.rangeEnd());
+  expect_tight_range(all_null_map);
+
+  // Separate dictionaries: repeated persisted output, new transient, and SQL NULL.
+  const DictRef dest_ref(-1, 7);
+  auto dest =
+      std::make_shared<StringDictionary>(dest_ref, "", true, false, g_cache_string_hash);
+  const int32_t three = dest->getOrAdd("3");
+  dest->getOrAdd("unused");
+  for (bool fast : {false, true}) {
+    g_enable_fast_string_op_translation = fast;
+    StringDictionaryProxy source(dictionary, dict_ref, dictionary->storageEntryCount());
+    StringDictionaryProxy target(dest, dest_ref, dest->storageEntryCount());
+    const auto map =
+        source.buildUnionTranslationMapToOtherProxy(&target, make_substring_op(2, 1));
+    EXPECT_EQ(three, map[0]);
+    ASSERT_LT(map[1], StringDictionary::INVALID_STR_ID);
+    ASSERT_NE(inline_int_null_value<int32_t>(), map[1]);
+    EXPECT_EQ("1", target.getString(map[1]));
+    EXPECT_EQ(three, map[2]);
+    EXPECT_EQ(inline_int_null_value<int32_t>(), map[3]);
+    EXPECT_EQ(three, map[4]);
+    EXPECT_EQ(map[1], map.rangeStart());
+    EXPECT_EQ(fast ? three + 1 : static_cast<int32_t>(dest->storageEntryCount()),
+              map.rangeEnd());
   }
 }
 

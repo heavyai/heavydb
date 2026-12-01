@@ -27,6 +27,7 @@
 
 extern bool g_enable_stringdict_parallel;
 extern bool g_enable_stringdict_parallel_sort;
+extern bool g_enable_fast_string_op_translation;
 extern bool g_enable_lazy_string_dictionary_hash_recovery;
 
 namespace StringOps_Namespace {

@@ -238,6 +238,7 @@ bool SortedStringPermutation::operator()(const int32_t lhs, const int32_t rhs) c
 
 bool g_enable_stringdict_parallel{false};
 bool g_enable_stringdict_parallel_sort{false};
+bool g_enable_fast_string_op_translation{false};
 bool g_enable_lazy_string_dictionary_hash_recovery{false};
 constexpr int32_t StringDictionary::INVALID_STR_ID;
 constexpr size_t StringDictionary::MAX_STRLEN;
@@ -646,6 +647,8 @@ void StringDictionary::fillStringOpUnionTranslationMap(
   }
 
   tbb::concurrent_unordered_set<std::string> unique_strings;
+  // Set nodes own each distinct result until all source ids have been mapped.
+  std::vector<const std::string*> results(source_generation, nullptr);
   const bool has_string_ops = string_ops.size() > 0;
   constexpr int64_t target_strings_per_thread{1000};
   ThreadInfo thread_info(
@@ -663,6 +666,7 @@ void StringDictionary::fillStringOpUnionTranslationMap(
   tbb::task_arena limited_arena(thread_info.num_threads);
   limited_arena.execute([&] {
     std::shared_lock<std::shared_mutex> read_lock(rw_mutex_);
+    CHECK_LE(static_cast<size_t>(source_generation), str_count_);
     tbb::parallel_for(
         tbb::blocked_range<int32_t>(
             0, source_generation, thread_info.num_elems_per_thread /* tbb grain_size */),
@@ -676,7 +680,10 @@ void StringDictionary::fillStringOpUnionTranslationMap(
             const auto processed_string =
                 process_source_string(source_string_id, string_ops_storage);
             if (!processed_string.empty()) {
-              unique_strings.insert(std::string(processed_string));
+              results[source_string_id] =
+                  &*unique_strings.emplace(processed_string).first;
+            } else {
+              translated_ids[source_string_id] = inline_int_null_value<int32_t>();
             }
           }
         },
@@ -688,22 +695,15 @@ void StringDictionary::fillStringOpUnionTranslationMap(
   }
 
   limited_arena.execute([&] {
-    std::shared_lock<std::shared_mutex> read_lock(rw_mutex_);
     tbb::parallel_for(
         tbb::blocked_range<int32_t>(
             0, source_generation, thread_info.num_elems_per_thread /* tbb grain_size */),
         [&](const tbb::blocked_range<int32_t>& range) {
-          std::string string_ops_storage;
           for (int32_t source_string_id = range.begin(); source_string_id != range.end();
                ++source_string_id) {
-            if (!mask_functor(source_string_id)) {
-              continue;
+            if (const auto* result = results[source_string_id]) {
+              translated_ids[source_string_id] = lookup_transient_callback(*result);
             }
-            const auto processed_string =
-                process_source_string(source_string_id, string_ops_storage);
-            translated_ids[source_string_id] =
-                processed_string.empty() ? inline_int_null_value<int32_t>()
-                                         : lookup_transient_callback(processed_string);
           }
         },
         tbb::simple_partitioner());
