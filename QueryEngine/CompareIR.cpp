@@ -5,6 +5,7 @@
 
 #include "CodeGenerator.h"
 #include "Execute.h"
+#include "RelAlgOptimizer.h"
 #include "Visitors/CommonVisitors.h"
 
 #include <algorithm>
@@ -351,7 +352,7 @@ std::optional<CodeGenerator::DictPrefixEqInfo> CodeGenerator::getDictPrefixEqInf
         source_ti,
         source_col->getColumnKey(),
         source_col->get_rte_idx(),
-        sdp->getLike<int64_t>(escape_like_prefix(*literal), false, true, '\\')};
+        sdp->getLike<int64_t>(escape_like_prefix(*literal), false, false, '\\')};
   };
 
   if (auto prefix_info =
@@ -459,8 +460,8 @@ llvm::Value* CodeGenerator::codegenCmp(const Analyzer::BinOper* bin_oper,
       return cmp_decimal_const;
     }
   }
-  if (lhs_ti.is_string() && rhs_ti.is_string() && qualifier == kONE &&
-      IS_EQUIVALENCE(optype)) {
+  if (g_enable_experimental_query_rewrites && lhs_ti.is_string() && rhs_ti.is_string() &&
+      qualifier == kONE && IS_EQUIVALENCE(optype)) {
     auto prefix_cmp = codegenDictPrefixCmp(bin_oper, co);
     if (prefix_cmp) {
       return prefix_cmp;
