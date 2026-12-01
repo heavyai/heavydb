@@ -30,7 +30,9 @@
 
 #ifndef __CUDACC__
 
+#include <algorithm>
 #include <iterator>
+#include <utility>
 
 namespace tf_geo_setops_detail {
 
@@ -97,6 +99,93 @@ TEMPLATE_NOINLINE int32_t tf_geo_collect__cpu_template(
   const auto status = collected[0].fromCoords(out);
   if (status != FlatBufferManager::Status::Success) {
     return mgr.ERROR_MESSAGE("tf_geo_collect: fromCoords failed: " +
+                             ::toString(status));
+  }
+  return 1;
+}
+
+// clang-format off
+/*
+  UDTF: tf_geo_makeline__cpu_(TableFunctionManager,
+  Cursor<Column<GeoPoint> points>) -> Column<GeoLineString> line
+
+  ST_MakeLine aggregate analogue: concatenates all non-null input points
+  (in cursor scan order) into a single LINESTRING. NULL points skipped;
+  all-NULL input yields one NULL row.
+*/
+// clang-format on
+
+EXTENSION_NOINLINE int32_t tf_geo_makeline__cpu_(TableFunctionManager& mgr,
+                                               const Column<GeoPoint>& points,
+                                               Column<GeoLineString>& line) {
+  std::vector<double> coords;
+  for (int64_t i = 0; i < points.size(); ++i) {
+    if (points.isNull(i)) {
+      continue;
+    }
+    auto p = points[i].toCoords();
+    coords.insert(coords.end(), p.begin(), p.end());
+  }
+  if (coords.size() < 4) {  // need at least two points
+    mgr.set_output_item_values_total_number(0, 0);
+    mgr.set_output_row_size(1);
+    line.setNull(0);
+    return 1;
+  }
+  mgr.set_output_item_values_total_number(0,
+                                          static_cast<int64_t>(coords.size() / 2));
+  mgr.set_output_row_size(1);
+  const auto status = line[0].fromCoords(coords);
+  if (status != FlatBufferManager::Status::Success) {
+    return mgr.ERROR_MESSAGE("tf_geo_makeline: fromCoords failed: " +
+                             ::toString(status));
+  }
+  return 1;
+}
+
+// clang-format off
+/*
+  UDTF: tf_geo_makeline_ordered__cpu_template(TableFunctionManager,
+  Cursor<Column<GeoPoint> points, Column<T> order>) ->
+  Column<GeoLineString> line, T=[int32_t, int64_t, double]
+
+  Ordered variant: sorts non-null points by the order key before
+  concatenating — the trajectory-building shape (ORDER BY time).
+*/
+// clang-format on
+
+template <typename T>
+TEMPLATE_NOINLINE int32_t tf_geo_makeline_ordered__cpu_template(
+    TableFunctionManager& mgr,
+    const Column<GeoPoint>& points,
+    const Column<T>& order,
+    Column<GeoLineString>& line) {
+  std::vector<std::pair<T, int64_t>> keyed;
+  keyed.reserve(static_cast<size_t>(points.size()));
+  for (int64_t i = 0; i < points.size(); ++i) {
+    if (points.isNull(i) || order.isNull(i)) {
+      continue;
+    }
+    keyed.emplace_back(order[i], i);
+  }
+  std::sort(keyed.begin(), keyed.end());
+  std::vector<double> coords;
+  for (const auto& k : keyed) {
+    auto p = points[k.second].toCoords();
+    coords.insert(coords.end(), p.begin(), p.end());
+  }
+  if (coords.size() < 4) {
+    mgr.set_output_item_values_total_number(0, 0);
+    mgr.set_output_row_size(1);
+    line.setNull(0);
+    return 1;
+  }
+  mgr.set_output_item_values_total_number(0,
+                                          static_cast<int64_t>(coords.size() / 2));
+  mgr.set_output_row_size(1);
+  const auto status = line[0].fromCoords(coords);
+  if (status != FlatBufferManager::Status::Success) {
+    return mgr.ERROR_MESSAGE("tf_geo_makeline_ordered: fromCoords failed: " +
                              ::toString(status));
   }
   return 1;
