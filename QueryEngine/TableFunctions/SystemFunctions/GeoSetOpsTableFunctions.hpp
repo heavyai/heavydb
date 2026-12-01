@@ -123,8 +123,9 @@ EXTENSION_NOINLINE int32_t tf_geo_makeline__cpu_(TableFunctionManager& mgr,
     if (points.isNull(i)) {
       continue;
     }
-    auto p = points[i].toCoords();
-    coords.insert(coords.end(), p.begin(), p.end());
+    const auto p = points[i];
+    coords.push_back(p.x);
+    coords.push_back(p.y);
   }
   if (coords.size() < 4) {  // need at least two points
     mgr.set_output_item_values_total_number(0, 0);
@@ -171,8 +172,9 @@ TEMPLATE_NOINLINE int32_t tf_geo_makeline_ordered__cpu_template(
   std::sort(keyed.begin(), keyed.end());
   std::vector<double> coords;
   for (const auto& k : keyed) {
-    auto p = points[k.second].toCoords();
-    coords.insert(coords.end(), p.begin(), p.end());
+    const auto p = points[k.second];
+    coords.push_back(p.x);
+    coords.push_back(p.y);
   }
   if (coords.size() < 4) {
     mgr.set_output_item_values_total_number(0, 0);
