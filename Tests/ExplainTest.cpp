@@ -311,6 +311,47 @@ TEST_F(JoinNormalizationTest, OnlyTrueJoinAcceptsTheFilterAboveIt) {
   }
 }
 
+TEST_F(JoinNormalizationTest, HiddenMembershipColumnsDoNotShiftTheNextJoin) {
+  auto& catalog = getCatalog();
+  const std::vector<std::string> fields{"id", "z"};
+  auto scan = [&] {
+    return std::make_shared<RelScan>(
+        catalog.getMetadataForTable("join_norm_dim", false), fields, catalog);
+  };
+  for (auto type : {JoinType::SEMI, JoinType::ANTI}) {
+    auto base = scan(), membership = scan(), payload = scan();
+    std::vector<std::unique_ptr<const RexScalar>> cols;
+    cols.emplace_back(std::make_unique<RexInput>(base.get(), 0));
+    cols.emplace_back(std::make_unique<RexInput>(base.get(), 1));
+    auto probe = std::make_shared<RelProject>(cols, fields, base);
+    std::vector<std::unique_ptr<const RexScalar>> keys;
+    keys.emplace_back(std::make_unique<RexInput>(probe.get(), 1));
+    keys.emplace_back(std::make_unique<RexInput>(membership.get(), 0));
+    std::unique_ptr<const RexScalar> match =
+        std::make_unique<RexOperator>(kEQ, keys, SQLTypeInfo(kBOOLEAN, true));
+    auto exists = std::make_shared<RelJoin>(probe, membership, match, type);
+    std::unique_ptr<const RexScalar> cross =
+        std::make_unique<RexLiteral>(true, kBOOLEAN, kBOOLEAN, 0, 0, 0, 0);
+    auto join = std::make_shared<RelJoin>(exists, payload, cross, JoinType::INNER);
+    std::vector<std::unique_ptr<const RexScalar>> outputs;
+    outputs.emplace_back(std::make_unique<RexInput>(join.get(), 1));
+    outputs.emplace_back(std::make_unique<RexInput>(join.get(), 3));
+    auto root = std::make_shared<RelProject>(outputs, fields, join);
+    std::vector<std::shared_ptr<RelAlgNode>> nodes{
+        base, probe, membership, exists, payload, join, root};
+    eliminate_dead_columns(nodes);
+    ASSERT_EQ(1u, probe->size());
+    EXPECT_EQ("z", probe->getFieldName(0));
+    ASSERT_EQ(1u, exists->size());
+    for (size_t i = 0; i < root->size(); ++i) {
+      auto input = dynamic_cast<const RexInput*>(root->getProjectAt(i));
+      ASSERT_NE(nullptr, input);
+      EXPECT_EQ(join.get(), input->getSourceNode());
+      EXPECT_EQ(i == 0 ? 0u : 2u, input->getIndex());
+    }
+  }
+}
+
 TEST_F(JoinNormalizationTest, LeftDeepPredicatesAreMovedOnlyFromExclusiveInputs) {
   auto& catalog = getCatalog();
   const std::vector<std::string> fields{"id"};
