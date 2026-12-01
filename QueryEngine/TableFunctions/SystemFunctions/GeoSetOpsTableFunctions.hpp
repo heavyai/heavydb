@@ -557,7 +557,10 @@ inline GEOSGeometry* geosLinearRingFromFlatCoords(const GeosApi& g,
   if (n == 0) {
     return nullptr;
   }
-  auto* seq = g.coordseq_create_r(ctx, n, 2);
+  // GEOS LinearRing requires explicit closure (first == last); heavydb ring
+  // coords may arrive unclosed.
+  const bool closed = ring[0] == ring[2 * n - 2] && ring[1] == ring[2 * n - 1];
+  auto* seq = g.coordseq_create_r(ctx, closed ? n : n + 1, 2);
   if (!seq) {
     return nullptr;
   }
@@ -566,6 +569,11 @@ inline GEOSGeometry* geosLinearRingFromFlatCoords(const GeosApi& g,
         g.coordseq_sety_r(ctx, seq, i, ring[2 * i + 1]) == 0) {
       return nullptr;
     }
+  }
+  if (!closed &&
+      (g.coordseq_setx_r(ctx, seq, n, ring[0]) == 0 ||
+       g.coordseq_sety_r(ctx, seq, n, ring[1]) == 0)) {
+    return nullptr;
   }
   return g.geom_createlinearring_r(ctx, seq);
 }
