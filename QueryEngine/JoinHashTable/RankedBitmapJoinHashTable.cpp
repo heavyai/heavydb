@@ -2001,10 +2001,10 @@ void RankedBitmapJoinHashTable::reifyForDevice(
       }
       hash_type_.store(HashType::OneToMany, std::memory_order_relaxed);
     } else if (!payload_free_unique_probe_) {
-      if (build_filter.enabled) {
-        CHECK_LE(distinct_count, ranked_hash_table->getPayloadCount());
-      } else {
-        CHECK_EQ(distinct_count, ranked_hash_table->getPayloadCount());
+      if (distinct_count > ranked_hash_table->getPayloadCount() ||
+          (!build_filter.enabled &&
+           distinct_count != ranked_hash_table->getPayloadCount())) {
+        throw HashJoinFail("Ranked bitmap distinct count does not match the payload");
       }
       const size_t payload_chunk_count = ranked_hash_table->hasSegmentedLayout()
                                              ? ranked_hash_table->getPayloadChunkCount()
@@ -2243,10 +2243,10 @@ void RankedBitmapJoinHashTable::reifyForDevice(
       }
       hash_type_.store(HashType::OneToMany, std::memory_order_relaxed);
     } else if (!payload_free_unique_probe_) {
-      if (build_filter.enabled) {
-        CHECK_LE(distinct_count, ranked_hash_table->getPayloadCount());
-      } else {
-        CHECK_EQ(distinct_count, ranked_hash_table->getPayloadCount());
+      if (distinct_count > ranked_hash_table->getPayloadCount() ||
+          (!build_filter.enabled &&
+           distinct_count != ranked_hash_table->getPayloadCount())) {
+        throw HashJoinFail("Ranked bitmap distinct count does not match the payload");
       }
       const bool unique_unfiltered_payload = !build_filter.enabled;
       if (!unique_unfiltered_payload && ranked_hash_table->hasSegmentedLayout()) {
