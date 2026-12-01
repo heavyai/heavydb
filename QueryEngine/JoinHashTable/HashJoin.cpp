@@ -968,6 +968,7 @@ bool output_resolves_to_scan_column(const RelAlgNode* node, unsigned index) {
 }
 
 bool temporary_string_column_is_hash_safe(const Analyzer::ColumnVar* column,
+                                          const Executor* executor,
                                           const TableIdToNodeMap& table_id_to_node_map) {
   CHECK(column);
   const auto& column_key = column->getColumnKey();
@@ -976,6 +977,19 @@ bool temporary_string_column_is_hash_safe(const Analyzer::ColumnVar* column,
   }
   if (column_key.column_id < 0) {
     return false;
+  }
+  // Transient ids in a materialized expression belong to its query's proxies.
+  // A cached result from another owner can only use the scan-column fallback.
+  const auto* temps = executor->getTemporaryTables();
+  if (temps) {
+    const auto it = temps->find(column_key.table_id);
+    const auto result = it == temps->end() ? nullptr : it->second;
+    if (result && result->getRowSetMemOwner() &&
+        result->getRowSetMemOwner() == executor->getRowSetMemoryOwner() &&
+        static_cast<size_t>(column_key.column_id) < result->colCount() &&
+        result->getColType(column_key.column_id).is_dict_encoded_string()) {
+      return true;
+    }
   }
   const auto source_node =
       get_temporary_table_source_node(column->getTableKey(), table_id_to_node_map);
@@ -1070,8 +1084,9 @@ SQLTypeInfo HashJoin::getExpressionTypeForJoin(
 
 void HashJoin::checkStringEncodingForHashJoin(
     const std::vector<InnerOuter>& inner_outer_pairs,
-    const TemporaryTables* temporary_tables,
+    const Executor* executor,
     const TableIdToNodeMap& table_id_to_node_map) {
+  const auto* temporary_tables = executor->getTemporaryTables();
   for (const auto& inner_outer : inner_outer_pairs) {
     const auto inner_ti = getColumnTypeForJoin(
         inner_outer.first, temporary_tables, table_id_to_node_map, true);
@@ -1095,9 +1110,11 @@ void HashJoin::checkStringEncodingForHashJoin(
       continue;
     }
     const auto outer_col = column_var_for_hash_join_expr(inner_outer.second);
-    if (!temporary_string_column_is_hash_safe(inner_outer.first, table_id_to_node_map) ||
+    if (!temporary_string_column_is_hash_safe(
+            inner_outer.first, executor, table_id_to_node_map) ||
         !outer_col ||
-        !temporary_string_column_is_hash_safe(outer_col, table_id_to_node_map)) {
+        !temporary_string_column_is_hash_safe(
+            outer_col, executor, table_id_to_node_map)) {
       throw HashJoinFail(
           "Cannot use hash join for temporary string expressions with transient "
           "dictionary ids");

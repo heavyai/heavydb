@@ -15147,6 +15147,55 @@ TEST_F(Select, CalciteNullRejectionRuleCastIssue) {
   run_ddl_statement("DROP TABLE IF EXISTS left_join_geo1;");
 }
 
+TEST_F(Select, StringOperatorJoinKeysAcrossDictionariesUseHashJoin) {
+  SKIP_WITH_TEMP_TABLES();
+  // Keep tiny tables from falling back to a loop join, so that the hash join must
+  // handle string operators over columns with different dictionaries.
+  const auto saved_trivial_loop_join_threshold = g_trivial_loop_join_threshold;
+  g_trivial_loop_join_threshold = 1;
+  ScopeGuard restore_threshold = [&] {
+    g_trivial_loop_join_threshold = saved_trivial_loop_join_threshold;
+  };
+
+  const std::string left{"string_op_join_left"};
+  const std::string right{"string_op_join_right"};
+  run_ddl_statement("DROP TABLE IF EXISTS " + left + ";");
+  run_ddl_statement("DROP TABLE IF EXISTS " + right + ";");
+  run_ddl_statement("CREATE TABLE " + left + " (s TEXT ENCODING DICT(32));");
+  run_ddl_statement("CREATE TABLE " + right + " (t TEXT ENCODING DICT(32));");
+  ScopeGuard drop_tables = [&] {
+    if (!g_keep_test_data) {
+      run_ddl_statement("DROP TABLE IF EXISTS " + left + ";");
+      run_ddl_statement("DROP TABLE IF EXISTS " + right + ";");
+    }
+  };
+  run_multiple_agg("INSERT INTO " + left + " VALUES ('abc'),('Def'),('ghi'),('abc');",
+                   ExecutorDeviceType::CPU);
+  run_multiple_agg("INSERT INTO " + right + " VALUES ('ABC'),('DEF'),('abc'),('xyz');",
+                   ExecutorDeviceType::CPU);
+
+  const std::vector<std::pair<std::string, int64_t>> join_conditions{
+      {"UPPER(l.s) = r.t", 3},
+      {"l.s || 'x' = r.t || 'x'", 2},
+      {"l.s = LOWER(r.t)", 4},
+      {"UPPER(l.s) = UPPER(r.t)", 5},
+      {"SUBSTRING(l.s, 1, 2) = SUBSTRING(r.t, 1, 2)", 2}};
+  for (const auto& [join_condition, expected_count] : join_conditions) {
+    for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+      SKIP_NO_GPU();
+      SCOPED_TRACE(::testing::Message()
+                   << "join condition: " << join_condition << " device=" << dt);
+      const auto rows =
+          run_multiple_agg_no_loop_join("SELECT COUNT(*) FROM " + left + " l JOIN " +
+                                            right + " r ON " + join_condition + ";",
+                                        dt);
+      const auto row = rows->getNextRow(true, true);
+      ASSERT_EQ(size_t(1), row.size());
+      EXPECT_EQ(expected_count, v<int64_t>(row[0]));
+    }
+  }
+}
+
 TEST_F(Select, Joins_MultiCompositeColumns) {
   for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
     SKIP_NO_GPU();

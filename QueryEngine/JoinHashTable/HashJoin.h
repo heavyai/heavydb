@@ -301,7 +301,7 @@ class HashJoin {
 
   static void checkStringEncodingForHashJoin(
       const std::vector<InnerOuter>& inner_outer_pairs,
-      const TemporaryTables* temporary_tables,
+      const Executor* executor,
       const TableIdToNodeMap& table_id_to_node_map);
 
   size_t getJoinHashBufferSize(const ExecutorDeviceType device_type) {
