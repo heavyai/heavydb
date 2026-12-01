@@ -160,10 +160,18 @@ std::vector<llvm::Value*> CodeGenerator::codegenGeoOperator(
   std::vector<llvm::Value*> load_lvs;
   std::vector<llvm::Value*> pos_lvs;
   for (size_t i = 0; i < op_codegen->size(); i++) {
-    auto intermediate_lvs =
-        codegen(op_codegen->getOperand(i), /*fetch_columns=*/true, co);
+    const auto operand = op_codegen->getOperand(i);
+    auto intermediate_lvs = codegen(operand, /*fetch_columns=*/true, co);
+    if (operand->get_type_info().is_geometry() &&
+        operand->get_type_info().usesFlatBuffer()) {
+      throw std::runtime_error(
+          "Geo function operands backed by flatbuffer columns (e.g. table "
+          "function geo outputs) are not supported. Materialize the geometry "
+          "with CREATE TABLE AS or INSERT SELECT, then apply the geo function "
+          "to the stored column.");
+    }
     load_lvs.insert(load_lvs.end(), intermediate_lvs.begin(), intermediate_lvs.end());
-    pos_lvs.push_back(posArg(op_codegen->getOperand(i)));
+    pos_lvs.push_back(posArg(operand));
   }
 
   auto [arg_lvs, null_lv] = op_codegen->codegenLoads(load_lvs, pos_lvs, cgen_state_);
@@ -492,6 +500,13 @@ std::vector<llvm::Value*> CodeGenerator::codegenGeoArgs(
       continue;
     }
     if (arg_ti.is_geometry()) {
+      if (arg_ti.usesFlatBuffer()) {
+        throw std::runtime_error(
+            "Geo function operands backed by flatbuffer columns (e.g. table "
+            "function geo outputs) are not supported. Materialize the geometry "
+            "with CREATE TABLE AS or INSERT SELECT, then apply the geo function "
+            "to the stored column.");
+      }
       argument_list.insert(argument_list.end(), arg_lvs.begin(), arg_lvs.end());
       continue;
     }
