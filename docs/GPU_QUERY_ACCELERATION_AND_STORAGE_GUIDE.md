@@ -380,7 +380,7 @@ Two defaults are useful to keep in mind when setting up a comparison:
 
 1. A new binary still reads compressed or sidecar-only data that was previously created.
    Disabling a writer flag cannot make existing upgraded data unreadable.
-2. `--peer-copy-mode` defaults to `direct`, and the existing CUDA jump-buffer mechanism
+2. `--peer-copy-mode` defaults to `legacy`, and the existing CUDA jump-buffer mechanism
    defaults to 128 MiB per GPU. These are transport settings, not disabled booleans.
 
 Each example shows the options relevant to that experiment. Other settings in your
@@ -1518,6 +1518,8 @@ copies. CUDA defaults are:
 - `--jump-buffer-min-d2h-transfer-threshold=67108864` (64 MiB)
 - `--enable-lazy-jump-buffer-allocation=false`
 - `--enable-background-jump-buffer-allocation=false`
+- `--enable-numa-local-jump-buffers=false`: opt in to preferring the GPU-local
+  host NUMA node for pinned allocations where the topology and OS support it.
 
 Pinned memory consumption is approximately:
 
@@ -1543,6 +1545,9 @@ allocation fails. A failed optional lazy allocation falls back to ordinary trans
 
 `--peer-copy-mode` selects transport in the general cross-device copy helper:
 
+- `legacy` (default): without a stream, use `cuMemcpyPeer` and its CUDA ordering
+  rules. With a supplied stream, wait for the copy on that stream to finish.
+  The server does not select a staging route based on topology in this mode.
 - `direct`: use CUDA peer copies when peer access is available; otherwise use host staging.
 - `staged`: copy in chunks through a per-GPU-pair device staging allocation when peer
   access is available; unavailable access or staging allocation OOM uses host fallback.
@@ -1768,7 +1773,8 @@ listed in the relevant row below.
 | `--enable-background-jump-buffer-allocation` | `false` | Warms slots only when lazy allocation is true and jump-buffer size is nonzero. False leaves lazy slots to first use when lazy mode is selected. |
 | `--jump-buffer-min-h2d-transfer-threshold` | `33554432` (32 MiB) | Minimum ordinary H2D copy size for attempting jump-buffer use. Requires nonzero buffer size; zero threshold admits all positive sizes. |
 | `--jump-buffer-min-d2h-transfer-threshold` | `67108864` (64 MiB) | Minimum ordinary D2H copy size for attempting jump-buffer use. Requires nonzero buffer size; zero threshold admits all positive sizes. |
-| `--peer-copy-mode` | `direct` | `direct`, `staged`, or `host` for the general cross-device copy helper. Does not govern remote kernel reads or compressed input peer exchange. Unavailable peer access uses host fallback. |
+| `--enable-numa-local-jump-buffers` | `false` | Prefer GPU-local host NUMA placement for pinned jump buffers. Off leaves host allocation policy unchanged. |
+| `--peer-copy-mode` | `legacy` | Original CUDA peer-copy route, or opt into `direct`, `staged`, or `host`. The multi-GPU perfect-hash tree reduction requires `direct` as well as its other eligibility checks. Does not select temporary ResultSet kernel reads or compressed input peer exchange. |
 | `--peer-copy-staging-buffer-size` | `268435456` (256 MiB) | Device staging chunk size in staged mode, and host chunk size in the host path. Zero disables device staging and selects 64 MiB host chunks; it does not disable direct-mode peer copies. |
 | `--enable-temporary-resultset-peer-access` | `false` | Additional gate for eligible retained ResultSet join-column peer reads. Use with the result pipeline; CUDA access/native-atomic capability and tracked allocation checks still apply. No automatic remote-read validation probe. |
 | `--enable-temporary-resultset-payload-peer-access` | `false` | Separate gate for eligible retained segmented-payload peer reads, with the same pipeline and capability prerequisites. Does not enable join-column peer access; false retains copying. |
