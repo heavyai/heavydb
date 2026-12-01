@@ -8,6 +8,8 @@
  * @brief Unit tests for BufferMgr classes.
  */
 
+#include <algorithm>
+#include <functional>
 #include <future>
 
 #include <gtest/gtest.h>
@@ -225,6 +227,18 @@ class MockBufferMgr : public UnimplementedBufferMgr {
   }
 
   ParentMgrMethod getCalledMethod() { return called_method_; }
+
+  void fetchBuffers(const std::vector<Data_Namespace::BufferFetchRequest>& requests,
+                    const std::vector<AbstractBuffer*>& destinations) override {
+    if (observe_batch_) {
+      observe_batch_(requests, destinations);
+    }
+    AbstractBufferMgr::fetchBuffers(requests, destinations);
+  }
+
+  std::function<void(const std::vector<Data_Namespace::BufferFetchRequest>&,
+                     const std::vector<AbstractBuffer*>&)>
+      observe_batch_;
 
   const std::vector<ParentMgrCallParams>& getCapturedParams() { return captured_params_; }
 
@@ -2018,6 +2032,72 @@ TEST_P(BufferMgrTest, GetBuffersCreationFailureRollsBackEarlierRequests) {
   EXPECT_FALSE(buffer_mgr_->isBufferOnDevice(test_chunk_key_3_));
   EXPECT_FALSE(buffer_mgr_->isBufferOnDevice(never_reached));
   assertNoParentMethodCalled();
+  hit->unPin();
+}
+
+TEST_P(BufferMgrTest, GetBuffersPinsDuplicatesAndBatchesDistinctMisses) {
+  buffer_mgr_ = createBufferMgr();
+  auto& payload = mock_parent_mgr_.buffer_content_;
+  auto* hit = buffer_mgr_->createBuffer(test_chunk_key_, page_size_, test_buffer_size_);
+  hit->append(payload.data(), payload.size());
+  const auto n = payload.size();
+  std::vector<std::vector<ParentMgrCallParams>> batches;
+  mock_parent_mgr_.skipParamTracking();
+  mock_parent_mgr_.observe_batch_ = [&](const auto& requests, const auto& dests) {
+    ASSERT_EQ(requests.size(), dests.size());
+    auto& batch = batches.emplace_back();
+    for (size_t i = 0; i < requests.size(); ++i) {
+      batch.push_back({requests[i].key, dests[i], requests[i].num_bytes});
+    }
+  };
+  const std::vector<Data_Namespace::BufferFetchRequest> requests{{test_chunk_key_3_, n},
+                                                                 {test_chunk_key_, n},
+                                                                 {test_chunk_key_2_, 1},
+                                                                 {test_chunk_key_2_, n},
+                                                                 {test_chunk_key_, n}};
+  const auto buffers = buffer_mgr_->getBuffers(requests);
+  ASSERT_EQ(buffers.size(), requests.size());
+  EXPECT_EQ(buffers[1], hit);
+  EXPECT_EQ(buffers[4], hit);
+  EXPECT_EQ(buffers[2], buffers[3]);
+  EXPECT_NE(buffers[0], buffers[2]);
+  EXPECT_EQ(hit->getPinCount(), 3);
+  EXPECT_EQ(buffers[2]->getPinCount(), 2);
+  EXPECT_EQ(buffers[0]->getPinCount(), 1);
+  ASSERT_EQ(batches.size(), size_t(1));
+  const std::vector<ParentMgrCallParams> expected{{test_chunk_key_2_, buffers[2], n},
+                                                  {test_chunk_key_3_, buffers[0], n}};
+  EXPECT_TRUE(std::is_permutation(
+      batches[0].begin(), batches[0].end(), expected.begin(), expected.end()));
+  for (auto* buffer : buffers) {
+    std::vector<int8_t> got(n);
+    buffer->read(got.data(), got.size());
+    EXPECT_EQ(got, payload);
+    buffer->unPin();
+  }
+  EXPECT_EQ(hit->getPinCount(), 1);
+  EXPECT_EQ(buffers[2]->getPinCount(), 0);
+  EXPECT_EQ(buffers[0]->getPinCount(), 0);
+  hit->unPin();
+}
+
+TEST_P(BufferMgrTest, GetBuffersTopsUpAnUndersizedHit) {
+  buffer_mgr_ = createBufferMgr();
+  auto& payload = mock_parent_mgr_.buffer_content_;
+  auto* hit = buffer_mgr_->createBuffer(test_chunk_key_, page_size_, test_buffer_size_);
+  hit->append(payload.data(), 4);
+  const auto buffers = buffer_mgr_->getBuffers({{test_chunk_key_, payload.size()}});
+  ASSERT_EQ(buffers.size(), size_t(1));
+  ASSERT_EQ(buffers[0], hit);
+  EXPECT_EQ(hit->size(), payload.size());
+  EXPECT_EQ(hit->getPinCount(), 2);
+  std::vector<int8_t> got(payload.size());
+  hit->read(got.data(), got.size());
+  EXPECT_EQ(got, payload);
+  assertParentMethodCalledWithParams(ParentMgrMethod::kFetchBuffer,
+                                     {{test_chunk_key_, hit, payload.size()}});
+  buffers[0]->unPin();
+  EXPECT_EQ(hit->getPinCount(), 1);
   hit->unPin();
 }
 
