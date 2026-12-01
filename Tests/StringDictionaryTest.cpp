@@ -476,6 +476,46 @@ TEST_F(StringDictionaryTest, AppendAcrossEagerAndLazyReopens) {
   }
 }
 
+TEST_F(StringDictionaryTest, ScanLookupCacheAccountsForHitsAndMissesUntilAppend) {
+  ScopeGuard restore = [old = g_enable_lazy_string_dictionary_hash_recovery] {
+    g_enable_lazy_string_dictionary_hash_recovery = old;
+  };
+  const auto path = std::string(BASE_PATH1) + "_scan_cache";
+  std::filesystem::remove_all(path);
+  std::filesystem::create_directories(path);
+  ScopeGuard cleanup = [&] { std::filesystem::remove_all(path); };
+  const DictRef key(-1, 109);
+  const std::vector<std::string> words{"alpha", "beta"};
+  for (bool lazy : {false, true}) {
+    SCOPED_TRACE(lazy);
+    g_enable_lazy_string_dictionary_hash_recovery = lazy;
+    {
+      StringDictionary writer(key, path, false, false, g_cache_string_hash);
+      ASSERT_EQ(0, writer.getOrAdd(words.front()));
+      ASSERT_TRUE(writer.checkpoint());
+    }
+    StringDictionary dict(key, path, false, true, g_cache_string_hash);
+    std::vector<int32_t> ids(words.size());
+    const auto baseline = dict.computeCacheSize();
+    ASSERT_EQ(1u, dict.getBulk(words, ids.data(), 1));
+    EXPECT_EQ((std::vector<int32_t>{0, StringDictionary::INVALID_STR_ID}), ids);
+    const auto cached = dict.computeCacheSize();
+    ASSERT_GE(cached, baseline);
+    const auto scan_bytes = cached - baseline;
+    EXPECT_EQ(lazy, scan_bytes > 0);
+    ASSERT_EQ(1u, dict.getBulk(words, ids.data(), 1));
+    EXPECT_EQ(cached, dict.computeCacheSize());
+
+    // Finish building the hash before measuring what the append invalidates.
+    ASSERT_EQ(0, dict.getIdOfString(std::string_view(words.front())));
+    const auto before_append = dict.computeCacheSize();
+    ASSERT_EQ(1, dict.getOrAdd(words.back()));
+    EXPECT_EQ(before_append - scan_bytes, dict.computeCacheSize());
+    ASSERT_EQ(0u, dict.getBulk(words, ids.data(), 2));
+    EXPECT_EQ((std::vector<int32_t>{0, 1}), ids);
+  }
+}
+
 TEST_F(StringDictionaryProxyTest, LazySelfStringOpUnionPreservesCanonicalPersistedIds) {
   ScopeGuard restore_translation = [old = g_enable_fast_string_op_translation] {
     g_enable_fast_string_op_translation = old;
