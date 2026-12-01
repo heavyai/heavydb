@@ -238,6 +238,8 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
     addOperator(new ST_MaxDistance());
     addOperator(new ST_GeogFromText());
     addOperator(new ST_GeomFromText());
+    addOperator(new ST_GeomFromWKB());
+    addOperator(new ST_GeomFromGeoJSON());
     addOperator(new ST_Transform());
     addOperator(new ST_X());
     addOperator(new ST_Y());
@@ -2728,6 +2730,42 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
   static class ST_GeomFromText extends SqlFunction {
     ST_GeomFromText() {
       super("ST_GeomFromText",
+              SqlKind.OTHER_FUNCTION,
+              null,
+              null,
+              OperandTypes.or(OperandTypes.family(SqlTypeFamily.ANY),
+                      OperandTypes.family(SqlTypeFamily.ANY, SqlTypeFamily.INTEGER)),
+              SqlFunctionCategory.SYSTEM);
+    }
+
+    @Override
+    public RelDataType inferReturnType(SqlOperatorBinding opBinding) {
+      assert opBinding.getOperandCount() >= 1 && opBinding.getOperandCount() <= 2;
+      return geometryReturnType(opBinding);
+    }
+  }
+
+  static class ST_GeomFromWKB extends SqlFunction {
+    ST_GeomFromWKB() {
+      super("ST_GeomFromWKB",
+              SqlKind.OTHER_FUNCTION,
+              null,
+              null,
+              OperandTypes.or(OperandTypes.family(SqlTypeFamily.ANY),
+                      OperandTypes.family(SqlTypeFamily.ANY, SqlTypeFamily.INTEGER)),
+              SqlFunctionCategory.SYSTEM);
+    }
+
+    @Override
+    public RelDataType inferReturnType(SqlOperatorBinding opBinding) {
+      assert opBinding.getOperandCount() >= 1 && opBinding.getOperandCount() <= 2;
+      return geometryReturnType(opBinding);
+    }
+  }
+
+  static class ST_GeomFromGeoJSON extends SqlFunction {
+    ST_GeomFromGeoJSON() {
+      super("ST_GeomFromGeoJSON",
               SqlKind.OTHER_FUNCTION,
               null,
               null,
