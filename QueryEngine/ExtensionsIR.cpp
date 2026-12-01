@@ -352,6 +352,18 @@ llvm::Value* CodeGenerator::codegenFunctionOper(
         const_arr_size[arr] = size;
       }
     } else if (arg_ti.is_geometry()) {
+      if (arg_ti.usesFlatBuffer()) {
+        // Flatbuffer-encoded geometry operand (e.g. a geo-typed table function
+        // output column): arrives as a single pointer rather than per-physical-
+        // column buffers. Component extraction for flatbuffer operands is not
+        // implemented; fail codegen cleanly rather than interpreting the
+        // flatbuffer as a ChunkIter downstream.
+        throw std::runtime_error(
+            "Geo function operands backed by flatbuffer columns (e.g. table "
+            "function geo outputs) are not supported. Materialize the geometry "
+            "with CREATE TABLE AS or INSERT SELECT, then apply the geo function "
+            "to the stored column.");
+      }
       CHECK_EQ(static_cast<size_t>(arg_ti.get_physical_coord_cols()), arg_lvs.size());
       for (size_t j = 0; j < arg_lvs.size(); j++) {
         orig_arg_lvs.push_back(arg_lvs[j]);
