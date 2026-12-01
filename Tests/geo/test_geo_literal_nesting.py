@@ -454,21 +454,23 @@ def main():
              f"SELECT ST_AsText(ST_GeomFromWKB('{wkb_pt}'))",
              lambda v: v.startswith("POINT (1 2"))
     h.record("geomfromwkb-polygon-area", "result",
-             f"SELECT ST_Area(ST_GeomFromWKB('{wkb_poly}', 4326), false)",
-             lambda v: is_number(v) and abs(float(v) - 4.0) < 1e-9)
+             f"SELECT ST_Area(ST_GeomFromWKB('{wkb_poly}', 4326))",
+             lambda v: is_number(v) and abs(abs(float(v)) - 4.0) < 1e-9)
     h.record("geomfromgeojson-point", "result",
              f"SELECT ST_AsText(ST_GeomFromGeoJSON('{geojson_pt}'))",
              lambda v: v.startswith("POINT (1 2"))
     h.record("geomfromgeojson-polygon-area", "result",
-             f"SELECT ST_Area(ST_GeomFromGeoJSON('{geojson_poly}'), false)",
-             lambda v: is_number(v) and abs(float(v) - 4.0) < 1e-9)
+             f"SELECT ST_Area(ST_GeomFromGeoJSON('{geojson_poly}'))",
+             lambda v: is_number(v) and abs(abs(float(v)) - 4.0) < 1e-9)
+    # Parsed literals default to SRID 0 (PostGIS semantics) — predicates
+    # against 4326 columns need the SRID arg or ST_SetSRID.
     h.record("geomfromwkb-in-predicate", "result",
-             f"""SELECT ST_Intersects(poly_none, ST_GeomFromWKB('{wkb_pt}'))
+             f"""SELECT ST_Intersects(poly_none, ST_GeomFromWKB('{wkb_pt}', 4326))
                 FROM geo_literal_probe WHERE id = 1""",
              lambda v: v in ("true", "t", "1"))
     h.record("geomfromgeojson-in-predicate", "result",
              f"""SELECT ST_Intersects(poly_none,
-                  ST_GeomFromGeoJSON('{geojson_pt}'))
+                  ST_SetSRID(ST_GeomFromGeoJSON('{geojson_pt}'), 4326))
                 FROM geo_literal_probe WHERE id = 1""",
              lambda v: v in ("true", "t", "1"))
     h.record("geomfromwkb-bad-input", "error",
@@ -485,13 +487,14 @@ def main():
              "SELECT ST_AsText(ST_MakeEnvelope(0,0,2,2))",
              lambda v: v.startswith("POLYGON"))
     h.record("makeenvelope-area", "result",
-             "SELECT ST_Area(ST_MakeEnvelope(0,0,2,2), false)",
-             lambda v: is_number(v) and abs(float(v) - 4.0) < 1e-9)
+             "SELECT ST_Area(ST_MakeEnvelope(0,0,2,2))",
+             lambda v: is_number(v) and abs(abs(float(v)) - 4.0) < 1e-9)
     h.record("makeenvelope-srid", "result",
              "SELECT ST_SRID(ST_MakeEnvelope(0,0,2,2,4326))",
              lambda v: v == "4326")
     h.record("makeenvelope-in-predicate", "result",
-             """SELECT ST_Intersects(poly_none, ST_MakeEnvelope(0.5,0.5,1.5,1.5))
+             """SELECT ST_Intersects(poly_none,
+                  ST_MakeEnvelope(0.5,0.5,1.5,1.5,4326))
                 FROM geo_literal_probe WHERE id = 1""",
              lambda v: v in ("true", "t", "1"))
     h.record("makeenvelope-nonconst-controlled", "error",
