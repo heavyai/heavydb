@@ -7344,26 +7344,33 @@ TEST_F(JoinShapeExecutionTest, GroupedMembershipPreservesProbeRowsAcrossJoins) {
 }
 
 class JoinCacheHistoryTest : public TableConstraintTest,
-                             public ::testing::WithParamInterface<bool> {};
+                             public ::testing::WithParamInterface<bool> {
+ protected:
+  [[nodiscard]] ScopeGuard configureSession() {
+    ScopeGuard restore = [this,
+                          mode = getExecuteMode(),
+                          rewrites =
+                              system_parameters_.enable_experimental_query_rewrites,
+                          recycler = g_enable_data_recycler,
+                          hash = g_use_hashtable_cache,
+                          results = g_use_query_resultset_cache] {
+      setExecuteMode(mode);
+      system_parameters_.enable_experimental_query_rewrites = rewrites;
+      g_enable_data_recycler = recycler;
+      g_use_hashtable_cache = hash;
+      g_use_query_resultset_cache = results;
+    };
+    EXPECT_TRUE(setExecuteMode(TExecuteMode::CPU));
+    system_parameters_.enable_experimental_query_rewrites = true;
+    g_enable_data_recycler = true;
+    g_use_hashtable_cache = GetParam();
+    g_use_query_resultset_cache = false;
+    return restore;
+  }
+};
 
 TEST_P(JoinCacheHistoryTest, DistinctJoinAfterGroupedExistsAndNotIn) {
-  const auto mode = getExecuteMode();
-  ScopeGuard restore = [&,
-                        rewrites = system_parameters_.enable_experimental_query_rewrites,
-                        recycler = g_enable_data_recycler,
-                        hash = g_use_hashtable_cache,
-                        results = g_use_query_resultset_cache] {
-    setExecuteMode(mode);
-    system_parameters_.enable_experimental_query_rewrites = rewrites;
-    g_enable_data_recycler = recycler;
-    g_use_hashtable_cache = hash;
-    g_use_query_resultset_cache = results;
-  };
-  ASSERT_TRUE(setExecuteMode(TExecuteMode::CPU));
-  system_parameters_.enable_experimental_query_rewrites = true;
-  g_enable_data_recycler = true;
-  g_use_hashtable_cache = GetParam();
-  g_use_query_resultset_cache = false;
+  const auto restore = configureSession();
 
   sql("CREATE TABLE d (k1 INTEGER NOT NULL, k2 INTEGER NOT NULL, "
       "name TEXT ENCODING DICT(32), dv DOUBLE, CONSTRAINT d_pk PRIMARY KEY (k1, k2));");
@@ -7393,6 +7400,67 @@ TEST_P(JoinCacheHistoryTest, DistinctJoinAfterGroupedExistsAndNotIn) {
       "SELECT DISTINCT f.a FROM f JOIN d ON f.d_k1 = d.k1 AND f.d_k2 = d.k2 "
       "WHERE d.dv = 2.5;",
       {});
+}
+
+TEST_P(JoinCacheHistoryTest, FilteredGroupAfterEightWarmups) {
+  const auto restore = configureSession();
+  sql("CREATE TABLE d0 (k1 INTEGER NOT NULL, k2 INTEGER NOT NULL, name TEXT "
+      "ENCODING DICT(32), grp INTEGER, v INTEGER);");
+  sql("CREATE TABLE d1 (k1 INTEGER NOT NULL, k2 INTEGER NOT NULL, name TEXT "
+      "ENCODING DICT(32), grp INTEGER, dv DOUBLE);");
+  sql("CREATE TABLE f0 (id INTEGER NOT NULL, d0_k1 INTEGER NOT NULL, d0_k2 "
+      "INTEGER NOT NULL, d1_k1 INTEGER NOT NULL, d1_k2 INTEGER NOT NULL, a "
+      "INTEGER, b INTEGER NOT NULL, v INTEGER, s TEXT ENCODING DICT(32));");
+  sql("CREATE TABLE f1 (id INTEGER NOT NULL, d0_k1 INTEGER NOT NULL, d0_k2 "
+      "INTEGER NOT NULL, d1_k1 INTEGER NOT NULL, a INTEGER, v INTEGER);");
+  sql("INSERT INTO d0 VALUES (1, 1, 'one', 2, 3);");
+  sql("INSERT INTO d1 VALUES (10, 20, 'ten', 3, 3.0);");
+  sql("INSERT INTO f0 VALUES (21,1,1,10,20,7,1,8,'u'), (22,1,1,10,20,7,2,5,'u'), "
+      "(23,1,1,10,20,NULL,2,NULL,'u');");
+  sql("INSERT INTO f1 VALUES (31,1,1,10,7,6), (32,1,1,10,7,4);");
+
+  const std::string final_query =
+      "SELECT d.k1, d.k2, d.name, COUNT(f.b) FROM d1 d JOIN f0 f ON f.d1_k1 = "
+      "d.k1 AND f.d1_k2 = d.k2 WHERE d.dv = 2.5 GROUP BY d.k1, d.k2, d.name;";
+  TQueryResult plan;
+  sql(plan, "EXPLAIN PLAN " + final_query);
+  const auto& steps = plan.row_set.columns.at(0).data.str_col.at(0);
+  ASSERT_NE(steps.find("RelLeftDeepInnerJoin"), std::string::npos) << steps;
+  ASSERT_EQ(steps.find("STEP "), std::string::npos) << steps;
+
+  // No ORDER BY, cache clearing, or extra SQL between the eight warmups and the read.
+  const std::vector<std::pair<std::string, ExpectedResult>> history{
+      {"SELECT d.name, COUNT(DISTINCT f.a) FROM f1 f JOIN d0 d ON f.d0_k1 = d.k1 "
+       "AND f.d0_k2 = d.k2 WHERE f.d0_k2 > 0 GROUP BY d.name;",
+       {{"one", i(1)}}},
+      {"SELECT f.s, COUNT(DISTINCT f.a) FROM f0 f JOIN d0 d ON f.d0_k1 = d.k1 AND "
+       "f.d0_k2 = d.k2 GROUP BY f.s;",
+       {{"u", i(1)}}},
+      {"SELECT d.name, f1.id, f1.v FROM f0 f1 JOIN d1 d ON f1.d1_k1 = d.k1 AND "
+       "f1.d1_k2 = d.k2 WHERE f1.v = (SELECT MIN(f2.v) FROM f0 f2 WHERE f2.d1_k1 "
+       "= f1.d1_k1);",
+       {{"ten", i(22), i(5)}}},
+      {"SELECT DISTINCT d.grp, d.name FROM d1 d JOIN f0 n ON TRUE WHERE d.dv "
+       "BETWEEN 3.0 AND 3.0;",
+       {{i(3), "ten"}}},
+      {"SELECT f1.id, f1.d1_k1, f1.v FROM f1 f1 WHERE f1.v = (SELECT MIN(f2.v) "
+       "FROM f1 f2 WHERE f2.d1_k1 = f1.d1_k1);",
+       {{i(32), i(10), i(4)}}},
+      {"SELECT f1.id, f1.d1_k1, f1.v FROM f0 f1 WHERE f1.v = (SELECT MIN(f2.v) "
+       "FROM f0 f2 WHERE f2.d1_k1 = f1.d1_k1 AND f2.b IS NOT NULL);",
+       {{i(22), i(10), i(5)}}},
+      {"SELECT d.k1, d.k2, COUNT(f.id) FROM d0 d LEFT JOIN f1 f ON f.d0_k1 = d.k1 "
+       "AND f.d0_k2 = d.k2 GROUP BY d.k1, d.k2 HAVING COUNT(f.id) IS NOT NULL;",
+       {{i(1), i(1), i(2)}}},
+      {"SELECT d.k1, d.k2, d.grp, COUNT(DISTINCT f.d1_k1) FROM d0 d JOIN f0 f ON "
+       "f.d0_k1 = d.k1 AND f.d0_k2 = d.k2 WHERE d.v IS NOT NULL GROUP BY d.k1, "
+       "d.k2, d.grp;",
+       {{i(1), i(1), i(2), i(1)}}},
+      {final_query, {}}};
+  for (const auto& [query, expected] : history) {
+    SCOPED_TRACE(query);
+    ASSERT_NO_FATAL_FAILURE(sqlAndCompareResult(query, expected));
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(HashCache,
