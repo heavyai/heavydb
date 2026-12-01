@@ -595,5 +595,15 @@ void QueryPlanDagExtractor::handleLeftDeepJoinTree(
 size_t QueryPlanDagExtractor::applyLimitClauseToCacheKey(size_t cache_key,
                                                          SortInfo const& sort_info) {
   boost::hash_combine(cache_key, sort_info.hashLimit());
+  // A sorted source can already contain just its Top-N rows. Its child DAG
+  // alone does not identify which rows were retained.
+  if (!sort_info.order_entries.empty() || sort_info.offset) {
+    boost::hash_combine(cache_key, sort_info.offset);
+    for (const auto& order : sort_info.order_entries) {
+      boost::hash_combine(cache_key, order.tle_no);
+      boost::hash_combine(cache_key, order.is_desc);
+      boost::hash_combine(cache_key, order.nulls_first);
+    }
+  }
   return cache_key;
 }

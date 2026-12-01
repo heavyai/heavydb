@@ -10,12 +10,16 @@
  */
 
 #include <gtest/gtest.h>
+#include <array>
 #include <boost/algorithm/string/case_conv.hpp>
 #include <boost/algorithm/string/join.hpp>
 #include <boost/filesystem.hpp>
 #include <chrono>
+#include <cmath>
 #include <future>
+#include <limits>
 #include <set>
+#include <sstream>
 
 #include "Calcite/Calcite.h"
 #include "Catalog/DdlCommandExecutor.h"
@@ -31,6 +35,7 @@
 #include "Shared/SysDefinitions.h"
 #include "Shared/scope.h"
 #include "TestHelpers.h"
+#include "ThriftHandler/CommandLineOptions.h"
 #include "Utils/DdlUtils.h"
 
 class MockCalcite : public Calcite {
@@ -46,6 +51,9 @@ class MockCalcite : public Calcite {
 extern bool g_enable_fsi;
 extern bool g_enable_s3_fsi;
 extern bool g_enable_column_level_security;
+extern bool g_allow_cpu_retry;
+extern bool g_allow_query_step_cpu_retry;
+extern bool g_use_query_resultset_cache;
 
 using namespace std;
 using namespace TestHelpers;
@@ -449,6 +457,1393 @@ class TableConstraintTest : public CreateAndDropTableDdlTest {
  private:
   std::set<int> existing_tables_;
 };
+
+class JoinRewriteRowsTest : public TableConstraintTest {
+ protected:
+  void checkPairedExistsCounts();
+
+  void checkResults(const std::string& query, const ExpectedResult& expected) {
+    SCOPED_TRACE(query);
+    const auto rewrites = system_parameters_.enable_experimental_query_rewrites;
+    const auto trust = system_parameters_.trust_unenforced_table_constraints;
+    ScopeGuard restore = [&] {
+      system_parameters_.enable_experimental_query_rewrites = rewrites;
+      system_parameters_.trust_unenforced_table_constraints = trust;
+    };
+    for (const bool enabled : {false, true}) {
+      SCOPED_TRACE(enabled);
+      system_parameters_.enable_experimental_query_rewrites = enabled;
+      system_parameters_.trust_unenforced_table_constraints = enabled;
+      sqlAndCompareResult(query, expected);
+    }
+  }
+};
+
+TEST_F(JoinRewriteRowsTest, PayloadGroupingPreservesWindowMultiplicity) {
+  sql("CREATE TABLE rw_payload (k INT, a INT NOT NULL, b INT NOT NULL);");
+  sql("INSERT INTO rw_payload VALUES (1,12,3), (1,6,2), (1,6,2), (NULL,5,0);");
+  checkResults(
+      "SELECT DISTINCT COUNT(*) OVER () FROM rw_payload f JOIN "
+      "(SELECT k, MIN(b) AS v FROM rw_payload GROUP BY k) s ON f.k=s.k WHERE f.a>s.v",
+      {{i(3)}});
+}
+
+TEST_F(JoinRewriteRowsTest, ComputedSumUsesOnlyMatchingFactRows) {
+  sql("CREATE TABLE rw_dim (k INT NOT NULL, x INT NOT NULL, PRIMARY KEY(k));");
+  sql("CREATE TABLE rw_fact (dk INT, a INT NOT NULL, b INT NOT NULL, "
+      "FOREIGN KEY(dk) REFERENCES rw_dim(k));");
+  sql("INSERT INTO rw_dim VALUES (1,10),(2,20);");
+  sql("INSERT INTO rw_fact VALUES (1,12,3),(1,6,2),(NULL,5,0);");
+  const std::string query =
+      "SELECT d.k,d.x,SUM(f.a/f.b) FROM rw_dim d JOIN rw_fact f "
+      "ON f.dk=d.k GROUP BY d.k,d.x";
+  checkResults(query, {{i(1), i(10), i(7)}});
+  sql("INSERT INTO rw_fact VALUES (1,5,0);");
+  const auto old = system_parameters_.enable_experimental_query_rewrites;
+  const auto trust = system_parameters_.trust_unenforced_table_constraints;
+  ScopeGuard restore = [&] {
+    system_parameters_.enable_experimental_query_rewrites = old;
+    system_parameters_.trust_unenforced_table_constraints = trust;
+  };
+  system_parameters_.trust_unenforced_table_constraints = true;
+  for (bool enabled : {false, true}) {
+    system_parameters_.enable_experimental_query_rewrites = enabled;
+    EXPECT_THROW(sql(query), TDBException);
+  }
+}
+
+TEST_F(JoinRewriteRowsTest, DivisionCanProduceNullMembershipKeys) {
+  const bool old = g_null_div_by_zero;
+  ScopeGuard restore = [&] { g_null_div_by_zero = old; };
+  g_null_div_by_zero = true;
+  sql("CREATE TABLE rw_div (x INT NOT NULL, y INT NOT NULL);");
+  sql("CREATE TABLE rw_probe (k INT NOT NULL);");
+  sql("INSERT INTO rw_div VALUES (4,2), (1,0);");
+  sql("INSERT INTO rw_probe VALUES (2),(7);");
+  checkResults("SELECT x/y FROM rw_div ORDER BY x", {{Null}, {i(2)}});
+  checkResults("SELECT k FROM rw_probe WHERE k NOT IN (SELECT x/y FROM rw_div)",
+               ExpectedResult{});
+}
+
+TEST_F(JoinRewriteRowsTest, ValueIdentifierInAggregateExpression) {
+  sql("CREATE TABLE rw_value (value INT);");
+  sql("INSERT INTO rw_value VALUES (3),(8);");
+  checkResults("SELECT SUM(value) FROM rw_value", {{i(11)}});
+  checkResults("SELECT SUM(value + 1) FROM rw_value", {{i(13)}});
+}
+
+TEST_F(JoinRewriteRowsTest, WrittenPairJoinPreservesDuplicateCandidates) {
+  sql("CREATE TABLE rw_pairs (k INT, v INT);");
+  sql("INSERT INTO rw_pairs VALUES (1,10),(1,10),(1,20),(2,30);");
+  const std::string pairs =
+      "SELECT a.k,a.v FROM rw_pairs a JOIN rw_pairs b ON a.k=b.k AND a.v<>b.v";
+  const auto query = [&](const std::string& distinct) {
+    return "SELECT t.v,COUNT(*) FROM rw_pairs t JOIN (" + pairs + distinct +
+           ") p ON p.k=t.k AND p.v=t.v GROUP BY t.v ORDER BY t.v";
+  };
+  checkResults(query(" GROUP BY a.k,a.v"), {{i(10), i(2)}, {i(20), i(1)}});
+  checkResults(query(""), {{i(10), i(4)}, {i(20), i(2)}});
+}
+
+TEST_F(JoinRewriteRowsTest, DifferentValueDoesNotCreatePeersForSingletonGroups) {
+  sql("CREATE TABLE rw_singleton (b INT, v INT);");
+  sql("INSERT INTO rw_singleton VALUES (4,0), (2,5), (3,4), (6,2), (5,7);");
+  checkResults(
+      "SELECT l.b, COUNT(*) FROM rw_singleton l WHERE EXISTS "
+      "(SELECT 1 FROM rw_singleton r WHERE r.b=l.b AND r.v<>l.v) GROUP BY l.b",
+      ExpectedResult{});
+}
+
+TEST_F(JoinRewriteRowsTest, AntiMembershipCountsOnlyGroupsWithNoPositivePeer) {
+  sql("CREATE TABLE rw_peer (a INT, b INT, v INT);");
+  sql("INSERT INTO rw_peer VALUES (2,3,1), (1,3,5), (6,3,6), (2,6,0), (3,6,0);");
+  checkResults(
+      "SELECT l.b, COUNT(*) FROM rw_peer l "
+      "WHERE EXISTS (SELECT 1 FROM rw_peer r WHERE r.b=l.b AND r.a<>l.a) "
+      "AND NOT EXISTS (SELECT 1 FROM rw_peer r WHERE r.b=l.b AND r.a<>l.a "
+      "AND r.v>0) GROUP BY l.b",
+      {{i(6), i(2)}});
+}
+
+TEST_F(JoinRewriteRowsTest, LeftJoinHavingPreservesMixedGroups) {
+  sql("CREATE TABLE rw_left (id INT, k INT);");
+  sql("INSERT INTO rw_left VALUES (1, 1), (2, 1), (3, 2);");
+  sql("CREATE TABLE rw_right (id INT NOT NULL, v INT);");
+  sql("INSERT INTO rw_right VALUES (1, 10), (1, NULL), (3, -5);");
+  checkResults(
+      "SELECT l.k, SUM(r.v), COUNT(*), SUM(l.id) FROM rw_left l "
+      "LEFT JOIN rw_right r ON l.id = r.id GROUP BY l.k HAVING SUM(r.v) > 0;",
+      {{i(1), i(10), i(3), i(4)}});
+  checkResults(
+      "SELECT r.id, SUM(r.v) FROM rw_left l LEFT JOIN rw_right r "
+      "ON l.id = r.id GROUP BY r.id HAVING SUM(r.v) > 0;",
+      {{i(1), i(10)}});
+}
+
+TEST_F(JoinRewriteRowsTest, DistinctWindowCountsCrossJoinRows) {
+  sql("CREATE TABLE rw_window_rows (k INTEGER, v INTEGER);");
+  sql("INSERT INTO rw_window_rows VALUES (1,5), (1,6), (2,1);");
+  const std::string from = " FROM rw_window_rows, (VALUES (1), (2)) AS v(x)";
+  ScopeGuard restore = [&,
+                        rewrites = system_parameters_.enable_experimental_query_rewrites,
+                        cache = g_use_query_resultset_cache] {
+    system_parameters_.enable_experimental_query_rewrites = rewrites;
+    g_use_query_resultset_cache = cache;
+  };
+  g_use_query_resultset_cache = false;
+  for (const bool enabled : {false, true}) {
+    SCOPED_TRACE(enabled);
+    system_parameters_.enable_experimental_query_rewrites = enabled;
+    sqlAndCompareResult("SELECT DISTINCT COUNT(*) OVER () AS c" + from, {{i(6)}});
+    sqlAndCompareResult("SELECT COUNT(*) OVER () AS c" + from,
+                        {{i(6)}, {i(6)}, {i(6)}, {i(6)}, {i(6)}, {i(6)}});
+    sqlAndCompareResult("SELECT DISTINCT COUNT(*) OVER () AS c" + from + " WHERE k=9",
+                        ExpectedResult{});
+    sqlAndCompareResult("SELECT DISTINCT COUNT(*) OVER () FROM rw_window_rows WHERE k=1",
+                        {{i(2)}});
+  }
+}
+
+TEST_F(JoinRewriteRowsTest, AggregateKeysetDoesNotTrimWindowInput) {
+  sql("CREATE TABLE rw_fact (k INT, g INT, v INT);");
+  sql("INSERT INTO rw_fact VALUES (1, 1, 10), (2, 1, 20);");
+  sql("CREATE TABLE rw_keys (x INT, keep INT);");
+  sql("INSERT INTO rw_keys VALUES (2, 1), (1, 0);");
+  checkResults(
+      "SELECT s.x, a.m FROM rw_keys s JOIN "
+      "(SELECT k, MAX(w) AS m FROM "
+      "(SELECT k, SUM(v) OVER (PARTITION BY g) AS w FROM rw_fact) t "
+      "GROUP BY k) a ON s.x = a.k WHERE s.keep = 1;",
+      {{i(2), i(30)}});
+}
+
+TEST_F(JoinRewriteRowsTest, LeftJoinWindowSeesUnmatchedRows) {
+  sql("CREATE TABLE rw_left (k INT NOT NULL, PRIMARY KEY(k));");
+  sql("INSERT INTO rw_left VALUES (1), (2);");
+  sql("CREATE TABLE rw_right (id INT, k INT);");
+  sql("INSERT INTO rw_right VALUES (10, 1);");
+  checkResults(
+      "SELECT n, SUM(id) FROM (SELECT COUNT(*) OVER () AS n, r.id "
+      "FROM rw_left l LEFT JOIN rw_right r ON l.k = r.k) t "
+      "GROUP BY n HAVING SUM(id) > 0;",
+      {{i(2), i(10)}});
+}
+
+TEST_F(JoinRewriteRowsTest, CompositeKeyPruningRetainsWindowPartition) {
+  sql("CREATE TABLE rw_fact (k1 INT, k2 INT, v INT, g INT);");
+  sql("INSERT INTO rw_fact VALUES (1,1,10,1), (1,2,20,1), (2,2,30,2);");
+  sql("CREATE TABLE rw_dim (k1 INT NOT NULL, k2 INT NOT NULL, p INT, PRIMARY "
+      "KEY(k1,k2));");
+  sql("INSERT INTO rw_dim VALUES (1,1,1), (2,2,0);");
+  checkResults(
+      "SELECT a.k1, a.k2, a.s FROM (SELECT k1, k2, SUM(w) AS s FROM "
+      "(SELECT k1, k2, SUM(v) OVER (PARTITION BY g) AS w FROM rw_fact) t "
+      "GROUP BY k1, k2) a JOIN rw_dim d ON a.k1=d.k1 AND a.k2=d.k2 WHERE d.p=1;",
+      {{i(1), i(1), i(30)}});
+}
+
+TEST_F(JoinRewriteRowsTest, DifferentValueKeysetPreservesRankedRows) {
+  sql("CREATE TABLE rw_pair (k INT, v INT);");
+  sql("INSERT INTO rw_pair VALUES (1,5), (1,6), (2,1);");
+  checkResults(
+      "SELECT o.k, o.v FROM rw_pair o WHERE o.k=1 AND EXISTS ("
+      "SELECT 1 FROM (SELECT k, v FROM (SELECT k, v, ROW_NUMBER() OVER "
+      "(ORDER BY v) AS rn FROM rw_pair) w WHERE rn=1) d "
+      "WHERE d.k=o.k AND d.v<>o.v);",
+      {});
+}
+
+TEST_F(JoinRewriteRowsTest, ForeignKeyAggregateWindowSeesOnlyJoinedRows) {
+  sql("CREATE TABLE rw_dim (k INT NOT NULL, name TEXT, PRIMARY KEY(k));");
+  sql("CREATE TABLE rw_fact (id INT NOT NULL, dk INT, a INT, b INT, PRIMARY KEY(id), "
+      "FOREIGN KEY(dk) REFERENCES rw_dim(k));");
+  sql("INSERT INTO rw_dim VALUES (1, 'c');");
+  sql("INSERT INTO rw_fact VALUES (5, 1, 4, 2), (7, NULL, 4, 6);");
+  checkResults(
+      "SELECT k, name, SUM(w) FROM "
+      "(SELECT d.k, d.name, SUM(f.b) OVER (PARTITION BY f.a) AS w "
+      "FROM rw_dim d JOIN rw_fact f ON f.dk = d.k) t GROUP BY k, name;",
+      {{i(1), "c", i(2)}});
+}
+
+TEST_F(JoinRewriteRowsTest, ScalarCountOfMembershipCountsRowsNotKeys) {
+  sql("CREATE TABLE rw_candidates (k INT);");
+  sql("CREATE TABLE rw_keys (k INT);");
+  sql("INSERT INTO rw_candidates VALUES (1), (1), (2), (NULL);");
+  sql("INSERT INTO rw_keys VALUES (1), (1), (3);");
+  checkResults("SELECT COUNT(*) FROM rw_candidates WHERE k IN (SELECT k FROM rw_keys);",
+               {{i(2)}});
+}
+
+TEST_F(JoinRewriteRowsTest, PairSupersetMustPreserveItsOwnFiltersAndScan) {
+  sql("CREATE TABLE rw_pair (k INT, v INT, quantity INT);");
+  sql("INSERT INTO rw_pair VALUES (1,10,10), (1,20,1);");
+  checkResults(
+      "SELECT a.k,a.v FROM rw_pair a JOIN ("
+      "SELECT p.k,p.v,MIN(TRUE) marker FROM "
+      "(SELECT k,v,quantity*2 AS q FROM rw_pair) p JOIN rw_pair d "
+      "ON p.k=d.k AND p.v<>d.v WHERE p.q>10 GROUP BY p.k,p.v) e "
+      "ON a.k=e.k AND a.v=e.v ORDER BY a.v;",
+      {{i(1), i(10)}});
+  checkResults(
+      "SELECT o.k,o.v FROM (SELECT b.k,b.v FROM rw_pair a JOIN rw_pair b "
+      "ON a.k=b.k WHERE a.quantity>5) o JOIN "
+      "(SELECT p.k,p.v,MIN(TRUE) marker FROM rw_pair p JOIN rw_pair d "
+      "ON p.k=d.k AND p.v<>d.v WHERE p.quantity>5 GROUP BY p.k,p.v) e "
+      "ON o.k=e.k AND o.v=e.v ORDER BY o.v;",
+      {{i(1), i(10)}});
+  sql("CREATE TABLE rw_alias (k INT,v INT);");
+  sql("INSERT INTO rw_alias VALUES (1,2), (2,9), (1,3);");
+  checkResults(
+      "SELECT o.k,o.v FROM "
+      "(SELECT t1.k,t1.v FROM rw_alias t1 JOIN rw_alias t2 ON t1.v=t2.k) o "
+      "JOIN (SELECT p.k,p.v,MIN(TRUE) marker FROM "
+      "(SELECT t2.k,t2.v FROM rw_alias t1 JOIN rw_alias t2 ON t1.v=t2.k) p "
+      "JOIN rw_alias d ON p.k=d.k AND p.v<>d.v GROUP BY p.k,p.v) a "
+      "ON o.k=a.k AND o.v=a.v;",
+      {});
+}
+
+TEST_F(JoinRewriteRowsTest, ExtremaDoesNotEquateDistinctScalarSubqueries) {
+  sql("CREATE TABLE rw_part (k INT NOT NULL, sz INT, PRIMARY KEY(k));");
+  sql("CREATE TABLE rw_price (pk INT NOT NULL, sk INT NOT NULL, price INT);");
+  sql("INSERT INTO rw_part VALUES (1,15);");
+  sql("INSERT INTO rw_price VALUES (1,1,10), (1,2,20), (1,3,30);");
+  checkResults(
+      "SELECT ps.pk,ps.sk,p.sz FROM rw_part p,rw_price ps "
+      "WHERE p.k=ps.pk AND p.sz=15 "
+      "AND ps.price>(SELECT AVG(price) FROM rw_price) "
+      "AND ps.price=(SELECT MIN(ps2.price) FROM rw_price ps2 WHERE ps2.pk=p.k "
+      "AND ps2.price>(SELECT AVG(price) FROM rw_price WHERE sk=1));",
+      {});
+}
+
+void JoinRewriteRowsTest::checkPairedExistsCounts() {
+  const auto old_rewrites = system_parameters_.enable_experimental_query_rewrites;
+  const auto old_trust = system_parameters_.trust_unenforced_table_constraints;
+  ScopeGuard restore_options = [&, use_cache = g_use_query_resultset_cache] {
+    system_parameters_.enable_experimental_query_rewrites = old_rewrites;
+    system_parameters_.trust_unenforced_table_constraints = old_trust;
+    g_use_query_resultset_cache = use_cache;
+  };
+  g_use_query_resultset_cache = false;
+  const auto check_counts = [&](const std::string& query,
+                                const ExpectedResult& expected) {
+    for (const auto& [rewrites, trust] :
+         {std::pair{false, false}, std::pair{true, false}, std::pair{true, true}}) {
+      SCOPED_TRACE(testing::Message() << "rewrites=" << rewrites << " trust=" << trust);
+      system_parameters_.enable_experimental_query_rewrites = rewrites;
+      system_parameters_.trust_unenforced_table_constraints = trust;
+      sqlAndCompareResult(query, expected);
+    }
+  };
+  sql("CREATE TABLE rw_line (k INT,v INT,received INT,committed INT);");
+  sql("CREATE TABLE rw_dim (k INT NOT NULL, label TEXT, PRIMARY KEY(k));");
+  sql("CREATE TABLE rw_match (k INT);");
+  sql("INSERT INTO rw_dim VALUES (10,'A'), (20,'B'), (30,'C');");
+  const auto query = [](const std::string& group,
+                        const std::string& base,
+                        const std::string& correlated_key,
+                        bool filtered) {
+    const auto correlation = "l." + correlated_key + "=f.k AND l.v<>f.v";
+    return "SELECT " + group + ", COUNT(*) FROM rw_line f " + base + " WHERE " +
+           (filtered ? "f.received>f.committed AND " : "") +
+           "EXISTS (SELECT 1 FROM rw_line l WHERE " + correlation +
+           ") AND "
+           "NOT EXISTS (SELECT 1 FROM rw_line l WHERE " +
+           correlation + " AND l.received>l.committed) GROUP BY " + group +
+           " ORDER BY 1;";
+  };
+  const std::string dimension = "JOIN rw_dim d ON f.v=d.k";
+  sql("INSERT INTO rw_line VALUES (1,10,5,2), (7,20,0,1);");
+  check_counts(query("d.label", dimension, "committed", true), {{"A", i(1)}});
+  sql("TRUNCATE TABLE rw_line;");
+  sql("INSERT INTO rw_line VALUES (1,10,5,1), (1,10,6,1), (1,20,0,1);");
+  sql("INSERT INTO rw_match VALUES (5);");
+  check_counts(
+      query("d.label", dimension + " JOIN rw_match x ON x.k=f.received", "k", true),
+      {{"A", i(1)}});
+  sql("TRUNCATE TABLE rw_line;");
+  sql("INSERT INTO rw_line VALUES (1,10,0,30), (1,20,0,30);");
+  check_counts(
+      query("e.label", dimension + " JOIN rw_dim e ON e.k=f.committed", "k", false),
+      {{"C", i(2)}});
+}
+
+TEST_F(JoinRewriteRowsTest, PairedExistsCountsOnlySurvivingCandidateRows) {
+  checkPairedExistsCounts();
+}
+
+TEST_F(JoinRewriteRowsTest, PairedExistsCountsOnlySurvivingCandidateRowsOnGpu) {
+  const auto old_mode = getExecuteMode();
+  if (!setExecuteMode(TExecuteMode::GPU)) {
+    GTEST_SKIP() << "GPU not available";
+  }
+  ScopeGuard restore =
+      [&, whole = g_allow_cpu_retry, step = g_allow_query_step_cpu_retry] {
+        g_allow_cpu_retry = whole;
+        g_allow_query_step_cpu_retry = step;
+        setExecuteMode(old_mode);
+      };
+  g_allow_cpu_retry = false;
+  g_allow_query_step_cpu_retry = false;
+  checkPairedExistsCounts();
+}
+
+TEST_F(JoinRewriteRowsTest, CountDistributionMatchesNativeCountWidth) {
+  const bool old_union = g_enable_union;
+  ScopeGuard restore_union = [&] { g_enable_union = old_union; };
+  g_enable_union = true;
+  const bool old_width = g_bigint_count;
+  const auto old_rewrites = system_parameters_.enable_experimental_query_rewrites;
+  const auto old_trust = system_parameters_.trust_unenforced_table_constraints;
+  ScopeGuard restore = [&] {
+    g_bigint_count = old_width;
+    system_parameters_.enable_experimental_query_rewrites = old_rewrites;
+    system_parameters_.trust_unenforced_table_constraints = old_trust;
+  };
+  sql("CREATE TABLE rw_parent (id INT NOT NULL, PRIMARY KEY(id));");
+  sql("CREATE TABLE rw_child (id INT, pid INT, FOREIGN KEY(pid) REFERENCES "
+      "rw_parent(id));");
+  sql("INSERT INTO rw_parent VALUES (1), (2), (3), (4), (5), (6);");
+  // Parent 3 has only NULL payloads; 5 and 6 have no eligible children.
+  sql("INSERT INTO rw_child VALUES (10,1),(11,1),(12,2),(NULL,3),(13,4),(14,4),"
+      "(-1,5),(15,NULL);");
+  const std::string query =
+      "SELECT n, COUNT(*) FROM (SELECT p.id, COUNT(c.id) AS n FROM rw_parent p "
+      "LEFT JOIN rw_child c ON p.id=c.pid AND (c.id>=0 OR c.id IS NULL) "
+      "GROUP BY p.id) ctr GROUP BY n ORDER BY n;";
+  system_parameters_.trust_unenforced_table_constraints = true;
+  for (const bool wide : {false, true, false}) {
+    g_bigint_count = wide;
+    for (const bool enabled : {false, true}) {
+      SCOPED_TRACE(testing::Message() << "wide=" << wide << " rewrites=" << enabled);
+      system_parameters_.enable_experimental_query_rewrites = enabled;
+      TQueryResult explanation;
+      sql(explanation, "EXPLAIN CALCITE " + query);
+      const auto& plan = explanation.row_set.columns.at(0).data.str_col.at(0);
+      EXPECT_EQ(enabled, plan.find("LogicalUnion") != std::string::npos) << plan;
+      EXPECT_NE(enabled, plan.find("joinType=[left]") != std::string::npos) << plan;
+      if (enabled && !wide) {
+        EXPECT_NE(std::string::npos, plan.find("MAX(")) << plan;
+        EXPECT_NE(std::string::npos, plan.find("left_count=[SUM(")) << plan;
+      }
+      TQueryResult result;
+      sql(result, query);
+      ASSERT_EQ(2U, result.row_set.row_desc.size());
+      for (const auto& field : result.row_set.row_desc) {
+        EXPECT_EQ(wide ? TDatumType::BIGINT : TDatumType::INT, field.col_type.type);
+      }
+      assertResultSetEqual({{i(0), i(3)}, {i(1), i(1)}, {i(2), i(2)}}, result);
+    }
+  }
+}
+
+TEST_F(JoinRewriteRowsTest, CountDistributionDoesNotRequireDisabledUnion) {
+  const bool old_union = g_enable_union;
+  ScopeGuard restore = [&] { g_enable_union = old_union; };
+  g_enable_union = false;
+  sql("CREATE TABLE rw_parent (k INT NOT NULL, PRIMARY KEY(k));");
+  sql("CREATE TABLE rw_child (k INT, v INT, FOREIGN KEY(k) REFERENCES rw_parent(k));");
+  sql("INSERT INTO rw_parent VALUES (1),(2),(3);");
+  sql("INSERT INTO rw_child VALUES (1,1),(1,2),(1,3);");
+  checkResults(
+      "SELECT n, COUNT(*) FROM (SELECT p.k, COUNT(c.v) AS n FROM rw_parent p "
+      "LEFT JOIN rw_child c ON p.k=c.k GROUP BY p.k) t GROUP BY n ORDER BY n",
+      {{i(0), i(2)}, {i(3), i(1)}});
+}
+
+TEST_F(JoinRewriteRowsTest, CountDistributionKeepsCompositeForeignKeys) {
+  const bool width = g_bigint_count;
+  ScopeGuard restore = [&] { g_bigint_count = width; };
+  const auto rewrites = system_parameters_.enable_experimental_query_rewrites;
+  const auto trust = system_parameters_.trust_unenforced_table_constraints;
+  ScopeGuard restore_options = [&] {
+    system_parameters_.enable_experimental_query_rewrites = rewrites;
+    system_parameters_.trust_unenforced_table_constraints = trust;
+  };
+  sql("CREATE TABLE rw_parent (a INT NOT NULL, b TEXT NOT NULL, PRIMARY KEY(a,b));");
+  sql("CREATE TABLE rw_child (x INT ENCODING FIXED(16), y TEXT, payload INT NOT NULL, "
+      "FOREIGN KEY(x,y) REFERENCES rw_parent(a,b));");
+  const std::string query =
+      "SELECT n, COUNT(*) FROM (SELECT p.b, p.a, COUNT(c.payload) AS n FROM "
+      "rw_parent p LEFT JOIN rw_child c ON c.y=p.b AND c.x=p.a "
+      "GROUP BY p.b,p.a) ctr GROUP BY n ORDER BY n;";
+  system_parameters_.trust_unenforced_table_constraints = true;
+  system_parameters_.enable_experimental_query_rewrites = true;
+  for (const bool wide : {false, true}) {
+    g_bigint_count = wide;
+    checkResults(query, ExpectedResult{});
+  }
+  sql("INSERT INTO rw_parent VALUES (1,'A'),(1,'B'),(2,'C'),(3,'D');");
+  for (const bool wide : {false, true}) {
+    g_bigint_count = wide;
+    checkResults(query, {{i(0), i(4)}});
+  }
+  // Without dictionary translation the first child would seed a spurious (2,A).
+  sql("INSERT INTO rw_child VALUES (2,'C',10),(1,'A',10),(1,'A',10),"
+      "(NULL,'D',10),(2,NULL,10);");
+  for (const bool wide : {false, true}) {
+    g_bigint_count = wide;
+    TQueryResult explanation;
+    sql(explanation, "EXPLAIN CALCITE " + query);
+    const auto& plan = explanation.row_set.columns.at(0).data.str_col.at(0);
+    EXPECT_NE(std::string::npos, plan.find("LogicalUnion")) << plan;
+    checkResults(query, {{i(0), i(2)}, {i(1), i(1)}, {i(2), i(1)}});
+  }
+}
+
+TEST_F(JoinRewriteRowsTest, CountDistinctKeepsBigintOutput) {
+  auto rewrites = system_parameters_.enable_experimental_query_rewrites;
+  const bool width = g_bigint_count;
+  ScopeGuard restore = [&] {
+    system_parameters_.enable_experimental_query_rewrites = rewrites;
+    g_bigint_count = width;
+  };
+  sql("CREATE TABLE rw_null_counts (k INT, d DOUBLE);");
+  sql("INSERT INTO rw_null_counts VALUES (1,NULL),(1,NULL),(2,NULL),(2,1.5),(2,1.5);");
+  sql("CREATE TABLE rw_counts (k INT NOT NULL, d DOUBLE NOT NULL);");
+  sql("INSERT INTO rw_counts VALUES (1,0.5), (1,1.5), (1,1.5), (2,2.5);");
+  for (const bool wide : {false, true}) {
+    g_bigint_count = wide;
+    for (const bool enabled : {false, true}) {
+      SCOPED_TRACE(testing::Message() << "wide=" << wide << " rewrites=" << enabled);
+      system_parameters_.enable_experimental_query_rewrites = enabled;
+      for (const auto query :
+           {"SELECT COUNT(DISTINCT d) FROM rw_counts;",
+            "SELECT k, COUNT(DISTINCT d) FROM rw_counts GROUP BY k ORDER BY k;"}) {
+        TQueryResult explanation;
+        sql(explanation, std::string("EXPLAIN CALCITE ") + query);
+        const auto& plan = explanation.row_set.columns.at(0).data.str_col.at(0);
+        EXPECT_NE(enabled, plan.find("COUNT(DISTINCT") != std::string::npos) << plan;
+        if (enabled && !wide) {
+          EXPECT_NE(std::string::npos, plan.find("SUM(")) << plan;
+          EXPECT_EQ(std::string::npos, plan.find("COUNT(")) << plan;
+        }
+        TQueryResult result;
+        sql(result, query);
+        EXPECT_EQ(TDatumType::BIGINT, result.row_set.row_desc.back().col_type.type);
+      }
+      sqlAndCompareResult("SELECT COUNT(DISTINCT d) FROM rw_counts;", {{i(3)}});
+      sqlAndCompareResult("SELECT COUNT(DISTINCT d) FROM rw_counts WHERE k>2;", {{i(0)}});
+      sqlAndCompareResult("SELECT COUNT(DISTINCT d) FROM rw_null_counts WHERE k=1;",
+                          {{i(0)}});
+      sqlAndCompareResult(
+          "SELECT k, COUNT(DISTINCT d) FROM rw_null_counts "
+          "GROUP BY k ORDER BY k;",
+          {{i(1), i(0)}, {i(2), i(1)}});
+      sqlAndCompareResult(
+          "SELECT k, COUNT(DISTINCT d) FROM rw_counts GROUP BY k ORDER BY k;",
+          {{i(1), i(2)}, {i(2), i(1)}});
+    }
+  }
+}
+
+TEST_F(JoinRewriteRowsTest, ScalarMinimumDoesNotRequireWindowFunctions) {
+  const bool windows = g_enable_window_functions;
+  ScopeGuard restore = [&] { g_enable_window_functions = windows; };
+  g_enable_window_functions = false;
+  sql("CREATE TABLE rw_part (k INT NOT NULL, size_col INT, PRIMARY KEY(k));");
+  sql("CREATE TABLE rw_supply (k INT NOT NULL, s INT NOT NULL, price INT);");
+  sql("INSERT INTO rw_part VALUES (1,15), (2,15);");
+  sql("INSERT INTO rw_supply VALUES (1,1,10), (1,2,20), (2,3,7);");
+  checkResults(
+      "SELECT s.k, s.s FROM rw_part p, rw_supply s WHERE p.k=s.k "
+      "AND p.size_col=15 AND s.price=(SELECT MIN(m.price) FROM rw_supply m "
+      "WHERE m.k=p.k) ORDER BY s.k;",
+      {{i(1), i(1)}, {i(2), i(3)}});
+}
+
+class KeyRewriteExecutionTest : public JoinRewriteRowsTest {
+ protected:
+  void SetUp() override {
+    TableConstraintTest::SetUp();
+    for (const auto* dimension : {"kr_dim1", "kr_dim2"}) {
+      sql("CREATE TABLE " + std::string(dimension) +
+          " (k INT NOT NULL, x INT, CONSTRAINT " + dimension + "_pk PRIMARY KEY (k));");
+      sql("INSERT INTO " + std::string(dimension) +
+          " VALUES (1, 10), (2, 20), (3, 30), (4, 40), (5, 50);");
+    }
+    sql("CREATE TABLE kr_dim_duplicates (k INT NOT NULL, x INT);");
+    sql("INSERT INTO kr_dim_duplicates VALUES (1, 10), (1, 10), (2, 20);");
+    sql("CREATE TABLE kr_fact (f1 INT, f2 INT, amt INT);");
+    sql("INSERT INTO kr_fact VALUES (1, 1, 5), (2, 2, 7), (2, 3, NULL), (3, 3, NULL), "
+        "(4, 4, 9), (4, 1, 11), (5, 5, 2), (NULL, 1, 3), (1, 2, 4), (6, 1, 8), "
+        "(3, 1, 1), (2, 5, 6);");
+    sql("CREATE TABLE kr_a (a INT NOT NULL, a2 SMALLINT NOT NULL);");
+    sql("INSERT INTO kr_a VALUES (1, 1), (2, 2), (3, 3), (3, 3), (4, 4), (5, 5);");
+    sql("CREATE TABLE kr_b (b2 INT NOT NULL, b3 INT NOT NULL);");
+    sql("INSERT INTO kr_b VALUES (2, 2), (3, 3), (3, 3), (9, 9);");
+    sql("CREATE TABLE kr_c (b2 INT NOT NULL);");
+    sql("CREATE TABLE kr_values (g INT NOT NULL, d DOUBLE NOT NULL, i INT NOT NULL);");
+    sql("INSERT INTO kr_values VALUES (1, 0.0, 1), (1, -0.0, 1), (1, 1.5, 2), "
+        "(1, 1.5, 2), (2, 2.5, 3), (2, 2.5, 3), (3, 7.0, 4);");
+    sql("CREATE TABLE kr_items (pk INT, q INT);");
+    sql("INSERT INTO kr_items VALUES (1, 1), (1, 10), (1, 20), (1, 30), (3, 5), (3, 50), "
+        "(3, 2), (5, 7), (5, 70), (2, 1), (2, 100), (4, 4), (NULL, 9);");
+    sql("CREATE TABLE kr_parts (pk INT NOT NULL, brand TEXT, CONSTRAINT kr_parts_pk "
+        "PRIMARY KEY (pk));");
+    sql("INSERT INTO kr_parts VALUES (1, 'B1'), (2, 'B2'), (3, 'B1'), (4, 'B2'), "
+        "(5, 'B1'), (6, 'B2');");
+  }
+};
+
+TEST_F(KeyRewriteExecutionTest, ScalarExtremaOverAntiJoinKeepsBothRewrites) {
+  const auto saved = system_parameters_.enable_experimental_query_rewrites;
+  ScopeGuard restore = [&] {
+    system_parameters_.enable_experimental_query_rewrites = saved;
+  };
+  sql("INSERT INTO kr_a VALUES (5, 51), (1, 11), (-1, -10), (9, 91);");
+  sql("INSERT INTO kr_b VALUES (-1, -1);");
+  for (bool rewrites : {false, true}) {
+    SCOPED_TRACE(rewrites);
+    system_parameters_.enable_experimental_query_rewrites = rewrites;
+    for (const std::string extrema : {"MAX", "MIN", "MAX"}) {
+      SCOPED_TRACE(extrema);
+      const auto query = "SELECT p.a2 FROM kr_a p INNER JOIN (SELECT " + extrema +
+                         "(s.a) AS k FROM kr_a s WHERE s.a NOT IN "
+                         "(SELECT b2 FROM kr_b)) d ON p.a=d.k ORDER BY p.a2;";
+      TQueryResult result;
+      sql(result, "EXPLAIN CALCITE " + query);
+      const auto& plan = result.row_set.columns.at(0).data.str_col.at(0);
+      ASSERT_EQ(rewrites, plan.find("joinType=[anti]") != std::string::npos) << plan;
+      ASSERT_EQ(rewrites, plan.find("fetch=[1]") != std::string::npos) << plan;
+      sqlAndCompareResult(query,
+                          extrema == "MAX" ? ExpectedResult{{i(5)}, {i(51)}}
+                                           : ExpectedResult{{i(1)}, {i(11)}});
+    }
+  }
+}
+
+TEST_F(KeyRewriteExecutionTest, TwoNotInPredicatesKeepProbeMultiplicity) {
+  sql("INSERT INTO kr_c VALUES (1), (5), (5);");
+  checkResults(
+      "SELECT a FROM kr_a "
+      "WHERE a NOT IN (SELECT b2 FROM kr_b WHERE b2 <> 3) "
+      "AND a NOT IN (SELECT b2 FROM kr_c) ORDER BY a;",
+      {{i(3)}, {i(3)}, {i(4)}});
+}
+
+TEST_F(KeyRewriteExecutionTest, NestedMarkerKeepsTheUnmatchedDomainKeys) {
+  const std::string joined =
+      " FROM kr_dim1 d LEFT JOIN "
+      "(SELECT d2.k, m.marker FROM kr_dim1 d2 "
+      " LEFT JOIN (SELECT b2, MIN(TRUE) AS marker FROM kr_b GROUP BY b2) m "
+      " ON d2.k = m.b2) r ON d.k = r.k WHERE r.marker IS NULL ORDER BY d.k;";
+  checkResults("SELECT d.k" + joined, {{i(1)}, {i(4)}, {i(5)}});
+  checkResults("SELECT d.k, r.k" + joined, {{i(1), i(1)}, {i(4), i(4)}, {i(5), i(5)}});
+}
+
+TEST_F(KeyRewriteExecutionTest, KeyPreservingAggregateKeepsGroupSums) {
+  checkResults(
+      "SELECT a1.k, a1.x, SUM(amt) FROM kr_fact f JOIN kr_dim1 a1 ON f1=a1.k GROUP BY "
+      "a1.k, a1.x ORDER BY 1",
+      {{i(1), i(10), i(9)},
+       {i(2), i(20), i(13)},
+       {i(3), i(30), i(1)},
+       {i(4), i(40), i(20)},
+       {i(5), i(50), i(2)}});
+  checkResults(
+      "SELECT a1.k, a1.x, SUM(amt*2) FROM kr_fact f JOIN kr_dim1 a1 ON f1=a1.k GROUP BY "
+      "a1.k, a1.x ORDER BY 1",
+      {{i(1), i(10), i(18)},
+       {i(2), i(20), i(26)},
+       {i(3), i(30), i(2)},
+       {i(4), i(40), i(40)},
+       {i(5), i(50), i(4)}});
+  checkResults(
+      "SELECT a1.k, a1.x, SUM(amt) FROM kr_fact f JOIN kr_dim1 a1 ON f1=a1.k WHERE amt > "
+      "3 GROUP BY a1.k, a1.x ORDER BY 1",
+      {{i(1), i(10), i(9)}, {i(2), i(20), i(13)}, {i(4), i(40), i(20)}});
+  checkResults(
+      "SELECT a1.k, a1.x, a2.x, SUM(amt) FROM kr_fact f, kr_dim1 a1, kr_dim2 a2 WHERE "
+      "f1=a1.k AND f2=a2.k GROUP BY a1.k, a1.x, a2.x ORDER BY 1,3",
+      {{i(1), i(10), i(10), i(5)},
+       {i(1), i(10), i(20), i(4)},
+       {i(2), i(20), i(20), i(7)},
+       {i(2), i(20), i(30), Null},
+       {i(2), i(20), i(50), i(6)},
+       {i(3), i(30), i(10), i(1)},
+       {i(3), i(30), i(30), Null},
+       {i(4), i(40), i(10), i(11)},
+       {i(4), i(40), i(40), i(9)},
+       {i(5), i(50), i(50), i(2)}});
+  checkResults(
+      "SELECT a1.k, a1.x, SUM(amt) FROM kr_fact f JOIN kr_dim1 a1 ON f1=a1.k WHERE "
+      "f.f2=3 GROUP BY a1.k, a1.x ORDER BY 1",
+      {{i(2), i(20), Null}, {i(3), i(30), Null}});
+}
+
+TEST_F(KeyRewriteExecutionTest, KeyPreservingAggregateRequiresUniqueDimension) {
+  checkResults(
+      "SELECT d.k, d.x, SUM(amt) FROM kr_fact f JOIN kr_dim_duplicates d ON f1 = d.k "
+      "GROUP BY d.k, d.x ORDER BY 1",
+      {{i(1), i(10), i(18)}, {i(2), i(20), i(13)}});
+}
+
+TEST_F(KeyRewriteExecutionTest, ContradictoryDimensionFilterProducesNoGroups) {
+  for (const std::string predicate : {"d.k IS NULL", "d.k BETWEEN 5 AND 3"}) {
+    SCOPED_TRACE(predicate);
+    checkResults(
+        "SELECT d.k, d.x, SUM(f.amt) FROM kr_dim1 d JOIN kr_fact f "
+        "ON f.f1=d.k WHERE " +
+            predicate + " GROUP BY d.k, d.x",
+        ExpectedResult{});
+  }
+}
+
+TEST_F(KeyRewriteExecutionTest, AggregateJoinReductionKeepsScalarSubqueryResults) {
+  checkResults(
+      "SELECT SUM(l.q) FROM kr_items l, kr_parts p WHERE p.pk = l.pk AND p.brand = 'B1' "
+      "AND l.q < (SELECT 0.5 * AVG(l2.q) FROM kr_items l2 WHERE l2.pk = p.pk)",
+      {{i(15)}});
+  checkResults(
+      "SELECT p.pk, l.q FROM kr_items l, kr_parts p WHERE p.pk = l.pk AND p.brand = 'B1' "
+      "AND l.q = (SELECT MIN(l2.q) FROM kr_items l2 WHERE l2.pk = p.pk) ORDER BY 1,2",
+      {{i(1), i(1)}, {i(3), i(2)}, {i(5), i(7)}});
+  checkResults(
+      "SELECT p.pk FROM kr_parts p WHERE p.brand='B1' AND p.pk IN (SELECT pk FROM "
+      "kr_items GROUP BY pk HAVING SUM(q) > 20) ORDER BY 1",
+      {{i(1)}, {i(3)}, {i(5)}});
+}
+
+TEST_F(KeyRewriteExecutionTest, DistinctAggregateJoinPruneOnlyDropsNonEmptyInputs) {
+  checkResults(
+      "SELECT DISTINCT a FROM kr_a, (SELECT COUNT(*) AS c FROM kr_b) s ORDER BY a",
+      {{i(1)}, {i(2)}, {i(3)}, {i(4)}, {i(5)}});
+  checkResults(
+      "SELECT DISTINCT a FROM kr_a, (SELECT COUNT(*) AS c FROM kr_c) s ORDER BY a",
+      {{i(1)}, {i(2)}, {i(3)}, {i(4)}, {i(5)}});
+  checkResults("SELECT DISTINCT 1 FROM kr_a, (SELECT COUNT(*) AS c FROM kr_b) s",
+               {{i(1)}});
+  checkResults("SELECT DISTINCT 1 FROM kr_c, (SELECT COUNT(*) AS c FROM kr_b) s",
+               ExpectedResult{});
+  checkResults(
+      "SELECT DISTINCT a FROM kr_a, (SELECT COUNT(*) AS c FROM kr_b WHERE b2 > 100) s "
+      "WHERE c > 0 ORDER BY a",
+      ExpectedResult{});
+}
+
+TEST_F(KeyRewriteExecutionTest, ExistenceCountKeepsDuplicateLeftRows) {
+  checkResults(
+      "SELECT a2, COUNT(*) FROM kr_a WHERE EXISTS (SELECT 1 FROM kr_b WHERE kr_b.b2 = "
+      "kr_a.a) GROUP BY a2 ORDER BY a2",
+      {{i(2), i(1)}, {i(3), i(2)}});
+  checkResults(
+      "SELECT a, COUNT(*) FROM kr_a WHERE a IN (SELECT b2 FROM kr_b) GROUP BY a ORDER BY "
+      "a",
+      {{i(2), i(1)}, {i(3), i(2)}});
+  checkResults(
+      "SELECT COUNT(*) FROM kr_b WHERE EXISTS (SELECT 1 FROM kr_a WHERE kr_a.a = "
+      "kr_b.b2)",
+      {{i(3)}});
+}
+
+TEST_F(KeyRewriteExecutionTest, NotInToAntiJoinKeepsNullFreeRows) {
+  checkResults("SELECT a FROM kr_a WHERE a NOT IN (SELECT b2 FROM kr_b) ORDER BY a",
+               {{i(1)}, {i(4)}, {i(5)}});
+  checkResults(
+      "SELECT a FROM kr_a WHERE a > 1 AND a NOT IN (SELECT b2 FROM kr_b) ORDER BY a",
+      {{i(4)}, {i(5)}});
+  checkResults("SELECT a2 FROM kr_a WHERE a NOT IN (SELECT b2 FROM kr_b) ORDER BY a2",
+               {{i(1)}, {i(4)}, {i(5)}});
+  checkResults(
+      "SELECT a FROM kr_a WHERE a = 1 OR a NOT IN (SELECT b2 FROM kr_b) ORDER BY a",
+      {{i(1)}, {i(4)}, {i(5)}});
+}
+
+TEST_F(JoinRewriteRowsTest, TrustedKeysetStarKeepsMatchingFactRows) {
+  sql("CREATE TABLE rw_fact (f1 INT, f2 INT, f3 INT, f4 INT, f5 INT, amount INT);");
+  sql("INSERT INTO rw_fact VALUES (1,1,1,1,1,5), (2,2,2,2,2,7), (1,2,1,2,1,11);");
+  for (int i = 1; i <= 5; ++i) {
+    const auto table = "rw_dimension" + std::to_string(i);
+    sql("CREATE TABLE " + table + " (k INT NOT NULL, x INT, PRIMARY KEY (k));");
+    sql("INSERT INTO " + table + " VALUES (1,20), (2,5);");
+  }
+  checkResults(
+      "SELECT COUNT(*), SUM(f.amount) FROM rw_fact f, rw_dimension1 d1, "
+      "rw_dimension2 d2, rw_dimension3 d3, rw_dimension4 d4, rw_dimension5 d5 "
+      "WHERE f.f1=d1.k AND f.f2=d2.k AND f.f3=d3.k AND f.f4=d4.k "
+      "AND f.f5=d5.k AND d1.x > 10",
+      {{i(2), i(16)}});
+}
+
+TEST_F(JoinRewriteRowsTest, KeysetReductionCarriesUniqueDimensionPayload) {
+  sql("CREATE TABLE rw_fact (f1 INT, f2 INT, f3 INT, f4 INT, f5 INT, amt INT);");
+  sql("INSERT INTO rw_fact VALUES (1,1,1,1,1,5),(1,1,1,1,1,5),"
+      "(1,2,1,2,1,11),(2,2,2,2,2,7);");
+  for (int n : {1, 3, 4, 5}) {
+    const auto name = "rw_d" + std::to_string(n);
+    sql("CREATE TABLE " + name + " (k INT NOT NULL, x INT, PRIMARY KEY (k));");
+    sql("INSERT INTO " + name + " VALUES (1,20),(2,5);");
+  }
+  const auto old_rewrites = system_parameters_.enable_experimental_query_rewrites;
+  const auto old_trust = system_parameters_.trust_unenforced_table_constraints;
+  ScopeGuard restore = [&] {
+    system_parameters_.enable_experimental_query_rewrites = old_rewrites;
+    system_parameters_.trust_unenforced_table_constraints = old_trust;
+  };
+  for (const std::string shape : {"primary", "duplicate", "unencoded"}) {
+    SCOPED_TRACE(shape);
+    const bool unique = shape != "duplicate";
+    const bool dictionary = shape != "unencoded";
+    sql(std::string("CREATE TABLE rw_d2 (price DOUBLE, k INT NOT NULL, label TEXT") +
+        (dictionary ? " ENCODING DICT(32)" : " ENCODING NONE") +
+        (unique ? ", PRIMARY KEY (k));" : ");"));
+    sql("INSERT INTO rw_d2 VALUES (1.5,1,'red'),(NULL,2,'blue');");
+    ExpectedResult expected{
+        {i(5), 1.5, "red"}, {i(5), 1.5, "red"}, {i(11), Null, "blue"}};
+    if (!unique) {
+      sql("INSERT INTO rw_d2 VALUES (1.5,1,'red');");
+      expected.insert(expected.begin(), 2, expected.front());
+    }
+    const std::string query =
+        "SELECT f.amt,d2.price,d2.label FROM rw_fact f,rw_d1 d1,rw_d2 d2,rw_d3 d3,"
+        "rw_d4 d4,rw_d5 d5 WHERE f.f1=d1.k AND f.f2=d2.k AND f.f3=d3.k "
+        "AND f.f4=d4.k AND f.f5=d5.k AND d1.x>10 ORDER BY 1,2,3;";
+    for (bool enabled : {false, true}) {
+      SCOPED_TRACE(enabled);
+      system_parameters_.enable_experimental_query_rewrites = enabled;
+      system_parameters_.trust_unenforced_table_constraints = enabled;
+      TQueryResult explain;
+      sql(explain, "EXPLAIN CALCITE " + query);
+      const auto& plan = explain.row_set.columns.at(0).data.str_col.at(0);
+      const auto leads_join = [&](const std::string& table, const std::string& type) {
+        std::istringstream lines(plan);
+        std::string line, previous;
+        while (std::getline(lines, line)) {
+          if (previous.find("joinType=[" + type + "]") != std::string::npos &&
+              line.find("LogicalTableScan(") != std::string::npos &&
+              line.find(", " + table + "]])") != std::string::npos) {
+            return true;
+          }
+          previous = line;
+        }
+        return false;
+      };
+      const bool reduced = enabled && unique && dictionary;
+      ASSERT_TRUE(leads_join("rw_fact", "inner")) << plan;
+      ASSERT_EQ(reduced, leads_join("rw_d2", "semi")) << plan;
+      ASSERT_EQ(reduced, plan.find("price=[ANY_VALUE(") != std::string::npos) << plan;
+      ASSERT_EQ(reduced, plan.find("label=[ANY_VALUE(") != std::string::npos) << plan;
+      if (dictionary) {
+        sqlAndCompareResult(query, expected);
+      }
+    }
+    sql("DROP TABLE rw_d2;");
+  }
+}
+
+TEST_F(JoinRewriteRowsTest, KeysetDrivingInputKeepsDuplicateRows) {
+  sql("CREATE TABLE rw_seed (k INT NOT NULL, x INT, PRIMARY KEY (k));");
+  sql("INSERT INTO rw_seed VALUES (1,20), (2,5);");
+  for (int i = 1; i <= 5; ++i) {
+    const auto table = "rw_bag" + std::to_string(i);
+    sql("CREATE TABLE " + table + " (k INT NOT NULL, x INT);");
+    sql("INSERT INTO " + table + " VALUES (1,1), (2,5);");
+    sql("INSERT INTO " + table + " VALUES (1,1);");
+  }
+  // Each of the five non-unique inputs contributes two matching rows.
+  checkResults(
+      "SELECT COUNT(*) FROM rw_seed s, rw_bag1 a, rw_bag2 b, rw_bag3 c, "
+      "rw_bag4 d, rw_bag5 e WHERE s.k=a.k AND a.k=b.k AND b.k=c.k "
+      "AND c.k=d.k AND d.k=e.k AND s.x>10",
+      {{i(32)}});
+}
+
+TEST_F(JoinRewriteRowsTest, TrustedKeysetChainKeepsBothEndpoints) {
+  for (int i = 1; i <= 6; ++i) {
+    const auto table = "rw_link" + std::to_string(i);
+    sql("CREATE TABLE " + table + " (a INT NOT NULL, b INT, PRIMARY KEY (a));");
+    sql("INSERT INTO " + table + " VALUES (" + std::to_string(i) + "," +
+        std::to_string(i - 1) + ");");
+  }
+  checkResults(
+      "SELECT t1.a, t6.a FROM rw_link1 t1, rw_link2 t2, rw_link3 t3, "
+      "rw_link4 t4, rw_link5 t5, rw_link6 t6 WHERE t1.a=1 AND t2.b=t1.a "
+      "AND t3.b=t2.a AND t4.b=t3.a AND t5.b=t4.a AND t6.b=t5.a",
+      {{i(1), i(6)}});
+}
+
+TEST_F(JoinRewriteRowsTest, NotInKeepsUnmatchedFloatingPointKeys) {
+  sql("CREATE TABLE rw_probe (d DOUBLE NOT NULL);");
+  sql("CREATE TABLE rw_build (d DOUBLE NOT NULL);");
+  sql("INSERT INTO rw_probe VALUES (0.5), (1.5), (5000.5);");
+  sql("INSERT INTO rw_build VALUES (0.5), (1.5), (2.5);");
+  const std::string query =
+      "SELECT d FROM rw_probe WHERE d NOT IN (SELECT d FROM rw_build)";
+  checkResults(query, {{double(5000.5)}});
+  sql("INSERT INTO rw_build SELECT CAST(s AS DOUBLE) + 0.5 "
+      "FROM TABLE(generate_series(3, 1999)) AS t(s);");
+  checkResults(query, {{double(5000.5)}});
+  checkResults(
+      "SELECT /*+ g_disable_loop_join */ d FROM rw_probe WHERE d NOT IN "
+      "(SELECT d FROM rw_build)",
+      {{double(5000.5)}});
+}
+
+TEST_F(JoinRewriteRowsTest, NotInLoopEmitsUnmatchedProbeRowsOnce) {
+  sql("CREATE TABLE rw_bool_probe (id INT NOT NULL, k BOOLEAN NOT NULL);");
+  sql("CREATE TABLE rw_bool_build (k BOOLEAN NOT NULL);");
+  sql("INSERT INTO rw_bool_probe VALUES (1, TRUE), (2, FALSE), (3, FALSE);");
+  sql("INSERT INTO rw_bool_build VALUES (TRUE), (TRUE);");
+  checkResults(
+      "SELECT id FROM rw_bool_probe WHERE k NOT IN "
+      "(SELECT DISTINCT k FROM rw_bool_build) ORDER BY id",
+      {{i(2)}, {i(3)}});
+}
+
+TEST_F(JoinRewriteRowsTest, NotInIgnoresOnlyDeletedBuildCandidates) {
+  sql("CREATE TABLE rw_del_probe (k INT NOT NULL);");
+  sql("CREATE TABLE rw_del_build (k INT NOT NULL, marker INT NOT NULL);");
+  sql("INSERT INTO rw_del_probe VALUES (1), (2), (3), (3), (4);");
+  sql("INSERT INTO rw_del_build VALUES (1,0), (1,1), (2,0), (4,1), (4,0);");
+  sql("DELETE FROM rw_del_build WHERE marker = 0;");
+  checkResults(
+      "SELECT k FROM rw_del_probe WHERE k NOT IN (SELECT k FROM rw_del_build) "
+      "ORDER BY k",
+      {{i(2)}, {i(3)}, {i(3)}});
+}
+
+TEST_F(JoinRewriteRowsTest, NotInUsesOrderedFloatingEquality) {
+  sql("CREATE TABLE rw_fp_probe (id INT NOT NULL, k DOUBLE NOT NULL);");
+  sql("CREATE TABLE rw_fp_build (k DOUBLE NOT NULL);");
+  const auto inf = std::numeric_limits<double>::infinity();
+  const auto nan = std::numeric_limits<double>::quiet_NaN();
+  TColumn ids, probes, build;
+  ids.data.int_col = {1, 2, 3, 4, 5, 6};
+  probes.data.real_col = {-0.0, nan, inf, -inf, 1.0, std::nextafter(1.0, inf)};
+  build.data.real_col = {0.0, 0.0, nan, -inf, 1.0};
+  ids.nulls.resize(ids.data.int_col.size(), false);
+  probes.nulls.resize(probes.data.real_col.size(), false);
+  build.nulls.resize(build.data.real_col.size(), false);
+  const auto [handler, session] = getDbHandlerAndSessionId();
+  handler->load_table_binary_columnar(session, "rw_fp_probe", {ids, probes}, {});
+  handler->load_table_binary_columnar(session, "rw_fp_build", {build}, {});
+  checkResults(
+      "SELECT id FROM rw_fp_probe WHERE k NOT IN "
+      "(SELECT k FROM rw_fp_build) ORDER BY id",
+      {{i(2)}, {i(3)}, {i(6)}});
+}
+
+TEST_F(JoinRewriteRowsTest, NotInPreservesTheValidatedFloatingComparisonType) {
+  sql("CREATE TABLE rw_mix_probe (id INT NOT NULL, w BIGINT NOT NULL, d DOUBLE NOT "
+      "NULL);");
+  sql("CREATE TABLE rw_mix_build (w BIGINT NOT NULL, f FLOAT NOT NULL, d DOUBLE NOT "
+      "NULL);");
+  sql("INSERT INTO rw_mix_probe VALUES (1, 9007199254740992, 1.0), "
+      "(2, 9007199254740993, 1.0000000000000002), (3, 9007199254740994, 2.0), "
+      "(4, 4, 9007199254740992.0);");
+  sql("INSERT INTO rw_mix_build VALUES (9007199254740993, 1.0, 9007199254740992.0);");
+  const auto previous = system_parameters_.enable_experimental_query_rewrites;
+  ScopeGuard restore = [&] {
+    system_parameters_.enable_experimental_query_rewrites = previous;
+  };
+  for (const auto& [condition, expected] :
+       std::vector<std::pair<std::string, ExpectedResult>>{
+           {"w NOT IN (SELECT d FROM rw_mix_build)", {{i(3)}, {i(4)}}},
+           {"d NOT IN (SELECT w FROM rw_mix_build)", {{i(1)}, {i(2)}, {i(3)}}},
+           {"d NOT IN (SELECT f FROM rw_mix_build)", {{i(3)}, {i(4)}}}}) {
+    const auto query = "SELECT id FROM rw_mix_probe WHERE " + condition + " ORDER BY id";
+    checkResults(query, expected);
+    system_parameters_.enable_experimental_query_rewrites = true;
+    TQueryResult plan;
+    sql(plan, "EXPLAIN CALCITE " + query);
+    EXPECT_NE(std::string::npos,
+              plan.row_set.columns.at(0).data.str_col.at(0).find("joinType=[anti]"));
+  }
+}
+
+TEST_F(JoinRewriteRowsTest, StackedNotInBindsEachBuildToItsOwnProbeKey) {
+  sql("CREATE TABLE rw_stack_probe (a INT NOT NULL, b INT NOT NULL, payload INT NOT "
+      "NULL);");
+  sql("CREATE TABLE rw_stack_a (k INT NOT NULL);");
+  sql("CREATE TABLE rw_stack_b (k INT NOT NULL);");
+  sql("INSERT INTO rw_stack_probe VALUES (11,101,1), (12,102,2), (13,103,3), "
+      "(13,103,3), (14,104,4);");
+  sql("INSERT INTO rw_stack_a VALUES (11), (19);");
+  sql("INSERT INTO rw_stack_b VALUES (102), (102), (107);");
+  const std::string a = "a NOT IN (SELECT k FROM rw_stack_a)";
+  const std::string b = "b NOT IN (SELECT k FROM rw_stack_b)";
+  const auto previous = system_parameters_.enable_experimental_query_rewrites;
+  ScopeGuard restore = [&] {
+    system_parameters_.enable_experimental_query_rewrites = previous;
+  };
+  for (const auto& [predicate, expected] :
+       std::vector<std::pair<std::string, ExpectedResult>>{
+           {a + " AND " + b, {{i(3)}, {i(3)}, {i(4)}}},
+           {b + " AND " + a, {{i(3)}, {i(3)}, {i(4)}}},
+           {"b NOT IN (SELECT k FROM rw_stack_a) AND a NOT IN (SELECT k FROM rw_stack_b)",
+            {{i(1)}, {i(2)}, {i(3)}, {i(3)}, {i(4)}}}}) {
+    const auto query =
+        "SELECT payload FROM rw_stack_probe WHERE " + predicate + " ORDER BY payload";
+    checkResults(query, expected);
+    system_parameters_.enable_experimental_query_rewrites = true;
+    TQueryResult result;
+    sql(result, "EXPLAIN CALCITE " + query);
+    const auto& plan = result.row_set.columns.at(0).data.str_col.at(0);
+    const auto first = plan.find("joinType=[anti]");
+    ASSERT_NE(first, std::string::npos) << plan;
+    EXPECT_NE(plan.find("joinType=[anti]", first + 1), std::string::npos) << plan;
+  }
+}
+
+TEST_F(JoinRewriteRowsTest, NotInKeepsNullableAndEmptyTruthTable) {
+  sql("CREATE TABLE rw_nullable_probe (k INT);");
+  sql("CREATE TABLE rw_nullable_build (k INT);");
+  sql("INSERT INTO rw_nullable_probe VALUES (NULL), (1), (1), (2);");
+  const std::string query =
+      "SELECT k FROM rw_nullable_probe WHERE k NOT IN "
+      "(SELECT k FROM rw_nullable_build) ORDER BY k NULLS FIRST";
+  checkResults(query, {{Null}, {i(1)}, {i(1)}, {i(2)}});
+  sql("INSERT INTO rw_nullable_build VALUES (2), (2);");
+  checkResults(query, {{i(1)}, {i(1)}});
+  sql("INSERT INTO rw_nullable_build VALUES (NULL), (9), (11);");
+  checkResults(query, ExpectedResult{});
+  checkResults(
+      "SELECT k, k IN (SELECT k FROM rw_nullable_build), "
+      "k NOT IN (SELECT k FROM rw_nullable_build) FROM rw_nullable_probe "
+      "ORDER BY k NULLS FIRST",
+      {{Null, Null, Null}, {i(1), Null, Null}, {i(1), Null, Null}, {i(2), i(1), i(0)}});
+}
+
+TEST_F(JoinRewriteRowsTest, NotInHashesNonNullDatesAndDecimals) {
+  sql("CREATE TABLE rw_typed_probe (id INT NOT NULL, d DATE NOT NULL, "
+      "n DECIMAL(12,2) NOT NULL);");
+  sql("CREATE TABLE rw_typed_build (d DATE NOT NULL, n DECIMAL(12,2) NOT NULL);");
+  sql("INSERT INTO rw_typed_probe VALUES (1,'2024-01-01',1.25), (2,'2024-01-02',2.50), "
+      "(3,'2024-01-02',2.50);");
+  sql("INSERT INTO rw_typed_build VALUES ('2024-01-01',1.25), ('2024-01-01',1.25);");
+  const auto previous = system_parameters_.enable_experimental_query_rewrites;
+  ScopeGuard restore = [&] {
+    system_parameters_.enable_experimental_query_rewrites = previous;
+  };
+  for (const std::string key : {"d", "n"}) {
+    const auto query = "SELECT /*+ g_disable_loop_join */ id FROM rw_typed_probe WHERE " +
+                       key + " NOT IN (SELECT " + key +
+                       " FROM rw_typed_build) ORDER BY id";
+    checkResults(query, {{i(2)}, {i(3)}});
+    system_parameters_.enable_experimental_query_rewrites = true;
+    TQueryResult plan;
+    sql(plan, "EXPLAIN CALCITE " + query);
+    EXPECT_NE(std::string::npos,
+              plan.row_set.columns.at(0).data.str_col.at(0).find("joinType=[anti]"));
+  }
+}
+
+TEST_F(JoinRewriteRowsTest, NotInComparesValuesAcrossStringDictionaries) {
+  sql("CREATE TABLE rw_text_probe (k TEXT NOT NULL ENCODING DICT(32));");
+  sql("CREATE TABLE rw_text_build (k TEXT NOT NULL ENCODING DICT(32));");
+  sql("INSERT INTO rw_text_probe VALUES ('red'), ('blue'), ('blue'), ('green');");
+  sql("INSERT INTO rw_text_build VALUES ('green'), ('red'), ('red');");
+  const std::string query =
+      "SELECT k FROM rw_text_probe WHERE k NOT IN (SELECT k FROM rw_text_build)";
+  checkResults(query, {{"blue"}, {"blue"}});
+  const auto previous = system_parameters_.enable_experimental_query_rewrites;
+  ScopeGuard restore = [&] {
+    system_parameters_.enable_experimental_query_rewrites = previous;
+  };
+  system_parameters_.enable_experimental_query_rewrites = true;
+  TQueryResult plan;
+  sql(plan, "EXPLAIN CALCITE " + query);
+  EXPECT_NE(std::string::npos,
+            plan.row_set.columns.at(0).data.str_col.at(0).find("joinType=[anti]"));
+}
+
+TEST_F(KeyRewriteExecutionTest, NotInKeepsFilteredAndEmptyKeysetSemantics) {
+  checkResults(
+      "SELECT a FROM kr_a WHERE a > 2 AND a NOT IN "
+      "(SELECT b2 FROM kr_c) ORDER BY a",
+      {{i(3)}, {i(3)}, {i(4)}, {i(5)}});
+  checkResults("SELECT COUNT(*) FROM kr_c WHERE b2 NOT IN (SELECT a FROM kr_a)",
+               {{i(0)}});
+  checkResults("SELECT b2 FROM kr_c WHERE b2 NOT IN (SELECT a FROM kr_a)",
+               ExpectedResult{});
+  checkResults(
+      "SELECT a FROM kr_a WHERE a NOT IN (SELECT b2 FROM kr_b "
+      "WHERE b3 BETWEEN 1 AND 4) ORDER BY a",
+      {{i(1)}, {i(4)}, {i(5)}});
+  for (const std::string subquery :
+       {"SELECT DISTINCT b2 FROM kr_b WHERE b3 BETWEEN 2 AND 1",
+        "SELECT b2 FROM kr_b WHERE b3 BETWEEN 2 AND 1",
+        "SELECT DISTINCT b2 FROM kr_b WHERE b3 > 100"}) {
+    SCOPED_TRACE(subquery);
+    checkResults("SELECT a FROM kr_a WHERE a NOT IN (" + subquery + ") ORDER BY a",
+                 {{i(1)}, {i(2)}, {i(3)}, {i(3)}, {i(4)}, {i(5)}});
+  }
+}
+
+TEST_F(KeyRewriteExecutionTest, SingleCountDistinctKeepsCounts) {
+  checkResults("SELECT g, COUNT(DISTINCT d) FROM kr_values GROUP BY g ORDER BY g",
+               {{i(1), i(2)}, {i(2), i(1)}, {i(3), i(1)}});
+  checkResults("SELECT g, COUNT(DISTINCT i) FROM kr_values GROUP BY g ORDER BY g",
+               {{i(1), i(2)}, {i(2), i(1)}, {i(3), i(1)}});
+  checkResults("SELECT COUNT(DISTINCT d) FROM kr_values", {{i(4)}});
+  checkResults("SELECT g, COUNT(DISTINCT d) FROM kr_values WHERE g > 100 GROUP BY g",
+               ExpectedResult{});
+  checkResults("SELECT COUNT(DISTINCT d) FROM kr_values WHERE g > 100", {{i(0)}});
+}
+
+TEST_F(TableConstraintTest, ScalarMaxAndMinJoinsReturnTheirOwnExtremum) {
+  const auto previous_rewrites = system_parameters_.enable_experimental_query_rewrites;
+  ScopeGuard restore = [&] {
+    system_parameters_.enable_experimental_query_rewrites = previous_rewrites;
+  };
+  sql("CREATE TABLE extrema_items (id INT, x INT);");
+  sql("INSERT INTO extrema_items VALUES (1, 5), (2, 5), (3, 7), (4, NULL), (5, 2);");
+  sql("CREATE TABLE extrema_values (v INT);");
+  sql("INSERT INTO extrema_values VALUES (5), (5), (2), (NULL), (4);");
+
+  const std::string max_query =
+      "SELECT t.id FROM extrema_items t JOIN (SELECT MAX(v) AS m FROM extrema_values) a "
+      "ON t.x = a.m ORDER BY 1";
+  const std::string min_query =
+      "SELECT t.id FROM extrema_items t JOIN (SELECT MIN(v) AS m FROM extrema_values) a "
+      "ON a.m = t.x ORDER BY 1";
+  const auto check_extrema = [&](const ExpectedResult& max_ids,
+                                 const ExpectedResult& min_ids) {
+    for (const bool rewrites : {false, true}) {
+      SCOPED_TRACE(rewrites);
+      system_parameters_.enable_experimental_query_rewrites = rewrites;
+      sqlAndCompareResult(max_query, max_ids);
+      sqlAndCompareResult(min_query, min_ids);
+      sqlAndCompareResult(max_query, max_ids);
+    }
+  };
+  check_extrema({{i(1)}, {i(2)}}, {{i(5)}});
+  sql("TRUNCATE TABLE extrema_values;");
+  check_extrema({}, {});
+  sql("INSERT INTO extrema_values VALUES (NULL), (NULL);");
+  check_extrema({}, {});
+}
+
+class ExtremaRewriteExecutionTest : public JoinRewriteRowsTest {
+ protected:
+  void SetUp() override {
+    TableConstraintTest::SetUp();
+    sql("CREATE TABLE xr_li (ok INT, sk INT, pk INT, r INT, c INT);");
+    sql("INSERT INTO xr_li VALUES (1, 1, 1, 2, 1), (1, 2, 1, 1, 2), (2, 1, 2, 3, 1), (2, "
+        "1, 3, 3, 1), (3, 1, 1, 2, 1), (3, 2, 2, 2, 1), (3, 3, 3, 1, 2), (4, 1, 1, 5, "
+        "1), (4, NULL, 1, 5, 1), (5, 2, 2, 1, 1), (5, 3, 2, 1, 1), (6, 1, 1, 2, 1), "
+        "(NULL, 1, 1, 2, 1), (7, 1, 1, 2, 1), (7, 2, 1, 2, 1), (7, 2, 2, 2, 1);");
+    sql("CREATE TABLE xr_sup (sk INT NOT NULL, nk INT, CONSTRAINT xr_sup_pk PRIMARY KEY "
+        "(sk));");
+    sql("INSERT INTO xr_sup VALUES (1, 10), (2, 10), (3, 20), (4, 30);");
+    sql("CREATE TABLE xr_flags (pk INT NOT NULL, flag INT, CONSTRAINT xr_flags_pk "
+        "PRIMARY KEY (pk));");
+    sql("INSERT INTO xr_flags VALUES (1, 1), (2, 0), (3, 1);");
+    sql("CREATE TABLE xr_orders (o_orderkey INT NOT NULL, o_status INT, CONSTRAINT "
+        "xr_orders_pk PRIMARY KEY (o_orderkey));");
+    sql("INSERT INTO xr_orders VALUES (1, 1), (2, 1), (3, 0), (4, 1), (5, 1), (7, 1);");
+    sql("CREATE TABLE xr_items (id INT, x INT);");
+    sql("INSERT INTO xr_items VALUES (1, 5), (2, 5), (3, 7), (4, NULL), (5, 2);");
+    sql("CREATE TABLE xr_values (v INT);");
+    sql("INSERT INTO xr_values VALUES (5), (5), (2), (NULL), (4);");
+    sql("CREATE TABLE xr_nulls (v INT);");
+    sql("INSERT INTO xr_nulls VALUES (NULL), (NULL);");
+    sql("CREATE TABLE xr_empty (v INT);");
+    sql("CREATE TABLE xr_ps (pk INT, sk INT, qty INT, cost INT, junk INT);");
+    sql("INSERT INTO xr_ps VALUES (1, 1, 10, 1, 0), (1, 2, 3, 1, 0), (2, 1, 8, 2, 0), "
+        "(2, 1, 8, 3, 0), (3, 2, NULL, 1, 0), (3, 3, 20, 5, 0), (4, 4, 1, 1, 0);");
+    sql("CREATE TABLE xr_lines (pk INT, sk INT, q INT);");
+    sql("INSERT INTO xr_lines VALUES (1, 1, 4), (1, 1, 6), (1, 2, 8), (2, 1, 2), (2, 1, "
+        "NULL), (3, 3, 10), (3, 3, 10), (3, 2, NULL);");
+    sql("CREATE TABLE xr_parts (pk INT, nm INT);");
+    sql("INSERT INTO xr_parts VALUES (1, 1), (2, 1), (3, 0), (4, 1);");
+    sql("CREATE TABLE xr_fact (k INT, v INT, x INT);");
+    sql("INSERT INTO xr_fact VALUES (1, 5, 100), (1, 6, 101), (2, 3, 102), (2, 3, 103), "
+        "(3, 9, 104), (NULL, 5, 105), (1, 5, 106);");
+    sql("CREATE TABLE xr_dim (k INT NOT NULL, p INT, CONSTRAINT xr_dim_pk PRIMARY KEY "
+        "(k));");
+    sql("INSERT INTO xr_dim VALUES (1, 15), (2, 15), (3, 20);");
+    sql("CREATE TABLE xr_src (g INT, m INT);");
+    sql("INSERT INTO xr_src VALUES (1, 5), (1, 7), (2, 3), (2, 3), (2, 4), (3, 9), (3, "
+        "NULL), (4, 1);");
+    sql("CREATE TABLE xr_extra (k INT NOT NULL, q INT, CONSTRAINT xr_extra_pk PRIMARY "
+        "KEY (k));");
+    sql("INSERT INTO xr_extra VALUES (100, 7), (101, 8), (102, 9), (103, 9), (104, 1), "
+        "(106, 2), (105, 3);");
+  }
+};
+
+TEST_F(ExtremaRewriteExecutionTest, DifferentValueKeepsExistsResults) {
+  checkResults(
+      "SELECT l1.ok, l1.sk FROM xr_li l1 WHERE EXISTS (SELECT 1 FROM xr_li l2 WHERE "
+      "l2.ok=l1.ok AND l2.sk<>l1.sk) ORDER BY 1,2",
+      {{i(1), i(1)},
+       {i(1), i(2)},
+       {i(3), i(1)},
+       {i(3), i(2)},
+       {i(3), i(3)},
+       {i(5), i(2)},
+       {i(5), i(3)},
+       {i(7), i(1)},
+       {i(7), i(2)},
+       {i(7), i(2)}});
+  checkResults(
+      "SELECT l1.ok FROM xr_li l1 WHERE l1.r>l1.c AND EXISTS (SELECT 1 FROM xr_li l2 "
+      "WHERE l2.ok=l1.ok AND l2.sk<>l1.sk) ORDER BY 1",
+      {{i(1)}, {i(3)}, {i(3)}, {i(7)}, {i(7)}, {i(7)}});
+  checkResults(
+      "SELECT l1.sk FROM xr_li l1 JOIN xr_orders ON o_orderkey=l1.ok WHERE o_status=1 "
+      "AND EXISTS (SELECT 1 FROM xr_li l2 WHERE l2.ok=l1.ok AND l2.sk<>l1.sk) ORDER BY 1",
+      {{i(1)}, {i(1)}, {i(2)}, {i(2)}, {i(2)}, {i(2)}, {i(3)}});
+  checkResults(
+      "SELECT l1.ok FROM xr_li l1 WHERE EXISTS (SELECT 1 FROM xr_li l2 WHERE l2.ok=l1.ok "
+      "AND l2.sk<>l1.sk AND l2.r>l1.c) ORDER BY 1",
+      {{i(3)}, {i(3)}, {i(7)}, {i(7)}, {i(7)}});
+  checkResults(
+      "SELECT l1.ok FROM xr_li l1 WHERE EXISTS (SELECT 1 FROM xr_li l2 WHERE l2.ok=l1.ok "
+      "AND l2.c=l1.c AND l2.sk<>l1.sk) ORDER BY 1",
+      {{i(3)}, {i(3)}, {i(5)}, {i(5)}, {i(7)}, {i(7)}, {i(7)}});
+  checkResults(
+      "SELECT l1.ok, l1.sk FROM xr_li l1 JOIN (SELECT p.ok, p.sk, MIN(1) m FROM xr_li p "
+      "JOIN xr_li d ON p.ok=d.ok AND p.sk<>d.sk WHERE p.r>p.c GROUP BY p.ok, p.sk) e ON "
+      "l1.ok=e.ok AND l1.sk=e.sk ORDER BY 1,2",
+      {{i(1), i(1)},
+       {i(3), i(1)},
+       {i(3), i(2)},
+       {i(7), i(1)},
+       {i(7), i(2)},
+       {i(7), i(2)}});
+  checkResults(
+      "SELECT b.ok, b.sk FROM xr_li a JOIN xr_li b ON a.pk=b.pk AND a.r=b.r WHERE "
+      "a.r>a.c AND EXISTS (SELECT 1 FROM xr_li d WHERE d.ok=b.ok AND d.sk<>b.sk) ORDER "
+      "BY 1,2",
+      {{i(1), i(1)}, {i(1), i(1)}, {i(1), i(1)}, {i(1), i(1)}, {i(1), i(1)}, {i(1), i(1)},
+       {i(3), i(1)}, {i(3), i(1)}, {i(3), i(1)}, {i(3), i(1)}, {i(3), i(1)}, {i(3), i(1)},
+       {i(3), i(2)}, {i(3), i(2)}, {i(7), i(1)}, {i(7), i(1)}, {i(7), i(1)}, {i(7), i(1)},
+       {i(7), i(1)}, {i(7), i(1)}, {i(7), i(2)}, {i(7), i(2)}, {i(7), i(2)}, {i(7), i(2)},
+       {i(7), i(2)}, {i(7), i(2)}, {i(7), i(2)}, {i(7), i(2)}});
+}
+
+TEST_F(ExtremaRewriteExecutionTest, PairedDifferentValueKeepsCounts) {
+  checkResults(
+      "SELECT l1.ok, COUNT(*) FROM xr_li l1 WHERE l1.r>l1.c AND EXISTS (SELECT 1 FROM "
+      "xr_li l2 WHERE l2.ok=l1.ok AND l2.sk<>l1.sk) AND NOT EXISTS (SELECT 1 FROM xr_li "
+      "l3 WHERE l3.ok=l1.ok AND l3.sk<>l1.sk AND l3.r>l3.c) GROUP BY l1.ok ORDER BY 1",
+      {{i(1), i(1)}});
+  checkResults(
+      "SELECT l1.ok, COUNT(*) FROM xr_li l1 WHERE EXISTS (SELECT 1 FROM xr_li l2 WHERE "
+      "l2.ok=l1.ok AND l2.sk<>l1.sk) AND NOT EXISTS (SELECT 1 FROM xr_li l3 WHERE "
+      "l3.ok=l1.ok AND l3.sk<>l1.sk AND l3.r>l3.c) GROUP BY l1.ok ORDER BY 1",
+      {{i(1), i(1)}, {i(5), i(2)}});
+  checkResults(
+      "SELECT s.nk, COUNT(*) FROM xr_li l1 JOIN xr_sup s ON s.sk=l1.sk WHERE l1.r>l1.c "
+      "AND EXISTS (SELECT 1 FROM xr_li l2 WHERE l2.ok=l1.ok AND l2.sk<>l1.sk) AND NOT "
+      "EXISTS (SELECT 1 FROM xr_li l3 WHERE l3.ok=l1.ok AND l3.sk<>l1.sk AND l3.r>l3.c) "
+      "GROUP BY s.nk ORDER BY 1",
+      {{i(10), i(1)}});
+  checkResults(
+      "SELECT s.nk, COUNT(*) FROM xr_li l1 JOIN xr_sup s ON s.sk=l1.sk WHERE l1.r>l1.c "
+      "AND l1.c=1 AND EXISTS (SELECT 1 FROM xr_li l2 WHERE l2.ok=l1.ok AND l2.sk<>l1.sk) "
+      "AND NOT EXISTS (SELECT 1 FROM xr_li l3 WHERE l3.ok=l1.ok AND l3.sk<>l1.sk AND "
+      "l3.r>l3.c) GROUP BY s.nk ORDER BY 1",
+      {{i(10), i(1)}});
+  checkResults(
+      "SELECT s.nk, COUNT(*) FROM xr_li l1 JOIN xr_sup s ON s.sk=l1.sk JOIN xr_flags p "
+      "ON p.pk=l1.pk AND p.flag=1 WHERE l1.r>l1.c AND EXISTS (SELECT 1 FROM xr_li l2 "
+      "WHERE l2.ok=l1.ok AND l2.sk<>l1.sk) AND NOT EXISTS (SELECT 1 FROM xr_li l3 WHERE "
+      "l3.ok=l1.ok AND l3.sk<>l1.sk AND l3.r>l3.c) GROUP BY s.nk ORDER BY 1",
+      {{i(10), i(1)}});
+  checkResults(
+      "SELECT s.nk, COUNT(*) FROM xr_li l1 JOIN xr_sup s ON s.sk=l1.sk JOIN xr_orders o "
+      "ON o.o_orderkey=l1.ok AND o.o_status=1 WHERE l1.r>l1.c AND EXISTS (SELECT 1 FROM "
+      "xr_li l2 WHERE l2.ok=l1.ok AND l2.sk<>l1.sk) AND NOT EXISTS (SELECT 1 FROM xr_li "
+      "l3 WHERE l3.ok=l1.ok AND l3.sk<>l1.sk AND l3.r>l3.c) GROUP BY s.nk ORDER BY 1",
+      {{i(10), i(1)}});
+  checkResults(
+      "SELECT l1.ok, COUNT(*) FROM xr_li l1 WHERE EXISTS (SELECT 1 FROM xr_li l2 WHERE "
+      "l2.ok=l1.ok AND l2.sk<>l1.sk) AND NOT EXISTS (SELECT 1 FROM xr_li l3 WHERE "
+      "l3.ok=l1.ok AND l3.sk<>l1.sk AND l3.r>l1.c) GROUP BY l1.ok ORDER BY 1",
+      {{i(1), i(2)}, {i(3), i(1)}, {i(5), i(2)}});
+  checkResults(
+      "SELECT l1.ok, COUNT(*) FROM xr_li l1 WHERE EXISTS (SELECT 1 FROM xr_li l2 WHERE "
+      "l2.ok=l1.ok AND l2.sk<>l1.sk) AND NOT EXISTS (SELECT 1 FROM xr_li l3 WHERE "
+      "l3.ok=l1.ok AND l3.sk<>l1.sk) GROUP BY l1.ok ORDER BY 1",
+      ExpectedResult{});
+  checkResults(
+      "SELECT l1.ok, COUNT(*) FROM xr_li l1 WHERE EXISTS (SELECT 1 FROM xr_li l2 WHERE "
+      "l2.ok=l1.ok AND l2.sk<>l1.sk) AND NOT EXISTS (SELECT 1 FROM xr_li l3 WHERE "
+      "l3.ok=l1.ok AND l3.pk<>l1.pk AND l3.r>l3.c) GROUP BY l1.ok ORDER BY 1",
+      {{i(1), i(2)}, {i(5), i(2)}});
+}
+
+TEST_F(ExtremaRewriteExecutionTest, PayloadRulesKeepAggregateJoinResults) {
+  checkResults(
+      "SELECT DISTINCT ps.sk FROM xr_ps ps JOIN xr_parts p ON ps.pk=p.pk JOIN (SELECT "
+      "pk,sk,MIN(q) m FROM xr_lines GROUP BY pk,sk) a ON ps.pk=a.pk AND ps.sk=a.sk WHERE "
+      "ps.qty > a.m ORDER BY 1",
+      {{i(1)}, {i(3)}});
+  checkResults(
+      "SELECT ps.sk FROM xr_ps ps JOIN xr_parts p ON ps.pk=p.pk JOIN (SELECT "
+      "pk,sk,MAX(q) m FROM xr_lines GROUP BY pk,sk) a ON ps.pk=a.pk AND ps.sk=a.sk WHERE "
+      "ps.qty > a.m AND p.nm=1 GROUP BY ps.sk ORDER BY 1",
+      {{i(1)}});
+  checkResults(
+      "SELECT sk FROM xr_ps WHERE qty > (SELECT 0.5*SUM(q) FROM xr_lines WHERE "
+      "xr_lines.pk=xr_ps.pk AND xr_lines.sk=xr_ps.sk) GROUP BY sk ORDER BY 1",
+      {{i(1)}, {i(3)}});
+  checkResults(
+      "SELECT ps.sk, COUNT(*) FROM xr_ps ps JOIN xr_parts p ON ps.pk=p.pk JOIN (SELECT "
+      "pk,sk,MIN(q) m FROM xr_lines GROUP BY pk,sk) a ON ps.pk=a.pk AND ps.sk=a.sk WHERE "
+      "ps.qty > a.m GROUP BY ps.sk ORDER BY 1",
+      {{i(1), i(3)}, {i(3), i(1)}});
+  checkResults(
+      "SELECT f.x, d.p FROM xr_fact f JOIN xr_dim d ON f.k=d.k JOIN (SELECT g, MIN(m) mm "
+      "FROM xr_src GROUP BY g) a ON d.k=a.g AND f.v=a.mm ORDER BY 1",
+      {{i(100), i(15)},
+       {i(102), i(15)},
+       {i(103), i(15)},
+       {i(104), i(20)},
+       {i(106), i(15)}});
+  checkResults(
+      "SELECT f.x FROM xr_fact f JOIN xr_dim d ON f.k=d.k JOIN (SELECT g, MIN(m) mm FROM "
+      "xr_src GROUP BY g) a ON a.g=d.k AND f.v=a.mm WHERE d.p=15 ORDER BY 1",
+      {{i(100)}, {i(102)}, {i(103)}, {i(106)}});
+  checkResults(
+      "SELECT f.x, d.p, e.q FROM xr_fact f JOIN xr_extra e ON f.x=e.k JOIN xr_dim d ON "
+      "f.k=d.k JOIN (SELECT g, MAX(m) mm FROM xr_src GROUP BY g) a ON a.g=d.k AND "
+      "f.v=a.mm ORDER BY 1",
+      {{i(104), i(20), i(1)}});
+  checkResults(
+      "SELECT f.x FROM xr_fact f JOIN xr_dim d ON f.k=d.k JOIN (SELECT g, MIN(m) mm FROM "
+      "xr_src GROUP BY g) a ON a.g=d.k AND f.v=a.mm AND d.p=a.mm ORDER BY 1",
+      ExpectedResult{});
+}
+
+TEST_F(ExtremaRewriteExecutionTest, ScalarMaxJoinKeepsTiesAndNulls) {
+  checkResults(
+      "SELECT t.id FROM xr_items t JOIN (SELECT MAX(v) AS m FROM xr_values) a ON t.x=a.m "
+      "ORDER BY 1",
+      {{i(1)}, {i(2)}});
+  checkResults(
+      "SELECT t.id FROM xr_items t JOIN (SELECT MAX(v) AS m FROM xr_empty) a ON t.x=a.m "
+      "ORDER BY 1",
+      ExpectedResult{});
+  checkResults(
+      "SELECT t.id FROM xr_items t JOIN (SELECT MAX(v) AS m FROM xr_nulls) a ON t.x=a.m "
+      "ORDER BY 1",
+      ExpectedResult{});
+  checkResults(
+      "SELECT t.id FROM xr_items t JOIN (SELECT MAX(v) AS m FROM xr_values WHERE v<5) a "
+      "ON t.x=a.m ORDER BY 1",
+      ExpectedResult{});
+  checkResults(
+      "SELECT id FROM xr_items WHERE x = (SELECT MAX(v) FROM xr_values) ORDER BY 1",
+      {{i(1)}, {i(2)}});
+  checkResults(
+      "SELECT t.id, a.m FROM xr_items t LEFT JOIN (SELECT MAX(v) AS m FROM xr_values) a "
+      "ON t.x=a.m ORDER BY 1",
+      {{i(1), i(5)}, {i(2), i(5)}, {i(3), Null}, {i(4), Null}, {i(5), Null}});
+  checkResults(
+      "SELECT t.id FROM xr_items t JOIN (SELECT MAX(v) AS m, MIN(v) AS n FROM xr_values) "
+      "a ON t.x=a.m ORDER BY 1",
+      {{i(1)}, {i(2)}});
+}
+
+class OuterJoinRewriteExecutionTest : public JoinRewriteRowsTest {
+ protected:
+  void SetUp() override {
+    TableConstraintTest::SetUp();
+    sql("CREATE TABLE oj_l (id INT, k INT, v INT);");
+    sql("INSERT INTO oj_l VALUES (1, 1, 5), (2, 1, 6), (3, 2, 7), (NULL, 3, 8);");
+    sql("CREATE TABLE oj_o (id INT, x INT, y INT);");
+    sql("INSERT INTO oj_o VALUES (1, 10, 1), (1, NULL, 2), (3, -5, 3), (NULL, 4, 4);");
+    sql("CREATE TABLE oj_c (k INT, v INT);");
+    sql("INSERT INTO oj_c VALUES (1, 10), (1, 11), (2, 20), (3, 30), (NULL, 40);");
+    sql("CREATE TABLE oj_ord (k INT, w INT);");
+    sql("INSERT INTO oj_ord VALUES (1, 100), (1, 101), (1, 102), (NULL, 200), (5, 500);");
+    sql("CREATE TABLE oj_cpk (k INT NOT NULL, v INT, CONSTRAINT oj_cpk_pk PRIMARY KEY "
+        "(k));");
+    sql("INSERT INTO oj_cpk VALUES (1, 10), (2, 20), (3, 30);");
+    sql("CREATE TABLE oj_c2 (a INT, b INT);");
+    sql("INSERT INTO oj_c2 VALUES (1, 1), (1, 2), (2, 1), (NULL, 1);");
+    sql("CREATE TABLE oj_o2 (a INT, b INT);");
+    sql("INSERT INTO oj_o2 VALUES (1, 1), (1, 1), (2, 2), (NULL, 1);");
+  }
+};
+
+TEST_F(OuterJoinRewriteExecutionTest, StrengthReductionKeepsFilteredAggregateGroups) {
+  checkResults(
+      "SELECT l.k, SUM(o.x) FROM oj_l l LEFT JOIN oj_o o ON l.id=o.id GROUP BY l.k "
+      "HAVING SUM(o.x) > 0 ORDER BY 1 NULLS FIRST",
+      {{i(1), i(10)}});
+  checkResults(
+      "SELECT l.id, MAX(o.x) FROM oj_l l LEFT JOIN oj_o o ON l.id=o.id GROUP BY l.id "
+      "HAVING MAX(o.x) IS NOT NULL ORDER BY 1 NULLS FIRST",
+      {{i(1), i(10)}, {i(3), i(-5)}});
+  checkResults(
+      "SELECT id FROM (SELECT l.id, AVG(o.x) a FROM oj_l l LEFT JOIN oj_o o ON l.id=o.id "
+      "GROUP BY l.id) t WHERE a >= 1 AND id > 0 ORDER BY 1 NULLS FIRST",
+      {{i(1)}});
+  checkResults(
+      "SELECT * FROM (SELECT l.id, MIN(CAST(o.x AS BIGINT)) m FROM oj_l l LEFT JOIN oj_o "
+      "o ON l.id=o.id GROUP BY l.id) t WHERE m < 100 ORDER BY 1 NULLS FIRST",
+      {{i(1), i(10)}, {i(3), i(-5)}});
+  checkResults(
+      "SELECT l.id, SUM(o.x), MAX(o.y) FROM oj_l l LEFT JOIN oj_o o ON l.id=o.id GROUP "
+      "BY l.id HAVING NOT (SUM(o.x) IS NULL) ORDER BY 1 NULLS FIRST",
+      {{i(1), i(10), i(2)}, {i(3), i(-5), i(3)}});
+  checkResults(
+      "SELECT l.id, COUNT(o.x) FROM oj_l l LEFT JOIN oj_o o ON l.id=o.id GROUP BY l.id "
+      "HAVING COUNT(o.x) > 0 ORDER BY 1 NULLS FIRST",
+      {{i(1), i(1)}, {i(3), i(1)}});
+  checkResults(
+      "SELECT l.id, SUM(o.x) FROM oj_l l LEFT JOIN oj_o o ON l.id=o.id GROUP BY l.id "
+      "HAVING SUM(o.x) > 0 OR l.id > 1 ORDER BY 1 NULLS FIRST",
+      {{i(1), i(10)}, {i(2), Null}, {i(3), i(-5)}});
+  checkResults(
+      "SELECT l.id, SUM(l.v) FROM oj_l l LEFT JOIN oj_o o ON l.id=o.id GROUP BY l.id "
+      "HAVING SUM(l.v) > 0 ORDER BY 1 NULLS FIRST",
+      {{Null, i(8)}, {i(1), i(10)}, {i(2), i(6)}, {i(3), i(7)}});
+}
+
+TEST_F(OuterJoinRewriteExecutionTest, AntiJoinKeepsNotExistsResults) {
+  checkResults(
+      "SELECT c.k, c.v FROM oj_c c WHERE NOT EXISTS (SELECT 1 FROM oj_ord o WHERE o.k = "
+      "c.k) ORDER BY 1 NULLS FIRST, 2 NULLS FIRST",
+      {{Null, i(40)}, {i(2), i(20)}, {i(3), i(30)}});
+  checkResults(
+      "SELECT COUNT(*) FROM oj_c c LEFT JOIN (SELECT k, MIN(TRUE) AS m FROM oj_ord GROUP "
+      "BY k) x ON c.k = x.k WHERE x.m IS NULL",
+      {{i(3)}});
+  checkResults(
+      "SELECT * FROM oj_c2 c WHERE NOT EXISTS (SELECT 1 FROM oj_o2 o WHERE o.a = c.a AND "
+      "o.b = c.b) ORDER BY 1 NULLS FIRST, 2 NULLS FIRST",
+      {{Null, i(1)}, {i(1), i(2)}, {i(2), i(1)}});
+  checkResults(
+      "SELECT k FROM oj_c c WHERE NOT EXISTS (SELECT 1 FROM oj_ord o WHERE o.k = c.k AND "
+      "o.w > 100) ORDER BY 1 NULLS FIRST",
+      {{Null}, {i(2)}, {i(3)}});
+  checkResults(
+      "SELECT COUNT(*), SUM(v) FROM oj_c c WHERE NOT EXISTS (SELECT 1 FROM oj_ord o "
+      "WHERE o.k = c.k)",
+      {{i(3), i(90)}});
+  checkResults(
+      "SELECT c.k FROM oj_c c LEFT JOIN (SELECT k, COUNT(*) AS n FROM oj_ord GROUP BY k) "
+      "x ON c.k = x.k WHERE x.n IS NULL ORDER BY 1 NULLS FIRST",
+      {{Null}, {i(2)}, {i(3)}});
+  checkResults(
+      "SELECT c.k FROM oj_c c WHERE EXISTS (SELECT 1 FROM oj_ord o WHERE o.k = c.k) "
+      "ORDER BY 1 NULLS FIRST",
+      {{i(1)}, {i(1)}});
+  checkResults(
+      "SELECT c.k, c.v FROM oj_c c LEFT JOIN (SELECT k, MIN(TRUE) AS m FROM oj_ord GROUP "
+      "BY k) x ON c.k = x.k AND c.v < 11 WHERE x.m IS NULL ORDER BY 1 NULLS FIRST, 2 "
+      "NULLS FIRST",
+      {{Null, i(40)}, {i(1), i(11)}, {i(2), i(20)}, {i(3), i(30)}});
+  checkResults(
+      "SELECT c.k FROM oj_c c LEFT JOIN (SELECT k, MIN(TRUE) AS m FROM oj_ord GROUP BY "
+      "k) x ON c.k = x.k WHERE x.m IS NULL OR c.v = 10 ORDER BY 1 NULLS FIRST",
+      {{Null}, {i(1)}, {i(2)}, {i(3)}});
+}
+
+TEST_F(OuterJoinRewriteExecutionTest, NotInWithNullableSubqueryReturnsNoRows) {
+  checkResults(
+      "SELECT k FROM oj_c WHERE k NOT IN (SELECT k FROM oj_ord) ORDER BY 1 NULLS FIRST",
+      ExpectedResult{});
+}
 
 class ForeignKeyReferenceColumnsTest
     : public TableConstraintTest,
@@ -1838,6 +3233,36 @@ TEST_P(ForeignKeyMetadataTest, UnresolvedForeignKeyDoesNotHideChildOrSiblingKey)
 }
 
 INSTANTIATE_TEST_SUITE_P(TableDetailsEndpoints, ForeignKeyMetadataTest, testing::Bool());
+
+TEST_F(TableConstraintTest, LeftJoinCountDistributionHonorsRowPolicy) {
+  sql("CREATE TABLE policy_customers (id INT NOT NULL, PRIMARY KEY(id));");
+  sql("CREATE TABLE policy_orders (id INT NOT NULL, customer INT NOT NULL, "
+      "FOREIGN KEY(customer) REFERENCES policy_customers(id));");
+  sql("INSERT INTO policy_customers VALUES (1), (2), (3), (4);");
+  sql("INSERT INTO policy_orders VALUES (10,1), (11,1), (12,2);");
+  createTestUser();
+  ScopeGuard drop_user = [&] { dropTestUser(); };
+  sql("GRANT SELECT ON TABLE policy_customers TO test_user;");
+  sql("GRANT SELECT ON TABLE policy_orders TO test_user;");
+  sql("CREATE POLICY ON COLUMN policy_customers.id TO test_user VALUES (1,3);");
+  login("test_user", "test_pass");
+  const auto old_rewrites = system_parameters_.enable_experimental_query_rewrites;
+  const auto old_trust = system_parameters_.trust_unenforced_table_constraints;
+  ScopeGuard restore = [&] {
+    system_parameters_.enable_experimental_query_rewrites = old_rewrites;
+    system_parameters_.trust_unenforced_table_constraints = old_trust;
+  };
+  system_parameters_.trust_unenforced_table_constraints = true;
+  for (const bool rewrites : {false, true}) {
+    SCOPED_TRACE(rewrites);
+    system_parameters_.enable_experimental_query_rewrites = rewrites;
+    sqlAndCompareResult(
+        "SELECT n, COUNT(*) FROM (SELECT c.id, COUNT(o.id) AS n "
+        "FROM policy_customers c LEFT JOIN policy_orders o ON c.id=o.customer "
+        "GROUP BY c.id) counts GROUP BY n ORDER BY n;",
+        {{i(0), i(1)}, {i(2), i(1)}});
+  }
+}
 
 TEST_F(TableConstraintTest, ForeignKeyRequiresReferencedTablePrivileges) {
   sql("CREATE TABLE constraint_review_parent (id INT NOT NULL, PRIMARY KEY(id));");
@@ -5437,6 +6862,720 @@ INSTANTIATE_TEST_SUITE_P(OptionTypeValidation,
                                            "max_rows",
                                            "shard_count",
                                            "max_rollback_epochs"));
+
+class JoinShapeExecutionTest : public TableConstraintTest {
+ protected:
+  void SetUp() override {
+    TableConstraintTest::SetUp();
+    previous_rewrites_ = system_parameters_.enable_experimental_query_rewrites;
+    sql("CREATE TABLE jr_foo (a INT, b INT, c INT);");
+    sql("CREATE TABLE jr_bar (d INT, e INT, f INT);");
+    sql("CREATE TABLE jr_baz (g INT, h INT);");
+    sql("CREATE TABLE jr_qux (i INT, j INT);");
+    sql("INSERT INTO jr_foo VALUES (1, 10, 1), (2, 20, 2), (3, 30, 3), (3, 31, NULL), "
+        "(NULL, 40, 4), (5, 50, 5);");
+    sql("INSERT INTO jr_bar VALUES (1, 100, 1), (2, 200, NULL), (3, 300, 3), "
+        "(3, 301, 4), (NULL, 400, 5), (7, 700, 7);");
+    sql("INSERT INTO jr_baz VALUES (1, 1), (3, 3), (7, 7), (NULL, 9);");
+    sql("INSERT INTO jr_qux VALUES (1, 5), (3, 6), (3, 7), (NULL, 8), (9, 9);");
+  }
+
+  void TearDown() override {
+    system_parameters_.enable_experimental_query_rewrites = previous_rewrites_;
+    TableConstraintTest::TearDown();
+  }
+
+  std::string explain(const std::string& mode, const std::string& query) {
+    TQueryResult result;
+    sql(result, mode + " " + query);
+    return result.row_set.columns.at(0).data.str_col.at(0);
+  }
+
+  // The rewritten plan must return the same rows as the unrewritten one.
+  void expectSameResultWithAndWithoutRewrites(
+      const std::string& query,
+      const std::vector<std::vector<NullableTargetValue>>& expected) {
+    for (bool enabled : {false, true}) {
+      SCOPED_TRACE(enabled);
+      system_parameters_.enable_experimental_query_rewrites = enabled;
+      sqlAndCompareResult(query, expected);
+    }
+  }
+
+  // For shapes the unrewritten plan does not execute correctly.
+  void expectResultWithRewrites(
+      const std::string& query,
+      const std::vector<std::vector<NullableTargetValue>>& expected) {
+    system_parameters_.enable_experimental_query_rewrites = true;
+    sqlAndCompareResult(query, expected);
+  }
+
+ private:
+  bool previous_rewrites_{};
+};
+
+TEST_F(JoinShapeExecutionTest, OrderedCrossProductKeepsWindowResults) {
+  const std::string side =
+      "(SELECT g, LAG(g) OVER (ORDER BY g) AS p FROM jr_baz WHERE g IS NOT NULL)";
+  const std::string query = "SELECT /*+ allow_loop_join */ x.g,x.p,y.g,y.p FROM " + side +
+                            " x, " + side + " y ORDER BY 1,3;";
+  const ExpectedResult expected{{i(1), Null, i(1), Null},
+                                {i(1), Null, i(3), i(1)},
+                                {i(1), Null, i(7), i(3)},
+                                {i(3), i(1), i(1), Null},
+                                {i(3), i(1), i(3), i(1)},
+                                {i(3), i(1), i(7), i(3)},
+                                {i(7), i(3), i(1), Null},
+                                {i(7), i(3), i(3), i(1)},
+                                {i(7), i(3), i(7), i(3)}};
+  expectSameResultWithAndWithoutRewrites(query, expected);
+}
+
+TEST_F(JoinShapeExecutionTest, OrderedValuesJoinKeepsNamedWindowResults) {
+  const std::string side =
+      "(SELECT i, LAG(i) OVER named_window FROM (VALUES (1), (2), (3)) AS t (i) "
+      "WINDOW named_window AS (ORDER BY i))";
+  const std::string query =
+      "SELECT * FROM " + side + " t1, " + side + " t2 ORDER BY 1,2,3,4;";
+  const ExpectedResult expected{{i(1), Null, i(1), Null},
+                                {i(1), Null, i(2), i(1)},
+                                {i(1), Null, i(3), i(2)},
+                                {i(2), i(1), i(1), Null},
+                                {i(2), i(1), i(2), i(1)},
+                                {i(2), i(1), i(3), i(2)},
+                                {i(3), i(2), i(1), Null},
+                                {i(3), i(2), i(2), i(1)},
+                                {i(3), i(2), i(3), i(2)}};
+  expectSameResultWithAndWithoutRewrites(query, expected);
+}
+
+TEST_F(JoinShapeExecutionTest, InnerJoinKeepsOrAcrossInputs) {
+  const std::string query =
+      "SELECT b, e FROM jr_foo JOIN jr_bar ON a = d AND (b > 10 OR e > 200) ORDER BY "
+      "b, e";
+  const ExpectedResult expected{{i(20), i(200)},
+                                {i(30), i(300)},
+                                {i(30), i(301)},
+                                {i(31), i(300)},
+                                {i(31), i(301)}};
+  expectSameResultWithAndWithoutRewrites(query, expected);
+}
+
+TEST_F(JoinShapeExecutionTest, InnerJoinDerivesDomainFiltersFromDisjunction) {
+  const std::string query =
+      "SELECT b, e FROM jr_foo JOIN jr_bar ON a = d WHERE (a = 1 AND e = 100) OR (a = "
+      "3 AND e = 300) ORDER BY b, e";
+  const ExpectedResult expected{{i(10), i(100)}, {i(30), i(300)}, {i(31), i(300)}};
+  expectSameResultWithAndWithoutRewrites(query, expected);
+}
+
+TEST_F(JoinShapeExecutionTest, LeftJoinKeepsRightOnlyConditions) {
+  const std::string query =
+      "SELECT b, e FROM jr_foo LEFT JOIN jr_bar ON a = d AND e > 100 ORDER BY b, e";
+  const ExpectedResult expected{{i(10), Null},
+                                {i(20), i(200)},
+                                {i(30), i(300)},
+                                {i(30), i(301)},
+                                {i(31), i(300)},
+                                {i(31), i(301)},
+                                {i(40), Null},
+                                {i(50), Null}};
+  expectSameResultWithAndWithoutRewrites(query, expected);
+}
+
+TEST_F(JoinShapeExecutionTest, LeftJoinKeepsLeftOnlyConditions) {
+  const std::string query =
+      "SELECT b, e FROM jr_foo LEFT JOIN jr_bar ON a = d AND b > 20 ORDER BY b, e";
+  const ExpectedResult expected{{i(10), Null},
+                                {i(20), Null},
+                                {i(30), i(300)},
+                                {i(30), i(301)},
+                                {i(31), i(300)},
+                                {i(31), i(301)},
+                                {i(40), Null},
+                                {i(50), Null}};
+  expectSameResultWithAndWithoutRewrites(query, expected);
+}
+
+TEST_F(JoinShapeExecutionTest, LeftJoinMixesLeftOnlyAndRightOnlyConditions) {
+  const std::string query =
+      "SELECT b, e, f FROM jr_foo LEFT JOIN jr_bar ON a = d AND e >= 100 AND b > 10 AND "
+      "c = f ORDER BY b, e";
+  const ExpectedResult expected{{i(10), Null, Null},
+                                {i(20), Null, Null},
+                                {i(30), i(300), i(3)},
+                                {i(31), Null, Null},
+                                {i(40), Null, Null},
+                                {i(50), Null, Null}};
+  expectSameResultWithAndWithoutRewrites(query, expected);
+}
+
+TEST_F(JoinShapeExecutionTest, ConnectedJoinChain) {
+  const std::string query =
+      "SELECT b, e, h, j FROM jr_foo, jr_bar, jr_baz, jr_qux WHERE a = d AND d = g "
+      "AND g = i ORDER BY b, e, h, j";
+  const ExpectedResult expected{{i(10), i(100), i(1), i(5)},
+                                {i(30), i(300), i(3), i(6)},
+                                {i(30), i(300), i(3), i(7)},
+                                {i(30), i(301), i(3), i(6)},
+                                {i(30), i(301), i(3), i(7)},
+                                {i(31), i(300), i(3), i(6)},
+                                {i(31), i(300), i(3), i(7)},
+                                {i(31), i(301), i(3), i(6)},
+                                {i(31), i(301), i(3), i(7)}};
+  expectSameResultWithAndWithoutRewrites(query, expected);
+}
+
+TEST_F(JoinShapeExecutionTest, ConnectedJoinStarWithFilters) {
+  const std::string query =
+      "SELECT b, e, h, j FROM jr_foo, jr_bar, jr_baz, jr_qux WHERE a = d AND a = g "
+      "AND a = i AND e > 100 AND j > 5 ORDER BY b, e, h, j";
+  const ExpectedResult expected{{i(30), i(300), i(3), i(6)},
+                                {i(30), i(300), i(3), i(7)},
+                                {i(30), i(301), i(3), i(6)},
+                                {i(30), i(301), i(3), i(7)},
+                                {i(31), i(300), i(3), i(6)},
+                                {i(31), i(300), i(3), i(7)},
+                                {i(31), i(301), i(3), i(6)},
+                                {i(31), i(301), i(3), i(7)}};
+  expectSameResultWithAndWithoutRewrites(query, expected);
+}
+
+TEST_F(JoinShapeExecutionTest, ConnectedJoinWithAggregateFactors) {
+  const std::string query =
+      "SELECT a, m, c2 FROM jr_foo, (SELECT d, MAX(e) AS m FROM jr_bar GROUP BY d) t, "
+      "(SELECT g, COUNT(*) AS c2 FROM jr_baz GROUP BY g) u WHERE a = d AND d = g "
+      "ORDER BY a";
+  const ExpectedResult expected{
+      {i(1), i(100), i(1)}, {i(3), i(301), i(1)}, {i(3), i(301), i(1)}};
+  expectSameResultWithAndWithoutRewrites(query, expected);
+}
+
+TEST_F(JoinShapeExecutionTest, ConnectedJoinSelfJoins) {
+  const std::string query =
+      "SELECT x.b, y.b, z.b FROM jr_foo x, jr_foo y, jr_foo z WHERE x.a = y.c AND y.a "
+      "= z.c ORDER BY x.b, y.b, z.b";
+  const ExpectedResult expected{{i(10), i(10), i(10)},
+                                {i(20), i(20), i(20)},
+                                {i(30), i(30), i(30)},
+                                {i(31), i(30), i(30)},
+                                {i(50), i(50), i(50)}};
+  expectSameResultWithAndWithoutRewrites(query, expected);
+}
+
+TEST_F(JoinShapeExecutionTest, NestedJoinSyntax) {
+  const std::string query =
+      "SELECT b, e, h, j FROM jr_foo JOIN (jr_bar JOIN jr_baz ON d = g) ON a = d JOIN "
+      "jr_qux ON a = i ORDER BY b, e, h, j";
+  const ExpectedResult expected{{i(10), i(100), i(1), i(5)},
+                                {i(30), i(300), i(3), i(6)},
+                                {i(30), i(300), i(3), i(7)},
+                                {i(30), i(301), i(3), i(6)},
+                                {i(30), i(301), i(3), i(7)},
+                                {i(31), i(300), i(3), i(6)},
+                                {i(31), i(300), i(3), i(7)},
+                                {i(31), i(301), i(3), i(6)},
+                                {i(31), i(301), i(3), i(7)}};
+  expectResultWithRewrites(query, expected);
+}
+
+TEST_F(JoinShapeExecutionTest, EmptyBuildKeepsPreservedGroups) {
+  expectSameResultWithAndWithoutRewrites(
+      "SELECT a, COUNT(e) FROM jr_foo LEFT JOIN jr_bar ON a=d AND e>900 "
+      "WHERE a IS NOT NULL GROUP BY a ORDER BY a;",
+      {{i(1), i(0)}, {i(2), i(0)}, {i(3), i(0)}, {i(5), i(0)}});
+  expectSameResultWithAndWithoutRewrites(
+      "SELECT n, COUNT(*) FROM (SELECT a, COUNT(e) AS n FROM jr_foo "
+      "LEFT JOIN jr_bar ON a=d AND e>900 WHERE a IS NOT NULL GROUP BY a) t "
+      "GROUP BY n;",
+      {{i(0), i(4)}});
+}
+
+TEST_F(JoinShapeExecutionTest, GroupedLeftJoinWithEmptyDerivedInput) {
+  sql("CREATE TABLE jr_d (k INT);");
+  sql("CREATE TABLE jr_f (dk INT, a INT);");
+  sql("INSERT INTO jr_d VALUES (1),(2);");
+  sql("INSERT INTO jr_f VALUES (1,3);");
+  const std::string groups =
+      "SELECT d.k, COUNT(f.a) AS n FROM jr_d d LEFT JOIN "
+      "(SELECT * FROM jr_f WHERE a > 6) f ON f.dk=d.k GROUP BY d.k";
+  expectSameResultWithAndWithoutRewrites(groups + " ORDER BY d.k;",
+                                         {{i(1), i(0)}, {i(2), i(0)}});
+  expectSameResultWithAndWithoutRewrites(
+      "SELECT n, COUNT(*) FROM (" + groups + ") g GROUP BY n;", {{i(0), i(2)}});
+
+  sql("INSERT INTO jr_f VALUES (1,7),(1,8);");
+  expectSameResultWithAndWithoutRewrites(groups + " ORDER BY d.k;",
+                                         {{i(1), i(2)}, {i(2), i(0)}});
+}
+
+TEST_F(JoinShapeExecutionTest, CalciteRespectsExplicitJoinOrder) {
+  const std::string query =
+      "SELECT /*+ table_reordering_off */ d.b FROM jr_baz c "
+      "JOIN jr_bar f ON f.f=c.g JOIN jr_foo d ON f.d=d.a AND d.a=c.g "
+      "ORDER BY d.b";
+  for (bool enabled : {false, true}) {
+    system_parameters_.enable_experimental_query_rewrites = enabled;
+    auto plan = explain("EXPLAIN CALCITE", query);
+    const auto first = plan.find("jr_baz");
+    const auto second = plan.find("jr_bar");
+    const auto third = plan.find("jr_foo");
+    ASSERT_NE(std::string::npos, third) << plan;
+    EXPECT_LT(first, second) << plan;
+    EXPECT_LT(second, third) << plan;
+    sqlAndCompareResult(query, {{i(10)}, {i(30)}, {i(31)}});
+  }
+}
+
+TEST_F(JoinShapeExecutionTest, NullRejectedJoinRetainsPhysicalPayloadTypes) {
+  sql("CREATE TABLE jr_typed (k INT NOT NULL, g POINT NOT NULL, a INT[] NOT NULL, "
+      "s TEXT NOT NULL);");
+  sql("INSERT INTO jr_typed VALUES (1, 'POINT (1 2)', ARRAY[7], 'abc');");
+  const std::string query =
+      "SELECT ST_X(t.g), t.a[1], t.s FROM jr_foo d LEFT JOIN jr_typed t ON d.a=t.k "
+      "WHERE t.k>0;";
+  for (bool enabled : {false, true}) {
+    system_parameters_.enable_experimental_query_rewrites = enabled;
+    const auto plan = explain("EXPLAIN CALCITE", query);
+    ASSERT_EQ(std::string::npos, plan.find("):GEOMETRY")) << plan;
+    ASSERT_EQ(std::string::npos, plan.find("):INTEGER ARRAY")) << plan;
+    sqlAndCompareResult(query, {{1.0, i(7), "abc"}});
+  }
+}
+
+TEST_F(JoinShapeExecutionTest, NestedFullJoinFiltersUseParentOrdinals) {
+  const ExpectedResult rows{{i(1), i(1), i(1)},
+                            {i(3), i(3), i(3)},
+                            {i(3), i(3), i(3)},
+                            {i(3), i(3), i(3)},
+                            {i(3), i(3), i(3)}};
+  for (const std::string from : {"(jr_foo FULL JOIN jr_bar ON a=d) JOIN jr_baz ON d=g",
+                                 "jr_baz JOIN (jr_foo FULL JOIN jr_bar ON a=d) ON d=g"}) {
+    expectSameResultWithAndWithoutRewrites(
+        "SELECT a,d,g FROM " + from +
+            " WHERE a IS NOT NULL AND d IS NOT NULL ORDER BY a,d,g;",
+        rows);
+  }
+}
+
+TEST_F(JoinShapeExecutionTest, PreservedFilterAndPartialCrossProduct) {
+  expectSameResultWithAndWithoutRewrites(
+      "SELECT COUNT(*) FROM jr_foo LEFT JOIN jr_bar ON a=d WHERE b>40;", {{i(1)}});
+  expectResultWithRewrites(
+      "SELECT /*+ allow_loop_join */ COUNT(*) FROM jr_baz x, jr_baz y, jr_baz z "
+      "WHERE x.g=y.g AND z.h=1;",
+      {{i(3)}});
+  expectSameResultWithAndWithoutRewrites(
+      "SELECT /*+ allow_loop_join */ a,b FROM (SELECT SUM(g) AS a FROM jr_baz) x, "
+      "(SELECT MAX(j) AS b FROM jr_qux) y;",
+      {{i(11), i(9)}});
+}
+TEST_F(JoinShapeExecutionTest, JoinPredicatesRunInOneStep) {
+  const std::string left =
+      "SELECT COUNT(*) FROM jr_foo LEFT JOIN jr_bar ON a=d WHERE b>40;";
+  const std::string inner =
+      "SELECT b FROM jr_foo, jr_bar WHERE a=d AND f IS NOT NULL AND b>30;";
+  for (bool enabled : {false, true}) {
+    SCOPED_TRACE(enabled);
+    system_parameters_.enable_experimental_query_rewrites = enabled;
+    for (const auto& query : {left, inner}) {
+      const auto plan = explain("EXPLAIN PLAN", query);
+      // RelAlgDagViewer only prints the step column for multi-step plans.
+      EXPECT_NE(std::string::npos, plan.find("RelLeftDeepInnerJoin")) << plan;
+      EXPECT_EQ(std::string::npos, plan.find("STEP ")) << plan;
+    }
+    EXPECT_NE(std::string::npos,
+              explain("EXPLAIN", left).find("hoisted_left_join_filters_"));
+    sqlAndCompareResult(left, {{i(1)}});
+    sqlAndCompareResult(inner, {{i(31)}, {i(31)}});
+  }
+}
+
+TEST_F(JoinShapeExecutionTest, GeoPayloadStaysOnScan) {
+  sql("CREATE TABLE jr_geo (k INT, v INT, p GEOMETRY(POLYGON, 4326));");
+  sql("INSERT INTO jr_geo VALUES (1, 10, 'POLYGON((0 0,4 0,4 4,0 0))'), "
+      "(1, 20, 'POLYGON((0 0,4 0,4 4,0 0))');");
+  const std::string query = "SELECT v,p FROM jr_geo, jr_baz WHERE k=g AND v<20;";
+  std::string expected_polygon;
+  for (bool enabled : {false, true}) {
+    system_parameters_.enable_experimental_query_rewrites = enabled;
+    TQueryResult result;
+    sql(result, query);
+    ASSERT_EQ(std::vector<int64_t>{10}, result.row_set.columns.at(0).data.int_col);
+    const auto& polygons = result.row_set.columns.at(1).data.str_col;
+    ASSERT_EQ(size_t(1), polygons.size());
+    EXPECT_EQ(size_t(0), polygons.front().find("POLYGON"));
+    if (enabled) {
+      EXPECT_EQ(expected_polygon, polygons.front());
+    } else {
+      expected_polygon = polygons.front();
+    }
+  }
+}
+
+TEST_F(JoinShapeExecutionTest, MixedAndDisconnectedJoinGraphs) {
+  expectSameResultWithAndWithoutRewrites(
+      "SELECT COUNT(*) FROM jr_foo LEFT JOIN jr_bar ON a=d "
+      "LEFT JOIN jr_baz ON d=g WHERE h=1;",
+      {{i(1)}});
+  expectSameResultWithAndWithoutRewrites(
+      "SELECT COUNT(*) FROM jr_foo LEFT JOIN jr_bar ON a=d "
+      "JOIN jr_baz ON d=g;",
+      {{i(5)}});
+  expectSameResultWithAndWithoutRewrites(
+      "SELECT /*+ allow_loop_join */ COUNT(*) FROM jr_foo,jr_bar,jr_baz,jr_qux "
+      "WHERE a=d AND g=i;",
+      {{i(18)}});
+  expectSameResultWithAndWithoutRewrites(
+      "SELECT /*+ allow_loop_join */ COUNT(*) FROM jr_baz,jr_foo,jr_bar,jr_qux "
+      "WHERE a=d AND e IS NULL;",
+      {{i(0)}});
+  expectSameResultWithAndWithoutRewrites(
+      "SELECT /*+ allow_loop_join */ COUNT(*) FROM jr_baz x,jr_baz y,jr_baz z;",
+      {{i(64)}});
+  expectSameResultWithAndWithoutRewrites(
+      "SELECT /*+ allow_loop_join */ COUNT(*) FROM jr_baz u,jr_baz v,jr_baz w,jr_baz x "
+      "WHERE u.g=v.g AND u.g=3 AND v.g=3 AND w.g=x.g AND u.h=w.g;",
+      {{i(1)}});
+  expectSameResultWithAndWithoutRewrites(
+      "SELECT COUNT(*) FROM jr_baz a,jr_baz b,jr_baz c,jr_baz d,jr_baz e,jr_baz f "
+      "WHERE a.g=b.g AND b.g=c.g AND c.g=d.g AND d.g=e.g AND e.g=f.g AND f.h>1;",
+      {{i(2)}});
+}
+
+TEST_F(JoinShapeExecutionTest, SortKeepsWindowCrossProductProjection) {
+  const std::string side =
+      "(SELECT g, LAG(g) OVER (ORDER BY g) AS p FROM jr_baz WHERE g IS NOT NULL)";
+  const std::string query = "SELECT /*+ allow_loop_join */ x.g,x.p,y.g,y.p FROM " + side +
+                            " x, " + side + " y ORDER BY 1,3;";
+  for (bool enabled : {false, true}) {
+    system_parameters_.enable_experimental_query_rewrites = enabled;
+    const auto plan = explain("EXPLAIN CALCITE", query);
+    ASSERT_NE(std::string::npos, plan.find("LogicalSort")) << plan;
+    ASSERT_NE(std::string::npos, plan.find("\n  LogicalProject")) << plan;
+  }
+}
+
+TEST_F(JoinShapeExecutionTest, CountMembershipPreservesDuplicateProbeRows) {
+  const std::string query =
+      "SELECT COUNT(*) FROM jr_foo WHERE a IN "
+      "(SELECT k FROM (SELECT d AS k FROM jr_bar WHERE e<302) t)";
+  // A zero-column Project cannot supply a native input to the scalar count.
+  system_parameters_.enable_experimental_query_rewrites = true;
+  const auto plan = explain("EXPLAIN CALCITE", query + ";");
+  ASSERT_EQ(std::string::npos, plan.find("LogicalProject\n")) << plan;
+  // Both sides contain key 3 twice. Count both probe rows, once each.
+  expectSameResultWithAndWithoutRewrites(query + ";", {{i(4)}});
+  expectSameResultWithAndWithoutRewrites(query + " AND b>10;", {{i(3)}});
+}
+
+TEST_F(JoinShapeExecutionTest, GroupedCorrelatedViewsRetainBothGroupKeys) {
+  const std::string query =
+      "WITH keys AS (SELECT a FROM jr_foo), "
+      "v AS (SELECT (SELECT MAX(a) FROM keys WHERE a < x.a) AS k "
+      "FROM jr_foo x JOIN jr_bar y ON x.a=y.d WHERE y.e=-8), "
+      "w AS (SELECT (SELECT MAX(a) FROM keys WHERE a < x.a) AS k "
+      "FROM jr_foo x JOIN jr_bar y ON x.a=y.d WHERE y.e=-9) "
+      "SELECT v.k,w.k,COUNT(*) FROM v LEFT JOIN w ON v.k=w.k "
+      "WHERE w.k IS NULL GROUP BY 1,2;";
+  for (bool enabled : {false, true}) {
+    system_parameters_.enable_experimental_query_rewrites = enabled;
+    const auto plan = explain("EXPLAIN CALCITE", query);
+    ASSERT_NE(std::string::npos, plan.find("group=[{0, 1}]")) << plan;
+    ASSERT_NE(std::string::npos, plan.find("LogicalProject(k=[$0], k0=[$1])")) << plan;
+    ASSERT_NE(std::string::npos, plan.find("joinType=[left]")) << plan;
+    sqlAndCompareResult(query, {});
+  }
+}
+
+TEST_F(JoinShapeExecutionTest, GroupedLeftJoinKeepsUnmatchedGroupKey) {
+  sql("CREATE TABLE jr_left_key (x INT);");
+  sql("CREATE TABLE jr_right_key (x INT);");
+  sql("INSERT INTO jr_left_key VALUES (1), (2);");
+  sql("INSERT INTO jr_right_key VALUES (1);");
+  const std::string query =
+      "SELECT v.g, w.g, COUNT(*) FROM "
+      "(SELECT MAX(x) AS g FROM jr_left_key GROUP BY x) v LEFT JOIN "
+      "(SELECT MAX(x) AS g FROM jr_right_key GROUP BY x) w ON v.g=w.g "
+      "WHERE w.g IS NULL GROUP BY 1,2;";
+  for (bool enabled : {false, true}) {
+    SCOPED_TRACE(enabled);
+    system_parameters_.enable_experimental_query_rewrites = enabled;
+    ASSERT_FALSE(explain("EXPLAIN PLAN", query).empty());
+    sqlAndCompareResult(query, {{i(2), Null, i(1)}});
+  }
+}
+
+TEST_F(JoinShapeExecutionTest, GroupedMembershipPreservesProbeRowsAcrossJoins) {
+  sql("CREATE TABLE jr_membership_probe (k INT NOT NULL);");
+  sql("INSERT INTO jr_membership_probe VALUES (1), (3), (3), (5);");
+  sql("CREATE TABLE jr_membership_build (k INT NOT NULL, active INT NOT NULL);");
+  sql("INSERT INTO jr_membership_build VALUES (1, 100), (3, 300), (7, 700);");
+  ScopeGuard restore = [recycler = g_enable_data_recycler,
+                        hash = g_use_hashtable_cache,
+                        results = g_use_query_resultset_cache] {
+    g_enable_data_recycler = recycler;
+    g_use_hashtable_cache = hash;
+    g_use_query_resultset_cache = results;
+  };
+  g_enable_data_recycler = true;
+  g_use_query_resultset_cache = false;
+  for (const bool hash : {false, true}) {
+    SCOPED_TRACE(hash);
+    g_use_hashtable_cache = hash;
+    for (const bool rewrites : {false, true}) {
+      SCOPED_TRACE(rewrites);
+      system_parameters_.enable_experimental_query_rewrites = rewrites;
+      const std::string grouped =
+          "SELECT p.k, COUNT(*) FROM jr_membership_probe p JOIN jr_baz ON p.k=g "
+          "WHERE p.k NOT IN (SELECT k FROM jr_membership_build WHERE active > ";
+      const std::string suffix = ") GROUP BY p.k ORDER BY p.k;";
+      if (rewrites) {
+        const auto plan = explain("EXPLAIN CALCITE", grouped + "0" + suffix);
+        ASSERT_NE(plan.find("joinType=[anti]"), std::string::npos) << plan;
+      }
+      sqlAndCompareResult(grouped + "0" + suffix, {});
+      sqlAndCompareResult(grouped + "500" + suffix, {{i(1), i(1)}, {i(3), i(2)}});
+      sqlAndCompareResult(
+          "SELECT DISTINCT b FROM jr_foo JOIN jr_bar ON a=d WHERE e=301 ORDER BY b;",
+          {{i(30)}, {i(31)}});
+      sqlAndCompareResult(grouped + "0" + suffix, {});
+    }
+  }
+}
+
+class JoinCacheHistoryTest : public TableConstraintTest,
+                             public ::testing::WithParamInterface<bool> {
+ protected:
+  void createFilteredGroupTables();
+  static const std::array<std::string, 9> filteredGroupQueries;
+  [[nodiscard]] ScopeGuard configureSession() {
+    ScopeGuard restore = [this,
+                          mode = getExecuteMode(),
+                          rewrites =
+                              system_parameters_.enable_experimental_query_rewrites,
+                          recycler = g_enable_data_recycler,
+                          hash = g_use_hashtable_cache,
+                          results = g_use_query_resultset_cache] {
+      setExecuteMode(mode);
+      system_parameters_.enable_experimental_query_rewrites = rewrites;
+      g_enable_data_recycler = recycler;
+      g_use_hashtable_cache = hash;
+      g_use_query_resultset_cache = results;
+    };
+    EXPECT_TRUE(setExecuteMode(TExecuteMode::CPU));
+    system_parameters_.enable_experimental_query_rewrites = true;
+    g_enable_data_recycler = true;
+    g_use_hashtable_cache = GetParam();
+    g_use_query_resultset_cache = false;
+    return restore;
+  }
+};
+
+TEST_P(JoinCacheHistoryTest, DistinctJoinAfterGroupedExistsAndNotIn) {
+  const auto restore = configureSession();
+
+  sql("CREATE TABLE d (k1 INTEGER NOT NULL, k2 INTEGER NOT NULL, "
+      "name TEXT ENCODING DICT(32), dv DOUBLE, CONSTRAINT d_pk PRIMARY KEY (k1, k2));");
+  sql("CREATE TABLE f (id INTEGER NOT NULL, d_k1 INTEGER NOT NULL, "
+      "d_k2 INTEGER NOT NULL, a INTEGER, b INTEGER, v INTEGER);");
+  sql("CREATE TABLE g (d2_k INTEGER NOT NULL);");
+  sql("INSERT INTO d VALUES (3, 4, 'b', NULL);");
+  sql("INSERT INTO f VALUES (7, 4, 4, 6, 6, 4), (8, 1, 4, 1, 6, NULL);");
+  sql("INSERT INTO g VALUES (5), (3);");
+
+  // Keep these statements in one session, without clearing caches between them.
+  sqlAndCompareResult(
+      "SELECT d.name, COUNT(*) FROM f l1 JOIN d ON l1.d_k1 = d.k1 AND l1.d_k2 = d.k2 "
+      "WHERE EXISTS (SELECT 1 FROM f l2 WHERE l2.v = l1.v AND l2.b <> l1.b) "
+      "AND NOT EXISTS (SELECT 1 FROM f l3 WHERE l3.v = l1.v AND l3.b <> l1.b "
+      "AND l3.v > 1) GROUP BY d.name;",
+      {});
+  TQueryResult middle;
+  sql(middle, "SELECT o.d2_k FROM g o WHERE o.d2_k NOT IN (SELECT i.d_k2 FROM f i);");
+  ASSERT_EQ(middle.row_set.columns.size(), size_t(1));
+  const auto& column = middle.row_set.columns.front();
+  EXPECT_EQ(column.nulls, (std::vector<bool>{false, false}));
+  auto ids = column.data.int_col;
+  std::sort(ids.begin(), ids.end());
+  EXPECT_EQ(ids, (std::vector<int64_t>{3, 5}));
+  sqlAndCompareResult(
+      "SELECT DISTINCT f.a FROM f JOIN d ON f.d_k1 = d.k1 AND f.d_k2 = d.k2 "
+      "WHERE d.dv = 2.5;",
+      {});
+}
+
+void JoinCacheHistoryTest::createFilteredGroupTables() {
+  sql("CREATE TABLE d0 (k1 INTEGER NOT NULL, k2 INTEGER NOT NULL, name TEXT "
+      "ENCODING DICT(32), grp INTEGER, v INTEGER);");
+  sql("CREATE TABLE d1 (k1 INTEGER NOT NULL, k2 INTEGER NOT NULL, name TEXT "
+      "ENCODING DICT(32), grp INTEGER, dv DOUBLE);");
+  sql("CREATE TABLE f0 (id INTEGER NOT NULL, d0_k1 INTEGER NOT NULL, d0_k2 "
+      "INTEGER NOT NULL, d1_k1 INTEGER NOT NULL, d1_k2 INTEGER NOT NULL, a "
+      "INTEGER, b INTEGER NOT NULL, v INTEGER, s TEXT ENCODING DICT(32));");
+  sql("CREATE TABLE f1 (id INTEGER NOT NULL, d0_k1 INTEGER NOT NULL, d0_k2 "
+      "INTEGER NOT NULL, d1_k1 INTEGER NOT NULL, a INTEGER, v INTEGER);");
+}
+
+const std::array<std::string, 9> JoinCacheHistoryTest::filteredGroupQueries{
+    "SELECT d.name, COUNT(DISTINCT f.a) FROM f1 f JOIN d0 d ON f.d0_k1 = d.k1 "
+    "AND f.d0_k2 = d.k2 WHERE f.d0_k2 > 0 GROUP BY d.name;",
+    "SELECT f.s, COUNT(DISTINCT f.a) FROM f0 f JOIN d0 d ON f.d0_k1 = d.k1 AND "
+    "f.d0_k2 = d.k2 GROUP BY f.s;",
+    "SELECT d.name, f1.id, f1.v FROM f0 f1 JOIN d1 d ON f1.d1_k1 = d.k1 AND "
+    "f1.d1_k2 = d.k2 WHERE f1.v = (SELECT MIN(f2.v) FROM f0 f2 WHERE f2.d1_k1 "
+    "= f1.d1_k1);",
+    "SELECT DISTINCT d.grp, d.name FROM d1 d JOIN f0 n ON TRUE WHERE d.dv "
+    "BETWEEN 3.0 AND 3.0;",
+    "SELECT f1.id, f1.d1_k1, f1.v FROM f1 f1 WHERE f1.v = (SELECT MIN(f2.v) "
+    "FROM f1 f2 WHERE f2.d1_k1 = f1.d1_k1);",
+    "SELECT f1.id, f1.d1_k1, f1.v FROM f0 f1 WHERE f1.v = (SELECT MIN(f2.v) "
+    "FROM f0 f2 WHERE f2.d1_k1 = f1.d1_k1 AND f2.b IS NOT NULL);",
+    "SELECT d.k1, d.k2, COUNT(f.id) FROM d0 d LEFT JOIN f1 f ON f.d0_k1 = d.k1 "
+    "AND f.d0_k2 = d.k2 GROUP BY d.k1, d.k2 HAVING COUNT(f.id) IS NOT NULL;",
+    "SELECT d.k1, d.k2, d.grp, COUNT(DISTINCT f.d1_k1) FROM d0 d JOIN f0 f ON "
+    "f.d0_k1 = d.k1 AND f.d0_k2 = d.k2 WHERE d.v IS NOT NULL GROUP BY d.k1, d.k2, "
+    "d.grp;",
+    "SELECT d.k1, d.k2, d.name, COUNT(f.b) FROM d1 d JOIN f0 f ON f.d1_k1 = "
+    "d.k1 AND f.d1_k2 = d.k2 WHERE d.dv = 2.5 GROUP BY d.k1, d.k2, d.name;"};
+
+TEST_P(JoinCacheHistoryTest, FilteredGroupAfterEightWarmups) {
+  const auto restore = configureSession();
+  createFilteredGroupTables();
+  sql("INSERT INTO d0 VALUES (1, 1, 'one', 2, 3);");
+  sql("INSERT INTO d1 VALUES (10, 20, 'ten', 3, 3.0);");
+  sql("INSERT INTO f0 VALUES (21,1,1,10,20,7,1,8,'u'), (22,1,1,10,20,7,2,5,'u'), "
+      "(23,1,1,10,20,NULL,2,NULL,'u');");
+  sql("INSERT INTO f1 VALUES (31,1,1,10,7,6), (32,1,1,10,7,4);");
+
+  TQueryResult plan;
+  sql(plan, "EXPLAIN PLAN " + filteredGroupQueries.back());
+  const auto& steps = plan.row_set.columns.at(0).data.str_col.at(0);
+  ASSERT_NE(steps.find("RelLeftDeepInnerJoin"), std::string::npos) << steps;
+  ASSERT_EQ(steps.find("STEP "), std::string::npos) << steps;
+
+  // No ORDER BY, cache clearing, or extra SQL between the eight warmups and the read.
+  const std::array<ExpectedResult, 9> expected{{{{"one", i(1)}},
+                                                {{"u", i(1)}},
+                                                {{"ten", i(22), i(5)}},
+                                                {{i(3), "ten"}},
+                                                {{i(32), i(10), i(4)}},
+                                                {{i(22), i(10), i(5)}},
+                                                {{i(1), i(1), i(2)}},
+                                                {{i(1), i(1), i(2), i(1)}},
+                                                {}}};
+  for (size_t n = 0; n < filteredGroupQueries.size(); ++n) {
+    SCOPED_TRACE(filteredGroupQueries[n]);
+    ASSERT_NO_FATAL_FAILURE(sqlAndCompareResult(filteredGroupQueries[n], expected[n]));
+  }
+}
+
+TEST_P(JoinCacheHistoryTest, EmptyBuildAfterEightWarmups) {
+  const auto restore = configureSession();
+  createFilteredGroupTables();
+  sql("INSERT INTO d0 VALUES (3,4,'d',2,3), (1,3,NULL,NULL,5), "
+      "(2,4,'d',0,4), (2,2,'d',1,3);");
+  sql("INSERT INTO d1 VALUES (2,3,'d',3,3.0);");
+  sql("INSERT INTO f0 VALUES (16,2,1,1,1,3,3,4,NULL), (17,3,4,2,3,6,1,NULL,'c');");
+  sql("INSERT INTO f1 VALUES (12,2,4,3,NULL,6), (13,3,1,3,4,0);");
+
+  const auto& q = filteredGroupQueries;
+  sqlAndCompareResult(q[0], {{"d", i(0)}});
+  sqlAndCompareResult(q[1], {{"c", i(1)}});
+  sqlAndCompareResult(q[2], {});
+  sqlAndCompareResult(q[3], {{i(3), "d"}});
+  sqlAndCompareResult(q[4], {{i(13), i(3), i(0)}});
+  sqlAndCompareResult(q[5], {{i(16), i(1), i(4)}});
+
+  // Compare the four groups without adding an ORDER BY to the warmup.
+  TQueryResult groups;
+  sql(groups, q[6]);
+  const auto& cols = groups.row_set.columns;
+  ASSERT_EQ(3u, cols.size());
+  for (const auto& c : cols) {
+    ASSERT_EQ((std::vector<bool>(4, false)), c.nulls);
+    ASSERT_EQ(4u, c.data.int_col.size());
+  }
+  std::vector<std::array<int64_t, 3>> rows;
+  for (size_t r = 0; r < 4; ++r) {
+    rows.push_back(
+        {cols[0].data.int_col[r], cols[1].data.int_col[r], cols[2].data.int_col[r]});
+  }
+  std::sort(rows.begin(), rows.end());
+  EXPECT_EQ((decltype(rows){{1, 3, 0}, {2, 2, 0}, {2, 4, 1}, {3, 4, 0}}), rows);
+
+  sqlAndCompareResult(q[7], {{i(3), i(4), i(2), i(1)}});
+  sqlAndCompareResult(q[8], {});
+}
+
+INSTANTIATE_TEST_SUITE_P(HashCache,
+                         JoinCacheHistoryTest,
+                         ::testing::Bool(),
+                         [](const ::testing::TestParamInfo<bool>& info) {
+                           return info.param ? "Enabled" : "Disabled";
+                         });
+
+TEST_F(JoinShapeExecutionTest, FilteredJoinDoesNotReuseOtherBuildRows) {
+  ScopeGuard restore = [recycler = g_enable_data_recycler,
+                        hash = g_use_hashtable_cache,
+                        results = g_use_query_resultset_cache] {
+    g_enable_data_recycler = recycler;
+    g_use_hashtable_cache = hash;
+    g_use_query_resultset_cache = results;
+  };
+  g_enable_data_recycler = true;
+  g_use_query_resultset_cache = false;
+  for (const bool hash : {false, true}) {
+    SCOPED_TRACE(hash);
+    g_use_hashtable_cache = hash;
+    for (const bool rewrites : {false, true}) {
+      SCOPED_TRACE(rewrites);
+      system_parameters_.enable_experimental_query_rewrites = rewrites;
+      const std::string prefix =
+          "SELECT d, COUNT(DISTINCT b) FROM jr_foo JOIN jr_bar ON a=d WHERE e=";
+      const std::string suffix = " GROUP BY d ORDER BY d;";
+      sqlAndCompareResult(prefix + "100" + suffix, {{i(1), i(1)}});
+      sqlAndCompareResult(prefix + "300" + suffix, {{i(3), i(2)}});
+      sqlAndCompareResult(prefix + "700" + suffix, {});
+      sqlAndCompareResult(prefix + "100" + suffix, {{i(1), i(1)}});
+    }
+  }
+}
+
+TEST_F(JoinShapeExecutionTest, SingleScopeScalarKeepsLeftColumnAfterFiltering) {
+  const ExpectedResult expected{{i(1), i(1), i(1)},
+                                {i(1), i(3), i(1)},
+                                {i(1), i(7), i(1)},
+                                {i(3), i(1), i(3)},
+                                {i(3), i(3), i(3)},
+                                {i(3), i(7), i(3)},
+                                {i(7), i(1), i(7)},
+                                {i(7), i(3), i(7)},
+                                {i(7), i(7), i(7)}};
+  expectSameResultWithAndWithoutRewrites(
+      "SELECT x.g, y.g, (SELECT x.g) FROM jr_baz x, jr_baz y "
+      "WHERE x.g IS NOT NULL AND y.g IS NOT NULL ORDER BY 1, 2;",
+      expected);
+}
+
+TEST_F(JoinShapeExecutionTest, PlansRejectMultipleOuterRowsInScalarProjection) {
+  for (bool enabled : {false, true}) {
+    system_parameters_.enable_experimental_query_rewrites = enabled;
+    for (const std::string query :
+         {"SELECT g, (SELECT SUM(l.g) FROM jr_baz l JOIN jr_baz r "
+          "ON (SELECT o.g+l.g)=(SELECT o.g+r.g)) FROM jr_baz o;",
+          "SELECT g, (SELECT SUM(w) FROM (SELECT SUM((SELECT x.g+o.g)) OVER () w "
+          "FROM jr_baz x) t) FROM jr_baz o;"}) {
+      queryAndAssertPartialException(
+          "EXPLAIN CALCITE " + query,
+          "Scalar SELECT without FROM referencing multiple outer scopes");
+    }
+    // Both aliases belong to the same outer row type.
+    EXPECT_NO_THROW(
+        explain("EXPLAIN CALCITE",
+                "SELECT (SELECT x.g+y.g) FROM jr_baz x JOIN jr_baz y ON x.g=y.g;"));
+  }
+}
 
 int main(int argc, char** argv) {
   g_enable_fsi = true;

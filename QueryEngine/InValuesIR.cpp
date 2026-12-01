@@ -51,8 +51,11 @@ llvm::Value* CodeGenerator::codegen(const Analyzer::InValues* expr,
     for (auto in_val : expr->get_value_list()) {
       const auto crt =
           codegenCmp(kEQ, kONE, lhs_lvs, in_arg->get_type_info(), in_val.get(), co);
-      result = cgen_state_->emitCall("logical_or",
-                                     {result, crt, cgen_state_->inlineIntNull(expr_ti)});
+      // Individual non-null comparisons return i1; SQL three-valued OR takes i8.
+      const auto sql_bool =
+          cgen_state_->ir_builder_.CreateZExtOrBitCast(crt, result->getType());
+      result = cgen_state_->emitCall(
+          "logical_or", {result, sql_bool, cgen_state_->inlineIntNull(expr_ti)});
     }
   }
   return result;

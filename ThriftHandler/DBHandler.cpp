@@ -50,6 +50,7 @@
 #include "QueryEngine/TableOptimizer.h"
 #include "QueryEngine/ThriftSerializers.h"
 #include "RequestInfo.h"
+#include "ThriftHandler/CommandLineOptions.h"
 #include "ThriftHandler/QueryAuth.h"
 #include "ThriftHandler/QueryParsing.h"
 #ifdef HAVE_RUNTIME_LIBS
@@ -7064,6 +7065,10 @@ TPlanResult DBHandler::processCalciteRequest(
       system_parameters.enable_experimental_query_rewrites,
       system_parameters.trust_unenforced_table_constraints);
 
+  optimization_option.__set_bigint_count(g_bigint_count);
+  optimization_option.__set_enable_window_functions(g_enable_window_functions);
+  optimization_option.__set_enable_union(g_enable_union);
+  optimization_option.__set_null_div_by_zero(g_null_div_by_zero);
   TPlanResult result = query_parsing::process_and_check_access_privileges(
       calcite_.get(),
       timer.createQueryStateProxy(),

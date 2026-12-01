@@ -1492,7 +1492,12 @@ std::unique_ptr<const RexAgg> parse_aggregate_expr(const rapidjson::Value& expr)
   }
   const auto agg = to_agg_kind(agg_str);
   const auto distinct = json_bool(field(expr, "distinct"));
-  const auto agg_ti = parse_type(field(expr, "type"));
+  auto agg_ti = parse_type(field(expr, "type"));
+  // The DAG keys both result sets and their chunk statistics. COUNT's
+  // native result slot need not have the width reported by Calcite.
+  if (shared::is_any<kCOUNT, kCOUNT_IF>(agg)) {
+    agg_ti = distinct ? SQLTypeInfo(kBIGINT, true) : get_agg_type(agg, nullptr);
+  }
   const auto operands = indices_from_json_array(field(expr, "operands"));
   bool const allow_multiple_args =
       shared::is_any<kAPPROX_COUNT_DISTINCT, kAPPROX_QUANTILE, kSUM_IF>(agg);
@@ -2899,6 +2904,15 @@ std::pair<bool, bool> need_pushdown_generic_expr(
   return {conditions & kHasGenericExprInWindowFunc, conditions & kNeedsExprPushdown};
 }
 };  // namespace
+// A window with no input columns still needs one physical row per input row.
+static void add_window_row_marker(std::vector<std::unique_ptr<const RexScalar>>& exprs,
+                                  std::vector<std::string>& fields) {
+  const auto scale = std::numeric_limits<int32_t>::min();
+  exprs.emplace_back(
+      std::make_unique<RexLiteral>(true, kBOOLEAN, kBOOLEAN, scale, 1, scale, 1));
+  fields.emplace_back("");
+}
+
 /**
  * Inserts a simple project before any project containing a window function node. Forces
  * all window function inputs into a single contiguous buffer for centralized processing.
@@ -3004,6 +3018,9 @@ void add_window_function_pre_project(
         scalar_exprs_for_window_project.emplace_back(
             std::move(new_projection_target.release()));
       }
+      if (scalar_exprs_for_new_project.empty()) {
+        add_window_row_marker(scalar_exprs_for_new_project, fields_for_new_project);
+      }
       new_project->setExpressions(scalar_exprs_for_new_project);
       new_project->setFields(std::move(fields_for_new_project));
       bool has_groupby = false;
@@ -3054,18 +3071,8 @@ void add_window_function_pre_project(
       std::unordered_map<unsigned, unsigned> old_index_to_new_index;
 
       if (inputs.empty()) {
-        // this case only happens when the input is multi-fragmented but has no expr(s)
-        // to push down in the window_func_project_node's target exprs such as
-        // SELECT SUM(1), ROW_NUMBER() over () FROM test where test is multi-fragmented
-        // to handle this, we push an artificial literal down to the child project node
-        // to make an input of window_func_project_node a single-fragmented table
-        CHECK(has_multi_fragment_scan_input);
-        CHECK(!needs_expr_pushdown);
-        auto const bool_scale = std::numeric_limits<int32_t>::min();
-        scalar_exprs.push_back(std::make_unique<RexLiteral>(
-            true, SQLTypes::kBOOLEAN, SQLTypes::kBOOLEAN, bool_scale, 1, bool_scale, 1));
+        add_window_row_marker(scalar_exprs, fields);
         old_index_to_new_index.insert(std::make_pair(0, 0));
-        fields.emplace_back("");
       } else {
         // we have at least one rex_input to pushdown
         // let's make sure we have the correct # of exprs to pushdown

@@ -278,6 +278,29 @@
         </executions>
       </plugin>
       <plugin>
+        <!-- VALUE is also a HeavyDB identifier. In expression context do not
+             choose the upstream singular table constructor on VALUE alone. -->
+        <artifactId>maven-antrun-plugin</artifactId>
+        <version>1.8</version>
+        <executions>
+          <execution>
+            <id>disambiguate-value-in-expression-context</id>
+            <phase>generate-sources</phase>
+            <goals><goal>run</goal></goals>
+            <configuration>
+              <target>
+                <replace file="${project.build.directory}/codegen/templates/Parser.jj"
+                         token="    e = LeafQuery(exprContext) { return e; }">
+                  <replacevalue><![CDATA[    LOOKAHEAD(2, LeafQuery(exprContext),
+        { getToken(1).kind != VALUE || (conformance.isValueAllowed()
+          && getToken(2).kind != PLUS && getToken(2).kind != MINUS) }) e = LeafQuery(exprContext) { return e; }]]></replacevalue>
+                </replace>
+              </target>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+      <plugin>
         <groupId>org.apache.drill.tools</groupId>
         <artifactId>drill-fmpp-maven-plugin</artifactId>
         <version>1.14.0</version>

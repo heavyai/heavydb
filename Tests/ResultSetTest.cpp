@@ -14,6 +14,9 @@
 #include "DataMgr/BufferMgr/BufferMgr.h"
 #include "QueryEngine/Descriptors/RowSetMemoryOwner.h"
 #include "QueryEngine/Execute.h"
+#include "QueryEngine/ExpressionRange.h"
+#include "QueryEngine/InputMetadata.h"
+#include "QueryEngine/QueryPlanDagExtractor.h"
 #include "QueryEngine/ResultSet.h"
 #include "QueryEngine/ResultSetReductionJIT.h"
 #include "QueryEngine/RuntimeFunctions.h"
@@ -50,6 +53,212 @@ bool skip_tests(const ExecutorDeviceType device_type) {
     LOG(WARNING) << "GPU not available, skipping GPU tests"; \
     continue;                                                \
   }
+
+TEST(SortedInputCache, IdentityIncludesLogicalOrderAndSlice) {
+  const auto key = [](std::list<Analyzer::OrderEntry> entries,
+                      std::optional<size_t> limit,
+                      size_t offset = 0,
+                      SortAlgorithm algorithm = SortAlgorithm::Default) {
+    return QueryPlanDagExtractor::applyLimitClauseToCacheKey(
+        123, SortInfo(entries, algorithm, limit, offset));
+  };
+  const Analyzer::OrderEntry asc(1, false, false);
+  const Analyzer::OrderEntry secondary(2, false, false);
+  const auto top = key({asc}, 1);
+  EXPECT_EQ(top, key({asc}, 1, 0, SortAlgorithm::StreamingTopN));
+  EXPECT_NE(top, key({{1, true, false}}, 1));
+  EXPECT_NE(top, key({{1, false, true}}, 1));
+  EXPECT_NE(top, key({secondary}, 1));
+  EXPECT_NE(key({asc, secondary}, 1), key({secondary, asc}, 1));
+  EXPECT_NE(top, key({asc}, 1, 1));
+  EXPECT_NE(top, key({asc}, 2));
+  EXPECT_NE(key({}, std::nullopt), key({}, 0));
+}
+
+TEST(SortedInputCache, RetainsOppositeTopRowsIndependently) {
+  ScopeGuard restore = [recycler = g_enable_data_recycler,
+                        results = g_use_query_resultset_cache,
+                        chunks = g_use_chunk_metadata_cache,
+                        pushdown = g_enable_filter_push_down] {
+    g_enable_data_recycler = recycler;
+    g_use_query_resultset_cache = results;
+    g_use_chunk_metadata_cache = chunks;
+    g_enable_filter_push_down = pushdown;
+  };
+  g_enable_data_recycler = g_use_query_resultset_cache = g_use_chunk_metadata_cache =
+      true;
+  g_enable_filter_push_down = false;
+  auto* qr = QR::get();
+  const auto dt = ExecutorDeviceType::CPU;
+  qr->runDDLStatement("DROP TABLE IF EXISTS sorted_input_cache;");
+  qr->runDDLStatement("CREATE TABLE sorted_input_cache(k INT);");
+  ScopeGuard cleanup = [qr] { qr->runDDLStatement("DROP TABLE sorted_input_cache;"); };
+  qr->runSQL("INSERT INTO sorted_input_cache VALUES(4),(9),(2),(NULL),(9);", dt);
+  std::map<bool, QueryPlanHash> keys;
+  for (bool desc : {true, false, true, false}) {
+    const auto result = qr->runSQL(
+        std::string("SELECT /*+ keep_result */ k FROM sorted_input_cache ORDER BY k ") +
+            (desc ? "DESC" : "ASC") + " NULLS LAST LIMIT 1;",
+        dt);
+    ASSERT_EQ(size_t(1), result->rowCount());
+    const auto row = result->getNextRow(false, false);
+    ASSERT_EQ(size_t(1), row.size());
+    EXPECT_EQ(desc ? 9 : 2, v<int64_t>(row.front()));
+    const auto key = result->getQueryPlanHash();
+    ASSERT_NE(EMPTY_HASHED_PLAN_DAG_KEY, key);
+    auto& recycler = qr->getExecutor()->getResultSetRecyclerHolder();
+    ASSERT_TRUE(recycler.hasCachedQueryResultSet(key));
+    Fragmenter_Namespace::FragmentInfo fragment;
+    fragment.resultSet = result.get();
+    fragment.resultSetMutex = std::make_shared<std::mutex>();
+    const auto& metadata = fragment.getChunkMetadataMap();
+    ASSERT_TRUE(metadata.count(0));
+    const auto& col = *metadata.at(0);
+    EXPECT_EQ(desc ? 9 : 2, extract_min_stat_int_type(col.chunkStats, col.sqlType));
+    EXPECT_EQ(desc ? 9 : 2, extract_max_stat_int_type(col.chunkStats, col.sqlType));
+    const auto cached = recycler.getCachedChunkMetadata(key);
+    ASSERT_TRUE(cached);
+    EXPECT_EQ(metadata.at(0), cached->at(0));
+    EXPECT_EQ(keys.emplace(desc, key).first->second, key);
+  }
+  EXPECT_NE(keys.at(false), keys.at(true));
+}
+
+TEST(TemporaryColumnRange, CountMetadataFollowsNativeResultSchema) {
+  const auto restore = ScopeGuard([width = g_bigint_count,
+                                   recycler = g_enable_data_recycler,
+                                   results = g_use_query_resultset_cache,
+                                   chunks = g_use_chunk_metadata_cache,
+                                   pushdown = g_enable_filter_push_down] {
+    g_bigint_count = width;
+    g_enable_data_recycler = recycler;
+    g_use_query_resultset_cache = results;
+    g_use_chunk_metadata_cache = chunks;
+    g_enable_filter_push_down = pushdown;
+  });
+  g_enable_data_recycler = g_use_query_resultset_cache = g_use_chunk_metadata_cache =
+      true;
+  g_enable_filter_push_down = false;
+  auto* qr = QR::get();
+  const auto dt = ExecutorDeviceType::CPU;
+  qr->runDDLStatement("DROP TABLE IF EXISTS temp_count_range;");
+  qr->runDDLStatement("CREATE TABLE temp_count_range(k INT, v INT);");
+  ScopeGuard cleanup = [&] { qr->runDDLStatement("DROP TABLE temp_count_range;"); };
+  qr->runSQL("INSERT INTO temp_count_range VALUES(1,NULL),(2,7),(3,7),(3,9);", dt);
+  QueryPlanHash narrow_key = EMPTY_HASHED_PLAN_DAG_KEY;
+  QueryPlanHash sum_key = EMPTY_HASHED_PLAN_DAG_KEY;
+  for (const bool wide : {false, true, false}) {
+    SCOPED_TRACE(wide);
+    g_bigint_count = wide;
+    const auto sum = qr->runSQL("SELECT k,SUM(v) FROM temp_count_range GROUP BY k;", dt);
+    ASSERT_NE(EMPTY_HASHED_PLAN_DAG_KEY, sum->getQueryPlanHash());
+    if (sum_key == EMPTY_HASHED_PLAN_DAG_KEY) {
+      sum_key = sum->getQueryPlanHash();
+    }
+    EXPECT_EQ(sum_key, sum->getQueryPlanHash());
+    const auto result =
+        qr->runSQL("SELECT k,COUNT(v) FROM temp_count_range GROUP BY k;", dt);
+    const auto key = result->getQueryPlanHash();
+    ASSERT_NE(EMPTY_HASHED_PLAN_DAG_KEY, key);
+    if (narrow_key == EMPTY_HASHED_PLAN_DAG_KEY) {
+      narrow_key = key;
+    } else {
+      EXPECT_EQ(wide, key != narrow_key);
+    }
+    Fragmenter_Namespace::FragmentInfo fragment;
+    fragment.resultSet = result.get();
+    fragment.resultSetMutex = std::make_shared<std::mutex>();
+    const auto& map = fragment.getChunkMetadataMap();
+    ASSERT_TRUE(map.count(1));
+    const auto& count = *map.at(1);
+    const auto type = wide ? kBIGINT : kINT;
+    ASSERT_EQ(type, result->getColType(1).get_type());
+    ASSERT_EQ(type, count.sqlType.get_type());
+    EXPECT_EQ(0, extract_min_stat_int_type(count.chunkStats, count.sqlType));
+    EXPECT_EQ(2, extract_max_stat_int_type(count.chunkStats, count.sqlType));
+    auto cached =
+        qr->getExecutor()->getResultSetRecyclerHolder().getCachedChunkMetadata(key);
+    ASSERT_TRUE(cached);
+    EXPECT_EQ(map.at(1), cached->at(1));
+  }
+}
+
+TEST(TemporaryColumnRange, EmptyInputCanContributeOuterJoinNulls) {
+  const auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+  const InputTableInfo table{{0, -1}, {}};
+  for (const auto type : {kINT, kFLOAT, kDOUBLE}) {
+    const Analyzer::ColumnVar column(SQLTypeInfo(type, false), {0, -1, 0}, 0);
+    for (const bool null_extended : {false, true}) {
+      const auto range =
+          getLeafColumnRange(&column, {table}, executor.get(), null_extended);
+      EXPECT_EQ(null_extended, range.hasNulls());
+      if (type == kINT) {
+        ASSERT_EQ(ExpressionRangeType::Integer, range.getType());
+        EXPECT_LT(range.getIntMax(), range.getIntMin());
+      } else {
+        ASSERT_EQ(
+            type == kFLOAT ? ExpressionRangeType::Float : ExpressionRangeType::Double,
+            range.getType());
+        EXPECT_LT(range.getFpMax(), range.getFpMin());
+      }
+    }
+  }
+}
+
+TEST(TemporaryColumnRange, UsesProducerTypeAndRequiresCompleteBounds) {
+  const SQLTypeInfo int_type(kINT, false);
+  const SQLTypeInfo wide_type(kBIGINT, false);
+  const auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+  using Meta = std::shared_ptr<ChunkMetadata>;
+  const auto chunk = [](const SQLTypeInfo& type, int64_t lo, int64_t hi, bool nulls) {
+    auto meta = std::make_shared<ChunkMetadata>(type, 0, 0);
+    meta->fillChunkStats(lo, hi, nulls);
+    return meta;
+  };
+  const auto range = [&](const SQLTypeInfo& consumer,
+                         std::initializer_list<Meta> inputs) {
+    const Analyzer::ColumnVar column(consumer, {0, -1, 0}, 0);
+    InputTableInfo table{{0, -1}, {}};
+    table.info.setPhysicalNumTuples(inputs.size());
+    for (const auto& meta : inputs) {
+      auto& fragment = table.info.fragments.emplace_back();
+      fragment.setPhysicalNumTuples(1);
+      if (meta) {
+        fragment.setChunkMetadata(0, meta);
+      }
+    }
+    return getLeafColumnRange(&column, {table}, executor.get(), false);
+  };
+  const auto assert_int =
+      [](const ExpressionRange& bounds, int64_t lo, int64_t hi, bool nulls) {
+        ASSERT_EQ(ExpressionRangeType::Integer, bounds.getType());
+        EXPECT_EQ(lo, bounds.getIntMin());
+        EXPECT_EQ(hi, bounds.getIntMax());
+        EXPECT_EQ(nulls, bounds.hasNulls());
+      };
+
+  const auto narrow = chunk(int_type, -7, 2, false);
+  const auto wide = chunk(wide_type, 3, int64_t{1} << 34, false);
+  const auto null_only = chunk(int_type, INT32_MAX, INT32_MIN, true);
+  assert_int(range(wide_type, {narrow, wide}), -7, int64_t{1} << 34, false);
+  assert_int(range(wide_type, {null_only, narrow}), -7, 2, true);
+  assert_int(range(wide_type, {null_only}), 0, -1, true);
+  EXPECT_EQ(ExpressionRangeType::Invalid, range(int_type, {wide}).getType());
+  EXPECT_EQ(ExpressionRangeType::Invalid, range(wide_type, {nullptr, narrow}).getType());
+  EXPECT_EQ(ExpressionRangeType::Invalid, range(wide_type, {narrow, nullptr}).getType());
+  EXPECT_EQ(ExpressionRangeType::Invalid,
+            range(wide_type, {narrow, chunk(int_type, 0, -1, true)}).getType());
+  EXPECT_EQ(ExpressionRangeType::Invalid,
+            range(wide_type, {chunk(int_type, INT32_MAX, INT32_MIN, false)}).getType());
+  const SQLTypeInfo fp(kFLOAT, false);
+  const auto fp_meta = std::make_shared<ChunkMetadata>(fp, 0, 1);
+  fp_meta->fillChunkStats(1.25f, 3.75f, false);
+  const auto fp_range = range(fp, {fp_meta});
+  ASSERT_EQ(ExpressionRangeType::Float, fp_range.getType());
+  EXPECT_EQ(1.25, fp_range.getFpMin());
+  EXPECT_EQ(3.75, fp_range.getFpMax());
+  EXPECT_EQ(ExpressionRangeType::Invalid, range(wide_type, {fp_meta}).getType());
+}
 
 TEST(Construct, Allocate) {
   std::vector<TargetInfo> target_infos;

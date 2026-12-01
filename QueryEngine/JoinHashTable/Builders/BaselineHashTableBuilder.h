@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include <algorithm>
+
 #include "DataMgr/Allocators/CudaAllocator.h"
 #include "QueryEngine/JoinHashTable/BaselineHashTable.h"
 #include "QueryEngine/JoinHashTable/BaselineJoinHashTable.h"
@@ -288,8 +290,8 @@ class BaselineJoinHashTableBuilder {
                                                       nullptr,
                                                       -1);
     setHashLayout(hash_table_layout);
-    if (hash_table_entry_info.getNumKeys() == 0) {
-      VLOG(1) << "Stop building a hash table: the input table is empty";
+    if (!hash_table_entry_info.getNumKeys() &&
+        !hash_table_entry_info.getNumHashEntries()) {
       return 0;
     }
     auto cpu_hash_table_ptr = hash_table_->getCpuBuffer();
@@ -358,6 +360,17 @@ class BaselineJoinHashTableBuilder {
         child.get();
       }
 #endif  // !HAVE_TBB
+    }
+    // A filtered input can have no rows but still reserve slots that probes will read.
+    if (!hash_table_entry_info.getNumKeys()) {
+      if (HashJoin::layoutRequiresAdditionalBuffers(hash_table_layout)) {
+        const auto slots = hash_table_entry_info.getNumHashEntries();
+        auto* offsets = reinterpret_cast<int32_t*>(
+            cpu_hash_table_ptr + slots * hash_table_entry_info.computeKeySize());
+        std::fill_n(offsets, slots, -1);
+        std::fill_n(offsets + slots, slots, 0);
+      }
+      return 0;
     }
     std::vector<std::future<int>> fill_cpu_buff_threads;
     auto timer_fill = DEBUG_TIMER("Fill CPU Baseline Join Hash Table");
@@ -521,23 +534,16 @@ class BaselineJoinHashTableBuilder {
     allocateDeviceMemory(hash_table_entry_info, device_id, executor, query_hint);
     auto const hash_table_layout = hash_table_entry_info.getHashTableLayout();
     setHashLayout(hash_table_layout);
-    if (hash_table_entry_info.getNumKeys() == 0) {
-      VLOG(1) << "Stop building a hash table based on a column: an input table is empty";
+    if (!hash_table_entry_info.getNumKeys() &&
+        !hash_table_entry_info.getNumHashEntries()) {
       return 0;
     }
-    auto device_allocator = executor->getCudaAllocator(device_id);
-    CHECK(device_allocator);
     auto cuda_stream = executor->getCudaStream(device_id);
-    auto dev_err_buff = device_allocator->alloc(sizeof(int));
-    device_allocator->copyToDevice(
-        dev_err_buff, &err, sizeof(err), "Baseline join hashtable error buffer");
     auto gpu_hash_table_buff = hash_table_->getGpuBuffer();
     CHECK(gpu_hash_table_buff);
     const bool for_semi_join =
         (join_type == JoinType::SEMI || join_type == JoinType::ANTI) &&
         hash_table_layout == HashType::OneToOne;
-    const auto key_handler_gpu = transfer_flat_object_to_gpu(
-        *key_handler, *device_allocator, "Baseline hash join key handler");
     {
       auto timer_init = DEBUG_TIMER("Initialize GPU Baseline Join Hash Table");
       switch (hash_table_entry_info.getJoinKeysSize()) {
@@ -563,6 +569,23 @@ class BaselineJoinHashTableBuilder {
           UNREACHABLE();
       }
     }
+    if (!hash_table_entry_info.getNumKeys()) {
+      if (HashJoin::layoutRequiresAdditionalBuffers(hash_table_layout)) {
+        const auto slots = hash_table_entry_info.getNumHashEntries();
+        auto* offsets = reinterpret_cast<int32_t*>(
+            gpu_hash_table_buff + slots * hash_table_entry_info.computeKeySize());
+        init_hash_join_buff_on_device(offsets, slots, -1, cuda_stream);
+        init_hash_join_buff_on_device(offsets + slots, slots, 0, cuda_stream);
+      }
+      return 0;
+    }
+    auto device_allocator = executor->getCudaAllocator(device_id);
+    CHECK(device_allocator);
+    auto dev_err_buff = device_allocator->alloc(sizeof(int));
+    device_allocator->copyToDevice(
+        dev_err_buff, &err, sizeof(err), "Baseline join hashtable error buffer");
+    const auto key_handler_gpu = transfer_flat_object_to_gpu(
+        *key_handler, *device_allocator, "Baseline hash join key handler");
     auto timer_fill = DEBUG_TIMER("Fill GPU Baseline Join Hash Table");
     switch (hash_table_entry_info.getJoinKeysSize()) {
       case 4: {

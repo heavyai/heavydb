@@ -110,7 +110,16 @@ bool safe_to_redirect(
   auto usrs_it = du_web.find(project);
   CHECK(usrs_it != du_web.end());
   for (auto usr : usrs_it->second) {
-    if (!dynamic_cast<const RelProject*>(usr) && !dynamic_cast<const RelFilter*>(usr)) {
+    // Renumbering can follow a filter chain, but needs a project to absorb the
+    // changed column order before a sort, join, or other consumer sees it.
+    while (dynamic_cast<const RelFilter*>(usr)) {
+      const auto next = du_web.find(usr);
+      if (next == du_web.end() || next->second.size() != 1) {
+        return false;
+      }
+      usr = *next->second.begin();
+    }
+    if (!dynamic_cast<const RelProject*>(usr)) {
       return false;
     }
   }
@@ -262,6 +271,21 @@ void redirect_inputs_of(
     return;
   }
   if (auto join = std::dynamic_pointer_cast<RelJoin>(node)) {
+    // Join replacement rebinds the source pointer without changing the ordinal.
+    // Earlier redirects can expose a project whose RexInputs name a join child.
+    for (size_t side = 0; side < join->inputCount(); ++side) {
+      const auto project = dynamic_cast<const RelProject*>(join->getInput(side));
+      if (!project || !projects.count(project)) {
+        continue;
+      }
+      for (size_t i = 0; i < project->size(); ++i) {
+        const auto ref = dynamic_cast<const RexInput*>(project->getProjectAt(i));
+        if (!ref || ref->getSourceNode() != project->getInput(0) ||
+            ref->getIndex() != i) {
+          return;
+        }
+      }
+    }
     auto other_project =
         src_project == node->getAndOwnInput(0)
             ? std::dynamic_pointer_cast<const RelProject>(node->getAndOwnInput(1))
@@ -311,7 +335,10 @@ void redirect_inputs_of(
   }
   if (std::dynamic_pointer_cast<RelSort>(node)) {
     auto const src_project_input = src_project->getInput(0);
+    // Sort creates a work unit for its input. A join supplies the input rows
+    // to that work unit, but not the projection's ordered target list.
     if (dynamic_cast<const RelScan*>(src_project_input) ||
+        dynamic_cast<const RelJoin*>(src_project_input) ||
         dynamic_cast<const RelLogicalValues*>(src_project_input) ||
         dynamic_cast<const RelLogicalUnion*>(src_project_input)) {
       return;

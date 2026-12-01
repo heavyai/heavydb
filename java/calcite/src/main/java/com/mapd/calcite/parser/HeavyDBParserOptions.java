@@ -22,6 +22,39 @@ public final class HeavyDBParserOptions {
   private boolean isWatchdogEnabled;
   private boolean experimentalQueryRewritesEnabled;
   private boolean trustUnenforcedTableConstraints;
+  private boolean bigintCount;
+  private boolean windowFunctions;
+  private boolean unionEnabled = true;
+  private boolean nullDivByZero;
+
+  public boolean nullDivByZero() {
+    return nullDivByZero;
+  }
+
+  public void setNullDivByZero(boolean enabled) {
+    nullDivByZero = enabled;
+  }
+
+  public boolean isUnionEnabled() {
+    return unionEnabled;
+  }
+
+  public void setUnionEnabled(boolean enabled) {
+    unionEnabled = enabled;
+  }
+
+  public void setExecutionFeatures(boolean bigintCount, boolean windowFunctions) {
+    this.bigintCount = bigintCount;
+    this.windowFunctions = windowFunctions;
+  }
+
+  public boolean hasBigintCount() {
+    return bigintCount;
+  }
+
+  public boolean hasWindowFunctions() {
+    return windowFunctions;
+  }
 
   public HeavyDBParserOptions(List<FilterPushDownInfo> inFilterPushDownInfo,
           boolean inLegacySyntax,

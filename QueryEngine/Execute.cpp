@@ -2207,6 +2207,46 @@ ResultSetPtr Executor::executeWorkUnitImpl(
     const bool has_cardinality_estimation,
     ColumnCacheMap& column_cache) {
   INJECT_TIMER(Exec_executeWorkUnit);
+  const auto& unit = ra_exe_unit_in;
+  if (unit.join_quals.size() == 1 && unit.join_quals.front().type == JoinType::ANTI &&
+      unit.input_descs.size() == 2 && query_infos.size() == 2 &&
+      (query_infos.front().info.getNumTuples() == 0 ||
+       query_infos.back().info.getNumTuples() == 0)) {
+    // ANTI outputs only probe columns. With either side empty its result is
+    // exactly the probe, including duplicates. Don't dispatch a Cartesian
+    // product of fragments or fetch a build column from a nonexistent row.
+    auto columns = unit.input_col_descs;
+    columns.remove_if(
+        [](const auto& col) { return col->getScanDesc().getNestLevel() != 0; });
+    const RelAlgExecutionUnit probe{{unit.input_descs.front()},
+                                    std::move(columns),
+                                    unit.simple_quals,
+                                    unit.quals,
+                                    {},
+                                    unit.groupby_exprs,
+                                    unit.target_exprs,
+                                    unit.estimator,
+                                    unit.sort_info,
+                                    unit.scan_limit,
+                                    unit.query_hint,
+                                    EMPTY_HASHED_PLAN_DAG_KEY,
+                                    {},
+                                    {},
+                                    unit.use_bump_allocator,
+                                    std::nullopt,
+                                    unit.query_state};
+    return executeWorkUnitImpl(max_groups_buffer_entry_guess,
+                               is_agg,
+                               allow_single_frag_table_opt,
+                               {query_infos.front()},
+                               probe,
+                               co,
+                               eo,
+                               row_set_mem_owner,
+                               render_info,
+                               has_cardinality_estimation,
+                               column_cache);
+  }
   const auto [ra_exe_unit, deleted_cols_map] = addDeletedColumn(ra_exe_unit_in, co);
   CHECK(!query_infos.empty());
   if (!max_groups_buffer_entry_guess) {

@@ -24,6 +24,7 @@
 #include "AwsHelpers.h"
 #include "DataMgr/HeavyDbAwsSdk.h"
 #endif
+#include "QueryEngine/ExpressionRange.h"
 #include "QueryEngine/ResultSet.h"
 #include "QueryRunner/QueryRunner.h"
 #include "TestHelpers.h"
@@ -405,6 +406,54 @@ TEST_F(DumpAndRestoreTest, TextArray) {
   run_ddl_statement("DUMP TABLE test_table TO '" + tar_ball_path + "';");
   run_ddl_statement("RESTORE TABLE test_table_2 FROM '" + tar_ball_path + "';");
   sqlAndCompareArrayResult("SELECT * FROM test_table_2;", expected_result);
+}
+
+TEST_F(DumpAndRestoreTest, RestoredDictionaryBoundsBelongToDestinationColumn) {
+  run_ddl_statement(
+      "CREATE TABLE test_table (k TEXT ENCODING DICT(8), a TEXT[]) "
+      "WITH (fragment_size=2);");
+  run_multiple_agg("INSERT INTO test_table VALUES ('b', ARRAY['x']);");
+  run_multiple_agg("INSERT INTO test_table VALUES ('a', ARRAY['y']);");
+  run_multiple_agg("INSERT INTO test_table VALUES ('a', ARRAY['x']);");
+  run_ddl_statement("DUMP TABLE test_table TO '" + tar_ball_path + "';");
+  run_ddl_statement("RESTORE TABLE test_table_2 FROM '" + tar_ball_path + "';");
+
+  const auto cat = QR::get()->getCatalog();
+  const auto src = cat->getMetadataForTable("test_table");
+  const auto dst = cat->getMetadataForTable("test_table_2");
+  const auto executor = QR::get()->getExecutor();
+  const shared::TableKey table{cat->getDatabaseId(), dst->tableId};
+  const InputTableInfo info{table, dst->fragmenter->getFragmentsForQuery()};
+  ASSERT_EQ(size_t(2), info.info.fragments.size());
+  for (const auto name : {"k", "a"}) {
+    const auto col = cat->getMetadataForColumn(dst->tableId, name);
+    const auto original = cat->getMetadataForColumn(src->tableId, name);
+    ASSERT_NE(original->columnType.get_comp_param(), col->columnType.get_comp_param());
+    const shared::ColumnKey key{table.db_id, table.table_id, col->columnId};
+    const Analyzer::ColumnVar restored(col->columnType, key, 0);
+    const auto bounds = getLeafColumnRange(&restored, {info}, executor.get(), false);
+    ASSERT_EQ(ExpressionRangeType::Integer, bounds.getType()) << name;
+    EXPECT_EQ(0, bounds.getIntMin());
+    EXPECT_EQ(1, bounds.getIntMax());
+    const Analyzer::ColumnVar other_dictionary(original->columnType, key, 0);
+    EXPECT_EQ(
+        ExpressionRangeType::Invalid,
+        getLeafColumnRange(&other_dictionary, {info}, executor.get(), false).getType());
+  }
+  auto rows = run_multiple_agg(
+      "SELECT COUNT(*) FROM test_table s JOIN test_table_2 d ON s.k=d.k;");
+  EXPECT_EQ(5, v<int64_t>(rows->getNextRow(true, true).at(0)));
+
+  // Appending to the last fragment republishes statistics from its encoder.
+  run_multiple_agg("INSERT INTO test_table_2 VALUES ('c', ARRAY['z']);");
+  const auto col = cat->getMetadataForColumn(dst->tableId, "k");
+  const Analyzer::ColumnVar k(
+      col->columnType, {table.db_id, table.table_id, col->columnId}, 0);
+  const InputTableInfo appended{table, dst->fragmenter->getFragmentsForQuery()};
+  const auto bounds = getLeafColumnRange(&k, {appended}, executor.get(), false);
+  ASSERT_EQ(ExpressionRangeType::Integer, bounds.getType());
+  EXPECT_EQ(0, bounds.getIntMin());
+  EXPECT_EQ(2, bounds.getIntMax());
 }
 
 TEST_F(DumpAndRestoreTest, TableWithUncappedEpoch) {

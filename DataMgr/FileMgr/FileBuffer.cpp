@@ -456,6 +456,13 @@ void FileBuffer::readMetadata(const Page& page) {
     sql_type_.set_compression(static_cast<EncodingType>(typeData[7]));
     sql_type_.set_comp_param(typeData[8]);
     sql_type_.set_size(typeData[9]);
+    // The file stores the dictionary id; the chunk key supplies its database id.
+    if (chunkKey_.size() > CHUNK_KEY_FRAGMENT_IDX && get_db(chunkKey_) > 0 &&
+        sql_type_.get_comp_param() > 0 &&
+        (sql_type_.is_dict_encoded_string() ||
+         sql_type_.is_subtype_dict_encoded_string())) {
+      sql_type_.setStringDictKey({get_db(chunkKey_), sql_type_.get_comp_param()});
+    }
     initEncoder(sql_type_);
     encoder_->readMetadata(f, disk_version);
   }
