@@ -857,6 +857,29 @@ TEST_F(StringDictionaryProxyTest, DecodeWhilePublishingTransient) {
             proxy.getStrings({first, second}));
 }
 
+TEST_F(StringDictionaryProxyTest, StorageEntryCountIsBoundedByGenerationAndDictionary) {
+  const DictRef ref(-1, 5);
+  auto dict =
+      std::make_shared<StringDictionary>(ref, "", true, false, g_cache_string_hash);
+  dict->getOrAdd("a");
+  const auto b = dict->getOrAdd("b");
+  const auto c = dict->getOrAdd("c");
+  StringDictionaryProxy bounded(dict, ref, 2);
+  StringDictionaryProxy oversized(dict, ref, 100);
+  StringDictionaryProxy live(dict, ref, -1);
+  EXPECT_EQ(size_t(2), bounded.storageEntryCount());
+  EXPECT_EQ(size_t(3), oversized.storageEntryCount());
+  EXPECT_EQ(size_t(3), live.storageEntryCount());
+  dict->getOrAdd("d");
+  EXPECT_EQ(size_t(2), bounded.storageEntryCount());
+  EXPECT_EQ(size_t(4), oversized.storageEntryCount());
+  EXPECT_EQ(size_t(4), live.storageEntryCount());
+  EXPECT_EQ(StringDictionary::INVALID_STR_ID, bounded.getIdOfString("c"));
+  EXPECT_EQ("b", bounded.getString(b));
+  EXPECT_THROW(bounded.getString(c), std::out_of_range);
+  EXPECT_EQ("c", oversized.getString(c));
+}
+
 TEST_F(StringDictionaryProxyTest, GetOrAddTransient) {
   const DictRef dict_ref(-1, 1);
   std::shared_ptr<StringDictionary> string_dict = std::make_shared<StringDictionary>(
