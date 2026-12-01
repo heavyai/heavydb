@@ -2210,6 +2210,11 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateFunction(
   if (func_resolve(rex_function->getName(),
                    "ST_GeomFromText"sv,
                    "ST_GeogFromText"sv,
+                   "ST_GeomFromWKB"sv,
+                   "ST_GeomFromGeoJSON"sv,
+                   "ST_MakeEnvelope"sv,
+                   "ST_MakePoint"sv,
+                   "ST_MakeLine"sv,
                    "ST_Centroid"sv,
                    "ST_SetSRID"sv,
                    "ST_Point"sv,  // TODO: where should this and below live?
