@@ -1013,7 +1013,8 @@ void CommandLineOptions::fillDeveloperOptions() {
       po::value<bool>(&system_parameters.trust_unenforced_table_constraints)
           ->default_value(system_parameters.trust_unenforced_table_constraints)
           ->implicit_value(true),
-      "Allow Calcite to use declarative but unenforced PRIMARY KEY, UNIQUE, and "
+      "Allow the Calcite and native optimizers to use unenforced PRIMARY KEY, UNIQUE, "
+      "and "
       "FOREIGN KEY constraints as optimizer proofs. Requires "
       "--enable-experimental-query-rewrites. Only enable this when existing "
       "and future table data satisfies every declared constraint.");

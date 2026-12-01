@@ -955,7 +955,11 @@ std::optional<size_t> pick_always_live_col_idx(const RelAlgNode* node) {
   if (auto filter = dynamic_cast<const RelFilter*>(node)) {
     auto rex_ins = collector.visit(filter->getCondition());
     if (!rex_ins.empty()) {
-      return static_cast<size_t>(rex_ins.begin()->getIndex());
+      return std::min_element(
+                 rex_ins.begin(),
+                 rex_ins.end(),
+                 [](auto& a, auto& b) { return a.getIndex() < b.getIndex(); })
+          ->getIndex();
     }
     return pick_always_live_col_idx(filter->getInput(0));
   } else if (auto join = dynamic_cast<const RelJoin*>(node)) {
@@ -963,15 +967,27 @@ std::optional<size_t> pick_always_live_col_idx(const RelAlgNode* node) {
     if (!rex_ins.empty()) {
       const auto lhs = join->getInput(0);
       const auto rhs = join->getInput(1);
-      const auto rhs_idx_base = lhs->size();
-      const auto first_input = rex_ins.begin();
-      if (first_input->getSourceNode() == rhs) {
-        return rhs_idx_base + static_cast<size_t>(first_input->getIndex());
+      std::optional<size_t> first;
+      for (const auto& ref : rex_ins) {
+        const auto source = ref.getSourceNode();
+        if (source != lhs && (source != rhs || join->getJoinType() == JoinType::SEMI ||
+                              join->getJoinType() == JoinType::ANTI)) {
+          continue;
+        }
+        const size_t idx = (source == lhs ? 0 : lhs->size()) + ref.getIndex();
+        if (!first || idx < *first) {
+          first = idx;
+        }
       }
-      return static_cast<size_t>(first_input->getIndex());
+      if (first) {
+        return first;
+      }
     }
     if (auto lhs_idx = pick_always_live_col_idx(join->getInput(0))) {
       return *lhs_idx;
+    }
+    if (join->getJoinType() == JoinType::SEMI || join->getJoinType() == JoinType::ANTI) {
+      return std::nullopt;
     }
     if (auto rhs_idx = pick_always_live_col_idx(join->getInput(1))) {
       return *rhs_idx + join->getInput(0)->size();
@@ -1403,16 +1419,9 @@ std::unordered_map<const RelAlgNode*, std::unordered_set<size_t>> mark_live_colu
         auto src_it = live_outs.find(src);
         CHECK(src_it != live_outs.end());
         auto& live_out = src_it->second;
-        bool changed = false;
-        if (!live_out.empty()) {
-          live_out.insert(live_ins[i].begin(), live_ins[i].end());
-          changed = true;
-        } else {
-          for (int idx : live_ins[i]) {
-            changed |= live_out.insert(idx).second;
-          }
-        }
-        if (changed) {
+        const auto old_size = live_out.size();
+        live_out.insert(live_ins[i].begin(), live_ins[i].end());
+        if (live_out.size() != old_size) {
           work_set.push_back(src);
         }
       }
@@ -1545,7 +1554,14 @@ bool matches_foreign_key(const std::vector<ColumnRefPair>& fk_to_ref_pairs) {
   if (&catalog != &ref_scan->getCatalog()) {
     return false;
   }
-  for (const auto& constraint : catalog.getTableConstraints(fk_td)) {
+  std::vector<Catalog_Namespace::TableConstraint> constraints;
+  try {
+    constraints = catalog.getTableConstraints(fk_td);
+  } catch (const std::runtime_error& e) {
+    LOG(WARNING) << "Keeping join: " << e.what();
+    return false;
+  }
+  for (const auto& constraint : constraints) {
     if (constraint.type != Catalog_Namespace::TableConstraintType::ForeignKey ||
         !Catalog_Namespace::table_constraint_is_trusted(
             constraint, g_trust_unenforced_table_constraints) ||
@@ -1892,6 +1908,102 @@ void propagate_output_renumbering(
   } while (changed);
 }
 
+// The executor's remappers require a complete map. Reject an unsupported consumer
+// while the original plan is still intact, rather than partially redirecting its users.
+bool can_redirect_fk_users(
+    const RelJoin* removed,
+    const std::vector<std::shared_ptr<RelAlgNode>>& nodes,
+    const std::unordered_map<const RelAlgNode*, size_t>& old_sizes) {
+  NodeIndexMap maps{
+      {removed,
+       make_preserved_prefix_map(removed->size(), removed->getInput(0)->size())}};
+  class ValidateRefs final : public RexVisitor<void*> {
+   public:
+    ValidateRefs(const NodeIndexMap& maps, const RelAlgNode* input)
+        : maps_(maps), input_(input) {}
+    void* visitInput(const RexInput* ref) const override {
+      const auto it = maps_.find(ref->getSourceNode());
+      if (it != maps_.end() &&
+          (it->first != input_ || !it->second.count(ref->getIndex()))) {
+        valid = false;
+      }
+      return nullptr;
+    }
+    void* visitOperator(const RexOperator* op) const override {
+      if (input_ && dynamic_cast<const RexWindowFunctionOperator*>(op)) {
+        valid = false;
+        return nullptr;
+      }
+      return RexVisitor<void*>::visitOperator(op);
+    }
+    mutable bool valid{true};
+
+   private:
+    const NodeIndexMap& maps_;
+    const RelAlgNode* input_;
+  };
+  for (const auto& owner : nodes) {
+    auto* node = owner.get();
+    if (node == removed) {
+      continue;
+    }
+    const RelAlgNode* affected = nullptr;
+    for (size_t i = 0; i < node->inputCount(); ++i) {
+      const auto input = node->getInput(i);
+      if (!maps.count(input)) {
+        continue;
+      }
+      if (affected) {
+        return false;
+      }
+      affected = input;
+    }
+    ValidateRefs refs(maps, affected);
+    visit_rex_scalars(node, refs);
+    if (!refs.valid) {
+      return false;
+    }
+    if (!affected) {
+      continue;
+    }
+    const auto& map = maps.at(affected);
+    if (const auto agg = dynamic_cast<const RelAggregate*>(node)) {
+      for (size_t i = 0; i < agg->getGroupByCount(); ++i) {
+        if (!map.count(i) || map.at(i) != i) {
+          return false;
+        }
+      }
+      for (const auto& expr : agg->getAggExprs()) {
+        for (size_t i = 0; i < expr->size(); ++i) {
+          if (!map.count(expr->getOperand(i))) {
+            return false;
+          }
+        }
+      }
+      continue;
+    }
+    if (dynamic_cast<const RelProject*>(node)) {
+      continue;
+    }
+    if (const auto sort = dynamic_cast<const RelSort*>(node)) {
+      for (size_t i = 0; i < sort->collationCount(); ++i) {
+        if (!map.count(sort->getCollation(i).getField())) {
+          return false;
+        }
+      }
+    } else if (const auto join = dynamic_cast<const RelJoin*>(node)) {
+      if (join->getJoinType() != JoinType::INNER &&
+          join->getJoinType() != JoinType::LEFT) {
+        return false;
+      }
+    } else if (!dynamic_cast<const RelFilter*>(node)) {
+      return false;
+    }
+    maps.emplace(node, compute_shape_preserving_output_map(node, old_sizes, maps));
+  }
+  return true;
+}
+
 bool can_eliminate_right_fk_join(
     const RelJoin* join,
     const std::unordered_map<const RelAlgNode*, std::unordered_set<size_t>>& live_outs) {
@@ -2176,7 +2288,8 @@ void eliminate_lossless_fk_joins(std::vector<std::shared_ptr<RelAlgNode>>& nodes
         continue;
       }
       auto users_it = web.find(join.get());
-      if (users_it == web.end() || users_it->second.empty()) {
+      if (users_it == web.end() || users_it->second.empty() ||
+          !can_redirect_fk_users(join.get(), nodes, old_node_sizes)) {
         continue;
       }
 

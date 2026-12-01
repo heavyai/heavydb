@@ -522,6 +522,13 @@ TEST_F(ForeignKeyJoinEliminationTest, EliminateOnlyLosslessUnusedDimension) {
   const std::string join = " FROM elim_fact f JOIN elim_dim d ON f.fk=d.id";
   forEachMode([&](bool can_eliminate) {
     EXPECT_EQ(!can_eliminate, hasJoin("SELECT f.id" + join));
+    EXPECT_EQ(!can_eliminate, hasJoin("SELECT COUNT(*)" + join));
+    sqlAndCompareResult("SELECT COUNT(*)" + join, {{i(3)}});
+    sqlAndCompareResult("SELECT COUNT(*) FROM elim_fact f, elim_dim d WHERE f.fk=d.id",
+                        {{i(3)}});
+    sqlAndCompareResult(
+        "SELECT f.id, n.fk" + join + " JOIN elim_nullable n ON n.fk=f.fk ORDER BY 1",
+        {{i(1), i(10)}, {i(2), i(10)}});
     sqlAndCompareResult("SELECT f.id" + join + " ORDER BY 1", {{i(1)}, {i(2)}, {i(3)}});
     EXPECT_TRUE(hasJoin("SELECT d.label" + join));
     EXPECT_TRUE(hasJoin("SELECT f.id" + join + " AND d.label=1"));
