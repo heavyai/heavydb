@@ -279,31 +279,34 @@ std::string StringDictionaryProxy::getStringUnlocked(const int32_t string_id) co
 
 std::vector<std::string> StringDictionaryProxy::getStrings(
     const std::vector<int32_t>& string_ids) const {
-  std::vector<std::string> strings(string_ids.size());
-  const auto copy_strings = [&](const size_t begin, const size_t end) {
-    for (size_t i = begin; i < end; ++i) {
-      const auto string_id = string_ids[i];
-      if (string_id >= 0) {
-        strings[i] = string_dict_->getString(string_id);
-      } else if (inline_int_null_value<int32_t>() == string_id) {
-        strings[i].clear();
-      } else {
-        unsigned const string_index = transientIdToIndex(string_id);
-        strings[i] = *transient_string_vec_[string_index];
-      }
+  std::shared_lock<std::shared_mutex> read_lock(rw_mutex_);
+  const auto decode = [this](const int32_t id) -> std::string {
+    if (id >= 0) {
+      return string_dict_->getString(id);
     }
+    if (id == inline_int_null_value<int32_t>()) {
+      return {};
+    }
+    return *transient_string_vec_[transientIdToIndex(id)];
   };
 
   constexpr size_t parallel_lookup_threshold{10000};
-  std::shared_lock<std::shared_mutex> read_lock(rw_mutex_);
-  if (string_ids.size() >= parallel_lookup_threshold) {
-    tbb::parallel_for(tbb::blocked_range<size_t>(0, string_ids.size()),
-                      [&](const tbb::blocked_range<size_t>& range) {
-                        copy_strings(range.begin(), range.end());
-                      });
-  } else {
-    copy_strings(0, string_ids.size());
+  if (!g_enable_stringdict_parallel || string_ids.size() < parallel_lookup_threshold) {
+    std::vector<std::string> strings;
+    strings.reserve(string_ids.size());
+    for (const auto id : string_ids) {
+      strings.emplace_back(decode(id));
+    }
+    return strings;
   }
+
+  std::vector<std::string> strings(string_ids.size());
+  tbb::parallel_for(tbb::blocked_range<size_t>(0, string_ids.size()),
+                    [&](const tbb::blocked_range<size_t>& range) {
+                      for (size_t i = range.begin(); i != range.end(); ++i) {
+                        strings[i] = decode(string_ids[i]);
+                      }
+                    });
   return strings;
 }
 
