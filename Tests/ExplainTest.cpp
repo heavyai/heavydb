@@ -12,6 +12,7 @@
 
 #include "DBHandlerTestHelpers.h"
 #include "QueryEngine/RelAlgOptimizer.h"
+#include "QueryEngine/RelLeftDeepInnerJoin.h"
 #include "Shared/SysDefinitions.h"
 #include "Shared/scope.h"
 #include "TestHelpers.h"
@@ -307,6 +308,58 @@ TEST_F(JoinNormalizationTest, OnlyTrueJoinAcceptsTheFilterAboveIt) {
                                                           : join->getCondition());
     ASSERT_NE(nullptr, constant);
     EXPECT_EQ(cross, constant->getVal<bool>());
+  }
+}
+
+TEST_F(JoinNormalizationTest, LeftDeepPredicatesAreMovedOnlyFromExclusiveInputs) {
+  auto& catalog = getCatalog();
+  const std::vector<std::string> fields{"id"};
+  auto scan = [&](const char* name) {
+    return std::make_shared<RelScan>(
+        catalog.getMetadataForTable(name, false), fields, catalog);
+  };
+  for (bool rewrites : {false, true}) {
+    setRewrites(rewrites);
+    for (bool shared : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << rewrites << ", " << shared);
+      auto left = scan("join_norm_fact"), right = scan("join_norm_dim");
+      std::vector<std::unique_ptr<const RexScalar>> args;
+      args.emplace_back(std::make_unique<RexInput>(left.get(), 0));
+      args.emplace_back(std::make_unique<RexInput>(right.get(), 0));
+      std::unique_ptr<const RexScalar> equality =
+          std::make_unique<RexOperator>(kEQ, args, SQLTypeInfo(kBOOLEAN, true));
+      auto join = std::make_shared<RelJoin>(left, right, equality, JoinType::INNER);
+      const auto original = join->getCondition();
+      std::vector<std::shared_ptr<RelAlgNode>> nodes{left, right, join};
+      const size_t branches = shared ? 2 : 1;
+      for (size_t i = 0; i < branches; ++i) {
+        std::vector<std::unique_ptr<const RexScalar>> inputs;
+        inputs.emplace_back(std::make_unique<RexInput>(join.get(), i));
+        std::unique_ptr<const RexScalar> predicate = std::make_unique<RexOperator>(
+            kISNOTNULL, inputs, SQLTypeInfo(kBOOLEAN, true));
+        nodes.emplace_back(std::make_shared<RelFilter>(predicate, join));
+      }
+      std::unordered_map<const RelAlgNode*,
+                         std::unordered_map<unsigned, RegisteredQueryHint>>
+          hints;
+      create_left_deep_join(nodes, hints);
+      size_t joined = 0;
+      for (const auto& node : nodes) {
+        if (auto tree = dynamic_cast<const RelLeftDeepInnerJoin*>(node.get())) {
+          ++joined;
+          const auto both = dynamic_cast<const RexOperator*>(tree->getInnerCondition());
+          ASSERT_NE(nullptr, both);
+          ASSERT_EQ(kAND, both->getOperator());
+          ASSERT_EQ(2u, both->size());
+          auto eq = dynamic_cast<const RexOperator*>(both->getOperand(0));
+          ASSERT_NE(nullptr, eq);
+          EXPECT_EQ(kEQ, eq->getOperator());
+          EXPECT_EQ(!shared && !rewrites, eq == original);
+        }
+      }
+      EXPECT_EQ(branches, joined);
+      EXPECT_EQ(shared || rewrites, join->getCondition() == original);
+    }
   }
 }
 

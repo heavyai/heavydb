@@ -18,13 +18,19 @@
 RelLeftDeepInnerJoin::RelLeftDeepInnerJoin(
     const std::shared_ptr<RelFilter>& filter,
     std::vector<std::shared_ptr<const RelAlgNode>> inputs,
-    std::vector<std::shared_ptr<const RelJoin>>& original_joins)
+    std::vector<std::shared_ptr<const RelJoin>>& original_joins,
+    bool preserve_predicates)
     : original_filter_(filter), original_joins_(original_joins) {
   std::vector<std::unique_ptr<const RexScalar>> operands;
   bool is_notnull = true;
   RexDeepCopyVisitor condition_copier;
+  const auto take_predicate = [&](auto& node) -> std::unique_ptr<const RexScalar> {
+    return preserve_predicates
+               ? condition_copier.visit(node->getCondition())
+               : std::unique_ptr<const RexScalar>(node->getAndReleaseCondition());
+  };
   if (filter && filter->getCondition()) {
-    condition_ = condition_copier.visit(filter->getCondition());
+    condition_ = take_predicate(filter);
   }
   // Accumulate join conditions from the (explicit) joins themselves and
   // from the filter node at the root of the left-deep tree pattern.
@@ -45,14 +51,13 @@ RelLeftDeepInnerJoin::RelLeftDeepInnerJoin(
         case JoinType::SEMI:
         case JoinType::ANTI: {
           if (original_join->getCondition()) {
-            operands.emplace_back(condition_copier.visit(original_join->getCondition()));
+            operands.emplace_back(take_predicate(original_join));
           }
           break;
         }
         case JoinType::LEFT: {
           if (original_join->getCondition()) {
-            outer_conditions_per_level_[nesting_level] =
-                condition_copier.visit(original_join->getCondition());
+            outer_conditions_per_level_[nesting_level] = take_predicate(original_join);
           }
           break;
         }
@@ -212,7 +217,8 @@ void collect_left_deep_join_inputs(
 }
 
 std::pair<std::shared_ptr<RelLeftDeepInnerJoin>, std::shared_ptr<const RelAlgNode>>
-create_left_deep_join(const std::shared_ptr<RelAlgNode>& left_deep_join_root) {
+create_left_deep_join(const std::shared_ptr<RelAlgNode>& left_deep_join_root,
+                      const std::unordered_map<const RelAlgNode*, size_t>& users) {
   const auto old_root = get_left_deep_join_root(left_deep_join_root);
   if (!old_root) {
     return {nullptr, nullptr};
@@ -225,12 +231,22 @@ create_left_deep_join(const std::shared_ptr<RelAlgNode>& left_deep_join_root) {
   CHECK(join);
   std::vector<std::shared_ptr<const RelJoin>> original_joins;
   collect_left_deep_join_inputs(inputs_deque, original_joins, join);
+  // Flattening revisits the originals. Without it, only a surviving filter or
+  // a join shared with another branch still needs its predicate.
+  const bool preserve_predicates =
+      g_enable_experimental_query_rewrites ||
+      (left_deep_join_filter && left_deep_join_filter != old_root) ||
+      std::any_of(original_joins.begin(), original_joins.end(), [&](const auto& j) {
+        const auto it = users.find(j.get());
+        return it != users.end() && it->second > 1;
+      });
   std::vector<std::shared_ptr<const RelAlgNode>> inputs(inputs_deque.begin(),
                                                         inputs_deque.end());
   return {std::make_shared<RelLeftDeepInnerJoin>(
               join->getJoinType() == JoinType::ANTI ? nullptr : left_deep_join_filter,
               inputs,
-              original_joins),
+              original_joins,
+              preserve_predicates),
           old_root};
 }
 
@@ -1202,10 +1218,23 @@ void create_left_deep_join(
     std::unordered_map<const RelAlgNode*,
                        std::unordered_map<unsigned, RegisteredQueryHint>>& query_hints) {
   std::list<std::shared_ptr<RelAlgNode>> new_nodes;
+  std::unordered_map<const RelAlgNode*, size_t> join_users;
+  if (!g_enable_experimental_query_rewrites) {
+    for (const auto& node : nodes) {
+      if (node) {
+        for (size_t i = 0; i < node->inputCount(); ++i) {
+          if (const auto join = dynamic_cast<const RelJoin*>(node->getInput(i))) {
+            ++join_users[join];
+          }
+        }
+      }
+    }
+  }
   for (auto& left_deep_join_candidate : nodes) {
     std::shared_ptr<RelLeftDeepInnerJoin> left_deep_join;
     std::shared_ptr<const RelAlgNode> old_root;
-    std::tie(left_deep_join, old_root) = create_left_deep_join(left_deep_join_candidate);
+    std::tie(left_deep_join, old_root) =
+        create_left_deep_join(left_deep_join_candidate, join_users);
     if (!left_deep_join) {
       continue;
     }

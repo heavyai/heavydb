@@ -2240,7 +2240,8 @@ class RelLeftDeepInnerJoin : public RelAlgNode {
 
   RelLeftDeepInnerJoin(const std::shared_ptr<RelFilter>& filter,
                        RelAlgInputs inputs,
-                       std::vector<std::shared_ptr<const RelJoin>>& original_joins);
+                       std::vector<std::shared_ptr<const RelJoin>>& original_joins,
+                       bool preserve_predicates);
 
   RelLeftDeepInnerJoin(RelAlgInputs inputs,
                        std::vector<std::shared_ptr<const RelJoin>> original_joins,
