@@ -4233,6 +4233,36 @@ TEST_F(ReassignOwnedTest, SuperUser) {
   assertObjectPermissions("test_user_2", "2", false, "test_user_3");
 }
 
+// A dashboard descriptor held by a reader must not change when ownership is
+// reassigned: the catalog has to publish a new descriptor for the new owner instead of
+// mutating the shared one in place.
+TEST_F(ReassignOwnedTest, DashboardDescriptorNotMutatedInPlace) {
+  login("test_user_1", "test_pass");
+  createDatabaseObjects("1");
+
+  UserMetadata old_owner;
+  SysCatalog::instance().getMetadataForUser("test_user_1", old_owner);
+  UserMetadata new_owner;
+  SysCatalog::instance().getMetadataForUser("test_user_3", new_owner);
+
+  const auto before = getCatalog().getMetadataForDashboard(
+      std::to_string(old_owner.userId), "test_dashboard_1");
+  ASSERT_NE(before, nullptr);
+
+  loginAdmin();
+  sql("REASSIGN OWNED BY test_user_1 TO test_user_3;");
+
+  ASSERT_EQ(before->userId, old_owner.userId);
+  ASSERT_EQ(before->user, "test_user_1");
+
+  const auto after = getCatalog().getMetadataForDashboard(
+      std::to_string(new_owner.userId), "test_dashboard_1");
+  ASSERT_NE(after, nullptr);
+  ASSERT_EQ(after->userId, new_owner.userId);
+  ASSERT_EQ(after->user, "test_user_3");
+  ASSERT_NE(before, after);
+}
+
 TEST_F(ReassignOwnedTest, UserWithAllPermissions) {
   login("all_permissions_test_user", "test_pass");
   createDatabaseObjects("1");
