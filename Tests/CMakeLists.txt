@@ -267,6 +267,13 @@ list(APPEND SANITY_TEST_PROGRAMS CtasUpdateTest)
 ##########
 
 if(ENABLE_CUDA)
+  # Exercise the host-side jump queue with a private driver double, without GPUs.
+  add_executable(JumpBufferQueueTest JumpBufferQueueTest.cpp ../CudaMgr/JumpBufferTransferMgr.cpp)
+  target_link_libraries(JumpBufferQueueTest gtest Logger Shared)
+  add_test(NAME JumpBufferQueueTest COMMAND JumpBufferQueueTest)
+  set_tests_properties(JumpBufferQueueTest PROPERTIES TIMEOUT 60)
+  list(APPEND SANITY_TEST_PROGRAMS JumpBufferQueueTest)
+
   add_executable(CudaMgrTest CudaMgrTest.cpp)
 
   # CudaMgr constructor requires the dependency on QueryEngine.
