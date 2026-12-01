@@ -155,6 +155,123 @@ void test_columnar_conversion(const std::vector<TargetInfo>& target_infos,
   }
 }
 
+class DirectDict32 : public ::testing::Test {
+ protected:
+  SQLTypeInfo type{kTEXT, false};
+  std::shared_ptr<RowSetMemoryOwner> owner =
+      std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(),
+                                          Executor::UNITARY_EXECUTOR_ID);
+  int32_t stored_id, transient_id;
+
+  void SetUp() override {
+    type.set_compression(kENCODING_DICT);
+    type.set_comp_param(1);
+    type.setStringDictKey({0, 1});
+    type.set_size(4);
+    auto dict =
+        std::make_shared<StringDictionary>(DictRef::InvalidDictRef(), "", true, false);
+    stored_id = dict->getOrAdd("stored");
+    auto* proxy = owner->addStringDict(dict, {0, 1}, dict->storageEntryCount());
+    transient_id = proxy->getOrAddTransient(std::string_view{"transient"});
+    ASSERT_GE(stored_id, 0);
+    ASSERT_LT(transient_id, StringDictionary::INVALID_STR_ID);
+  }
+
+  std::unique_ptr<ResultSet> makeRows(int64_t raw,
+                                      int8_t width,
+                                      bool columnar,
+                                      size_t count = 1) {
+    QueryMemoryDescriptor desc(
+        QueryDescriptionType::GroupByPerfectHash, 0, 0, false, {8});
+    desc.addColSlotInfo({std::make_tuple(int8_t{4}, width)});
+    desc.setAllTargetGroupbyIndices({-1});
+    desc.setEntryCount(count);
+    desc.setOutputColumnar(columnar);
+    const std::vector<TargetInfo> targets{{true, kSAMPLE, type, type, false, false}};
+    auto rows =
+        std::make_unique<ResultSet>(targets, ExecutorDeviceType::CPU, desc, owner, 0, 0);
+    auto* buffer = rows->allocateStorage()->getUnderlyingBuffer();
+    for (size_t i = 0; i < count; ++i) {
+      auto* row = buffer + i * (columnar ? 8 : desc.getRowSize());
+      write_key(i, row, 8);
+      auto* value = columnar ? buffer + desc.getColOffInBytes(0) + i * width : row + 8;
+      write_int(value, raw, width);
+    }
+    return rows;
+  }
+
+  int32_t convert(int64_t raw, int8_t width, bool columnar) {
+    auto rows = makeRows(raw, width, columnar);
+    ColumnarResultsTester converted(owner, *rows, 1, {type});
+    EXPECT_TRUE(converted.isDirectColumnarConversionPossible());
+    return converted.getEntryAt<int32_t>(0, 0);
+  }
+};
+
+TEST_F(DirectDict32, RowIteratorDistinguishesNullFromUnknownId) {
+  for (bool columnar : {false, true}) {
+    for (int8_t width : {4, 8}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "columnar=" << columnar << " width=" << +width);
+      const auto read = [&](int32_t id) {
+        return v<NullableString>(
+            makeRows(id, width, columnar)->getNextRow(true, false).at(0));
+      };
+      EXPECT_EQ("stored", boost::get<std::string>(read(stored_id)));
+      EXPECT_EQ("transient", boost::get<std::string>(read(transient_id)));
+      EXPECT_EQ(nullptr, boost::get<void*>(read(NULL_INT)));
+      EXPECT_EQ(nullptr, boost::get<void*>(read(StringDictionary::INVALID_STR_ID)));
+      EXPECT_THROW(read(stored_id + 1), std::runtime_error);
+      EXPECT_THROW(read(transient_id - 1), std::runtime_error);
+    }
+  }
+}
+
+TEST_F(DirectDict32, PreservesValuesAndNormalizesNull) {
+  for (bool columnar : {false, true}) {
+    for (int8_t width : {4, 8}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "columnar=" << columnar << " width=" << +width);
+      EXPECT_EQ(stored_id, convert(stored_id, width, columnar));
+      EXPECT_EQ(transient_id, convert(transient_id, width, columnar));
+      EXPECT_EQ(NULL_INT, convert(NULL_INT, width, columnar));
+      EXPECT_EQ(NULL_INT, convert(StringDictionary::INVALID_STR_ID, width, columnar));
+      if (width == 8) {
+        EXPECT_EQ(transient_id,
+                  convert(static_cast<uint32_t>(transient_id), width, columnar));
+        EXPECT_EQ(NULL_INT, convert(static_cast<uint32_t>(NULL_INT), width, columnar));
+      }
+    }
+  }
+}
+
+TEST_F(DirectDict32, RejectsIdsOutsideQueryDictionary) {
+  for (bool columnar : {false, true}) {
+    for (int8_t width : {4, 8}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "columnar=" << columnar << " width=" << +width);
+      EXPECT_THROW(convert(stored_id + 1, width, columnar), std::runtime_error);
+      EXPECT_THROW(convert(transient_id - 1, width, columnar), std::runtime_error);
+      if (width == 8) {
+        EXPECT_THROW(convert(static_cast<uint32_t>(transient_id - 1), width, columnar),
+                     std::runtime_error);
+        EXPECT_THROW(convert((int64_t{1} << 32) + stored_id, width, columnar),
+                     std::runtime_error);
+        EXPECT_THROW(convert(int64_t{INT32_MIN} - 1, width, columnar),
+                     std::runtime_error);
+      }
+    }
+  }
+}
+
+TEST_F(DirectDict32, ParallelConversionReportsWorkerError) {
+  for (bool columnar : {false, true}) {
+    auto rows = makeRows(stored_id + 1, 8, columnar, 1024);
+    EXPECT_THROW(ColumnarResultsTester(owner, *rows, 1, {type}, true),
+                 std::runtime_error);
+  }
+}
+
 TEST(Construct, Empty) {
   std::vector<TargetInfo> target_infos;
   std::vector<SQLTypeInfo> sql_type_infos;
