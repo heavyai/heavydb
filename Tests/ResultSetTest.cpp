@@ -3056,7 +3056,7 @@ TEST(MoreReduce, OffsetRewrite) {
 
   target_infos.push_back(TargetInfo{false, kMIN, bigint_ti, null_ti, true, false});
   target_infos.push_back(TargetInfo{true, kSAMPLE, real_str_ti, null_ti, true, false});
-  auto query_mem_desc = perfect_hash_one_col_desc(target_infos, 8, 7, 9);
+  auto query_mem_desc = perfect_hash_one_col_desc(target_infos, 8, 7, 10);
   query_mem_desc.setHasKeylessHash(false);
   const auto row_set_mem_owner = std::make_shared<RowSetMemoryOwner>(
       Executor::getArenaBlockSize(), Executor::UNITARY_EXECUTOR_ID);
@@ -3079,6 +3079,8 @@ TEST(MoreReduce, OffsetRewrite) {
     buff1[0 * 4 + 2] = -1;
     buff1[1 * 4 + 2] = 0;
     buff1[2 * 4 + 2] = 1;
+    buff1[3 * 4] = buff1[3 * 4 + 1] = 10;
+    buff1[3 * 4 + 2] = buff1[3 * 4 + 3] = 0;
     buff1[0 * 4 + 3] = 0;
     buff1[1 * 4 + 3] = 0;
     buff1[2 * 4 + 3] = 0;
@@ -3094,6 +3096,8 @@ TEST(MoreReduce, OffsetRewrite) {
     buff2[0 * 4 + 2] = -1;
     buff2[1 * 4 + 2] = 2;
     buff2[2 * 4 + 2] = 1;
+    buff2[3 * 4] = buff2[3 * 4 + 1] = 10;
+    buff2[3 * 4 + 2] = buff2[3 * 4 + 3] = 0;
     buff2[0 * 4 + 3] = 0;
     buff2[1 * 4 + 3] = 0;
     buff2[2 * 4 + 3] = 0;
@@ -3127,6 +3131,12 @@ TEST(MoreReduce, OffsetRewrite) {
     CHECK_EQ(size_t(2), row.size());
     ASSERT_EQ(9, v<int64_t>(row[0]));
     ASSERT_EQ("bar", boost::get<std::string>(v<NullableString>(row[1])));
+  }
+  {
+    const auto row = rs1->getNextRow(false, false);
+    ASSERT_EQ(size_t(2), row.size());
+    EXPECT_EQ(10, v<int64_t>(row[0]));
+    EXPECT_EQ("foo", boost::get<std::string>(v<NullableString>(row[1])));
   }
   {
     const auto row = rs1->getNextRow(false, false);
