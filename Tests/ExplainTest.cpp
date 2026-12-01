@@ -205,6 +205,31 @@ TEST_F(JoinNormalizationTest, AggregateOverFilteredDerivedTables) {
   }
 }
 
+TEST_F(JoinNormalizationTest, SharedDictionaryGrowthPreservesMembershipAndNulls) {
+  sql("CREATE TABLE norm_owner (s TEXT ENCODING DICT(32));");
+  ScopeGuard drop_owner = [&] { sql("DROP TABLE norm_owner;"); };
+  sql("CREATE TABLE norm_probe (s TEXT, "
+      "SHARED DICTIONARY (s) REFERENCES norm_owner(s));");
+  ScopeGuard drop_probe = [&] { sql("DROP TABLE norm_probe;"); };
+  sql("INSERT INTO norm_probe VALUES ('a'),('other'),(NULL);");
+  sql("INSERT INTO norm_owner VALUES ('only-in-owner');");
+  for (const int phase : {0, 1}) {
+    if (phase) {
+      sql("INSERT INTO norm_owner VALUES ('new-owner-value'),('new-match');");
+      sql("INSERT INTO norm_probe VALUES ('new-match');");
+    }
+    for (const bool rewrites : {false, true}) {
+      setRewrites(rewrites);
+      const std::string groups = " FROM (SELECT s FROM norm_probe GROUP BY s) p WHERE ";
+      const std::string pred = "s IN ('a','b','c','new-match')";
+      sqlAndCompareResult("SELECT COUNT(*)" + groups + pred, {{i(1 + phase)}});
+      sqlAndCompareResult("SELECT COUNT(*)" + groups + "NOT (" + pred + ")", {{i(1)}});
+      sqlAndCompareResult("SELECT COUNT(*)" + groups + "(" + pred + ") IS NULL",
+                          {{i(1)}});
+    }
+  }
+}
+
 TEST_F(JoinNormalizationTest, MultipleExistsSubqueries) {
   for (const bool rewrites : {false, true}) {
     SCOPED_TRACE(rewrites);
@@ -335,6 +360,67 @@ TEST_F(JoinNormalizationTest, DetachedColumnCannotBindToASiblingBranch) {
   EXPECT_EQ(detached.get(), column->getSourceNode());
 }
 
+TEST_F(JoinNormalizationTest, ForeignKeyRemovalRebindsTheNextJoinOrKeepsBothUnionInputs) {
+  sql("CREATE TABLE norm_parent (id INT NOT NULL, v INT, PRIMARY KEY (id));");
+  ScopeGuard drop_parent = [&] { sql("DROP TABLE norm_parent;"); };
+  sql("CREATE TABLE norm_child (id INT, fk INT NOT NULL, "
+      "FOREIGN KEY (fk) REFERENCES norm_parent(id));");
+  ScopeGuard drop_child = [&] { sql("DROP TABLE norm_child;"); };
+  ScopeGuard restore = [old = g_trust_unenforced_table_constraints] {
+    g_trust_unenforced_table_constraints = old;
+  };
+  g_trust_unenforced_table_constraints = true;
+  auto& cat = getCatalog();
+  auto scan = [&](const char* name, std::vector<std::string> fields) {
+    return std::make_shared<RelScan>(cat.getMetadataForTable(name, false), fields, cat);
+  };
+  auto eq = [](auto left,
+               unsigned li,
+               auto right,
+               unsigned ri) -> std::unique_ptr<const RexScalar> {
+    std::vector<std::unique_ptr<const RexScalar>> xs;
+    xs.emplace_back(std::make_unique<RexInput>(left.get(), li));
+    xs.emplace_back(std::make_unique<RexInput>(right.get(), ri));
+    return std::make_unique<RexOperator>(kEQ, xs, SQLTypeInfo(kBOOLEAN, true));
+  };
+  for (const bool shared_union : {false, true}) {
+    auto child = scan("norm_child", {"id", "fk"});
+    auto parent = scan("norm_parent", {"id", "v"});
+    auto payload = scan("join_norm_dim", {"id", "z"});
+    auto pred = eq(child, 1, parent, 0);
+    auto fk = std::make_shared<RelJoin>(child, parent, pred, JoinType::INNER);
+    std::shared_ptr<RelAlgNode> consumer;
+    if (shared_union) {
+      consumer = std::make_shared<RelLogicalUnion>(RelAlgInputs{fk, fk}, true);
+    } else {
+      auto key = eq(fk, 0, payload, 0);
+      consumer = std::make_shared<RelJoin>(fk, payload, key, JoinType::INNER);
+    }
+    std::vector<std::unique_ptr<const RexScalar>> xs;
+    xs.emplace_back(std::make_unique<RexInput>(consumer.get(), shared_union ? 0 : 5));
+    auto root = std::make_shared<RelProject>(xs, std::vector<std::string>{"v"}, consumer);
+    std::vector<std::shared_ptr<RelAlgNode>> nodes{
+        child, parent, payload, fk, consumer, root};
+    eliminate_lossless_fk_joins(nodes);
+    if (shared_union) {
+      EXPECT_EQ(fk.get(), consumer->getInput(0));
+      EXPECT_EQ(fk.get(), consumer->getInput(1));
+    } else {
+      EXPECT_EQ(child.get(), consumer->getInput(0));
+      const auto* cond = dynamic_cast<const RexOperator*>(
+          static_cast<const RelJoin*>(consumer.get())->getCondition());
+      ASSERT_NE(nullptr, cond);
+      const auto* ref = dynamic_cast<const RexInput*>(cond->getOperand(0));
+      ASSERT_NE(nullptr, ref);
+      EXPECT_EQ(child.get(), ref->getSourceNode());
+      const auto* result = dynamic_cast<const RexInput*>(root->getProjectAt(0));
+      ASSERT_NE(nullptr, result);
+      EXPECT_EQ(consumer.get(), result->getSourceNode());
+      EXPECT_EQ(3u, result->getIndex());
+    }
+  }
+}
+
 TEST_F(JoinNormalizationTest, EmptyProjectionKeepsOnlyRightCardinalityInput) {
   auto& catalog = getCatalog();
   const std::vector<std::string> fields{"id", "z"};
@@ -418,6 +504,22 @@ TEST_F(JoinNormalizationTest, HiddenMembershipColumnsDoNotShiftTheNextJoin) {
     std::unique_ptr<const RexScalar> cross =
         std::make_unique<RexLiteral>(true, kBOOLEAN, kBOOLEAN, 0, 0, 0, 0);
     auto join = std::make_shared<RelJoin>(exists, payload, cross, JoinType::INNER);
+    {
+      std::vector<std::shared_ptr<const RelJoin>> originals{join, exists};
+      RelLeftDeepInnerJoin fused(nullptr, {probe, membership, payload}, originals, true);
+      // Ordinal 2 in the visible result is payload[0], not membership[0].
+      RexInput projected(join.get(), 2);
+      rebind_inputs_from_left_deep_join(&projected, &fused);
+      EXPECT_EQ(payload.get(), projected.getSourceNode());
+      EXPECT_EQ(0u, projected.getIndex());
+      rebind_inputs_from_left_deep_join(fused.getInnerCondition(), &fused);
+      const auto* eq = dynamic_cast<const RexOperator*>(fused.getInnerCondition());
+      ASSERT_TRUE(eq && eq->getOperator() == kEQ);
+      const auto* rhs = dynamic_cast<const RexInput*>(eq->getOperand(1));
+      ASSERT_NE(nullptr, rhs);
+      EXPECT_EQ(membership.get(), rhs->getSourceNode());
+      EXPECT_EQ(0u, rhs->getIndex());
+    }
     std::vector<std::unique_ptr<const RexScalar>> outputs;
     outputs.emplace_back(std::make_unique<RexInput>(join.get(), 1));
     outputs.emplace_back(std::make_unique<RexInput>(join.get(), 3));

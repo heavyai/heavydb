@@ -59,12 +59,20 @@ bool is_dictionary_encoded_row_null(const int64_t value,
   return value >= 0 && static_cast<size_t>(value) >= source_storage_entry_count;
 }
 
+using OutputShapes = std::unordered_map<const RelAlgNode*, RANodeOutput>;
+
+const RANodeOutput& output_shape(const RelAlgNode* node, OutputShapes& shapes) {
+  auto [it, inserted] = shapes.try_emplace(node);
+  if (inserted) {
+    it->second = get_node_output(node);
+  }
+  return it->second;
+}
+
 RexInput resolve_output_reference_for_translation(const RelAlgNode* node,
-                                                  const unsigned index) {
-  CHECK(node);
-  auto output = get_node_output(node);
-  CHECK_LT(static_cast<size_t>(index), output.size());
-  auto ref = output[index];
+                                                  const unsigned index,
+                                                  OutputShapes& shapes) {
+  auto ref = output_shape(node, shapes).at(index);
 
   while (true) {
     const auto source = ref.getSourceNode();
@@ -98,30 +106,22 @@ RexInput resolve_output_reference_for_translation(const RelAlgNode* node,
     }
 
     if (const auto filter = dynamic_cast<const RelFilter*>(source)) {
-      output = get_node_output(filter->getInput(0));
-      CHECK_LT(static_cast<size_t>(ref_index), output.size());
-      ref = output[ref_index];
+      ref = output_shape(filter->getInput(0), shapes).at(ref_index);
       continue;
     }
 
     if (const auto sort = dynamic_cast<const RelSort*>(source)) {
-      output = get_node_output(sort->getInput(0));
-      CHECK_LT(static_cast<size_t>(ref_index), output.size());
-      ref = output[ref_index];
+      ref = output_shape(sort->getInput(0), shapes).at(ref_index);
       continue;
     }
 
     if (dynamic_cast<const RelLeftDeepInnerJoin*>(source)) {
-      output = get_node_output(source);
-      CHECK_LT(static_cast<size_t>(ref_index), output.size());
-      ref = output[ref_index];
+      ref = output_shape(source, shapes).at(ref_index);
       continue;
     }
 
     if (dynamic_cast<const RelJoin*>(source)) {
-      output = get_node_output(source);
-      CHECK_LT(static_cast<size_t>(ref_index), output.size());
-      ref = output[ref_index];
+      ref = output_shape(source, shapes).at(ref_index);
       continue;
     }
 
@@ -133,8 +133,9 @@ std::optional<RexInput> find_direct_input_reference_for_translation(
     const RexInput* rex_input,
     const std::unordered_map<const RelAlgNode*, int>& input_to_nest_level) {
   CHECK(rex_input);
+  OutputShapes shapes;
   const auto resolved_used_input = resolve_output_reference_for_translation(
-      rex_input->getSourceNode(), rex_input->getIndex());
+      rex_input->getSourceNode(), rex_input->getIndex(), shapes);
 
   std::optional<RexInput> matched_ref;
   for (const auto& input_nest_level : input_to_nest_level) {
@@ -142,7 +143,7 @@ std::optional<RexInput> find_direct_input_reference_for_translation(
     CHECK(input);
     for (size_t output_idx = 0; output_idx < input->size(); ++output_idx) {
       const auto input_ref = resolve_output_reference_for_translation(
-          input, static_cast<unsigned>(output_idx));
+          input, static_cast<unsigned>(output_idx), shapes);
       if (input_ref.getSourceNode() != resolved_used_input.getSourceNode() ||
           input_ref.getIndex() != resolved_used_input.getIndex()) {
         continue;
@@ -622,11 +623,14 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateInput(
   if (it_rte_idx == input_to_nest_level_.end()) {
     const auto direct_ref =
         find_direct_input_reference_for_translation(rex_input, input_to_nest_level_);
-    if (direct_ref) {
-      source = direct_ref->getSourceNode();
-      input_idx = direct_ref->getIndex();
-      it_rte_idx = input_to_nest_level_.find(source);
+    if (!direct_ref) {
+      throw std::runtime_error("Cannot identify a unique join input for column " +
+                               std::to_string(input_idx) + " from plan node " +
+                               std::to_string(source->getId()));
     }
+    source = direct_ref->getSourceNode();
+    input_idx = direct_ref->getIndex();
+    it_rte_idx = input_to_nest_level_.find(source);
   }
   CHECK(it_rte_idx != input_to_nest_level_.end())
       << "Not found in input_to_nest_level_, source="

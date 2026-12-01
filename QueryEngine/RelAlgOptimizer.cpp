@@ -1930,7 +1930,10 @@ bool can_redirect_fk_users(
       return nullptr;
     }
     void* visitOperator(const RexOperator* op) const override {
-      if (input_ && dynamic_cast<const RexWindowFunctionOperator*>(op)) {
+      const auto window = dynamic_cast<const RexWindowFunctionOperator*>(op);
+      if (input_ && window &&
+          (window->getFrameStartBound().bound_expr ||
+           window->getFrameEndBound().bound_expr)) {
         valid = false;
         return nullptr;
       }

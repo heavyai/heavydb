@@ -2645,7 +2645,7 @@ class RexInputPtrCollector : public RexVisitor<RexInputPtrSet> {
 };
 
 void append_projected_join_input(
-    const RelAlgNode* join_node,
+    const RANodeOutput& output,
     const unsigned old_idx,
     std::unordered_map<unsigned, unsigned>& old_to_new_index_map,
     std::vector<std::unique_ptr<const RexScalar>>& scalar_exprs,
@@ -2653,9 +2653,9 @@ void append_projected_join_input(
   if (old_to_new_index_map.count(old_idx)) {
     return;
   }
-  CHECK_LT(static_cast<size_t>(old_idx), join_node->size());
+  CHECK_LT(static_cast<size_t>(old_idx), output.size());
   old_to_new_index_map.emplace(old_idx, static_cast<unsigned>(scalar_exprs.size()));
-  const auto ref = get_node_output(join_node).at(old_idx);
+  const auto& ref = output[old_idx];
   scalar_exprs.emplace_back(
       std::make_unique<RexInput>(ref.getSourceNode(), ref.getIndex()));
   fields.emplace_back("");
@@ -2667,9 +2667,10 @@ void append_aggregate_join_inputs(
     std::unordered_map<unsigned, unsigned>& old_to_new_index_map,
     std::vector<std::unique_ptr<const RexScalar>>& scalar_exprs,
     std::vector<std::string>& fields) {
+  const auto output = get_node_output(join);
   if (!g_enable_experimental_query_rewrites) {
     // Aggregate operands are positions in the join's visible output.
-    for (const auto& ref : get_node_output(join)) {
+    for (const auto& ref : output) {
       scalar_exprs.emplace_back(std::make_unique<RexInput>(ref));
       fields.emplace_back("");
     }
@@ -2677,12 +2678,12 @@ void append_aggregate_join_inputs(
   }
   for (size_t i = 0; i < aggregate->getGroupByCount(); ++i) {
     append_projected_join_input(
-        join, static_cast<unsigned>(i), old_to_new_index_map, scalar_exprs, fields);
+        output, static_cast<unsigned>(i), old_to_new_index_map, scalar_exprs, fields);
   }
   for (const auto& agg_expr : aggregate->getAggExprs()) {
     for (size_t operand_idx = 0; operand_idx < agg_expr->size(); ++operand_idx) {
       append_projected_join_input(
-          join,
+          output,
           static_cast<unsigned>(agg_expr->getOperand(operand_idx)),
           old_to_new_index_map,
           scalar_exprs,
@@ -2847,8 +2848,11 @@ void handle_agg_over_join(
         append_aggregate_join_inputs(
             agg_node.get(), join_node.get(), old_to_new_index_map, scalar_exprs, fields);
         if (scalar_exprs.empty() && join_node->size() > 0) {
-          append_projected_join_input(
-              join_node.get(), 0, old_to_new_index_map, scalar_exprs, fields);
+          append_projected_join_input(get_node_output(join_node.get()),
+                                      0,
+                                      old_to_new_index_map,
+                                      scalar_exprs,
+                                      fields);
         }
         if (!scalar_exprs.empty()) {
           replace_nodes = true;
