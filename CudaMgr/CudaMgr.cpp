@@ -543,6 +543,7 @@ std::optional<int8_t*> CudaMgr::registerMappedHostMemory(const int8_t* host_ptr,
                 << " device=" << device_num << " error=" << error_message(status);
         return std::nullopt;
       }
+      it->second.registering_context = device_contexts_[device_num];
     }
     ++it->second.ref_count;
   }
@@ -576,6 +577,23 @@ void CudaMgr::unregisterMappedHostMemory(const int8_t* host_ptr, const size_t nu
   --it->second.ref_count;
   if (it->second.ref_count != 0) {
     return;
+  }
+  // A portable registration can be released by a thread with no current
+  // context. Use its live owner and leave the caller's context stack intact.
+  const auto push_status = cuCtxPushCurrent(it->second.registering_context);
+  ScopeGuard restore_context = [push_status] {
+    if (push_status == CUDA_SUCCESS) {
+      CUcontext popped{};
+      const auto status = cuCtxPopCurrent(&popped);
+      if (status != CUDA_SUCCESS && status != CUDA_ERROR_DEINITIALIZED) {
+        LOG(ERROR) << "Failed to restore CUDA context after unmapping host memory: "
+                   << error_message(status);
+      }
+    }
+  };
+  if (push_status != CUDA_SUCCESS && push_status != CUDA_ERROR_DEINITIALIZED) {
+    LOG(WARNING) << "Failed to select registration context; trying current context: "
+                 << error_message(push_status);
   }
   const auto status = cuMemHostUnregister(const_cast<int8_t*>(host_ptr));
   if (status != CUDA_SUCCESS && status != CUDA_ERROR_DEINITIALIZED) {

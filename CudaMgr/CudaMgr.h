@@ -381,6 +381,7 @@ class CudaMgr {
   };
   struct MappedHostMemoryEntry {
     size_t ref_count{0};
+    CUcontext registering_context{};
   };
   std::mutex mapped_host_memory_mutex_;
   std::map<MappedHostMemoryKey, MappedHostMemoryEntry> mapped_host_memory_;
