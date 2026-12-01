@@ -437,6 +437,12 @@ list(APPEND SANITY_TEST_PROGRAMS ExplainTest)
 
 add_executable(FileMgrTest FileMgrTest.cpp)
 target_link_libraries(FileMgrTest DataMgr ${EXECUTE_TEST_LIBS})
+if(nvcomp_cpu_INCLUDE_DIR AND nvcomp_cpu_LIBRARY)
+  target_compile_definitions(FileMgrTest PRIVATE HAVE_NVCOMP_GDEFLATE)
+endif()
+if(ENABLE_CUDA AND nvcomp_BITCOMP_FOUND)
+  target_compile_definitions(FileMgrTest PRIVATE HAVE_NVCOMP_BITCOMP)
+endif()
 add_test(FileMgrTest FileMgrTest ${TEST_ARGS})
 list(APPEND SANITY_TEST_PROGRAMS FileMgrTest)
 

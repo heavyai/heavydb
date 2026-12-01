@@ -36,6 +36,7 @@ on:
           - valgrind
           - disk-cache-tsan
           - minio
+          - nvcomp
 
 permissions:
   contents: read
@@ -107,6 +108,76 @@ jobs:
         uses: ./.github/actions/heavydb-build-and-pack
         with:
           mvn-log-name: gpu-release-mvn-build-log
+
+  nvcomp:
+    name: build and test (CUDA 12 nvCOMP)
+    needs: setup
+    if: ${{ needs.setup.outputs.jobs_filter == 'all' || needs.setup.outputs.jobs_filter == 'nvcomp' }}
+    runs-on: linux-amd64-gpu-t4-latest-1
+    permissions:
+      contents: read
+      packages: read
+    container:
+      image: ghcr.io/heavyai/heavydb/core-build-ubuntu22.04-static-cuda12.9.2-x86_64:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+      options: --gpus all
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.setup.outputs.sha }}
+          persist-credentials: false
+      - name: Prepare the pinned CUDA 12 nvCOMP SDK
+        run: |
+          sdk=$(mktemp -d)
+          cd "$sdk"
+          repo=https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64
+          for pkg in libnvcomp5-cuda-12 libnvcomp5-dev-cuda-12; do
+            curl -fsSLO --retry 3 "$repo/${pkg}_5.3.0.16-1_amd64.deb"
+          done
+          sha256sum --check <<'SUMS'
+          2585631918aa84ea122e0bbf6e256b39b272604e4e760181efcac072465876af  libnvcomp5-cuda-12_5.3.0.16-1_amd64.deb
+          e34a3fa4d177ac413f524e70657ab690b92cad6ced0e335e3638d304223ea414  libnvcomp5-dev-cuda-12_5.3.0.16-1_amd64.deb
+          SUMS
+          for pkg in ./*.deb; do dpkg-deb -x "$pkg" "$sdk"; done
+          lib="$sdk/usr/lib/x86_64-linux-gnu"
+          ln -s "$sdk/usr/include/libnvcomp5-dev-cuda-12" "$sdk/include"
+          ln -s "$lib/libnvcomp5-dev-cuda-12" "$sdk/lib"
+          test -f "$sdk/lib/libnvcomp.so"
+          test -f "$sdk/lib/libnvcomp_cpu.so"
+          echo "NVCOMP_SDK=$sdk" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$lib/libnvcomp5-cuda-12:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+      - name: Build the storage tests with nvCOMP
+        run: |
+          source scripts/ci/configs/gpu-release.sh
+          export CMAKE_FLAGS="$CMAKE_FLAGS -Dnvcomp_ROOT=$NVCOMP_SDK -DENABLE_ONLY_ONE_ARCH=ON"
+          MAKE_TARGETS="FileMgrTest PersistentStorageTest" scripts/ci/build.sh
+          grep -Fx "nvcomp_LIBRARY:FILEPATH=$NVCOMP_SDK/lib/libnvcomp.so" build/CMakeCache.txt
+          grep -Fx "nvcomp_cpu_LIBRARY:FILEPATH=$NVCOMP_SDK/lib/libnvcomp_cpu.so" build/CMakeCache.txt
+      - name: Check host codecs and staged and mmap GPU reads
+        run: |
+          source /usr/local/mapd-deps/mapd-deps.sh
+          bin="$PWD/build/Tests"
+          cd "$(mktemp -d)"
+          "$bin/FileMgrTest" --gtest_filter='*native_storage_gdeflate_sidecar_checkpoint_reopens:*native_storage_bitcomp_codecs_checkpoint_reopen:DiskLayouts/*' --gtest_output=xml:files.xml
+          "$bin/PersistentStorageTest" --gtest_filter='BypassModes/*' --gtest_output=xml:gpu.xml
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          def completed(path):
+              cases = ET.parse(path).findall(".//testcase")
+              if not cases or any(c.get("result") != "completed" or
+                                  c.find("failure") is not None or
+                                  c.find("skipped") is not None for c in cases):
+                  raise SystemExit(f"{path}: expected executed, passing tests")
+              return {c.get("name") for c in cases}
+          files = completed("files.xml")
+          required = {"native_storage_gdeflate_sidecar_checkpoint_reopens",
+                      "native_storage_bitcomp_codecs_checkpoint_reopen"}
+          if required - files:
+              raise SystemExit(f"Missing compiled nvCOMP test(s): {required - files}")
+          completed("gpu.xml")
+          PY
 
   arrow-ipc:
     name: test (arrow-ipc)
@@ -550,6 +621,7 @@ jobs:
     name: report-status
     needs:
       - setup
+      - nvcomp
       - build-gpu-release
       - arrow-ipc
       - ctas

@@ -736,11 +736,19 @@ find_package(Snappy REQUIRED)
 find_library(lz4_LIBRARY lz4 REQUIRED)
 find_library(bz2_LIBRARY bz2 REQUIRED)
 
+set(nvcomp_ROOT "" CACHE PATH "Optional nvCOMP SDK prefix")
+if(nvcomp_ROOT)
+  set(nvcomp_include_hint "${nvcomp_ROOT}/include")
+  set(nvcomp_library_hints "${nvcomp_ROOT}/lib" "${nvcomp_ROOT}/lib64"
+                           "${nvcomp_ROOT}/lib/${CMAKE_LIBRARY_ARCHITECTURE}")
+endif()
 find_path(nvcomp_cpu_INCLUDE_DIR
           nvcomp/native/gdeflate_cpu.h
+          HINTS ${nvcomp_include_hint}
           PATHS /usr/include/nvcomp_13)
 find_library(nvcomp_cpu_LIBRARY
              nvcomp_cpu
+             HINTS ${nvcomp_library_hints}
              PATHS /usr/lib/x86_64-linux-gnu/nvcomp/13)
 if(nvcomp_cpu_INCLUDE_DIR AND nvcomp_cpu_LIBRARY)
   message(STATUS "Found nvCOMP CPU codecs: ${nvcomp_cpu_LIBRARY}")
@@ -751,8 +759,10 @@ else()
 endif()
 
 if(ENABLE_CUDA)
-  find_path(nvcomp_INCLUDE_DIR nvcomp/lz4.h PATHS /usr/include/nvcomp_13)
-  find_library(nvcomp_LIBRARY nvcomp PATHS /usr/lib/x86_64-linux-gnu/nvcomp/13)
+  find_path(nvcomp_INCLUDE_DIR nvcomp/lz4.h HINTS ${nvcomp_include_hint}
+            PATHS /usr/include/nvcomp_13)
+  find_library(nvcomp_LIBRARY nvcomp HINTS ${nvcomp_library_hints}
+               PATHS /usr/lib/x86_64-linux-gnu/nvcomp/13)
   set(nvcomp_BITCOMP_FOUND FALSE)
   if(nvcomp_INCLUDE_DIR AND nvcomp_LIBRARY)
     message(STATUS "Found nvCOMP: ${nvcomp_LIBRARY}")
