@@ -4544,8 +4544,10 @@ void RelAlgDagBuilder::optimizeDag(RelAlgDag& rel_alg_dag) {
     eliminate_redundant_projection(nodes);
     flatten_left_deep_join_simple_project_inputs(nodes, query_hints);
   }
-  materialize_nested_join_inputs(nodes);
-  rebind_dangling_rex_inputs_to_reachable_nodes(nodes);
+  if (g_enable_experimental_query_rewrites) {
+    materialize_nested_join_inputs(nodes);
+    rebind_dangling_rex_inputs_to_reachable_nodes(nodes);
+  }
   prune_dead_query_hints(nodes, subqueries, query_hints);
 
   setBuildState(rel_alg_dag, RelAlgDag::BuildState::kBuiltOptimized);

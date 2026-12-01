@@ -235,6 +235,11 @@ std::unordered_set<const RelAlgNode*> rebind_rex_input_sources_before_cleanup(
   std::unordered_set<const RelAlgNode*> structurally_reachable_nodes;
   collect_structural_reachable_nodes(
       root, structurally_reachable_nodes, rex_input_sources);
+  if (std::all_of(rex_input_sources.begin(), rex_input_sources.end(), [&](auto source) {
+        return structurally_reachable_nodes.count(source);
+      })) {
+    return rex_input_sources;
+  }
 
   std::unordered_set<const RelAlgNode*> nodes_owned_by_dag;
   for (const auto& node : nodes) {

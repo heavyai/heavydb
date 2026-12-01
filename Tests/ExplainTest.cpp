@@ -210,6 +210,45 @@ TEST_F(JoinNormalizationTest, AverageRetainsMixedWidthDerivedColumnOrdinals) {
   }
 }
 
+TEST_F(JoinNormalizationTest, CleanupHashesOnlyForDetachedColumnSources) {
+  struct CountingScan : RelScan {
+    using RelScan::RelScan;
+    mutable size_t hashes{0};
+    size_t toHashImpl(RelRexNodeHashCache&) const override {
+      ++hashes;
+      return 42;
+    }
+  };
+  auto& catalog = getCatalog();
+  for (const bool rewrites : {false, true}) {
+    setRewrites(rewrites);
+    for (const bool detached : {false, true}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "rewrites=" << rewrites << ", detached=" << detached);
+      const std::vector<std::string> fields{"v"};
+      auto scan = std::make_shared<CountingScan>(
+          catalog.getMetadataForTable("join_norm_dim", false), fields, catalog);
+      const auto make_source = [&] {
+        std::vector<std::unique_ptr<const RexScalar>> exprs;
+        exprs.emplace_back(
+            std::make_unique<RexLiteral>(true, kBOOLEAN, kBOOLEAN, 0, 0, 0, 0));
+        return std::make_shared<RelProject>(exprs, fields, scan);
+      };
+      auto live = make_source();
+      auto other = make_source();
+      auto ref = std::make_unique<RexInput>(detached ? other.get() : live.get(), 0);
+      const auto* column = ref.get();
+      std::unique_ptr<const RexScalar> predicate = std::move(ref);
+      auto root = std::make_shared<RelFilter>(predicate, live);
+      std::vector<std::shared_ptr<RelAlgNode>> nodes{scan, other, live, root};
+      other.reset();
+      eliminate_identical_copy(nodes);
+      EXPECT_EQ(detached, scan->hashes != 0);
+      EXPECT_EQ(live.get(), column->getSourceNode());
+    }
+  }
+}
+
 TEST_F(JoinNormalizationTest, UnusedColumnsPreserveCardinality) {
   for (const bool rewrites : {false, true}) {
     SCOPED_TRACE(rewrites);
