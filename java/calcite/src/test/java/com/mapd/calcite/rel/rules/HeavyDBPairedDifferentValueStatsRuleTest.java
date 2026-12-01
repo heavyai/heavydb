@@ -5,6 +5,7 @@
 
 package com.mapd.calcite.rel.rules;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
@@ -48,6 +49,23 @@ public class HeavyDBPairedDifferentValueStatsRuleTest {
     final LinkedHashMap<Integer, Integer> refs = new LinkedHashMap<>();
     HeavyDBPairedDifferentValueStatsRule.collectProjectedInputs(window, refs);
     org.junit.Assert.assertEquals(ImmutableBitSet.of(0, 1, 2), ImmutableBitSet.of(refs.keySet()));
+  }
+
+  @Test
+  public void preservesWindowOnSurvivingPairs() {
+    final RelNode ordinary = createPairedStatsPlan(true);
+    final RelOptRule rule = HeavyDBPairedDifferentValueStatsRule.INSTANCE;
+    assertTrue(RelOptUtil.toString(optimize(ordinary, rule)).contains("min_filtered_value"));
+
+    final RelNode survivors = ordinary.getInput(0).getInput(0);
+    final RelBuilder b = RelBuilder.proto().create(survivors.getCluster(), null);
+    b.push(survivors);
+    final RexNode window = b.max(b.field(2)).over().partitionBy(b.field(0))
+                                   .orderBy(b.field(1)).toRex();
+    b.project(b.call(SqlStdOperatorTable.PLUS, window, b.literal(1)));
+    b.aggregate(b.groupKey(0), b.countStar("row_count"));
+    final RelNode withWindow = b.build();
+    assertEquals(RelOptUtil.toString(withWindow), RelOptUtil.toString(optimize(withWindow, rule)));
   }
 
   @Test

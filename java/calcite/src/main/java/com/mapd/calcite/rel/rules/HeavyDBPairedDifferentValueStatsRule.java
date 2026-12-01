@@ -204,7 +204,7 @@ public class HeavyDBPairedDifferentValueStatsRule extends RelOptRule {
             aggregate.getAggCallList().isEmpty()) {
       return null;
     }
-    if (!isDeterministicRel(aggregate)) {
+    if (!isSafeStatsInput(aggregate)) {
       return null;
     }
 
@@ -3022,7 +3022,7 @@ public class HeavyDBPairedDifferentValueStatsRule extends RelOptRule {
     }
   }
 
-  private static boolean isDeterministicRel(RelNode rel) {
+  private static boolean isSafeStatsInput(RelNode rel) {
     final RelNode current = unwrap(rel);
     if (!RelOptUtil.getVariablesUsed(current).isEmpty()) {
       return false;
@@ -3033,16 +3033,20 @@ public class HeavyDBPairedDifferentValueStatsRule extends RelOptRule {
     if (current instanceof Filter) {
       final Filter filter = (Filter) current;
       return RexUtil.isDeterministic(filter.getCondition()) &&
-              isDeterministicRel(filter.getInput());
+              isSafeStatsInput(filter.getInput());
     }
     if (current instanceof Project) {
       final Project project = (Project) current;
+      // A window depends on the rows at this project, not just its operands.
+      if (project.containsOver()) {
+        return false;
+      }
       for (RexNode expression : project.getProjects()) {
         if (!RexUtil.isDeterministic(expression)) {
           return false;
         }
       }
-      return isDeterministicRel(project.getInput());
+      return isSafeStatsInput(project.getInput());
     }
     if (current instanceof Join) {
       final Join join = (Join) current;
@@ -3050,8 +3054,8 @@ public class HeavyDBPairedDifferentValueStatsRule extends RelOptRule {
               join.getSystemFieldList().isEmpty() &&
               join.getVariablesSet().isEmpty() &&
               RexUtil.isDeterministic(join.getCondition()) &&
-              isDeterministicRel(join.getLeft()) &&
-              isDeterministicRel(join.getRight());
+              isSafeStatsInput(join.getLeft()) &&
+              isSafeStatsInput(join.getRight());
     }
     if (current instanceof MultiJoin) {
       final MultiJoin multiJoin = (MultiJoin) current;
@@ -3067,7 +3071,7 @@ public class HeavyDBPairedDifferentValueStatsRule extends RelOptRule {
         }
       }
       for (RelNode input : multiJoin.getInputs()) {
-        if (!isDeterministicRel(input)) {
+        if (!isSafeStatsInput(input)) {
           return false;
         }
       }
@@ -3080,7 +3084,7 @@ public class HeavyDBPairedDifferentValueStatsRule extends RelOptRule {
           return false;
         }
       }
-      return isDeterministicRel(currentAggregate.getInput());
+      return isSafeStatsInput(currentAggregate.getInput());
     }
     return false;
   }
