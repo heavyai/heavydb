@@ -24,6 +24,14 @@
 #include "Shared/scope.h"
 #include "Shared/sqltypes.h"
 
+bool g_enable_temporary_resultset_peer_access{false};
+bool g_enable_temporary_resultset_payload_peer_access{false};
+extern bool g_enable_result_reduction_pipeline;
+extern bool g_enable_gpu_input_prefetch;
+extern bool g_enable_gpu_input_batched_prefetch;
+
+namespace {
+
 struct ResultSetDeviceColumnTransfer {
   const int8_t* buffer{nullptr};
   size_t num_bytes{0};
@@ -35,12 +43,6 @@ struct ResultSetDeviceColumnCacheOwner {
   std::shared_ptr<CudaStreamReadyEvent> ready_event;
 };
 
-bool g_enable_temporary_resultset_peer_access{false};
-bool g_enable_temporary_resultset_payload_peer_access{false};
-extern bool g_enable_result_reduction_pipeline;
-extern bool g_enable_gpu_input_prefetch;
-extern bool g_enable_gpu_input_batched_prefetch;
-
 ResultSetDeviceColumnTransfer transferResultSetDeviceColumnIfAvailable(
     Executor* executor,
     const ResultSetPtr& buffer,
@@ -48,8 +50,6 @@ ResultSetDeviceColumnTransfer transferResultSetDeviceColumnIfAvailable(
     const int device_id,
     DeviceAllocator* device_allocator,
     const int frag_id);
-
-namespace {
 
 size_t checked_size_add(const size_t lhs, const size_t rhs, const char* const context) {
   if (rhs > std::numeric_limits<size_t>::max() - lhs) {
@@ -180,6 +180,34 @@ uint64_t segmented_column_index_entries(const uint64_t row_count, const uint64_t
     return 1;
   }
   return (row_count >> shift) + ((row_count & ((uint64_t(1) << shift) - 1)) != 0);
+}
+
+void appendSegmentedColumnIndex(std::vector<uint64_t>& descriptor,
+                                const size_t total_rows) {
+  const auto fragment_count = descriptor.front();
+  const auto index_shift = segmented_column_index_shift(total_rows);
+  const auto index_count = segmented_column_index_entries(total_rows, index_shift);
+  descriptor[1] = index_shift;
+  descriptor[2] = index_count;
+  descriptor.reserve(checked_size_add(
+      descriptor.size(), static_cast<size_t>(index_count), "segmented column index"));
+
+  size_t indexed_fragment = 0;
+  for (uint64_t bucket = 0; bucket < index_count; ++bucket) {
+    const uint64_t bucket_start = index_shift >= 63 ? 0 : (bucket << index_shift);
+    while (indexed_fragment + 1 < fragment_count) {
+      const auto entry_offset = 3 + 3 * indexed_fragment;
+      const uint64_t start = descriptor[entry_offset + 1];
+      const uint64_t row_count = descriptor[entry_offset + 2];
+      if (bucket_start < checked_size_add(static_cast<size_t>(start),
+                                          static_cast<size_t>(row_count),
+                                          "segmented column fragment range")) {
+        break;
+      }
+      ++indexed_fragment;
+    }
+    descriptor.push_back(static_cast<uint64_t>(indexed_fragment));
+  }
 }
 
 std::string getMemoryLevelString(Data_Namespace::MemoryLevel memoryLevel) {
@@ -1433,30 +1461,7 @@ const int8_t* ColumnFetcher::getTableColumnFragmentsSegmented(
     if (!fragment_count) {
       return nullptr;
     }
-    const auto index_shift = segmented_column_index_shift(global_row_count);
-    const auto index_count =
-        segmented_column_index_entries(global_row_count, index_shift);
-    descriptor[1] = index_shift;
-    descriptor[2] = index_count;
-    descriptor.reserve(checked_size_add(descriptor.size(),
-                                        static_cast<size_t>(index_count),
-                                        "segmented table column index"));
-    size_t indexed_fragment = 0;
-    for (uint64_t bucket = 0; bucket < index_count; ++bucket) {
-      const uint64_t bucket_start = index_shift >= 63 ? 0 : (bucket << index_shift);
-      while (indexed_fragment + 1 < fragment_count) {
-        const auto entry_offset = 3 + 3 * indexed_fragment;
-        const uint64_t start = descriptor[entry_offset + 1];
-        const uint64_t row_count = descriptor[entry_offset + 2];
-        if (bucket_start < checked_size_add(static_cast<size_t>(start),
-                                            static_cast<size_t>(row_count),
-                                            "segmented table column fragment range")) {
-          break;
-        }
-        ++indexed_fragment;
-      }
-      descriptor.push_back(static_cast<uint64_t>(indexed_fragment));
-    }
+    appendSegmentedColumnIndex(descriptor, global_row_count);
   }
   const auto descriptor_bytes = checked_size_multiply(
       descriptor.size(), sizeof(uint64_t), "segmented table column descriptor bytes");
@@ -1476,6 +1481,8 @@ const int8_t* ColumnFetcher::getTableColumnFragmentsSegmented(
     return cache_it->second.descriptor;
   }
 }
+
+namespace {
 
 struct SegmentedResultSetColumnFragment {
   const int8_t* buffer{nullptr};
@@ -1512,31 +1519,11 @@ std::vector<uint64_t> makeSegmentedColumnDescriptor(
     return descriptor;
   }
 
-  const auto index_shift = segmented_column_index_shift(total_rows);
-  const auto index_count = segmented_column_index_entries(total_rows, index_shift);
-  descriptor[1] = index_shift;
-  descriptor[2] = index_count;
-  descriptor.reserve(checked_size_add(
-      descriptor.size(), static_cast<size_t>(index_count), "segmented column index"));
-
-  size_t indexed_fragment = 0;
-  for (uint64_t bucket = 0; bucket < index_count; ++bucket) {
-    const uint64_t bucket_start = index_shift >= 63 ? 0 : (bucket << index_shift);
-    while (indexed_fragment + 1 < fragment_count) {
-      const auto entry_offset = 3 + 3 * indexed_fragment;
-      const uint64_t start = descriptor[entry_offset + 1];
-      const uint64_t row_count = descriptor[entry_offset + 2];
-      if (bucket_start < checked_size_add(static_cast<size_t>(start),
-                                          static_cast<size_t>(row_count),
-                                          "segmented column fragment range")) {
-        break;
-      }
-      ++indexed_fragment;
-    }
-    descriptor.push_back(static_cast<uint64_t>(indexed_fragment));
-  }
+  appendSegmentedColumnIndex(descriptor, total_rows);
   return descriptor;
 }
+
+}  // namespace
 
 const int8_t* ColumnFetcher::getResultSetColumn(
     const InputColDescriptor* col_desc,
@@ -2440,6 +2427,8 @@ const int8_t* ColumnFetcher::transferColumnIfNeeded(
   return col_buffers[col_id];
 }
 
+namespace {
+
 std::pair<const int8_t*, size_t> transferResultSetColumnFragmentIfNeeded(
     const ResultSetPtr& buffer,
     const int col_id,
@@ -2685,6 +2674,8 @@ ResultSetDeviceColumnTransfer transferResultSetDeviceColumnIfAvailable(
   CHECK_EQ(total_bytes, byte_offset);
   return {dest_buffer, total_bytes, true};
 }
+
+}  // namespace
 
 void ColumnFetcher::addMergedChunkIter(const InputColDescriptor col_desc,
                                        const int device_id,
