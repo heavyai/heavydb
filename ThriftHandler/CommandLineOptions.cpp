@@ -868,6 +868,12 @@ void CommandLineOptions::fillOptions() {
                      po::value<int>(&system_parameters.master_port),
                      "Port number master node is listening on when running read-only HA");
   desc.add_options()(
+      "enable-fast-string-op-translation",
+      po::value<bool>(&g_enable_fast_string_op_translation)
+          ->default_value(false)
+          ->implicit_value(true),
+      "Use deduplicated string-operation translation and tight output ID ranges.");
+  desc.add_options()(
       "stringdict-parallelizm",
       po::value<bool>(&g_enable_stringdict_parallel)
           ->default_value(g_enable_stringdict_parallel)
