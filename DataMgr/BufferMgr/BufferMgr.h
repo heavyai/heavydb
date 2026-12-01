@@ -209,6 +209,14 @@ class BufferMgr : public AbstractBufferMgr {  // implements
  protected:
   virtual Buffer* createBuffer(BufferList::iterator seg_it, size_t page_size) = 0;
   AbstractBufferMgr* getParentMgr() const { return parent_mgr_; }
+  virtual void fetchFromParent(const ChunkKey& key, AbstractBuffer* dest, size_t size) {
+    parent_mgr_->fetchBuffer(key, dest, size);
+  }
+  virtual void fetchBatchFromParent(
+      const std::vector<Data_Namespace::BufferFetchRequest>& requests,
+      const std::vector<AbstractBuffer*>& destinations) {
+    parent_mgr_->fetchBuffers(requests, destinations);
+  }
 
   const size_t
       max_buffer_pool_size_;    /// max number of bytes allocated for the buffer pool

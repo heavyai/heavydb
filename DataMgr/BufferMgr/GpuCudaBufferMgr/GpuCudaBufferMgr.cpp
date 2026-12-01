@@ -6,10 +6,37 @@
 #include "DataMgr/BufferMgr/GpuCudaBufferMgr/GpuCudaBufferMgr.h"
 
 #include "CudaMgr/CudaMgr.h"
+#include "DataMgr/BufferMgr/CpuBufferMgr/CpuBufferMgr.h"
 #include "DataMgr/BufferMgr/GpuCudaBufferMgr/GpuCudaBuffer.h"
 #include "Logger/Logger.h"
 
+extern bool g_enable_gpu_input_cpu_buffer_bypass;
+
 namespace Buffer_Namespace {
+
+void GpuCudaBufferMgr::fetchFromParent(const ChunkKey& key,
+                                       AbstractBuffer* dest,
+                                       size_t size) {
+  if (g_enable_gpu_input_cpu_buffer_bypass) {
+    if (auto* cpu = dynamic_cast<CpuBufferMgr*>(getParentMgr())) {
+      cpu->fetchBufferBypassingCpuPool(key, dest, size);
+      return;
+    }
+  }
+  BufferMgr::fetchFromParent(key, dest, size);
+}
+
+void GpuCudaBufferMgr::fetchBatchFromParent(
+    const std::vector<Data_Namespace::BufferFetchRequest>& requests,
+    const std::vector<AbstractBuffer*>& destinations) {
+  if (g_enable_gpu_input_cpu_buffer_bypass) {
+    if (auto* cpu = dynamic_cast<CpuBufferMgr*>(getParentMgr())) {
+      cpu->fetchBuffersBypassingCpuPool(requests, destinations);
+      return;
+    }
+  }
+  BufferMgr::fetchBatchFromParent(requests, destinations);
+}
 
 GpuCudaBufferMgr::GpuCudaBufferMgr(const int device_id,
                                    const size_t max_buffer_pool_size,

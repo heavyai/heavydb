@@ -44,11 +44,12 @@ class CpuBufferMgr : public BufferMgr {
   inline MgrType getMgrType() override { return CPU_MGR; }
   inline std::string getStringMgrType() override { return ToString(CPU_MGR); }
 
-  void fetchBuffer(const ChunkKey& key,
-                   AbstractBuffer* dest_buffer,
-                   const size_t num_bytes = 0) override;
-  void fetchBuffers(const std::vector<Data_Namespace::BufferFetchRequest>& requests,
-                    const std::vector<AbstractBuffer*>& dest_buffers) override;
+  void fetchBufferBypassingCpuPool(const ChunkKey& key,
+                                   AbstractBuffer* dest_buffer,
+                                   const size_t num_bytes = 0);
+  void fetchBuffersBypassingCpuPool(
+      const std::vector<Data_Namespace::BufferFetchRequest>& requests,
+      const std::vector<AbstractBuffer*>& dest_buffers);
 
   // Used for testing.
   void setAllocator(std::unique_ptr<DramArena> allocator) {

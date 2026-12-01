@@ -812,7 +812,7 @@ AbstractBuffer* BufferMgr::getBuffer(const ChunkKey& key, const size_t num_bytes
               << buffer_size << ", num bytes to fetch: " << num_bytes
               << ", chunk key: " << key_to_string(key);
       try {
-        parent_mgr_->fetchBuffer(key, buffer, num_bytes);
+        fetchFromParent(key, buffer, num_bytes);
       } catch (...) {
         buffer->unPin();
         throw;
@@ -829,7 +829,7 @@ AbstractBuffer* BufferMgr::getBuffer(const ChunkKey& key, const size_t num_bytes
               << ": Fetching buffer from parent manager. Reason: cache miss. Num bytes "
                  "to fetch: "
               << num_bytes << ", chunk key: " << key_to_string(key);
-      parent_mgr_->fetchBuffer(
+      fetchFromParent(
           key, buffer, num_bytes);  // this should put buffer in a BufferSegment
     } catch (const foreign_storage::ForeignStorageException& error) {
       deleteBufferUnlocked(key);  // buffer failed to load, ensure it is cleaned up
@@ -914,7 +914,7 @@ std::vector<AbstractBuffer*> BufferMgr::getBuffers(
     }
 
     if (!fetch_requests.empty()) {
-      parent_mgr_->fetchBuffers(fetch_requests, fetch_dest_buffers);
+      fetchBatchFromParent(fetch_requests, fetch_dest_buffers);
     }
   } catch (...) {
     for (const auto& [key, request] : aggregated_requests) {
@@ -955,7 +955,7 @@ void BufferMgr::fetchBuffer(const ChunkKey& key,
               << ": Fetching buffer from parent manager. Reason: cache miss. Num bytes "
                  "to fetch: "
               << num_bytes << ", chunk key: " << key_to_string(key);
-      parent_mgr_->fetchBuffer(key, buffer, num_bytes);
+      fetchFromParent(key, buffer, num_bytes);
     } catch (const foreign_storage::ForeignStorageException& error) {
       deleteBufferUnlocked(key);  // buffer failed to load, ensure it is cleaned up
       LOG(WARNING) << "Could not fetch parent chunk " << key_to_string(key)
@@ -978,7 +978,7 @@ void BufferMgr::fetchBuffer(const ChunkKey& key,
                    "size. Buffer size: "
                 << buffer_size << ", num bytes to fetch: " << num_bytes
                 << ", chunk key: " << key_to_string(key);
-        parent_mgr_->fetchBuffer(key, buffer, num_bytes);
+        fetchFromParent(key, buffer, num_bytes);
       } catch (const foreign_storage::ForeignStorageException& error) {
         buffer->unPin();
         LOG(WARNING) << "Could not fetch parent chunk " << key_to_string(key)

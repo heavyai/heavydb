@@ -1777,12 +1777,11 @@ bool copy_compressed_file_buffers_to_gpu_with_nvcomp(
 
 }  // namespace
 
-void CpuBufferMgr::fetchBuffer(const ChunkKey& key,
-                               AbstractBuffer* dest_buffer,
-                               const size_t num_bytes) {
+void CpuBufferMgr::fetchBufferBypassingCpuPool(const ChunkKey& key,
+                                               AbstractBuffer* dest_buffer,
+                                               const size_t num_bytes) {
   auto parent_mgr = getParentMgr();
-  if (!g_enable_gpu_input_cpu_buffer_bypass || !cuda_mgr_ || !parent_mgr ||
-      !dest_buffer || dest_buffer->getType() != GPU_LEVEL ||
+  if (!cuda_mgr_ || !parent_mgr || !dest_buffer || dest_buffer->getType() != GPU_LEVEL ||
       g_gpu_input_cpu_buffer_bypass_staging_buffer_bytes == 0 || isBufferOnDevice(key)) {
     BufferMgr::fetchBuffer(key, dest_buffer, num_bytes);
     return;
@@ -1906,20 +1905,21 @@ void CpuBufferMgr::fetchBuffer(const ChunkKey& key,
   dest_buffer->syncEncoder(source_buffer);
 }
 
-void CpuBufferMgr::fetchBuffers(
+void CpuBufferMgr::fetchBuffersBypassingCpuPool(
     const std::vector<Data_Namespace::BufferFetchRequest>& requests,
     const std::vector<AbstractBuffer*>& dest_buffers) {
   CHECK_EQ(requests.size(), dest_buffers.size());
   const auto scalar_fetch = [&](const std::vector<size_t>& request_indices) {
     for (const auto request_idx : request_indices) {
-      fetchBuffer(requests[request_idx].key,
-                  dest_buffers[request_idx],
-                  requests[request_idx].num_bytes);
+      fetchBufferBypassingCpuPool(requests[request_idx].key,
+                                  dest_buffers[request_idx],
+                                  requests[request_idx].num_bytes);
     }
   };
   const auto fallback_to_scalar_fetch = [&] {
     for (size_t i = 0; i < requests.size(); ++i) {
-      fetchBuffer(requests[i].key, dest_buffers[i], requests[i].num_bytes);
+      fetchBufferBypassingCpuPool(
+          requests[i].key, dest_buffers[i], requests[i].num_bytes);
     }
   };
 
@@ -1928,7 +1928,7 @@ void CpuBufferMgr::fetchBuffers(
   }
 
   auto parent_mgr = getParentMgr();
-  if (!g_enable_gpu_input_cpu_buffer_bypass || !cuda_mgr_ || !parent_mgr ||
+  if (!cuda_mgr_ || !parent_mgr ||
       g_gpu_input_cpu_buffer_bypass_staging_buffer_bytes == 0) {
     fallback_to_scalar_fetch();
     return;
