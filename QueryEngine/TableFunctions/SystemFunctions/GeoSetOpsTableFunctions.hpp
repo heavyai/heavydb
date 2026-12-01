@@ -562,8 +562,10 @@ inline GEOSGeometry* geosLinearRingFromFlatCoords(const GeosApi& g,
     return nullptr;
   }
   for (unsigned int i = 0; i < n; ++i) {
-    g.coordseq_setx_r(ctx, seq, i, ring[2 * i]);
-    g.coordseq_sety_r(ctx, seq, i, ring[2 * i + 1]);
+    if (g.coordseq_setx_r(ctx, seq, i, ring[2 * i]) == 0 ||
+        g.coordseq_sety_r(ctx, seq, i, ring[2 * i + 1]) == 0) {
+      return nullptr;
+    }
   }
   return g.geom_createlinearring_r(ctx, seq);
 }
@@ -582,6 +584,13 @@ inline GEOSGeometry* geosPolygonFromRings(
   const auto nholes = static_cast<unsigned int>(rings.size() - 1);
   std::vector<GEOSGeometry*> holes(nholes, nullptr);
   for (unsigned int i = 0; i < nholes; ++i) {
+    if (rings[i + 1].size() < 8) {
+      g.geom_destroy_r(ctx, shell);
+      for (unsigned int j = 0; j < i; ++j) {
+        g.geom_destroy_r(ctx, holes[j]);
+      }
+      return nullptr;
+    }
     holes[i] = geosLinearRingFromFlatCoords(g, ctx, rings[i + 1]);
     if (!holes[i]) {
       g.geom_destroy_r(ctx, shell);
@@ -683,60 +692,75 @@ TEMPLATE_NOINLINE int32_t tf_geo_union__cpu_template(TableFunctionManager& mgr,
     return mgr.ERROR_MESSAGE(msg);
   };
 
-  std::vector<GEOSGeometry*> parts;
-  for (int64_t i = 0; i < geoms.size(); ++i) {
-    if (geoms.isNull(i)) {
-      continue;
+  // GEOS calls can throw geos::util::GEOSException across the C API; an
+  // escaping exception unwinds through the generated call_table_function stub
+  // (no unwind tables) and terminates the process. Everything GEOS-touching
+  // must stay inside this try block; the ctx teardown in catch frees any
+  // geometries owned by the context.
+  std::vector<std::vector<std::vector<double>>> out;
+  try {
+    std::vector<GEOSGeometry*> parts;
+    for (int64_t i = 0; i < geoms.size(); ++i) {
+      if (geoms.isNull(i)) {
+        continue;
+      }
+      std::vector<std::vector<std::vector<double>>> polys;
+      try {
+        polys = tf_geo_setops_detail::asPolygonList(geoms[i]);
+      } catch (const std::exception& e) {
+        for (auto* part : parts) {
+          g->geom_destroy_r(ctx, part);
+        }
+        return fail(std::string("tf_geo_union: toCoords failed: ") + e.what());
+      }
+      for (const auto& rings : polys) {
+        auto* geom = tf_geo_setops_detail::geosPolygonFromRings(*g, ctx, rings);
+        if (geom) {
+          parts.push_back(geom);
+        }
+      }
     }
-    std::vector<std::vector<std::vector<double>>> polys;
-    try {
-      polys = tf_geo_setops_detail::asPolygonList(geoms[i]);
-    } catch (const std::exception& e) {
+
+    // Empty/all-null input -> single NULL row.
+    if (parts.empty()) {
+      g->finish_r(ctx);
+      ctx = nullptr;
+      mgr.set_output_item_values_total_number(0, 0);
+      mgr.set_output_row_size(1);
+      unioned.setNull(0);
+      return 1;
+    }
+
+    auto* coll = g->geom_createcollection_r(
+        ctx,
+        GEOS_GEOMETRYCOLLECTION,
+        parts.data(),
+        static_cast<unsigned int>(parts.size()));
+    if (!coll) {
       for (auto* part : parts) {
         g->geom_destroy_r(ctx, part);
       }
-      return fail(std::string("tf_geo_union: toCoords failed: ") + e.what());
+      return fail("tf_geo_union: GEOSGeom_createCollection failed");
     }
-    for (const auto& rings : polys) {
-      auto* geom = tf_geo_setops_detail::geosPolygonFromRings(*g, ctx, rings);
-      if (geom) {
-        parts.push_back(geom);
-      }
+    // collection owns the parts on success
+    auto* u = g->unaryunion_r(ctx, coll);
+    g->geom_destroy_r(ctx, coll);
+    if (!u) {
+      return fail("tf_geo_union: GEOSUnaryUnion failed");
     }
-  }
 
-  // Empty/all-null input -> single NULL row.
-  if (parts.empty()) {
+    if (g->isempty_r(ctx, u) == 0) {
+      tf_geo_setops_detail::appendPolygonCoords(*g, ctx, u, out);
+    }
+    g->geom_destroy_r(ctx, u);
     g->finish_r(ctx);
-    mgr.set_output_item_values_total_number(0, 0);
-    mgr.set_output_row_size(1);
-    unioned.setNull(0);
-    return 1;
-  }
-
-  auto* coll = g->geom_createcollection_r(ctx,
-                                          GEOS_GEOMETRYCOLLECTION,
-                                          parts.data(),
-                                          static_cast<unsigned int>(parts.size()));
-  if (!coll) {
-    for (auto* part : parts) {
-      g->geom_destroy_r(ctx, part);
+    ctx = nullptr;
+  } catch (const std::exception& e) {
+    if (ctx) {
+      g->finish_r(ctx);
     }
-    return fail("tf_geo_union: GEOSGeom_createCollection failed");
+    return mgr.ERROR_MESSAGE(std::string("tf_geo_union: GEOS error: ") + e.what());
   }
-  // collection owns the parts on success
-  auto* u = g->unaryunion_r(ctx, coll);
-  g->geom_destroy_r(ctx, coll);
-  if (!u) {
-    return fail("tf_geo_union: GEOSUnaryUnion failed");
-  }
-
-  std::vector<std::vector<std::vector<double>>> out;
-  if (g->isempty_r(ctx, u) == 0) {
-    tf_geo_setops_detail::appendPolygonCoords(*g, ctx, u, out);
-  }
-  g->geom_destroy_r(ctx, u);
-  g->finish_r(ctx);
 
   if (out.empty()) {
     mgr.set_output_item_values_total_number(0, 0);
