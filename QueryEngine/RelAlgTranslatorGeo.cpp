@@ -807,6 +807,28 @@ std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoFunct
       ss << "POLYGON((" << xmin << " " << ymin << "," << xmax << " " << ymin << ","
          << xmax << " " << ymax << "," << xmin << " " << ymax << "," << xmin << " "
          << ymin << "))";
+      if (use_geo_expressions) {
+        // Expression context consumers (ST_Area, ST_Perimeter, ...) require a
+        // single GeoConstant — the physical array form violates their
+        // CHECK_EQ(geoargs.size(), 1).
+        const bool validate_with_geos_if_available = false;
+        auto geospatial_base = Geospatial::GeoTypesFactory::createGeoType(
+            ss.str(), validate_with_geos_if_available);
+        CHECK(geospatial_base);
+        SQLTypeInfo ti;
+        ti.set_type(get_ti_from_geo(geospatial_base.get()));
+        ti.set_subtype(kGEOMETRY);
+        ti.set_input_srid(arg_ti.get_input_srid());
+        ti.set_output_srid(arg_ti.get_output_srid());
+        if (ti.get_output_srid() == 4326 ||
+            arg_ti.get_compression() == kENCODING_GEOINT) {
+          ti.set_compression(kENCODING_GEOINT);
+          ti.set_comp_param(32);
+        }
+        ti.set_notnull(true);
+        arg_ti = ti;
+        return {makeExpr<Analyzer::GeoConstant>(std::move(geospatial_base), ti)};
+      }
       RexLiteral rex_literal{ss.str(), kTEXT, kNULLT, 0, 0, 0, 0};
       auto args = translateGeoLiteral(&rex_literal, arg_ti, false);
       CHECK(arg_ti.get_type() == kPOLYGON);
@@ -888,6 +910,22 @@ std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoFunct
       ss << std::setprecision(std::numeric_limits<double>::digits10 + 1) << std::fixed;
       ss << "LINESTRING(" << p1->first << " " << p1->second << "," << p2->first << " "
          << p2->second << ")";
+      if (use_geo_expressions) {
+        // Same GeoConstant requirement as ST_MakeEnvelope — expression
+        // context consumers CHECK_EQ(geoargs.size(), 1).
+        const bool validate_with_geos_if_available = false;
+        auto geospatial_base = Geospatial::GeoTypesFactory::createGeoType(
+            ss.str(), validate_with_geos_if_available);
+        CHECK(geospatial_base);
+        SQLTypeInfo ti;
+        ti.set_type(get_ti_from_geo(geospatial_base.get()));
+        ti.set_subtype(kGEOMETRY);
+        ti.set_input_srid(arg_ti.get_input_srid());
+        ti.set_output_srid(arg_ti.get_output_srid());
+        ti.set_notnull(true);
+        arg_ti = ti;
+        return {makeExpr<Analyzer::GeoConstant>(std::move(geospatial_base), ti)};
+      }
       RexLiteral rex_literal{ss.str(), kTEXT, kNULLT, 0, 0, 0, 0};
       auto args = translateGeoLiteral(&rex_literal, arg_ti, false);
       CHECK(arg_ti.get_type() == kLINESTRING);
