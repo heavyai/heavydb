@@ -691,6 +691,12 @@ void CommandLineOptions::fillOptions() {
                          ->implicit_value(true),
                      "Use legacy importer for delimited sources.");
 #ifdef ENABLE_IMPORT_PARQUET
+  desc.add_options()(
+      "enable-parquet-import-scheduling",
+      po::value<bool>(&g_enable_parquet_import_scheduling)
+          ->default_value(false)
+          ->implicit_value(true),
+      "Schedule explicit Parquet COPY threads across fragments and columns.");
   desc.add_options()("enable-legacy-parquet-import",
                      po::value<bool>(&g_enable_legacy_parquet_import)
                          ->default_value(g_enable_legacy_parquet_import)
