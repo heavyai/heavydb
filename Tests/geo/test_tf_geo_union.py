@@ -141,6 +141,45 @@ def main():
         "cursor(SELECT geom FROM u_n))) t(u);", a.db)
     probe("collect-all-null-one-null-row", r.strip() == "0", r[:40])
 
+    # --- tf_geo_makeline: aggregate trajectory builder ---
+    run_sql(a.heavysql, a.port, "DROP TABLE IF EXISTS m_t;", a.db)
+    run_sql(a.heavysql, a.port,
+            "CREATE TABLE m_t (pt GEOMETRY(POINT,4326), ord INTEGER);", a.db)
+    run_sql(a.heavysql, a.port,
+            "INSERT INTO m_t VALUES "
+            "('POINT(3 3)',3),('POINT(0 0)',1),('POINT(2 1)',2),(NULL,4);", a.db)
+
+    r = run_sql(a.heavysql, a.port,
+        "SELECT ST_AsText(u) FROM TABLE(tf_geo_makeline("
+        "cursor(SELECT pt FROM m_t))) t(u);", a.db)
+    probe("makeline-scan-order", r.startswith("LINESTRING"), r[:60])
+
+    r = run_sql(a.heavysql, a.port,
+        "SELECT ST_AsText(u) FROM TABLE(tf_geo_makeline_ordered("
+        "cursor(SELECT pt, ord FROM m_t))) t(u);", a.db)
+    probe("makeline-ordered-sorts",
+          r.startswith("LINESTRING (0 0, 2 1, 3 3"), r[:60])
+
+    r = run_sql(a.heavysql, a.port,
+        "SELECT ST_NumGeometries(u) FROM TABLE(tf_geo_makeline_ordered("
+        "cursor(SELECT pt, ord FROM m_t))) t(u);", a.db)
+    probe("makeline-single-line", r.strip() == "1", r[:40])
+
+    r = run_sql(a.heavysql, a.port,
+        "SELECT COUNT(u) FROM TABLE(tf_geo_makeline("
+        "cursor(SELECT pt FROM m_t WHERE ord=3))) t(u);", a.db)
+    probe("makeline-single-point-null", r.strip() == "0", r[:40])
+
+    r = run_sql(a.heavysql, a.port,
+        "SELECT ST_Length(u) FROM TABLE(tf_geo_makeline_ordered("
+        "cursor(SELECT pt, ord FROM m_t))) t(u);", a.db)
+    try:
+        import math
+        expect = math.sqrt(5) + math.sqrt(2)  # (0,0)->(2,1)->(3,3)
+        probe("makeline-length", abs(float(r) - expect) < 1e-9, r[:30])
+    except ValueError:
+        probe("makeline-length", False, r[:60])
+
     # liveness
     r = run_sql(a.heavysql, a.port, "SELECT 1;", a.db)
     probe("server-alive-after-tf", r.strip() == "1", r[:30])
