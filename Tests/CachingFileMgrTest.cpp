@@ -16,6 +16,7 @@
 
 #include "DataMgr/FileMgr/CachingFileMgr.h"
 #include "DataMgrTestHelpers.h"
+#include "Shared/scope.h"
 
 constexpr char test_path[] = "./CacheTest";
 namespace bf = boost::filesystem;
@@ -253,6 +254,45 @@ TEST_F(CachingFileMgrTest, InitializeFromPartiallyFreedDataFirstPage) {
   ASSERT_EQ(buffer->size(), (page_data_size_)*2);
   ASSERT_EQ(buffer->pageCount(), 0U);
   ASSERT_EQ(buffer->numMetadataPages(), 1U);
+}
+
+TEST_F(CachingFileMgrTest, InitializeDiscardsCompressedChunkWithInteriorHole) {
+  const auto saved = fn::configured_native_storage_compression();
+  ScopeGuard restore = [&] {
+    fn::g_enable_native_storage_compression = saved.enabled;
+    fn::g_native_storage_compression_codec = saved.codec;
+    fn::g_native_storage_compression_frame_size = saved.frame_size;
+  };
+  fn::g_enable_native_storage_compression = true;
+  fn::g_native_storage_compression_codec = "snappy";
+  fn::g_native_storage_compression_frame_size = 128;
+  {
+    auto cfm = initializeCFM(64);
+    auto* buf = cfm->getBuffer(key_);
+    ASSERT_TRUE(buf->isSnappyStorageCompressed());
+    const auto pages = buf->getMultiPage();
+    ASSERT_GE(pages.size(), size_t{3});
+    buf->freePage(pages[1].current().page);
+  }
+  fn::g_enable_native_storage_compression = false;
+  auto cfm = initializeCFM();
+  auto* buf = cfm->getBuffer(key_);
+  EXPECT_EQ(buf->size(), page_data_size_ * 64);
+  EXPECT_EQ(buf->pageCount(), size_t{0});
+}
+
+TEST_F(CachingFileMgrTest, InitializeDiscardsTrailingDataPages) {
+  {
+    auto cfm = initializeCFM(2);
+    auto* buffer = cfm->getBuffer(key_);
+    buffer->setSize(page_data_size_);
+    buffer->setDirty();
+    cfm->checkpoint(1, 1);
+  }
+  auto cfm = initializeCFM();
+  auto* buffer = cfm->getBuffer(key_);
+  EXPECT_EQ(buffer->size(), page_data_size_);
+  EXPECT_EQ(buffer->pageCount(), size_t{0});
 }
 
 TEST_F(CachingFileMgrTest, InitializeFromFreedMetadata) {

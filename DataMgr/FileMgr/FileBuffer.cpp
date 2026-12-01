@@ -2441,7 +2441,7 @@ bool FileBuffer::isMissingPages() const {
   const auto physical_size = isStorageCompressed() ? compressedSize_ : size();
   const auto expected_page_count =
       ceil_divide(physical_size, pageDataSize_, "Invalid FileBuffer page size");
-  if (expected_page_count > multiPages_.size()) {
+  if (expected_page_count != multiPages_.size()) {
     return true;
   }
   return std::any_of(multiPages_.begin(),
