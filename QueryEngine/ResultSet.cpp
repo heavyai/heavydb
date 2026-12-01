@@ -24,6 +24,7 @@
 #include "OutputBufferInitialization.h"
 #include "QueryEngine/QueryEngine.h"
 #include "RelAlgExecutionUnit.h"
+#include "ResultSetReductionHelpers.h"
 #include "RuntimeFunctions.h"
 #include "Shared/Intervals.h"
 #include "Shared/SqlTypesLayout.h"
@@ -1644,65 +1645,6 @@ bool compare_scalar_values(const T lhs, const T rhs, const SQLOps op) {
   }
 }
 
-std::optional<int64_t> checked_scale_decimal_value(const int64_t value,
-                                                   const unsigned scale) {
-  const auto unsigned_factor = exp_to_scale(scale);
-  if (unsigned_factor > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
-    return std::nullopt;
-  }
-  const auto factor = static_cast<int64_t>(unsigned_factor);
-  int64_t scaled_value{0};
-  if (__builtin_mul_overflow(value, factor, &scaled_value)) {
-    return std::nullopt;
-  }
-  return scaled_value;
-}
-
-std::optional<int64_t> literal_as_integral_value(const ResultSetEntryLiteral& literal,
-                                                 const SQLTypeInfo& target_type) {
-  if (literal.is_null || literal.type_info.is_fp() || target_type.is_fp()) {
-    return std::nullopt;
-  }
-  if (literal.type_info.is_decimal()) {
-    if (target_type.is_decimal()) {
-      return convert_decimal_value_to_scale(
-          literal.int_val, literal.type_info, target_type);
-    }
-    // Scale-zero decimal literals are exact integers. Calcite commonly uses this
-    // representation for integral constants in aggregate filters.
-    return literal.type_info.get_scale() == 0 ? std::optional<int64_t>(literal.int_val)
-                                              : std::nullopt;
-  }
-  if (target_type.is_decimal()) {
-    return checked_scale_decimal_value(literal.int_val, target_type.get_scale());
-  }
-  if (literal.type_info.get_type() == kBOOLEAN) {
-    return literal.bool_val ? 1 : 0;
-  }
-  return literal.int_val;
-}
-
-std::optional<double> literal_as_fp_value(const ResultSetEntryLiteral& literal,
-                                          const SQLTypeInfo& target_type) {
-  if (literal.is_null) {
-    return std::nullopt;
-  }
-  if (literal.type_info.is_fp()) {
-    return literal.double_val;
-  }
-  if (literal.type_info.is_decimal()) {
-    return literal.int_val /
-           static_cast<double>(exp_to_scale(literal.type_info.get_scale()));
-  }
-  if (literal.type_info.get_type() == kBOOLEAN) {
-    return literal.bool_val ? 1.0 : 0.0;
-  }
-  if (target_type.is_decimal()) {
-    return literal.int_val * static_cast<double>(exp_to_scale(target_type.get_scale()));
-  }
-  return static_cast<double>(literal.int_val);
-}
-
 const int8_t* get_entry_target_ptr(const ResultSetStorage& storage,
                                    const size_t entry_idx,
                                    const size_t target_idx) {
@@ -1756,46 +1698,33 @@ bool result_set_entry_matches(const ResultSet& result_set,
                               const size_t entry_idx,
                               const ResultSetEntryComparison& comparison) {
   const auto& targets = result_set.getTargetInfos();
-  if (comparison.target_idx >= targets.size()) {
-    return false;
-  }
   const auto& target_info = targets[comparison.target_idx];
-  if (target_info.agg_kind == kAVG || target_info.sql_type.is_varlen() ||
-      target_info.sql_type.is_array() || target_info.sql_type.is_geometry()) {
-    return false;
-  }
   const auto* target_ptr =
       get_entry_target_ptr(storage, entry_idx, comparison.target_idx);
-  const auto target_width = get_entry_target_width(storage, comparison.target_idx);
+  const auto target_width = get_rowwise_agg_payload_width(
+      target_info, get_entry_target_width(storage, comparison.target_idx));
   const auto& target_type = target_info.sql_type;
   const auto target_bits = read_int_from_buff(target_ptr, target_width);
   const auto target_null_bits =
-      null_val_bit_pattern(target_type, takes_float_argument(target_info));
+      null_val_bit_pattern(target_type, target_width == sizeof(float));
   if (!target_type.get_notnull() && target_bits == target_null_bits) {
     return false;
   }
 
   if (target_type.is_fp()) {
-    const auto literal = literal_as_fp_value(comparison.literal, target_type);
-    if (!literal) {
-      return false;
-    }
     double target_value{0.0};
-    if (target_type.get_type() == kFLOAT) {
+    if (target_width == sizeof(float)) {
       const auto float_bits = static_cast<int32_t>(target_bits);
       target_value = static_cast<double>(shared::reinterpret_bits<float>(float_bits));
     } else {
-      CHECK_EQ(target_type.get_type(), kDOUBLE);
+      CHECK_EQ(target_width, sizeof(double));
       target_value = shared::reinterpret_bits<double>(target_bits);
     }
-    return compare_scalar_values(target_value, *literal, comparison.op);
+    return compare_scalar_values(
+        target_value, comparison.literal.double_val, comparison.op);
   }
 
-  const auto literal = literal_as_integral_value(comparison.literal, target_type);
-  if (!literal) {
-    return false;
-  }
-  return compare_scalar_values(target_bits, *literal, comparison.op);
+  return compare_scalar_values(target_bits, comparison.literal.int_val, comparison.op);
 }
 
 bool result_set_entry_matches(const ResultSet& result_set,
@@ -1850,6 +1779,22 @@ ResultSetPtr ResultSet::compactBaselineHashForReduction(
   if (!can_compact_baseline_hash_for_reduction(*this) || !permutation_.empty() ||
       separate_varlen_storage_valid_) {
     return nullptr;
+  }
+  ResultSetEntryFilter prepared_filter;
+  if (has_entry_filter) {
+    for (const auto& comparison : *entry_filter) {
+      if (comparison.target_idx >= targets_.size()) {
+        return nullptr;
+      }
+      auto prepared = result_set_reduction::prepare_comparison(
+          comparison, targets_[comparison.target_idx]);
+      if (!prepared) {
+        // The relational filter must evaluate the entire conjunction.
+        return nullptr;
+      }
+      prepared_filter.push_back(*prepared);
+    }
+    entry_filter = &prepared_filter;
   }
   if (!device_columnar_cpu_storage_valid_.load(std::memory_order_acquire) &&
       !device_columnar_fragments_.empty()) {

@@ -12460,6 +12460,34 @@ TEST_F(Select, SubstringPrefixEqualityOnNotNullDictionaryColumn) {
   }
 }
 
+TEST_F(Select, PipelinedHavingOnFloatGroupKeyFiltersMatchingEntries) {
+  ResultReductionPipelineTestMode pipeline_mode;
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    c("SELECT f, COUNT(*) FROM test GROUP BY f HAVING f > 1.25;", dt);
+    c("SELECT f, SUM(x) FROM test GROUP BY f HAVING f > 1.25;", dt);
+    c("SELECT f FROM test GROUP BY f HAVING f > 1.25;", dt);
+    c("SELECT f, COUNT(*) FROM test GROUP BY f HAVING f < 1.15;", dt);
+    c("SELECT f, COUNT(*) FROM test GROUP BY f HAVING f > 1.15 AND f < 1.25;", dt);
+    c("SELECT COUNT(*), f FROM test GROUP BY f HAVING f > 1.25;", dt);
+  }
+}
+
+TEST_F(Select, PipelinedHavingOnUnsupportedEntryFilterTargetsKeepsRows) {
+  ResultReductionPipelineTestMode pipeline_mode;
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    c("SELECT f, AVG(x) FROM test GROUP BY f HAVING AVG(x) > 7.2;", dt);
+    c("SELECT f, AVG(x) FROM test GROUP BY f HAVING AVG(x) > 7.5;", dt);
+    c("SELECT f, MAX(m) FROM test GROUP BY f HAVING MAX(m) > '2014-12-13 22:23:16';", dt);
+    c("SELECT f, MAX(o) FROM test GROUP BY f HAVING MAX(o) > '1999-09-08' AND "
+      "MAX(o) < '1999-09-10' AND f > 1.25;",
+      dt);
+    c("SELECT f, MAX(n) FROM test GROUP BY f HAVING MAX(n) > '15:13:13' AND f > 1.25;",
+      dt);
+  }
+}
+
 TEST_F(Select, SegmentedTemporaryColumnsRespectFetchPlan) {
   SKIP_WITH_TEMP_TABLES();
   const std::string table_name{"segmented_column_fetch_plan_test"};
