@@ -1733,13 +1733,13 @@ FileBuffer* FileMgr::putBuffer(const ChunkKey& key,
   const bool oldChunkAppended = chunk->isAppended();
   const bool oldChunkUpdated = chunk->isUpdated();
   const auto oldChunkSqlType = chunk->getSqlType();
-  std::optional<ChunkMetadata> oldChunkMetadata;
-  if (chunk->hasEncoder()) {
-    oldChunkMetadata = chunk->getEncoder()->getMetadata();
-  }
   const bool atomicPhysicalRewrite =
       chunk->isStorageCompressed() ||
       (oldChunkSize == 0 && File_Namespace::g_enable_native_storage_compression);
+  std::optional<ChunkMetadata> oldChunkMetadata;
+  if (atomicPhysicalRewrite && chunk->hasEncoder()) {
+    oldChunkMetadata = chunk->getEncoder()->getMetadata();
+  }
   const auto restoreChunkMetadata = [&] {
     if (oldChunkMetadata) {
       chunk->setMetadata(*oldChunkMetadata);
@@ -1772,7 +1772,9 @@ FileBuffer* FileMgr::putBuffer(const ChunkKey& key,
   }
   CHECK(srcBuffer->isDirty()) << "putBuffer expects a dirty buffer";
   try {
-    chunk->syncEncoder(srcBuffer);
+    if (atomicPhysicalRewrite) {
+      chunk->syncEncoder(srcBuffer);
+    }
     if (srcBuffer->isUpdated()) {
       // chunk size is not changed when fixed rows are updated or are marked as deleted.
       // but when rows are vacuumed or varlen rows are updated (new rows are appended),
@@ -1812,6 +1814,9 @@ FileBuffer* FileMgr::putBuffer(const ChunkKey& key,
   // chunk->clearDirtyBits(); // Hack: because write and append will set dirty bits
   //@todo commenting out line above will make sure this metadata is set
   // but will trigger error on fetch chunk
+  if (!atomicPhysicalRewrite) {
+    chunk->syncEncoder(srcBuffer);
+  }
   srcBuffer->clearDirtyBits();
   return chunk;
 }

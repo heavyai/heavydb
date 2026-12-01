@@ -950,6 +950,22 @@ TEST_F(FileMgrTest, putBuffer_update) {
   ASSERT_FALSE(source_buffer.isDirty());
 }
 
+TEST_F(FileMgrTest, RawPutDoesNotPublishEncoderBeforeSourceRead) {
+  NativeStorageCompressionGuard compression{false, "none", 0};
+  class RejectSourceRead : public TestHelpers::TestBuffer {
+   public:
+    using TestBuffer::TestBuffer;
+    int8_t* getMemoryPtr() override { throw std::runtime_error("source unavailable"); }
+  } source{std::vector<int32_t>{97}};
+  source.setUpdated();
+  auto* mgr = getFileMgr();
+  auto* original = mgr->getBuffer(default_key);
+  const auto old_metadata = get_metadata_for_buffer(original);
+  EXPECT_THROW(mgr->putBuffer(default_key, &source, sizeof(int32_t)), std::runtime_error);
+  compare_metadata(old_metadata, get_metadata_for_buffer(original));
+  EXPECT_TRUE(source.isDirty());
+}
+
 TEST_F(FileMgrTest, putBuffer_subwrite) {
   TestHelpers::TestBuffer source_buffer{SQLTypeInfo{kINT}};
   int8_t temp_array[8] = {1, 2, 3, 4, 5, 6, 7, 8};
