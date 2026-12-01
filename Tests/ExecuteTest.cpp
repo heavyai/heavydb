@@ -12926,6 +12926,63 @@ TEST_F(Select, BitmapJoinsMatchSqliteForNullsDuplicatesAndRanges) {
 #endif
 }
 
+TEST_F(Select, RankedBitmapJoinWithBuildKeysUpdatedToNull) {
+  SKIP_WITH_TEMP_TABLES();
+  RankedBitmapHashJoinTestMode ranked_bitmap_mode;
+
+  const std::vector<std::string> tables{"ranked_null_probe", "ranked_null_build"};
+  for (const auto& table : tables) {
+    run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
+    g_sqlite_comparator.query("DROP TABLE IF EXISTS " + table + ";");
+  }
+  ScopeGuard drop_tables = [&] {
+    if (!g_keep_test_data) {
+      for (const auto& table : tables) {
+        run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
+        g_sqlite_comparator.query("DROP TABLE IF EXISTS " + table + ";");
+      }
+    }
+  };
+  for (const auto& table : tables) {
+    run_ddl_statement("CREATE TABLE " + table + " (k INT, v INT);");
+    g_sqlite_comparator.query("CREATE TABLE " + table + " (k INT, v INT);");
+    for (size_t begin = 0; begin < 300; begin += 100) {
+      std::string values;
+      for (size_t i = begin; i < begin + 100; ++i) {
+        values += (values.empty() ? "" : ",") + std::string("(") + std::to_string(i) +
+                  "," + std::to_string(i) + ")";
+      }
+      const std::string insert_query{"INSERT INTO " + table + " VALUES " + values + ";"};
+      run_multiple_agg(insert_query, ExecutorDeviceType::CPU);
+      g_sqlite_comparator.query(insert_query);
+    }
+  }
+  const auto restore_retries =
+      ScopeGuard([whole = g_allow_cpu_retry, step = g_allow_query_step_cpu_retry] {
+        g_allow_cpu_retry = whole;
+        g_allow_query_step_cpu_retry = step;
+      });
+  g_allow_cpu_retry = false;
+  g_allow_query_step_cpu_retry = false;
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    c("SELECT COUNT(*) FROM ranked_null_probe p JOIN ranked_null_build b ON p.k = b.k;",
+      dt);
+  }
+  const std::string update_query{"UPDATE ranked_null_build SET k = NULL;"};
+  run_multiple_agg(update_query, ExecutorDeviceType::CPU);
+  g_sqlite_comparator.query(update_query);
+
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    SCOPED_TRACE(::testing::Message() << "device=" << dt);
+    c("SELECT COUNT(*) FROM ranked_null_probe p JOIN ranked_null_build b ON p.k = b.k;",
+      dt);
+    c("SELECT COUNT(*) FROM ranked_null_build b JOIN ranked_null_probe p ON p.k = b.k;",
+      dt);
+  }
+}
+
 TEST_F(Select, CorrelatedExistsPreservesEmptyInputs) {
   SKIP_WITH_TEMP_TABLES();
 
