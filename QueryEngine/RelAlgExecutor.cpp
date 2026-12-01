@@ -899,6 +899,103 @@ std::unordered_map<const RelAlgNode*, int> get_input_nest_levels(
   return input_to_nest_level;
 }
 
+RexInput resolve_output_reference_for_descriptor(const RelAlgNode* node,
+                                                 const unsigned index) {
+  CHECK(node);
+  auto output = get_node_output(node);
+  CHECK_LT(static_cast<size_t>(index), output.size());
+  auto ref = output[index];
+
+  while (true) {
+    const auto source = ref.getSourceNode();
+    CHECK(source);
+    const auto ref_index = ref.getIndex();
+
+    if (const auto project = dynamic_cast<const RelProject*>(source)) {
+      if (!project->isSimple()) {
+        return ref;
+      }
+      CHECK_LT(static_cast<size_t>(ref_index), project->size());
+      const auto project_input =
+          dynamic_cast<const RexInput*>(project->getProjectAt(ref_index));
+      CHECK(project_input);
+      ref = *project_input;
+      continue;
+    }
+
+    if (const auto compound = dynamic_cast<const RelCompound*>(source)) {
+      if (compound->isAggregate()) {
+        return ref;
+      }
+      CHECK_LT(static_cast<size_t>(ref_index), compound->getScalarSourcesSize());
+      const auto compound_input =
+          dynamic_cast<const RexInput*>(compound->getScalarSource(ref_index));
+      if (!compound_input) {
+        return ref;
+      }
+      ref = *compound_input;
+      continue;
+    }
+
+    if (const auto filter = dynamic_cast<const RelFilter*>(source)) {
+      output = get_node_output(filter->getInput(0));
+      CHECK_LT(static_cast<size_t>(ref_index), output.size());
+      ref = output[ref_index];
+      continue;
+    }
+
+    if (const auto sort = dynamic_cast<const RelSort*>(source)) {
+      output = get_node_output(sort->getInput(0));
+      CHECK_LT(static_cast<size_t>(ref_index), output.size());
+      ref = output[ref_index];
+      continue;
+    }
+
+    if (dynamic_cast<const RelLeftDeepInnerJoin*>(source)) {
+      output = get_node_output(source);
+      CHECK_LT(static_cast<size_t>(ref_index), output.size());
+      ref = output[ref_index];
+      continue;
+    }
+
+    if (dynamic_cast<const RelJoin*>(source)) {
+      output = get_node_output(source);
+      CHECK_LT(static_cast<size_t>(ref_index), output.size());
+      ref = output[ref_index];
+      continue;
+    }
+
+    return ref;
+  }
+}
+
+std::optional<RexInput> find_direct_input_reference(
+    const RexInput* used_input,
+    const std::unordered_map<const RelAlgNode*, int>& input_to_nest_level) {
+  CHECK(used_input);
+  const auto resolved_used_input = resolve_output_reference_for_descriptor(
+      used_input->getSourceNode(), used_input->getIndex());
+
+  std::optional<RexInput> matched_ref;
+  for (const auto& input_nest_level : input_to_nest_level) {
+    const auto input = input_nest_level.first;
+    CHECK(input);
+    for (size_t output_idx = 0; output_idx < input->size(); ++output_idx) {
+      const auto input_ref = resolve_output_reference_for_descriptor(
+          input, static_cast<unsigned>(output_idx));
+      if (input_ref.getSourceNode() != resolved_used_input.getSourceNode() ||
+          input_ref.getIndex() != resolved_used_input.getIndex()) {
+        continue;
+      }
+      if (matched_ref) {
+        return std::nullopt;
+      }
+      matched_ref = RexInput(input, output_idx);
+    }
+  }
+  return matched_ref;
+}
+
 std::pair<std::unordered_set<const RexInput*>, std::vector<std::shared_ptr<RexInput>>>
 get_used_inputs(const RelCompound* compound) {
   RexUsedInputsVisitor visitor;
@@ -1107,7 +1204,34 @@ void collect_used_input_desc(
       input_col_descs_unique.insert(std::make_shared<const InputColDescriptor>(
           col_id, table_key.table_id, table_key.db_id, nest_level));
     } else if (!dynamic_cast<const RelLogicalUnion*>(ra_node)) {
-      throw std::runtime_error("Bushy joins not supported");
+      const auto direct_ref =
+          find_direct_input_reference(used_input, input_to_nest_level);
+      if (!direct_ref) {
+        VLOG(1) << "Unable to map RexInput "
+                << used_input->toString(RelRexToStringConfig::defaults())
+                << " while collecting descriptors for "
+                << ra_node->toString(RelRexToStringConfig::defaults())
+                << "; available direct inputs:";
+        for (const auto& input_nest_level : input_to_nest_level) {
+          VLOG(1) << "  nest " << input_nest_level.second << ": "
+                  << input_nest_level.first->toString(RelRexToStringConfig::defaults());
+        }
+        throw std::runtime_error("Bushy joins not supported");
+      }
+      const auto direct_input = direct_ref->getSourceNode();
+      const auto direct_table_key = table_key_from_ra(direct_input);
+      const auto direct_it = input_to_nest_level.find(direct_input);
+      CHECK(direct_it != input_to_nest_level.end());
+      auto direct_col_id = direct_ref->getIndex();
+      if (auto rel_scan = dynamic_cast<const RelScan*>(direct_input)) {
+        direct_col_id = rel_scan->getCatalog().getColumnIdBySpi(direct_table_key.table_id,
+                                                                direct_col_id + 1);
+      }
+      input_col_descs_unique.insert(
+          std::make_shared<const InputColDescriptor>(direct_col_id,
+                                                     direct_table_key.table_id,
+                                                     direct_table_key.db_id,
+                                                     direct_it->second));
     }
   }
 }

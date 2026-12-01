@@ -2508,52 +2508,74 @@ class BoundingBoxIntersectRewriteTest : public ::testing::Test {
   }
 };
 
-TEST_F(BoundingBoxIntersectRewriteTest, VariousHashKeyExpressionsForP2PSTDistanceJoin) {
-  std::vector<int64_t> answer_sheet;
-  std::array<std::string, 11> queries{
-      "SELECT COUNT(1) FROM TEST_GEOPT a, TEST_GEOPT b WHERE ST_DISTANCE(a.pt4326, "
-      "b.pt4326) < 1;",
-      "SELECT COUNT(1) FROM TEST_GEOPT R, TEST_GEOPT S where ST_DISTANCE(ST_POINT(R.x, "
-      "R.y), S.pt900913) < 0.00005;",
-      "SELECT COUNT(1) FROM TEST_GEOPT a, TEST_GEOPT b WHERE "
-      "ST_DISTANCE(ST_TRANSFORM(a.pt900913, 4326), b.pt4326) < 1;",
-      "SELECT COUNT(1) FROM TEST_GEOPT a, TEST_GEOPT b WHERE "
-      "ST_DISTANCE(ST_SETSRID(ST_POINT(a.x, a.y), 4326), b.pt4326) < 1;",
-      "SELECT COUNT(1) FROM TEST_GEOPT a, TEST_GEOPT b WHERE "
-      "ST_DISTANCE(ST_TRANSFORM(ST_SETSRID(ST_POINT(a.x, a.y), 900913), 4326), b.pt4326) "
-      "< 1;",
-      "SELECT COUNT(1) FROM TEST_GEOPT R, TEST_GEOPT S where "
-      "ST_DISTANCE(ST_CENTROID(R.pt900913), S.pt900913) < 0.00005;",
-      "SELECT COUNT(1) FROM TEST_GEOPT a, TEST_GEOPT b WHERE "
-      "ST_DISTANCE(ST_CENTROID(ST_TRANSFORM(a.pt900913, 4326)), b.pt4326) < 1;",
-      "SELECT COUNT(1) FROM TEST_GEOPT a, TEST_GEOPT b WHERE "
-      "ST_DISTANCE(ST_SETSRID(ST_CENTROID(ST_POINT(a.x, a.y), 4326)), b.pt4326) < 1;",
-      "SELECT COUNT(1) FROM TEST_GEOPT a, TEST_GEOPT b WHERE "
-      "ST_DISTANCE(ST_CENTROID(ST_TRANSFORM(ST_SETSRID(ST_POINT(a.x, a.y), 900913), "
-      "4326)), b.pt4326) < 1;",
-      "SELECT COUNT(1) FROM does_intersect_a a, does_intersect_b b WHERE "
-      "ST_DISTANCE(ST_CENTROID(a.poly), b.pt) < 1;",
-      "SELECT COUNT(1) FROM does_intersect_a a, does_intersect_b b WHERE "
-      "ST_DISTANCE(ST_CENTROID(a.mpoly), b.pt) < 1;"};
-  ScopeGuard flag_reset = [orig = g_enable_bbox_intersect_hashjoin] {
-    g_enable_bbox_intersect_hashjoin = orig;
+namespace {
+void checkDistanceRangeJoins(const std::vector<std::string>& queries) {
+  ScopeGuard restore = [bbox = g_enable_bbox_intersect_hashjoin,
+                        range = g_enable_distance_rangejoin,
+                        cache = g_use_query_resultset_cache,
+                        threshold = g_trivial_loop_join_threshold] {
+    g_enable_bbox_intersect_hashjoin = bbox;
+    g_enable_distance_rangejoin = range;
+    g_use_query_resultset_cache = cache;
+    g_trivial_loop_join_threshold = threshold;
   };
-  g_enable_bbox_intersect_hashjoin = false;
-  for (size_t i = 0; i < answer_sheet.size(); i++) {
-    answer_sheet.push_back(v<int64_t>(execSQL(queries[i], ExecutorDeviceType::CPU)));
-  }
-  g_enable_bbox_intersect_hashjoin = true;
-  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
-    SKIP_NO_GPU();
-    QR::get()->clearCpuMemory();
-    for (size_t i = 0; i < answer_sheet.size(); i++) {
-      EXPECT_EQ(v<int64_t>(execSQL(queries[i], dt)), answer_sheet[i]);
-      ASSERT_GT(QR::get()->getNumberOfCachedItem(QueryRunner::CacheItemStatus::ALL,
-                                                 CacheItemType::BBOX_INTERSECT_HT),
-                size_t(0))
-          << "Query does not exploit bounding box intersection: " << queries[i];
+  g_enable_distance_rangejoin = true;
+  g_use_query_resultset_cache = false;
+  g_trivial_loop_join_threshold = 0;
+  for (const auto& query : queries) {
+    SCOPED_TRACE(query);
+    g_enable_bbox_intersect_hashjoin = false;
+    const auto expected =
+        v<int64_t>(execSQLWithAllowLoopJoin(query, ExecutorDeviceType::CPU));
+    g_enable_bbox_intersect_hashjoin = true;
+    for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+      SKIP_NO_GPU();
+      // Distance is the only join predicate. A nonempty build cannot fall back to a loop.
+      EXPECT_EQ(expected, v<int64_t>(execSQL(query, dt)));
     }
   }
+}
+}  // namespace
+
+TEST_F(BoundingBoxIntersectRewriteTest, VariousHashKeyExpressionsForP2PSTDistanceJoin) {
+  checkDistanceRangeJoins(
+      {"SELECT COUNT(1) FROM TEST_GEOPT a, TEST_GEOPT b WHERE ST_DISTANCE(a.pt4326, "
+       "b.pt4326) < 1;",
+       "SELECT COUNT(1) FROM TEST_GEOPT R, TEST_GEOPT S where ST_DISTANCE(ST_POINT(R.x, "
+       "R.y), S.pt900913) < 0.00005;",
+       "SELECT COUNT(1) FROM TEST_GEOPT a, TEST_GEOPT b WHERE "
+       "ST_DISTANCE(ST_TRANSFORM(a.pt900913, 4326), b.pt4326) < 1;",
+       "SELECT COUNT(1) FROM TEST_GEOPT a, TEST_GEOPT b WHERE "
+       "ST_DISTANCE(ST_SETSRID(ST_POINT(a.x, a.y), 4326), b.pt4326) < 1;",
+       "SELECT COUNT(1) FROM TEST_GEOPT a, TEST_GEOPT b WHERE "
+       "ST_DISTANCE(ST_TRANSFORM(ST_SETSRID(ST_POINT(a.x, a.y), 900913), 4326), "
+       "b.pt4326) "
+       "< 1;",
+       "SELECT COUNT(1) FROM TEST_GEOPT R, TEST_GEOPT S where "
+       "ST_DISTANCE(ST_CENTROID(R.pt900913), S.pt900913) < 0.00005;",
+       "SELECT COUNT(1) FROM TEST_GEOPT a, TEST_GEOPT b WHERE "
+       "ST_DISTANCE(ST_CENTROID(ST_TRANSFORM(a.pt900913, 4326)), b.pt4326) < 1;",
+       "SELECT COUNT(1) FROM TEST_GEOPT a, TEST_GEOPT b WHERE "
+       "ST_DISTANCE(ST_SETSRID(ST_CENTROID(ST_POINT(a.x, a.y)), 4326), b.pt4326) < 1;",
+       "SELECT COUNT(1) FROM TEST_GEOPT a, TEST_GEOPT b WHERE "
+       "ST_DISTANCE(ST_CENTROID(ST_TRANSFORM(ST_SETSRID(ST_POINT(a.x, a.y), 900913), "
+       "4326)), b.pt4326) < 1;"});
+}
+
+TEST_F(GeospatialJoinTest, RangeJoinWithPolygonCentroidProbe) {
+  checkDistanceRangeJoins(
+      {"SELECT COUNT(1) FROM does_intersect_a a, does_intersect_b b WHERE "
+       "ST_DISTANCE(ST_CENTROID(a.poly), b.pt) < 1;",
+       "SELECT COUNT(1) FROM does_intersect_a a, does_intersect_b b WHERE "
+       "ST_DISTANCE(ST_CENTROID(a.mpoly), b.pt) < 1;"});
+}
+
+TEST_F(BoundingBoxIntersectRewriteTest, RangeJoinWithGroupedScalarCoordinates) {
+  checkDistanceRangeJoins(
+      {"SELECT COUNT(*) FROM (SELECT MIN(x) AS x, "
+       "AVG(CASE WHEN x < 2 THEN y ELSE NULL END) AS y FROM TEST_GEOPT "
+       "GROUP BY FLOOR(x / 2)) a, TEST_GEOPT2 b WHERE "
+       "ST_Distance(ST_SetSRID(ST_Point(a.x,a.y),4326), b.pt4326) < 0.01;"});
 }
 
 TEST_F(BoundingBoxIntersectRewriteTest, P2PDistanceJoinGeoTypeChecking) {
@@ -2655,10 +2677,12 @@ TEST_F(BoundingBoxIntersectRewriteTest, TemporaryTable) {
       "st_distance(R.p1, S.p2) < 0.01;"};
   for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
     SKIP_NO_GPU();
-    g_from_table_reordering = true;
-    EXPECT_NO_THROW(execSQL(query, dt));
-    g_from_table_reordering = false;
-    EXPECT_ANY_THROW(execSQL(query, dt));
+    for (bool const table_reordering : {true, false}) {
+      // Both table-ordering paths should now lower to executable geospatial
+      // join plans; previously the non-reordered temporary-table shape failed.
+      g_from_table_reordering = table_reordering;
+      EXPECT_EQ(int64_t(1), v<int64_t>(execSQL(query, dt)));
+    }
   }
 }
 

@@ -233,6 +233,68 @@ TEST(QueryHint, ForceToCPUMode) {
                                            {{QueryHint::kCpuMode, false}}));
 }
 
+TEST(QueryHint, LocalCpuModeReachesOrderedAndJoinWorkUnits) {
+  if (skip_tests(ExecutorDeviceType::GPU)) {
+    GTEST_SKIP() << "Requires an unhinted GPU execution for comparison";
+  }
+  for (const auto& [tail, expected_rows] : std::vector<std::pair<std::string, size_t>>{
+           {"a.id FROM geospatial_test a ORDER BY a.id LIMIT 3", 3},
+           {"a.id FROM geospatial_test a JOIN geospatial_inner_join_test b ON a.id=b.id",
+            5}}) {
+    for (const bool cpu_hint : {false, true}) {
+      const auto query = (cpu_hint ? "SELECT /*+ cpu_mode */ " : "SELECT ") + tail;
+      SCOPED_TRACE(query);
+      const auto rows = run_query(query, ExecutorDeviceType::GPU);
+      EXPECT_EQ(expected_rows, rows->rowCount());
+      EXPECT_EQ(cpu_hint ? ExecutorDeviceType::CPU : ExecutorDeviceType::GPU,
+                rows->getDeviceType());
+    }
+  }
+}
+
+TEST(QueryHint, LocalDisableLoopJoinReachesEachJoinForm) {
+  run_ddl_statement("CREATE TABLE hint_p1 (id INT, name TEXT);");
+  ScopeGuard drop_p = [] { run_ddl_statement("DROP TABLE hint_p1;"); };
+  run_ddl_statement("CREATE TABLE hint_c1 (id INT, code TEXT);");
+  ScopeGuard drop_c = [] { run_ddl_statement("DROP TABLE hint_c1;"); };
+  const auto cpu = ExecutorDeviceType::CPU;
+  run_query("INSERT INTO hint_p1 VALUES (1, 'a');", cpu);
+  run_query("INSERT INTO hint_c1 VALUES (2, 'b');", cpu);
+  for (const std::string from : {" FROM hint_p1 p, hint_c1 c",
+                                 " FROM hint_p1 p JOIN hint_c1 c ON p.id < c.id",
+                                 " FROM hint_p1 p, hint_c1 c WHERE p.id < c.id"}) {
+    SCOPED_TRACE(from);
+    const auto row = run_query("SELECT COUNT(*)" + from, cpu)->getNextRow(true, true);
+    ASSERT_EQ(size_t(1), row.size());
+    EXPECT_EQ(int64_t(1), TestHelpers::v<int64_t>(row.front()));
+    EXPECT_TRUE(QR::get()->runSQLThrowingException(
+        "SELECT /*+ disable_loop_join */ COUNT(*)" + from,
+        "Loop join is disabled by user",
+        cpu));
+  }
+}
+
+TEST(QueryHint, LocalJoinTimeLimitEnablesWatchdogInExecutablePlan) {
+  const std::string tail =
+      "COUNT(*) FROM geospatial_test a JOIN geospatial_inner_join_test b ON a.id=b.id";
+  for (const bool limited : {false, true}) {
+    const auto sql =
+        (limited ? "SELECT /*+ query_time_limit(4321) */ " : "SELECT ") + tail;
+    SCOPED_TRACE(sql);
+    const auto cpu = ExecutorDeviceType::CPU;
+    const auto row = run_query(sql, cpu)->getNextRow(true, true);
+    ASSERT_EQ(size_t(1), row.size());
+    EXPECT_EQ(int64_t(5), TestHelpers::v<int64_t>(row.front()));
+    // Check the executable kernel, not just the hints registered by the planner.
+    const auto ir = QR::get()
+                        ->runSelectQuery(sql, cpu, true, true, true)
+                        ->getRows()
+                        ->getExplanation();
+    ASSERT_FALSE(ir.empty());
+    EXPECT_EQ(limited, ir.find("call i1 @dynamic_watchdog(") != std::string::npos);
+  }
+}
+
 TEST(QueryHint, DisableTableReordering) {
   const auto q =
       "SELECT /*+ table_reordering_off */ * FROM JOIN_HINT_TEST R, JOIN_HINT_TEST S "

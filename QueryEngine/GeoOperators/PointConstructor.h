@@ -48,14 +48,22 @@ class PointConstructor : public Codegen {
           pt_local_storage_lv_,
           {cgen_state->llInt(0), cgen_state->llInt(0)},
           "x_coord_ptr");
+      // Range probes read both coordinates before the distance predicate tests NULL.
+      auto y_coord_ptr = builder.CreateGEP(
+          pt_local_storage_lv_->getType()->getScalarType()->getPointerElementType(),
+          pt_local_storage_lv_,
+          {cgen_state->llInt(0), cgen_state->llInt(1)},
+          "y_coord_ptr");
       const auto& geo_ti = operator_->get_type_info();
       if (geo_ti.get_compression() == kENCODING_GEOINT) {
-        // TODO: probably wrong
-        builder.CreateStore(cgen_state->llInt(inline_int_null_val(SQLTypeInfo(kINT))),
-                            x_coord_ptr);
+        auto null_coord = cgen_state->llInt(inline_int_null_val(SQLTypeInfo(kINT)));
+        builder.CreateStore(null_coord, x_coord_ptr);
+        builder.CreateStore(null_coord, y_coord_ptr);
       } else {
         builder.CreateStore(cgen_state->llFp(static_cast<double>(NULL_ARRAY_DOUBLE)),
                             x_coord_ptr);
+        builder.CreateStore(cgen_state->llFp(static_cast<double>(NULL_DOUBLE)),
+                            y_coord_ptr);
       }
       builder.SetInsertPoint(prev_insert_block);
 

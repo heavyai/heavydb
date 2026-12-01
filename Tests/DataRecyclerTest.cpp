@@ -11,6 +11,7 @@
 #include "QueryEngine/Execute.h"
 #include "QueryEngine/QueryPlanDagCache.h"
 #include "QueryEngine/QueryPlanDagExtractor.h"
+#include "QueryEngine/RelAlgOptimizer.h"
 #include "QueryEngine/Visitors/SQLOperatorDetector.h"
 #include "QueryRunner/QueryRunner.h"
 
@@ -1813,7 +1814,68 @@ TEST(DataRecycler, Baseline_Hashtable_Cache_Maintanence) {
   }
 }
 
+TEST(DataRecycler, FilteredSubqueriesDoNotReuseStaleBuildRows) {
+  ScopeGuard restore = [saved = g_enable_experimental_query_rewrites] {
+    g_enable_experimental_query_rewrites = saved;
+  };
+  g_enable_experimental_query_rewrites = false;
+  auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+  for (const bool composite : {false, true}) {
+    SCOPED_TRACE(composite);
+    executor->clearMemory(MemoryLevel::CPU_LEVEL);
+    executor->getQueryPlanDagCache().clearQueryPlanCache();
+    const auto kind = composite ? CacheItemType::BASELINE_HT : CacheItemType::PERFECT_HT;
+    const auto count = [&](int limit) {
+      const std::string source = composite ? "x,y FROM t3" : "x FROM t2";
+      const std::string join_keys = composite ? "t1.x=s.x AND t1.y=s.y" : "t1.x=s.x";
+      auto query = "SELECT COUNT(*) FROM t1 JOIN (SELECT " + source + " WHERE x<" +
+                   std::to_string(limit) + ") s ON " + join_keys + ";";
+      return v<int64_t>(run_simple_query(query, ExecutorDeviceType::CPU));
+    };
+    const auto entries = [&] {
+      return QR::get()->getNumberOfCachedItem(QueryRunner::CacheItemStatus::ALL, kind);
+    };
+    std::set<QueryPlanHash> seen;
+    EXPECT_EQ(2, count(3));
+    // A materialized build may be excluded from the cache. If retained,
+    // it may be reused only for the same filter.
+    const auto retained = entries();
+    ASSERT_LE(retained, 1u);
+    const auto first = retained ? getCachedHashTableMetric(seen, kind) : nullptr;
+    ASSERT_EQ(retained != 0, static_cast<bool>(first));
+    const auto hits = first ? first->getRefCount() : 0;
+    EXPECT_EQ(1, count(2));
+    EXPECT_EQ(2 * retained, entries());
+    if (first) {
+      EXPECT_EQ(hits, first->getRefCount());
+    }
+    EXPECT_EQ(2, count(3));
+    EXPECT_EQ(2 * retained, entries());
+    if (first) {
+      EXPECT_LT(hits, first->getRefCount());
+    }
+
+    executor->clearMemory(MemoryLevel::CPU_LEVEL);
+    seen.clear();
+    const std::string stored =
+        composite ? "SELECT COUNT(*) FROM t1 JOIN t3 ON t1.x=t3.x AND t1.y=t3.y;"
+                  : "SELECT COUNT(*) FROM t1 JOIN t2 ON t1.x=t2.x;";
+    EXPECT_EQ(3, v<int64_t>(run_simple_query(stored, ExecutorDeviceType::CPU)));
+    ASSERT_EQ(1u, entries());
+    const auto stable = getCachedHashTableMetric(seen, kind);
+    ASSERT_TRUE(stable);
+    const auto before = stable->getRefCount();
+    EXPECT_EQ(3, v<int64_t>(run_simple_query(stored, ExecutorDeviceType::CPU)));
+    EXPECT_EQ(1u, entries());
+    EXPECT_LT(before, stable->getRefCount());
+  }
+}
+
 TEST(DataRecycler, Hashtable_From_Subqueries) {
+  ScopeGuard restore = [saved = g_enable_experimental_query_rewrites] {
+    g_enable_experimental_query_rewrites = saved;
+  };
+  g_enable_experimental_query_rewrites = true;
   // todo (yoonmin): revisit here if we support skipping hashtable building based on
   // consideration of filter quals
   auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID).get();
@@ -1851,22 +1913,23 @@ TEST(DataRecycler, Hashtable_From_Subqueries) {
           "SELECT count(*) from t1, (select x from t2 where x < 2) tt2 where t1.x = "
           "tt2.x;";
       EXPECT_EQ(static_cast<int64_t>(1), v<int64_t>(run_simple_query(q2, dt)));
-      EXPECT_EQ(static_cast<size_t>(2),
+      // The perfect hash table is built from T1 here. The changing subquery filter is
+      // evaluated on the T2 probe side, so the filtered result changes while the
+      // build-side cache entry is still reusable.
+      EXPECT_EQ(static_cast<size_t>(1),
                 QR::get()->getNumberOfCachedItem(QueryRunner::CacheItemStatus::ALL,
                                                  CacheItemType::PERFECT_HT));
-      auto q2_perfect_ht_metrics =
-          getCachedHashTableMetric(visited_hashtable_key, CacheItemType::PERFECT_HT);
-      auto ht1_ref_count_v3 = q2_perfect_ht_metrics->getRefCount();
-      EXPECT_GT(ht1_ref_count_v2, ht1_ref_count_v3);
+      auto ht1_ref_count_v3 = q1_perfect_ht_metrics->getRefCount();
+      EXPECT_LT(ht1_ref_count_v2, ht1_ref_count_v3);
 
       auto q3 =
           "SELECT count(*) from (select x from t1) tt1, (select x from t2 where x < 2) "
           "tt2 where tt1.x = tt2.x;";
       EXPECT_EQ(static_cast<int64_t>(1), v<int64_t>(run_simple_query(q3, dt)));
-      EXPECT_EQ(static_cast<size_t>(2),
+      EXPECT_EQ(static_cast<size_t>(1),
                 QR::get()->getNumberOfCachedItem(QueryRunner::CacheItemStatus::ALL,
                                                  CacheItemType::PERFECT_HT));
-      auto ht1_ref_count_v4 = q2_perfect_ht_metrics->getRefCount();
+      auto ht1_ref_count_v4 = q1_perfect_ht_metrics->getRefCount();
       EXPECT_LT(ht1_ref_count_v3, ht1_ref_count_v4);
     }
 
@@ -1895,22 +1958,22 @@ TEST(DataRecycler, Hashtable_From_Subqueries) {
           "SELECT count(*) from t1, (select x, y from t3 where x < 3) tt3 where t1.x = "
           "tt3.x and t1.y = tt3.y;";
       EXPECT_EQ(static_cast<int64_t>(2), v<int64_t>(run_simple_query(q2, dt)));
-      EXPECT_EQ(static_cast<size_t>(2),
+      // As above, this changes the probe-side table/filter while reusing the same T1
+      // build-side hash table.
+      EXPECT_EQ(static_cast<size_t>(1),
                 QR::get()->getNumberOfCachedItem(QueryRunner::CacheItemStatus::ALL,
                                                  CacheItemType::BASELINE_HT));
-      auto q2_baseline_ht_metrics =
-          getCachedHashTableMetric(visited_hashtable_key, CacheItemType::BASELINE_HT);
-      auto ht1_ref_count_v3 = q2_baseline_ht_metrics->getRefCount();
-      EXPECT_LT(ht1_ref_count_v3, ht1_ref_count_v2);
+      auto ht1_ref_count_v3 = q1_baseline_ht_metrics->getRefCount();
+      EXPECT_LT(ht1_ref_count_v2, ht1_ref_count_v3);
 
       auto q3 =
           "SELECT count(*) from (select x, y from t1 where x < 3) tt1, (select x, y from "
           "t3 where x < 3) tt3 where tt1.x = tt3.x and tt1.y = tt3.y;";
       EXPECT_EQ(static_cast<int64_t>(2), v<int64_t>(run_simple_query(q3, dt)));
-      EXPECT_EQ(static_cast<size_t>(2),
+      EXPECT_EQ(static_cast<size_t>(1),
                 QR::get()->getNumberOfCachedItem(QueryRunner::CacheItemStatus::ALL,
                                                  CacheItemType::BASELINE_HT));
-      auto ht1_ref_count_v4 = q2_baseline_ht_metrics->getRefCount();
+      auto ht1_ref_count_v4 = q1_baseline_ht_metrics->getRefCount();
       EXPECT_LT(ht1_ref_count_v3, ht1_ref_count_v4);
     }
 

@@ -19,6 +19,9 @@
 #endif
 
 using QR = QueryRunner::QueryRunner;
+extern size_t g_in_clause_num_elem_skip_bitmap;
+extern size_t g_watchdog_in_clause_max_num_elem_non_bitmap;
+extern int64_t g_bitmap_memory_limit;
 
 bool skip_tests_on_gpu(const ExecutorDeviceType device_type) {
 #ifdef HAVE_CUDA
@@ -1383,6 +1386,95 @@ TEST(Select, JoinCorrelation) {
   val = getIntValue(select_crt_row4[1]);
   ASSERT_EQ(id, 4);
   ASSERT_EQ(val, 4);
+}
+
+TEST(Select, InSubqueryThreeValuedLogic) {
+  auto qr = QR::get();
+  const auto cpu = ExecutorDeviceType::CPU;
+  auto drop_tables = [&] {
+    qr->runDDLStatement("DROP TABLE IF EXISTS in_rhs;");
+    qr->runDDLStatement("DROP TABLE IF EXISTS in_probe;");
+  };
+  drop_tables();
+  ScopeGuard cleanup = drop_tables;
+  qr->runDDLStatement(
+      "CREATE TABLE in_probe (id INT NOT NULL, b BIGINT, s TEXT, mark INT);");
+  qr->runDDLStatement("CREATE TABLE in_rhs (id INT, b BIGINT, s TEXT);");
+  qr->runSQL(
+      "INSERT INTO in_probe VALUES (1, 1, 'a', 0), (2, 2, 'b', 0), (3, NULL, NULL, 0);",
+      cpu);
+  auto count = [&](const std::string& pred) {
+    auto rs = qr->runSQL("SELECT COUNT(*) FROM in_probe WHERE " + pred, cpu);
+    return getIntValue(rs->getNextRow(true, true).at(0));
+  };
+  EXPECT_EQ(0, count("b IN (SELECT b FROM in_rhs)"));
+  EXPECT_EQ(3, count("b NOT IN (SELECT b FROM in_rhs)"));
+  qr->runSQL("INSERT INTO in_rhs VALUES (1, 1, 'a'), (NULL, 100000000000, NULL);", cpu);
+  EXPECT_EQ(1, count("b NOT IN (SELECT b FROM in_rhs)"));
+  EXPECT_EQ(0, count("b NOT IN (SELECT id FROM in_rhs)"));
+  EXPECT_EQ(0, count("id NOT IN (SELECT /*+ columnar_output */ id FROM in_rhs)"));
+  {
+    ScopeGuard restore_layout = [previous = g_enable_columnar_output] {
+      g_enable_columnar_output = previous;
+    };
+    g_enable_columnar_output = true;
+    EXPECT_EQ(1, count("id IN (SELECT id FROM in_rhs)"));
+  }
+  EXPECT_EQ(0, count("s NOT IN (SELECT s FROM in_rhs)"));
+  EXPECT_EQ(0, count("s NOT IN (SELECT s FROM in_probe WHERE id <> 2)"));
+  EXPECT_EQ(1, count("id IN (1, NULL)"));
+  EXPECT_EQ(0, count("id NOT IN (1, 7, 8, 9, NULL)"));
+  EXPECT_EQ(1, count("b IN (1, NULL)"));
+  EXPECT_EQ(0, count("s NOT IN ('a', NULL)"));
+  EXPECT_EQ(1, count("s NOT IN ('a', '', 'missing1', 'missing2')"));
+  EXPECT_EQ(0, count("s NOT IN ('a', NULL, 'missing1', 'missing2')"));
+  EXPECT_EQ(2, count("s NOT IN ('missing1', 'missing2', 'missing3', 'missing4')"));
+  EXPECT_EQ(1, count("(s IN ('missing1', 'missing2', 'missing3', 'missing4')) IS NULL"));
+
+  // Exercise the non-hoisted integer-set code path, not the tiny literal list.
+  ScopeGuard restore = [previous = g_in_clause_num_elem_skip_bitmap] {
+    g_in_clause_num_elem_skip_bitmap = previous;
+  };
+  g_in_clause_num_elem_skip_bitmap = 0;
+  {
+    ScopeGuard restore_budget = [bits = g_bitmap_memory_limit,
+                                 comparisons =
+                                     g_watchdog_in_clause_max_num_elem_non_bitmap] {
+      g_bitmap_memory_limit = bits;
+      g_watchdog_in_clause_max_num_elem_non_bitmap = comparisons;
+    };
+    g_bitmap_memory_limit = 64;
+    EXPECT_EQ(1, count("b NOT IN (SELECT b FROM in_rhs)"));
+    g_watchdog_in_clause_max_num_elem_non_bitmap = 1;
+    try {
+      qr->runSQL("SELECT b NOT IN (SELECT b FROM in_rhs) FROM in_probe;", cpu);
+      FAIL() << "expected a bounded comparison limit";
+    } catch (const std::runtime_error& e) {
+      EXPECT_NE(std::string(e.what()).find("comparison limit"), std::string::npos)
+          << e.what();
+    }
+    try {
+      qr->runSQL("UPDATE in_probe SET mark = 7 WHERE s LIKE '_';", cpu);
+      FAIL() << "expected a bounded comparison limit for the non-hoisted set";
+    } catch (const std::runtime_error& e) {
+      EXPECT_NE(std::string(e.what()).find("comparison limit"), std::string::npos)
+          << e.what();
+    }
+    EXPECT_EQ(0, count("mark <> 0"));
+  }
+  qr->runSQL("UPDATE in_probe SET mark = 1 WHERE id NOT IN (SELECT id FROM in_rhs);",
+             cpu);
+  EXPECT_EQ(0, count("mark <> 0"));
+  qr->runSQL(
+      "UPDATE in_probe SET mark = 3 WHERE s NOT IN "
+      "(SELECT s FROM in_rhs WHERE s IS NOT NULL);",
+      cpu);
+  EXPECT_EQ(1, count("mark = 3 AND id = 2"));
+  qr->runSQL("UPDATE in_probe SET mark = 1 WHERE s IN (SELECT s FROM in_rhs);", cpu);
+  EXPECT_EQ(1, count("mark = 1 AND id = 1"));
+  qr->runSQL("UPDATE in_probe SET mark = 2 WHERE s LIKE 'b%';", cpu);
+  EXPECT_EQ(1, count("mark = 2 AND id = 2"));
+  EXPECT_EQ(1, count("mark = 0 AND id = 3"));
 }
 
 TEST(Select, JoinCorrelation_withMultipleExists) {

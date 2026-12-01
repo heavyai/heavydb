@@ -266,7 +266,11 @@ std::vector<llvm::Value*> CodeGenerator::codegenArrayExpr(
 
   llvm::Value* allocated_target_buffer;
   if (array_expr->isLocalAlloc()) {
-    allocated_target_buffer = ir_builder.CreateAlloca(array_type);
+    // This buffer is scratch for one expression, not a projected result. Keep its
+    // fixed-size allocation out of loops; each evaluation still writes fresh values.
+    auto& entry = ir_builder.GetInsertBlock()->getParent()->getEntryBlock();
+    llvm::IRBuilder<> entry_builder(&entry, entry.getFirstInsertionPt());
+    allocated_target_buffer = entry_builder.CreateAlloca(array_type);
   } else {
     if (co.device_type == ExecutorDeviceType::GPU) {
       throw QueryMustRunOnCpu();
