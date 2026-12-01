@@ -41,6 +41,8 @@ struct DeviceResultSetEntryComparison {
   bool nullable{false};
 };
 
+enum class DeviceBaselineHashReductionError : int { CannotInsert = 1, PendingKey = 2 };
+
 struct DeviceBaselineHashReductionSlot {
   enum Op : uint8_t { Sum = 1, Min = 2, Max = 3 };
 
