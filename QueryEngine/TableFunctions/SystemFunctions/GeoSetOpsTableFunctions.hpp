@@ -83,7 +83,7 @@ inline std::vector<std::vector<std::vector<double>>> asPolygonList(
 
 inline std::vector<double> flatCoordsFromRing(GEOSContextHandle_t ctx,
                                               const GEOSGeometry* ring) {
-  const auto* seq = GEOSGeomGetCoordSeq_r(ctx, ring);
+  const auto* seq = GEOSGeom_getCoordSeq_r(ctx, ring);
   unsigned int n = 0;
   if (!seq || GEOSCoordSeq_getSize_r(ctx, seq, &n) == 0) {
     return {};
