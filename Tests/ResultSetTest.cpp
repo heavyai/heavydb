@@ -302,6 +302,144 @@ TEST(ColumnarResults, RejectsMergedColumnSizeOverflow) {
 
 namespace {
 
+void check_sparse_columnar_groups(const bool parallel,
+                                  const size_t offset,
+                                  const size_t limit) {
+  const auto direct = g_enable_direct_columnarization;
+  ScopeGuard restore = [&] { g_enable_direct_columnarization = direct; };
+  g_enable_direct_columnarization = false;
+  constexpr size_t slots = 16384;
+  const SQLTypeInfo type(kBIGINT);
+  const TargetInfo count{true, kCOUNT, type, SQLTypeInfo(kNULLT), true, false};
+  const std::vector<TargetInfo> targets{count, count};
+  const std::array<size_t, 4> bins{7, 101, 9001, slots - 1};
+  auto input = std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(),
+                                                   Executor::UNITARY_EXECUTOR_ID);
+  for (bool keyless : {false, true}) {
+    for (bool columnar : {false, true}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "keyless=" << keyless << ", columnar=" << columnar);
+      auto desc = perfect_hash_one_col_desc(targets, 8, 0, slots - 1, {8});
+      desc.setHasKeylessHash(keyless);
+      desc.setTargetIdxForKey(1);
+      desc.setOutputColumnar(columnar);
+      ResultSet rows(targets, ExecutorDeviceType::CPU, desc, input, 0, 0);
+      auto storage = rows.allocateStorage({0, 0});
+      auto data = reinterpret_cast<int64_t*>(storage->getUnderlyingBuffer());
+      const size_t fields = keyless ? 2 : 3;
+      const auto field = [&](size_t bin, size_t col) -> int64_t& {
+        return data[columnar ? col * slots + bin : bin * fields + col];
+      };
+      // Neither target projects the key. Keyed tables use the separate key;
+      // keyless tables use the second COUNT, not the first target's value.
+      std::fill_n(data, slots * fields, int64_t(0));
+      if (!keyless) {
+        for (size_t i = 0; i < slots; ++i) {
+          field(i, 0) = EMPTY_KEY_64;
+        }
+      }
+      for (size_t i = 0; i < bins.size(); ++i) {
+        if (!keyless) {
+          field(bins[i], 0) = bins[i];
+        }
+        field(bins[i], fields - 2) = i;
+        field(bins[i], fields - 1) = !keyless && i == 0 ? 0 : i + 10;
+      }
+      rows.dropFirstN(offset);
+      rows.keepFirstN(limit);
+      const size_t begin = std::min(offset, bins.size());
+      const size_t n = std::min(bins.size() - begin, limit ? limit : bins.size());
+      ASSERT_EQ(slots, rows.entryCount());
+      for (auto order : {ColumnarResults::RowOrderMode::Preserve,
+                         ColumnarResults::RowOrderMode::Unordered}) {
+        auto output = std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(),
+                                                          Executor::UNITARY_EXECUTOR_ID);
+        ColumnarResults cols(output,
+                             rows,
+                             2,
+                             {type, type},
+                             Executor::UNITARY_EXECUTOR_ID,
+                             0,
+                             parallel,
+                             order);
+        ASSERT_FALSE(cols.isDirectColumnarConversionPossible());
+        ASSERT_EQ(parallel, cols.isParallelConversion());
+        ASSERT_EQ(n, cols.size());
+        std::vector<int64_t> first;
+        for (size_t i = 0; i < n; ++i) {
+          first.push_back(reinterpret_cast<int64_t*>(cols.getColumnBuffers()[0])[i]);
+          EXPECT_EQ(!keyless && first.back() == 0 ? 0 : first.back() + 10,
+                    reinterpret_cast<int64_t*>(cols.getColumnBuffers()[1])[i]);
+        }
+        if (order == ColumnarResults::RowOrderMode::Unordered) {
+          std::sort(first.begin(), first.end());
+        }
+        for (size_t i = 0; i < n; ++i) {
+          EXPECT_EQ(static_cast<int64_t>(begin + i), first[i]);
+        }
+      }
+    }
+  }
+}
+
+TEST(ColumnarResults, SparseHiddenGroupKeys) {
+  for (bool parallel : {false, true}) {
+    check_sparse_columnar_groups(parallel, 0, 0);
+  }
+}
+
+TEST(ColumnarResults, TruncatedHiddenGroupKeysSerial) {
+  check_sparse_columnar_groups(false, 1, 2);
+  check_sparse_columnar_groups(false, 5, 0);
+}
+
+TEST(ColumnarResults, TruncatedHiddenGroupKeysParallel) {
+  check_sparse_columnar_groups(true, 1, 2);
+  check_sparse_columnar_groups(true, 5, 0);
+}
+
+TEST(ColumnarResults, SelectedColumnAfterSortedLimitOffset) {
+  const auto direct = g_enable_direct_columnarization;
+  ScopeGuard restore = [&] { g_enable_direct_columnarization = direct; };
+  g_enable_direct_columnarization = false;
+  const SQLTypeInfo type(kBIGINT);
+  const TargetInfo value{false, kMIN, type, SQLTypeInfo(kNULLT), true, false};
+  auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+  QueryMemoryDescriptor desc(executor.get(), 4, QueryDescriptionType::Projection);
+  desc.addColSlotInfo({{8, 8}});
+  desc.addColSlotInfo({{8, 8}});
+  auto owner = std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(),
+                                                   Executor::UNITARY_EXECUTOR_ID);
+  ResultSet rows({value, value}, ExecutorDeviceType::CPU, desc, owner, 0, 0);
+  auto data =
+      reinterpret_cast<int64_t*>(rows.allocateStorage({0, 0})->getUnderlyingBuffer());
+  const std::array<int64_t, 8> source{2, 20, 4, 40, 1, 10, 3, 30};
+  std::copy(source.begin(), source.end(), data);
+  rows.sort({{1, false, false}}, 0, ExecutorDeviceType::CPU, executor.get());
+  ASSERT_FALSE(rows.isPermutationBufferEmpty());
+  rows.dropFirstN(1);
+  rows.keepFirstN(2);
+  for (bool parallel : {false, true}) {
+    ColumnarResults cols(owner,
+                         rows,
+                         2,
+                         {type, type},
+                         Executor::UNITARY_EXECUTOR_ID,
+                         0,
+                         parallel,
+                         ColumnarResults::RowOrderMode::Preserve,
+                         std::nullopt,
+                         {1});
+    ASSERT_FALSE(cols.isDirectColumnarConversionPossible());
+    ASSERT_EQ(parallel, cols.isParallelConversion());
+    ASSERT_EQ(2u, cols.size());
+    EXPECT_EQ(nullptr, cols.getColumnBuffers()[0]);
+    auto values = reinterpret_cast<int64_t*>(cols.getColumnBuffers()[1]);
+    EXPECT_EQ(20, values[0]);
+    EXPECT_EQ(30, values[1]);
+  }
+}
+
 QueryMemoryDescriptor make_dense_baseline_append_test_descriptor(
     const size_t entry_count) {
   QueryMemoryDescriptor query_mem_desc(
