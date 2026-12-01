@@ -1705,27 +1705,24 @@ bool QueryMemoryDescriptor::canUsePerDeviceCardinality(
       !ra_exe_unit.target_exprs_union.empty()) {
     return false;
   }
-  // Per-device cardinality is currently applied by retrying compilation with a
-  // smaller scan_limit. That is only semantic-preserving when scan_limit came
-  // from a real SQL LIMIT, not when it was synthesized from filtered-count
-  // preflight as an output-buffer sizing hint for a full projection.
-  if (!ra_exe_unit.sort_info.limit) {
-    return false;
-  }
-  if (!ra_exe_unit.sort_info.order_entries.empty()) {
-    return false;
-  }
-  const bool output_bounded_by_outer_table =
-      ra_exe_unit.input_descs.size() == size_t(1) ||
-      (!ra_exe_unit.join_quals.empty() &&
-       std::all_of(ra_exe_unit.join_quals.begin(),
-                   ra_exe_unit.join_quals.end(),
-                   [](const auto& join_qual) {
-                     return join_qual.type == JoinType::SEMI ||
-                            join_qual.type == JoinType::ANTI;
-                   }));
-  if (!output_bounded_by_outer_table) {
-    return false;
+  if (g_enable_result_reduction_pipeline) {
+    // The pipeline can regroup fragments. Do not reuse a preflight count as a
+    // smaller scan limit for an unbounded, sorted or amplifying projection.
+    if (!ra_exe_unit.sort_info.limit || !ra_exe_unit.sort_info.order_entries.empty()) {
+      return false;
+    }
+    const bool output_bounded_by_outer_table =
+        ra_exe_unit.input_descs.size() == size_t(1) ||
+        (!ra_exe_unit.join_quals.empty() &&
+         std::all_of(ra_exe_unit.join_quals.begin(),
+                     ra_exe_unit.join_quals.end(),
+                     [](const auto& join_qual) {
+                       return join_qual.type == JoinType::SEMI ||
+                              join_qual.type == JoinType::ANTI;
+                     }));
+    if (!output_bounded_by_outer_table) {
+      return false;
+    }
   }
   auto is_left_join = [](auto& join_qual) { return join_qual.type == JoinType::LEFT; };
   auto& join_quals = ra_exe_unit.join_quals;
