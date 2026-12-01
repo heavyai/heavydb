@@ -26,6 +26,7 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -269,7 +270,12 @@ bool StringDictionaryProxy::canDecodeStringId(const int32_t string_id) const {
 
 std::string StringDictionaryProxy::getStringUnlocked(const int32_t string_id) const {
   if (string_id >= 0) {
-    CHECK_LT(static_cast<size_t>(string_id), storageEntryCount());
+    const auto visible = storageEntryCount();
+    if (static_cast<size_t>(string_id) >= visible) {
+      throw std::out_of_range("Cannot decode stored string ID " +
+                              std::to_string(string_id) + " with " +
+                              std::to_string(visible) + " visible entries");
+    }
     return string_dict_->getString(string_id);
   }
   unsigned const string_index = transientIdToIndex(string_id);
