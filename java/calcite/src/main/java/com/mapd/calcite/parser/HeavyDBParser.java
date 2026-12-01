@@ -103,6 +103,8 @@ public final class HeavyDBParser {
   private int callCount = 0;
   private final int dbPort;
   private HeavyDBUser dbUser;
+  private final Map<HeavyDBView, HeavyDBView.Expansion> viewExpansions =
+          new IdentityHashMap<>();
   private SockTransportProperties sock_transport_properties = null;
 
   private static Map<String, Boolean> SubqueryCorrMemo = new ConcurrentHashMap<>();
@@ -507,7 +509,24 @@ public final class HeavyDBParser {
     return planner;
   }
 
+  HeavyDBView.Expansion expandView(HeavyDBView view) {
+    HeavyDBView.Expansion plan = viewExpansions.get(view);
+    if (plan == null) {
+      boolean restricted =
+              dbUser.getRestrictions() != null && !dbUser.getRestrictions().isEmpty();
+      plan = view.expand(this, restricted);
+      // Nested views can populate the same map while this one is being expanded.
+      viewExpansions.put(view, plan);
+    }
+    return plan;
+  }
+
+  boolean pinnedViewSourcesAreCurrent() {
+    return viewExpansions.values().stream().allMatch(plan -> plan.sources.isCurrent());
+  }
+
   public void setUser(HeavyDBUser dbUser) {
+    viewExpansions.clear();
     this.dbUser = dbUser;
   }
 
@@ -536,15 +555,25 @@ public final class HeavyDBParser {
 
   public String buildRATreeAndPerformQueryOptimization(
           String query, final HeavyDBParserOptions parserOptions) throws IOException {
-    HeavyDBSchema schema = new HeavyDBSchema(
-            dataDir, this, dbPort, dbUser, sock_transport_properties, dbUser.getDB());
-    HeavyDBPlanner planner = getPlanner(
-            true, parserOptions.isWatchdogEnabled());
+    final boolean previousMetadataState = HeavyDBTable.setOptimizerMetadataEnabled(
+            parserOptions.isExperimentalQueryRewritesEnabled());
+    final boolean previousConstraintTrustState =
+            HeavyDBTable.setTrustUnenforcedTableConstraints(
+                    parserOptions.trustUnenforcedTableConstraints());
+    try {
+      HeavyDBSchema schema = new HeavyDBSchema(
+              dataDir, this, dbPort, dbUser, sock_transport_properties, dbUser.getDB());
+      HeavyDBPlanner planner = getPlanner(
+              true, parserOptions.isWatchdogEnabled());
 
-    planner.setFilterPushDownInfo(parserOptions.getFilterPushDownInfo());
-    RelRoot optRel = planner.buildRATreeAndPerformQueryOptimization(query, schema);
-    optRel = replaceIsTrue(planner.getTypeFactory(), optRel);
-    return HeavyDBSerializer.toString(normalizeAggregateGroupKeys(optRel.project()));
+      planner.setFilterPushDownInfo(parserOptions.getFilterPushDownInfo());
+      RelRoot optRel = planner.buildRATreeAndPerformQueryOptimization(query, schema);
+      optRel = replaceIsTrue(planner.getTypeFactory(), optRel);
+      return HeavyDBSerializer.toString(normalizeAggregateGroupKeys(optRel.project()));
+    } finally {
+      HeavyDBTable.setTrustUnenforcedTableConstraints(previousConstraintTrustState);
+      HeavyDBTable.setOptimizerMetadataEnabled(previousMetadataState);
+    }
   }
 
   public Pair<String, Boolean> processSql(
@@ -564,37 +593,48 @@ public final class HeavyDBParser {
           throws SqlParseException, ValidationException, RelConversionException {
     callCount++;
 
-    if (sqlNode instanceof JsonSerializableDdl) {
-      return new Pair<String, Boolean>(
-              ((JsonSerializableDdl) sqlNode).toJsonString(), false);
-    }
+    final boolean previousMetadataState = HeavyDBTable.setOptimizerMetadataEnabled(
+            parserOptions.isExperimentalQueryRewritesEnabled());
+    final boolean previousConstraintTrustState =
+            HeavyDBTable.setTrustUnenforcedTableConstraints(
+                    parserOptions.trustUnenforcedTableConstraints());
+    try {
 
-    if (sqlNode instanceof SqlDdl) {
-      return new Pair<String, Boolean>(sqlNode.toString(), false);
-    }
+      if (sqlNode instanceof JsonSerializableDdl) {
+        return new Pair<String, Boolean>(
+                ((JsonSerializableDdl) sqlNode).toJsonString(), false);
+      }
 
-    final HeavyDBPlanner planner = getPlanner(
-            true, parserOptions.isWatchdogEnabled());
-    planner.advanceToValidate();
+      if (sqlNode instanceof SqlDdl) {
+        return new Pair<String, Boolean>(sqlNode.toString(), false);
+      }
 
-    final RelRoot sqlRel = convertSqlToRelNode(sqlNode, planner, parserOptions);
-    RelNode project = sqlRel.project();
-    if (project == null) {
-      throw new RuntimeException("Cannot convert the sql to AST");
+      final HeavyDBPlanner planner = getPlanner(
+              true, parserOptions.isWatchdogEnabled());
+      planner.advanceToValidate();
+
+      final RelRoot sqlRel = convertSqlToRelNode(sqlNode, planner, parserOptions);
+      RelNode project = sqlRel.project();
+      if (project == null) {
+        throw new RuntimeException("Cannot convert the sql to AST");
+      }
+      // Normalize non-prefix Aggregate group keys (a Calcite 1.41.0 decorrelation shape
+      // HeavyDB can't execute) before explain/serialization. See normalizeAggregateGroupKeys.
+      project = normalizeAggregateGroupKeys(project);
+      if (parserOptions.isExplainDetail()) {
+        StringWriter sw = new StringWriter();
+        RelWriter planWriter = new HeavyDBRelWriterImpl(
+                new PrintWriter(sw), SqlExplainLevel.EXPPLAN_ATTRIBUTES, false);
+        project.explain(planWriter);
+        return new Pair<String, Boolean>(sw.toString(), true);
+      } else if (parserOptions.isExplain()) {
+        return new Pair<String, Boolean>(RelOptUtil.toString(project), true);
+      }
+      return new Pair<String, Boolean>(HeavyDBSerializer.toString(project), true);
+    } finally {
+      HeavyDBTable.setTrustUnenforcedTableConstraints(previousConstraintTrustState);
+      HeavyDBTable.setOptimizerMetadataEnabled(previousMetadataState);
     }
-    // Normalize non-prefix Aggregate group keys (a Calcite 1.41.0 decorrelation shape
-    // HeavyDB can't execute) before explain/serialization. See normalizeAggregateGroupKeys.
-    project = normalizeAggregateGroupKeys(project);
-    if (parserOptions.isExplainDetail()) {
-      StringWriter sw = new StringWriter();
-      RelWriter planWriter = new HeavyDBRelWriterImpl(
-              new PrintWriter(sw), SqlExplainLevel.EXPPLAN_ATTRIBUTES, false);
-      project.explain(planWriter);
-      return new Pair<String, Boolean>(sw.toString(), true);
-    } else if (parserOptions.isExplain()) {
-      return new Pair<String, Boolean>(RelOptUtil.toString(project), true);
-    }
-    return new Pair<String, Boolean>(HeavyDBSerializer.toString(project), true);
   }
 
   // Calcite 1.41.0 (unlike 1.25.0) can emit a LogicalAggregate whose group keys aren't
@@ -1808,13 +1848,6 @@ public final class HeavyDBParser {
 
   public int getCallCount() {
     return callCount;
-  }
-
-  public void updateMetaData(String schema, String table) {
-    HEAVYDBLOGGER.debug("schema :" + schema + " table :" + table);
-    HeavyDBSchema db = new HeavyDBSchema(
-            dataDir, this, dbPort, null, sock_transport_properties, schema);
-    db.updateMetaData(schema, table);
   }
 
   protected RelDataTypeSystem createTypeSystem() {

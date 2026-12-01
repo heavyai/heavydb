@@ -11,6 +11,7 @@ import com.mapd.calcite.parser.HeavyDBParser;
 import com.mapd.calcite.parser.HeavyDBParserOptions;
 import com.mapd.calcite.parser.HeavyDBUser;
 import com.mapd.common.SockTransportProperties;
+import com.mapd.metadata.MetaConnect;
 
 import org.apache.calcite.prepare.HeavyDBPlanner;
 import org.apache.calcite.prepare.SqlIdentifierCapturer;
@@ -26,6 +27,7 @@ import org.apache.calcite.tools.ValidationException;
 import org.apache.calcite.util.Pair;
 import org.apache.commons.pool.PoolableObjectFactory;
 import org.apache.commons.pool.impl.GenericObjectPool;
+import org.apache.thrift.TApplicationException;
 import org.apache.thrift.TException;
 import org.apache.thrift.server.TServer;
 import org.slf4j.Logger;
@@ -194,7 +196,9 @@ public class CalciteServerHandler implements CalciteServer.Iface {
               queryParsingOption.is_explain,
               queryParsingOption.is_explain_detail,
               optimizationOption.is_view_optimize,
-              optimizationOption.enable_watchdog);
+              optimizationOption.enable_watchdog,
+              optimizationOption.enable_experimental_query_rewrites,
+              optimizationOption.trust_unenforced_table_constraints);
 
       if (!buildRATreeFromRAString) {
         HeavyDBParser.ProcessResult res;
@@ -259,6 +263,7 @@ public class CalciteServerHandler implements CalciteServer.Iface {
       throw new InvalidParseRequest(-4, msg);
     } finally {
       CURRENT_PARSER.set(null);
+      parser.setUser(null);
       try {
         // put parser object back in pool for others to use
         parserPool.returnObject(parser);
@@ -305,35 +310,13 @@ public class CalciteServerHandler implements CalciteServer.Iface {
     server = s;
   }
 
-  // TODO: Add update type parameter to API.
   @Override
-  public void updateMetadata(String catalog, String table) throws TException {
+  public void updateMetadata(String catalog, String table, boolean statisticsOnly)
+          throws TException {
     HEAVYDBLOGGER.debug(
             "Received invalidation from server for " + catalog + " : " + table);
-    long timer = System.currentTimeMillis();
     callCount++;
-    HeavyDBParser parser;
-    try {
-      parser = (HeavyDBParser) parserPool.borrowObject();
-    } catch (Exception ex) {
-      String msg = "Could not get Parse Item from pool: " + ex.getMessage();
-      HEAVYDBLOGGER.error(msg, ex);
-      return;
-    }
-    CURRENT_PARSER.set(parser);
-    try {
-      parser.updateMetaData(catalog, table);
-    } finally {
-      CURRENT_PARSER.set(null);
-      try {
-        // put parser object back in pool for others to use
-        HEAVYDBLOGGER.debug("Returning object to pool");
-        parserPool.returnObject(parser);
-      } catch (Exception ex) {
-        String msg = "Could not return parse object: " + ex.getMessage();
-        HEAVYDBLOGGER.error(msg, ex);
-      }
-    }
+    MetaConnect.updateMetaData(catalog, table, statisticsOnly);
   }
 
   @Override
@@ -367,6 +350,7 @@ public class CalciteServerHandler implements CalciteServer.Iface {
       return new ArrayList<>();
     } finally {
       CURRENT_PARSER.set(null);
+      parser.setUser(null);
       try {
         // put parser object back in pool for others to use
         parserPool.returnObject(parser);
