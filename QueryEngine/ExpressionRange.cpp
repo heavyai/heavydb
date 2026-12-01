@@ -4,6 +4,7 @@
  */
 
 #include "ExpressionRange.h"
+#include "Catalog/SysCatalog.h"
 #include "DateTimeTranslator.h"
 #include "DateTimeUtils.h"
 #include "DateTruncate.h"
@@ -439,12 +440,25 @@ ExpressionRange getExpressionRange(const Analyzer::Constant* constant_expr) {
 
 namespace {
 
-ExpressionRange get_chunk_range(const ChunkMetadata& chunk,
+bool same_dictionary_storage(const SQLTypeInfo& stored, const SQLTypeInfo& column) {
+  if (!stored.is_dict_encoded_type() || !column.is_dict_encoded_type() ||
+      stored.get_comp_param() <= 0 || column.get_comp_param() <= 0 ||
+      stored.get_size() != column.get_size()) {
+    return false;
+  }
+  auto rebound = stored;
+  rebound.set_comp_param(column.get_comp_param());
+  rebound.setStringDictKey(column.getStringDictKey());
+  return rebound == column;
+}
+
+ExpressionRange get_chunk_range(const SQLTypeInfo& chunk_type,
+                                const ChunkStats& stats,
                                 const SQLTypeInfo& col_ti,
                                 bool temporary,
                                 int64_t bucket) {
   const auto& physical_ti =
-      chunk.sqlType.is_array() ? chunk.sqlType.get_elem_type() : chunk.sqlType;
+      chunk_type.is_array() ? chunk_type.get_elem_type() : chunk_type;
   auto stat_ti = get_logical_type_info(physical_ti);
   stat_ti.set_notnull(col_ti.get_notnull());
   // Read the producer's Datum, not the type of the consuming expression.
@@ -453,7 +467,6 @@ ExpressionRange get_chunk_range(const ChunkMetadata& chunk,
                               stat_ti.get_size() < col_ti.get_size()))) {
     return ExpressionRange::makeInvalidRange();
   }
-  const auto& stats = chunk.chunkStats;
   if (stat_ti.is_fp()) {
     const auto lo = extract_min_stat_fp_type(stats, stat_ti);
     const auto hi = extract_max_stat_fp_type(stats, stat_ti);
@@ -462,7 +475,7 @@ ExpressionRange get_chunk_range(const ChunkMetadata& chunk,
                              ? double(std::numeric_limits<float>::max())
                              : std::numeric_limits<double>::max();
       if (stats.has_nulls && ((lo == limit && hi == -limit) ||
-                              (chunk.sqlType.is_array() && lo == 1 && hi == 0))) {
+                              (chunk_type.is_array() && lo == 1 && hi == 0))) {
         return ExpressionRange::makeNullRange();
       }
       return ExpressionRange::makeInvalidRange();
@@ -482,7 +495,7 @@ ExpressionRange get_chunk_range(const ChunkMetadata& chunk,
                                        lo == inline_fixed_encoding_null_val(physical_ti);
       if (stats.has_nulls &&
           ((lo == -(lowest + 1) && hi == lowest) ||
-           (chunk.sqlType.is_array() && lo == 1 && hi == 0) || empty_unsigned_dict)) {
+           (chunk_type.is_array() && lo == 1 && hi == 0) || empty_unsigned_dict)) {
         return ExpressionRange::makeNullRange();
       }
       return ExpressionRange::makeInvalidRange();
@@ -583,6 +596,7 @@ ExpressionRange getLeafColumnRange(const Analyzer::ColumnVar* col_expr,
       const int64_t bucket =
           col_ti.get_type() == kDATE ? get_conservative_datetrunc_bucket(dtDAY) : 0;
       std::optional<ExpressionRange> bounds;
+      std::optional<bool> native_disk_table;
       bool saw_null_range = false;
       for (const auto& fragment : fragments) {
         if (fragment.isEmptyPhysicalFragment()) {
@@ -593,8 +607,26 @@ ExpressionRange getLeafColumnRange(const Analyzer::ColumnVar* col_expr,
         if (it == metadata.end() || !it->second) {
           return ExpressionRange::makeInvalidRange();
         }
+        const auto& chunk = *it->second;
+        const auto* stats_type = &chunk.sqlType;
+        const auto& table_key = col_expr->getTableKey();
+        // RESTORE moves a native column's dictionary and data together. Its
+        // encoded bounds keep their meaning even if the archive names the old id.
+        if (cd && table_key.table_id > 0 && col_ti.is_dict_encoded_string() &&
+            stats_type->get_comp_param() != cd->columnType.get_comp_param() &&
+            same_dictionary_storage(*stats_type, cd->columnType)) {
+          if (!native_disk_table.has_value()) {
+            const auto td = Catalog_Namespace::get_metadata_for_table(table_key, false);
+            native_disk_table =
+                td && td->storageType.empty() && !td->isView && !td->is_system_table &&
+                td->persistenceLevel == Data_Namespace::MemoryLevel::DISK_LEVEL;
+          }
+          if (*native_disk_table) {
+            stats_type = &cd->columnType;
+          }
+        }
         const auto next = get_chunk_range(
-            *it->second, col_ti, col_expr->getTableKey().table_id < 0, bucket);
+            *stats_type, chunk.chunkStats, col_ti, table_key.table_id < 0, bucket);
         if (next.getType() == ExpressionRangeType::Invalid) {
           return next;
         }
