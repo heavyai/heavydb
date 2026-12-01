@@ -23,6 +23,7 @@
 #include <future>
 #include <limits>
 #include <numeric>
+#include <random>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -1008,6 +1009,201 @@ class FileMgrTest : public AbstractFileMgrTest {
 
   std::unique_ptr<fn::GlobalFileMgr> global_file_mgr_;
 };
+
+class FileBufferLayoutTest : public FileMgrTest {
+ protected:
+  void SetUp() override {
+    g_read_only = false;
+    AbstractFileMgrTest::SetUp();
+    fn::FileMgr::setNumPagesPerDataFile(8);
+    fn::FileMgr::setNumPagesPerMetadataFile(8);
+  }
+
+  void TearDown() override {
+    global_file_mgr_.reset();
+    fn::FileMgr::setNumPagesPerDataFile(fn::FileMgr::DEFAULT_NUM_PAGES_PER_DATA_FILE);
+    fn::FileMgr::setNumPagesPerMetadataFile(
+        fn::FileMgr::DEFAULT_NUM_PAGES_PER_METADATA_FILE);
+    g_read_only = old_read_only_;
+    AbstractFileMgrTest::TearDown();
+  }
+
+  const bool old_read_only_{g_read_only};
+};
+
+class FileBufferModelTest
+    : public FileBufferLayoutTest,
+      public testing::WithParamInterface<std::tuple<std::string, size_t, bool>> {};
+
+TEST_F(FileBufferLayoutTest, SidecarMustListFilesContainingCommittedPages) {
+  NativeStorageCompressionGuard compression{false, "none", 1024};
+  FileBufferMetadataSidecarOnlyGuard sidecars{true};
+  FileMgrManifestsGuard manifests{false};
+  const auto root = fs::path(kTestDataDir);
+  const ChunkKey key{db_id, tb_id, 77, 0};
+  auto make_checkpoint = [&](const fs::path& path, size_t byte_count) {
+    global_file_mgr_ =
+        std::make_unique<fn::GlobalFileMgr>(0, path.string(), 2, 4096, 4096);
+    setMaxRollbackEpochs(0);
+    auto* mgr = getFileMgr();
+    auto* buffer = mgr->createBuffer(key);
+    buffer->initEncoder(SQLTypeInfo{kINT});
+    auto bytes = std::vector<int8_t>(byte_count, 23);
+    buffer->append(bytes.data(), bytes.size());
+    mgr->checkpoint();
+    EXPECT_EQ(buffer->numMetadataPages(), size_t{0});
+    const auto path_to_manifest = mgr->getFilePath(kFileBufferMetadataManifestFilename);
+    const auto stats = mgr->getStorageStats();
+    global_file_mgr_.reset();
+    return std::make_pair(fs::path(path_to_manifest.string()), stats);
+  };
+
+  // Two genuine sidecars for the same table and epoch; only the larger one lists
+  // all the files that contain committed pages of the larger chunk.
+  const auto [small_manifest, small_stats] = make_checkpoint(root / "small", 4096);
+  const auto [large_manifest, large_stats] = make_checkpoint(root / "large", 64 * 1024);
+  ASSERT_EQ(small_stats.epoch, large_stats.epoch);
+  ASSERT_EQ(small_stats.epoch_floor, large_stats.epoch_floor);
+  ASSERT_LT(small_stats.data_file_count + small_stats.metadata_file_count,
+            large_stats.data_file_count + large_stats.metadata_file_count);
+  fs::copy_file(small_manifest, large_manifest, fs::copy_options::overwrite_existing);
+  global_file_mgr_ =
+      std::make_unique<fn::GlobalFileMgr>(0, (root / "large").string(), 2, 4096, 4096);
+  run_and_catch([&] { getFileMgr(); }, "data file metadata mismatch");
+}
+
+TEST_P(FileBufferModelTest, CheckpointSpansAndSnapshotMatchModel) {
+  const auto& [codec, page_size, manifests] = GetParam();
+  const bool sidecar = manifests || codec == "gdeflate" || codec.find("bitcomp") == 0;
+  NativeStorageCompressionGuard compression{codec != "none", codec, 1024};
+  FileBufferMetadataSidecarOnlyGuard sidecars{sidecar};
+  FileMgrManifestsGuard manifest_guard{manifests};
+  const auto live = fs::path(kTestDataDir) / "live";
+  const auto snapshot = fs::path(kTestDataDir) / "snapshot";
+  global_file_mgr_ =
+      std::make_unique<fn::GlobalFileMgr>(0, live.string(), 2, page_size, 4096);
+  if (sidecar) {
+    setMaxRollbackEpochs(0);
+  }
+  const ChunkKey key{db_id, tb_id, 77, 0};
+  auto* buffer = getFileMgr()->createBuffer(key);
+  buffer->initEncoder(SQLTypeInfo{kINT});
+  std::vector<int8_t> model(12 * 1024, 23);
+  buffer->append(model.data(), model.size());
+  getFileMgr()->checkpoint();
+  ASSERT_EQ(buffer->isStorageCompressed(), codec != "none");
+  ASSERT_EQ(buffer->isLz4StorageCompressed(), codec == "lz4");
+  ASSERT_EQ(buffer->isSnappyStorageCompressed(), codec == "snappy");
+  ASSERT_EQ(buffer->isGdeflateStorageCompressed(), codec == "gdeflate");
+  ASSERT_EQ(buffer->isBitcompStorageCompressed(), codec.find("bitcomp") == 0);
+  ASSERT_EQ(buffer->isBitcompSparseStorageCompressed(), codec == "bitcomp-sparse");
+  std::mt19937 random(451 + page_size + manifests);
+  auto verify_spans = [](const auto& spans, const std::vector<int8_t>& expected) {
+    std::vector<int8_t> actual(expected.size());
+    std::vector<bool> seen(expected.size(), false);
+    for (const auto& span : spans) {
+      ASSERT_NE(span.file_info, nullptr);
+      for (size_t row = 0; row < span.height; ++row) {
+        const auto dst = span.destination_offset + row * span.destination_pitch;
+        ASSERT_LE(dst, actual.size());
+        ASSERT_LE(span.width_bytes, actual.size() - dst);
+        auto first = seen.begin() + dst;
+        auto end = first + span.width_bytes;
+        ASSERT_EQ(std::find(first, end, true), end) << "overlapping span at " << dst;
+        std::fill(first, end, true);
+        ASSERT_EQ(span.file_info->read(span.file_offset + row * span.source_pitch,
+                                       span.width_bytes,
+                                       actual.data() + dst),
+                  span.width_bytes);
+      }
+    }
+    EXPECT_EQ(std::find(seen.begin(), seen.end(), false), seen.end());
+    EXPECT_EQ(actual, expected);
+  };
+
+  auto file_count = [&] {
+    const auto stats = getFileMgr()->getStorageStats();
+    return stats.data_file_count + stats.metadata_file_count;
+  };
+  auto committed = model;
+  auto committed_file_count = file_count();
+  int snapshots_with_extra_files = 0;
+  for (size_t step = 0; step < 24; ++step) {
+    SCOPED_TRACE(step);
+    std::vector<int8_t> bytes(4 * (1 + random() % 1500), random() % 127);
+    if (step % 3 == 0) {
+      for (auto& byte : bytes) {
+        byte = static_cast<int8_t>(random());
+      }
+      const auto offset = random() % (model.size() - bytes.size() + 1);
+      buffer->write(bytes.data(), bytes.size(), offset);
+      std::copy(bytes.begin(), bytes.end(), model.begin() + offset);
+    } else {
+      buffer->append(bytes.data(), bytes.size());
+      model.insert(model.end(), bytes.begin(), bytes.end());
+    }
+    if (step % 8 == 4) {
+      // Open an independent copy before checkpoint: only the preceding epoch is durable.
+      snapshots_with_extra_files += file_count() > committed_file_count;
+      fs::remove_all(snapshot);
+      fs::copy(
+          live, snapshot, fs::copy_options::recursive | fs::copy_options::copy_symlinks);
+      fn::GlobalFileMgr recovered(0, snapshot.string(), 2, page_size, 4096);
+      auto* durable = recovered.getFileMgr(db_id, tb_id)->getBuffer(key);
+      ASSERT_EQ(durable->size(), committed.size());
+      std::vector<int8_t> actual(committed.size());
+      durable->read(actual.data(), actual.size());
+      ASSERT_EQ(actual, committed);
+    }
+    if (step % 6 != 5) {
+      continue;
+    }
+    getFileMgr()->checkpoint();
+    committed = model;
+    committed_file_count = file_count();
+    global_file_mgr_->closeFileMgr(db_id, tb_id);
+    buffer = getFileMgr()->getBuffer(key);
+    ASSERT_EQ(buffer->size(), model.size());
+    std::vector<int8_t> actual(model.size());
+    buffer->read(actual.data(), actual.size());
+    ASSERT_EQ(actual, model);
+    const size_t offset = (model.size() / 3) + step;
+    const size_t length = model.size() - offset - 1;
+    const std::vector<int8_t> expected_slice(model.begin() + offset, model.end() - 1);
+    std::vector<int8_t> slice(length);
+    buffer->read(slice.data(), length, offset);
+    ASSERT_EQ(slice, expected_slice);
+    if (buffer->isStorageCompressed()) {
+      std::vector<int8_t> payload(buffer->storageCompressedSize());
+      buffer->readCompressedPayloadWithReaderThreads(payload.data(), 1);
+      verify_spans(buffer->getCompressedReadSpans(), payload);
+    } else {
+      verify_spans(buffer->getReadSpans(model.size(), 0), model);
+      verify_spans(buffer->getReadSpans(length, offset), expected_slice);
+    }
+  }
+  RecordProperty("snapshots_with_extra_files", snapshots_with_extra_files);
+}
+
+namespace {
+std::vector<std::string> model_codecs() {
+  std::vector<std::string> codecs{"none", "lz4", "snappy"};
+#ifdef HAVE_NVCOMP_GDEFLATE
+  codecs.emplace_back("gdeflate");
+#endif
+#ifdef HAVE_NVCOMP_BITCOMP
+  codecs.emplace_back("bitcomp-sparse");
+  codecs.emplace_back("bitcomp-default");
+#endif
+  return codecs;
+}
+}  // namespace
+
+INSTANTIATE_TEST_SUITE_P(DiskLayouts,
+                         FileBufferModelTest,
+                         testing::Combine(testing::ValuesIn(model_codecs()),
+                                          testing::Values(size_t{4096}, size_t{131072}),
+                                          testing::Bool()));
 
 TEST_F(FileMgrTest, putBuffer_update) {
   TestHelpers::TestBuffer source_buffer{std::vector<int32_t>{1}};

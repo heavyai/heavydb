@@ -312,16 +312,32 @@ bool read_file_change_token(std::ifstream& manifest_file, FileChangeToken& token
 
 enum class ManifestFileIdentity { LegacyMtime, StrongChangeToken };
 
-bool metadata_matches_manifest(std::ifstream& manifest_file,
-                               const std::vector<FileMetadata>& data_files,
-                               const ManifestFileIdentity file_identity,
-                               const bool require_matching_identity) {
+bool metadata_matches_manifest(
+    std::ifstream& manifest_file,
+    const std::vector<FileMetadata>& data_files,
+    const ManifestFileIdentity file_identity,
+    const bool require_matching_identity,
+    const std::vector<HeaderInfo>* recovered_headers = nullptr) {
   uint64_t file_count = 0;
-  if (!read_pod(manifest_file, file_count) || file_count != data_files.size()) {
+  if (!read_pod(manifest_file, file_count) || file_count > data_files.size()) {
     return false;
   }
 
-  for (const auto& data_file : data_files) {
+  if (file_count < data_files.size()) {
+    // Files are ordered by ID. An append after checkpoint can leave new files on
+    // disk, but a durable sidecar must cover every page visible at the recovered epoch.
+    const auto first_extra_id = data_files[file_count].file_id;
+    if (!recovered_headers || std::any_of(recovered_headers->begin(),
+                                          recovered_headers->end(),
+                                          [&](const HeaderInfo& h) {
+                                            return h.page.fileId >= first_extra_id;
+                                          })) {
+      return false;
+    }
+  }
+
+  for (size_t i = 0; i < file_count; ++i) {
+    const auto& data_file = data_files[i];
     int32_t file_id = -1;
     uint64_t page_size = 0;
     uint64_t file_size = 0;
@@ -1066,7 +1082,10 @@ bool FileMgr::loadFileBufferMetadataManifestAtPath(
   if (!metadata_matches_manifest(manifest_file,
                                  data_files,
                                  ManifestFileIdentity::LegacyMtime,
-                                 false /* require_matching_identity */)) {
+                                 false /* require_matching_identity */,
+                                 fileMgrVersion_ == SIDECAR_METADATA_FILE_MGR_VERSION
+                                     ? &result.header_infos
+                                     : nullptr)) {
     return invalid_manifest("data file metadata mismatch");
   }
 
