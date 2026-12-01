@@ -626,7 +626,8 @@ __device__ bool insert_or_reduce_baseline_hash_row(
     const size_t key_width,
     const size_t key_count,
     const DeviceBaselineHashReductionSlot* slots,
-    const size_t slot_count) {
+    const size_t slot_count,
+    DeviceBaselineHashReductionError& failure) {
   const auto source_key = *reinterpret_cast<const KeyType*>(source_row);
   const auto empty_key =
       static_cast<KeyType>(key_width == sizeof(int32_t) ? EMPTY_KEY_32 : EMPTY_KEY_64);
@@ -652,7 +653,14 @@ __device__ bool insert_or_reduce_baseline_hash_row(
       return true;
     }
     while (old_key == write_pending) {
+#if __CUDA_ARCH__ < 700
+      // A sibling lane may own the slot and cannot publish until this lane
+      // reconverges. Discard this reduction and let the caller use its fallback.
+      failure = DeviceBaselineHashReductionError::PendingKey;
+      return false;
+#else
       old_key = atomic_load_value(destination_key);
+#endif
     }
     if (old_key == source_key &&
         baseline_keys_match(destination_row, source_row, key_width, key_count)) {
@@ -682,6 +690,7 @@ __global__ void reduce_baseline_hash_rows_kernel(
       continue;
     }
     bool success{false};
+    auto failure = DeviceBaselineHashReductionError::CannotInsert;
     switch (key_width) {
       case sizeof(int32_t):
         success = insert_or_reduce_baseline_hash_row<int32_t>(destination_buffer,
@@ -691,7 +700,8 @@ __global__ void reduce_baseline_hash_rows_kernel(
                                                               key_width,
                                                               key_count,
                                                               slots,
-                                                              slot_count);
+                                                              slot_count,
+                                                              failure);
         break;
       case sizeof(int64_t):
         success = insert_or_reduce_baseline_hash_row<int64_t>(destination_buffer,
@@ -701,13 +711,14 @@ __global__ void reduce_baseline_hash_rows_kernel(
                                                               key_width,
                                                               key_count,
                                                               slots,
-                                                              slot_count);
+                                                              slot_count,
+                                                              failure);
         break;
       default:
         break;
     }
     if (!success) {
-      atomicCAS(error_code, 0, 1);
+      atomicCAS(error_code, 0, static_cast<int>(failure));
       return;
     }
   }
@@ -739,6 +750,7 @@ __global__ void reduce_baseline_hash_buffers_kernel(
       continue;
     }
     bool success{false};
+    auto failure = DeviceBaselineHashReductionError::CannotInsert;
     switch (key_width) {
       case sizeof(int32_t):
         success = insert_or_reduce_baseline_hash_row<int32_t>(destination_buffer,
@@ -748,7 +760,8 @@ __global__ void reduce_baseline_hash_buffers_kernel(
                                                               key_width,
                                                               key_count,
                                                               slots,
-                                                              slot_count);
+                                                              slot_count,
+                                                              failure);
         break;
       case sizeof(int64_t):
         success = insert_or_reduce_baseline_hash_row<int64_t>(destination_buffer,
@@ -758,13 +771,14 @@ __global__ void reduce_baseline_hash_buffers_kernel(
                                                               key_width,
                                                               key_count,
                                                               slots,
-                                                              slot_count);
+                                                              slot_count,
+                                                              failure);
         break;
       default:
         break;
     }
     if (!success) {
-      atomicCAS(error_code, 0, 1);
+      atomicCAS(error_code, 0, static_cast<int>(failure));
       return;
     }
   }

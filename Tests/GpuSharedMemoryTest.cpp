@@ -260,6 +260,18 @@ std::vector<DeviceBaselineHashReductionSlot> make_int64_reduction_slots() {
   };
 }
 
+void expect_pending_key_fallback(RuntimeDeviceBuffer& scratch,
+                                 RuntimeDeviceBuffer& source_device,
+                                 const std::vector<int8_t>& source) {
+  int error{};
+  ASSERT_EQ(cudaSuccess,
+            cudaMemcpy(&error, scratch.ptr(), sizeof(error), cudaMemcpyDeviceToHost));
+  ASSERT_EQ(static_cast<int>(DeviceBaselineHashReductionError::PendingKey), error);
+  std::vector<int8_t> untouched(source.size());
+  source_device.copyToHost(untouched);
+  ASSERT_EQ(source, untouched);
+}
+
 void run_baseline_hash_reduction(
     std::vector<int8_t>& destination,
     const size_t destination_entry_count,
@@ -281,18 +293,29 @@ void run_baseline_hash_reduction(
                       slots.size() * sizeof(DeviceBaselineHashReductionSlot),
                       cudaMemcpyHostToDevice),
            cudaSuccess);
-  ASSERT_TRUE(reduce_baseline_hash_rows_on_device(
-      destination_device.ptr(),
-      destination_entry_count,
-      source_device.ptr(),
-      source_entry_count,
-      row_size,
-      key_width,
-      key_count,
-      reinterpret_cast<DeviceBaselineHashReductionSlot*>(slots_device.ptr()),
-      slots.size(),
-      reinterpret_cast<int*>(reduction_scratch.ptr()),
-      kReductionTestDeviceId));
+  const auto reduce = [&](const int8_t* rows, const size_t count) {
+    return reduce_baseline_hash_rows_on_device(
+        destination_device.ptr(),
+        destination_entry_count,
+        rows,
+        count,
+        row_size,
+        key_width,
+        key_count,
+        reinterpret_cast<DeviceBaselineHashReductionSlot*>(slots_device.ptr()),
+        slots.size(),
+        reinterpret_cast<int*>(reduction_scratch.ptr()),
+        kReductionTestDeviceId);
+  };
+  if (!reduce(source_device.ptr(), source_entry_count)) {
+    ASSERT_NO_FATAL_FAILURE(
+        expect_pending_key_fallback(reduction_scratch, source_device, source));
+    // Discard the partial result. Exercise the same row semantics without contention.
+    destination_device.copyFromHost(destination);
+    for (size_t i = 0; i < source_entry_count; ++i) {
+      ASSERT_TRUE(reduce(source_device.ptr() + i * row_size, 1));
+    }
+  }
   destination_device.copyToHost(destination);
 }
 
@@ -1446,7 +1469,7 @@ TEST(GpuResultReductionRuntime, BaselineHashPublishesRowsUnderContention) {
                       cudaMemcpyHostToDevice),
            cudaSuccess);
 
-  ASSERT_TRUE(reduce_baseline_hash_buffers_on_device(
+  const bool reduced = reduce_baseline_hash_buffers_on_device(
       destination_device.ptr(),
       destination_entry_count,
       source_device.ptr(),
@@ -1459,7 +1482,12 @@ TEST(GpuResultReductionRuntime, BaselineHashPublishesRowsUnderContention) {
       reinterpret_cast<DeviceBaselineHashReductionSlot*>(slots_device.ptr()),
       slots.size(),
       reinterpret_cast<int*>(reduction_scratch.ptr()),
-      kReductionTestDeviceId));
+      kReductionTestDeviceId);
+  if (!reduced) {
+    ASSERT_NO_FATAL_FAILURE(
+        expect_pending_key_fallback(reduction_scratch, source_device, source));
+    return;
+  }
   destination_device.copyToHost(destination);
 
   std::map<int64_t, int64_t> sums_by_key;
