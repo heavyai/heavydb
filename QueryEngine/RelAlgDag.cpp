@@ -2833,7 +2833,7 @@ void append_projected_join_input(
   }
   CHECK_LT(static_cast<size_t>(old_idx), join_node->size());
   old_to_new_index_map.emplace(old_idx, static_cast<unsigned>(scalar_exprs.size()));
-  const auto ref = resolve_output_reference(join_node, old_idx);
+  const auto ref = get_node_output(join_node).at(old_idx);
   scalar_exprs.emplace_back(
       std::make_unique<RexInput>(ref.getSourceNode(), ref.getIndex()));
   fields.emplace_back("");

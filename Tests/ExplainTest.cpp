@@ -193,6 +193,23 @@ TEST_F(JoinNormalizationTest, AggregateReadsBothDerivedInputs) {
   }
 }
 
+TEST_F(JoinNormalizationTest, NestedJoinAndDuplicateProjectedColumns) {
+  for (const bool rewrites : {false, true}) {
+    SCOPED_TRACE(rewrites);
+    setRewrites(rewrites);
+    sqlAndCompareResult(
+        "SELECT s.id, f.x FROM "
+        "(SELECT a.id, b.z FROM join_norm_fact a LEFT JOIN join_norm_dim b "
+        " ON a.id = b.id WHERE b.z IS NULL) s JOIN join_norm_fact f ON s.id=f.id;",
+        {{i(4), i(40)}});
+    sqlAndCompareResult(
+        "SELECT SUM(s.a), SUM(s.b), SUM(d.z) FROM "
+        "(SELECT id, x AS a, x AS b FROM join_norm_fact WHERE y > 1) s "
+        "JOIN join_norm_dim d ON s.id=d.id;",
+        {{i(130), i(130), i(1301)}});
+  }
+}
+
 TEST_F(JoinNormalizationTest, AverageRetainsMixedWidthDerivedColumnOrdinals) {
   sql("CREATE TABLE norm_avg_l (x INT NOT NULL, w TINYINT, y INT, z SMALLINT);");
   ScopeGuard drop_l = [&] { sql("DROP TABLE norm_avg_l;"); };

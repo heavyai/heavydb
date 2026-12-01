@@ -539,6 +539,11 @@ bool is_inlineable_scalar_compound(const RelCompound* compound) {
       compound->isUpdateViaSelect() || compound->isDeleteViaSelect()) {
     return false;
   }
+  // The parent join consumes this work unit's columns, not its join's inputs.
+  if (dynamic_cast<const RelJoin*>(compound->getInput(0)) ||
+      dynamic_cast<const RelLeftDeepInnerJoin*>(compound->getInput(0))) {
+    return false;
+  }
   for (size_t scalar_idx = 0; scalar_idx < compound->getScalarSourcesSize();
        ++scalar_idx) {
     if (!compound->getScalarSource(scalar_idx) ||
