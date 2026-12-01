@@ -3309,15 +3309,13 @@ class RelAlgDag : public boost::noncopyable {
   // todo(yoonmin): simplify and improve query register logic
   void registerQueryHints(std::shared_ptr<RelAlgNode> node,
                           Hints* hints_delivered,
-                          RegisteredQueryHint& global_query_hint,
-                          const bool allow_inherited_local_hints = false) {
+                          RegisteredQueryHint& global_query_hint) {
     std::optional<bool> has_global_columnar_output_hint = std::nullopt;
     std::optional<bool> has_global_rowwise_output_hint = std::nullopt;
     RegisteredQueryHint query_hint;
     for (auto it = hints_delivered->begin(); it != hints_delivered->end(); it++) {
       auto target = it->second;
-      if (!target.getInteritPath().empty() &&
-          (!allow_inherited_local_hints || target.isGlobalHint())) {
+      if (!target.getInteritPath().empty()) {
         continue;
       }
       auto hint_type = it->first;

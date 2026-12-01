@@ -2225,14 +2225,10 @@ void materialize_nested_join_inputs(std::vector<std::shared_ptr<RelAlgNode>>& no
 
 void handle_query_hint(const std::vector<std::shared_ptr<RelAlgNode>>& nodes,
                        RelAlgDag& rel_alg_dag) noexcept {
-  // Query hints can be delivered by hint-aware relational nodes.
-  // When Calcite attaches a hint to a top-sort node, register it on the
-  // sort input because that child work unit owns resultset caching.
+  // Register hints on the node that received them, including a top-level sort.
   RegisteredQueryHint global_query_hint;
   for (auto node : nodes) {
     Hints* hint_delivered = nullptr;
-    auto hint_registration_node = node;
-    bool allow_inherited_local_hints = false;
     const auto agg_node = std::dynamic_pointer_cast<RelAggregate>(node);
     if (agg_node) {
       if (agg_node->hasDeliveredHint()) {
@@ -2264,10 +2260,7 @@ void handle_query_hint(const std::vector<std::shared_ptr<RelAlgNode>>& nodes,
       }
     }
     if (hint_delivered && !hint_delivered->empty()) {
-      rel_alg_dag.registerQueryHints(hint_registration_node,
-                                     hint_delivered,
-                                     global_query_hint,
-                                     allow_inherited_local_hints);
+      rel_alg_dag.registerQueryHints(node, hint_delivered, global_query_hint);
     }
   }
   // the current rel_alg_dag may contain global query hints from the subquery
@@ -4037,8 +4030,7 @@ class RelAlgDispatcher {
         offset,
         inputs.front());
     if (sort_ra.HasMember("hints")) {
-      // Calcite 1.41 emits top-sort hints in RA JSON. Retain them so
-      // handle_query_hint can register the hint on the sort input work unit.
+      // Calcite can attach query-block hints directly to the sort.
       getRelAlgHints(sort_ra, ret);
     }
     return ret;
