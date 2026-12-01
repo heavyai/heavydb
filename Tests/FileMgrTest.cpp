@@ -2321,6 +2321,31 @@ TEST_F(FileMgrTest, native_storage_compression_reads_logical_subranges) {
   }
 }
 
+TEST_F(FileMgrTest, ZeroByteReadLeavesDestinationUnchanged) {
+  for (const bool compressed : {false, true}) {
+    SCOPED_TRACE(compressed);
+    NativeStorageCompressionGuard guard{compressed, "snappy", 1024};
+    const ChunkKey key{db_id, tb_id, compressed ? 2 : 1, 0};
+    TestHelpers::TestBuffer source{SQLTypeInfo{kINT}};
+    std::vector<int32_t> values(4096, 73);
+    append_data(&source, values);
+    auto mgr = getFileMgr();
+    auto* buf = mgr->putBuffer(key, &source);
+    ASSERT_EQ(buf->isSnappyStorageCompressed(), compressed);
+
+    const size_t offset = sizeof(int32_t);
+    const std::vector<int8_t> sentinel(source.size(), 42);
+    auto out = sentinel;
+    buf->read(out.data(), 0, offset);
+    EXPECT_EQ(out, sentinel);
+
+    buf->readWithReaderThreads(out.data(), 0, offset, 1);
+    const auto length = source.size() - offset;
+    EXPECT_EQ(std::memcmp(out.data(), values.data() + 1, length), 0);
+    EXPECT_TRUE(std::equal(out.begin() + length, out.end(), sentinel.begin() + length));
+  }
+}
+
 TEST_F(FileMgrTest, native_storage_compression_rewrite_uses_explicit_codec) {
   NativeStorageCompressionGuard compression_guard{true, "snappy", 1024};
   const ChunkKey compressed_key{db_id, tb_id, 53, 0};

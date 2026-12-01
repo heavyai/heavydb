@@ -980,7 +980,9 @@ void FileBuffer::read(int8_t* const dst,
   if (dstBufferType != CPU_LEVEL) {
     LOG(FATAL) << "Unsupported Buffer type";
   }
-  readWithReaderThreads(dst, numBytes, offset, fm_->getNumReaderThreads());
+  if (numBytes != 0) {
+    readWithReaderThreads(dst, numBytes, offset, fm_->getNumReaderThreads());
+  }
 }
 
 void FileBuffer::readWithReaderThreads(int8_t* const dst,
