@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <initializer_list>
 #include <iostream>
 #include <memory>
 #include <numeric>
@@ -86,9 +87,25 @@ class DeviceToDeviceBenchmark : public benchmark::Fixture {
   void SetUp(benchmark::State& state) override {
     benchmark::Fixture::SetUp(state);
 
+    saved_mode_ = g_peer_copy_mode;
     if (g_benchmark_env.device_count_ < 2) {
       state.SkipWithMessage("device-to-device benchmark requires at least two GPUs");
       return;
+    }
+    g_peer_copy_mode = state.range(3);
+    switch (g_peer_copy_mode) {
+      case CudaMgr_Namespace::kPeerCopyModeLegacy:
+        state.SetLabel("legacy");
+        break;
+      case CudaMgr_Namespace::kPeerCopyModeDirect:
+        state.SetLabel("direct");
+        break;
+      case CudaMgr_Namespace::kPeerCopyModeStaged:
+        state.SetLabel("staged");
+        break;
+      case CudaMgr_Namespace::kPeerCopyModeHost:
+        state.SetLabel("host");
+        break;
     }
     num_transfer_bytes_ = state.range(0);
     src_device_id_ = state.range(1);
@@ -99,10 +116,8 @@ class DeviceToDeviceBenchmark : public benchmark::Fixture {
     state.counters["dest_device"] = dest_device_id_;
 
     cuda_mgr_ = g_benchmark_env.cuda_mgr_.get();
-    if (!cuda_mgr_->canAccessPeer(dest_device_id_, src_device_id_)) {
-      state.SkipWithError("CUDA reports no peer access for this GPU pair");
-      return;
-    }
+    state.counters["peer_capable"] =
+        cuda_mgr_->canAccessPeer(dest_device_id_, src_device_id_);
 
     try {
       verify_phase_ = "allocating source buffer";
@@ -129,12 +144,15 @@ class DeviceToDeviceBenchmark : public benchmark::Fixture {
   }
 
   void TearDown(benchmark::State& state) override {
+    g_peer_copy_mode = saved_mode_;
     if (cuda_mgr_) {
       if (src_device_buffer_) {
         cuda_mgr_->freeDeviceMem(src_device_buffer_);
+        src_device_buffer_ = nullptr;
       }
       if (dest_device_buffer_) {
         cuda_mgr_->freeDeviceMem(dest_device_buffer_);
+        dest_device_buffer_ = nullptr;
       }
     }
     benchmark::Fixture::TearDown(state);
@@ -184,6 +202,7 @@ class DeviceToDeviceBenchmark : public benchmark::Fixture {
   }
 
   int64_t num_transfer_bytes_{0};
+  int saved_mode_{};
   int32_t src_device_id_{0};
   int32_t dest_device_id_{0};
   int8_t* src_device_buffer_{nullptr};
@@ -254,9 +273,11 @@ class PeerStagingBenchmark : public benchmark::Fixture {
       }
       if (src_device_buffer_) {
         cuda_mgr_->freePeerCopyableDeviceMem(src_device_buffer_, src_device_id_);
+        src_device_buffer_ = nullptr;
       }
       if (dest_device_buffer_) {
         cuda_mgr_->freePeerCopyableDeviceMem(dest_device_buffer_, dest_device_id_);
+        dest_device_buffer_ = nullptr;
       }
     }
     benchmark::Fixture::TearDown(state);
@@ -340,6 +361,7 @@ BENCHMARK_DEFINE_F(DeviceToDeviceBenchmark, CudaMgrCopy)(benchmark::State& state
                                   src_device_id_,
                                   tag_,
                                   cuda_stream_);
+    cuda_mgr_->synchronizeDevice(dest_device_id_);
   }
   state.SetBytesProcessed(state.iterations() * num_transfer_bytes_);
 }
@@ -378,7 +400,8 @@ BENCHMARK_DEFINE_F(PeerStagingBenchmark, DirectPeerCopy)(benchmark::State& state
   state.SetBytesProcessed(state.iterations() * num_transfer_bytes_);
 }
 
-void argGenerator(benchmark::internal::Benchmark* bench) {
+void argGenerator(benchmark::internal::Benchmark* bench,
+                  std::initializer_list<int> modes) {
   size_t arg_count{0};
   for (int64_t transfer_buffer_size = g_benchmark_env.min_transfer_buffer_size_;
        transfer_buffer_size <= g_benchmark_env.max_transfer_buffer_size_;
@@ -390,8 +413,15 @@ void argGenerator(benchmark::internal::Benchmark* bench) {
         if (src_device == dest_device) {
           continue;
         }
-        bench->Args({transfer_buffer_size, src_device, dest_device});
-        arg_count++;
+        if (modes.size()) {
+          for (auto mode : modes) {
+            bench->Args({transfer_buffer_size, src_device, dest_device, mode});
+            ++arg_count;
+          }
+        } else {
+          bench->Args({transfer_buffer_size, src_device, dest_device});
+          ++arg_count;
+        }
       }
     }
   }
@@ -405,9 +435,21 @@ void argGenerator(benchmark::internal::Benchmark* bench) {
             << "\nDevice count: " << g_benchmark_env.device_count_ << "\n\n";
 }
 
-BENCHMARK_REGISTER_F(DeviceToDeviceBenchmark, CudaMgrCopy)->Apply(argGenerator);
-BENCHMARK_REGISTER_F(DeviceToDeviceBenchmark, HostStagedCopy)->Apply(argGenerator);
-BENCHMARK_REGISTER_F(PeerStagingBenchmark, DirectPeerCopy)->Apply(argGenerator);
+BENCHMARK_REGISTER_F(DeviceToDeviceBenchmark, CudaMgrCopy)
+    ->Apply([](auto* bench) {
+      using namespace CudaMgr_Namespace;
+      argGenerator(bench,
+                   {kPeerCopyModeLegacy,
+                    kPeerCopyModeDirect,
+                    kPeerCopyModeStaged,
+                    kPeerCopyModeHost});
+    }) -> UseRealTime();
+BENCHMARK_REGISTER_F(DeviceToDeviceBenchmark, HostStagedCopy)
+    ->Apply([](auto* bench) {
+      argGenerator(bench, {CudaMgr_Namespace::kPeerCopyModeHost});
+    }) -> UseRealTime();
+BENCHMARK_REGISTER_F(PeerStagingBenchmark, DirectPeerCopy)
+    ->Apply([](auto* bench) { argGenerator(bench, {}); }) -> UseRealTime();
 
 }  // namespace
 
