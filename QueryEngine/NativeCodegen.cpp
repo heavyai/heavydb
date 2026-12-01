@@ -1266,14 +1266,7 @@ std::unordered_set<llvm::Function*> findAliveRuntimeFuncs(
   return visited;
 }
 
-std::string sha1_hex(const void* const data, const size_t size) {
-  std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
-  unsigned int digest_size{0};
-  if (EVP_Digest(data, size, digest.data(), &digest_size, EVP_sha1(), nullptr) != 1 ||
-      digest_size != size_t{20}) {
-    throw std::runtime_error("Failed to compute GPU cubin cache SHA-1 digest");
-  }
-
+std::string format_sha1(const unsigned char* digest, const unsigned int digest_size) {
   std::ostringstream out;
   out << std::hex << std::setfill('0');
   for (size_t i = 0; i < digest_size; ++i) {
@@ -1282,22 +1275,46 @@ std::string sha1_hex(const void* const data, const size_t size) {
   return out.str();
 }
 
+std::string sha1_hex(const void* const data, const size_t size) {
+  std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
+  unsigned int digest_size{0};
+  if (EVP_Digest(data, size, digest.data(), &digest_size, EVP_sha1(), nullptr) != 1 ||
+      digest_size != size_t{20}) {
+    throw std::runtime_error("Failed to compute GPU cubin cache SHA-1 digest");
+  }
+  return format_sha1(digest.data(), digest_size);
+}
+
 std::string sha1_hex(const std::string& data) {
   return sha1_hex(data.data(), data.size());
 }
 
-std::string read_file_for_hash(const boost::filesystem::path& path) {
+std::string hash_file_contents(const boost::filesystem::path& path) {
   std::ifstream input(path.string(), std::ios::binary);
   if (!input) {
     throw std::runtime_error("Failed to open GPU code cache input file: " +
                              path.string());
   }
-  return std::string(std::istreambuf_iterator<char>(input),
-                     std::istreambuf_iterator<char>());
-}
-
-std::string hash_file_contents(const boost::filesystem::path& path) {
-  return sha1_hex(read_file_for_hash(path));
+  std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(),
+                                                              EVP_MD_CTX_free);
+  if (!ctx || EVP_DigestInit_ex(ctx.get(), EVP_sha1(), nullptr) != 1) {
+    throw std::runtime_error("Failed to initialize GPU cache fingerprint");
+  }
+  std::array<char, 64 * 1024> chunk;
+  while (input) {
+    input.read(chunk.data(), chunk.size());
+    if (EVP_DigestUpdate(ctx.get(), chunk.data(), input.gcount()) != 1) {
+      throw std::runtime_error("Failed to hash GPU cache input: " + path.string());
+    }
+  }
+  std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
+  unsigned int digest_size{0};
+  if (input.bad() || !input.eof() ||
+      EVP_DigestFinal_ex(ctx.get(), digest.data(), &digest_size) != 1 ||
+      digest_size != size_t{20}) {
+    throw std::runtime_error("Failed to finish GPU cache fingerprint: " + path.string());
+  }
+  return format_sha1(digest.data(), digest_size);
 }
 
 boost::filesystem::path gpu_runtime_input_path(const std::string& filename) {
@@ -1965,8 +1982,9 @@ std::shared_ptr<GpuCompilationContext> CodeGenerator::generateNativeGPUCode(
     throw QueryMustRunOnCpu();
   }
   LOG(PTX) << "PTX for the GPU:\n" << ptx << "\nEnd of PTX";
-  const auto ptx_digest = sha1_hex(ptx);
-  if (can_use_persistent_gpu_cubin_cache(executor)) {
+  const auto use_persistent_cache = can_use_persistent_gpu_cubin_cache(executor);
+  const auto ptx_digest = use_persistent_cache ? sha1_hex(ptx) : std::string{};
+  if (use_persistent_cache) {
     auto cached_cubin = read_gpu_cubin_cache(
         code_cache_key, gpu_target.cuda_mgr, /*require_current_executable=*/false);
     if (cached_cubin && cached_cubin->ptx_digest == ptx_digest) {
@@ -1994,7 +2012,7 @@ std::shared_ptr<GpuCompilationContext> CodeGenerator::generateNativeGPUCode(
   }
   CubinResult cubin_result = ptx_to_cubin(
       ptx, gpu_target.cuda_mgr, *executor->getAvailableDevicesToProcessQuery().begin());
-  if (can_use_persistent_gpu_cubin_cache(executor)) {
+  if (use_persistent_cache) {
     write_gpu_cubin_cache(code_cache_key, gpu_target.cuda_mgr, cubin_result, ptx_digest);
   }
   auto gpu_compilation_context = std::make_shared<GpuCompilationContext>(
