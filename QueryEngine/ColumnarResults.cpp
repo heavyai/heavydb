@@ -61,6 +61,28 @@ size_t checked_size_multiply(const size_t lhs,
   return lhs * rhs;
 }
 
+// Input intervals are ordered by logical entry index (including any permutation).
+// OFFSET and LIMIT count occupied rows, not hash slots or worker completions.
+std::vector<size_t> select_output_rows(std::vector<std::vector<size_t>>& intervals,
+                                       size_t skip,
+                                       const size_t limit,
+                                       const size_t expected_count) {
+  auto remaining = limit ? limit : std::numeric_limits<size_t>::max();
+  std::vector<size_t> offsets{0};
+  offsets.reserve(intervals.size() + 1);
+  for (auto& entries : intervals) {
+    const auto first = std::min(skip, entries.size());
+    const auto count = std::min(remaining, entries.size() - first);
+    entries.resize(first + count);
+    entries.erase(entries.begin(), entries.begin() + first);
+    skip -= first;
+    remaining -= count;
+    offsets.push_back(offsets.back() + count);
+  }
+  CHECK_EQ(offsets.back(), expected_count);
+  return offsets;
+}
+
 inline int64_t fixed_encoding_nullable_val(const int64_t val,
                                            const SQLTypeInfo& type_info) {
   if (type_info.get_compression() != kENCODING_NONE) {
@@ -411,7 +433,7 @@ ColumnarResults::ColumnarResults(std::shared_ptr<RowSetMemoryOwner> row_set_mem_
                                  const std::vector<size_t>& selected_column_indices)
     : column_buffers_(num_columns)
     , direct_columnar_conversion_(can_use_direct_columnar_conversion(rows, target_types))
-    , num_rows_(rows.entryCount())
+    , num_rows_(direct_columnar_conversion_ ? rows.entryCount() : rows.rowCount())
     , target_types_(target_types)
     , parallel_conversion_(is_parallel_execution_enforced ||
                            result_set::use_parallel_algorithms(rows))
@@ -547,7 +569,14 @@ ColumnarResults::ColumnarResults(std::shared_ptr<RowSetMemoryOwner> row_set_mem_
       }
       // The column buffer will be initialized either directly or
       // through iteration.
-      auto const buf_size = num_rows_ * padded_target_sizes_[i];
+      if (!direct_columnar_conversion_) {
+        // writeBackCell indexes the destination by its type, not its input slot.
+        CHECK_GT(ti.get_size(), 0);
+        padded_target_sizes_[i] =
+            std::max(padded_target_sizes_[i], static_cast<size_t>(ti.get_size()));
+      }
+      auto const buf_size = checked_size_multiply(
+          num_rows_, padded_target_sizes_[i], "Columnar result byte size overflow");
       VLOG(1) << "Allocate " << buf_size << " bytes for columnarized buffer of " << i
               << "-th column (column size: " << padded_target_sizes_[i] << ")";
       column_buffers_[i] = row_set_mem_owner->allocate(buf_size, thread_idx_);
@@ -784,7 +813,7 @@ void ColumnarResults::materializeAllColumnsThroughIteration(const ResultSet& row
       return;
     }
 
-    if (row_order_mode_ == RowOrderMode::Unordered) {
+    if (row_order_mode_ == RowOrderMode::Unordered && !rows.isTruncated()) {
       std::atomic<size_t> row_idx{0};
       std::vector<threading::future<void>> conversion_threads;
       conversion_threads.reserve(intervals.size());
@@ -793,6 +822,7 @@ void ColumnarResults::materializeAllColumnsThroughIteration(const ResultSet& row
             const auto crt_row = rows.getRowAtNoTranslations(i);
             if (!crt_row.empty()) {
               const auto cur_row_idx = row_idx.fetch_add(1);
+              CHECK_LT(cur_row_idx, num_rows_);
               for (size_t col_idx = 0; col_idx < num_columns; ++col_idx) {
                 auto& type_info = target_types_[col_idx];
                 writeBackCell(crt_row[col_idx],
@@ -869,14 +899,8 @@ void ColumnarResults::materializeAllColumnsThroughIteration(const ResultSet& row
     } catch (...) {
       throw;
     }
-    std::vector<size_t> row_counts(intervals.size(), 0);
-    for (size_t interval_idx = 0; interval_idx < intervals.size(); ++interval_idx) {
-      row_counts[interval_idx] = row_indices[interval_idx].size();
-    }
-    std::vector<size_t> row_offsets(row_counts.size() + 1, 0);
-    std::partial_sum(row_counts.begin(), row_counts.end(), row_offsets.begin() + 1);
-    num_rows_ = row_offsets.back();
-    CHECK_EQ(num_rows_, logical_row_count);
+    const auto row_offsets =
+        select_output_rows(row_indices, rows.drop_first_, rows.getLimit(), num_rows_);
 
     std::vector<threading::future<void>> conversion_threads;
     conversion_threads.reserve(intervals.size());
@@ -931,6 +955,7 @@ void ColumnarResults::materializeAllColumnsThroughIteration(const ResultSet& row
       done = true;
       return;
     }
+    CHECK_LT(row_idx, num_rows_);
     for (size_t i = 0; i < num_columns; ++i) {
       auto& type_info = target_types_[i];
       writeBackCell(crt_row[i], row_idx, type_info, column_buffers_[i]);
@@ -999,13 +1024,8 @@ void ColumnarResults::materializeSelectedColumnsThroughIteration(
     worker.get();
   }
 
-  std::vector<size_t> row_offsets(row_indices.size() + 1, 0);
-  for (size_t interval_idx = 0; interval_idx < row_indices.size(); ++interval_idx) {
-    row_offsets[interval_idx + 1] =
-        row_offsets[interval_idx] + row_indices[interval_idx].size();
-  }
-  num_rows_ = row_offsets.back();
-  CHECK_EQ(num_rows_, rows.rowCount());
+  const auto row_offsets =
+      select_output_rows(row_indices, rows.drop_first_, rows.getLimit(), num_rows_);
 
   std::vector<bool> targets_to_skip(num_columns, true);
   for (size_t col_idx = 0; col_idx < num_columns; ++col_idx) {
