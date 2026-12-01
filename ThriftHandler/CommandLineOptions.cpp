@@ -90,6 +90,7 @@ extern bool g_enable_gpu_input_compressed_pipeline;
 extern bool g_enable_gpu_input_compressed_peer_exchange;
 extern std::string g_gpu_input_cpu_buffer_bypass_mode;
 extern size_t g_jump_buffer_slots_per_device;
+extern bool g_enable_numa_local_jump_buffers;
 extern bool g_enable_lazy_jump_buffer_allocation;
 extern bool g_enable_background_jump_buffer_allocation;
 extern std::string g_peer_copy_mode_name;
@@ -1326,6 +1327,12 @@ void CommandLineOptions::fillDeveloperOptions() {
       "Number of concurrent pinned jump-buffer transfers allowed per GPU. Each slot "
       "allocates jump-buffer-size bytes of pinned host memory per GPU.");
   desc.add_options()(
+      "enable-numa-local-jump-buffers",
+      po::value<bool>(&g_enable_numa_local_jump_buffers)
+          ->default_value(g_enable_numa_local_jump_buffers)
+          ->implicit_value(true),
+      "Prefer the GPU-local host NUMA node when allocating pinned jump buffers.");
+  desc.add_options()(
       "enable-lazy-jump-buffer-allocation",
       po::value<bool>(&g_enable_lazy_jump_buffer_allocation)
           ->default_value(g_enable_lazy_jump_buffer_allocation),
@@ -1350,7 +1357,8 @@ void CommandLineOptions::fillDeveloperOptions() {
       "peer-copy-mode",
       po::value<std::string>(&g_peer_copy_mode_name)
           ->default_value(g_peer_copy_mode_name),
-      "Cross-GPU device-to-device copy transport. 'direct' uses CUDA peer copies "
+      "Cross-GPU device-to-device copy transport. 'legacy' uses the original CUDA "
+      "peer copy and waits when a stream is supplied. 'direct' uses CUDA peer copies "
       "directly when peer access is available, 'staged' uses per-GPU-pair peer-copy "
       "staging buffers, and 'host' forces host-staged fallback.");
   desc.add_options()(
@@ -2503,14 +2511,18 @@ void CommandLineOptions::validate() {
             << g_jump_buffer_min_d2h_transfer_threshold;
 
   LOG(INFO) << "Peer-copy mode is set to " << g_peer_copy_mode_name;
-  if (g_peer_copy_mode_name == "direct") {
+  LOG(INFO) << "enable-numa-local-jump-buffers=" << g_enable_numa_local_jump_buffers;
+  if (g_peer_copy_mode_name == "legacy") {
+    g_peer_copy_mode = CudaMgr_Namespace::kPeerCopyModeLegacy;
+  } else if (g_peer_copy_mode_name == "direct") {
     g_peer_copy_mode = CudaMgr_Namespace::kPeerCopyModeDirect;
   } else if (g_peer_copy_mode_name == "staged") {
     g_peer_copy_mode = CudaMgr_Namespace::kPeerCopyModeStaged;
   } else if (g_peer_copy_mode_name == "host") {
     g_peer_copy_mode = CudaMgr_Namespace::kPeerCopyModeHost;
   } else {
-    throw std::runtime_error("peer-copy-mode must be one of: direct, staged, host");
+    throw std::runtime_error(
+        "peer-copy-mode must be one of: legacy, direct, staged, host");
   }
   LOG(INFO) << "Peer-copy staging buffer size is set to "
             << g_peer_copy_staging_buffer_size;
