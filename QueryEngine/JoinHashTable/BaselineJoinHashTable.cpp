@@ -58,7 +58,7 @@ std::shared_ptr<BaselineJoinHashTable> BaselineJoinHashTable::getInstance(
   const auto& inner_outer_cols = inner_outer_pairs.first;
   const auto& col_pairs_string_op_infos = inner_outer_pairs.second;
   HashJoin::checkStringEncodingForHashJoin(
-      inner_outer_cols, executor->getTemporaryTables(), table_id_to_node_map);
+      inner_outer_cols, executor, table_id_to_node_map);
   auto join_hash_table = std::shared_ptr<BaselineJoinHashTable>(
       new BaselineJoinHashTable(condition,
                                 join_type,

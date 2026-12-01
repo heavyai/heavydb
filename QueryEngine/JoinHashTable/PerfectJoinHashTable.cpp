@@ -220,8 +220,7 @@ std::shared_ptr<PerfectJoinHashTable> PerfectJoinHashTable::getInstance(
   const auto& inner_outer_string_op_infos = cols_and_string_op_infos.second;
   const auto inner_col = cols.first;
   CHECK(inner_col);
-  HashJoin::checkStringEncodingForHashJoin(
-      {cols}, executor->getTemporaryTables(), table_id_to_node_map);
+  HashJoin::checkStringEncodingForHashJoin({cols}, executor, table_id_to_node_map);
   const auto& ti = inner_col->get_type_info();
   auto col_range =
       getExpressionRange(ti.is_string() ? cols.second : inner_col, query_infos, executor);
