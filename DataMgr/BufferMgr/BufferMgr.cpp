@@ -129,7 +129,7 @@ AbstractBuffer* BufferMgr::createBufferUnlocked(const ChunkKey& chunk_key,
   // so can't be evicted)
   try {
     allocateBuffer(buffer_seg_it, actual_chunk_page_size, initial_size);
-  } catch (const OutOfMemory&) {
+  } catch (...) {
     auto buffer_it = getChunkSegment(chunk_key);
     CHECK(buffer_it.has_value());
     deleteBufferUnlocked(chunk_key);
@@ -851,17 +851,14 @@ std::vector<AbstractBuffer*> BufferMgr::getBuffers(
   }
 
   struct AggregatedRequest {
-    ChunkKey key;
     size_t num_bytes{0};
     std::vector<size_t> request_indices;
+    bool created{false};
   };
 
   std::map<ChunkKey, AggregatedRequest> aggregated_requests;
   for (size_t request_idx = 0; request_idx < requests.size(); ++request_idx) {
     auto& request = aggregated_requests[requests[request_idx].key];
-    if (request.request_indices.empty()) {
-      request.key = requests[request_idx].key;
-    }
     request.num_bytes = std::max(request.num_bytes, requests[request_idx].num_bytes);
     request.request_indices.push_back(request_idx);
   }
@@ -874,80 +871,64 @@ std::vector<AbstractBuffer*> BufferMgr::getBuffers(
   }
 
   std::vector<AbstractBuffer*> buffers(requests.size(), nullptr);
-  std::vector<AggregatedRequest> buffers_to_create;
   std::vector<Data_Namespace::BufferFetchRequest> fetch_requests;
   std::vector<AbstractBuffer*> fetch_dest_buffers;
-  std::vector<ChunkKey> created_buffer_keys;
+  try {
+    {
+      // Reserve may evict unpinned buffers, so pin every hit before creating misses.
+      std::shared_lock<std::shared_mutex> slab_lock(slab_mutex_);
+      for (const auto& [key, request] : aggregated_requests) {
+        auto segment = getChunkSegment(key);
+        if (!segment) {
+          continue;
+        }
+        auto* buffer = segment.value()->getBuffer();
+        CHECK(buffer);
+        for (const auto idx : request.request_indices) {
+          buffer->pin();
+          buffers[idx] = buffer;
+        }
+        segment.value()->setLastTouched(incrementEpoch());
+        if (buffer->size() < request.num_bytes) {
+          fetch_requests.push_back({key, request.num_bytes});
+          fetch_dest_buffers.push_back(buffer);
+        }
+      }
+    }
 
-  {
-    std::shared_lock<std::shared_mutex> slab_lock(slab_mutex_);
-    for (const auto& [key, request] : aggregated_requests) {
-      auto buffer_it = getChunkSegment(key);
-      if (!buffer_it.has_value()) {
-        buffers_to_create.push_back(request);
+    for (auto& [key, request] : aggregated_requests) {
+      const auto first = request.request_indices.front();
+      if (buffers[first]) {
         continue;
       }
+      auto* buffer = createBufferUnlocked(key, page_size_, request.num_bytes);
+      request.created = true;
+      for (const auto idx : request.request_indices) {
+        if (idx != first) {
+          buffer->pin();
+        }
+        buffers[idx] = buffer;
+      }
+      fetch_requests.push_back({key, request.num_bytes});
+      fetch_dest_buffers.push_back(buffer);
+    }
 
-      auto buffer = buffer_it.value()->getBuffer();
-      CHECK(buffer);
-      for (size_t i = 0; i < request.request_indices.size(); ++i) {
-        buffer->pin();
-      }
-      buffer_it.value()->setLastTouched(incrementEpoch());
-      for (const auto request_idx : request.request_indices) {
-        buffers[request_idx] = buffer;
-      }
-      if (buffer->size() < request.num_bytes) {
-        fetch_requests.push_back({key, request.num_bytes});
-        fetch_dest_buffers.push_back(buffer);
-      }
-    }
-  }
-
-  for (const auto& request : buffers_to_create) {
-    auto buffer = createBufferUnlocked(request.key, page_size_, request.num_bytes);
-    for (size_t i = 1; i < request.request_indices.size(); ++i) {
-      buffer->pin();
-    }
-    for (const auto request_idx : request.request_indices) {
-      buffers[request_idx] = buffer;
-    }
-    created_buffer_keys.push_back(request.key);
-    fetch_requests.push_back({request.key, request.num_bytes});
-    fetch_dest_buffers.push_back(buffer);
-  }
-
-  const auto cleanup_failed_batch = [&] {
-    for (const auto& [key, request] : aggregated_requests) {
-      if (std::find(created_buffer_keys.begin(), created_buffer_keys.end(), key) !=
-          created_buffer_keys.end()) {
-        continue;
-      }
-      auto* buffer = buffers[request.request_indices.front()];
-      CHECK(buffer);
-      for (size_t i = 0; i < request.request_indices.size(); ++i) {
-        buffer->unPin();
-      }
-    }
-    for (const auto& key : created_buffer_keys) {
-      deleteBufferUnlocked(key);
-    }
-  };
-
-  if (!fetch_requests.empty()) {
-    try {
+    if (!fetch_requests.empty()) {
       parent_mgr_->fetchBuffers(fetch_requests, fetch_dest_buffers);
-    } catch (const foreign_storage::ForeignStorageException& error) {
-      cleanup_failed_batch();
-      LOG(WARNING) << "Get chunks - Could not load chunks from foreign storage. "
-                   << "Error was " << error.what();
-      throw;
-    } catch (const std::exception& error) {
-      cleanup_failed_batch();
-      LOG(FATAL) << "Get chunks - Could not find chunks in buffer pool or parent "
-                    "buffer pools. Error was "
-                 << error.what();
     }
+  } catch (...) {
+    for (const auto& [key, request] : aggregated_requests) {
+      if (request.created) {
+        deleteBufferUnlocked(key);
+      } else {
+        for (const auto idx : request.request_indices) {
+          if (buffers[idx]) {
+            buffers[idx]->unPin();
+          }
+        }
+      }
+    }
+    throw;
   }
 
   return buffers;

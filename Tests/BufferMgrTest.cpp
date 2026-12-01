@@ -1999,6 +1999,28 @@ TEST_P(BufferMgrTest, GetBuffersForeignStorageExceptionRollsBackPinsAndCreations
   EXPECT_EQ(buffer_mgr_->getNumChunks(), size_t(1));
 }
 
+TEST_P(BufferMgrTest, GetBuffersCreationFailureRollsBackEarlierRequests) {
+  buffer_mgr_ = createBufferMgr();
+  auto* hit = buffer_mgr_->createBuffer(test_chunk_key_, page_size_, test_buffer_size_);
+  const ChunkKey never_reached{1, 1, 1, 4};
+  const std::vector<Data_Namespace::BufferFetchRequest> requests{
+      {test_chunk_key_, 0},
+      {test_chunk_key_2_, page_size_},
+      {test_chunk_key_2_, page_size_},
+      {test_chunk_key_3_, max_slab_size_ + 1},
+      {never_reached, page_size_},
+      {test_chunk_key_, 0}};
+
+  EXPECT_THROW(buffer_mgr_->getBuffers(requests), TooBigForSlab);
+  EXPECT_EQ(hit->getPinCount(), 1);
+  EXPECT_EQ(buffer_mgr_->getNumChunks(), size_t(1));
+  EXPECT_FALSE(buffer_mgr_->isBufferOnDevice(test_chunk_key_2_));
+  EXPECT_FALSE(buffer_mgr_->isBufferOnDevice(test_chunk_key_3_));
+  EXPECT_FALSE(buffer_mgr_->isBufferOnDevice(never_reached));
+  assertNoParentMethodCalled();
+  hit->unPin();
+}
+
 TEST_P(BufferMgrTest, GetBufferCacheMiss) {
   buffer_mgr_ = createBufferMgr();
   EXPECT_FALSE(buffer_mgr_->isBufferOnDevice(test_chunk_key_));
