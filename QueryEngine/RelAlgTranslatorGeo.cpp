@@ -1029,9 +1029,18 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateGeoProjection(
     const bool with_bounds) const {
   // note that this is a bit of a misnomer, as ST_SetSRID embedded in a transform will
   // eventually use geo expressions -- just not here
-  const bool use_geo_projections = !(rex_function->getName() == "ST_GeomFromText" ||
-                                     rex_function->getName() == "ST_GeogFromText" ||
-                                     rex_function->getName() == "ST_SetSRID");
+  // Literal-producing constructors (parsed literals and constant-folding
+  // constructors like MakeEnvelope/MakeLine) resolve to compressed-coord
+  // Constant arrays, not GeoExprs — they must take the GeoUOper literal path
+  // below rather than the geo-expressions path.
+  const bool use_geo_projections =
+      !(rex_function->getName() == "ST_GeomFromText" ||
+        rex_function->getName() == "ST_GeogFromText" ||
+        rex_function->getName() == "ST_GeomFromWKB" ||
+        rex_function->getName() == "ST_GeomFromGeoJSON" ||
+        rex_function->getName() == "ST_MakeEnvelope" ||
+        rex_function->getName() == "ST_MakeLine" ||
+        rex_function->getName() == "ST_SetSRID");
   auto geoargs = translateGeoFunctionArg(rex_function,
                                          ti,
                                          /*with_bounds=*/false,
