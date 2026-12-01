@@ -249,6 +249,67 @@ TEST_F(JoinNormalizationTest, CleanupHashesOnlyForDetachedColumnSources) {
   }
 }
 
+TEST_F(JoinNormalizationTest, EmptyProjectionKeepsOnlyRightCardinalityInput) {
+  auto& catalog = getCatalog();
+  const std::vector<std::string> fields{"id", "z"};
+  auto scan = std::make_shared<RelScan>(
+      catalog.getMetadataForTable("join_norm_dim", false), fields, catalog);
+  std::vector<std::unique_ptr<const RexScalar>> empty;
+  const std::vector<std::string> no_fields;
+  auto left = std::make_shared<RelProject>(empty, no_fields, scan);
+  std::vector<std::unique_ptr<const RexScalar>> columns;
+  columns.emplace_back(std::make_unique<RexInput>(scan.get(), 0));
+  columns.emplace_back(std::make_unique<RexInput>(scan.get(), 1));
+  auto right = std::make_shared<RelProject>(columns, fields, scan);
+  std::vector<std::unique_ptr<const RexScalar>> args;
+  args.emplace_back(std::make_unique<RexInput>(right.get(), 1));
+  std::unique_ptr<const RexScalar> predicate =
+      std::make_unique<RexOperator>(kISNOTNULL, args, SQLTypeInfo(kBOOLEAN, true));
+  auto filter = std::make_shared<RelFilter>(predicate, right);
+  std::unique_ptr<const RexScalar> never =
+      std::make_unique<RexLiteral>(false, kBOOLEAN, kBOOLEAN, 0, 0, 0, 0);
+  auto join = std::make_shared<RelJoin>(left, filter, never, JoinType::INNER);
+  auto root = std::make_shared<RelProject>(empty, no_fields, join);
+  std::vector<std::shared_ptr<RelAlgNode>> nodes{scan, left, right, filter, join, root};
+
+  eliminate_dead_columns(nodes);
+  ASSERT_EQ(size_t(1), right->size());
+  EXPECT_EQ("z", right->getFieldName(0));
+  auto op = dynamic_cast<const RexOperator*>(filter->getCondition());
+  ASSERT_NE(nullptr, op);
+  auto ref = dynamic_cast<const RexInput*>(op->getOperand(0));
+  ASSERT_NE(nullptr, ref);
+  EXPECT_EQ(right.get(), ref->getSourceNode());
+  EXPECT_EQ(0u, ref->getIndex());
+}
+
+TEST_F(JoinNormalizationTest, OnlyTrueJoinAcceptsTheFilterAboveIt) {
+  auto& catalog = getCatalog();
+  const std::vector<std::string> fields{"id"};
+  auto scan = std::make_shared<RelScan>(
+      catalog.getMetadataForTable("join_norm_dim", false), fields, catalog);
+  for (bool cross : {false, true}) {
+    SCOPED_TRACE(cross);
+    std::unique_ptr<const RexScalar> literal =
+        std::make_unique<RexLiteral>(cross, kBOOLEAN, kBOOLEAN, 0, 0, 0, 0);
+    auto join = std::make_shared<RelJoin>(scan, scan, literal, JoinType::INNER);
+    std::vector<std::unique_ptr<const RexScalar>> args;
+    args.emplace_back(std::make_unique<RexInput>(join.get(), 0));
+    args.emplace_back(std::make_unique<RexInput>(join.get(), 1));
+    std::unique_ptr<const RexScalar> predicate =
+        std::make_unique<RexOperator>(kEQ, args, SQLTypeInfo(kBOOLEAN, true));
+    auto filter = std::make_shared<RelFilter>(predicate, join);
+    const auto equality = filter->getCondition();
+    std::vector<std::shared_ptr<RelAlgNode>> nodes{scan, join, filter};
+    hoist_filter_cond_to_cross_join(nodes);
+    EXPECT_EQ(equality, cross ? join->getCondition() : filter->getCondition());
+    auto constant = dynamic_cast<const RexLiteral*>(cross ? filter->getCondition()
+                                                          : join->getCondition());
+    ASSERT_NE(nullptr, constant);
+    EXPECT_EQ(cross, constant->getVal<bool>());
+  }
+}
+
 TEST_F(JoinNormalizationTest, UnusedColumnsPreserveCardinality) {
   for (const bool rewrites : {false, true}) {
     SCOPED_TRACE(rewrites);
