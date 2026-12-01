@@ -9,10 +9,12 @@
  */
 
 #include <gtest/gtest.h>
+#include <sys/stat.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <boost/filesystem.hpp>  // TODO(Misiu): Update FileMgr API to remove this.
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -21,7 +23,9 @@
 #include <future>
 #include <limits>
 #include <numeric>
+#include <system_error>
 #include <thread>
+#include <utility>
 #include "DataMgr/FileMgr/CachingFileMgr.h"
 #include "DataMgr/FileMgr/FileMgr.h"
 #include "DataMgr/FileMgr/GlobalFileMgr.h"
@@ -1516,6 +1520,30 @@ TEST_F(FileMgrTest, page_header_manifest_rejects_same_timestamp_file_change) {
   ASSERT_NE(metadata_file, nullptr);
 
   const auto original_mtime = fs::last_write_time(metadata_file->file_path);
+  const auto stat_file = [](const fs::path& path) {
+    struct stat info {};
+    if (::stat(path.c_str(), &info) != 0) {
+      throw std::system_error(errno, std::generic_category(), path.string());
+    }
+    return info;
+  };
+  const auto ctime = [](const struct stat& info) {
+    return std::make_pair(info.st_ctim.tv_sec, info.st_ctim.tv_nsec);
+  };
+  const auto before = stat_file(metadata_file->file_path);
+  // Observe a later tick on the same filesystem without modifying the manifest input.
+  const auto clock_probe = manifest_path.parent_path() / "ctime-probe";
+  std::ofstream probe(clock_probe);
+  ASSERT_TRUE(probe.is_open());
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (ctime(stat_file(clock_probe)) <= ctime(before)) {
+    ASSERT_LT(std::chrono::steady_clock::now(), deadline)
+        << "No later ctime observed on the test filesystem";
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    fs::last_write_time(clock_probe, original_mtime);
+  }
+  probe.close();
+  ASSERT_TRUE(fs::remove(clock_probe));
   int8_t unchanged_byte{0};
   const auto byte_offset = metadata_page.pageNum * file_mgr->getMetadataPageSize();
   ASSERT_EQ(metadata_file->read(byte_offset, sizeof(unchanged_byte), &unchanged_byte),
@@ -1524,9 +1552,14 @@ TEST_F(FileMgrTest, page_header_manifest_rejects_same_timestamp_file_change) {
             sizeof(unchanged_byte));
   ASSERT_EQ(metadata_file->syncToDisk(), 0);
 
-  // Recreate the old coarse-timestamp collision. The strong change token must still
-  // notice the ctime/inode identity change and force a physical header scan.
+  // Only ctime should distinguish these two versions of the same file.
   fs::last_write_time(metadata_file->file_path, original_mtime);
+  const auto after = stat_file(metadata_file->file_path);
+  ASSERT_EQ(after.st_dev, before.st_dev);
+  ASSERT_EQ(after.st_ino, before.st_ino);
+  ASSERT_EQ(after.st_size, before.st_size);
+  ASSERT_EQ(fs::last_write_time(metadata_file->file_path), original_mtime);
+  ASSERT_GT(ctime(after), ctime(before));
   global_file_mgr_->closeFileMgr(db_id, tb_id);
 
   file_mgr = getFileMgr();
