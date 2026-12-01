@@ -544,19 +544,16 @@ list(APPEND SANITY_TEST_PROGRAMS JSONTest)
 ##########
 
 if(ENABLE_CUDA)
-  add_executable(JumpBufferBenchmark JumpBufferBenchmark/JumpBufferBenchmark.cpp)
-
-  # CudaMgr constructor requires the dependency on QueryEngine.
-  # Explicit transitive deps required for mold linker (single-pass) on aarch64.
-  add_dependencies(JumpBufferBenchmark QueryEngineCudaTargets)
-  target_link_libraries(JumpBufferBenchmark benchmark::benchmark CudaMgr gtest DataMgr QueryEngine Geospatial LockMgr ${Parquet_LIBRARIES} ImportExport Parser)
-  if(ENABLE_RENDERING)
-    target_link_libraries(JumpBufferBenchmark QueryRenderer GfxDriver GfxInterop)
-  endif()
-
-  target_include_directories(JumpBufferBenchmark INTERFACE ThirdParty/googlebenchmark/include)
-
-  list(APPEND CUDA_BENCHMARK_PROGRAMS JumpBufferBenchmark)
+  foreach(bench IN ITEMS JumpBufferBenchmark DeviceToDeviceBenchmark)
+    add_executable(${bench} ${bench}/${bench}.cpp)
+    # CudaMgr needs QueryEngine. Keep its transitive dependencies for static linkers.
+    add_dependencies(${bench} QueryEngineCudaTargets)
+    target_link_libraries(${bench} benchmark::benchmark CudaMgr gtest DataMgr QueryEngine Geospatial LockMgr ${Parquet_LIBRARIES} ImportExport Parser)
+    if(ENABLE_RENDERING)
+      target_link_libraries(${bench} QueryRenderer GfxDriver GfxInterop)
+    endif()
+    list(APPEND CUDA_BENCHMARK_PROGRAMS ${bench})
+  endforeach()
 endif()
 
 ##########
