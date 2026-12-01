@@ -818,6 +818,33 @@ TEST_F(FileMgrTest, put_checkpoint_get_double_write) {
   compare_buffers_and_metadata(&source_buffer, file_buffer);
 }
 
+TEST_F(FileMgrTest, DictionaryChunkRangeSurvivesReopen) {
+  const ChunkKey key{db_id, tb_id, 2, 0};
+  SQLTypeInfo type(kTEXT, false);
+  type.set_compression(kENCODING_DICT);
+  type.set_comp_param(17);
+  type.set_size(sizeof(int32_t));
+  type.setStringDictKey({db_id, 17});
+  TestHelpers::TestBuffer source{type};
+  std::vector<int32_t> ids{3, 1, 7};
+  append_data(&source, ids);
+  {
+    auto mgr = getFileMgr();
+    const auto stored = mgr->putBuffer(key, &source, source.size());
+    ASSERT_TRUE(stored->getSqlType() == type);
+    mgr->checkpoint();
+  }
+  global_file_mgr_->closeFileMgr(db_id, tb_id);
+  ChunkMetadataVector chunks;
+  getFileMgr()->getChunkMetadataVecForKeyPrefix(chunks, key);
+  ASSERT_EQ(1U, chunks.size());
+  const auto& metadata = *chunks.front().second;
+  EXPECT_TRUE(metadata.sqlType == type)
+      << metadata.sqlType.to_string() << " vs " << type.to_string();
+  EXPECT_EQ(1, metadata.chunkStats.min.intval);
+  EXPECT_EQ(7, metadata.chunkStats.max.intval);
+}
+
 TEST_F(FileMgrTest, buffer_append_and_recovery) {
   TestHelpers::TestBuffer source_buffer{SQLTypeInfo{kINT}};
   std::vector<int32_t> initial_value{1};
