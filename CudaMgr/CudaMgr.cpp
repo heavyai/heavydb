@@ -18,8 +18,8 @@
 #include "Shared/scope.h"
 
 bool g_enable_gpu_dynamic_smem{true};
-std::string g_peer_copy_mode_name{"direct"};
-int g_peer_copy_mode{CudaMgr_Namespace::kPeerCopyModeDirect};
+std::string g_peer_copy_mode_name{"legacy"};
+int g_peer_copy_mode{CudaMgr_Namespace::kPeerCopyModeLegacy};
 size_t g_peer_copy_staging_buffer_size{256 * 1024 * 1024};
 
 namespace CudaMgr_Namespace {
@@ -58,8 +58,8 @@ CudaMgr::CudaMgr(const int num_gpus, const int start_gpu)
   try {
     for (int device_id = 0; device_id < device_count_; ++device_id) {
       setContext(device_id);
-      checkError(
-          cuStreamCreate(&device_transfer_streams_[device_id], CU_STREAM_NON_BLOCKING));
+      // Transfers share buffers with copies submitted to the legacy default stream.
+      checkError(cuStreamCreate(&device_transfer_streams_[device_id], CU_STREAM_DEFAULT));
     }
   } catch (...) {
     for (int device_id = 0; device_id < device_count_; ++device_id) {
@@ -230,7 +230,6 @@ void CudaMgr::copyHostToDevice(int8_t* device_ptr,
 
   if (!jump_buffer_used) {
     copyHostToDeviceDirect(device_ptr, host_ptr, num_bytes, device_num, tag, cuda_stream);
-    return;
   }
 
   if (log_memory_activity_ && tag) {
@@ -596,10 +595,6 @@ void CudaMgr::copyDeviceToDeviceOnDevice(int8_t* dest_ptr,
                                          const int device_num,
                                          CUstream cuda_stream,
                                          const bool synchronize) const {
-  if (num_bytes == 0) {
-    return;
-  }
-
   setContext(device_num);
   if (!cuda_stream) {
     checkError(cuMemcpy(reinterpret_cast<CUdeviceptr>(dest_ptr),
@@ -622,7 +617,6 @@ int8_t* CudaMgr::allocatePeerCopyableDeviceMem(const size_t num_bytes,
   CHECK_GE(device_num, 0);
   CHECK_LT(device_num, device_count_);
 
-#if defined(CUDA_VERSION) && CUDA_VERSION >= 11020
   std::lock_guard<std::mutex> map_lock(device_mutex_);
   for (int access_device_num = 0; access_device_num < device_count_;
        ++access_device_num) {
@@ -632,24 +626,11 @@ int8_t* CudaMgr::allocatePeerCopyableDeviceMem(const size_t num_bytes,
   }
   setContext(device_num);
 
+  // Context peer access covers ordinary device allocations, not pool
+  // allocations. Do not grant peers access to the device's entire memory pool.
   CUdeviceptr device_ptr{};
-  CUstream stream{};
-  checkError(cuStreamCreate(&stream, CU_STREAM_DEFAULT));
-  ScopeGuard destroy_stream = [&] {
-    if (!stream) {
-      return;
-    }
-    const auto status = cuStreamDestroy(stream);
-    if (status != CUDA_SUCCESS && status != CUDA_ERROR_DEINITIALIZED) {
-      LOG(ERROR) << "Failed to destroy peer-copy allocation stream: device=" << device_num
-                 << " error=" << error_message(status);
-    }
-  };
-  bool allocation_live{false};
+  checkError(cuMemAlloc(&device_ptr, num_bytes));
   try {
-    checkError(cuMemAllocAsync(&device_ptr, num_bytes, stream));
-    allocation_live = true;
-    checkError(cuStreamSynchronize(stream));
     const auto inserted =
         peer_copyable_device_allocations_
             .emplace(device_ptr, PeerCopyableDeviceAllocation{num_bytes, device_num})
@@ -657,20 +638,11 @@ int8_t* CudaMgr::allocatePeerCopyableDeviceMem(const size_t num_bytes,
     if (!inserted) {
       throw std::runtime_error("Duplicate peer-copyable CUDA allocation address");
     }
-    allocation_live = false;
   } catch (...) {
-    if (allocation_live) {
-      const auto free_status = cuMemFreeAsync(device_ptr, stream);
-      if (free_status == CUDA_SUCCESS) {
-        const auto sync_status = cuStreamSynchronize(stream);
-        if (sync_status != CUDA_SUCCESS && sync_status != CUDA_ERROR_DEINITIALIZED) {
-          LOG(ERROR) << "Failed to synchronize peer-copy allocation rollback: device="
-                     << device_num << " error=" << error_message(sync_status);
-        }
-      } else if (free_status != CUDA_ERROR_DEINITIALIZED) {
-        LOG(ERROR) << "Failed to roll back peer-copy allocation: device=" << device_num
-                   << " error=" << error_message(free_status);
-      }
+    const auto status = cuMemFree(device_ptr);
+    if (status != CUDA_SUCCESS && status != CUDA_ERROR_DEINITIALIZED) {
+      LOG(ERROR) << "Failed to roll back peer-copy allocation: device=" << device_num
+                 << " error=" << error_message(status);
     }
     throw;
   }
@@ -681,9 +653,6 @@ int8_t* CudaMgr::allocatePeerCopyableDeviceMem(const size_t num_bytes,
             << " bytes, allocated: " << num_bytes << ", device id: " << device_num;
   }
   return reinterpret_cast<int8_t*>(device_ptr);
-#else
-  throw std::runtime_error("Peer-copyable GPU staging buffers require CUDA 11.2+");
-#endif
 }
 
 void CudaMgr::freePeerCopyableDeviceMem(int8_t* device_ptr, const int device_num) {
@@ -701,29 +670,8 @@ void CudaMgr::freePeerCopyableDeviceMem(int8_t* device_ptr, const int device_num
   CHECK_EQ(it->second.device_num, device_num);
   const auto allocation = it->second;
 
-#if defined(CUDA_VERSION) && CUDA_VERSION >= 11020
-  CUstream stream{};
-  checkError(cuStreamCreate(&stream, CU_STREAM_DEFAULT));
-  ScopeGuard destroy_stream = [&] {
-    const auto status = cuStreamDestroy(stream);
-    if (status != CUDA_SUCCESS && status != CUDA_ERROR_DEINITIALIZED) {
-      LOG(ERROR) << "Failed to destroy peer-copy deallocation stream: device="
-                 << device_num << " error=" << error_message(status);
-    }
-  };
-  checkError(cuMemFreeAsync(cu_device_ptr, stream));
-  // Once the free is enqueued, ownership has transferred to CUDA. Remove the
-  // allocation before waiting so a synchronization error cannot cause a later
-  // double-free.
+  checkError(cuMemFree(cu_device_ptr));
   peer_copyable_device_allocations_.erase(it);
-  const auto sync_status = cuStreamSynchronize(stream);
-  if (sync_status != CUDA_SUCCESS && sync_status != CUDA_ERROR_DEINITIALIZED) {
-    LOG(ERROR) << "Failed to synchronize peer-copy deallocation: device=" << device_num
-               << " error=" << error_message(sync_status);
-  }
-#else
-  throw std::runtime_error("Peer-copyable GPU staging buffers require CUDA 11.2+");
-#endif
 
   if (log_memory_activity_) {
     VLOG(1) << "Deallocate peer-copyable GPU memory: address: "
@@ -839,21 +787,23 @@ void CudaMgr::copyPeerToPeer(int8_t* dest_ptr,
   } else {
     setContext(dest_device_num);
     if (!cuda_stream) {
+      // A stream in the destination context does not wait for the source producer.
+      synchronizeDevice(src_device_num);
       CUstream local_stream{};
       checkError(cuStreamCreate(&local_stream, CU_STREAM_DEFAULT));
-      try {
-        checkError(cuMemcpyPeerAsync(reinterpret_cast<CUdeviceptr>(dest_ptr),
-                                     device_contexts_[dest_device_num],
-                                     reinterpret_cast<CUdeviceptr>(src_ptr),
-                                     device_contexts_[src_device_num],
-                                     num_bytes,
-                                     local_stream));
-        checkError(cuStreamSynchronize(local_stream));
-        checkError(cuStreamDestroy(local_stream));
-      } catch (...) {
-        cuStreamDestroy(local_stream);
-        throw;
-      }
+      ScopeGuard destroy_stream = [&] {
+        const auto status = cuStreamDestroy(local_stream);
+        if (status != CUDA_SUCCESS && status != CUDA_ERROR_DEINITIALIZED) {
+          LOG(ERROR) << "Failed to destroy peer copy stream: " << error_message(status);
+        }
+      };
+      checkError(cuMemcpyPeerAsync(reinterpret_cast<CUdeviceptr>(dest_ptr),
+                                   device_contexts_[dest_device_num],
+                                   reinterpret_cast<CUdeviceptr>(src_ptr),
+                                   device_contexts_[src_device_num],
+                                   num_bytes,
+                                   local_stream));
+      checkError(cuStreamSynchronize(local_stream));
     } else {
       checkError(cuMemcpyPeerAsync(reinterpret_cast<CUdeviceptr>(dest_ptr),
                                    device_contexts_[dest_device_num],
@@ -876,7 +826,8 @@ void CudaMgr::copyDeviceToDevice(int8_t* dest_ptr,
                                  std::optional<std::string_view> tag,
                                  CUstream cuda_stream,
                                  const bool synchronize) {
-  if (num_bytes == 0) {
+  const bool legacy = g_peer_copy_mode == kPeerCopyModeLegacy;
+  if (!legacy && num_bytes == 0) {
     return;
   }
 
@@ -884,7 +835,25 @@ void CudaMgr::copyDeviceToDevice(int8_t* dest_ptr,
   // (real_device_num - start_gpu_)
   if (src_device_num == dest_device_num) {
     copyDeviceToDeviceOnDevice(
-        dest_ptr, src_ptr, num_bytes, src_device_num, cuda_stream, synchronize);
+        dest_ptr, src_ptr, num_bytes, src_device_num, cuda_stream, legacy || synchronize);
+  } else if (legacy) {
+    const auto dst = reinterpret_cast<CUdeviceptr>(dest_ptr);
+    const auto src = reinterpret_cast<CUdeviceptr>(src_ptr);
+    if (!cuda_stream) {
+      checkError(cuMemcpyPeer(dst,
+                              device_contexts_[dest_device_num],
+                              src,
+                              device_contexts_[src_device_num],
+                              num_bytes));
+    } else {
+      checkError(cuMemcpyPeerAsync(dst,
+                                   device_contexts_[dest_device_num],
+                                   src,
+                                   device_contexts_[src_device_num],
+                                   num_bytes,
+                                   cuda_stream));
+      checkError(cuStreamSynchronize(cuda_stream));
+    }
   } else {
     const bool peer_access_available = canAccessPeer(dest_device_num, src_device_num);
     if (g_peer_copy_mode == kPeerCopyModeDirect && peer_access_available) {
@@ -942,7 +911,6 @@ void CudaMgr::copyDeviceToDevice(int8_t* dest_ptr,
                                 tag,
                                 cuda_stream);
     }
-    return;
   }
   if (log_memory_activity_ && tag) {
     VLOG(1) << "CUDA D2D, tag: " << *tag << ", source device id: " << src_device_num
@@ -996,6 +964,11 @@ void CudaMgr::copyDeviceToDeviceViaHost(int8_t* dest_ptr,
                      tag,
                      cuda_stream);
     bytes_copied += copy_size;
+  }
+  if (!cuda_stream) {
+    // The final pageable H2D may return after staging but before DMA completes.
+    // A consumer on an independent stream must see the completed bridge.
+    checkError(cuStreamSynchronize(0));
   }
 }
 
@@ -1058,6 +1031,9 @@ void CudaMgr::copyDeviceToDeviceViaPeerStaging(int8_t* dest_ptr,
         dest_ptr + bytes_copied, dest_staging_buffer, copy_size, dest_device_num, 0);
     bytes_copied += copy_size;
   }
+  // The final on-device copy is asynchronous with respect to the host. Finish
+  // reading the staging buffer before releasing it to another caller.
+  checkError(cuStreamSynchronize(0));
 }
 
 void CudaMgr::loadGpuModuleData(CUmodule* module,

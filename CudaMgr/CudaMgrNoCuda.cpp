@@ -7,8 +7,8 @@
 #include "Logger/Logger.h"
 
 bool g_enable_gpu_dynamic_smem{true};
-std::string g_peer_copy_mode_name{"direct"};
-int g_peer_copy_mode{CudaMgr_Namespace::kPeerCopyModeDirect};
+std::string g_peer_copy_mode_name{"legacy"};
+int g_peer_copy_mode{CudaMgr_Namespace::kPeerCopyModeLegacy};
 size_t g_peer_copy_staging_buffer_size{256 * 1024 * 1024};
 
 // Stub global variable definitions for when CUDA is disabled.

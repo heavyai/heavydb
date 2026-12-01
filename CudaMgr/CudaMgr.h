@@ -34,6 +34,7 @@ enum PeerCopyMode {
   kPeerCopyModeDirect = 0,
   kPeerCopyModeStaged = 1,
   kPeerCopyModeHost = 2,
+  kPeerCopyModeLegacy = 3,
 };
 
 enum class NvidiaDeviceArch {
