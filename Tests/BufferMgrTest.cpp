@@ -1796,6 +1796,23 @@ TEST_P(BufferMgrTest, FetchBufferCacheHit) {
   assertNoParentMethodCalled();
 }
 
+TEST_P(BufferMgrTest, FetchBufferReleasesCopyPinOnHitAndMiss) {
+  class RejectReserve : public foreign_storage::ForeignStorageBuffer {
+    void reserve(size_t) override { throw std::bad_alloc{}; }
+  } destination;
+
+  buffer_mgr_ = createBufferMgr();
+  const auto size = mock_parent_mgr_.buffer_content_.size();
+  EXPECT_THROW(buffer_mgr_->fetchBuffer(test_chunk_key_, &destination, size),
+               std::bad_alloc);
+  auto* buffer = buffer_mgr_->getBuffer(test_chunk_key_, size);
+  EXPECT_EQ(buffer->getPinCount(), 1) << "copy failed on cache miss";
+  EXPECT_THROW(buffer_mgr_->fetchBuffer(test_chunk_key_, &destination, size),
+               std::bad_alloc);
+  EXPECT_EQ(buffer->getPinCount(), 1) << "copy failed on cache hit";
+  buffer->unPin();
+}
+
 TEST_P(BufferMgrTest, FetchBufferCacheHitNumBytesGreaterThanBufferSize) {
   buffer_mgr_ = createBufferMgr();
   EXPECT_FALSE(buffer_mgr_->isBufferOnDevice(test_chunk_key_));

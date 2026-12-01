@@ -17,6 +17,7 @@
 #include "DataMgr/ForeignStorage/ForeignStorageException.h"
 #include "Logger/Logger.h"
 #include "Shared/measure.h"
+#include "Shared/scope.h"
 
 using namespace std;
 
@@ -1008,8 +1009,8 @@ void BufferMgr::fetchBuffer(const ChunkKey& key,
       }
     }
   }
+  ScopeGuard release_pin = [buffer] { buffer->unPin(); };
   buffer->copyTo(dest_buffer, num_bytes);
-  buffer->unPin();
 }
 
 AbstractBuffer* BufferMgr::putBuffer(const ChunkKey& key,
