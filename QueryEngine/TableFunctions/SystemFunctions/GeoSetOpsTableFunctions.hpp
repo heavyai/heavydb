@@ -36,6 +36,41 @@
 
 namespace tf_geo_setops_detail {
 
+// Exploded members of any geo element, partitioned by output type.
+struct DumpMembers {
+  std::vector<Geo::Point2D> pts;
+  std::vector<std::vector<double>> lns;
+  std::vector<std::vector<std::vector<double>>> pys;
+  size_t size() const { return pts.size() + lns.size() + pys.size(); }
+};
+
+inline DumpMembers membersOf(const Geo::Point2D& p) {
+  return {{p}, {}, {}};
+}
+inline DumpMembers membersOf(const Geo::MultiPoint& mp) {
+  DumpMembers d;
+  const auto flat = mp.toCoords();
+  for (size_t i = 0; i + 1 < flat.size(); i += 2) {
+    Geo::Point2D p;
+    p.x = flat[i];
+    p.y = flat[i + 1];
+    d.pts.push_back(p);
+  }
+  return d;
+}
+inline DumpMembers membersOf(const Geo::LineString& l) {
+  return {{}, {l.toCoords()}, {}};
+}
+inline DumpMembers membersOf(const Geo::MultiLineString& ml) {
+  return {{}, ml.toCoords(), {}};
+}
+inline DumpMembers membersOf(const Geo::Polygon& p) {
+  return {{}, {}, {p.toCoords()}};
+}
+inline DumpMembers membersOf(const Geo::MultiPolygon& mp) {
+  return {{}, {}, mp.toCoords()};
+}
+
 // Polygon element -> list-of-polygons coords (always 3-level internally).
 inline std::vector<std::vector<std::vector<double>>> asPolygonList(
     const Geo::Polygon& poly) {
@@ -193,6 +228,216 @@ TEMPLATE_NOINLINE int32_t tf_geo_makeline_ordered__cpu_template(
                              ::toString(status));
   }
   return 1;
+}
+
+// clang-format off
+/*
+  UDTF: tf_geo_dump__cpu_template(TableFunctionManager,
+  Cursor<Column<T> geoms>) ->
+  Column<GeoPoint> pt, Column<GeoLineString> ln, Column<GeoPolygon> py,
+  T=[GeoPoint, GeoMultiPoint, GeoLineString, GeoMultiLineString,
+     GeoPolygon, GeoMultiPolygon]
+
+  ST_Dump analogue: explodes every input geometry into one output row per
+  member. Each row fills exactly the column matching its member type
+  (points -> pt, linestrings -> ln, polygons -> py); the other two are
+  NULL. Simple (non-multi) inputs pass through as a single row.
+
+    SELECT py FROM TABLE(tf_geo_dump(cursor(SELECT geom FROM t)))
+    WHERE py IS NOT NULL;
+*/
+// clang-format on
+
+template <typename T>
+TEMPLATE_NOINLINE int32_t tf_geo_dump__cpu_template(TableFunctionManager& mgr,
+                                                  const Column<T>& geoms,
+                                                  Column<GeoPoint>& pt_out,
+                                                  Column<GeoLineString>& ln_out,
+                                                  Column<GeoPolygon>& py_out) {
+  // Accumulate members (single pass) then emit — item-value sizing needs
+  // totals before set_output_row_size.
+  std::vector<Geo::Point2D> pts;
+  std::vector<std::vector<double>> lns;
+  std::vector<std::vector<std::vector<double>>> pys;
+  // per output row: which column it fills (0=pt,1=ln,2=py) + member index
+  std::vector<std::pair<int, size_t>> row_map;
+
+  for (int64_t i = 0; i < geoms.size(); ++i) {
+    if (geoms.isNull(i)) {
+      continue;
+    }
+    tf_geo_setops_detail::DumpMembers members;
+    try {
+      members = tf_geo_setops_detail::membersOf(geoms[i]);
+    } catch (const std::exception& e) {
+      return mgr.ERROR_MESSAGE(std::string("tf_geo_dump: member extraction failed: ") +
+                               e.what());
+    }
+    for (const auto& p : members.pts) {
+      row_map.emplace_back(0, pts.size());
+      pts.push_back(p);
+    }
+    for (const auto& l : members.lns) {
+      row_map.emplace_back(1, lns.size());
+      lns.push_back(l);
+    }
+    for (const auto& p : members.pys) {
+      row_map.emplace_back(2, pys.size());
+      pys.push_back(p);
+    }
+  }
+
+  if (row_map.empty()) {
+    mgr.set_output_item_values_total_number(0, 0);
+    mgr.set_output_item_values_total_number(1, 0);
+    mgr.set_output_item_values_total_number(2, 0);
+    mgr.set_output_row_size(0);
+    return 0;
+  }
+
+  int64_t total_ln_pts = 0;
+  for (const auto& l : lns) {
+    total_ln_pts += static_cast<int64_t>(l.size() / 2);
+  }
+  int64_t total_py_pts = 0;
+  for (const auto& p : pys) {
+    for (const auto& r : p) {
+      total_py_pts += static_cast<int64_t>(r.size() / 2);
+    }
+  }
+  mgr.set_output_item_values_total_number(0, static_cast<int64_t>(pts.size()));
+  mgr.set_output_item_values_total_number(1, total_ln_pts);
+  mgr.set_output_item_values_total_number(2, total_py_pts);
+  mgr.set_output_row_size(static_cast<int64_t>(row_map.size()));
+
+  for (size_t r = 0; r < row_map.size(); ++r) {
+    const auto& [col, idx] = row_map[r];
+    if (col == 0) {
+      pt_out.setItem(static_cast<int64_t>(r), pts[idx]);
+      ln_out.setNull(static_cast<int64_t>(r));
+      py_out.setNull(static_cast<int64_t>(r));
+    } else if (col == 1) {
+      pt_out.setNull(static_cast<int64_t>(r));
+      const auto status = ln_out[static_cast<int64_t>(r)].fromCoords(lns[idx]);
+      if (status != FlatBufferManager::Status::Success) {
+        return mgr.ERROR_MESSAGE("tf_geo_dump: ln fromCoords failed: " +
+                                 ::toString(status));
+      }
+      py_out.setNull(static_cast<int64_t>(r));
+    } else {
+      pt_out.setNull(static_cast<int64_t>(r));
+      ln_out.setNull(static_cast<int64_t>(r));
+      const auto status = py_out[static_cast<int64_t>(r)].fromCoords(pys[idx]);
+      if (status != FlatBufferManager::Status::Success) {
+        return mgr.ERROR_MESSAGE("tf_geo_dump: py fromCoords failed: " +
+                                 ::toString(status));
+      }
+    }
+  }
+  return static_cast<int32_t>(row_map.size());
+}
+
+// clang-format off
+/*
+  UDTF: tf_geo_geometryn__cpu_template(TableFunctionManager,
+  Cursor<Column<T> geoms, Column<int32_t> n>) ->
+  Column<GeoPoint> pt, Column<GeoLineString> ln, Column<GeoPolygon> py,
+  T=[GeoPoint, GeoMultiPoint, GeoLineString, GeoMultiLineString,
+     GeoPolygon, GeoMultiPolygon]
+
+  ST_GeometryN analogue: n is 1-based per row; simple geometries return
+  themselves at n=1. Out-of-range n or NULL input -> all-NULL row.
+  Output lands in the column matching the member type, others NULL.
+*/
+// clang-format on
+
+template <typename T>
+TEMPLATE_NOINLINE int32_t tf_geo_geometryn__cpu_template(
+    TableFunctionManager& mgr,
+    const Column<T>& geoms,
+    const Column<int32_t>& n_col,
+    Column<GeoPoint>& pt_out,
+    Column<GeoLineString>& ln_out,
+    Column<GeoPolygon>& py_out) {
+  std::vector<Geo::Point2D> pts;
+  std::vector<std::vector<double>> lns;
+  std::vector<std::vector<std::vector<double>>> pys;
+  // per output row: which column + member index, or -1 for all-null
+  std::vector<std::pair<int, size_t>> row_map;
+
+  for (int64_t i = 0; i < geoms.size(); ++i) {
+    if (!geoms.isNull(i) && !n_col.isNull(i)) {
+      const int64_t n = n_col[i];
+      tf_geo_setops_detail::DumpMembers members;
+      try {
+        members = tf_geo_setops_detail::membersOf(geoms[i]);
+      } catch (const std::exception& e) {
+        return mgr.ERROR_MESSAGE(
+            std::string("tf_geo_geometryn: member extraction failed: ") + e.what());
+      }
+      const int64_t idx = n - 1;
+      if (idx >= 0 && idx < static_cast<int64_t>(members.size())) {
+        // locate which member list index `idx` lands in
+        if (idx < static_cast<int64_t>(members.pts.size())) {
+          row_map.emplace_back(0, pts.size());
+          pts.push_back(members.pts[idx]);
+        } else if (idx < static_cast<int64_t>(members.pts.size() + members.lns.size())) {
+          row_map.emplace_back(1, lns.size());
+          lns.push_back(members.lns[idx - members.pts.size()]);
+        } else {
+          row_map.emplace_back(2, pys.size());
+          pys.push_back(members.pys[idx - members.pts.size() - members.lns.size()]);
+        }
+        continue;
+      }
+    }
+    row_map.emplace_back(-1, 0);
+  }
+
+  int64_t total_ln_pts = 0;
+  for (const auto& l : lns) {
+    total_ln_pts += static_cast<int64_t>(l.size() / 2);
+  }
+  int64_t total_py_pts = 0;
+  for (const auto& p : pys) {
+    for (const auto& r : p) {
+      total_py_pts += static_cast<int64_t>(r.size() / 2);
+    }
+  }
+  mgr.set_output_item_values_total_number(0, static_cast<int64_t>(pts.size()));
+  mgr.set_output_item_values_total_number(1, total_ln_pts);
+  mgr.set_output_item_values_total_number(2, total_py_pts);
+  mgr.set_output_row_size(static_cast<int64_t>(row_map.size()));
+
+  for (size_t r = 0; r < row_map.size(); ++r) {
+    const auto& [col, idx] = row_map[r];
+    if (col == 0) {
+      pt_out.setItem(static_cast<int64_t>(r), pts[idx]);
+      ln_out.setNull(static_cast<int64_t>(r));
+      py_out.setNull(static_cast<int64_t>(r));
+    } else if (col == 1) {
+      pt_out.setNull(static_cast<int64_t>(r));
+      const auto status = ln_out[static_cast<int64_t>(r)].fromCoords(lns[idx]);
+      if (status != FlatBufferManager::Status::Success) {
+        return mgr.ERROR_MESSAGE("tf_geo_geometryn: ln fromCoords failed: " +
+                                 ::toString(status));
+      }
+      py_out.setNull(static_cast<int64_t>(r));
+    } else {
+      pt_out.setNull(static_cast<int64_t>(r));
+      ln_out.setNull(static_cast<int64_t>(r));
+      if (col == 2) {
+        const auto status = py_out[static_cast<int64_t>(r)].fromCoords(pys[idx]);
+        if (status != FlatBufferManager::Status::Success) {
+          return mgr.ERROR_MESSAGE("tf_geo_geometryn: py fromCoords failed: " +
+                                   ::toString(status));
+        }
+      } else {
+        py_out.setNull(static_cast<int64_t>(r));
+      }
+    }
+  }
+  return static_cast<int32_t>(row_map.size());
 }
 
 #endif  // !__CUDACC__
