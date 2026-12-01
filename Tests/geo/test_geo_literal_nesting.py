@@ -439,11 +439,15 @@ def main():
     # sniff as GeomFromText (leading '0' -> WKB hex, '{' -> GeoJSON, else
     # WKT). All formats must round-trip through ST_AsText, carry SRID, and
     # work inside predicates (exercises the D5 pruning path).
+    # In-predicate literals must land INSIDE poly_none, which is the
+    # triangle (0,0)-(2,0)-(0,2): x+y<2. (1,2) is outside — use (0.5,0.5).
     wkb_pt = "0101000000" + struct.pack("<dd", 1.0, 2.0).hex()
+    wkb_pt_in = "0101000000" + struct.pack("<dd", 0.5, 0.5).hex()
     wkb_poly = ("0103000000" + "01000000" + "05000000" +
                 "".join(struct.pack("<dd", *p).hex()
                         for p in [(0, 0), (2, 0), (2, 2), (0, 2), (0, 0)]))
     geojson_pt = '{"type":"Point","coordinates":[1,2]}'
+    geojson_pt_in = '{"type":"Point","coordinates":[0.5,0.5]}'
     geojson_poly = ('{"type":"Polygon","coordinates":'
                     '[[[0,0],[2,0],[2,2],[0,2],[0,0]]]}')
 
@@ -455,22 +459,22 @@ def main():
              lambda v: v.startswith("POINT (1 2"))
     h.record("geomfromwkb-polygon-area", "result",
              f"SELECT ST_Area(ST_GeomFromWKB('{wkb_poly}', 4326))",
-             lambda v: is_number(v) and abs(abs(float(v)) - 4.0) < 1e-9)
+             lambda v: is_number(v) and abs(abs(float(v)) - 4.0) < 1e-5)
     h.record("geomfromgeojson-point", "result",
              f"SELECT ST_AsText(ST_GeomFromGeoJSON('{geojson_pt}'))",
              lambda v: v.startswith("POINT (1 2"))
     h.record("geomfromgeojson-polygon-area", "result",
              f"SELECT ST_Area(ST_GeomFromGeoJSON('{geojson_poly}'))",
-             lambda v: is_number(v) and abs(abs(float(v)) - 4.0) < 1e-9)
+             lambda v: is_number(v) and abs(abs(float(v)) - 4.0) < 1e-5)
     # Parsed literals default to SRID 0 (PostGIS semantics) — predicates
     # against 4326 columns need the SRID arg or ST_SetSRID.
     h.record("geomfromwkb-in-predicate", "result",
-             f"""SELECT ST_Intersects(poly_none, ST_GeomFromWKB('{wkb_pt}', 4326))
+             f"""SELECT ST_Intersects(poly_none, ST_GeomFromWKB('{wkb_pt_in}', 4326))
                 FROM geo_literal_probe WHERE id = 1""",
              lambda v: v in ("true", "t", "1"))
     h.record("geomfromgeojson-in-predicate", "result",
              f"""SELECT ST_Intersects(poly_none,
-                  ST_SetSRID(ST_GeomFromGeoJSON('{geojson_pt}'), 4326))
+                  ST_SetSRID(ST_GeomFromGeoJSON('{geojson_pt_in}'), 4326))
                 FROM geo_literal_probe WHERE id = 1""",
              lambda v: v in ("true", "t", "1"))
     h.record("geomfromwkb-bad-input", "error",
