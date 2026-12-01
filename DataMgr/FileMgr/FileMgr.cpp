@@ -1228,9 +1228,6 @@ bool FileMgr::writeFileBufferMetadataManifest(const std::vector<FileMetadata>& d
 }
 
 bool FileMgr::writePendingFileBufferMetadataManifest(const int32_t manifest_epoch) const {
-  if (!g_enable_file_mgr_manifests && !hasSidecarOnlyFileBufferMetadata()) {
-    return false;
-  }
   std::string compaction_status_file_name;
   const auto data_files = getSortedDataFileMetadata(compaction_status_file_name);
   if (!compaction_status_file_name.empty()) {
@@ -1600,14 +1597,20 @@ std::string FileMgr::describeSelf() const {
 
 void FileMgr::checkpoint() {
   VLOG(2) << "Checkpointing " << describeSelf() << " epoch: " << epoch();
-  if (willUseSidecarOnlyFileBufferMetadata()) {
+  if (g_enable_file_buffer_metadata_sidecar_only &&
+      fileMgrVersion_ != SIDECAR_METADATA_FILE_MGR_VERSION &&
+      willUseSidecarOnlyFileBufferMetadata()) {
     setFileMgrVersion(SIDECAR_METADATA_FILE_MGR_VERSION);
   }
-  writeDirtyBuffers();
+  const bool sidecar_table = fileMgrVersion_ == SIDECAR_METADATA_FILE_MGR_VERSION;
+  writeDirtyBuffers(sidecar_table);
   rollOffOldData(epoch(), false /* shouldCheckpoint */);
   syncFilesToDisk();
-  const bool metadata_manifest_prepared = writePendingFileBufferMetadataManifest(epoch());
-  if (hasSidecarOnlyFileBufferMetadata() && !metadata_manifest_prepared) {
+  const bool needs_sidecar = sidecar_table && hasSidecarOnlyFileBufferMetadata();
+  const bool metadata_manifest_prepared =
+      (needs_sidecar || g_enable_file_mgr_manifests) &&
+      writePendingFileBufferMetadataManifest(epoch());
+  if (needs_sidecar && !metadata_manifest_prepared) {
     throw std::runtime_error(
         "Could not durably prepare sidecar-only FileBuffer metadata for checkpoint");
   }
@@ -1617,8 +1620,7 @@ void FileMgr::checkpoint() {
     publishPendingFileBufferMetadataManifest();
   }
   freePages();
-  if (fileMgrVersion_ == SIDECAR_METADATA_FILE_MGR_VERSION &&
-      !hasSidecarOnlyFileBufferMetadata()) {
+  if (sidecar_table && !needs_sidecar) {
     setFileMgrVersion(DEFAULT_FILE_MGR_VERSION);
   }
 }
@@ -2660,13 +2662,15 @@ FileBuffer* FileMgr::getOrCreateBuffer(const ChunkKey& key) {
   return buf;
 }
 
-void FileMgr::writeDirtyBuffers() {
+void FileMgr::writeDirtyBuffers(const bool check_sidecar_layout) {
   heavyai::unique_lock<heavyai::shared_mutex> chunk_index_write_lock(chunkIndexMutex_);
   for (auto [key, buf] : chunkIndex_) {
-    buf->finalizePendingStorageCompression(epoch());
-    const bool should_use_sidecar_only = buf->shouldWriteMetadataSidecarOnly();
+    if (buf->pendingStorageCompressionConfig_) {
+      buf->finalizePendingStorageCompression(epoch());
+    }
     const bool should_change_metadata_layout =
-        should_use_sidecar_only != buf->usesMetadataSidecarOnly();
+        check_sidecar_layout &&
+        buf->shouldWriteMetadataSidecarOnly() != buf->usesMetadataSidecarOnly();
     if (buf->isDirty() || should_change_metadata_layout) {
       buf->writeMetadata(epoch());
       buf->clearDirtyBits();

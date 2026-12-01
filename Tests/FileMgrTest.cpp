@@ -1778,7 +1778,9 @@ TEST_F(FileMgrTest, file_buffer_metadata_sidecar_only_checkpoint_converts_clean_
 
 TEST_F(FileMgrTest, file_buffer_metadata_sidecar_only_survives_flag_disable) {
   setMaxRollbackEpochs(0);
+  FileMgrManifestsGuard manifests_guard{false};
   const ChunkKey key{db_id, tb_id, 55, 0};
+  const ChunkKey new_key{db_id, tb_id, 56, 0};
 
   TestHelpers::TestBuffer source_buffer{SQLTypeInfo{kINT}};
   std::vector<int32_t> data(4096, 59);
@@ -1800,6 +1802,9 @@ TEST_F(FileMgrTest, file_buffer_metadata_sidecar_only_survives_flag_disable) {
     ASSERT_EQ(file_buffer->numMetadataPages(), size_t(0));
     compare_buffers_and_metadata(&source_buffer, file_buffer);
 
+    TestHelpers::TestBuffer new_source{SQLTypeInfo{kINT}};
+    append_data(&new_source, data);
+    file_mgr->putBuffer(new_key, &new_source);
     file_mgr->checkpoint();
     global_file_mgr_->closeFileMgr(db_id, tb_id);
 
@@ -1807,6 +1812,9 @@ TEST_F(FileMgrTest, file_buffer_metadata_sidecar_only_survives_flag_disable) {
     file_buffer = file_mgr->getBuffer(key, source_buffer.size());
     ASSERT_EQ(file_buffer->numMetadataPages(), size_t(0));
     compare_buffers_and_metadata(&source_buffer, file_buffer);
+    auto new_buffer = file_mgr->getBuffer(new_key, new_source.size());
+    EXPECT_GT(new_buffer->numMetadataPages(), size_t{0});
+    compare_buffers_and_metadata(&new_source, new_buffer);
   }
 }
 

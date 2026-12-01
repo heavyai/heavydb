@@ -561,7 +561,7 @@ class FileMgr : public AbstractBufferMgr {  // implements
    */
   bool coreInit();
   inline int32_t epoch() const { return static_cast<int32_t>(epoch_.ceiling()); }
-  void writeDirtyBuffers();
+  void writeDirtyBuffers(bool check_sidecar_layout);
 
   void setDataAndMetadataFileStats(StorageStats& storage_stats) const;
   uint32_t getFragmentCount() const;
