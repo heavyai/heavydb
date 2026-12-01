@@ -42,7 +42,6 @@
 
 #ifdef HAVE_NVCOMP
 #include <nvcomp/bitcomp.h>
-#include <nvcomp/lz4.h>
 #include <nvcomp/snappy.h>
 #ifdef HAVE_NVCOMP_GDEFLATE
 #include <nvcomp/gdeflate.h>
@@ -861,7 +860,6 @@ bool copy_file_buffers_to_gpu_with_mmap(
 }
 
 #ifdef HAVE_NVCOMP
-constexpr bool kNativeStorageRawLz4SupportsNvcompDecode{false};
 
 const char* nvcomp_status_name(const nvcompStatus_t status) {
   switch (status) {
@@ -898,11 +896,11 @@ bool copy_compressed_file_buffer_to_gpu_with_nvcomp(
     const size_t existing_dest_size,
     const size_t chunk_size) {
   CHECK(source_file_buffer->isStorageCompressed());
-  const bool use_lz4 = source_file_buffer->isLz4StorageCompressed();
   const bool use_snappy = source_file_buffer->isSnappyStorageCompressed();
   const bool use_gdeflate = source_file_buffer->isGdeflateStorageCompressed();
   const bool use_bitcomp = source_file_buffer->isBitcompStorageCompressed();
-  if (!use_lz4 && !use_snappy && !use_gdeflate && !use_bitcomp) {
+  // Raw native LZ4 blocks require the CPU decoder.
+  if (!use_snappy && !use_gdeflate && !use_bitcomp) {
     return false;
   }
 #ifndef HAVE_NVCOMP_GDEFLATE
@@ -910,14 +908,6 @@ bool copy_compressed_file_buffer_to_gpu_with_nvcomp(
     return false;
   }
 #endif
-  if (use_lz4 && !kNativeStorageRawLz4SupportsNvcompDecode) {
-    // Native storage compression currently writes raw CPU LZ4 blocks via
-    // LZ4_compress_default.  The nvCOMP LZ4 GPU path accepts these buffers but
-    // can silently produce different values, so keep the correctness-preserving
-    // CPU decompression fallback until the writer records an nvCOMP-compatible
-    // native bitstream format.
-    return false;
-  }
   if (existing_dest_size != 0 || chunk_size != source_file_buffer->size()) {
     VLOG(1) << "Falling back from compressed GPU input bypass for partial chunk fetch";
     return false;
@@ -980,7 +970,6 @@ bool copy_compressed_file_buffer_to_gpu_with_nvcomp(
 
   size_t temp_bytes = 0;
   nvcompStatus_t status = nvcompSuccess;
-  nvcompBatchedLZ4DecompressOpts_t lz4_decompress_opts{};
   nvcompBatchedSnappyDecompressOpts_t snappy_decompress_opts{};
   nvcompBatchedBitcompDecompressOpts_t bitcomp_decompress_opts{};
 #ifdef HAVE_NVCOMP_GDEFLATE
@@ -1014,15 +1003,6 @@ bool copy_compressed_file_buffer_to_gpu_with_nvcomp(
                                                              chunk_size);
   }
 #endif
-  else {
-    lz4_decompress_opts = nvcompBatchedLZ4DecompressDefaultOpts;
-    lz4_decompress_opts.backend = NVCOMP_DECOMPRESS_BACKEND_CUDA;
-    status = nvcompBatchedLZ4DecompressGetTempSizeAsync(frame_count,
-                                                        frame_uncompressed_size,
-                                                        lz4_decompress_opts,
-                                                        &temp_bytes,
-                                                        chunk_size);
-  }
   if (status != nvcompSuccess) {
     VLOG(1) << "nvCOMP compressed native storage temp-size request failed: "
             << nvcomp_status_name(status);
@@ -1054,8 +1034,7 @@ bool copy_compressed_file_buffer_to_gpu_with_nvcomp(
   size_t copied_bytes = 0;
   const std::string compressed_copy_label =
       std::string("GpuInputCompressed") +
-      (use_snappy ? "Snappy"
-                  : (use_bitcomp ? "Bitcomp" : (use_gdeflate ? "Gdeflate" : "Lz4")));
+      (use_snappy ? "Snappy" : (use_bitcomp ? "Bitcomp" : "Gdeflate"));
   const auto pinned_copy_label = compressed_copy_label + "Pinned";
   copied_compressed_payload =
       copy_read_spans_to_gpu_with_pinned_producer(spans,
@@ -1172,20 +1151,6 @@ bool copy_compressed_file_buffer_to_gpu_with_nvcomp(
         transfer_stream);
   }
 #endif
-  else {
-    status = nvcompBatchedLZ4DecompressAsync(
-        reinterpret_cast<const void* const*>(compressed_ptrs_device),
-        reinterpret_cast<const size_t*>(compressed_sizes_device),
-        reinterpret_cast<const size_t*>(output_sizes_device),
-        reinterpret_cast<size_t*>(actual_output_sizes_device),
-        frame_count,
-        temp_device,
-        temp_bytes,
-        reinterpret_cast<void* const*>(output_ptrs_device),
-        lz4_decompress_opts,
-        reinterpret_cast<nvcompStatus_t*>(statuses_device),
-        transfer_stream);
-  }
   if (status != nvcompSuccess) {
     VLOG(1) << "nvCOMP compressed native storage decompression launch failed: "
             << nvcomp_status_name(status);
@@ -1233,7 +1198,6 @@ bool copy_compressed_file_buffers_to_gpu_with_nvcomp(
   if (source_file_buffers.empty()) {
     return true;
   }
-  const bool use_lz4 = source_file_buffers.front()->isLz4StorageCompressed();
   const bool use_snappy = source_file_buffers.front()->isSnappyStorageCompressed();
   const bool use_gdeflate = source_file_buffers.front()->isGdeflateStorageCompressed();
   const bool use_bitcomp = source_file_buffers.front()->isBitcompStorageCompressed();
@@ -1241,7 +1205,8 @@ bool copy_compressed_file_buffers_to_gpu_with_nvcomp(
       use_bitcomp && source_file_buffers.front()->isBitcompSparseStorageCompressed();
   const size_t bitcomp_element_width =
       use_bitcomp ? source_file_buffers.front()->storageBitcompElementWidth() : 0;
-  if (!use_lz4 && !use_snappy && !use_gdeflate && !use_bitcomp) {
+  // Raw native LZ4 blocks require the CPU decoder.
+  if (!use_snappy && !use_gdeflate && !use_bitcomp) {
     return false;
   }
 #ifndef HAVE_NVCOMP_GDEFLATE
@@ -1249,11 +1214,6 @@ bool copy_compressed_file_buffers_to_gpu_with_nvcomp(
     return false;
   }
 #endif
-  if (use_lz4 && !kNativeStorageRawLz4SupportsNvcompDecode) {
-    // See the single-buffer path above; do not batch-decode CPU LZ4 storage
-    // frames through nvCOMP until the on-disk format is GPU-decodable.
-    return false;
-  }
 
   const auto device_id = dest_buffers.front()->getDeviceId();
   CHECK_EQ(workspace.device_id, device_id);
@@ -1275,7 +1235,6 @@ bool copy_compressed_file_buffers_to_gpu_with_nvcomp(
     CHECK_EQ(dest_buffer->getDeviceId(), device_id);
     CHECK(source_file_buffer->isStorageCompressed());
     if (source_file_buffer->isSnappyStorageCompressed() != use_snappy ||
-        source_file_buffer->isLz4StorageCompressed() != use_lz4 ||
         source_file_buffer->isGdeflateStorageCompressed() != use_gdeflate ||
         source_file_buffer->isBitcompStorageCompressed() != use_bitcomp) {
       return false;
@@ -1402,7 +1361,6 @@ bool copy_compressed_file_buffers_to_gpu_with_nvcomp(
   CHECK_EQ(compressed_base_offset, total_compressed_size);
   size_t temp_bytes = 0;
   nvcompStatus_t status = nvcompSuccess;
-  nvcompBatchedLZ4DecompressOpts_t lz4_decompress_opts{};
   nvcompBatchedSnappyDecompressOpts_t snappy_decompress_opts{};
   nvcompBatchedBitcompDecompressOpts_t bitcomp_decompress_opts{};
 #ifdef HAVE_NVCOMP_GDEFLATE
@@ -1436,15 +1394,6 @@ bool copy_compressed_file_buffers_to_gpu_with_nvcomp(
                                                              total_uncompressed_size);
   }
 #endif
-  else {
-    lz4_decompress_opts = nvcompBatchedLZ4DecompressDefaultOpts;
-    lz4_decompress_opts.backend = NVCOMP_DECOMPRESS_BACKEND_CUDA;
-    status = nvcompBatchedLZ4DecompressGetTempSizeAsync(total_frame_count,
-                                                        max_frame_uncompressed_size,
-                                                        lz4_decompress_opts,
-                                                        &temp_bytes,
-                                                        total_uncompressed_size);
-  }
   if (status != nvcompSuccess) {
     VLOG(1) << "Batched nvCOMP compressed native storage temp-size request failed: "
             << nvcomp_status_name(status);
@@ -1471,9 +1420,7 @@ bool copy_compressed_file_buffers_to_gpu_with_nvcomp(
   }
   const std::string compressed_copy_label =
       std::string("GpuInputCompressed") +
-      (use_snappy ? "Snappy"
-                  : (use_bitcomp ? "Bitcomp" : (use_gdeflate ? "Gdeflate" : "Lz4"))) +
-      "Batch";
+      (use_snappy ? "Snappy" : (use_bitcomp ? "Bitcomp" : "Gdeflate")) + "Batch";
 
   auto& payload_exchange = compressed_payload_exchange();
   const bool use_compressed_peer_exchange = g_enable_gpu_input_compressed_peer_exchange;
@@ -1705,20 +1652,6 @@ bool copy_compressed_file_buffers_to_gpu_with_nvcomp(
           transfer_stream);
     }
 #endif
-    else {
-      status = nvcompBatchedLZ4DecompressAsync(
-          reinterpret_cast<const void* const*>(compressed_ptrs_device),
-          reinterpret_cast<const size_t*>(compressed_sizes_device),
-          reinterpret_cast<const size_t*>(output_sizes_device),
-          reinterpret_cast<size_t*>(actual_output_sizes_device),
-          total_frame_count,
-          temp_device,
-          temp_bytes,
-          reinterpret_cast<void* const*>(output_ptrs_device),
-          lz4_decompress_opts,
-          reinterpret_cast<nvcompStatus_t*>(statuses_device),
-          transfer_stream);
-    }
     if (status != nvcompSuccess) {
       VLOG(1) << "Batched nvCOMP compressed native storage decompression launch failed: "
               << nvcomp_status_name(status);
@@ -1962,7 +1895,6 @@ void CpuBufferMgr::fetchBuffersBypassingCpuPool(
   // Keep compatible columns together without falling back to one launch per column.
   using BitcompBatchKey = std::pair<bool, size_t>;
   std::map<BitcompBatchKey, NativeStorageBatch> bitcomp_batches;
-  NativeStorageBatch lz4_batch;
   NativeStorageBatch gdeflate_batch;
   NativeStorageBatch uncompressed_batch;
   std::vector<size_t> scalar_request_indices;
@@ -1973,7 +1905,6 @@ void CpuBufferMgr::fetchBuffersBypassingCpuPool(
     batch.dest_buffers.reserve(requests.size());
   };
   reserve_batch_capacity(snappy_batch);
-  reserve_batch_capacity(lz4_batch);
   reserve_batch_capacity(gdeflate_batch);
   reserve_batch_capacity(uncompressed_batch);
   scalar_request_indices.reserve(requests.size());
@@ -2030,8 +1961,6 @@ void CpuBufferMgr::fetchBuffersBypassingCpuPool(
           batch_it->second, i, source_buffer, source_file_buffer, dest_buffers[i]);
     } else if (source_file_buffer->isGdeflateStorageCompressed()) {
       add_to_batch(gdeflate_batch, i, source_buffer, source_file_buffer, dest_buffers[i]);
-    } else if (source_file_buffer->isLz4StorageCompressed()) {
-      add_to_batch(lz4_batch, i, source_buffer, source_file_buffer, dest_buffers[i]);
     } else if (!source_file_buffer->isStorageCompressed()) {
       add_to_batch(
           uncompressed_batch, i, source_buffer, source_file_buffer, dest_buffers[i]);
@@ -2276,7 +2205,6 @@ void CpuBufferMgr::fetchBuffersBypassingCpuPool(
     fetch_compressed_batch(bitcomp_batch_entry.second);
   }
   fetch_compressed_batch(gdeflate_batch);
-  fetch_compressed_batch(lz4_batch);
 
   if (!uncompressed_batch.request_indices.empty()) {
     const bool batch_fetch_succeeded =
