@@ -478,6 +478,27 @@ def main():
              "SELECT ST_AsText(ST_GeomFromGeoJSON('{\"type\":\"Bogus\"}'))",
              lambda v: len(v) > 0)
 
+    # ST_MakeEnvelope(xmin,ymin,xmax,ymax[,srid]) — bbox constructor, folds
+    # constant bounds to polygon WKT through the literal path. Column-driven
+    # bounds must error cleanly (no polygon constructor codegen exists).
+    h.record("makeenvelope-basic", "result",
+             "SELECT ST_AsText(ST_MakeEnvelope(0,0,2,2))",
+             lambda v: v.startswith("POLYGON"))
+    h.record("makeenvelope-area", "result",
+             "SELECT ST_Area(ST_MakeEnvelope(0,0,2,2), false)",
+             lambda v: is_number(v) and abs(float(v) - 4.0) < 1e-9)
+    h.record("makeenvelope-srid", "result",
+             "SELECT ST_SRID(ST_MakeEnvelope(0,0,2,2,4326))",
+             lambda v: v == "4326")
+    h.record("makeenvelope-in-predicate", "result",
+             """SELECT ST_Intersects(poly_none, ST_MakeEnvelope(0.5,0.5,1.5,1.5))
+                FROM geo_literal_probe WHERE id = 1""",
+             lambda v: v in ("true", "t", "1"))
+    h.record("makeenvelope-nonconst-controlled", "error",
+             """SELECT ST_AsText(ST_MakeEnvelope(id, 0, 1, 1))
+                FROM geo_literal_probe WHERE id = 1""",
+             lambda v: len(v) > 0)
+
     if not args.skip_fixtures:
         h.sql("DROP VIEW IF EXISTS geo_dyn_union_view")
         h.sql("DROP VIEW IF EXISTS geo_dyn_view")
