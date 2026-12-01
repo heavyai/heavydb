@@ -1341,7 +1341,6 @@ std::vector<T> StringDictionary::getLikeImpl(const std::string& pattern,
                                              const bool is_simple,
                                              const char escape,
                                              const size_t generation) const {
-  CHECK_LE(generation, static_cast<size_t>(str_count_));
   constexpr size_t grain_size{1000};
   auto is_like_impl = icase       ? is_simple ? string_ilike_simple : string_ilike
                       : is_simple ? string_like_simple
@@ -1352,22 +1351,23 @@ std::vector<T> StringDictionary::getLikeImpl(const std::string& pattern,
   const auto num_threads = std::min(max_threads, scan_tasks);
   std::vector<std::vector<T>> worker_results(num_threads);
   tbb::task_arena limited_arena(num_threads);
-  const auto populate_worker_results = [&](const auto& matches_at) {
-    limited_arena.execute([&] {
-      tbb::parallel_for(
-          tbb::blocked_range<size_t>(0, generation, grain_size),
-          [&matches_at, &worker_results](const tbb::blocked_range<size_t>& range) {
-            auto& result_vector =
-                worker_results[tbb::this_task_arena::current_thread_index()];
-            for (size_t i = range.begin(); i < range.end(); ++i) {
-              if (matches_at(i)) {
-                result_vector.push_back(i);
-              }
-            }
-          });
-    });
-  };
   if (g_enable_lazy_string_dictionary_hash_recovery) {
+    CHECK_LE(generation, static_cast<size_t>(str_count_));
+    const auto populate_worker_results = [&](const auto& matches_at) {
+      limited_arena.execute([&] {
+        tbb::parallel_for(
+            tbb::blocked_range<size_t>(0, generation, grain_size),
+            [&matches_at, &worker_results](const tbb::blocked_range<size_t>& range) {
+              auto& result_vector =
+                  worker_results[tbb::this_task_arena::current_thread_index()];
+              for (size_t i = range.begin(); i < range.end(); ++i) {
+                if (matches_at(i)) {
+                  result_vector.push_back(i);
+                }
+              }
+            });
+      });
+    };
     const PercentLiteralLikeMatcher percent_literal_matcher(pattern, escape);
     if (!icase && !is_simple && percent_literal_matcher.supported()) {
       populate_worker_results([&](const size_t string_id) {
@@ -1382,10 +1382,21 @@ std::vector<T> StringDictionary::getLikeImpl(const std::string& pattern,
       });
     }
   } else {
-    populate_worker_results([&](const size_t string_id) {
-      const auto str = getStringUnlocked(static_cast<int32_t>(string_id));
-      return is_like_impl(
-          str.c_str(), str.size(), pattern.c_str(), pattern.size(), escape);
+    limited_arena.execute([&] {
+      tbb::parallel_for(
+          tbb::blocked_range<size_t>(0, generation, grain_size),
+          [&is_like_impl, &pattern, &escape, &worker_results, this](
+              const tbb::blocked_range<size_t>& range) {
+            auto& result_vector =
+                worker_results[tbb::this_task_arena::current_thread_index()];
+            for (size_t i = range.begin(); i < range.end(); ++i) {
+              const auto str = getStringUnlocked(i);
+              if (is_like_impl(
+                      str.c_str(), str.size(), pattern.c_str(), pattern.size(), escape)) {
+                result_vector.push_back(i);
+              }
+            }
+          });
     });
   }
   // partial_sum to get 1) a start offset for each thread and 2) the total # elems
@@ -2306,7 +2317,7 @@ void StringDictionary::invalidateInvertedIndex() noexcept {
   if (!equal_cache_.empty()) {
     decltype(equal_cache_)().swap(equal_cache_);
   }
-  {
+  if (g_enable_lazy_string_dictionary_hash_recovery) {
     std::lock_guard<std::mutex> cache_lock(scan_lookup_cache_mutex_);
     scan_lookup_cache_.clear();
     scan_lookup_cache_size_ = 0;
@@ -2366,15 +2377,20 @@ void StringDictionary::sortCache(std::vector<int32_t>& cache) {
   // this boost sort is creating some problems when we use UTF-8 encoded strings.
   // TODO (vraj): investigate What is wrong with boost sort and try to mitigate it.
 
-  const auto string_id_less = [this](int32_t a, int32_t b) {
-    auto a_str = this->getStringFromStorage(a);
-    auto b_str = this->getStringFromStorage(b);
-    return string_lt(a_str.c_str_ptr, a_str.size, b_str.c_str_ptr, b_str.size);
-  };
   if (g_enable_stringdict_parallel_sort) {
+    const auto string_id_less = [this](int32_t a, int32_t b) {
+      auto a_str = this->getStringFromStorage(a);
+      auto b_str = this->getStringFromStorage(b);
+      return string_lt(a_str.c_str_ptr, a_str.size, b_str.c_str_ptr, b_str.size);
+    };
+
     tbb::parallel_sort(cache.begin(), cache.end(), string_id_less);
   } else {
-    std::sort(cache.begin(), cache.end(), string_id_less);
+    std::sort(cache.begin(), cache.end(), [this](int32_t a, int32_t b) {
+      auto a_str = this->getStringFromStorage(a);
+      auto b_str = this->getStringFromStorage(b);
+      return string_lt(a_str.c_str_ptr, a_str.size, b_str.c_str_ptr, b_str.size);
+    });
   }
 }
 
@@ -2768,12 +2784,16 @@ void StringDictionary::buildDictionaryNumericTranslationMap(
 
 size_t StringDictionary::computeCacheSize() const {
   std::shared_lock<std::shared_mutex> read_lock(rw_mutex_);
-  std::lock_guard<std::mutex> scan_cache_lock(scan_lookup_cache_mutex_);
-  return string_id_string_dict_hash_table_.size() * sizeof(int32_t) +
-         hash_cache_.size() * sizeof(string_dict_hash_t) +
-         sorted_cache_.size() * sizeof(int32_t) + like_cache_size_ + regex_cache_size_ +
-         equal_cache_size_ + compare_cache_size_ + strings_cache_size_ +
-         scan_lookup_cache_size_;
+  const auto cache_size = string_id_string_dict_hash_table_.size() * sizeof(int32_t) +
+                          hash_cache_.size() * sizeof(string_dict_hash_t) +
+                          sorted_cache_.size() * sizeof(int32_t) + like_cache_size_ +
+                          regex_cache_size_ + equal_cache_size_ + compare_cache_size_ +
+                          strings_cache_size_;
+  if (g_enable_lazy_string_dictionary_hash_recovery) {
+    std::lock_guard<std::mutex> scan_cache_lock(scan_lookup_cache_mutex_);
+    return cache_size + scan_lookup_cache_size_;
+  }
+  return cache_size;
 }
 
 StringDictionary::StringDictMemoryUsage StringDictionary::getStringDictMemoryUsage() {
