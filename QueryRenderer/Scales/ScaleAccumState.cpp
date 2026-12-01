@@ -87,8 +87,10 @@ ScaleShaderUpdateFlags ScaleAccumState::updateScaleShaderBuilder(
     const auto pct_margin_val =
         use_ref_pct_cat ? scale_ref->getPctMarginValPtr() : pct_margin_val_.get();
 
-    CHECK(pct_cat_val &&
-          (!pct_margin_val || (pct_cat_val->getType() == pct_margin_val->getType())));
+    RUNTIME_EX_ASSERT(
+        pct_cat_val &&
+            (!pct_margin_val || (pct_cat_val->getType() == pct_margin_val->getType())),
+        "Percent-accumulation scales require a valid percentage value reference.");
 
     auto glsl_type = get_percent_type_GLSL(pct_cat_val);
     builder.replaceFirstTag("domainType", glsl_type->declString());
@@ -131,12 +133,16 @@ bool ScaleAccumState::supportsCustomNullValue() const {
 
 bool ScaleAccumState::updateFromJSONObj(const JSONLocation& json_loc) {
   // NOTE: obj should be a JSON object by the time it reaches here
-  CHECK(json_loc.isValid() && json_loc.isObject())
-      << RapidJSONUtils::getPointerPath(json_loc.getPathRef());
+  RUNTIME_EX_ASSERT(json_loc.isValid() && json_loc.isObject(),
+                    RapidJSONUtils::createJsonParseError(
+                        json_loc, "Scale accumulate must be an object."));
 
   auto type = getScaleAccumulatorTypeFromJSONObj(json_loc);
 
-  CHECK(type != AccumulatorType::kUndefined);
+  RUNTIME_EX_ASSERT(
+      type != AccumulatorType::kUndefined,
+      RapidJSONUtils::createJsonParseError(
+          json_loc, "Scale accumulate requires a supported \"type\"."));
 
   bool density_accum_changed = false;
   if (type == AccumulatorType::kDensity) {
@@ -196,7 +202,8 @@ bool ScaleAccumState::updateFromJSONObj(const JSONLocation& json_loc) {
           } else if (val.find(kStdStr2) != std::string::npos) {
             stddev_num = 2;
           } else {
-            CHECK(false) << val;
+            THROW_RUNTIME_EX(RapidJSONUtils::createJsonParseError(
+                density_loc, "Unsupported std-dev specifier \"" + val + "\"."));
           }
         }
       } else {
@@ -446,7 +453,7 @@ size_t convertNumValsToNumTextures(const size_t num_vals, const AccumulatorType 
     case AccumulatorType::kUndefined:
       return 0;
     case AccumulatorType::kAll:
-      CHECK(false);
+      THROW_RUNTIME_EX("All accumulation is unsupported here.");
   }
   return 0;
 }

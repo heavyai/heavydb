@@ -114,7 +114,11 @@ ScaleShPtr createScalePtr(
           json_loc, "Scale type " + to_string(scale_type) + " is unsupported."));
   }
 
-  CHECK(scale_impl_ptr);
+  RUNTIME_EX_ASSERT(
+      scale_impl_ptr,
+      RapidJSONUtils::createJsonParseError(
+          json_loc,
+          "Scale type " + to_string(scale_type) + " is not supported in this build."));
   base_scale_ptr->setScaleImpl(std::move(scale_impl_ptr));
 
   ScaleDomainRangeDataUqPtr domain_data_ptr =

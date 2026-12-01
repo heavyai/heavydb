@@ -170,12 +170,16 @@ bool SqlQueryMeshDataTableJSON::updateFromJSONObjInternal(const JSONLocation& js
   RENDER_LOG_SCOPE();
 
   const auto format_loc = json_loc.getMember(JSONSchema_v1::Data::kFormatProp);
-  CHECK(format_loc.isValid());
-  CHECK(format_loc.isObject());
+  RUNTIME_EX_ASSERT(format_loc.isValid() && format_loc.isObject(),
+                    RapidJSONUtils::createJsonParseError(
+                        json_loc,
+                        "Mesh data object must contain a \"format\" object property."));
 
   auto format_type_loc = format_loc.getMember(JSONSchema_v1::Data::kTypeProp);
-  CHECK(format_type_loc.isValid());
-  CHECK(format_type_loc.isString());
+  RUNTIME_EX_ASSERT(format_type_loc.isValid() && format_type_loc.isString(),
+                    RapidJSONUtils::createJsonParseError(
+                        format_loc,
+                        "Mesh data format must have a \"type\" string property."));
 
   auto const format_type = to_lower(format_type_loc.getString());
 
@@ -190,7 +194,10 @@ bool SqlQueryMeshDataTableJSON::updateFromJSONObjInternal(const JSONLocation& js
     case DataFormatType::kCrossSection1d:
     case DataFormatType::kLines:
     case DataFormatType::kUnknown:
-      CHECK(false) << to_string(mesh_data_format_type_);
+      THROW_RUNTIME_EX(RapidJSONUtils::createJsonParseError(
+          format_type_loc,
+          "Data format type \"" + std::string(format_type_loc.getString()) +
+              "\" is not supported for a mesh data table."));
       break;
   }
 

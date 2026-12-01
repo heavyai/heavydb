@@ -197,7 +197,13 @@ void VegaParser::parseData(const JSONLocation& root_loc) {
                 createDataTable(data_element.json_location, ctx_, data_element.name);
             auto data_table_json =
                 std::dynamic_pointer_cast<BaseQueryDataTableSQLJSON>(data_table);
-            CHECK(data_table_json);
+            RUNTIME_EX_ASSERT(
+                data_table_json,
+                RapidJSONUtils::createJsonParseError(
+                    data_element.json_location,
+                    "Data table \"" + data_element.name +
+                        "\" is not a SQL data table - embedded/url data sources "
+                        "are not supported here."));
             // Update Sql and internals, and run query if required after
             data_table_json->initFromJSONObjAndQueueQuery(data_element.json_location);
             data_table_map.push_back(data_table_json);
@@ -213,12 +219,23 @@ void VegaParser::parseData(const JSONLocation& root_loc) {
               //
               // IOFormat changed: replace DataTable
               //
-              CHECK(ctx_.hasDataTable(data_element.name));
+              RUNTIME_EX_ASSERT(
+                  ctx_.hasDataTable(data_element.name),
+                  RapidJSONUtils::createJsonParseError(
+                      data_element.json_location,
+                      "Data table \"" + data_element.name +
+                          "\" is missing from the data table map."));
               data_table =
                   createDataTable(data_element.json_location, ctx_, data_element.name);
               auto data_table_json =
                   std::dynamic_pointer_cast<BaseQueryDataTableSQLJSON>(data_table);
-              CHECK(data_table_json);
+              RUNTIME_EX_ASSERT(
+                  data_table_json,
+                  RapidJSONUtils::createJsonParseError(
+                      data_element.json_location,
+                      "Data table \"" + data_element.name +
+                          "\" is not a SQL data table - embedded/url data sources "
+                          "are not supported here."));
 
               // Update Sql and internals, and run query if required after
               // SourceDataTable does not queue a query but will create its XForm operator
@@ -234,7 +251,13 @@ void VegaParser::parseData(const JSONLocation& root_loc) {
               //
               auto data_table_json =
                   std::dynamic_pointer_cast<BaseQueryDataTableSQLJSON>(data_table);
-              CHECK(data_table_json);
+              RUNTIME_EX_ASSERT(
+                  data_table_json,
+                  RapidJSONUtils::createJsonParseError(
+                      data_element.json_location,
+                      "Data table \"" + data_element.name +
+                          "\" is not a SQL data table - embedded/url data sources "
+                          "are not supported here."));
               if (data_table_json->updateFromJSONObjAndQueueQuery(
                       data_element.json_location, force)) {
                 // NOTE: All Marks pass this through to kReplace
@@ -340,7 +363,10 @@ void VegaParser::parseData(const JSONLocation& root_loc) {
       auto data_table = ctx_.getDataTable(unvisited_name);
       auto data_table_json =
           std::dynamic_pointer_cast<BaseQueryDataTableSQLJSON>(data_table);
-      CHECK(data_table_json);
+      RUNTIME_EX_ASSERT(data_table_json,
+                        "Data table \"" + unvisited_name +
+                            "\" is not a SQL data table - embedded/url data sources "
+                            "are not supported here.");
       data_table_queues.addToNotifyQueue(data_table_json, RefEventType::kRemove);
       ctx_.vega_elements_->getDataTableMap().erase(unvisited_name);
     }
@@ -353,7 +379,10 @@ void VegaParser::parseData(const JSONLocation& root_loc) {
       auto data_table = ctx_.getDataTable(kv->getNameRef());
       auto data_table_json =
           std::dynamic_pointer_cast<BaseQueryDataTableSQLJSON>(data_table);
-      CHECK(data_table_json);
+      RUNTIME_EX_ASSERT(data_table_json,
+                        "Data table \"" + kv->getNameRef() +
+                            "\" is not a SQL data table - embedded/url data sources "
+                            "are not supported here.");
       data_table_queues.addToNotifyQueue(data_table_json, RefEventType::kRemove);
     }
     data_table_map.clear();
@@ -487,7 +516,10 @@ VegaParser::ScaleEvents VegaParser::parseScales(const JSONLocation& root_loc) {
 
       if (!scale) {
         scale = createScale(scale_item_loc, ctx_, scale_name);
-        CHECK(scale);
+        RUNTIME_EX_ASSERT(
+            scale,
+            RapidJSONUtils::createJsonParseError(
+                scale_item_loc, "Failed to create scale \"" + scale_name + "\"."));
         scale_map.push_back(scale);
 
         // TODO(croot): add an Add event type?
