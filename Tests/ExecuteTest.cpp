@@ -12378,6 +12378,88 @@ void assertInt64RowsEqual(const std::shared_ptr<ResultSet>& rows,
 void assertInt64RowSetEqual(const std::shared_ptr<ResultSet>& rows,
                             std::vector<std::vector<int64_t>> expected);
 
+TEST_F(Select, SubstringPrefixEqualityOnNotNullDictionaryColumn) {
+  SKIP_WITH_TEMP_TABLES();
+  ScopeGuard restore = [retry = g_allow_cpu_retry,
+                        step_retry = g_allow_query_step_cpu_retry,
+                        reuse = g_use_query_resultset_cache] {
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step_retry;
+    g_use_query_resultset_cache = reuse;
+  };
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = g_use_query_resultset_cache = false;
+  const std::string table{"dict_prefix_equality"};
+  const auto drop_table = [&] {
+    run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
+    g_sqlite_comparator.query("DROP TABLE IF EXISTS " + table + ";");
+  };
+  drop_table();
+  ScopeGuard drop_on_exit = [&] {
+    if (!g_keep_test_data) {
+      drop_table();
+    }
+  };
+  run_ddl_statement("CREATE TABLE " + table + " (id INT, s TEXT NOT NULL);");
+  g_sqlite_comparator.query("CREATE TABLE " + table + " (id INT, s TEXT NOT NULL);");
+  const std::vector<std::string> values{"abc",
+                                        "abcd",
+                                        "ab",
+                                        "abx",
+                                        "ABC",
+                                        "a%c",
+                                        "a_c",
+                                        "xabc",
+                                        "abc",
+                                        "alpha",
+                                        "alphabet",
+                                        "xalph%",
+                                        "a\\c",
+                                        "a\\cd"};
+  for (size_t i = 0; i < values.size(); ++i) {
+    const auto insert_query = "INSERT INTO " + table + " VALUES (" + std::to_string(i) +
+                              ", '" + values[i] + "');";
+    run_multiple_agg(insert_query, ExecutorDeviceType::CPU);
+    g_sqlite_comparator.query(insert_query);
+  }
+
+  const std::vector<std::pair<int, std::string>> prefixes{{1, "a"},
+                                                          {1, "x"},
+                                                          {2, "ab"},
+                                                          {3, "abc"},
+                                                          {4, "abcd"},
+                                                          {3, "ABC"},
+                                                          {3, "a%c"},
+                                                          {3, "a_c"},
+                                                          {3, "a\\c"},
+                                                          {4, "alph"},
+                                                          {5, "zzzzz"}};
+  for (const bool enable_rewrites : {false, true}) {
+    ExperimentalConstraintTrustTestMode rewrites(enable_rewrites, false);
+    for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+      SKIP_NO_GPU();
+      c("SELECT id FROM " + table +
+            " WHERE SUBSTRING(s, 1, 2) = 'ab' OR SUBSTRING(s, 1, 1) = 'x' ORDER BY id;",
+        "SELECT id FROM " + table +
+            " WHERE SUBSTR(s, 1, 2) = 'ab' OR SUBSTR(s, 1, 1) = 'x' ORDER BY id;",
+        dt);
+    }
+    for (const auto& [length, prefix] : prefixes) {
+      const auto predicate = [&](const std::string& substring_function) {
+        return substring_function + "(s, 1, " + std::to_string(length) + ") = '" +
+               prefix + "'";
+      };
+      for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+        SKIP_NO_GPU();
+        SCOPED_TRACE(::testing::Message() << predicate("SUBSTRING") << " device=" << dt);
+        c("SELECT id FROM " + table + " WHERE " + predicate("SUBSTRING") +
+              " ORDER BY id;",
+          "SELECT id FROM " + table + " WHERE " + predicate("SUBSTR") + " ORDER BY id;",
+          dt);
+      }
+    }
+  }
+}
+
 TEST_F(Select, SegmentedTemporaryColumnsRespectFetchPlan) {
   SKIP_WITH_TEMP_TABLES();
   const std::string table_name{"segmented_column_fetch_plan_test"};

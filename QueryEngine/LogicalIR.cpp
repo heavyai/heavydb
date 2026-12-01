@@ -7,6 +7,7 @@
 #include "Execute.h"
 #include "GeoOperators/Codegen.h"
 #include "NullableValue.h"
+#include "RelAlgOptimizer.h"
 
 #include <llvm/IR/MDBuilder.h>
 
@@ -342,8 +343,10 @@ llvm::Value* CodeGenerator::codegenLogical(const Analyzer::BinOper* bin_oper,
   const auto optype = bin_oper->get_optype();
   CHECK(IS_LOGIC(optype));
 
-  if (llvm::Value* dict_prefix_or = codegenDictPrefixOr(bin_oper, co)) {
-    return dict_prefix_or;
+  if (g_enable_experimental_query_rewrites) {
+    if (llvm::Value* dict_prefix_or = codegenDictPrefixOr(bin_oper, co)) {
+      return dict_prefix_or;
+    }
   }
 
   if (llvm::Value* short_circuit = codegenLogicalShortCircuit(bin_oper, co)) {
