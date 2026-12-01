@@ -1177,15 +1177,14 @@ While the flag is enabled, related dictionary operations can stay on storage-bac
 
 - Bulk lookups of at most 1,024 strings can scan an unrecovered dictionary instead of
   forcing a complete hash rebuild.
-- Eligible self-dictionary string-operation translation builds candidates without first
-  recovering the hash. A one-operation `SUBSTRING` can return a view into the locked
-  source payload; other operations use the established copied-string evaluator.
+- With `--enable-fast-string-op-translation=true`, eligible self-dictionary translation
+  builds candidates without first recovering the hash. A one-operation `SUBSTRING` can
+  return a view into the locked source payload; other operations use the copied-string
+  evaluator. A candidate can skip the persisted-payload scan if no source string has
+  its length: equal strings must have equal lengths.
 - A case-sensitive LIKE pattern containing only literals and `%` uses an allocation-free
   matcher. Escapes, `_`, bracket patterns, ILIKE, and simple substring matching use the
   canonical matchers over the same storage-backed view.
-- A transformed self-dictionary candidate can skip a persisted-payload scan only when no
-  persisted source string has the candidate's length. Equal strings must have equal
-  lengths, so this is an exact rejection proof rather than a probabilistic filter.
 
 The optimized paths hold the dictionary read lock while views reference mapped payload.
 Candidate limits, transient-ID limits, generation bounds, and canonical fallbacks remain
@@ -1196,6 +1195,11 @@ hash and copied-string paths.
 uses a parallel CPU sort instead of the serial sort. It neither enables nor requires lazy
 hash recovery, GPU execution, or the result-reduction pipeline. Compare first-use cache
 construction as well as queries that reuse an existing sorted cache.
+
+Growth is separate from recovery. When an append outgrows the payload or offsets file,
+HeavyDB normally unmaps the old region and maps the larger file. On Linux,
+`--enable-stringdict-mremap-growth=true` uses `mremap` instead. It does not change
+the dictionary file format or how existing dictionaries are opened.
 
 ## Native storage compression
 
@@ -1750,6 +1754,14 @@ listed in the relevant row below.
 |---|---:|---|
 | `--stringdict-parallel-sort` | `false` | Uses a parallel CPU sort for eligible dictionary sorted-cache construction. Independent of lazy recovery and GPU execution; false uses serial sorting. |
 | `--enable-lazy-string-dictionary-hash-recovery` | `false` | Defers recovered dictionary hash construction and enables bounded scans and guarded string-view transformations. False restores eager recovery and copied-string scan behavior. Payloads are memory-mapped with either setting. |
+| `--enable-stringdict-mremap-growth` | `false` | Linux only. Uses `mremap` when growing a persistent dictionary's payload or offsets mapping. False uses `munmap` followed by `mmap`. Independent of lazy recovery. |
+| `--enable-fast-string-op-translation` | `false` | Deduplicates transformed strings during dictionary union translation and tightens the range of output IDs. False keeps the original translation and range calculation. The shortcut for an unrecovered dictionary also requires lazy hash recovery. |
+
+### Parquet import
+
+| Option | Default | Effect and disable behavior |
+|---|---:|---|
+| `--enable-parquet-import-scheduling` | `false` | Parquet-enabled builds only. For a non-legacy Parquet `COPY` with a known fragment count and an explicit positive `threads` value, the scheduler divides the budget across fragment and column workers. By default, `threads` sets the reader's per-fragment column budget; there is one fragment producer and column appends are serial. Omitting `threads` keeps that behavior even when the switch is on. |
 
 ### Native storage
 
