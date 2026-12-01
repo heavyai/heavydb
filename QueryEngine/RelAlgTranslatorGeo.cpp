@@ -745,6 +745,72 @@ std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoFunct
       SQLTypeInfo tia_ti = da_ti;
       tia_ti.set_subtype(kTINYINT);
       return {makeExpr<Analyzer::UOper>(tia_ti, false, kCAST, ae)};
+    } else if (rex_function->getName() == "ST_MakeEnvelope"sv) {
+      // ST_MakeEnvelope(xmin, ymin, xmax, ymax [, srid]) -> POLYGON
+      CHECK(rex_function->size() == size_t(4) || rex_function->size() == size_t(5));
+      arg_ti.set_type(kPOLYGON);
+      arg_ti.set_subtype(kGEOMETRY);
+      arg_ti.set_compression(kENCODING_NONE);
+
+      int32_t srid = 0;
+      if (rex_function->size() == 5) {
+        const auto rex_literal =
+            dynamic_cast<const RexLiteral*>(rex_function->getOperand(4));
+        if (!rex_literal) {
+          throw QueryNotSupported(rex_function->getName() +
+                                  ": fifth argument is expected to be a literal");
+        }
+        const auto e = translateLiteral(rex_literal);
+        auto ce = std::dynamic_pointer_cast<Analyzer::Constant>(e);
+        if (!ce || !e->get_type_info().is_integer()) {
+          throw QueryNotSupported(rex_function->getName() + ": expecting integer SRID");
+        }
+        if (e->get_type_info().get_type() == kSMALLINT) {
+          srid = static_cast<int32_t>(ce->get_constval().smallintval);
+        } else if (e->get_type_info().get_type() == kTINYINT) {
+          srid = static_cast<int32_t>(ce->get_constval().tinyintval);
+        } else if (e->get_type_info().get_type() == kINT) {
+          srid = static_cast<int32_t>(ce->get_constval().intval);
+        } else {
+          throw QueryNotSupported(rex_function->getName() + " expecting integer SRID");
+        }
+        if (srid < 0) {
+          throw QueryNotSupported(rex_function->getName() + ": negative SRID " +
+                                  std::to_string(srid));
+        }
+      }
+      arg_ti.set_input_srid(srid);
+      arg_ti.set_output_srid(srid);
+
+      // Fold the four bounds to constants, then synthesize the polygon WKT and
+      // take the geo-literal path. Column-driven bounds would need a polygon
+      // constructor codegen that does not exist — error loudly rather than
+      // silently mis-typing.
+      std::shared_ptr<Analyzer::Constant> bounds[4];
+      for (size_t i = 0; i < 4; ++i) {
+        auto coord = translateScalarRex(rex_function->getOperand(i));
+        auto cast_coord = coord->add_cast(SQLTypeInfo(kDOUBLE, false));
+        auto folded = fold_expr(cast_coord.get());
+        bounds[i] = std::dynamic_pointer_cast<Analyzer::Constant>(folded);
+        if (!bounds[i]) {
+          throw QueryNotSupported(
+              rex_function->getName() + " requires constant bounds");
+        }
+        CHECK(bounds[i]->get_type_info().get_type() == kDOUBLE);
+      }
+      const auto& xmin = bounds[0]->get_constval().doubleval;
+      const auto& ymin = bounds[1]->get_constval().doubleval;
+      const auto& xmax = bounds[2]->get_constval().doubleval;
+      const auto& ymax = bounds[3]->get_constval().doubleval;
+      std::ostringstream ss;
+      ss << std::setprecision(std::numeric_limits<double>::digits10 + 1) << std::fixed;
+      ss << "POLYGON((" << xmin << " " << ymin << "," << xmax << " " << ymin << ","
+         << xmax << " " << ymax << "," << xmin << " " << ymax << "," << xmin << " "
+         << ymin << "))";
+      RexLiteral rex_literal{ss.str(), kTEXT, kNULLT, 0, 0, 0, 0};
+      auto args = translateGeoLiteral(&rex_literal, arg_ti, false);
+      CHECK(arg_ti.get_type() == kPOLYGON);
+      return args;
     } else if (func_resolve(rex_function->getName(),
                             "H3_CellToBoundary_POLYGON"sv,
                             "H3_CellToPoint"sv)) {
