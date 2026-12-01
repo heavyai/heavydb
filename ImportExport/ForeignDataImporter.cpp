@@ -395,11 +395,6 @@ import_export::ImportStatus import_foreign_data(
     const size_t maximum_num_fragments_buffered,
     const size_t num_fragment_loaders,
     const size_t num_insert_threads) {
-  CHECK_GT(maximum_num_fragments_buffered, size_t{0});
-  CHECK_GT(num_fragment_loaders, size_t{0});
-  CHECK_LE(num_fragment_loaders, maximum_num_fragments_buffered);
-  CHECK_GT(num_insert_threads, size_t{0});
-
   import_export::ImportStatus import_status;
 
   std::mutex communication_mutex;
@@ -473,35 +468,38 @@ import_export::ImportStatus import_foreign_data(
         buffers_to_load_condition.notify_all();
       }
     } catch (...) {
-      fragment_loader_exception = std::current_exception();
       std::unique_lock communication_lock(communication_mutex);
       data_wrapper_error_occured = true;
       buffers_to_load_condition.notify_all();
+      // The async loader joins on unwind; preserve the producer's exception.
+      throw;
     }
   } else {
+    CHECK_GT(num_fragment_loaders, size_t{1});
+    CHECK_LE(num_fragment_loaders, maximum_num_fragments_buffered);
     CHECK_NE(max_fragment_id, std::numeric_limits<int32_t>::max());
     CHECK_GE(max_fragment_id, 0);
     const auto max_fragment_index = static_cast<size_t>(max_fragment_id);
-    std::atomic<size_t> next_fragment_id{0};
+    size_t next_fragment_id = 0;
     size_t next_fragment_to_queue = 0;
 
     auto fragment_loader = [&]() {
       try {
         while (true) {
-          const auto fragment_id = next_fragment_id.fetch_add(1);
-          if (fragment_id > max_fragment_index) {
-            return;
-          }
-
+          size_t fragment_id;
           std::unique_ptr<FragmentBuffers> grouped_fragment_buffers;
           {
             std::unique_lock communication_lock(communication_mutex);
             buffers_to_load_condition.wait(communication_lock, [&]() {
-              return !buffers_pool.empty() || load_failed || data_wrapper_error_occured;
+              return next_fragment_id > max_fragment_index || !buffers_pool.empty() ||
+                     load_failed || data_wrapper_error_occured;
             });
-            if (load_failed || data_wrapper_error_occured) {
+            if (next_fragment_id > max_fragment_index || load_failed ||
+                data_wrapper_error_occured) {
               return;
             }
+            // Reserve the next id and its buffer together, in publication order.
+            fragment_id = next_fragment_id++;
             grouped_fragment_buffers =
                 get_fragment_buffers_for_fragment_id(static_cast<int32_t>(fragment_id),
                                                      catalog,
@@ -549,10 +547,17 @@ import_export::ImportStatus import_foreign_data(
     };
 
     std::vector<std::future<void>> fragment_loader_futures;
-    fragment_loader_futures.reserve(num_fragment_loaders);
-    for (size_t i = 0; i < num_fragment_loaders; ++i) {
-      fragment_loader_futures.emplace_back(
-          std::async(std::launch::async, fragment_loader));
+    try {
+      fragment_loader_futures.reserve(num_fragment_loaders);
+      for (size_t i = 0; i < num_fragment_loaders; ++i) {
+        fragment_loader_futures.emplace_back(
+            std::async(std::launch::async, fragment_loader));
+      }
+    } catch (...) {
+      std::unique_lock communication_lock(communication_mutex);
+      fragment_loader_exception = std::current_exception();
+      data_wrapper_error_occured = true;
+      buffers_to_load_condition.notify_all();
     }
     for (auto& future : fragment_loader_futures) {
       try {
@@ -795,7 +800,9 @@ ImportStatus ForeignDataImporter::importGeneralNoFinalize(
   // maximum number of fragments buffered in memory at any one time, affects
   // `maxFragRows` heuristic below
   const size_t maximum_num_fragments_buffered = g_max_import_num_fragment_buffered;
-  CHECK_GT(maximum_num_fragments_buffered, size_t{0});
+  if (!maximum_num_fragments_buffered) {
+    throw std::invalid_argument("Import requires at least one fragment buffer");
+  }
   // set fragment size for proxy foreign table during import
   foreign_table->maxFragRows =
       get_proxy_foreign_table_fragment_size(maximum_num_fragments_buffered,
