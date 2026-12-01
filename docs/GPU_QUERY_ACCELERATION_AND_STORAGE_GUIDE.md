@@ -1256,15 +1256,6 @@ Codec names and the `bitcomp`/`auto` aliases are case-insensitive. GDeflate writ
 table that is not eligible for sidecar-only metadata raises an error. Adaptive chunks
 record the concrete codec selected, which determines the reader support they need.
 
-**Upgrading from an experimental Bitcomp build:** This reader requires a checksum on
-each Bitcomp frame. If an earlier build wrote Bitcomp frames without checksums
-(including buffers where adaptive selected Bitcomp), export the affected data with
-the build that wrote it **before upgrading**, or plan to reload it from the original
-source. A filesystem copy preserves the old frames. Disabling compression or running
-`OPTIMIZE TABLE ... WITH (STORAGE_COMPRESSION='NONE')` on the new build does not
-convert them: the rewrite must first read the old frames. This restriction does not
-apply to buffers where adaptive selected Snappy.
-
 Snappy is a required build dependency for this revision. nvCOMP is optional. A build
 without nvCOMP retains CPU Snappy/LZ4 readability but rejects unavailable GDeflate,
 Bitcomp, or adaptive writer configurations.
