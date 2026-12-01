@@ -18,12 +18,30 @@
 
 #include <tbb/parallel_reduce.h>
 #include <atomic>
+#include <exception>
 #include <future>
 #include <limits>
 #include <numeric>
 #include <optional>
 
 namespace {
+
+void finish_compaction_workers(std::vector<threading::future<void>>& workers) {
+  // Other workers can still reference the caller's buffers after one fails.
+  std::exception_ptr first_error;
+  for (auto& worker : workers) {
+    try {
+      worker.get();
+    } catch (...) {
+      if (!first_error) {
+        first_error = std::current_exception();
+      }
+    }
+  }
+  if (first_error) {
+    std::rethrow_exception(first_error);
+  }
+}
 
 size_t checked_size_add(const size_t lhs,
                         const size_t rhs,
@@ -56,10 +74,11 @@ inline int64_t fixed_encoding_nullable_val(const int64_t val,
   return val;
 }
 
-inline int64_t direct_columnar_nullable_val(const int64_t val,
+inline int64_t direct_columnar_nullable_val(int64_t val,
                                             const SQLTypeInfo& type_info,
                                             const ResultSet& rows,
-                                            const size_t target_idx) {
+                                            const size_t target_idx,
+                                            const size_t slot_idx) {
   if (!rows.getTargetInfos()[target_idx].is_agg) {
     const auto translated_null_key =
         rows.getQueryMemDesc().getTranslatedGroupbyNullForTarget(target_idx);
@@ -68,18 +87,30 @@ inline int64_t direct_columnar_nullable_val(const int64_t val,
     }
   }
   if (type_info.is_string() && type_info.get_compression() == kENCODING_DICT) {
+    // A padded slot can contain the zero-extended bits of a signed DICT(32) ID.
+    // Do not truncate arbitrary wide values into a NULL or a valid proxy index.
+    if (val > INT32_MAX && val <= UINT32_MAX &&
+        rows.getTargetInfos()[target_idx].sql_type.get_size() == sizeof(int32_t)) {
+      const auto& desc = rows.getQueryMemDesc();
+      const auto slot_width = desc.getPaddedSlotWidthBytes(slot_idx);
+      if (slot_width == 8 ||
+          (!slot_width &&
+           desc.getQueryDescriptionType() == QueryDescriptionType::GroupByBaselineHash &&
+           desc.getEffectiveKeyWidth() == 8)) {
+        val -= int64_t{1} << 32;
+      }
+    }
     const auto null_val = inline_fixed_encoding_null_val(type_info);
-    if (val == StringDictionary::INVALID_STR_ID ||
+    if (val == null_val || val == StringDictionary::INVALID_STR_ID ||
         val == inline_int_null_val(type_info)) {
       return null_val;
     }
-    if (val >= 0) {
-      const auto string_dict_proxy =
-          rows.getStringDictionaryProxy(type_info.getStringDictKey());
-      if (val > std::numeric_limits<int32_t>::max() ||
-          !string_dict_proxy->canDecodeStringId(static_cast<int32_t>(val))) {
-        return null_val;
-      }
+    const auto string_dict_proxy =
+        rows.getStringDictionaryProxy(type_info.getStringDictKey());
+    if (val < std::numeric_limits<int32_t>::min() ||
+        val > std::numeric_limits<int32_t>::max() ||
+        !string_dict_proxy->canDecodeStringId(static_cast<int32_t>(val))) {
+      throw std::runtime_error("Cannot decode dictionary id " + std::to_string(val));
     }
   }
   return fixed_encoding_nullable_val(val, type_info);
@@ -1452,8 +1483,8 @@ void ColumnarResults::writeBackCellDirect(const ResultSet& rows,
                                           const ReadFunction& read_from_function) {
   const auto raw_val =
       read_from_function(rows, input_buffer_entry_idx, target_idx, slot_idx);
-  const auto normalized_val =
-      direct_columnar_nullable_val(raw_val, target_types_[target_idx], rows, target_idx);
+  const auto normalized_val = direct_columnar_nullable_val(
+      raw_val, target_types_[target_idx], rows, target_idx, slot_idx);
   const auto val = static_cast<DATA_TYPE>(normalized_val);
   reinterpret_cast<DATA_TYPE*>(column_buffers_[target_idx])[output_buffer_entry_idx] =
       val;
@@ -2121,18 +2152,7 @@ void ColumnarResults::compactAndCopyEntriesWithTargetSkipping(
         threading::async(compact_buffer_func, start_entry, end_entry, thread_idx));
   }
 
-  try {
-    for (auto& child : compaction_threads) {
-      child.wait();
-    }
-  } catch (QueryExecutionError& e) {
-    if (e.hasErrorCode(ErrorCode::INTERRUPTED)) {
-      throw QueryExecutionError(ErrorCode::INTERRUPTED);
-    }
-    throw e;
-  } catch (...) {
-    throw;
-  }
+  finish_compaction_workers(compaction_threads);
 }
 
 /**
@@ -2221,18 +2241,7 @@ void ColumnarResults::compactAndCopyEntriesWithoutTargetSkipping(
         threading::async(compact_buffer_func, start_entry, end_entry, thread_idx));
   }
 
-  try {
-    for (auto& child : compaction_threads) {
-      child.wait();
-    }
-  } catch (QueryExecutionError& e) {
-    if (e.hasErrorCode(ErrorCode::INTERRUPTED)) {
-      throw QueryExecutionError(ErrorCode::INTERRUPTED);
-    }
-    throw e;
-  } catch (...) {
-    throw;
-  }
+  finish_compaction_workers(compaction_threads);
 }
 
 /**

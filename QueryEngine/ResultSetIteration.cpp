@@ -2612,7 +2612,11 @@ ScalarTargetValue ResultSet::makeStringTargetValue(
       sdp = row_set_mem_owner_->getLiteralStringDictProxy();
     }
     if (!sdp->canDecodeStringId(string_id)) {
-      return NullableString(nullptr);
+      if (string_id == inline_fixed_encoding_null_val(chosen_type)) {
+        return NullableString(nullptr);
+      }
+      throw std::runtime_error("Cannot decode dictionary id " +
+                               std::to_string(string_id));
     }
     return NullableString(sdp->getString(string_id));
   } else {
@@ -2731,6 +2735,10 @@ TargetValue ResultSet::makeTargetValue(const int8_t* ptr,
     return ival;
   }
   if (chosen_type.is_string() && chosen_type.get_compression() == kENCODING_DICT) {
+    if (!chosen_type.get_notnull()) {
+      ival = normalize_translated_group_key_null(
+          query_mem_desc, target_info, target_logical_idx, ival);
+    }
     return makeStringTargetValue(
         chosen_type, translate_strings, ival, target_logical_idx);
   }

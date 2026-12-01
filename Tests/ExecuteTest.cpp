@@ -13227,6 +13227,13 @@ TEST_F(Select, PipelinedSampleStringsPreserveDictionaryIds) {
                 "SELECT s FROM " + table + " GROUP BY s ORDER BY s NULLS FIRST;",
                 {empty_value, "alpha", "mango", "zulu"},
                 true);
+            if (!notnull) {
+              auto keys = run_multiple_agg(
+                  "SELECT s FROM " + table + " GROUP BY s ORDER BY s NULLS FIRST;", dt);
+              const auto first = keys->getNextRow(false, false);
+              ASSERT_EQ(1u, first.size());
+              EXPECT_EQ(int64_t(NULL_INT), v<int64_t>(first.front()));
+            }
           }
         }
       }
