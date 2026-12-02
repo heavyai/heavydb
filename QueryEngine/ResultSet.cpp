@@ -3122,16 +3122,13 @@ bool numeric_sort_key_less(const NumericSortKey& lhs,
 
 bool should_read_float_argument_from_32bit_slot(
     const QueryMemoryDescriptor& query_mem_desc,
-    const TargetInfo& target_info,
-    const size_t slot_idx,
+    const size_t target_idx,
     const bool is_col_lazy) {
+  const auto slot_idx =
+      query_mem_desc.getColSlotContext().getSlotsForCol(target_idx).front();
   const auto padded_width =
       static_cast<size_t>(query_mem_desc.getPaddedSlotWidthBytes(slot_idx));
-  const auto logical_width =
-      static_cast<size_t>(query_mem_desc.getLogicalSlotWidthBytes(slot_idx));
-  const bool stored_as_float = padded_width == sizeof(float) ||
-                               (target_info.is_agg && logical_width == sizeof(float));
-  if (!stored_as_float) {
+  if (padded_width != sizeof(float)) {
     return false;
   }
   return query_mem_desc.didOutputColumnar() ? !is_col_lazy : true;
@@ -3165,10 +3162,8 @@ bool ResultSet::sortWithMaterializedNumericKey(
   if (entry_ti.get_type() == kFLOAT) {
     const auto is_col_lazy =
         !lazy_fetch_info_.empty() && lazy_fetch_info_[target_idx].is_lazily_fetched;
-    const auto slot_indices = getSlotIndicesForTargetIndices();
-    CHECK_LT(target_idx, slot_indices.size());
     if (should_read_float_argument_from_32bit_slot(
-            query_mem_desc_, target_info, slot_indices[target_idx], is_col_lazy)) {
+            query_mem_desc_, target_idx, is_col_lazy)) {
       float_argument_input = true;
     }
   }
@@ -3860,12 +3855,8 @@ bool ResultSet::ResultSetComparator<BUFFER_ITERATOR_TYPE>::operator()(
       const auto is_col_lazy =
           !result_set_->lazy_fetch_info_.empty() &&
           result_set_->lazy_fetch_info_[target_idx].is_lazily_fetched;
-      const auto slot_indices = result_set_->getSlotIndicesForTargetIndices();
-      CHECK_LT(target_idx, slot_indices.size());
-      if (should_read_float_argument_from_32bit_slot(result_set_->query_mem_desc_,
-                                                     lhs_agg_info,
-                                                     slot_indices[target_idx],
-                                                     is_col_lazy)) {
+      if (should_read_float_argument_from_32bit_slot(
+              result_set_->query_mem_desc_, target_idx, is_col_lazy)) {
         float_argument_input = true;
       }
     }
