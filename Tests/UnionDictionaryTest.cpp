@@ -191,6 +191,29 @@ TEST_P(UnionDictionaryTest, ProjectFromAggregateOnlyInput) {
   }
 }
 
+TEST_P(UnionDictionaryTest, DefaultTemporaryRangeUsesObservedDictionaryIds) {
+  ScopeGuard restore = [saved = g_enable_result_reduction_pipeline] {
+    g_enable_result_reduction_pipeline = saved;
+  };
+  g_enable_result_reduction_pipeline = false;
+  const auto ids = raw_ids("ud_left");
+  ASSERT_EQ(3u, ids.size());
+  ASSERT_NE(ids[0].second, ids[1].second);
+  const auto rows = query("SELECT d FROM ud_left WHERE k=2;");
+  ASSERT_EQ(1u, rows->rowCount());
+  const auto ti = rows->getColType(0);
+  ASSERT_TRUE(ti.is_dict_encoded_string());
+  InputTableInfo table{{0, -1}, {}};
+  auto& fragment = table.info.fragments.emplace_back();
+  fragment.resultSet = rows.get();
+  fragment.resultSetMutex = std::make_shared<std::mutex>();
+  const Analyzer::ColumnVar column(ti, {0, -1, 0}, 0);
+  const auto range = getExpressionRange(&column, {table}, QR::get()->getExecutor().get());
+  ASSERT_EQ(ExpressionRangeType::Integer, range.getType());
+  EXPECT_EQ(ids[1].second, range.getIntMin());
+  EXPECT_EQ(ids[1].second, range.getIntMax());
+}
+
 TEST_P(UnionDictionaryTest, FinalProjectionOverRelatedTemporaryAggregates) {
   ScopeGuard restore = [saved = g_enable_result_reduction_pipeline] {
     g_enable_result_reduction_pipeline = saved;

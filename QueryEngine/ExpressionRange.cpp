@@ -12,11 +12,14 @@
 #include "Execute.h"
 #include "ExtractFromTime.h"
 #include "GroupByAndAggregate.h"
+#include "InputMetadata.h"
 #include "QueryPhysicalInputsCollector.h"
 
 #include <algorithm>
 #include <cfenv>
 #include <cmath>
+
+extern bool g_enable_result_reduction_pipeline;
 
 #define DEF_OPERATOR(fname, op)                                                    \
   ExpressionRange fname(const ExpressionRange& other) const {                      \
@@ -669,6 +672,26 @@ ExpressionRange getExpressionRange(
   bool is_outer_join_proj = rte_idx > 0 && executor->containsLeftDeepOuterJoin();
   const auto& column_key = col_expr->getColumnKey();
   const auto& col_ti = col_expr->get_type_info();
+  if (!g_enable_result_reduction_pipeline && column_key.table_id < 0 &&
+      (col_ti.is_boolean() ||
+       (col_ti.is_dict_encoded_string() && col_ti.getStringDictKey().db_id > 0 &&
+        !col_ti.getStringDictKey().isTransientDict()))) {
+    const auto& fragments = query_infos[rte_idx].info.fragments;
+    // Chunk metadata for a temporary is synthesized for all its targets at once.
+    if (query_infos[rte_idx].table_key == col_expr->getTableKey() &&
+        std::all_of(fragments.begin(), fragments.end(), [](const auto& fragment) {
+          return !fragment.resultSet ||
+                 (fragment.resultSet->getQueryDescriptionType() !=
+                      QueryDescriptionType::TableFunction &&
+                  can_synthesize_fragment_bounds(*fragment.resultSet));
+        })) {
+      auto observed =
+          getLeafColumnRange(col_expr, query_infos, executor, is_outer_join_proj);
+      if (observed.getType() == ExpressionRangeType::Integer) {
+        return observed;
+      }
+    }
+  }
   if (column_key.table_id < 0 && col_ti.is_boolean()) {
     return ExpressionRange::makeIntRange(
         0, 1, 0, !col_ti.get_notnull() || is_outer_join_proj);
