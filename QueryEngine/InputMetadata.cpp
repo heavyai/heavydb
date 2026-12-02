@@ -242,15 +242,16 @@ Fragmenter_Namespace::TableInfo synthesize_table_info(int table_id,
                                                       const bool allow_result_fragments) {
   std::vector<Fragmenter_Namespace::FragmentInfo> result;
   std::optional<size_t> known_physical_row_count;
+  const bool expose_result_fragments =
+      g_enable_result_reduction_pipeline && allow_result_fragments;
   if (rows) {
     std::vector<ResultSet::DeviceColumnarFragmentInfo> device_columnar_fragments;
     const bool use_device_columnar_result_fragments =
-        g_enable_result_reduction_pipeline && allow_result_fragments &&
+        expose_result_fragments &&
         rows->getDeviceColumnarFragmentInfo(device_columnar_fragments);
     std::vector<size_t> columnar_fragment_row_counts;
     bool use_columnar_result_fragments = false;
-    if (g_enable_result_reduction_pipeline && allow_result_fragments &&
-        !use_device_columnar_result_fragments) {
+    if (expose_result_fragments && !use_device_columnar_result_fragments) {
       use_columnar_result_fragments =
           rows->getColumnarFragmentRowCounts(columnar_fragment_row_counts) &&
           columnar_fragment_row_counts.size() > 1;
@@ -293,7 +294,7 @@ Fragmenter_Namespace::TableInfo synthesize_table_info(int table_id,
             device_columnar_fragments[fragment_idx].entry_count);
       } else if (use_columnar_result_fragments) {
         fragment.setPhysicalNumTuples(columnar_fragment_row_counts[fragment_idx]);
-      } else {
+      } else if (expose_result_fragments) {
         fragment.setPhysicalNumTuples(rows->rowCount());
       }
       if (use_device_columnar_result_fragments) {
@@ -318,7 +319,7 @@ Fragmenter_Namespace::TableInfo synthesize_table_info(int table_id,
   }
   Fragmenter_Namespace::TableInfo table_info;
   table_info.fragments = result;
-  if (rows) {
+  if (rows && expose_result_fragments) {
     size_t row_count;
     if (known_physical_row_count) {
       row_count = *known_physical_row_count;

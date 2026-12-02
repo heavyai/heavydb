@@ -17,6 +17,11 @@ struct RelAlgExecutionUnit;
 
 namespace fragment_dispatch {
 
+void check_work_unit_watchdog(const RelAlgExecutionUnit& unit,
+                              const std::vector<InputTableInfo>& inputs,
+                              ExecutorDeviceType device,
+                              size_t device_count);
+
 int64_t kernel_per_fragment_projection_input_rows(
     const RelAlgExecutionUnit& unit,
     ExecutorDeviceType device,
