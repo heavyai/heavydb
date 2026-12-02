@@ -40,6 +40,10 @@ struct ColRangeInfo {
   int64_t bucket;
   bool has_nulls;
   bool isEmpty() const;
+  bool exceedsGroupByWatchdogLimit(size_t num_keys,
+                                   size_t baseline_entries,
+                                   size_t baseline_limit,
+                                   size_t perfect_range_limit) const;
 };
 
 struct KeylessInfo {
