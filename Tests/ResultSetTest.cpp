@@ -907,6 +907,35 @@ TEST(ColumnarResults, TruncatedHiddenGroupKeysParallel) {
   check_sparse_columnar_groups(true, 5, 0);
 }
 
+TEST(ColumnarResults, DenseScalarTableFunctionAliasesMatchingArena) {
+  auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+  const auto make_owner = [] {
+    return std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(),
+                                               Executor::UNITARY_EXECUTOR_ID);
+  };
+  auto owner = make_owner();
+  const SQLTypeInfo ti(kINT, false);
+  QueryMemoryDescriptor desc(executor.get(), 3, QueryDescriptionType::TableFunction);
+  desc.addColSlotInfo({{4, 4}});
+  ResultSet rows({{false, kMIN, ti, SQLTypeInfo(kNULLT), false, false}},
+                 ExecutorDeviceType::CPU,
+                 desc,
+                 owner,
+                 0,
+                 0);
+  const std::array<int32_t, 3> expected{-7, NULL_INT, 11};
+  auto* buffer = rows.allocateStorage({0})->getUnderlyingBuffer();
+  std::memcpy(buffer, expected.data(), sizeof(expected));
+  for (const auto& output_owner : {owner, make_owner()}) {
+    ColumnarResults cols(output_owner, rows, 1, {ti}, Executor::UNITARY_EXECUTOR_ID, 0);
+    ASSERT_EQ(cols.size(), expected.size());
+    EXPECT_EQ(cols.isDirectColumnarConversionPossible(), output_owner == owner);
+    const auto* column = cols.getColumnBuffers().at(0);
+    EXPECT_EQ(column == buffer, output_owner == owner);
+    EXPECT_EQ(0, std::memcmp(column, expected.data(), sizeof(expected)));
+  }
+}
+
 TEST(ColumnarResults, SelectedColumnAfterSortedLimitOffset) {
   const auto direct = g_enable_direct_columnarization;
   ScopeGuard restore = [&] { g_enable_direct_columnarization = direct; };
@@ -947,6 +976,41 @@ TEST(ColumnarResults, SelectedColumnAfterSortedLimitOffset) {
     EXPECT_EQ(20, values[0]);
     EXPECT_EQ(30, values[1]);
   }
+}
+
+TEST(ColumnarResults, DirectLazyBooleanKeepsNullByte) {
+  auto owner = std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(),
+                                                   Executor::UNITARY_EXECUTOR_ID);
+  const SQLTypeInfo ti(kBOOLEAN, false);
+  const std::array<int8_t, 3> source{NULL_BOOLEAN, 1, 0};
+  QueryMemoryDescriptor desc(QueryDescriptionType::Projection, 0, 0, false, {8});
+  desc.setOutputColumnar(true);
+  desc.setEntryCount(source.size());
+  desc.addColSlotInfo({{8, 8}});
+  ResultSet rows({{false, kMIN, ti, SQLTypeInfo(kNULLT), false, false}},
+                 {{true, 0, ti, LazyRowId::Global}},
+                 {{source.data()}},
+                 ColumnBufferLayouts{},
+                 {{0}},
+                 {static_cast<int64_t>(source.size())},
+                 ExecutorDeviceType::CPU,
+                 0,
+                 0,
+                 desc,
+                 owner,
+                 0,
+                 0);
+  auto* buffer = rows.allocateStorage({0})->getUnderlyingBuffer();
+  for (size_t i = 0; i < source.size(); ++i) {
+    write_int(buffer + i * 8, i, 8);
+    write_int(buffer + desc.getColOffInBytes(0) + i * 8, i, 8);
+  }
+  ColumnarResults converted(owner, rows, 1, {ti}, Executor::UNITARY_EXECUTOR_ID, 0);
+  ASSERT_TRUE(converted.isDirectColumnarConversionPossible());
+  ASSERT_FALSE(rows.isZeroCopyColumnarConversionPossible(0));
+  ASSERT_EQ(converted.size(), source.size());
+  EXPECT_EQ(0,
+            std::memcmp(converted.getColumnBuffers()[0], source.data(), source.size()));
 }
 
 QueryMemoryDescriptor make_dense_baseline_append_test_descriptor(

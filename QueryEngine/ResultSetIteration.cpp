@@ -23,12 +23,12 @@
 #include "Shared/likely.h"
 #include "Shared/sqltypes.h"
 #include "Shared/thread_count.h"
+#include "Shared/threading.h"
 #include "TypePunning.h"
 
 #include <boost/math/special_functions/fpclassify.hpp>
 
 #include <cstring>
-#include <future>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -1593,24 +1593,13 @@ void ResultSet::copyColumnIntoBuffer(const size_t column_idx,
     return;
   }
 
-  const size_t worker_count = std::max<size_t>(
-      1,
-      std::min({copy_segments.size(), static_cast<size_t>(cpu_threads()), size_t(16)}));
-  for (size_t batch_begin = 0; batch_begin < copy_segments.size();
-       batch_begin += worker_count) {
-    std::vector<std::future<void>> workers;
-    const size_t batch_end = std::min(batch_begin + worker_count, copy_segments.size());
-    workers.reserve(batch_end - batch_begin);
-    for (size_t segment_idx = batch_begin; segment_idx < batch_end; ++segment_idx) {
-      workers.push_back(std::async(std::launch::async, [&copy_segments, segment_idx] {
-        const auto& segment = copy_segments[segment_idx];
-        std::memcpy(segment.dst, segment.src, segment.size);
-      }));
-    }
-    for (auto& worker : workers) {
-      worker.get();
-    }
-  }
+  threading::parallel_for(threading::blocked_range<size_t>(0, copy_segments.size()),
+                          [&](const threading::blocked_range<size_t>& range) {
+                            for (size_t i = range.begin(); i != range.end(); ++i) {
+                              const auto& segment = copy_segments[i];
+                              std::memcpy(segment.dst, segment.src, segment.size);
+                            }
+                          });
 }
 
 template <typename ENTRY_TYPE, QueryDescriptionType QUERY_TYPE, bool COLUMNAR_FORMAT>
