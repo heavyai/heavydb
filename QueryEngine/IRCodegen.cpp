@@ -109,8 +109,13 @@ rank_hash_join_quals(const std::list<std::shared_ptr<Analyzer::Expr>>& join_qual
     }
     ranked_quals.emplace_back(
         qual_bin_oper,
-        rank_hash_join_qual(qual_bin_oper, query_infos, executor, original_idx));
+        g_enable_ranked_bitmap_hashjoin
+            ? rank_hash_join_qual(qual_bin_oper, query_infos, executor, original_idx)
+            : HashQualRank{});
     ++original_idx;
+  }
+  if (!g_enable_ranked_bitmap_hashjoin) {
+    return ranked_quals;
   }
   std::stable_sort(
       ranked_quals.begin(), ranked_quals.end(), [](const auto& lhs, const auto& rhs) {
@@ -1524,8 +1529,10 @@ std::shared_ptr<HashJoin> Executor::buildCurrentLevelHashTable(
              ra_exe_unit.input_descs.at(level_idx + 1).getTableKey()));
     const auto hash_join_type =
         retain_anti_candidates ? JoinType::INNER : current_level_join_conditions.type;
-    const bool payload_free_unique_probe = can_use_payload_free_unique_probe(
-        ra_exe_unit, current_level_join_conditions, qual_bin_oper, this);
+    const bool payload_free_unique_probe =
+        g_enable_ranked_bitmap_hashjoin && memory_level == MemoryLevel::GPU_LEVEL &&
+        can_use_payload_free_unique_probe(
+            ra_exe_unit, current_level_join_conditions, qual_bin_oper, this);
     auto hash_table_or_error =
         buildHashTableForQualifier(qual_bin_oper,
                                    query_infos,
