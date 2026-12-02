@@ -13,6 +13,7 @@
 #include "QueryEngine/JoinHashTable/BaselineJoinHashTable.h"
 #include "QueryEngine/JoinHashTable/BitmapJoinHashTable.h"
 #include "QueryEngine/JoinHashTable/BoundingBoxIntersectJoinHashTable.h"
+#include "QueryEngine/JoinHashTable/HashJoinFallback.h"
 #include "QueryEngine/JoinHashTable/PerfectJoinHashTable.h"
 #include "QueryEngine/JoinHashTable/RankedBitmapJoinHashTable.h"
 #include "QueryEngine/RangeTableIndexVisitor.h"
@@ -25,6 +26,7 @@
 extern bool g_enable_bbox_intersect_hashjoin;
 extern size_t g_ratio_num_hash_entry_to_num_tuple_switch_to_baseline;
 bool g_enable_bitmap_hashjoin{false};
+bool g_enable_hash_join_layout_fallback{false};
 bool g_enable_ranked_bitmap_hashjoin{false};
 
 void ColumnsForDevice::setBucketInfo(
@@ -329,6 +331,8 @@ std::shared_ptr<HashJoin> HashJoin::getInstance(
                                                          executor,
                                                          hashtable_build_dag_map,
                                                          table_id_to_node_map);
+    } catch (const HashJoinOutOfMemory&) {
+      throw;
     } catch (const HashJoinFail&) {
     } catch (const TooManyHashEntries&) {
     } catch (const JoinHashTableTooBig&) {
@@ -349,6 +353,8 @@ std::shared_ptr<HashJoin> HashJoin::getInstance(
                                                                query_hint,
                                                                build_side_quals,
                                                                payload_free_unique_probe);
+    } catch (const HashJoinOutOfMemory&) {
+      throw;
     } catch (const HashJoinFail&) {
     } catch (const TooManyHashEntries&) {
     } catch (const JoinHashTableTooBig&) {
@@ -381,8 +387,9 @@ std::shared_ptr<HashJoin> HashJoin::getInstance(
                                                          query_hint,
                                                          table_id_to_node_map);
   } else {
-    const auto build_baseline_hash_table = [&](const std::exception&,
-                                               const std::string&) {
+    const auto build_baseline_hash_table = [&](const std::exception& reason) {
+      VLOG(1) << "Building a perfect join hash table fails: " << reason.what();
+      VLOG(1) << "Trying to re-build keyed join hash table";
       const auto join_quals = coalesce_singleton_equi_join(qual_bin_oper);
       CHECK_EQ(join_quals.size(), size_t(1));
       const auto join_qual =
@@ -413,15 +420,14 @@ std::shared_ptr<HashJoin> HashJoin::getInstance(
                                                           hashtable_build_dag_map,
                                                           query_hint,
                                                           table_id_to_node_map);
-    } catch (const JoinHashTableTooBig& e) {
-      join_hash_table =
-          build_baseline_hash_table(e, "Building a perfect join hash table is too large");
-    } catch (const TooManyHashEntries& e) {
-      join_hash_table =
-          build_baseline_hash_table(e, "Building a perfect join hash table fails");
-    } catch (const HashJoinFail& e) {
-      join_hash_table = build_baseline_hash_table(
-          e, "Building a perfect join hash table is not applicable");
+    } catch (const std::exception& e) {
+      if (!hash_join::retryPerfectAsBaseline(
+              e,
+              g_enable_hash_join_layout_fallback,
+              query_hint.isHintRegistered(QueryHint::kMaxJoinHashTableSize))) {
+        throw;
+      }
+      join_hash_table = build_baseline_hash_table(e);
     }
   }
   CHECK(join_hash_table);

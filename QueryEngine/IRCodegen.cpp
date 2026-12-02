@@ -11,7 +11,9 @@
 #include "RelAlgTranslator.h"
 #include "ScalarExprVisitor.h"
 
+#include "QueryEngine/ExpressionRewrite.h"
 #include "QueryEngine/JoinHashTable/BaselineJoinHashTable.h"
+#include "QueryEngine/JoinHashTable/HashJoinFallback.h"
 #include "QueryEngine/JoinHashTable/PerfectJoinHashTable.h"
 #include "QueryEngine/JoinHashTable/RangeJoinHashTable.h"
 
@@ -23,6 +25,7 @@
 // Driver methods for the IR generation.
 
 extern bool g_enable_left_join_filter_hoisting;
+extern bool g_enable_ranked_bitmap_hashjoin;
 
 namespace {
 
@@ -1497,10 +1500,14 @@ std::shared_ptr<HashJoin> Executor::buildCurrentLevelHashTable(
       rank_hash_join_quals(current_level_join_conditions.quals, query_infos, this);
   const auto query_hint =
       current_level_join_conditions.query_hint || ra_exe_unit.query_hint;
+  const bool try_component_keys =
+      g_enable_hash_join_layout_fallback || g_enable_ranked_bitmap_hashjoin;
   auto try_hash_qual = [&](const std::shared_ptr<Analyzer::BinOper>& qual_bin_oper,
                            const HashQualRank&,
                            const bool is_fallback_candidate) {
-    if (!is_fallback_candidate) {
+    // Let the actual builder enforce an explicit cap, even for a composite key.
+    if (try_component_keys && !is_fallback_candidate &&
+        !query_hint.isHintRegistered(QueryHint::kMaxJoinHashTableSize)) {
       if (auto oversized_reason = oversized_baseline_hash_candidate_reason(
               qual_bin_oper, query_infos, this, memory_level, query_hint)) {
         fail_reasons.push_back(*oversized_reason);
@@ -1559,6 +1566,9 @@ std::shared_ptr<HashJoin> Executor::buildCurrentLevelHashTable(
     if (try_hash_qual(qual_bin_oper, qual_rank, false)) {
       break;
     }
+    if (!try_component_keys) {
+      continue;
+    }
     const auto decomposed_quals = decompose_multicol_equi_join(qual_bin_oper);
     if (decomposed_quals.empty()) {
       continue;
@@ -1572,6 +1582,25 @@ std::shared_ptr<HashJoin> Executor::buildCurrentLevelHashTable(
     }
     if (current_level_hash_table) {
       break;
+    }
+  }
+  if (!current_level_hash_table && !g_enable_hash_join_layout_fallback) {
+    // Same-input keys are rejected before codegen. Preserve the legacy error
+    // if no other key covers this level, without ever building that hash table.
+    const auto check_self_key = [level_idx](const Analyzer::BinOper& key) {
+      const auto* lhs = dynamic_cast<const Analyzer::ColumnVar*>(key.get_left_operand());
+      const auto* rhs = dynamic_cast<const Analyzer::ColumnVar*>(key.get_right_operand());
+      if (lhs && rhs && self_join_not_covered_by_left_deep_tree(lhs, rhs, level_idx)) {
+        throw std::runtime_error(
+            "Query contains a not supported self-join pattern: "
+            "both sides of the key reference the same inner input.");
+      }
+    };
+    for (const auto& ranked : ranked_hash_quals) {
+      check_self_key(*ranked.first);
+      for (const auto& component : decompose_multicol_equi_join(ranked.first)) {
+        check_self_key(static_cast<const Analyzer::BinOper&>(*component));
+      }
     }
   }
   if (!has_equijoin_qual) {
