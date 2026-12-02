@@ -223,6 +223,7 @@ extern size_t g_gpu_smem_threshold;
 extern bool g_enable_smem_non_grouped_agg;
 extern bool g_enable_smem_grouped_non_count_agg;
 extern bool g_use_estimator_result_cache;
+extern bool g_enable_filtered_count_cache;
 extern bool g_enable_lazy_fetch;
 extern bool g_enable_deferred_lazy_fetch;
 extern bool g_enable_gpu_input_cpu_prefetch;

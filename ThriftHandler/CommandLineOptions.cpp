@@ -511,6 +511,11 @@ void CommandLineOptions::fillOptions() {
                          ->default_value(use_estimator_result_cache)
                          ->implicit_value(true),
                      "Use estimator result cache.");
+  desc.add_options()("enable-filtered-count-cache",
+                     po::value<bool>(&g_enable_filtered_count_cache)
+                         ->default_value(false)
+                         ->implicit_value(true),
+                     "Reuse exact pre-flight counts for eligible filtered projections.");
   desc.add_options()("enable-string-dict-hash-cache",
                      po::value<bool>(&g_cache_string_hash)
                          ->default_value(g_cache_string_hash)
