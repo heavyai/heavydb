@@ -129,6 +129,7 @@ class GroupByAndAggregate {
       const int32_t row_size_quad);
 
   ColRangeInfo getColRangeInfo();
+  bool canClaimSharedGroupKey(const QueryMemoryDescriptor&) const;
 
   size_t getBaselineThreshold(const RelAlgExecutionUnit&, ExecutorDeviceType);
 

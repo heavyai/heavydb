@@ -2685,6 +2685,14 @@ TEST(Iterate, PerfectHashOneColColumnar8) {
 }
 
 TEST(SharedMemoryPolicy, LayoutAndTargetEligibility) {
+  constexpr int64_t empty = EMPTY_KEY_64;
+  EXPECT_FALSE(gpu_shared_memory::can_claim_first_key(empty, 0, false));
+  EXPECT_FALSE(gpu_shared_memory::can_claim_first_key(empty - 1, 0, true));
+  EXPECT_TRUE(gpu_shared_memory::can_claim_first_key(empty - 1, 0, false));
+  EXPECT_TRUE(gpu_shared_memory::can_claim_first_key(empty - 2, 0, true));
+  EXPECT_FALSE(gpu_shared_memory::can_claim_first_key(empty - 7, 7, true));
+  EXPECT_FALSE(gpu_shared_memory::can_claim_first_key(empty - 6, 7, true));
+  EXPECT_TRUE(gpu_shared_memory::can_claim_first_key(empty - 8, 7, true));
   const SQLTypeInfo type{kBIGINT, false};
   const TargetInfo count{true, kCOUNT, type, SQLTypeInfo(kNULLT), true, false};
   const TargetInfo sum{true, kSUM, type, type, true, false};
