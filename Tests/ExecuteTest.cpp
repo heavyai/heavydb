@@ -8664,6 +8664,10 @@ TEST_F(Select, JoinKeyNormalizationMixedTextResidual) {
       SKIP_NO_GPU();
       VLOG(1) << "Join key normalization text test: enabled=" << enabled
               << " requested_device=" << dt << " sql=" << sql;
+      EXPECT_EQ(int64_t(6),
+                v<int64_t>(run_simple_agg("SELECT COUNT(1) FROM CTX1 S, CTX2 R "
+                                          "WHERE R.v3=S.v3 AND R.v4=S.v4;",
+                                          dt)));
       EXPECT_EQ(int64_t(4), v<int64_t>(run_simple_agg(sql, dt))) << "enabled=" << enabled;
     }
   }
@@ -10965,6 +10969,9 @@ void import_hash_join_with_composite_text_cols_test() {
   run_multiple_agg("INSERT INTO CTX1 VALUES ('B', 'B', 'B', 'B');",
                    ExecutorDeviceType::CPU);
   run_multiple_agg("INSERT INTO CTX1 VALUES ('B', 'B', 'B', 'B');",
+                   ExecutorDeviceType::CPU);
+  // Matches both CTX2 rows on the dictionary keys, but not on the text comparison.
+  run_multiple_agg("INSERT INTO CTX1 VALUES ('other', 'A', 'A', 'A');",
                    ExecutorDeviceType::CPU);
   run_multiple_agg("INSERT INTO CTX2 VALUES ('A', 'A', 'A', 'A');",
                    ExecutorDeviceType::CPU);
@@ -25331,11 +25338,12 @@ TEST(Join, MultiCompositeColumns) {
       "join_test.dup_str IS NULL)) AND (test.x = join_test.x OR (test.x IS NULL AND "
       "join_test.x IS NULL));",
       dt);
-    // a composite keys having text columns
-    EXPECT_ANY_THROW(
-        run_multiple_agg("SELECT COUNT(1) FROM CTX1 S, CTX2 R WHERE R.v3 = S.v3 AND R.v4 "
-                         "= S.v4 AND R.v2 = S.v1;",
-                         dt));
+    // Composite text keys with mixed dictionary and none-encoded text columns are
+    // supported; CTX1 has two matching A rows and CTX2 has two matching A rows.
+    EXPECT_EQ(static_cast<int64_t>(4),
+              v<int64_t>(run_simple_agg("SELECT COUNT(1) FROM CTX1 S, CTX2 R WHERE R.v3 "
+                                        "= S.v3 AND R.v4 = S.v4 AND R.v2 = S.v1;",
+                                        dt)));
     EXPECT_EQ(static_cast<int64_t>(0),
               v<int64_t>(run_simple_agg("SELECT COUNT(1) FROM CTX3 S, CTX4 R WHERE R.v3 "
                                         "= S.v3 AND R.v4 = S.v4 AND R.v2 = S.v2;",
