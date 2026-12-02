@@ -1018,12 +1018,22 @@ class ResultSet {
 
   StorageLookupResult findStorage(const size_t entry_idx) const;
 
+  struct SortTargetFormat {
+    size_t read_width;
+    bool float_argument_input;
+  };
+
+  SortTargetFormat getSortTargetFormat(const QueryMemoryDescriptor& desc,
+                                       const TargetInfo& target,
+                                       size_t target_idx,
+                                       size_t slot_idx) const;
+
   struct TargetOffsets {
     const int8_t* ptr1;
     const size_t compact_sz1;
     const int8_t* ptr2;
     const size_t compact_sz2;
-    const size_t slot_idx;
+    SortTargetFormat format;
   };
 
   struct RowWiseStorageOffsets {
@@ -1034,8 +1044,10 @@ class ResultSet {
   };
 
   struct RowWiseTargetAccessor {
-    RowWiseTargetAccessor(const ResultSet* result_set) : result_set_(result_set) {
-      initializeOffsetsForStorage();
+    RowWiseTargetAccessor(const ResultSet* result_set,
+                          const std::list<Analyzer::OrderEntry>& order_entries)
+        : result_set_(result_set) {
+      initializeOffsetsForStorage(order_entries);
     }
 
     InternalTargetValue getColumnInternal(
@@ -1044,7 +1056,8 @@ class ResultSet {
         const size_t target_logical_idx,
         const StorageLookupResult& storage_lookup_result) const;
 
-    void initializeOffsetsForStorage();
+    void initializeOffsetsForStorage(
+        const std::list<Analyzer::OrderEntry>& order_entries);
 
     inline const int8_t* get_rowwise_ptr(
         const int8_t* buff,
@@ -1055,15 +1068,22 @@ class ResultSet {
 
     std::vector<RowWiseStorageOffsets> offsets_for_storage_;
 
+    const SortTargetFormat& format(size_t storage, size_t target) const {
+      return offsets_for_storage_[storage].target_offsets[target].format;
+    }
+
     const ResultSet* result_set_;
   };
 
   struct ColumnWiseTargetAccessor {
-    ColumnWiseTargetAccessor(const ResultSet* result_set) : result_set_(result_set) {
-      initializeOffsetsForStorage();
+    ColumnWiseTargetAccessor(const ResultSet* result_set,
+                             const std::list<Analyzer::OrderEntry>& order_entries)
+        : result_set_(result_set) {
+      initializeOffsetsForStorage(order_entries);
     }
 
-    void initializeOffsetsForStorage();
+    void initializeOffsetsForStorage(
+        const std::list<Analyzer::OrderEntry>& order_entries);
 
     InternalTargetValue getColumnInternal(
         const int8_t* buff,
@@ -1072,6 +1092,10 @@ class ResultSet {
         const StorageLookupResult& storage_lookup_result) const;
 
     std::vector<std::vector<TargetOffsets>> offsets_for_storage_;
+
+    const SortTargetFormat& format(size_t storage, size_t target) const {
+      return offsets_for_storage_[storage][target].format;
+    }
 
     const ResultSet* result_set_;
   };
@@ -1183,7 +1207,7 @@ class ResultSet {
                                       single_threaded,
                                       compact_permutation_size,
                                       top_n_dictionary_sort_context)
-        , buffer_itr_(result_set) {
+        , buffer_itr_(result_set, order_entries) {
       materializeBuffers();
     }
 
@@ -1240,7 +1264,7 @@ class ResultSet {
         : order_entries_(order_entries)
         , result_set_(result_set)
         , permutation_(permutation)
-        , buffer_itr_(result_set)
+        , buffer_itr_(result_set, order_entries)
         , executor_(executor)
         , single_threaded_(single_threaded)
         , dictionary_string_sorted_permutations_(

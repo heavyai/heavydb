@@ -571,7 +571,36 @@ int64_t normalize_encoded_null_value(const SQLTypeInfo& type_info, const int64_t
 
 }  // namespace
 
-void ResultSet::RowWiseTargetAccessor::initializeOffsetsForStorage() {
+ResultSet::SortTargetFormat ResultSet::getSortTargetFormat(
+    const QueryMemoryDescriptor& desc,
+    const TargetInfo& target,
+    const size_t target_idx,
+    const size_t slot_idx) const {
+  const auto padded_width = desc.getPaddedSlotWidthBytes(slot_idx);
+  const bool lazy =
+      !lazy_fetch_info_.empty() && lazy_fetch_info_[target_idx].is_lazily_fetched;
+  // A zero-width aggregate slot can stand for a group key stored separately.
+  return {padded_width ? target_value_read_width(desc, target, slot_idx) : 0,
+          takes_float_argument(target) ||
+              (compact_type_for_result_set_read(target).get_type() == kFLOAT &&
+               padded_width == sizeof(float) && (!desc.didOutputColumnar() || !lazy))};
+}
+
+namespace {
+std::vector<bool> sort_target_mask(const std::list<Analyzer::OrderEntry>& order_entries,
+                                   const size_t count) {
+  std::vector<bool> mask(count);
+  for (const auto& entry : order_entries) {
+    CHECK_GE(entry.tle_no, 1);
+    mask.at(static_cast<size_t>(entry.tle_no - 1)) = true;
+  }
+  return mask;
+}
+}  // namespace
+
+void ResultSet::RowWiseTargetAccessor::initializeOffsetsForStorage(
+    const std::list<Analyzer::OrderEntry>& order_entries) {
+  const auto ordered = sort_target_mask(order_entries, result_set_->targets_.size());
   for (size_t storage_idx = 0; storage_idx < result_set_->appended_storage_.size() + 1;
        ++storage_idx) {
     const auto* storage = storage_idx == 0
@@ -614,12 +643,14 @@ void ResultSet::RowWiseTargetAccessor::initializeOffsetsForStorage() {
           compact_sz2 = query_mem_desc.getPaddedSlotWidthBytes(agg_col_idx + 1);
         }
       }
-      storage_offsets.target_offsets.push_back(
-          TargetOffsets{ptr1,
-                        static_cast<size_t>(compact_sz1),
-                        ptr2,
-                        static_cast<size_t>(compact_sz2),
-                        agg_col_idx});
+      storage_offsets.target_offsets.push_back(TargetOffsets{
+          ptr1,
+          static_cast<size_t>(compact_sz1),
+          ptr2,
+          static_cast<size_t>(compact_sz2),
+          ordered[target_idx] ? result_set_->getSortTargetFormat(
+                                    query_mem_desc, agg_info, target_idx, agg_col_idx)
+                              : SortTargetFormat{}});
       rowwise_target_ptr = advance_target_ptr_row_wise(rowwise_target_ptr,
                                                        agg_info,
                                                        agg_col_idx,
@@ -658,20 +689,14 @@ InternalTargetValue ResultSet::RowWiseTargetAccessor::getColumnInternal(
   rowwise_target_ptr = keys_ptr + storage_offsets.key_bytes_with_padding;
   auto ptr1 = rowwise_target_ptr + reinterpret_cast<size_t>(offsets_for_target.ptr1);
   auto compact_sz1 = offsets_for_target.compact_sz1;
-  auto read_sz1 = compact_sz1;
-  bool reads_group_key = false;
+  auto read_sz1 = offsets_for_target.format.read_width;
   if (query_mem_desc.targetGroupbyIndicesSize() > 0) {
     if (query_mem_desc.getTargetGroupbyIndex(target_logical_idx) >= 0) {
       ptr1 = keys_ptr + query_mem_desc.getTargetGroupbyIndex(target_logical_idx) *
                             storage_offsets.key_width;
       compact_sz1 = storage_offsets.key_width;
       read_sz1 = compact_sz1;
-      reads_group_key = true;
     }
-  }
-  if (!reads_group_key) {
-    read_sz1 =
-        target_value_read_width(query_mem_desc, agg_info, offsets_for_target.slot_idx);
   }
   auto i1 = result_set_->lazyReadInt(
       read_int_from_buff(ptr1, read_sz1), target_logical_idx, storage_lookup_result);
@@ -723,7 +748,9 @@ InternalTargetValue ResultSet::RowWiseTargetAccessor::getColumnInternal(
   }
 }
 
-void ResultSet::ColumnWiseTargetAccessor::initializeOffsetsForStorage() {
+void ResultSet::ColumnWiseTargetAccessor::initializeOffsetsForStorage(
+    const std::list<Analyzer::OrderEntry>& order_entries) {
+  const auto ordered = sort_target_mask(order_entries, result_set_->targets_.size());
   for (size_t storage_idx = 0; storage_idx < result_set_->appended_storage_.size() + 1;
        ++storage_idx) {
     const auto* storage = storage_idx == 0
@@ -759,12 +786,14 @@ void ResultSet::ColumnWiseTargetAccessor::initializeOffsetsForStorage() {
       const auto compact_sz2 =
           uses_two_slots ? query_mem_desc.getPaddedSlotWidthBytes(agg_col_idx + 1) : 0;
 
-      offsets_for_storage_[storage_idx].push_back(
-          TargetOffsets{crt_col_ptr,
-                        static_cast<size_t>(compact_sz1),
-                        col2_ptr,
-                        static_cast<size_t>(compact_sz2),
-                        agg_col_idx});
+      offsets_for_storage_[storage_idx].push_back(TargetOffsets{
+          crt_col_ptr,
+          static_cast<size_t>(compact_sz1),
+          col2_ptr,
+          static_cast<size_t>(compact_sz2),
+          ordered[target_idx] ? result_set_->getSortTargetFormat(
+                                    query_mem_desc, agg_info, target_idx, agg_col_idx)
+                              : SortTargetFormat{}});
 
       crt_col_ptr = next_col_ptr;
       if (uses_two_slots) {
@@ -796,8 +825,7 @@ InternalTargetValue ResultSet::ColumnWiseTargetAccessor::getColumnInternal(
   const auto& type_info = agg_info.sql_type;
   auto ptr1 = offsets_for_target.ptr1;
   auto compact_sz1 = offsets_for_target.compact_sz1;
-  auto read_sz1 =
-      target_value_read_width(query_mem_desc, agg_info, offsets_for_target.slot_idx);
+  auto read_sz1 = offsets_for_target.format.read_width;
   if (query_mem_desc.targetGroupbyIndicesSize() > 0) {
     const auto key_idx = query_mem_desc.getTargetGroupbyIndex(target_logical_idx);
     if (key_idx >= 0) {

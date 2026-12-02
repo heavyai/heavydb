@@ -3120,18 +3120,9 @@ bool numeric_sort_key_less(const NumericSortKey& lhs,
   return (lhs.int_value < rhs.int_value) != order_entry.is_desc;
 }
 
-bool should_read_float_argument_from_32bit_slot(
-    const QueryMemoryDescriptor& query_mem_desc,
-    const size_t target_idx,
-    const bool is_col_lazy) {
-  const auto slot_idx =
-      query_mem_desc.getColSlotContext().getSlotsForCol(target_idx).front();
-  const auto padded_width =
-      static_cast<size_t>(query_mem_desc.getPaddedSlotWidthBytes(slot_idx));
-  if (padded_width != sizeof(float)) {
-    return false;
-  }
-  return query_mem_desc.didOutputColumnar() ? !is_col_lazy : true;
+double decode_sort_fp(int64_t bits, bool stored_as_float) {
+  return stored_as_float ? shared::bit_cast<float>(static_cast<int32_t>(bits))
+                         : shared::bit_cast<double>(bits);
 }
 
 }  // namespace
@@ -3158,22 +3149,15 @@ bool ResultSet::sortWithMaterializedNumericKey(
     return false;
   }
 
-  bool float_argument_input = takes_float_argument(target_info);
-  if (entry_ti.get_type() == kFLOAT) {
-    const auto is_col_lazy =
-        !lazy_fetch_info_.empty() && lazy_fetch_info_[target_idx].is_lazily_fetched;
-    if (should_read_float_argument_from_32bit_slot(
-            query_mem_desc_, target_idx, is_col_lazy)) {
-      float_argument_input = true;
-    }
-  }
-
   std::vector<NumericSortKey> sort_keys(permutation.size());
   const auto extract_key = [&](const auto& buffer_itr, const size_t permutation_pos) {
     const auto entry_idx = permutation[permutation_pos];
     const auto storage_lookup_result = findStorage(entry_idx);
     const auto storage = storage_lookup_result.storage_ptr;
     CHECK(storage);
+    const auto float_argument_input =
+        buffer_itr.format(storage_lookup_result.storage_idx, target_idx)
+            .float_argument_input;
     const auto value =
         buffer_itr.getColumnInternal(storage->buff_,
                                      storage_lookup_result.fixedup_entry_idx,
@@ -3191,11 +3175,7 @@ bool ResultSet::sortWithMaterializedNumericKey(
         CHECK(value.isInt());
         if (entry_ti.is_fp()) {
           key.is_fp = true;
-          if (float_argument_input) {
-            key.fp_value = *reinterpret_cast<const float*>(may_alias_ptr(&value.i1));
-          } else {
-            std::memcpy(&key.fp_value, &value.i1, sizeof(key.fp_value));
-          }
+          key.fp_value = decode_sort_fp(value.i1, float_argument_input);
         } else {
           key.int_value = value.i1;
         }
@@ -3220,9 +3200,9 @@ bool ResultSet::sortWithMaterializedNumericKey(
   };
 
   if (query_mem_desc_.didOutputColumnar()) {
-    fill_keys(ColumnWiseTargetAccessor(this));
+    fill_keys(ColumnWiseTargetAccessor(this, order_entries));
   } else {
-    fill_keys(RowWiseTargetAccessor(this));
+    fill_keys(RowWiseTargetAccessor(this, order_entries));
   }
 
   std::vector<PermutationIdx> sorted_positions(permutation.size());
@@ -3843,23 +3823,13 @@ bool ResultSet::ResultSetComparator<BUFFER_ITERATOR_TYPE>::operator()(
     const auto& rhs_agg_info = rhs_storage->targets_[order_entry.tle_no - 1];
     const auto lhs_entry_ti = get_compact_type(lhs_agg_info);
     const auto rhs_entry_ti = get_compact_type(rhs_agg_info);
-    // When lhs vs rhs doesn't matter, the lhs is used. For example:
-    bool float_argument_input = takes_float_argument(lhs_agg_info);
-    // Need to determine if the float value has been stored as float
-    // or if it has been compacted to a different (often larger 8 bytes)
-    // in distributed case the floats are actually 4 bytes
-    // TODO the above takes_float_argument() is widely used wonder if this problem
-    // exists elsewhere
-    if (lhs_entry_ti.get_type() == kFLOAT) {
-      const auto target_idx = static_cast<size_t>(order_entry.tle_no - 1);
-      const auto is_col_lazy =
-          !result_set_->lazy_fetch_info_.empty() &&
-          result_set_->lazy_fetch_info_[target_idx].is_lazily_fetched;
-      if (should_read_float_argument_from_32bit_slot(
-              result_set_->query_mem_desc_, target_idx, is_col_lazy)) {
-        float_argument_input = true;
-      }
-    }
+    const auto target_idx = static_cast<size_t>(order_entry.tle_no - 1);
+    const bool lhs_float =
+        buffer_itr_.format(lhs_storage_lookup_result.storage_idx, target_idx)
+            .float_argument_input;
+    const bool rhs_float =
+        buffer_itr_.format(rhs_storage_lookup_result.storage_idx, target_idx)
+            .float_argument_input;
 
     if (UNLIKELY(is_distinct_target(lhs_agg_info))) {
       CHECK_LT(materialized_count_distinct_buffer_idx,
@@ -3919,16 +3889,15 @@ bool ResultSet::ResultSetComparator<BUFFER_ITERATOR_TYPE>::operator()(
                                                      order_entry.tle_no - 1,
                                                      rhs_storage_lookup_result);
 
-    if (UNLIKELY(isNull(lhs_entry_ti, lhs_v, float_argument_input) &&
-                 isNull(rhs_entry_ti, rhs_v, float_argument_input))) {
+    const bool lhs_null = isNull(lhs_entry_ti, lhs_v, lhs_float);
+    const bool rhs_null = isNull(rhs_entry_ti, rhs_v, rhs_float);
+    if (UNLIKELY(lhs_null && rhs_null)) {
       continue;
     }
-    if (UNLIKELY(isNull(lhs_entry_ti, lhs_v, float_argument_input) &&
-                 !isNull(rhs_entry_ti, rhs_v, float_argument_input))) {
+    if (UNLIKELY(lhs_null)) {
       return order_entry.nulls_first;
     }
-    if (UNLIKELY(isNull(rhs_entry_ti, rhs_v, float_argument_input) &&
-                 !isNull(lhs_entry_ti, lhs_v, float_argument_input))) {
+    if (UNLIKELY(rhs_null)) {
       return !order_entry.nulls_first;
     }
 
@@ -3950,30 +3919,23 @@ bool ResultSet::ResultSetComparator<BUFFER_ITERATOR_TYPE>::operator()(
                                                          order_entry.is_desc,
                                                          order_entry.nulls_first);
       }
-      if (lhs_v.i1 == rhs_v.i1) {
+      if (lhs_v.i1 == rhs_v.i1 && lhs_float == rhs_float) {
         continue;
       }
       if (lhs_entry_ti.is_fp()) {
-        if (float_argument_input) {
-          const auto lhs_dval = *reinterpret_cast<const float*>(may_alias_ptr(&lhs_v.i1));
-          const auto rhs_dval = *reinterpret_cast<const float*>(may_alias_ptr(&rhs_v.i1));
-          return (lhs_dval < rhs_dval) != order_entry.is_desc;
-        } else {
-          const auto lhs_dval =
-              *reinterpret_cast<const double*>(may_alias_ptr(&lhs_v.i1));
-          const auto rhs_dval =
-              *reinterpret_cast<const double*>(may_alias_ptr(&rhs_v.i1));
-          return (lhs_dval < rhs_dval) != order_entry.is_desc;
+        const auto left = decode_sort_fp(lhs_v.i1, lhs_float);
+        const auto right = decode_sort_fp(rhs_v.i1, rhs_float);
+        if (left == right) {
+          continue;
         }
+        return (left < right) != order_entry.is_desc;
       }
       return (lhs_v.i1 < rhs_v.i1) != order_entry.is_desc;
     } else {
       if (lhs_v.isPair()) {
         CHECK(rhs_v.isPair());
-        const auto lhs =
-            pair_to_double({lhs_v.i1, lhs_v.i2}, lhs_entry_ti, float_argument_input);
-        const auto rhs =
-            pair_to_double({rhs_v.i1, rhs_v.i2}, rhs_entry_ti, float_argument_input);
+        const auto lhs = pair_to_double({lhs_v.i1, lhs_v.i2}, lhs_entry_ti, lhs_float);
+        const auto rhs = pair_to_double({rhs_v.i1, rhs_v.i2}, rhs_entry_ti, rhs_float);
         if (lhs == rhs) {
           continue;
         }
