@@ -66,6 +66,7 @@ extern bool g_allow_cpu_retry;
 extern bool g_allow_query_step_cpu_retry;
 extern bool g_enable_result_reduction_pipeline;
 extern bool g_enable_deferred_lazy_fetch;
+extern bool g_enable_temporary_resultset_payload_peer_access;
 extern bool g_enable_partitioned_baseline_gpu_reduction;
 extern size_t g_max_memory_allocation_size;
 extern size_t g_parallel_top_min;
@@ -1734,6 +1735,117 @@ TEST(GpuGroupByCopyBack, SparseCompactAndDeferredDestinations) {
       }
     }
   }
+}
+
+TEST(VarlenPayload, AppendedRowsReadFromOwningDevice) {
+  auto& data_mgr = Catalog_Namespace::SysCatalog::instance().getDataMgr();
+  const auto mgr = data_mgr.getCudaMgr();
+  if (!mgr || mgr->getDeviceCount() < 2) {
+    GTEST_SKIP() << "Requires two GPUs";
+  }
+  CUcontext original{};
+  ASSERT_EQ(CUDA_SUCCESS, cuCtxGetCurrent(&original));
+  ScopeGuard restore = [original,
+                        pipeline = g_enable_result_reduction_pipeline,
+                        peer = g_enable_temporary_resultset_payload_peer_access] {
+    g_enable_result_reduction_pipeline = pipeline;
+    g_enable_temporary_resultset_payload_peer_access = peer;
+    EXPECT_EQ(CUDA_SUCCESS, cuCtxSetCurrent(original));
+  };
+
+  const auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+  const auto owner = std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(),
+                                                         executor->getExecutorId());
+  const SQLTypeInfo text_ti(kTEXT, false, kENCODING_NONE);
+  const SQLTypeInfo array_ti(kARRAY, kENCODING_NONE, 0, kINT);
+  const std::vector<TargetInfo> targets{
+      {false, kMIN, text_ti, SQLTypeInfo(kNULLT), true, false},
+      {false, kMIN, array_ti, SQLTypeInfo(kNULLT), true, false}};
+  TestQueryMemoryDescriptor desc(executor.get(), 1, QueryDescriptionType::Projection);
+  desc.setGroupColWidths({8});
+  desc.addColSlotInfo({{8, 8}, {8, 8}});
+  desc.addColSlotInfo({{8, 8}, {8, 8}});
+  std::array<std::unique_ptr<ResultSet>, 2> partials;
+  std::weak_ptr<CudaAllocator> appended_allocator;
+  std::array<std::string, 2> strings;
+  std::array<std::array<int32_t, 11>, 2> arrays;
+  for (int device : {0, 1}) {
+    mgr->setContext(device);
+    const auto stream = mgr->getDeviceTransferStream(device);
+    auto allocator = std::make_shared<CudaAllocator>(&data_mgr, device, stream);
+    auto* base = allocator->alloc(128);
+    auto* str = base + 5;
+    auto* arr = base + 52;
+    strings[device] = std::string(37, device ? 'b' : 'a');
+    for (size_t i = 0; i < arrays[device].size(); ++i) {
+      arrays[device][i] = device * 100 + static_cast<int32_t>(i) - 7;
+    }
+    const auto str_extent = mgr->findAllocationExtent(reinterpret_cast<CUdeviceptr>(str));
+    const auto arr_extent = mgr->findAllocationExtent(reinterpret_cast<CUdeviceptr>(arr));
+    ASSERT_TRUE(str_extent && arr_extent);
+    ASSERT_EQ(str_extent->checkedDevice(strings[device].size()), device);
+    ASSERT_EQ(arr_extent->checkedDevice(sizeof(arrays[device])), device);
+    allocator->copyToDevice(
+        str, strings[device].data(), strings[device].size(), "varlen text");
+    allocator->copyToDevice(
+        arr, arrays[device].data(), sizeof(arrays[device]), "varlen array");
+    ASSERT_EQ(CUDA_SUCCESS, cuStreamSynchronize(stream));
+    auto& partial = partials[device];
+    partial = std::make_unique<ResultSet>(targets,
+                                          std::vector<ColumnLazyFetchInfo>{},
+                                          std::vector<std::vector<const int8_t*>>{},
+                                          ColumnBufferLayouts{},
+                                          std::vector<std::vector<int64_t>>{},
+                                          std::vector<int64_t>{},
+                                          ExecutorDeviceType::GPU,
+                                          device,
+                                          -1,
+                                          desc,
+                                          owner,
+                                          0,
+                                          0);
+    partial->setCudaAllocator(allocator);
+    if (device == 1) {
+      appended_allocator = allocator;
+    }
+    auto* row = partial->allocateStorage({0, 0, 0, 0})->getUnderlyingBuffer();
+    write_int(row, device, 8);
+    write_int(row + desc.getColOffInBytes(0), reinterpret_cast<int64_t>(str), 8);
+    write_int(row + desc.getColOffInBytes(1), strings[device].size(), 8);
+    write_int(row + desc.getColOffInBytes(2), reinterpret_cast<int64_t>(arr), 8);
+    write_int(row + desc.getColOffInBytes(3), arrays[device].size(), 8);
+  }
+
+  auto& result = *partials[0];
+  result.append(*partials[1]);
+  partials[1].reset();
+  ASSERT_FALSE(appended_allocator.expired());
+  ASSERT_TRUE(result.hasMultipleStorages());
+  ASSERT_EQ(0, result.getCudaAllocator()->getDeviceId());
+  for (const bool pipeline : {false, true}) {
+    for (const bool peer : {false, true}) {
+      g_enable_result_reduction_pipeline = pipeline;
+      g_enable_temporary_resultset_payload_peer_access = peer;
+      result.moveToBegin();
+      for (int device : {0, 1}) {
+        SCOPED_TRACE(::testing::Message() << "source=" << device << " pipeline="
+                                          << pipeline << " peer=" << peer);
+        mgr->setContext(0);
+        const auto row = result.getNextRow(false, false);
+        ASSERT_EQ(2u, row.size());
+        EXPECT_EQ(strings[device], boost::get<std::string>(v<NullableString>(row[0])));
+        const auto values = boost::get<ArrayTargetValue>(row[1]);
+        ASSERT_TRUE(values);
+        ASSERT_EQ(arrays[device].size(), values->size());
+        for (size_t i = 0; i < values->size(); ++i) {
+          EXPECT_EQ(arrays[device][i], boost::get<int64_t>((*values)[i]));
+        }
+      }
+      EXPECT_TRUE(result.getNextRow(false, false).empty());
+    }
+  }
+  partials[0].reset();
+  EXPECT_TRUE(appended_allocator.expired());
 }
 
 TEST(DeviceColumnarFragments, MetadataUsesOwningContextAndRestoresCaller) {

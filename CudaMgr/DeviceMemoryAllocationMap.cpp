@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <stdexcept>
 #include <utility>
 
 #include "CudaMgr/DeviceMemoryAllocationMap.h"
@@ -53,17 +54,27 @@ DeviceMemoryAllocationMap::getAllocation(const DevicePtr device_ptr) {
   return std::make_pair(itr->first, itr->second);
 }
 
-bool DeviceMemoryAllocationMap::containsAllocation(const DevicePtr device_ptr,
-                                                   const uint64_t size) const {
+int DeviceMemoryAllocationMap::Extent::checkedDevice(uint64_t bytes) const {
+  if (bytes > remaining_bytes) {
+    throw std::out_of_range("Requested range exceeds its tracked CUDA allocation");
+  }
+  return device_num;
+}
+
+std::optional<DeviceMemoryAllocationMap::Extent>
+DeviceMemoryAllocationMap::findAllocationExtent(const DevicePtr device_ptr) const {
   auto itr = map_.upper_bound(device_ptr);
   if (itr == map_.begin()) {
-    return false;
+    return std::nullopt;
   }
   --itr;
   const auto allocation_base = itr->first;
   const auto& allocation = itr->second;
   const auto offset = device_ptr - allocation_base;
-  return offset <= allocation.size && size <= allocation.size - offset;
+  if (offset <= allocation.size) {
+    return Extent{allocation.device_num, allocation.size - offset};
+  }
+  return std::nullopt;
 }
 
 const DeviceMemoryAllocationMap::MapChangedCBID

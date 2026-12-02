@@ -321,9 +321,14 @@ int CudaMgr::getDeviceNumFromDevicePtr(CUdeviceptr cu_device_ptr,
 
 bool CudaMgr::isDeviceMemoryPointer(CUdeviceptr cu_device_ptr,
                                     const size_t allocated_mem_bytes) {
+  const auto extent = findAllocationExtent(cu_device_ptr);
+  return extent && allocated_mem_bytes <= extent->remaining_bytes;
+}
+
+std::optional<DeviceMemoryAllocationMap::Extent> CudaMgr::findAllocationExtent(
+    CUdeviceptr ptr) {
   std::lock_guard<std::mutex> device_lock(device_mutex_);
-  return getDeviceMemoryAllocationMap().containsAllocation(cu_device_ptr,
-                                                           allocated_mem_bytes);
+  return getDeviceMemoryAllocationMap().findAllocationExtent(ptr);
 }
 
 void CudaMgr::copyDeviceToHost(int8_t* host_ptr,
