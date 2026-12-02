@@ -101,6 +101,16 @@ using heavyai::ErrorCode;
 
 float g_fraction_code_cache_to_evict = 0.2;
 std::string g_gpu_cubin_cache_path;
+#ifdef HAVE_CUDA
+namespace gpu_cubin_cache {
+namespace {
+std::atomic<std::uint64_t> executable_hits{0};
+}
+std::uint64_t executable_hit_count() {
+  return executable_hits.load(std::memory_order_relaxed);
+}
+}  // namespace gpu_cubin_cache
+#endif
 size_t g_gpu_cubin_cache_max_size_in_bytes = size_t{1} << 30;
 extern bool g_enable_gpu_aggregate_payload_host_mapping;
 extern bool g_enable_gpu_selected_dense_aggregate_payload_fetch;
@@ -2083,6 +2093,7 @@ std::shared_ptr<CompilationContext> Executor::optimizeAndCodegenGPU(
                               getAvailableDevicesToProcessQuery(),
                               cuda_mgr)) {
       QueryEngine::getInstance()->gpu_code_accessor->put(key, compilation_context);
+      gpu_cubin_cache::executable_hits.fetch_add(1, std::memory_order_relaxed);
       return compilation_context;
     }
   }
