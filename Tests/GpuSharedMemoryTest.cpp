@@ -1027,22 +1027,29 @@ TEST(SingleColumn, VariableNumBuffers) {
   }
 }
 
-void run_peer_access_producer_event_test(const bool use_remote_kernel) {
+enum class PeerFixtureMode { Dma, RemoteKernel, AccessSetupOnly };
+
+void run_peer_access_producer_event_test(const PeerFixtureMode mode) {
   constexpr int destination_device_id = 0;
   constexpr int source_device_id = 1;
   constexpr size_t entry_count = size_t(1) << 20;
   constexpr size_t buffer_bytes = entry_count * sizeof(int64_t);
+  const bool use_remote_kernel = mode != PeerFixtureMode::Dma;
 
   if (g_cuda_mgr->getDeviceCount() <= source_device_id ||
       !g_cuda_mgr->canAccessPeer(destination_device_id, source_device_id)) {
     GTEST_SKIP() << "Two peer-accessible GPUs are required";
   }
 
-  auto* source_buffer = g_cuda_mgr->allocateDeviceMem(buffer_bytes, source_device_id);
-  ASSERT_NE(source_buffer, nullptr);
-  auto* destination_buffer =
-      g_cuda_mgr->allocateDeviceMem(buffer_bytes, destination_device_id);
-  ASSERT_NE(destination_buffer, nullptr);
+  CUcontext original_context{};
+  ASSERT_EQ(CUDA_SUCCESS, cuCtxGetCurrent(&original_context));
+  ScopeGuard restore_context = [&] {
+    EXPECT_EQ(CUDA_SUCCESS, cuCtxSetCurrent(original_context));
+  };
+  const auto source_context = g_cuda_mgr->getDeviceContexts().at(source_device_id);
+  bool owns_peer_access = false;
+  int8_t* source_buffer{};
+  int8_t* destination_buffer{};
   int64_t* host_buffer{nullptr};
   CUstream source_stream{nullptr};
   CUstream destination_stream{nullptr};
@@ -1069,8 +1076,16 @@ void run_peer_access_producer_event_test(const bool use_remote_kernel) {
     if (destination_buffer) {
       g_cuda_mgr->freeDeviceMem(destination_buffer);
     }
+    if (owns_peer_access) {
+      g_cuda_mgr->setContext(destination_device_id);
+      EXPECT_EQ(CUDA_SUCCESS, cuCtxDisablePeerAccess(source_context));
+    }
   };
 
+  source_buffer = g_cuda_mgr->allocateDeviceMem(buffer_bytes, source_device_id);
+  ASSERT_NE(source_buffer, nullptr);
+  destination_buffer = g_cuda_mgr->allocateDeviceMem(buffer_bytes, destination_device_id);
+  ASSERT_NE(destination_buffer, nullptr);
   ASSERT_EQ(CUDA_SUCCESS,
             cuMemAllocHost(reinterpret_cast<void**>(&host_buffer), buffer_bytes));
   g_cuda_mgr->setContext(source_device_id);
@@ -1079,20 +1094,28 @@ void run_peer_access_producer_event_test(const bool use_remote_kernel) {
   g_cuda_mgr->setContext(destination_device_id);
   ASSERT_EQ(CUDA_SUCCESS, cuStreamCreate(&destination_stream, CU_STREAM_NON_BLOCKING));
   if (use_remote_kernel) {
-    g_cuda_mgr->ensurePeerAccess(destination_device_id, source_device_id);
+    // ensurePeerAccessToDevicePtr may enable the shared context pair. Acquire
+    // it first so cleanup knows whether the link belongs to this test.
+    const auto status = cuCtxEnablePeerAccess(source_context, 0);
+    ASSERT_TRUE(status == CUDA_SUCCESS ||
+                status == CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED)
+        << status;
+    owns_peer_access = status == CUDA_SUCCESS;
     const bool kernel_peer_access = g_cuda_mgr->canAccessPeerMemoryFromKernel(
         destination_device_id, source_device_id);
     const bool pointer_peer_access = g_cuda_mgr->ensurePeerAccessToDevicePtr(
         destination_device_id, source_device_id, source_buffer, buffer_bytes);
     ASSERT_EQ(kernel_peer_access, pointer_peer_access);
+    if (mode == PeerFixtureMode::AccessSetupOnly) {
+      return;  // Exercise link ownership and context cleanup without a remote read.
+    }
     if (!kernel_peer_access) {
       GTEST_SKIP() << "Peer DMA is available, but this topology cannot safely "
                       "dereference remote device memory from a kernel";
     }
   }
 
-  constexpr size_t repetitions = 20;
-  for (size_t repetition = 0; repetition < repetitions; ++repetition) {
+  for (size_t repetition = 0; repetition < 20; ++repetition) {
     const auto base = static_cast<int64_t>(repetition * entry_count);
     for (size_t entry_idx = 0; entry_idx < entry_count; ++entry_idx) {
       host_buffer[entry_idx] = base + static_cast<int64_t>(entry_idx);
@@ -1163,11 +1186,63 @@ void run_peer_access_producer_event_test(const bool use_remote_kernel) {
 }
 
 TEST(GpuPeerAccessRuntime, PeerDmaHonorsProducerEvent) {
-  ASSERT_NO_FATAL_FAILURE(run_peer_access_producer_event_test(false));
+  ASSERT_NO_FATAL_FAILURE(run_peer_access_producer_event_test(PeerFixtureMode::Dma));
 }
 
 TEST(GpuPeerAccessRuntime, RemoteKernelReadsHonorProducerEvent) {
-  ASSERT_NO_FATAL_FAILURE(run_peer_access_producer_event_test(true));
+  ASSERT_NO_FATAL_FAILURE(
+      run_peer_access_producer_event_test(PeerFixtureMode::RemoteKernel));
+}
+
+TEST(GpuPeerAccessRuntime, SetupRestoresContextAndPeerAccessState) {
+  constexpr int destination = 0;
+  constexpr int source = 1;
+  if (g_cuda_mgr->getDeviceCount() <= source ||
+      !g_cuda_mgr->canAccessPeer(destination, source)) {
+    GTEST_SKIP() << "Two peer-accessible GPUs are required";
+  }
+  CUcontext original{};
+  ASSERT_EQ(CUDA_SUCCESS, cuCtxGetCurrent(&original));
+  ScopeGuard restore = [&] { EXPECT_EQ(CUDA_SUCCESS, cuCtxSetCurrent(original)); };
+  const auto source_context = g_cuda_mgr->getDeviceContexts().at(source);
+  g_cuda_mgr->setContext(destination);
+  const auto status = cuCtxEnablePeerAccess(source_context, 0);
+  ASSERT_TRUE(status == CUDA_SUCCESS || status == CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED)
+      << status;
+  RecordProperty("peer_link_initially_enabled",
+                 status == CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED ? "true" : "false");
+  ScopeGuard restore_link = [&] {
+    g_cuda_mgr->setContext(destination);
+    if (status == CUDA_SUCCESS) {
+      const auto release = cuCtxDisablePeerAccess(source_context);
+      EXPECT_TRUE(release == CUDA_SUCCESS ||
+                  release == CUDA_ERROR_PEER_ACCESS_NOT_ENABLED)
+          << release;
+    } else {
+      const auto acquire = cuCtxEnablePeerAccess(source_context, 0);
+      EXPECT_TRUE(acquire == CUDA_SUCCESS ||
+                  acquire == CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED)
+          << acquire;
+    }
+  };
+  for (const bool pre_enabled : {true, false}) {
+    SCOPED_TRACE(::testing::Message() << "pre_enabled=" << pre_enabled);
+    if (!pre_enabled) {
+      if (status == CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED) {
+        break;  // Never revoke another caller's link.
+      }
+      ASSERT_EQ(CUDA_SUCCESS, cuCtxDisablePeerAccess(source_context));
+    }
+    g_cuda_mgr->setContext(source);
+    ASSERT_NO_FATAL_FAILURE(
+        run_peer_access_producer_event_test(PeerFixtureMode::AccessSetupOnly));
+    CUcontext current{};
+    ASSERT_EQ(CUDA_SUCCESS, cuCtxGetCurrent(&current));
+    EXPECT_EQ(source_context, current);
+    g_cuda_mgr->setContext(destination);
+    EXPECT_EQ(pre_enabled ? CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED : CUDA_SUCCESS,
+              cuCtxEnablePeerAccess(source_context, 0));
+  }
 }
 
 TEST(GpuResultReductionRuntime, BaselineHashCompositeKeysAndNullSkipping) {

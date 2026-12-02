@@ -13769,6 +13769,7 @@ TEST_F(Select, InSubqueryPreservesEmptySetNullSemantics) {
 
   ResultReductionPipelineTestMode pipeline_mode;
   BitmapHashJoinTestMode bitmap_mode;
+  RankedBitmapHashJoinTestMode ranked_bitmap_mode;
   ScopeGuard restore_modes = [columnar = g_enable_columnar_output,
                               hoist = g_hoist_literals] {
     g_enable_columnar_output = columnar;
