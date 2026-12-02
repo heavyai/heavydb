@@ -184,6 +184,9 @@ list(APPEND SANITY_TEST_PROGRAMS CodeCacheTest)
 ##########
 
 add_executable(CodeGeneratorTest CodeGeneratorTest.cpp)
+if(ENABLE_CUDA)
+  target_sources(CodeGeneratorTest PRIVATE CachedCubinLoadTest.cpp)
+endif()
 target_link_libraries(CodeGeneratorTest ${EXECUTE_TEST_LIBS})
 add_test(CodeGeneratorTest CodeGeneratorTest ${TEST_ARGS})
 list(APPEND SANITY_TEST_PROGRAMS CodeGeneratorTest)
