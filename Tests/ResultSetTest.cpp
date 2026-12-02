@@ -472,6 +472,30 @@ TEST(TemporaryColumnRange, CountMetadataFollowsNativeResultSchema) {
   }
 }
 
+TEST(TemporaryColumnRange, DefaultBooleanUsesObservedBounds) {
+  ScopeGuard restore = [saved = g_enable_result_reduction_pipeline] {
+    g_enable_result_reduction_pipeline = saved;
+  };
+  const auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+  const SQLTypeInfo ti(kBOOLEAN, true);
+  const Analyzer::ColumnVar column(ti, {0, -1, 0}, 0);
+  InputTableInfo table{{0, -1}, {}};
+  table.info.setPhysicalNumTuples(1);
+  auto& fragment = table.info.fragments.emplace_back();
+  fragment.setPhysicalNumTuples(1);
+  auto meta = std::make_shared<ChunkMetadata>(ti, 1, 1);
+  meta->fillChunkStats(int64_t(1), int64_t(1), false);
+  fragment.setChunkMetadata(0, meta);
+  for (bool pipeline : {false, true}) {
+    g_enable_result_reduction_pipeline = pipeline;
+    const auto range = getExpressionRange(&column, {table}, executor.get());
+    ASSERT_EQ(ExpressionRangeType::Integer, range.getType());
+    EXPECT_EQ(pipeline ? 0 : 1, range.getIntMin());
+    EXPECT_EQ(1, range.getIntMax());
+    EXPECT_FALSE(range.hasNulls());
+  }
+}
+
 TEST(TemporaryColumnRange, EmptyInputCanContributeOuterJoinNulls) {
   const auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
   const InputTableInfo table{{0, -1}, {}};
