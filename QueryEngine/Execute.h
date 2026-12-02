@@ -519,7 +519,6 @@ class Executor {
         execute_mutex_);  // don't want native code to vanish while executing
     heavyai::unique_lock<heavyai::shared_mutex> lock(executors_cache_mutex_);
     executors_.clear();
-    clearStringProxyUnionTranslationCache();
   }
 
   static void clearMemory(const Data_Namespace::MemoryLevel memory_level);
@@ -1637,17 +1636,6 @@ class Executor {
   std::atomic<bool> interrupted_{false};
 
   mutable std::mutex str_dict_mutex_;
-  struct CachedStringProxyUnionTranslationMap {
-    const void* source_dictionary;
-    int64_t source_generation;
-    StringDictionaryProxy::IdMap id_map;
-    std::vector<std::string> dest_transient_strings;
-  };
-  static void clearStringProxyUnionTranslationCache();
-  static std::mutex cached_string_proxy_union_translation_maps_mutex_;
-  static std::map<std::string,
-                  std::shared_ptr<const CachedStringProxyUnionTranslationMap>>
-      cached_string_proxy_union_translation_maps_;
 
   mutable std::unique_ptr<llvm::TargetMachine> nvptx_target_machine_;
 

@@ -16545,6 +16545,145 @@ TEST_F(Select, CalciteNullRejectionRuleCastIssue) {
   run_ddl_statement("DROP TABLE IF EXISTS left_join_geo1;");
 }
 
+TEST(UnionTranslationOwner, ReusesOnlyTheCurrentSourceDomain) {
+  constexpr auto cpu = ExecutorDeviceType::CPU;
+  ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline] {
+    g_enable_result_reduction_pipeline = pipeline;
+    run_ddl_statement("DROP TABLE IF EXISTS union_map_source;");
+  };
+  g_enable_result_reduction_pipeline = true;
+  run_ddl_statement("DROP TABLE IF EXISTS union_map_source;");
+  run_ddl_statement("CREATE TABLE union_map_source (s TEXT ENCODING DICT(32));");
+  run_multiple_agg("INSERT INTO union_map_source VALUES ('alpha');", cpu);
+  const auto cat = QR::get()->getCatalog();
+  const auto td = cat->getMetadataForTable("union_map_source");
+  ASSERT_TRUE(td);
+  const auto cd = cat->getMetadataForColumn(td->tableId, "s");
+  ASSERT_TRUE(cd);
+  const shared::StringDictKey src{cat->getDatabaseId(), cd->columnType.get_comp_param()};
+  const shared::StringDictKey dst{-1, 1};
+  const auto make_owner = [&](const size_t generation) {
+    auto owner = std::make_shared<RowSetMemoryOwner>(65536, 0);
+    owner->getStringDictionaryGenerations().setGeneration(src, generation);
+    owner->addStringDict(
+        std::make_shared<StringDictionary>(dst, "", true, false), dst, 0);
+    return owner;
+  };
+  const auto exec = QR::get()->getExecutor();
+  const auto map = [&](const auto& owner, int64_t n) {
+    Datum start{}, length{};
+    start.bigintval = 1;
+    length.bigintval = n;
+    return exec->getStringProxyTranslationMap(
+        src,
+        dst,
+        RowSetMemoryOwner::StringTranslationType::SOURCE_UNION,
+        {StringOps_Namespace::StringOpInfo(
+            SqlStringOpKind::SUBSTRING,
+            SQLTypeInfo(kTEXT),
+            {{1, {kBIGINT, start}}, {2, {kBIGINT, length}}})},
+        owner,
+        true);
+  };
+  const auto check = [&](const auto* snapshot,
+                         const auto& owner,
+                         const int32_t source_id,
+                         const std::string& expected) {
+    ASSERT_GE(source_id, snapshot->domainStart());
+    ASSERT_LT(source_id, snapshot->domainEnd());
+    const auto dest_id = (*snapshot)[source_id];
+    const auto dest = owner->getStringDictProxy(dst);
+    ASSERT_TRUE(dest->canDecodeStringId(dest_id));
+    EXPECT_EQ(expected, dest->getString(dest_id));
+  };
+  auto first = make_owner(1);
+  const auto src_first = exec->getStringDictionaryProxy(src, first, true);
+  const auto alpha = src_first->getIdOfString("alpha");
+  ASSERT_GE(alpha, 0);
+  const auto initial = map(first, 2);
+  check(initial, first, alpha, "al");
+  first->getStringDictProxy(dst)->getOrAddTransient(std::string("other"));
+  for (int i = 0; i < 16; ++i) {
+    ASSERT_EQ(initial, map(first, 2));
+  }
+  const auto wider = map(first, 3);
+  ASSERT_NE(initial, wider);
+  check(wider, first, alpha, "alp");
+
+  auto second = make_owner(1);
+  second->getStringDictProxy(dst)->getOrAddTransient(std::string("reserved"));
+  const auto independent = map(second, 2);
+  ASSERT_NE(independent, initial);
+  check(independent, second, alpha, "al");
+  EXPECT_NE(second->getStringDictProxy(dst)->getIdOfString("al"),
+            first->getStringDictProxy(dst)->getIdOfString("al"));
+  const auto beta = src_first->getOrAddTransient(std::string("beta"));
+  const auto extended = map(first, 2);
+  ASSERT_NE(extended, initial);
+  check(extended, first, beta, "be");
+  const auto zeta = exec->getStringDictionaryProxy(src, second, true)
+                        ->getOrAddTransient(std::string("zeta"));
+  ASSERT_EQ(beta, zeta);
+  const auto second_extended = map(second, 2);
+  ASSERT_EQ(extended->size(), second_extended->size());
+  check(second_extended, second, zeta, "ze");
+  check(extended, first, beta, "be");
+  check(initial, first, alpha, "al");
+  check(wider, first, alpha, "alp");
+
+  run_multiple_agg("INSERT INTO union_map_source VALUES ('gamma');", cpu);
+  auto later = make_owner(2);
+  const auto gamma =
+      exec->getStringDictionaryProxy(src, later, true)->getIdOfString("gamma");
+  ASSERT_GE(gamma, 0);
+  check(map(later, 2), later, gamma, "ga");
+  first.reset();
+  check(independent, second, alpha, "al");
+  check(second_extended, second, zeta, "ze");
+}
+
+TEST_F(Select, UnionTranslationLiterals) {
+  ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline,
+                        recycle = g_use_query_resultset_cache] {
+    g_enable_result_reduction_pipeline = pipeline;
+    g_use_query_resultset_cache = recycle;
+    run_ddl_statement("DROP TABLE IF EXISTS union_map_literals;");
+  };
+  g_use_query_resultset_cache = false;
+  constexpr auto cpu = ExecutorDeviceType::CPU;
+  run_ddl_statement("DROP TABLE IF EXISTS union_map_literals;");
+  run_ddl_statement("CREATE TABLE union_map_literals (s TEXT ENCODING DICT(32));");
+  run_multiple_agg("INSERT INTO union_map_literals VALUES ('alpha'),('beta'),('alpha');",
+                   cpu);
+  for (bool pipeline : {false, true}) {
+    g_enable_result_reduction_pipeline = pipeline;
+    const auto query = [&](const std::string& expression) {
+      return run_multiple_agg("SELECT " + expression + " FROM union_map_literals;", cpu);
+    };
+    const auto check = [](const auto& result, const std::vector<std::string>& expected) {
+      std::vector<std::string> actual;
+      for (size_t i = 0; i < result->rowCount(); ++i) {
+        const auto row = result->getNextRow(true, true);
+        ASSERT_EQ(size_t(1), row.size());
+        const auto str = v<NullableString>(row.front());
+        const auto p = boost::get<std::string>(&str);
+        ASSERT_TRUE(p);
+        actual.push_back(*p);
+      }
+      std::sort(actual.begin(), actual.end());
+      EXPECT_EQ(expected, actual);
+    };
+    const auto prefix = query("SUBSTRING(s, 1, 2)");
+    const auto middle = query("SUBSTRING(s, 2, 2)");
+    const auto first = query("REPLACE(s, 'a', 'X')");
+    const auto second = query("REPLACE(s, 'a', 'Y')");
+    check(second, {"YlphY", "YlphY", "betY"});
+    check(first, {"XlphX", "XlphX", "betX"});
+    check(middle, {"et", "lp", "lp"});
+    check(prefix, {"al", "al", "be"});
+  }
+}
+
 TEST_F(Select, StringOperatorJoinKeysAcrossDictionariesUseHashJoin) {
   SKIP_WITH_TEMP_TABLES();
   // Keep tiny tables from falling back to a loop join, so that the hash join must
