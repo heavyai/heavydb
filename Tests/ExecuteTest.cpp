@@ -8277,6 +8277,28 @@ TEST_F(Select, OrderByFloatBeyondSlot127) {
   }
 }
 
+TEST_F(Select, SortAfterComputedPointAndUnencodedText) {
+  SKIP_WITH_TEMP_TABLES();
+  const std::string drop{"DROP TABLE IF EXISTS mixed_sort_slots;"};
+  run_ddl_statement(drop);
+  ScopeGuard cleanup = [&] { run_ddl_statement(drop); };
+  run_ddl_statement(
+      "CREATE TABLE mixed_sort_slots (x DOUBLE, s TEXT ENCODING NONE, i INT);");
+  run_multiple_agg(
+      "INSERT INTO mixed_sort_slots VALUES (3,'three',3),(1,'one',1),(2,'two',2);",
+      ExecutorDeviceType::CPU);
+  const auto rows = run_multiple_agg(
+      "SELECT ST_SetSRID(ST_Point(x,x),4326), s, i FROM mixed_sort_slots "
+      "ORDER BY i LIMIT 5;",
+      ExecutorDeviceType::CPU);
+  ASSERT_EQ(size_t(3), rows->rowCount());
+  for (int64_t i = 1; i <= 3; ++i) {
+    const auto row = rows->getNextRow(true, true);
+    ASSERT_EQ(size_t(3), row.size());
+    EXPECT_EQ(i, v<int64_t>(row[2]));
+  }
+}
+
 TEST_F(Select, SampleFloatSortUsesPhysicalWidth) {
   SKIP_WITH_TEMP_TABLES();
   const std::string drop{"DROP TABLE IF EXISTS sample_float_sort;"};

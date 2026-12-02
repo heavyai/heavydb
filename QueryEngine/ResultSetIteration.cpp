@@ -555,15 +555,10 @@ int64_t int_resize_cast(const int64_t ival, const size_t sz) {
 
 int64_t normalize_encoded_null_value(const SQLTypeInfo& type_info, const int64_t value) {
   const auto encoding = type_info.get_compression();
-  auto physical_type_info = type_info;
-  if (encoding == kENCODING_NONE && type_info.get_comp_param() > 0 &&
-      (type_info.is_integer() || type_info.is_time() || type_info.is_decimal())) {
-    physical_type_info.set_compression(kENCODING_FIXED);
-  }
-  const auto physical_encoding = physical_type_info.get_compression();
-  if ((physical_encoding == kENCODING_FIXED ||
-       physical_encoding == kENCODING_DATE_IN_DAYS) &&
-      value == inline_fixed_encoding_null_val(physical_type_info)) {
+  // A logical (NONE) descriptor can retain comp_param from its encoded source.
+  // Its values, including the null sentinel, are in the logical domain.
+  if ((encoding == kENCODING_FIXED || encoding == kENCODING_DATE_IN_DAYS) &&
+      value == inline_fixed_encoding_null_val(type_info)) {
     return inline_int_null_val(get_logical_type_info(type_info));
   }
   return value;
@@ -609,8 +604,7 @@ void ResultSet::RowWiseTargetAccessor::initializeOffsetsForStorage(
     CHECK(storage);
     const auto& query_mem_desc = storage->query_mem_desc_;
     const auto& targets = storage->targets_;
-    const bool separate_varlen_storage =
-        result_set_->separate_varlen_storage_valid_ || query_mem_desc.hasVarlenOutput();
+    const bool separate_varlen_storage = result_set_->separate_varlen_storage_valid_;
 
     offsets_for_storage_.push_back(
         RowWiseStorageOffsets{{},
@@ -759,8 +753,7 @@ void ResultSet::ColumnWiseTargetAccessor::initializeOffsetsForStorage(
     CHECK(storage);
     const auto& query_mem_desc = storage->query_mem_desc_;
     const auto& targets = storage->targets_;
-    const bool separate_varlen_storage =
-        result_set_->separate_varlen_storage_valid_ || query_mem_desc.hasVarlenOutput();
+    const bool separate_varlen_storage = result_set_->separate_varlen_storage_valid_;
 
     offsets_for_storage_.emplace_back();
 

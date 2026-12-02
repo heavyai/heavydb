@@ -5673,6 +5673,45 @@ TEST(PhysicalSortSlots, SingleKeyAvgSumRadix) {
   }
 }
 
+TEST(PhysicalSortSlots, LogicalIntKeepsNarrowSentinelValue) {
+  const SQLTypeInfo fixed(kINT, 0, 0, false, kENCODING_FIXED, 16, kNULLT);
+  const auto logical = get_logical_type_info(fixed);
+  ASSERT_EQ(kENCODING_NONE, logical.get_compression());
+  ASSERT_EQ(16, logical.get_comp_param());
+  auto owner = std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(),
+                                                   Executor::UNITARY_EXECUTOR_ID);
+  auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+  for (bool columnar : {false, true}) {
+    QueryMemoryDescriptor desc(QueryDescriptionType::Projection, 0, 0, false, {8});
+    const int8_t slot_width = columnar ? 4 : 8;
+    desc.addColSlotInfo({{4, slot_width}});
+    desc.setOutputColumnar(columnar);
+    desc.setEntryCount(3);
+    ResultSet rows({{false, kMIN, logical, SQLTypeInfo(kNULLT), false, false}},
+                   ExecutorDeviceType::CPU,
+                   desc,
+                   owner,
+                   0,
+                   0);
+    auto* buffer = rows.allocateStorage({0})->getUnderlyingBuffer();
+    const std::array<int32_t, 3> values{7, NULL_INT, -32768};
+    for (size_t i = 0; i < values.size(); ++i) {
+      auto* row = buffer + i * (columnar ? 8 : desc.getRowSize());
+      write_int(row, i, 8);
+      write_int(columnar ? buffer + desc.getColOffInBytes(0) + i * 4 : row + 8,
+                values[i],
+                slot_width);
+    }
+    rows.sort({{1, false, false}}, 0, ExecutorDeviceType::CPU, executor.get());
+    EXPECT_EQ((Permutation{2, 0, 1}), rows.getPermutationBuffer());
+    for (int32_t expected : {-32768, 7, NULL_INT}) {
+      const auto row = rows.getNextRow(false, false);
+      ASSERT_EQ(size_t{1}, row.size());
+      EXPECT_EQ(int64_t(expected), v<int64_t>(row.front()));
+    }
+  }
+}
+
 TEST(PhysicalSortSlots, ColumnarFloatAfterText) {
   const SQLTypeInfo text(kTEXT, false);
   const SQLTypeInfo fp(kFLOAT, false);
