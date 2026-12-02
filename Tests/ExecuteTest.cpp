@@ -54,6 +54,7 @@ using namespace std;
 using namespace TestHelpers;
 
 extern bool g_enable_smem_group_by;
+extern bool g_enable_smem_keyed_group_by;
 extern size_t g_compression_limit_bytes;
 extern bool g_allow_cpu_retry;
 extern bool g_allow_query_step_cpu_retry;
@@ -12637,6 +12638,74 @@ void assertInt64RowsEqual(const std::shared_ptr<ResultSet>& rows,
                           const std::vector<std::vector<int64_t>>& expected);
 void assertInt64RowSetEqual(const std::shared_ptr<ResultSet>& rows,
                             std::vector<std::vector<int64_t>> expected);
+
+TEST_F(Select, GpuSharedMemoryKeyedAndReductionPolicies) {
+  constexpr auto gpu = ExecutorDeviceType::GPU;
+  if (skip_tests(gpu)) {
+    GTEST_SKIP() << "requires a GPU";
+  }
+  ResultReductionPipelineTestMode strict_gpu;
+  ScopeGuard restore = [columnar = g_enable_columnar_output,
+                        reuse = g_use_query_resultset_cache,
+                        grouped = g_enable_smem_group_by,
+                        keyed = g_enable_smem_keyed_group_by,
+                        scalar = g_enable_smem_non_grouped_agg,
+                        threshold = g_gpu_smem_threshold] {
+    g_enable_columnar_output = columnar;
+    g_use_query_resultset_cache = reuse;
+    g_enable_smem_group_by = grouped;
+    g_enable_smem_keyed_group_by = keyed;
+    g_enable_smem_non_grouped_agg = scalar;
+    g_gpu_smem_threshold = threshold;
+  };
+  g_enable_columnar_output = g_use_query_resultset_cache = false;
+  g_enable_smem_group_by = g_enable_smem_non_grouped_agg = true;
+  g_gpu_smem_threshold = 0;
+  const std::string table = "test_gpu_smem_policy";
+  run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
+  ScopeGuard drop = [&] { run_ddl_statement("DROP TABLE IF EXISTS " + table + ";"); };
+  run_ddl_statement("CREATE TABLE " + table + "(k INT NOT NULL, v BIGINT);");
+  run_multiple_agg("INSERT INTO " + table + " VALUES (0,3), (0,7), (1,NULL), (2,-2);",
+                   ExecutorDeviceType::CPU);
+
+  const auto check = [&](const std::string& sql,
+                         std::optional<bool> keyless,
+                         bool shared,
+                         std::vector<std::vector<int64_t>> expected) {
+    SCOPED_TRACE(sql);
+    const auto rows = run_multiple_agg(sql, gpu);
+    ASSERT_TRUE(rows);
+    ASSERT_EQ(gpu, rows->getDeviceType());
+    const auto& desc = rows->getQueryMemDesc();
+    if (keyless.has_value()) {
+      ASSERT_EQ(QueryDescriptionType::GroupByPerfectHash, desc.getQueryDescriptionType());
+      EXPECT_EQ(*keyless, desc.hasKeylessHash());
+    } else {
+      ASSERT_EQ(QueryDescriptionType::NonGroupedAggregate,
+                desc.getQueryDescriptionType());
+    }
+    EXPECT_EQ(shared, desc.isGpuSharedMemoryUsed());
+    assertInt64RowSetEqual(rows, std::move(expected));
+  };
+  for (bool pipeline : {false, true}) {
+    g_enable_result_reduction_pipeline = pipeline;
+    for (bool keyed : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "pipeline=" << pipeline << " keyed=" << keyed);
+      g_enable_smem_keyed_group_by = keyed;
+      // A group containing only NULL v has a zero COUNT(v); that slot cannot
+      // identify an occupied bin. COUNT(*) can serve as the keyless marker.
+      check("SELECT COUNT(v) FROM " + table + " GROUP BY k;",
+            false,
+            keyed,
+            {{0}, {1}, {2}});
+      check(
+          "SELECT COUNT(*) FROM " + table + " GROUP BY k;", true, true, {{1}, {1}, {2}});
+      check("SELECT COUNT(v) FROM " + table + " WHERE k < 3;", std::nullopt, true, {{3}});
+      check(
+          "SELECT SUM(v) FROM " + table + " WHERE k < 3;", std::nullopt, pipeline, {{8}});
+    }
+  }
+}
 
 TEST_F(Select, SubstringPrefixEqualityOnNotNullDictionaryColumn) {
   SKIP_WITH_TEMP_TABLES();

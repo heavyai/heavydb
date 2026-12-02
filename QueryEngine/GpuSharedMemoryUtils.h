@@ -22,11 +22,27 @@
 #include "ResultSet.h"
 #include "Shared/TargetInfo.h"
 
+extern bool g_enable_smem_keyed_group_by;
+
 namespace gpu_shared_memory {
+
+inline bool supports_grouped_layout(const QueryMemoryDescriptor& desc,
+                                    const bool allow_keyed,
+                                    const size_t byte_budget) {
+  return desc.getQueryDescriptionType() == QueryDescriptionType::GroupByPerfectHash &&
+         !desc.didOutputColumnar() && (allow_keyed || desc.hasKeylessHash()) &&
+         desc.countDistinctDescriptorsLogicallyEmpty() && !desc.useStreamingTopN() &&
+         desc.getEntryCount() && desc.getRowSize() <= byte_budget / desc.getEntryCount();
+}
 
 inline bool supports_non_grouped_sum(const TargetInfo& target_info) {
   return target_info.agg_kind == kSUM &&
          (target_info.agg_arg_type.is_integer() || target_info.agg_arg_type.is_decimal());
+}
+
+inline bool supports_non_grouped_target(const TargetInfo& ti, const bool allow_sum) {
+  return !ti.sql_type.is_varlen() && (ti.agg_kind == kCOUNT || ti.agg_kind == kCOUNT_IF ||
+                                      (allow_sum && supports_non_grouped_sum(ti)));
 }
 
 }  // namespace gpu_shared_memory

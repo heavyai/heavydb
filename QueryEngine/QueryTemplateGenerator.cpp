@@ -74,7 +74,7 @@ class Params {
 };
 
 // NTYPES = max number of types. Used by llvm::SmallVector to avoid dynamic memory allocs.
-template <bool IS_GROUP_BY, size_t NTYPES = 14u>
+template <bool IS_GROUP_BY, size_t NTYPES = 15u>
 Params<NTYPES> make_params(llvm::Module const* const mod, bool const hoist_literals) {
   constexpr llvm::Attribute::AttrKind NoCapture = llvm::Attribute::NoCapture;
   auto* const i8_type = llvm::IntegerType::get(mod->getContext(), 8);

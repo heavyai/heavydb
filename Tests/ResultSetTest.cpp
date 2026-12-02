@@ -21,8 +21,10 @@
 #include "QueryEngine/Descriptors/RowSetMemoryOwner.h"
 #include "QueryEngine/Execute.h"
 #include "QueryEngine/ExpressionRange.h"
+#include "QueryEngine/GpuSharedMemoryUtils.h"
 #include "QueryEngine/InputMetadata.h"
 #include "QueryEngine/QueryPlanDagExtractor.h"
+#include "QueryEngine/QueryTemplateGenerator.h"
 #include "QueryEngine/ResultSet.h"
 #include "QueryEngine/ResultSetReductionJIT.h"
 #include "QueryEngine/RuntimeFunctions.h"
@@ -2680,6 +2682,161 @@ TEST(Iterate, PerfectHashOneColColumnar8) {
       target_infos, suggested_agg_width, 0, 99, group_column_widths);
   query_mem_desc.setOutputColumnar(true);
   test_iterate(target_infos, query_mem_desc);
+}
+
+TEST(SharedMemoryPolicy, LayoutAndTargetEligibility) {
+  const SQLTypeInfo type{kBIGINT, false};
+  const TargetInfo count{true, kCOUNT, type, SQLTypeInfo(kNULLT), true, false};
+  const TargetInfo sum{true, kSUM, type, type, true, false};
+  auto fp_sum = sum;
+  fp_sum.agg_arg_type = SQLTypeInfo(kDOUBLE);
+  for (bool allow_sum : {false, true}) {
+    EXPECT_TRUE(gpu_shared_memory::supports_non_grouped_target(count, allow_sum));
+    EXPECT_EQ(allow_sum, gpu_shared_memory::supports_non_grouped_target(sum, allow_sum));
+    EXPECT_FALSE(gpu_shared_memory::supports_non_grouped_target(fp_sum, allow_sum));
+  }
+  auto desc = perfect_hash_one_col_desc({count}, 8, 0, 2);
+  EXPECT_FALSE(g_enable_smem_keyed_group_by);
+  for (bool keyless : {false, true}) {
+    desc.setHasKeylessHash(keyless);
+    const auto budget = desc.getRowSize() * 3;
+    EXPECT_EQ(keyless, gpu_shared_memory::supports_grouped_layout(desc, false, budget));
+    EXPECT_TRUE(gpu_shared_memory::supports_grouped_layout(desc, true, budget));
+    EXPECT_FALSE(gpu_shared_memory::supports_grouped_layout(desc, true, budget - 1));
+  }
+  desc.setEntryCount(SIZE_MAX);
+  EXPECT_FALSE(gpu_shared_memory::supports_grouped_layout(desc, true, SIZE_MAX));
+  desc.setOutputColumnar(true);
+  EXPECT_FALSE(gpu_shared_memory::supports_grouped_layout(desc, true, SIZE_MAX));
+  auto compact_count = count;
+  compact_count.sql_type = SQLTypeInfo(kINT);
+  auto compact = perfect_hash_one_col_desc({compact_count}, 4, 0, 2);
+  compact.setHasKeylessHash(true);
+  compact.setTargetIdxForKey(0);
+  ASSERT_EQ(4u, compact.getRowWidth());
+  ASSERT_EQ(8u, compact.getRowSize());
+  EXPECT_FALSE(gpu_shared_memory::supports_grouped_layout(compact, false, 12));
+  EXPECT_TRUE(gpu_shared_memory::supports_grouped_layout(compact, false, 24));
+  const auto fixed = ResultSet::fixupQueryMemoryDescriptor(compact);
+  EXPECT_EQ(fixed.getRowWidth(), fixed.getRowSize());
+}
+
+TEST(SharedMemoryPolicy, NonGroupedTemplateRetainsCountWriteback) {
+  const auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+  const SQLTypeInfo type{kBIGINT, false};
+  for (bool allow_sum : {false, true}) {
+    std::vector<TargetInfo> targets{
+        {true, kCOUNT, type, SQLTypeInfo(kNULLT), true, false}};
+    if (allow_sum) {
+      targets.push_back({true, kSUM, type, type, true, false});
+    }
+    CgenState cgen(0, false, executor.get());
+    cgen.set_module_shallow_copy(executor->get_rt_module());
+    std::unique_ptr<llvm::Module> module(cgen.module_);
+    const auto [func, row] = query_template(module.get(),
+                                            targets.size(),
+                                            true,
+                                            false,
+                                            false,
+                                            GpuSharedMemoryContext(8 * targets.size()),
+                                            targets);
+    ASSERT_NE(nullptr, row);
+    EXPECT_EQ(15u, func->arg_size());
+    std::vector<std::string> calls;
+    for (const auto& inst : llvm::instructions(func)) {
+      if (const auto* call = llvm::dyn_cast<llvm::CallInst>(&inst)) {
+        if (const auto* callee = call->getCalledFunction()) {
+          calls.push_back(callee->getName().str());
+        }
+      }
+    }
+    for (auto* name : {"agg_sum_shared", "write_back_non_grouped_agg"}) {
+      EXPECT_EQ(1, std::count(calls.begin(), calls.end(), name)) << name;
+    }
+    for (auto* name :
+         {"agg_sum_skip_val_shared", "write_back_non_grouped_agg_sum_skip_val"}) {
+      EXPECT_EQ(int(allow_sum), std::count(calls.begin(), calls.end(), name)) << name;
+    }
+  }
+}
+
+TEST(SharedMemoryPolicy, InitAndReductionIRUseTheSamePhysicalLayout) {
+  const auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+  const SQLTypeInfo type{kBIGINT, false};
+  const std::vector<TargetInfo> targets{
+      {true, kCOUNT, type, SQLTypeInfo(kNULLT), true, false},
+      {true, kSUM, type, type, true, false}};
+  const auto null_value = inline_int_null_value<int64_t>();
+  for (bool keyless : {false, true}) {
+    SCOPED_TRACE(keyless);
+    auto desc = perfect_hash_one_col_desc(targets, 8, 0, 2);
+    desc.setHasKeylessHash(keyless);
+    desc.setTargetIdxForKey(1);
+    CgenState cgen(0, false, executor.get());
+    cgen.set_module_shallow_copy(executor->get_rt_module());
+    std::unique_ptr<llvm::Module> module(cgen.module_);
+    module->setTargetTriple("nvptx64-nvidia-cuda");
+    module->setDataLayout(
+        "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-"
+        "f32:32:32-f64:64:64-v16:16:16-v32:32:32-v64:64:64-v128:128:128-n16:32:64");
+    GpuSharedMemCodeBuilder builder(module.get(),
+                                    executor->getContext(),
+                                    desc,
+                                    targets,
+                                    {0, null_value},
+                                    executor->getExecutorId());
+    builder.codegen();
+    std::vector<int64_t> init_values;
+    bool physical_stride = false;
+    for (const auto& inst : llvm::instructions(builder.getInitFunction())) {
+      if (const auto* store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+        EXPECT_EQ(3u, store->getPointerAddressSpace());
+        const auto* value = llvm::dyn_cast<llvm::ConstantInt>(store->getValueOperand());
+        ASSERT_NE(nullptr, value);
+        init_values.push_back(value->getSExtValue());
+      } else if (inst.getOpcode() == llvm::Instruction::Mul) {
+        const auto* stride = llvm::dyn_cast<llvm::ConstantInt>(inst.getOperand(0));
+        physical_stride |= stride && stride->getZExtValue() == desc.getRowSize();
+      }
+    }
+    EXPECT_TRUE(physical_stride);
+    std::vector<int64_t> expected{0, null_value};
+    if (!keyless) {
+      expected.insert(expected.begin(), EMPTY_KEY_64);
+    }
+    EXPECT_EQ(expected, init_values);
+    const auto* is_empty = module->getFunction("is_empty_entry");
+    ASSERT_NE(nullptr, is_empty);
+    std::vector<int64_t> markers;
+    for (const auto& inst : llvm::instructions(is_empty)) {
+      if (const auto* cmp = llvm::dyn_cast<llvm::ICmpInst>(&inst)) {
+        ASSERT_EQ(llvm::CmpInst::ICMP_EQ, cmp->getPredicate());
+        const auto* marker = llvm::dyn_cast<llvm::ConstantInt>(cmp->getOperand(1));
+        ASSERT_NE(nullptr, marker);
+        markers.push_back(marker->getSExtValue());
+      }
+    }
+    EXPECT_EQ(std::vector<int64_t>{keyless ? null_value : int64_t(EMPTY_KEY_64)},
+              markers);
+    const auto* reduce = module->getFunction("reduce_one_entry");
+    ASSERT_NE(nullptr, reduce);
+    size_t shared_calls = 0;
+    size_t key_stores = 0;
+    for (const auto& inst : llvm::instructions(reduce)) {
+      if (const auto* call = llvm::dyn_cast<llvm::CallInst>(&inst)) {
+        const auto* callee = call->getCalledFunction();
+        ASSERT_NE(nullptr, callee);
+        if (callee->getName().startswith("agg_")) {
+          EXPECT_TRUE(callee->getName().endswith("_shared"));
+          ++shared_calls;
+        }
+      } else if (llvm::isa<llvm::StoreInst>(inst)) {
+        ++key_stores;
+      }
+    }
+    EXPECT_EQ(2u, shared_calls);
+    EXPECT_EQ(keyless ? 0u : 1u, key_stores);
+  }
 }
 
 TEST(Iterate, PerfectHashOneColKeyless) {

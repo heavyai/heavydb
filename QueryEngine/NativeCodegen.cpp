@@ -3581,10 +3581,10 @@ bool is_gpu_shared_mem_supported(const QueryMemoryDescriptor* query_mem_desc_ptr
   if (device_type == ExecutorDeviceType::CPU) {
     return false;
   }
+  CHECK(query_mem_desc_ptr);
   if (query_mem_desc_ptr->didOutputColumnar()) {
     return false;
   }
-  CHECK(query_mem_desc_ptr);
   CHECK(cuda_mgr);
   // We only use shared memory strategy if GPU hardware provides native shared
   // memory atomics support. From CUDA Toolkit documentation:
@@ -3611,33 +3611,26 @@ bool is_gpu_shared_mem_supported(const QueryMemoryDescriptor* query_mem_desc_ptr
     const auto target_infos =
         target_exprs_to_infos(ra_exe_unit.target_exprs, *query_mem_desc_ptr);
     if (std::find_if(target_infos.begin(), target_infos.end(), [](const TargetInfo& ti) {
-          const bool is_count = shared::is_any<kCOUNT, kCOUNT_IF>(ti.agg_kind);
-          const bool is_pipeline_sum = g_enable_result_reduction_pipeline &&
-                                       gpu_shared_memory::supports_non_grouped_sum(ti);
-          return ti.sql_type.is_varlen() || (!is_count && !is_pipeline_sum);
+          return !gpu_shared_memory::supports_non_grouped_target(
+              ti, g_enable_result_reduction_pipeline);
         }) == target_infos.end()) {
       return true;
     }
   }
   if (query_mem_desc_ptr->getQueryDescriptionType() ==
           QueryDescriptionType::GroupByPerfectHash &&
-      g_enable_smem_group_by) {
+      g_enable_smem_group_by && num_blocks_per_mp) {
     // Fundamentally, we should use shared memory whenever the output buffer
     // is small enough so that we can fit it in the shared memory and yet expect
     // good occupancy.
     // For now, we allow row-wise layout, with or without explicit key columns,
     // and only for perfect hash group by operations.
-    if (query_mem_desc_ptr->countDistinctDescriptorsLogicallyEmpty() &&
-        !query_mem_desc_ptr->useStreamingTopN()) {
-      const size_t shared_memory_threshold_bytes = std::min(
-          g_gpu_smem_threshold == 0 ? SIZE_MAX : g_gpu_smem_threshold,
-          cuda_mgr->getMinSharedMemoryPerBlockForAllDevices() / num_blocks_per_mp);
-      const auto output_buffer_size =
-          query_mem_desc_ptr->getRowSize() * query_mem_desc_ptr->getEntryCount();
-      if (output_buffer_size > shared_memory_threshold_bytes) {
-        return false;
-      }
-
+    const size_t shared_memory_threshold_bytes =
+        std::min(g_gpu_smem_threshold == 0 ? SIZE_MAX : g_gpu_smem_threshold,
+                 cuda_mgr->getMinSharedMemoryPerBlockForAllDevices() / num_blocks_per_mp);
+    if (gpu_shared_memory::supports_grouped_layout(*query_mem_desc_ptr,
+                                                   g_enable_smem_keyed_group_by,
+                                                   shared_memory_threshold_bytes)) {
       // skip shared memory usage when dealing with 1) variable length targets, 2)
       // non-basic aggregates (COUNT, SUM, MIN, MAX, AVG)
       // TODO: relax this if necessary
