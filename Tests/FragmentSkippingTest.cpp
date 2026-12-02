@@ -8,6 +8,8 @@
 #include "QueryRunner/QueryRunner.h"
 #include "TestHelpers.h"
 
+#include <cstring>
+
 using QR = QueryRunner::QueryRunner;
 
 namespace {
@@ -170,6 +172,69 @@ TEST_F(FragmentSkippingTest, IntermediateBounds) {
     g_enable_extended_fragment_skipping = enabled;
     EXPECT_EQ(Ids({0}), retained(intermediate, Fragments(1), qual));
   }
+}
+
+TEST_F(FragmentSkippingTest, BoundsMustMatchColumnRepresentation) {
+  const shared::TableKey intermediate{0, -1};
+  const shared::ColumnKey slot(intermediate, 0);
+  const auto stored_id = std::dynamic_pointer_cast<Analyzer::ColumnVar>(column("id"));
+  const auto metadata = fragments.front().getChunkMetadataMapPhysicalCopy();
+  const auto signed_bounds = metadata.at(stored_id->getColumnKey().column_id);
+  ASSERT_EQ(kINT, signed_bounds->sqlType.get_type());
+  ASSERT_EQ(-3, signed_bounds->chunkStats.min.intval);
+  ASSERT_EQ(-2, signed_bounds->chunkStats.max.intval);
+  // A producer may zero-initialize Datum storage before writing its INT
+  // member. Do not depend on the padding in the catalog's statistics.
+  auto intermediate_bounds = std::make_shared<ChunkMetadata>(*signed_bounds);
+  auto& stats = intermediate_bounds->chunkStats;
+  std::memset(&stats.min, 0, sizeof(stats.min));
+  std::memset(&stats.max, 0, sizeof(stats.max));
+  stats.min.intval = signed_bounds->chunkStats.min.intval;
+  stats.max.intval = signed_bounds->chunkStats.max.intval;
+  Fragments input(1);
+  input[0].setPhysicalNumTuples(2);
+  input[0].setChunkMetadataMap({{0, intermediate_bounds}});
+  g_enable_extended_fragment_skipping = false;
+  const auto wide = makeExpr<Analyzer::ColumnVar>(kBIGINT, slot, 0);
+  const auto exact = makeExpr<Analyzer::ColumnVar>(signed_bounds->sqlType, slot, 0);
+  // A consumer can see a BIGINT slot even though the producer wrote INT
+  // statistics. Keep the fragment instead of inspecting the wrong union member.
+  for (const auto literal : {"-3", "7"}) {
+    SCOPED_TRACE(literal);
+    EXPECT_EQ(Ids({0}),
+              retained(intermediate, input, comparison(wide, kEQ, kBIGINT, literal)));
+  }
+  EXPECT_EQ(Ids({0}), retained(intermediate, input, comparison(exact, kEQ, kINT, "-3")));
+  EXPECT_TRUE(retained(intermediate, input, comparison(exact, kEQ, kINT, "7")).empty());
+  auto fixed = signed_bounds->sqlType;
+  fixed.set_compression(kENCODING_FIXED);
+  fixed.set_comp_param(16);
+  fixed.setStorageSize();
+  const auto fixed_slot = makeExpr<Analyzer::ColumnVar>(fixed, slot, 0);
+  EXPECT_EQ(Ids({0}),
+            retained(intermediate, input, comparison(fixed_slot, kEQ, kINT, "7")));
+
+  auto floats =
+      std::make_shared<ChunkMetadata>(SQLTypeInfo(kFLOAT), 2 * sizeof(float), 2);
+  floats->fillChunkStats(-3.0f, -2.0f, false);
+  input[0].setChunkMetadataMap({{0, floats}});
+  const auto double_slot = makeExpr<Analyzer::ColumnVar>(kDOUBLE, slot, 0);
+  EXPECT_EQ(Ids({0}),
+            retained(intermediate, input, comparison(double_slot, kEQ, kDOUBLE, "7")));
+  const auto float_slot = makeExpr<Analyzer::ColumnVar>(kFLOAT, slot, 0);
+  EXPECT_TRUE(
+      retained(intermediate, input, comparison(float_slot, kEQ, kFLOAT, "7")).empty());
+
+  g_enable_extended_fragment_skipping = true;
+  const auto d = std::dynamic_pointer_cast<Analyzer::ColumnVar>(column("d"));
+  auto changed_scale = d->get_type_info();
+  changed_scale.set_scale(1);
+  const auto wrong_scale =
+      makeExpr<Analyzer::ColumnVar>(changed_scale, d->getColumnKey(), 0);
+  // The first fragment actually contains -2.00. Reading scale 2 bounds
+  // against a scale 1 RHS would search for -20 instead of -200.
+  EXPECT_EQ(all, retained(key, fragments, comparison(wrong_scale, kEQ, kINT, "-2")));
+  EXPECT_EQ(Ids({0}), retained(key, fragments, comparison(d, kEQ, kINT, "-2")));
 }
 
 TEST_F(FragmentSkippingTest, SqlRows) {

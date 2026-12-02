@@ -9490,6 +9490,21 @@ std::tuple<bool, int64_t> get_decimal_rhs_value_in_column_scale(
   }
 }
 
+bool fragment_bounds_match(const ChunkMetadata* metadata, const SQLTypeInfo& column) {
+  if (!metadata) {
+    return false;
+  }
+  // The producer's type selects the active Datum member. Nullability does
+  // not change the representation of a non-null minimum or maximum.
+  const auto& type = metadata->sqlType;
+  return type.get_type() == column.get_type() &&
+         type.get_dimension() == column.get_dimension() &&
+         type.get_scale() == column.get_scale() &&
+         type.get_compression() == column.get_compression() &&
+         type.get_comp_param() == column.get_comp_param() &&
+         type.get_size() == column.get_size();
+}
+
 }  // namespace
 
 bool Executor::isFragmentFullyDeleted(
@@ -9516,11 +9531,13 @@ bool Executor::isFragmentFullyDeleted(
 
   const auto deleted_col_id = deleted_cd->columnId;
   auto chunk_meta_it = fragment.getChunkMetadataMap().find(deleted_col_id);
-  if (chunk_meta_it != fragment.getChunkMetadataMap().end()) {
+  if (chunk_meta_it != fragment.getChunkMetadataMap().end() &&
+      fragment_bounds_match(chunk_meta_it->second.get(), chunk_type)) {
+    const auto& metadata = *chunk_meta_it->second;
     const int64_t chunk_min =
-        extract_min_stat_int_type(chunk_meta_it->second->chunkStats, chunk_type);
+        extract_min_stat_int_type(metadata.chunkStats, metadata.sqlType);
     const int64_t chunk_max =
-        extract_max_stat_int_type(chunk_meta_it->second->chunkStats, chunk_type);
+        extract_max_stat_int_type(metadata.chunkStats, metadata.sqlType);
     if (chunk_min == 1 && chunk_max == 1) {  // Delete chunk if metadata says full bytemap
       // is true (signifying all rows deleted)
       return true;
@@ -9536,14 +9553,13 @@ FragmentSkipStatus Executor::canSkipFragmentForFpQual(
     const Analyzer::Constant* rhs_const) const {
   auto col_id = lhs_col->getColumnKey().column_id;
   auto chunk_meta_it = fragment.getChunkMetadataMap().find(col_id);
-  if (chunk_meta_it == fragment.getChunkMetadataMap().end()) {
+  if (chunk_meta_it == fragment.getChunkMetadataMap().end() ||
+      !fragment_bounds_match(chunk_meta_it->second.get(), lhs_col->get_type_info())) {
     return FragmentSkipStatus::NOT_SKIPPABLE;
   }
-  double chunk_min{0.};
-  double chunk_max{0.};
-  const auto& chunk_type = lhs_col->get_type_info();
-  chunk_min = extract_min_stat_fp_type(chunk_meta_it->second->chunkStats, chunk_type);
-  chunk_max = extract_max_stat_fp_type(chunk_meta_it->second->chunkStats, chunk_type);
+  const auto& metadata = *chunk_meta_it->second;
+  const auto chunk_min = extract_min_stat_fp_type(metadata.chunkStats, metadata.sqlType);
+  const auto chunk_max = extract_max_stat_fp_type(metadata.chunkStats, metadata.sqlType);
   if (chunk_min > chunk_max) {
     return FragmentSkipStatus::INVALID;
   }
@@ -9700,11 +9716,12 @@ std::pair<bool, int64_t> Executor::skipFragment(
         continue;
       }
     } else {
-      const auto& chunk_type = lhs_col->get_type_info();
-      chunk_min =
-          extract_min_stat_int_type(chunk_meta_it->second->chunkStats, chunk_type);
-      chunk_max =
-          extract_max_stat_int_type(chunk_meta_it->second->chunkStats, chunk_type);
+      if (!fragment_bounds_match(chunk_meta_it->second.get(), lhs_col->get_type_info())) {
+        continue;
+      }
+      const auto& metadata = *chunk_meta_it->second;
+      chunk_min = extract_min_stat_int_type(metadata.chunkStats, metadata.sqlType);
+      chunk_max = extract_max_stat_int_type(metadata.chunkStats, metadata.sqlType);
     }
     if (chunk_min > chunk_max) {
       // invalid metadata range, do not skip fragment
