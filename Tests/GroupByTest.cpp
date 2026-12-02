@@ -11,9 +11,10 @@
 #include <sstream>
 
 #include "../QueryEngine/Execute.h"
+#include "../QueryEngine/FragmentDispatchPolicy.h"
 #include "../QueryEngine/GroupByAndAggregate.h"
 #include "../QueryEngine/InputMetadata.h"
-#include "../QueryEngine/RelAlgExecutor.h"
+#include "../QueryEngine/RelAlgExecutionUnit.h"
 #include "../QueryRunner/QueryRunner.h"
 #include "Shared/scope.h"
 
@@ -900,17 +901,18 @@ TEST(SlabLimitedSpeculativeGroupByBound, CapsOnlyOversizedProvenBounds) {
 
   const auto exe_unit = makeSyntheticGroupByUnit(/*db_id=*/1, /*table_id=*/1);
   EXPECT_EQ(std::nullopt,
-            slab_limited_speculative_groupby_entry_guess_for_test(
+            fragment_dispatch::slab_limited_speculative_groupby_entry_guess(
                 exe_unit, executor, /*proven_upper_bound=*/1));
 
   const auto oversized_upper_bound = executor->maxGpuSlabSize();
-  const auto speculative_bound = slab_limited_speculative_groupby_entry_guess_for_test(
-      exe_unit, executor, oversized_upper_bound);
+  const auto speculative_bound =
+      fragment_dispatch::slab_limited_speculative_groupby_entry_guess(
+          exe_unit, executor, oversized_upper_bound);
   ASSERT_TRUE(speculative_bound.has_value());
   EXPECT_GT(*speculative_bound, size_t(0));
   EXPECT_LT(*speculative_bound, oversized_upper_bound);
   EXPECT_EQ(std::nullopt,
-            slab_limited_speculative_groupby_entry_guess_for_test(
+            fragment_dispatch::slab_limited_speculative_groupby_entry_guess(
                 exe_unit, executor, *speculative_bound));
 }
 
@@ -1166,7 +1168,7 @@ TEST(KernelPerFragmentGroupByDispatch, KeepsSmallFragmentedTempGroupByMultifrag)
 
   // Q18 regressed when this small fragmented temporary result was split into hundreds
   // of per-fragment kernels. It should stay as one multifragment GPU group-by.
-  EXPECT_FALSE(should_prefer_kernel_per_fragment_groupby_for_test(
+  EXPECT_FALSE(fragment_dispatch::should_prefer_kernel_per_fragment_groupby(
       q18_temp_unit,
       q18_temp_table_infos,
       /*max_groups_buffer_entry_guess=*/63707,
@@ -1186,7 +1188,7 @@ TEST(KernelPerFragmentGroupByDispatch, KeepsSmallFragmentedTempGroupByMultifrag)
                               /*row_count=*/large_group_count)};
 
   // The Q18 guard must not disable the existing large-table KPF path.
-  EXPECT_TRUE(should_prefer_kernel_per_fragment_groupby_for_test(
+  EXPECT_TRUE(fragment_dispatch::should_prefer_kernel_per_fragment_groupby(
       large_table_unit, large_table_infos, large_group_count, executor));
 
   executor->clearDevicesToUse();
@@ -1211,9 +1213,9 @@ TEST(KernelPerFragmentGroupByDispatch, KeepsSmallFragmentedTempGroupByMultifrag)
   // A grouped join whose keys depend only on the fragmented outer input can bound each
   // kernel's group buffer by the outer fragment. With one selected GPU, this avoids one
   // oversized multifragment kernel while preserving the normal multifrag path elsewhere.
-  EXPECT_TRUE(should_prefer_kernel_per_fragment_groupby_for_test(
+  EXPECT_TRUE(fragment_dispatch::should_prefer_kernel_per_fragment_groupby(
       outer_key_join_unit, join_table_infos, large_group_count, executor));
-  EXPECT_TRUE(should_prefer_kernel_per_fragment_groupby_for_test(
+  EXPECT_TRUE(fragment_dispatch::should_prefer_kernel_per_fragment_groupby(
       outer_key_join_unit,
       join_table_infos,
       /*max_groups_buffer_entry_guess=*/1,
@@ -1230,7 +1232,7 @@ TEST(KernelPerFragmentGroupByDispatch, KeepsSmallFragmentedTempGroupByMultifrag)
 
   // A bounded dense key range that fits one global GPU buffer should remain a
   // multifragment launch even when the aggregate also consumes a temporary join input.
-  EXPECT_FALSE(should_prefer_kernel_per_fragment_groupby_for_test(
+  EXPECT_FALSE(fragment_dispatch::should_prefer_kernel_per_fragment_groupby(
       outer_key_join_unit, join_table_infos, large_group_count, executor));
 
   const auto inner_key_join_unit = makeSyntheticJoinGroupByUnit(
@@ -1239,7 +1241,7 @@ TEST(KernelPerFragmentGroupByDispatch, KeepsSmallFragmentedTempGroupByMultifrag)
       /*inner_db_id=*/2,
       /*inner_table_id=*/-2,
       /*group_by_outer=*/false);
-  EXPECT_FALSE(should_prefer_kernel_per_fragment_groupby_for_test(
+  EXPECT_FALSE(fragment_dispatch::should_prefer_kernel_per_fragment_groupby(
       inner_key_join_unit, join_table_infos, large_group_count, executor));
 
   executor->clearDevicesToUse();
@@ -1346,11 +1348,13 @@ TEST_F(NonAmplifyingJoinGroupByDispatch, UsesOuterFragmentBoundForUniqueInnerInp
   };
   g_trust_unenforced_table_constraints = false;
   EXPECT_EQ(std::nullopt,
-            non_amplifying_join_groupby_initial_guess_for_test(exe_unit, table_infos));
+            fragment_dispatch::non_amplifying_join_groupby_initial_guess(exe_unit,
+                                                                         table_infos));
 
   g_trust_unenforced_table_constraints = true;
   EXPECT_EQ(std::optional<size_t>(outer_row_count / fragment_count),
-            non_amplifying_join_groupby_initial_guess_for_test(exe_unit, table_infos));
+            fragment_dispatch::non_amplifying_join_groupby_initial_guess(exe_unit,
+                                                                         table_infos));
 }
 
 TEST_F(NonAmplifyingJoinGroupByDispatch,
@@ -1392,14 +1396,14 @@ TEST_F(NonAmplifyingJoinGroupByDispatch,
     g_trust_unenforced_table_constraints = previous_constraint_trust;
   };
   g_trust_unenforced_table_constraints = false;
-  EXPECT_EQ(
-      std::nullopt,
-      unique_temp_join_group_cardinality_upper_bound_for_test(exe_unit, table_infos));
+  EXPECT_EQ(std::nullopt,
+            fragment_dispatch::unique_temp_join_group_cardinality_upper_bound(
+                exe_unit, table_infos));
 
   g_trust_unenforced_table_constraints = true;
-  EXPECT_EQ(
-      std::optional<size_t>(temporary_row_count),
-      unique_temp_join_group_cardinality_upper_bound_for_test(exe_unit, table_infos));
+  EXPECT_EQ(std::optional<size_t>(temporary_row_count),
+            fragment_dispatch::unique_temp_join_group_cardinality_upper_bound(
+                exe_unit, table_infos));
 }
 
 TEST_F(NonAmplifyingJoinGroupByDispatch, RejectsProjectedNonUniqueTemporaryJoinColumn) {
@@ -1434,9 +1438,9 @@ TEST_F(NonAmplifyingJoinGroupByDispatch, RejectsProjectedNonUniqueTemporaryJoinC
     g_trust_unenforced_table_constraints = previous_constraint_trust;
   };
   g_trust_unenforced_table_constraints = true;
-  EXPECT_EQ(
-      std::nullopt,
-      unique_temp_join_group_cardinality_upper_bound_for_test(exe_unit, table_infos));
+  EXPECT_EQ(std::nullopt,
+            fragment_dispatch::unique_temp_join_group_cardinality_upper_bound(
+                exe_unit, table_infos));
 }
 
 TEST_F(NonAmplifyingJoinGroupByDispatch,
@@ -1484,9 +1488,9 @@ TEST_F(NonAmplifyingJoinGroupByDispatch,
                                                        temporary_join_column_ids,
                                                        keyset_aggregate.get(),
                                                        reverse_join_operands);
-    EXPECT_EQ(
-        std::optional<size_t>(temporary_row_count),
-        unique_temp_join_group_cardinality_upper_bound_for_test(exe_unit, table_infos));
+    EXPECT_EQ(std::optional<size_t>(temporary_row_count),
+              fragment_dispatch::unique_temp_join_group_cardinality_upper_bound(
+                  exe_unit, table_infos));
   }
 }
 
@@ -1526,9 +1530,9 @@ TEST_F(NonAmplifyingJoinGroupByDispatch, RejectsIncompleteCompositeTemporaryJoin
       makeFragmentedTableInfo(
           temporary_table_key.db_id, temporary_table_key.table_id, 1, 29)};
 
-  EXPECT_EQ(
-      std::nullopt,
-      unique_temp_join_group_cardinality_upper_bound_for_test(exe_unit, table_infos));
+  EXPECT_EQ(std::nullopt,
+            fragment_dispatch::unique_temp_join_group_cardinality_upper_bound(
+                exe_unit, table_infos));
 }
 
 TEST_F(NonAmplifyingJoinGroupByDispatch, RejectsNonUniqueCompositeTemporaryJoinColumns) {
@@ -1571,9 +1575,9 @@ TEST_F(NonAmplifyingJoinGroupByDispatch, RejectsNonUniqueCompositeTemporaryJoinC
     g_trust_unenforced_table_constraints = previous_constraint_trust;
   };
   g_trust_unenforced_table_constraints = true;
-  EXPECT_EQ(
-      std::nullopt,
-      unique_temp_join_group_cardinality_upper_bound_for_test(exe_unit, table_infos));
+  EXPECT_EQ(std::nullopt,
+            fragment_dispatch::unique_temp_join_group_cardinality_upper_bound(
+                exe_unit, table_infos));
 }
 
 TEST_F(NonAmplifyingJoinGroupByDispatch, RetriesWhenGlobalGroupsExceedInitialGuess) {
@@ -1621,13 +1625,13 @@ TEST(KernelPerFragmentProjectionDispatch, BalancesFragmentAlignedGpuBatches) {
   // into each kernel instead of filling one 112-row kernel and sizing its short tail
   // to the same capacity.
   EXPECT_EQ(std::optional<size_t>(96),
-            projection_batched_fragment_output_upper_bound_for_test(
+            fragment_dispatch::projection_batched_fragment_output_upper_bound(
                 table_infos, /*max_rows_per_batch=*/125));
 
   // When one per-device allocation fits, account for indivisible fragment placement
   // rather than using the lower global-row average.
   EXPECT_EQ(std::optional<size_t>(192),
-            projection_batched_fragment_output_upper_bound_for_test(
+            fragment_dispatch::projection_batched_fragment_output_upper_bound(
                 table_infos, /*max_rows_per_batch=*/200));
 }
 
@@ -1638,20 +1642,24 @@ TEST(ProjectionOutputSizing, UsesOnlyCompleteDeviceAlignedPreflightCounts) {
       {{0, 16}, {1, 16}, {0, 16}, {1, 16}})};
   auto exe_unit = makeSyntheticProjectionUnit(/*db_id=*/1, /*table_id=*/1);
   exe_unit.per_device_cardinality = {{{0, 2}, 7}, {{1, 3}, 11}};
-  EXPECT_EQ(std::optional<size_t>(11),
-            exact_per_device_projection_output_bound_for_test(exe_unit, table_infos));
+  EXPECT_EQ(
+      std::optional<size_t>(11),
+      fragment_dispatch::exact_per_device_projection_output_bound(exe_unit, table_infos));
 
   exe_unit.per_device_cardinality = {{{0, 2}, 7}, {{1}, 11}};
-  EXPECT_EQ(std::nullopt,
-            exact_per_device_projection_output_bound_for_test(exe_unit, table_infos));
+  EXPECT_EQ(
+      std::nullopt,
+      fragment_dispatch::exact_per_device_projection_output_bound(exe_unit, table_infos));
 
   exe_unit.per_device_cardinality = {{{0, 1}, 7}, {{2, 3}, 11}};
-  EXPECT_EQ(std::nullopt,
-            exact_per_device_projection_output_bound_for_test(exe_unit, table_infos));
+  EXPECT_EQ(
+      std::nullopt,
+      fragment_dispatch::exact_per_device_projection_output_bound(exe_unit, table_infos));
 
   exe_unit.per_device_cardinality = {{{0, 2}, 7}, {{1, 2, 3}, 11}};
-  EXPECT_EQ(std::nullopt,
-            exact_per_device_projection_output_bound_for_test(exe_unit, table_infos));
+  EXPECT_EQ(
+      std::nullopt,
+      fragment_dispatch::exact_per_device_projection_output_bound(exe_unit, table_infos));
 }
 
 TEST(ProjectionOutputSizing, CanonicalizesCachedPerDevicePreflightCounts) {

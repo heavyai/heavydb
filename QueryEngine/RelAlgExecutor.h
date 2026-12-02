@@ -35,33 +35,6 @@ extern bool g_skip_intermediate_count;
 
 enum class MergeType { Union, Reduce };
 
-bool should_prefer_kernel_per_fragment_groupby_for_test(
-    const RelAlgExecutionUnit& ra_exe_unit,
-    const std::vector<InputTableInfo>& table_infos,
-    const size_t max_groups_buffer_entry_guess,
-    const Executor* executor);
-
-std::optional<size_t> non_amplifying_join_groupby_initial_guess_for_test(
-    const RelAlgExecutionUnit& ra_exe_unit,
-    const std::vector<InputTableInfo>& table_infos);
-
-std::optional<size_t> unique_temp_join_group_cardinality_upper_bound_for_test(
-    const RelAlgExecutionUnit& ra_exe_unit,
-    const std::vector<InputTableInfo>& table_infos);
-
-std::optional<size_t> slab_limited_speculative_groupby_entry_guess_for_test(
-    const RelAlgExecutionUnit& ra_exe_unit,
-    const Executor* executor,
-    const size_t proven_upper_bound);
-
-std::optional<size_t> projection_batched_fragment_output_upper_bound_for_test(
-    const std::vector<InputTableInfo>& table_infos,
-    const size_t max_rows_per_batch);
-
-std::optional<size_t> exact_per_device_projection_output_bound_for_test(
-    const RelAlgExecutionUnit& ra_exe_unit,
-    const std::vector<InputTableInfo>& table_infos);
-
 struct QueryStepExecutionResult {
   ExecutionResult result;
   const MergeType merge_type;

@@ -18,6 +18,7 @@
 #include "QueryEngine/ExpressionRewrite.h"
 #include "QueryEngine/ExtensionFunctionsBinding.h"
 #include "QueryEngine/ExternalExecutor.h"
+#include "QueryEngine/FragmentDispatchPolicy.h"
 #include "QueryEngine/FromTableReordering.h"
 #include "QueryEngine/QueryEngine.h"
 #include "QueryEngine/QueryPhysicalInputsCollector.h"
@@ -4991,7 +4992,9 @@ std::optional<size_t> input_table_row_upper_bound(
   return std::nullopt;
 }
 
-std::optional<size_t> unique_temp_join_group_cardinality_upper_bound(
+}  // namespace
+
+std::optional<size_t> fragment_dispatch::unique_temp_join_group_cardinality_upper_bound(
     const RelAlgExecutionUnit& ra_exe_unit,
     const std::vector<InputTableInfo>& table_infos) {
   std::vector<const Analyzer::ColumnVar*> group_columns;
@@ -5112,6 +5115,8 @@ std::optional<size_t> unique_temp_join_group_cardinality_upper_bound(
   return best_bound;
 }
 
+namespace {
+
 size_t estimated_groupby_output_row_width(const RelAlgExecutionUnit& ra_exe_unit) {
   const size_t col_count = std::max(
       ra_exe_unit.groupby_exprs.size() + ra_exe_unit.target_exprs.size(), size_t(1));
@@ -5140,7 +5145,9 @@ size_t clamp_group_entries_to_gpu_slab(const RelAlgExecutionUnit& ra_exe_unit,
   return std::min(entry_count, slab_limited_entries);
 }
 
-std::optional<size_t> slab_limited_speculative_groupby_entry_guess(
+}  // namespace
+
+std::optional<size_t> fragment_dispatch::slab_limited_speculative_groupby_entry_guess(
     const RelAlgExecutionUnit& ra_exe_unit,
     const Executor* executor,
     const size_t proven_upper_bound) {
@@ -5150,6 +5157,8 @@ std::optional<size_t> slab_limited_speculative_groupby_entry_guess(
              ? std::optional<size_t>(slab_limited_bound)
              : std::nullopt;
 }
+
+namespace {
 
 size_t available_buffer_memory_bytes(const Buffer_Namespace::MemoryInfo& memory_info) {
   return Buffer_Namespace::get_reclaimable_size_bytes(memory_info);
@@ -5390,7 +5399,9 @@ std::optional<size_t> outer_only_join_groupby_fragment_upper_bound(
   return fragment_rows;
 }
 
-std::optional<size_t> non_amplifying_join_groupby_initial_guess(
+}  // namespace
+
+std::optional<size_t> fragment_dispatch::non_amplifying_join_groupby_initial_guess(
     const RelAlgExecutionUnit& ra_exe_unit,
     const std::vector<InputTableInfo>& table_infos) {
   if (ra_exe_unit.input_descs.size() <= size_t(1) ||
@@ -5409,6 +5420,8 @@ std::optional<size_t> non_amplifying_join_groupby_initial_guess(
   return fragment_rows ? std::make_optional(std::max(fragment_rows, size_t(1)))
                        : std::nullopt;
 }
+
+namespace {
 
 std::optional<size_t> temporary_result_groupby_kernel_upper_bound(
     const RelAlgExecutionUnit& ra_exe_unit,
@@ -5467,7 +5480,9 @@ bool should_raise_gpu_groupby_entry_guess(const RelAlgExecutionUnit& ra_exe_unit
          groupby_has_nonconstant_expr(ra_exe_unit);
 }
 
-bool should_prefer_kernel_per_fragment_groupby(
+}  // namespace
+
+bool fragment_dispatch::should_prefer_kernel_per_fragment_groupby(
     const RelAlgExecutionUnit& ra_exe_unit,
     const std::vector<InputTableInfo>& table_infos,
     const size_t max_groups_buffer_entry_guess,
@@ -5515,6 +5530,8 @@ bool should_prefer_kernel_per_fragment_groupby(
              std::max(raw_fragment_groups_buffer_entry_guess, size_t(1)) >=
          kMinGlobalToFragmentGroupRatio;
 }
+
+namespace {
 
 std::optional<size_t> projection_fragment_output_upper_bound(
     const RelAlgExecutionUnit& ra_exe_unit,
@@ -5574,7 +5591,9 @@ std::optional<size_t> projection_output_row_width_upper_bound(
   return std::max(row_width, sizeof(int64_t));
 }
 
-std::optional<size_t> projection_batched_fragment_output_upper_bound(
+}  // namespace
+
+std::optional<size_t> fragment_dispatch::projection_batched_fragment_output_upper_bound(
     const std::vector<InputTableInfo>& table_infos,
     const size_t max_rows_per_batch) {
   if (table_infos.size() != size_t(1) || max_rows_per_batch == 0) {
@@ -5665,6 +5684,8 @@ std::optional<size_t> projection_batched_fragment_output_upper_bound(
   return max_batch_rows == 0 ? std::nullopt : std::optional<size_t>(max_batch_rows);
 }
 
+namespace {
+
 std::optional<size_t> projection_fragment_output_bound_for_preflight_bypass(
     const RelAlgExecutionUnit& ra_exe_unit,
     const std::vector<InputTableInfo>& table_infos,
@@ -5695,8 +5716,8 @@ std::optional<size_t> projection_fragment_output_bound_for_preflight_bypass(
     return fragment_output_upper_bound;
   }
   if (const auto batched_fragment_output_upper_bound =
-          projection_batched_fragment_output_upper_bound(table_infos,
-                                                         max_rows_by_budget)) {
+          fragment_dispatch::projection_batched_fragment_output_upper_bound(
+              table_infos, max_rows_by_budget)) {
     return std::max(*fragment_output_upper_bound, *batched_fragment_output_upper_bound);
   }
   const auto per_device_output_upper_bound =
@@ -5706,7 +5727,9 @@ std::optional<size_t> projection_fragment_output_bound_for_preflight_bypass(
   return std::max(*fragment_output_upper_bound, output_upper_bound);
 }
 
-std::optional<size_t> exact_per_device_projection_output_bound(
+}  // namespace
+
+std::optional<size_t> fragment_dispatch::exact_per_device_projection_output_bound(
     const RelAlgExecutionUnit& ra_exe_unit,
     const std::vector<InputTableInfo>& table_infos) {
   if (table_infos.size() != size_t(1) || ra_exe_unit.per_device_cardinality.empty()) {
@@ -5764,6 +5787,8 @@ std::optional<size_t> exact_per_device_projection_output_bound(
   }
   return std::max(max_cardinality, size_t(1));
 }
+
+namespace {
 
 bool should_use_exact_projection_output_bound(const RelAlgExecutionUnit& ra_exe_unit,
                                               const ExecutionOptions& eo) {
@@ -5975,47 +6000,6 @@ void disable_lazy_fetch_if_necessary(CompilationOptions& co,
 
 }  // namespace
 
-bool should_prefer_kernel_per_fragment_groupby_for_test(
-    const RelAlgExecutionUnit& ra_exe_unit,
-    const std::vector<InputTableInfo>& table_infos,
-    const size_t max_groups_buffer_entry_guess,
-    const Executor* executor) {
-  return should_prefer_kernel_per_fragment_groupby(
-      ra_exe_unit, table_infos, max_groups_buffer_entry_guess, executor);
-}
-
-std::optional<size_t> non_amplifying_join_groupby_initial_guess_for_test(
-    const RelAlgExecutionUnit& ra_exe_unit,
-    const std::vector<InputTableInfo>& table_infos) {
-  return non_amplifying_join_groupby_initial_guess(ra_exe_unit, table_infos);
-}
-
-std::optional<size_t> unique_temp_join_group_cardinality_upper_bound_for_test(
-    const RelAlgExecutionUnit& ra_exe_unit,
-    const std::vector<InputTableInfo>& table_infos) {
-  return unique_temp_join_group_cardinality_upper_bound(ra_exe_unit, table_infos);
-}
-
-std::optional<size_t> slab_limited_speculative_groupby_entry_guess_for_test(
-    const RelAlgExecutionUnit& ra_exe_unit,
-    const Executor* executor,
-    const size_t proven_upper_bound) {
-  return slab_limited_speculative_groupby_entry_guess(
-      ra_exe_unit, executor, proven_upper_bound);
-}
-
-std::optional<size_t> projection_batched_fragment_output_upper_bound_for_test(
-    const std::vector<InputTableInfo>& table_infos,
-    const size_t max_rows_per_batch) {
-  return projection_batched_fragment_output_upper_bound(table_infos, max_rows_per_batch);
-}
-
-std::optional<size_t> exact_per_device_projection_output_bound_for_test(
-    const RelAlgExecutionUnit& ra_exe_unit,
-    const std::vector<InputTableInfo>& table_infos) {
-  return exact_per_device_projection_output_bound(ra_exe_unit, table_infos);
-}
-
 ExecutionResult RelAlgExecutor::executeWorkUnit(
     const RelAlgExecutor::WorkUnit& work_unit,
     const std::vector<TargetMetaInfo>& targets_meta,
@@ -6191,7 +6175,8 @@ ExecutionResult RelAlgExecutor::executeWorkUnit(
           ra_exe_unit.scan_limit = std::max(*filter_count_all, size_t(1));
           if (use_exact_projection_output_bound) {
             ra_exe_unit.output_buffer_entry_count_hint =
-                exact_per_device_projection_output_bound(ra_exe_unit, table_infos);
+                fragment_dispatch::exact_per_device_projection_output_bound(ra_exe_unit,
+                                                                            table_infos);
           }
           VLOG(1) << "Set a new scan limit from filtered_count_all: "
                   << ra_exe_unit.scan_limit;
@@ -6253,10 +6238,11 @@ ExecutionResult RelAlgExecutor::executeWorkUnit(
         is_groupby_execution_unit(local_ra_exe_unit)) {
       const auto groupby_entry_floor = kernel_per_fragment_groupby_entry_guess(
           local_ra_exe_unit, table_infos, executor_);
-      if (should_prefer_kernel_per_fragment_groupby(local_ra_exe_unit,
-                                                    table_infos,
-                                                    local_groups_buffer_entry_guess,
-                                                    executor_)) {
+      if (fragment_dispatch::should_prefer_kernel_per_fragment_groupby(
+              local_ra_exe_unit,
+              table_infos,
+              local_groups_buffer_entry_guess,
+              executor_)) {
         local_groups_buffer_entry_guess = groupby_entry_floor;
         local_ra_exe_unit.use_bump_allocator = false;
         local_eo.allow_multifrag = false;
@@ -6369,7 +6355,8 @@ ExecutionResult RelAlgExecutor::executeWorkUnit(
     } else {
       auto non_amplifying_join_guess =
           g_enable_result_reduction_pipeline && co.device_type == ExecutorDeviceType::GPU
-              ? non_amplifying_join_groupby_initial_guess(ra_exe_unit, table_infos)
+              ? fragment_dispatch::non_amplifying_join_groupby_initial_guess(ra_exe_unit,
+                                                                             table_infos)
               : std::nullopt;
       if (non_amplifying_join_guess &&
           *non_amplifying_join_guess >
@@ -6405,12 +6392,14 @@ ExecutionResult RelAlgExecutor::executeWorkUnit(
       size_t ndv_groups_estimation{0};
       std::optional<size_t> unique_temp_group_bound =
           g_enable_result_reduction_pipeline
-              ? unique_temp_join_group_cardinality_upper_bound(ra_exe_unit, table_infos)
+              ? fragment_dispatch::unique_temp_join_group_cardinality_upper_bound(
+                    ra_exe_unit, table_infos)
               : std::nullopt;
       const auto speculative_group_bound =
-          unique_temp_group_bound ? slab_limited_speculative_groupby_entry_guess(
-                                        ra_exe_unit, executor_, *unique_temp_group_bound)
-                                  : std::nullopt;
+          unique_temp_group_bound
+              ? fragment_dispatch::slab_limited_speculative_groupby_entry_guess(
+                    ra_exe_unit, executor_, *unique_temp_group_bound)
+              : std::nullopt;
       const bool use_unique_temp_group_bound =
           unique_temp_group_bound && !speculative_group_bound;
       bool speculative_group_bound_succeeded{false};
