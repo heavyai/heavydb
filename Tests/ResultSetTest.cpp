@@ -37,6 +37,7 @@
 #include "QueryEngine/RuntimeFunctions.h"
 #include "QueryEngine/ThriftSerializers.h"
 #include "QueryRunner/QueryRunner.h"
+#include "Shared/ThriftTypesConvert.h"
 #include "Shared/checked_alloc.h"
 #include "Shared/scope.h"
 #include "Shared/thread_count.h"
@@ -715,6 +716,49 @@ TEST(ColumnarResults, DirectGroupCopyRequiresMatchingAppendedOrientations) {
       EXPECT_EQ(expected(first_columnar == second_columnar), selected(*first));
     }
   }
+}
+
+TEST(StorageMetadata, BoundedLayoutAndRangeLookup) {
+  ColSlotContext slots;
+  slots.addColumn({{1, 1}});
+  slots.addColumn({{8, 8}});
+  EXPECT_EQ(0u, slots.getColOnlyOffInBytes(0));
+  EXPECT_EQ(8u, slots.getColOnlyOffInBytes(1));
+  EXPECT_THROW(slots.getColOnlyOffInBytes(2), std::out_of_range);
+  EXPECT_EQ(32u, slots.getTotalBytesOfColumnarBuffers(3));
+  EXPECT_THROW(slots.getTotalBytesOfColumnarBuffers(std::numeric_limits<size_t>::max()),
+               std::overflow_error);
+
+  QueryMemoryDescriptor desc(QueryDescriptionType::Projection, 0, 0, false, {8});
+  desc.addColSlotInfo({{1, 1}});
+  desc.addColSlotInfo({{8, 8}});
+  desc.setOutputColumnar(true);
+  for (auto device : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    EXPECT_EQ(56u, desc.getBufferSizeBytes(device, 3));
+    // Both data columns and the index fit separately, not their combined footprint.
+    EXPECT_THROW(desc.getBufferSizeBytes(device, std::numeric_limits<size_t>::max() / 16),
+                 std::overflow_error);
+  }
+
+  AggregatedColRange ranges;
+  const PhysicalInput present{1, 2, 3};
+  ranges.setColRange(present, ExpressionRange::makeIntRange(-7, 9, 0, false));
+  auto range = ranges.getOptionalColRange(present);
+  ASSERT_TRUE(range);
+  EXPECT_EQ(-7, range->getIntMin());
+  EXPECT_EQ(9, range->getIntMax());
+  EXPECT_FALSE(ranges.getOptionalColRange({1, 2, 4}));
+  // No physical range is registered for this temporary input.
+  EXPECT_EQ(ExpressionRangeType::Invalid,
+            QR::get()->getExecutor()->getColRange({1, -1, 0}).getType());
+}
+
+TEST(StorageMetadata, SupportedWireTypesAndEncodingsRoundTrip) {
+  for (const SQLTypes type : {kINT, kDATE, kDOUBLE, kPOINT}) {
+    EXPECT_EQ(type, thrift_to_type(type_to_thrift(SQLTypeInfo(type))));
+  }
+  const SQLTypeInfo fixed{kINT, 0, 0, false, kENCODING_FIXED, 16, kNULLT};
+  EXPECT_EQ(kENCODING_FIXED, thrift_to_encoding(encoding_to_thrift(fixed)));
 }
 
 TEST(ColSlotContext, EqualityRequiresMatchingVectorShapes) {

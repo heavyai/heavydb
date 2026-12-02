@@ -174,6 +174,87 @@ TEST_F(SerialKernelCapacityTest, AggregateUsesResourceCapacity) {
   checkSerialCapacity(/*is_agg=*/true);
 }
 
+TEST(ArrayComparison, OrderedQuantifiersPreserveOperandDirection) {
+  constexpr auto cpu = ExecutorDeviceType::CPU;
+  auto* qr = QR::get();
+  run_ddl_statement("DROP TABLE IF EXISTS array_quantifier_direction;");
+  run_ddl_statement(
+      "CREATE TABLE array_quantifier_direction (id INT NOT NULL, a INT[]);");
+  ScopeGuard drop = [] {
+    run_ddl_statement("DROP TABLE array_quantifier_direction;");
+    Executor::nukeCacheOfExecutors();
+  };
+  qr->runSQL(
+      "INSERT INTO array_quantifier_direction VALUES "
+      "(1, ARRAY[2,4]), (2, ARRAY[2,8]), (3, ARRAY[6,9]);",
+      cpu);
+  const auto check = [](const ResultSetPtr& rows) {
+    ASSERT_TRUE(rows);
+    std::vector<std::array<int64_t, 3>> actual;
+    for (auto row = rows->getNextRow(false, false); !row.empty();
+         row = rows->getNextRow(false, false)) {
+      ASSERT_EQ(3u, row.size());
+      actual.push_back({v<int64_t>(row[0]), v<int64_t>(row[1]), v<int64_t>(row[2])});
+    }
+    std::sort(actual.begin(), actual.end());
+    const std::vector<std::array<int64_t, 3>> expected{{1, 1, 1}, {2, 1, 0}, {3, 0, 0}};
+    EXPECT_EQ(expected, actual);
+  };
+  check(qr->runSQL("SELECT id, (5 > ANY a), (5 > ALL a) FROM array_quantifier_direction;",
+                   cpu));
+
+  // SQL places the array on the right. Exercise the equivalent array-left
+  // representation directly in the executor, where the operator must be commuted.
+  const auto exec = qr->getExecutor();
+  const auto cat = qr->getCatalog();
+  const auto td = cat->getMetadataForTable("array_quantifier_direction");
+  ASSERT_TRUE(td);
+  const auto id = cat->getMetadataForColumn(td->tableId, "id");
+  const auto a = cat->getMetadataForColumn(td->tableId, "a");
+  ASSERT_TRUE(id && a);
+  const auto db = cat->getDatabaseId();
+  const auto table = td->tableId;
+  exec->setupCaching({{id->columnId, table, db}, {a->columnId, table, db}},
+                     {{db, table}});
+  const auto cv = [&](const ColumnDescriptor* cd) {
+    return makeExpr<Analyzer::ColumnVar>(
+        cd->columnType, shared::ColumnKey{db, table, cd->columnId}, 0);
+  };
+  const auto row_id = cv(id);
+  const auto arr = cv(a);
+  Datum d{};
+  d.intval = 5;
+  const auto five = makeExpr<Analyzer::Constant>(SQLTypeInfo(kINT, true), false, d);
+  const auto any = makeExpr<Analyzer::BinOper>(kBOOLEAN, kLT, kANY, arr, five);
+  const auto all = makeExpr<Analyzer::BinOper>(kBOOLEAN, kLT, kALL, arr, five);
+  const RelAlgExecutionUnit unit{
+      {InputDescriptor(db, table, 0)},
+      {std::make_shared<InputColDescriptor>(id->columnId, table, db, 0),
+       std::make_shared<InputColDescriptor>(a->columnId, table, db, 0)},
+      {},
+      {},
+      {},
+      {nullptr},
+      {row_id.get(), any.get(), all.get()},
+      nullptr,
+      SortInfo(),
+      0};
+  exec->mockDeviceIdSelectionLogicToOnlyUseSingleDevice();
+  auto co = CompilationOptions::defaults(cpu);
+  co.allow_lazy_fetch = false;
+  ColumnCacheMap columns;
+  size_t guess = 3;
+  check(exec->executeWorkUnit(guess,
+                              /*is_agg=*/false,
+                              get_table_infos(unit, exec.get()),
+                              unit,
+                              co,
+                              ExecutionOptions::defaults(),
+                              nullptr,
+                              /*has_cardinality_estimation=*/false,
+                              columns));
+}
+
 class HighCardinalityStringEnv : public ::testing::Test {
  protected:
   void SetUp() override {
@@ -587,8 +668,9 @@ class CardinalityCacheSource : public ::testing::Test {
 
   static std::vector<InputTableInfo> describe_temp(Executor* exec,
                                                    const RelAlgExecutionUnit& unit,
-                                                   const ResultSetPtr& rows) {
-    const TemporaryTables temps{{-1, rows}};
+                                                   const ResultSetPtr& rows,
+                                                   const int table_id = -1) {
+    const TemporaryTables temps{{table_id, rows}};
     const auto previous = exec->temporary_tables_;
     ScopeGuard restore = [&] { exec->temporary_tables_ = previous; };
     exec->temporary_tables_ = &temps;
@@ -664,6 +746,62 @@ TEST_F(CardinalityCacheSource, TemporaryProjectionWatchdogUsesLogicalSize) {
       EXPECT_EQ(empty ? 0u : 4u, ti.getNumTuples());
     }
   }
+}
+
+TEST_F(CardinalityCacheSource, MissingTemporaryInputReportsNode) {
+  const auto rows =
+      QR::get()->runSQL("SELECT k FROM estimate_source;", ExecutorDeviceType::CPU);
+  const auto exec = QR::get()->getExecutor();
+  const auto col = makeExpr<Analyzer::ColumnVar>(
+      SQLTypeInfo(kINT, true), shared::ColumnKey{0, -2, 0}, 0);
+  const RelAlgExecutionUnit unit{{InputDescriptor(0, -2, 0)},
+                                 {},
+                                 {},
+                                 {},
+                                 {},
+                                 {nullptr},
+                                 {col.get()},
+                                 nullptr,
+                                 SortInfo(),
+                                 0};
+  try {
+    describe_temp(exec.get(), unit, rows, -1);
+    FAIL() << "unexpected metadata for unregistered node 2";
+  } catch (const std::runtime_error& e) {
+    EXPECT_STREQ("Failed to find previous query result for node 2", e.what());
+  }
+  const auto inputs = describe_temp(exec.get(), unit, rows, -2);
+  ASSERT_EQ(1u, inputs.size());
+  EXPECT_EQ(4u, inputs.front().info.getNumTuples());
+}
+
+TEST_F(CardinalityCacheSource, QualifierPreservesMissingColumnRange) {
+  const auto exec = QR::get()->getExecutor();
+  const auto cat = QR::get()->getCatalog();
+  const auto td = cat->getMetadataForTable("estimate_source");
+  ASSERT_TRUE(td);
+  const auto cd = cat->getMetadataForColumn(td->tableId, "k");
+  ASSERT_TRUE(cd);
+  const auto db = cat->getDatabaseId();
+  const auto table = td->tableId;
+  const auto col = makeExpr<Analyzer::ColumnVar>(
+      cd->columnType, shared::ColumnKey{db, table, cd->columnId}, 0);
+  Datum d{};
+  d.intval = 1;
+  const auto one = makeExpr<Analyzer::Constant>(SQLTypeInfo(kINT, true), false, d);
+  const std::list<std::shared_ptr<Analyzer::Expr>> quals{
+      makeExpr<Analyzer::BinOper>(kBOOLEAN, kGT, kONE, col, one)};
+  const auto infos = get_table_infos(
+      std::vector<InputDescriptor>{InputDescriptor(db, table, 0)}, exec.get());
+  exec->setupCaching({{cd->columnId, table, db}}, {{db, table}});
+  const auto known = getExpressionRange(col.get(), infos, exec.get(), quals);
+  ASSERT_EQ(ExpressionRangeType::Integer, known.getType());
+  EXPECT_EQ(2, known.getIntMin());
+  EXPECT_EQ(3, known.getIntMax());
+
+  exec->setColRangeCache(AggregatedColRange{});
+  const auto missing = getExpressionRange(col.get(), infos, exec.get(), quals);
+  EXPECT_EQ(ExpressionRangeType::Invalid, missing.getType());
 }
 
 TEST_F(CardinalityCacheSource, InsertEvictsEstimateForSubquery) {

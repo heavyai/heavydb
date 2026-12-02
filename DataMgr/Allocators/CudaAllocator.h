@@ -71,9 +71,6 @@ class CudaAllocator : public DeviceAllocator {
       const size_t num_bytes,
       const int device_id);
 
-  static void freeGpuAbstractBuffer(Data_Namespace::DataMgr* data_mgr,
-                                    Data_Namespace::AbstractBuffer* ab);
-
   int8_t* alloc(const size_t num_bytes) override;
 
   void free(Data_Namespace::AbstractBuffer* ab) const override;

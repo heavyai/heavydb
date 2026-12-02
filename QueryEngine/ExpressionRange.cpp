@@ -138,7 +138,7 @@ ExpressionRange apply_simple_quals(
     const Analyzer::ColumnVar* col_expr,
     const ExpressionRange& col_range,
     const boost::optional<std::list<std::shared_ptr<Analyzer::Expr>>> simple_quals) {
-  if (!simple_quals) {
+  if (!simple_quals || col_range.getType() == ExpressionRangeType::Invalid) {
     return col_range;
   }
   ExpressionRange qual_range(col_range);
