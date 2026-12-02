@@ -2061,6 +2061,7 @@ std::shared_ptr<CompilationContext> Executor::optimizeAndCodegenGPU(
     const bool no_inline,
     const CudaMgr_Namespace::CudaMgr* cuda_mgr,
     const bool is_gpu_smem_used,
+    std::string grouped_smem_callee_ir,
     const CompilationOptions& co) {
 #ifdef HAVE_CUDA
   auto timer = DEBUG_TIMER(__func__);
@@ -2073,6 +2074,9 @@ std::shared_ptr<CompilationContext> Executor::optimizeAndCodegenGPU(
   }
   for (const auto helper : cgen_state_->helper_functions_) {
     key.push_back(serialize_llvm_object(helper));
+  }
+  if (!grouped_smem_callee_ir.empty()) {
+    key.push_back(std::move(grouped_smem_callee_ir));
   }
   auto cached_code = QueryEngine::getInstance()->gpu_code_accessor->get_value(key);
   if (cached_code) {
@@ -4081,6 +4085,7 @@ Executor::compileWorkUnit(const std::vector<InputTableInfo>& query_infos,
    * into the already compiled query_func (replacing two placeholders, write_back_nop and
    * init_smem_nop). The rest of the code should be as before (row_func, etc.).
    */
+  std::string grouped_smem_callee_ir;
   if (gpu_smem_context.isSharedMemoryUsed()) {
     if (query_mem_desc->getQueryDescriptionType() ==
         QueryDescriptionType::GroupByPerfectHash) {
@@ -4097,6 +4102,7 @@ Executor::compileWorkUnit(const std::vector<InputTableInfo>& query_infos,
       // helper functions are used for caching purposes later
       cgen_state_->helper_functions_.push_back(gpu_smem_code.getReductionFunction());
       cgen_state_->helper_functions_.push_back(gpu_smem_code.getInitFunction());
+      grouped_smem_callee_ir = gpu_smem_code.reductionCalleeCacheKey();
       VLOG(3) << "GPU shared memory optimization IR: \n" << gpu_smem_code.toString();
       LOG(IR) << gpu_smem_code.toString();
     }
@@ -4209,6 +4215,7 @@ Executor::compileWorkUnit(const std::vector<InputTableInfo>& query_infos,
                                       is_group_by || ra_exe_unit.estimator,
                                       cuda_mgr,
                                       gpu_smem_context.isSharedMemoryUsed(),
+                                      std::move(grouped_smem_callee_ir),
                                       co),
           cgen_state_->getLiterals(),
           output_columnar,
