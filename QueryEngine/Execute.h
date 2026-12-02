@@ -1589,6 +1589,7 @@ class Executor {
   std::shared_ptr<CudaAllocator> getCudaAllocatorShared(int device_id) const;
   CUstream getCudaStream(int device_id) const;
   void clearCudaAllocator();
+  size_t getCudaAllocatorCount() const;
 
  private:
   std::vector<int8_t> serializeLiterals(
