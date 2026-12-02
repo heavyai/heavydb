@@ -89,6 +89,7 @@ static_assert(false, "LLVM Version >= 14 is required.");
 #include "QueryEngine/Optimization/AnnotateInternalFunctionsPass.h"
 #include "QueryEngine/OutputBufferInitialization.h"
 #include "QueryEngine/QueryEngine.h"
+#include "QueryEngine/QueryIR.h"
 #include "QueryEngine/QueryTemplateGenerator.h"
 #include "QueryEngine/UsedColumnsVisitor.h"
 #include "Shared/InlineNullValues.h"
@@ -4152,19 +4153,16 @@ Executor::compileWorkUnit(const std::vector<InputTableInfo>& query_infos,
 #endif
 
   auto const device_str = co.device_type == ExecutorDeviceType::CPU ? "CPU:\n" : "GPU:\n";
-  // Normal execution does not consume the textual IR. Avoid serializing the module a
-  // second time in addition to the code-cache key below unless EXPLAIN or verbose
-  // diagnostics need it.
-  std::string llvm_ir;
-  if (eo.just_explain || VLOGGING(3)) {
-    llvm_ir =
-        serialize_llvm_object(multifrag_query_func) + serialize_llvm_object(query_func) +
-        serialize_llvm_object(cgen_state_->row_func_) +
-        (cgen_state_->filter_func_ ? serialize_llvm_object(cgen_state_->filter_func_)
-                                   : "");
-    VLOG(3) << "Unoptimized IR for the " << device_str << "\n"
-            << llvm_ir << "\nEnd of IR";
-  }
+  const auto capture_ir = [&](const bool requested) {
+    return capture_query_ir(co.device_type,
+                            requested,
+                            multifrag_query_func,
+                            query_func,
+                            cgen_state_->row_func_,
+                            cgen_state_->filter_func_);
+  };
+  auto llvm_ir = capture_ir(eo.just_explain || VLOGGING(3));
+  VLOG(3) << "Unoptimized IR for the " << device_str << "\n" << llvm_ir << "\nEnd of IR";
   if (eo.just_explain && co.explain_type == ExecutorExplainType::Optimized) {
 #ifdef WITH_JIT_DEBUG
     throw std::runtime_error(
@@ -4180,11 +4178,7 @@ Executor::compileWorkUnit(const std::vector<InputTableInfo>& query_infos,
                 gpu_smem_context.isSharedMemoryUsed(),
                 co);
 #endif  // WITH_JIT_DEBUG
-    llvm_ir =
-        serialize_llvm_object(multifrag_query_func) + serialize_llvm_object(query_func) +
-        serialize_llvm_object(cgen_state_->row_func_) +
-        (cgen_state_->filter_func_ ? serialize_llvm_object(cgen_state_->filter_func_)
-                                   : "");
+    llvm_ir = capture_ir(true);
 #ifndef NDEBUG
     llvm_ir += serialize_llvm_metadata_footnotes(query_func, cgen_state_.get());
 #endif
