@@ -722,8 +722,9 @@ QueryMemoryInitializer::QueryMemoryInitializer(
     result_sets_.resize(old_size + std::max(size_t(1), step));
     result_sets_[old_size] = std::make_unique<ResultSet>(
         target_exprs_to_infos(target_exprs, query_mem_desc),
-        executor->getColLazyFetchInfo(
-            target_exprs, may_use_storage_local_lazy_fetch_rowid(ra_exe_unit)),
+        executor->getColLazyFetchInfo(target_exprs,
+                                      may_use_storage_local_lazy_fetch_rowid(ra_exe_unit),
+                                      &query_mem_desc),
         col_buffers,
         col_buffer_layouts,
         column_frag_offsets,

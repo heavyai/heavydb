@@ -9,6 +9,8 @@
 #include "Execute.h"
 #include "WindowContext.h"
 
+extern bool g_enable_result_reduction_pipeline;
+
 // Code generation routines and helpers for working with column expressions.
 
 namespace {
@@ -452,6 +454,11 @@ llvm::Value* CodeGenerator::codegenLazyFetchRowId(const Analyzer::ColumnVar* col
   CHECK_LT(static_cast<size_t>(rte_idx), cgen_state_->frag_offsets_.size());
 
   const auto offset_lv = cgen_state_->frag_offsets_[rte_idx];
+  if (!g_enable_result_reduction_pipeline) {
+    return rte_idx > 0 && offset_lv
+               ? cgen_state_->ir_builder_.CreateAdd(pos_arg, offset_lv)
+               : pos_arg;
+  }
   if (offset_lv) {
     return cgen_state_->ir_builder_.CreateAdd(pos_arg, offset_lv);
   }

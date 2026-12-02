@@ -2528,8 +2528,8 @@ void ResultSet::translateDictEncodedColumns(std::vector<TargetInfo> const& targe
             std::find(materialized_lazy_targets.begin(),
                       materialized_lazy_targets.end(),
                       target_idx) != materialized_lazy_targets.end();
-        lazy_fetch_info.push_back(
-            materialized ? ColumnLazyFetchInfo{false, -1, info.type, false} : info);
+        lazy_fetch_info.push_back(materialized ? ColumnLazyFetchInfo{false, -1, info.type}
+                                               : info);
       }
       lazy_fetch_info_ = std::move(lazy_fetch_info);
     }

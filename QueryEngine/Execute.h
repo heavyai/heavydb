@@ -698,7 +698,8 @@ class Executor {
   bool hasLazyFetchColumns(const std::vector<Analyzer::Expr*>& target_exprs) const;
   std::vector<ColumnLazyFetchInfo> getColLazyFetchInfo(
       const std::vector<Analyzer::Expr*>& target_exprs,
-      bool may_use_storage_local_rowid) const;
+      bool may_use_storage_local_rowid,
+      const QueryMemoryDescriptor* output_layout = nullptr) const;
 
   void unregisterActiveModule(int device_id) const;
   void interrupt(const QuerySessionId& query_session = "",

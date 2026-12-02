@@ -1092,7 +1092,8 @@ bool Executor::hasLazyFetchColumns(
 
 std::vector<ColumnLazyFetchInfo> Executor::getColLazyFetchInfo(
     const std::vector<Analyzer::Expr*>& target_exprs,
-    const bool may_use_storage_local_rowid) const {
+    const bool may_use_storage_local_rowid,
+    const QueryMemoryDescriptor* output_layout) const {
   CHECK(plan_state_);
   std::vector<ColumnLazyFetchInfo> col_lazy_fetch_info;
   const auto uses_storage_local_lazy_fetch_rowid =
@@ -1114,10 +1115,26 @@ std::vector<ColumnLazyFetchInfo> Executor::getColLazyFetchInfo(
         return Catalog_Namespace::get_metadata_for_table(
                    {column_key.db_id, column_key.table_id}) != nullptr;
       };
+  const auto row_id_for = [&](const shared::ColumnKey& key, const SQLTypeInfo& ti) {
+    if (!g_enable_result_reduction_pipeline) {
+      return LazyRowId::Fragment;
+    }
+    const auto target_idx = col_lazy_fetch_info.size();
+    // At fetch planning time conservatively reserve fragment sources for potential
+    // key-backed targets. At result creation the physical mapping is known.
+    if (uses_storage_local_lazy_fetch_rowid(key, ti) &&
+        (!output_layout ||
+         (output_layout->getQueryDescriptionType() == QueryDescriptionType::Projection &&
+          target_idx < output_layout->targetGroupbyIndicesSize() &&
+          output_layout->getTargetGroupbyIndex(target_idx) == 0))) {
+      return LazyRowId::StorageLocal;
+    }
+    return LazyRowId::Global;
+  };
   for (const auto target_expr : target_exprs) {
     if (!plan_state_->isLazyFetchColumn(target_expr)) {
       col_lazy_fetch_info.emplace_back(
-          ColumnLazyFetchInfo{false, -1, SQLTypeInfo(kNULLT, false), false});
+          ColumnLazyFetchInfo{false, -1, SQLTypeInfo(kNULLT, false)});
     } else {
       const auto col_var = dynamic_cast<const Analyzer::ColumnVar*>(target_expr);
       CHECK(col_var);
@@ -1135,18 +1152,13 @@ std::vector<ColumnLazyFetchInfo> Executor::getColLazyFetchInfo(
           CHECK(!cd0->isVirtualCol);
           const auto col0_var = makeExpr<Analyzer::ColumnVar>(col0_ti, col_key, rte_idx);
           const auto local_col0_id = plan_state_->getLocalColumnId(col0_var.get(), false);
-          col_lazy_fetch_info.emplace_back(
-              ColumnLazyFetchInfo{true,
-                                  local_col0_id,
-                                  col0_ti,
-                                  uses_storage_local_lazy_fetch_rowid(col_key, col0_ti)});
+          col_lazy_fetch_info.emplace_back(ColumnLazyFetchInfo{
+              true, local_col0_id, col0_ti, row_id_for(col_key, col0_ti)});
         }
       } else {
         auto local_col_id = plan_state_->getLocalColumnId(col_var, false);
-        const auto use_storage_local_rowid =
-            uses_storage_local_lazy_fetch_rowid(col_var->getColumnKey(), col_ti);
-        col_lazy_fetch_info.emplace_back(
-            ColumnLazyFetchInfo{true, local_col_id, col_ti, use_storage_local_rowid});
+        col_lazy_fetch_info.emplace_back(ColumnLazyFetchInfo{
+            true, local_col_id, col_ti, row_id_for(col_var->getColumnKey(), col_ti)});
       }
     }
   }
@@ -1154,7 +1166,8 @@ std::vector<ColumnLazyFetchInfo> Executor::getColLazyFetchInfo(
 }
 
 bool may_use_storage_local_lazy_fetch_rowid(const RelAlgExecutionUnit& ra_exe_unit) {
-  return ra_exe_unit.input_descs.size() == size_t(1) &&
+  return g_enable_result_reduction_pipeline &&
+         ra_exe_unit.input_descs.size() == size_t(1) &&
          (ra_exe_unit.input_descs.front().getSourceType() == InputSourceType::TABLE ||
           ra_exe_unit.input_descs.front().getSourceType() == InputSourceType::RESULT) &&
          ra_exe_unit.sort_info.order_entries.empty() &&
@@ -7785,7 +7798,7 @@ FetchResult Executor::fetchChunks(
   const bool allow_result_payload_peer_access =
       can_direct_peer_read_temporary_payloads(ra_exe_unit, memory_level);
   std::unordered_set<size_t> output_lazy_fetch_local_col_ids;
-  std::unordered_map<size_t, bool> output_lazy_fetch_uses_storage_local_rowid;
+  std::unordered_map<size_t, bool> output_lazy_fetch_requires_fragment;
   if (memory_level == Data_Namespace::GPU_LEVEL && plan_state_->allow_lazy_fetch_) {
     const auto lazy_fetch_info = getColLazyFetchInfo(
         ra_exe_unit.target_exprs, may_use_storage_local_lazy_fetch_rowid(ra_exe_unit));
@@ -7804,9 +7817,9 @@ FetchResult Executor::fetchChunks(
               static_cast<size_t>(info.local_col_id + physical_column_idx);
           CHECK_LT(local_col_id, plan_state_->global_to_local_col_ids_.size());
           output_lazy_fetch_local_col_ids.insert(local_col_id);
-          output_lazy_fetch_uses_storage_local_rowid[local_col_id] =
-              output_lazy_fetch_uses_storage_local_rowid[local_col_id] ||
-              info.use_storage_local_rowid;
+          output_lazy_fetch_requires_fragment[local_col_id] =
+              output_lazy_fetch_requires_fragment[local_col_id] ||
+              info.row_id != LazyRowId::Global;
         }
       }
     }
@@ -7996,8 +8009,7 @@ FetchResult Executor::fetchChunks(
               !cd->columnType.is_array() && !cd->columnType.is_geometry() &&
               !cd->columnType.usesFlatBuffer() && cd->columnType.get_size() > 0 &&
               (!fetches_all_table_fragments ||
-               !output_lazy_fetch_uses_storage_local_rowid.at(
-                   static_cast<size_t>(it->second)));
+               !output_lazy_fetch_requires_fragment.at(static_cast<size_t>(it->second)));
           if (can_defer_lazy_fetch) {
             frag_col_buffers[it->second] = nullptr;
             if (fetches_all_table_fragments) {
@@ -9127,7 +9139,8 @@ void Executor::preloadFragOffsets(const std::vector<InputDescriptor>& input_desc
   auto frag_off_ptr = get_arg_by_name(cgen_state_->row_func_, "frag_row_off");
   for (size_t i = 0; i < ld_count; ++i) {
     CHECK_LT(i, query_infos.size());
-    if (i > 0) {
+    if (i > 0 || (!g_enable_result_reduction_pipeline &&
+                  query_infos[i].info.fragments.size() <= 1)) {
       cgen_state_->frag_offsets_.push_back(nullptr);
     } else {
       cgen_state_->frag_offsets_.push_back(cgen_state_->ir_builder_.CreateLoad(
