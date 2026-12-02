@@ -1940,24 +1940,25 @@ TargetValue ResultSet::makeVarlenTargetValue(const int8_t* ptr1,
       const auto cuda_mgr = cuda_allocator->getDataMgr()->getCudaMgr();
       CHECK(cuda_mgr);
       const auto device_ptr = static_cast<CUdeviceptr>(varlen_ptr);
-      bool varlen_ptr_is_on_device = cuda_mgr->isDeviceMemoryPointer(device_ptr, length);
-      auto varlen_device_id = cuda_allocator->getDeviceId();
-      if (varlen_ptr_is_on_device) {
-        varlen_device_id = cuda_mgr->getDeviceNumFromDevicePtr(device_ptr, length);
-      }
-      if (!varlen_ptr_is_on_device) {
+      std::optional<int> device;
+      const auto extent = cuda_mgr->findAllocationExtent(device_ptr);
+      if (extent && extent->remaining_bytes) {
+        device = extent->checkedDevice(length);
+      } else {
         CUmemorytype memory_type;
         const auto pointer_attribute_status = cuPointerGetAttribute(
             &memory_type, CU_POINTER_ATTRIBUTE_MEMORY_TYPE, device_ptr);
-        varlen_ptr_is_on_device = pointer_attribute_status == CUDA_SUCCESS &&
-                                  memory_type == CU_MEMORYTYPE_DEVICE;
+        if (pointer_attribute_status == CUDA_SUCCESS &&
+            memory_type == CU_MEMORYTYPE_DEVICE) {
+          device = cuda_allocator->getDeviceId();
+        }
       }
-      if (varlen_ptr_is_on_device) {
+      if (device) {
         cpu_buffer.resize(length);
         cuda_mgr->copyDeviceToHost(&cpu_buffer[0],
                                    reinterpret_cast<int8_t*>(varlen_ptr),
                                    length,
-                                   varlen_device_id,
+                                   *device,
                                    kSkipMemoryActivityLog);
         varlen_ptr = reinterpret_cast<int64_t>(&cpu_buffer[0]);
       }
