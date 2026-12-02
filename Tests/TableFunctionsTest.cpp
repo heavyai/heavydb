@@ -23,6 +23,7 @@ using QR = QueryRunner::QueryRunner;
 extern bool g_enable_table_functions;
 extern bool g_enable_dev_table_functions;
 extern bool g_enable_result_reduction_pipeline;
+extern bool g_enable_deferred_lazy_fetch;
 extern bool g_use_query_resultset_cache;
 extern bool g_allow_cpu_retry;
 extern bool g_allow_query_step_cpu_retry;
@@ -612,7 +613,9 @@ class TableFunctions : public ::testing::Test {
   }
 };
 
-TEST_F(TableFunctions, CursorIncludesLastUnevenFragment) {
+namespace {
+template <typename F>
+void check_fragment_fetch_modes(F check) {
   ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline,
                         reuse = g_use_query_resultset_cache,
                         retry = g_allow_cpu_retry,
@@ -628,21 +631,54 @@ TEST_F(TableFunctions, CursorIncludesLastUnevenFragment) {
     for (bool pipeline : {false, true}) {
       SCOPED_TRACE(::testing::Message() << dt << ", pipeline=" << pipeline);
       g_enable_result_reduction_pipeline = pipeline;
-      const auto rows = run_multiple_agg(
-          "SELECT out0 FROM TABLE(row_copier(CURSOR(SELECT d FROM tf_test), 1));", dt);
-      ASSERT_EQ(5u, rows->rowCount());
-      std::vector<double> values;
-      for (size_t i = 0; i < rows->rowCount(); ++i) {
-        const auto row = rows->getNextRow(false, false);
-        ASSERT_EQ(1u, row.size());
-        values.push_back(TestHelpers::v<double>(row.front()));
-      }
-      std::sort(values.begin(), values.end());
-      for (size_t i = 0; i < values.size(); ++i) {
-        EXPECT_NEAR(1.1 * i, values[i], 1e-10);
-      }
+      check(dt, pipeline);
     }
   }
+}
+}  // namespace
+
+TEST_F(TableFunctions, CursorIncludesLastUnevenFragment) {
+  check_fragment_fetch_modes([](ExecutorDeviceType dt, bool) {
+    const auto rows = run_multiple_agg(
+        "SELECT out0 FROM TABLE(row_copier(CURSOR(SELECT d FROM tf_test), 1));", dt);
+    ASSERT_EQ(5u, rows->rowCount());
+    std::vector<double> values;
+    for (size_t i = 0; i < rows->rowCount(); ++i) {
+      const auto row = rows->getNextRow(false, false);
+      ASSERT_EQ(1u, row.size());
+      values.push_back(TestHelpers::v<double>(row.front()));
+    }
+    std::sort(values.begin(), values.end());
+    for (size_t i = 0; i < values.size(); ++i) {
+      EXPECT_NEAR(1.1 * i, values[i], 1e-10);
+    }
+  });
+}
+
+TEST_F(TableFunctions, SharedRangeTableLazyOutputs) {
+  check_fragment_fetch_modes([](ExecutorDeviceType dt, bool pipeline) {
+    const auto rows =
+        run_multiple_agg("SELECT a.d,b.d FROM tf_test a JOIN tf_test b ON a.x=b.x2;", dt);
+    ASSERT_EQ(dt, rows->getDeviceType());
+    ASSERT_EQ(4u, rows->rowCount());
+    const auto& lazy = rows->getLazyFetchInfo();
+    if (dt == ExecutorDeviceType::GPU && pipeline) {
+      ASSERT_EQ(2u, lazy.size());
+      EXPECT_TRUE(lazy[0].is_lazily_fetched);
+      EXPECT_TRUE(lazy[1].is_lazily_fetched);
+      EXPECT_NE(lazy[0].local_col_id, lazy[1].local_col_id);
+    }
+    std::vector<std::pair<int, int>> pairs;
+    for (size_t i = 0; i < rows->rowCount(); ++i) {
+      const auto row = rows->getNextRow(false, false);
+      ASSERT_EQ(2u, row.size());
+      pairs.emplace_back(std::lround(10 * TestHelpers::v<double>(row[0])),
+                         std::lround(10 * TestHelpers::v<double>(row[1])));
+    }
+    std::sort(pairs.begin(), pairs.end());
+    EXPECT_EQ((std::vector<std::pair<int, int>>{{11, 44}, {22, 33}, {33, 22}, {44, 11}}),
+              pairs);
+  });
 }
 
 TEST_F(TableFunctions, BasicProjection) {
@@ -1080,6 +1116,68 @@ TEST_F(TableFunctions, BasicProjection) {
                                     "FROM tf_test), -2));",
                                     dt),
                    std::runtime_error);
+    }
+  }
+}
+
+TEST_F(TableFunctions, SharedAliasFetchByFragment) {
+  if (skip_tests(ExecutorDeviceType::GPU)) {
+    GTEST_SKIP() << "Requires a GPU";
+  }
+  ScopeGuard restore = [retry = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry,
+                        deferred = g_enable_deferred_lazy_fetch,
+                        pipeline = g_enable_result_reduction_pipeline,
+                        reuse = g_use_query_resultset_cache] {
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step;
+    g_enable_deferred_lazy_fetch = deferred;
+    g_enable_result_reduction_pipeline = pipeline;
+    g_use_query_resultset_cache = reuse;
+  };
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = g_use_query_resultset_cache = false;
+  g_enable_result_reduction_pipeline = true;
+  const auto co = CompilationOptions::defaults(ExecutorDeviceType::GPU);
+  auto eo = QR::defaultExecutionOptionsForRunSQL();
+  eo.table_reordering = eo.allow_multifrag = eo.output_columnar_hint = false;
+  using Pairs = std::vector<std::pair<int, int>>;
+  const std::vector<Pairs> expected{{{11, 44}}, {{22, 33}, {33, 22}}, {{44, 11}}};
+  for (const std::string mode : {"eager", "lazy", "deferred"}) {
+    // ABS requires both values at execution; all fixture payloads are nonnegative.
+    const auto sql =
+        mode == "eager"
+            ? "SELECT ABS(a.d),ABS(b.d) FROM tf_test a JOIN tf_test b ON a.x=b.x2;"
+            : "SELECT a.d,b.d FROM tf_test a JOIN tf_test b ON a.x=b.x2;";
+    g_enable_deferred_lazy_fetch = mode == "deferred";
+    for (size_t frag = 0; frag < expected.size(); ++frag) {
+      SCOPED_TRACE(mode + " fragment " + std::to_string(frag));
+      eo.outer_fragment_indices = {frag};
+      VLOG(1) << "SharedAliasFetchByFragment begin mode=" << mode << " fragment=" << frag;
+      const auto rows = QR::get()->runSQL(sql, co, eo);
+      ASSERT_EQ(ExecutorDeviceType::GPU, rows->getDeviceType());
+      const auto& lazy = rows->getLazyFetchInfo();
+      if (mode != "eager") {
+        ASSERT_EQ(2u, lazy.size());
+        EXPECT_TRUE(lazy[0].is_lazily_fetched);
+        EXPECT_TRUE(lazy[1].is_lazily_fetched);
+        EXPECT_NE(lazy[0].local_col_id, lazy[1].local_col_id);
+      } else {
+        EXPECT_TRUE(std::none_of(lazy.begin(), lazy.end(), [](const auto& target) {
+          return target.is_lazily_fetched;
+        }));
+      }
+      EXPECT_EQ(g_enable_deferred_lazy_fetch, rows->hasDeferredLazyFetchChunks());
+      Pairs pairs;
+      for (auto row = rows->getNextRow(false, false); !row.empty();
+           row = rows->getNextRow(false, false)) {
+        ASSERT_EQ(2u, row.size());
+        pairs.emplace_back(std::lround(10 * TestHelpers::v<double>(row[0])),
+                           std::lround(10 * TestHelpers::v<double>(row[1])));
+      }
+      std::sort(pairs.begin(), pairs.end());
+      EXPECT_EQ(expected[frag], pairs);
+      VLOG(1) << "SharedAliasFetchByFragment end mode=" << mode << " fragment=" << frag
+              << " result_device=" << rows->getDeviceId() << " rows=" << pairs.size();
     }
   }
 }
