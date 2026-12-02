@@ -71,6 +71,7 @@ using namespace TestHelpers;
 
 extern bool g_enable_smem_group_by;
 extern bool g_enable_smem_keyed_group_by;
+extern bool g_enable_data_mgr_global_lock;
 extern size_t g_compression_limit_bytes;
 extern bool g_allow_cpu_retry;
 extern bool g_allow_query_step_cpu_retry;
@@ -18714,6 +18715,172 @@ TEST_F(Select, ExperimentalGpuInputFetchModesPreserveAggregateResults) {
       "WHERE lhs.filter_col BETWEEN -3 AND 6;";
   c(segmented_join_query, segmented_join_query, dt);
 }
+
+TEST_F(Select, NativeStorageRewriteRetainsValuesAndPublishedEpoch) {
+  SKIP_WITH_TEMP_TABLES();
+  const auto saved_enabled = File_Namespace::g_enable_native_storage_compression;
+  const auto saved_cache = g_use_query_resultset_cache;
+  ScopeGuard restore = [&] {
+    File_Namespace::g_enable_native_storage_compression = saved_enabled;
+    g_use_query_resultset_cache = saved_cache;
+  };
+  File_Namespace::g_enable_native_storage_compression = false;
+  g_use_query_resultset_cache = false;
+  const std::string table{"rewrite_epoch_native"};
+  run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
+  run_ddl_statement("CREATE TABLE " + table + " (v BIGINT) WITH (FRAGMENT_SIZE=64);");
+  ScopeGuard drop = [&] { run_ddl_statement("DROP TABLE " + table + ";"); };
+  const std::vector<std::string> pairs(64, "(7),(11)");
+  run_multiple_agg("INSERT INTO " + table + " VALUES " + boost::join(pairs, ",") + ";",
+                   ExecutorDeviceType::CPU);
+  auto& cat = QR::get()->getSession()->getCatalog();
+  const auto db_id = cat.getDatabaseId();
+  const auto td = cat.getMetadataForTable(table);
+  ASSERT_NE(nullptr, td);
+  const auto id = td->tableId;
+  const auto col = cat.getMetadataForColumn(id, "v");
+  ASSERT_NE(nullptr, col);
+  const auto check = [&](const bool compressed) {
+    for (int fragment = 0; fragment < 2; ++fragment) {
+      const auto buffer = dynamic_cast<File_Namespace::FileBuffer*>(
+          cat.getDataMgr().getPersistentStorageMgr()->getBufferIfNativeStorage(
+              {db_id, id, col->columnId, fragment}, 0));
+      ASSERT_NE(nullptr, buffer);
+      EXPECT_EQ(compressed, buffer->isSnappyStorageCompressed());
+      EXPECT_EQ(compressed, buffer->isStorageCompressed());
+    }
+    assertInt64RowsEqual(run_multiple_agg("SELECT COUNT(*), SUM(v) FROM " + table + ";",
+                                          ExecutorDeviceType::CPU),
+                         {{128, 1152}});
+  };
+  ASSERT_NO_FATAL_FAILURE(check(false));
+  const auto baseline = cat.getTableEpoch(db_id, id);
+  cat.removeFragmenterForTable(id);
+  ASSERT_FALSE(td->fragmenter);
+  const ChunkKey key{db_id, id, col->columnId, 0};
+  auto& data_mgr = cat.getDataMgr();
+  const auto cpu_level = Data_Namespace::MemoryLevel::CPU_LEVEL;
+  auto* decoded = data_mgr.getChunkBuffer(key, cpu_level);
+  ASSERT_NE(nullptr, decoded);
+  decoded->unPin();
+  File_Namespace::g_enable_native_storage_compression = true;
+  run_ddl_statement("OPTIMIZE TABLE " + table + " WITH (STORAGE_COMPRESSION='SNAPPY');");
+  EXPECT_FALSE(td->fragmenter);
+  EXPECT_TRUE(data_mgr.isBufferOnDevice(key, cpu_level, 0));
+  const auto snappy_epoch = cat.getTableEpoch(db_id, id);
+  ASSERT_EQ(baseline + 1, snappy_epoch);
+  ASSERT_NO_FATAL_FAILURE(check(true));
+  {
+    const auto saved_limit = data_mgr.getMaxNumRows();
+    const auto saved_lock = g_enable_data_mgr_global_lock;
+    ScopeGuard restore_limits = [&] {
+      g_enable_data_mgr_global_lock = saved_lock;
+      if (!saved_limit) {
+        data_mgr.setMaxNumRows(std::nullopt);
+      }
+    };
+    if (!saved_limit) {
+      data_mgr.setMaxNumRows(std::numeric_limits<int64_t>::max());
+    }
+    g_enable_data_mgr_global_lock = true;
+    run_ddl_statement("OPTIMIZE TABLE " + table + " WITH (STORAGE_COMPRESSION='NONE');");
+  }
+  ASSERT_EQ(snappy_epoch + 1, cat.getTableEpoch(db_id, id));
+  ASSERT_NO_FATAL_FAILURE(check(false));
+  // Reopen a retained, successfully published version (no fault injection).
+  cat.setTableEpochs(db_id, {{id, snappy_epoch}});
+  EXPECT_EQ(snappy_epoch, cat.getTableEpoch(db_id, id));
+  ASSERT_NO_FATAL_FAILURE(check(true));
+}
+
+TEST_F(Select, NativeStorageRewriteRejectsUnsupportedTablesBeforeMutation) {
+  SKIP_WITH_TEMP_TABLES();
+  const std::string sharded{"rewrite_rejected_shards"};
+  const std::string temp{"rewrite_rejected_temp"};
+  const auto drop_tables = [&] {
+    run_ddl_statement("DROP TABLE IF EXISTS " + temp + ";");
+    run_ddl_statement("DROP TABLE IF EXISTS " + sharded + ";");
+  };
+  drop_tables();
+  ScopeGuard drop = drop_tables;
+  run_ddl_statement("CREATE TABLE " + sharded +
+                    " (k INT NOT NULL, SHARD KEY(k)) WITH (SHARD_COUNT=2);");
+  run_ddl_statement("CREATE TEMPORARY TABLE " + temp + " (k INT);");
+  run_multiple_agg("INSERT INTO " + sharded + " VALUES (1),(2),(3),(4);",
+                   ExecutorDeviceType::CPU);
+  run_multiple_agg("INSERT INTO " + temp + " VALUES (17);", ExecutorDeviceType::CPU);
+  auto& cat = QR::get()->getSession()->getCatalog();
+  const auto td = cat.getMetadataForTable(sharded);
+  ASSERT_NE(nullptr, td);
+  const auto epochs = [&] {
+    std::map<int32_t, int32_t> result;
+    for (const auto& item : cat.getTableEpochs(cat.getDatabaseId(), td->tableId)) {
+      result.emplace(item.table_id, item.table_epoch);
+    }
+    return result;
+  };
+  const auto before = epochs();
+  ASSERT_EQ(2u, before.size());
+  const auto reject = [&](const std::string& sql, const std::string& reason) {
+    try {
+      run_ddl_statement(sql);
+      FAIL() << sql;
+    } catch (const std::runtime_error& e) {
+      EXPECT_NE(std::string::npos, std::string(e.what()).find(reason)) << e.what();
+    }
+  };
+  for (const auto& name : {sharded, temp}) {
+    reject("OPTIMIZE TABLE " + name + " WITH (STORAGE_COMPRESSION='NONE');",
+           "unsharded persistent native table");
+  }
+  reject(
+      "OPTIMIZE TABLE " + sharded + " WITH (VACUUM='TRUE', STORAGE_COMPRESSION='NONE');",
+      "separate OPTIMIZE TABLE commands");
+  EXPECT_EQ(before, epochs());
+  ASSERT_NO_FATAL_FAILURE(
+      assertInt64RowsEqual(run_multiple_agg("SELECT k FROM " + sharded + " ORDER BY k;",
+                                            ExecutorDeviceType::CPU),
+                           {{1}, {2}, {3}, {4}}));
+  EXPECT_EQ(
+      17,
+      v<int64_t>(run_simple_agg("SELECT k FROM " + temp + ";", ExecutorDeviceType::CPU)));
+}
+
+#ifdef HAVE_NVCOMP_GDEFLATE
+TEST_F(Select, NativeGdeflateRewriteChecksRetentionOnEmptyTable) {
+  SKIP_WITH_TEMP_TABLES();
+  const std::string table{"rewrite_empty_retained"};
+  run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
+  run_ddl_statement("CREATE TABLE " + table + " (v INT) WITH (MAX_ROLLBACK_EPOCHS=1);");
+  ScopeGuard drop = [&] { run_ddl_statement("DROP TABLE " + table + ";"); };
+  using namespace File_Namespace;
+  ScopeGuard restore = [enabled = g_enable_native_storage_compression,
+                        sidecar = g_enable_file_buffer_metadata_sidecar_only,
+                        codec = g_native_storage_compression_codec] {
+    g_enable_native_storage_compression = enabled;
+    g_enable_file_buffer_metadata_sidecar_only = sidecar;
+    g_native_storage_compression_codec = codec;
+  };
+  g_enable_native_storage_compression = g_enable_file_buffer_metadata_sidecar_only = true;
+  g_native_storage_compression_codec = "gdeflate";
+  auto& cat = QR::get()->getSession()->getCatalog();
+  const auto td = cat.getMetadataForTable(table, false);
+  ASSERT_NE(nullptr, td);
+  const auto epoch = [&] { return cat.getTableEpoch(cat.getDatabaseId(), td->tableId); };
+  const auto original_epoch = epoch();
+  for (const std::string mode : {"GDEFLATE", "CURRENT", "TRUE"}) {
+    try {
+      run_ddl_statement("OPTIMIZE TABLE " + table + " WITH (STORAGE_COMPRESSION='" +
+                        mode + "');");
+      FAIL() << mode;
+    } catch (const std::runtime_error& e) {
+      EXPECT_NE(std::string::npos, std::string(e.what()).find("zero rollback epochs"))
+          << e.what();
+    }
+    EXPECT_EQ(original_epoch, epoch());
+  }
+}
+#endif
 
 #ifdef HAVE_CUDA
 TEST_F(Select, CompressedNativeGpuInputReleasesDecodeWorkspace) {
