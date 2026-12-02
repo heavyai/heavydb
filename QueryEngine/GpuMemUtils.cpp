@@ -312,7 +312,6 @@ std::optional<size_t> reduce_and_compact_baseline_group_by_buffers_from_gpu(
                                              slots_device,
                                              slots->size(),
                                              reinterpret_cast<int*>(reduction_scratch),
-                                             device_id,
                                              cuda_stream);
   if (!reduction_success) {
     return std::nullopt;
@@ -324,7 +323,6 @@ std::optional<size_t> reduce_and_compact_baseline_group_by_buffers_from_gpu(
                                                    row_size,
                                                    key_width,
                                                    reduction_scratch,
-                                                   device_id,
                                                    cuda_stream);
   if (compacted_row_count == 0) {
     return compacted_row_count;
@@ -348,7 +346,6 @@ std::optional<size_t> reduce_and_compact_baseline_group_by_buffers_from_gpu(
                                        destination_entry_count,
                                        row_size,
                                        key_width,
-                                       device_id,
                                        cuda_stream);
   uint64_t verified_row_count{0};
   device_allocator.copyFromDevice(&verified_row_count,
@@ -664,14 +661,12 @@ std::optional<size_t> compact_and_copy_baseline_group_by_buffer_from_gpu(
                                                         preserved_keys_ptr,
                                                         sorted_preserved_keys.size(),
                                                         row_count_device,
-                                                        device_id,
                                                         cuda_stream)
           : count_non_empty_baseline_hash_rows_on_device(group_by_dev_buffers_mem,
                                                          entry_count,
                                                          row_size,
                                                          key_width,
                                                          row_count_device,
-                                                         device_id,
                                                          cuda_stream);
   if (compacted_row_count == 0) {
     if (has_entry_filter && entry_filter_applied) {
@@ -713,7 +708,6 @@ std::optional<size_t> compact_and_copy_baseline_group_by_buffer_from_gpu(
                                                   device_entry_filter.size(),
                                                   preserved_keys_ptr,
                                                   sorted_preserved_keys.size(),
-                                                  device_id,
                                                   cuda_stream);
   } else {
     compact_baseline_hash_rows_on_device(group_by_dev_buffers_mem,
@@ -722,7 +716,6 @@ std::optional<size_t> compact_and_copy_baseline_group_by_buffer_from_gpu(
                                          entry_count,
                                          row_size,
                                          key_width,
-                                         device_id,
                                          cuda_stream);
   }
   uint64_t verified_row_count{0};

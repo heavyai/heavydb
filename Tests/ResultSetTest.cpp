@@ -14,6 +14,9 @@
 #include "DataMgr/Allocators/CudaAllocator.h"
 #include "DataMgr/BufferMgr/BufferMgr.h"
 #include "QueryEngine/ColumnarResults.h"
+#ifdef HAVE_CUDA
+#include "QueryEngine/DeviceColumnarFragmentStats.h"
+#endif
 #include "QueryEngine/Descriptors/RowSetMemoryOwner.h"
 #include "QueryEngine/Execute.h"
 #include "QueryEngine/ExpressionRange.h"
@@ -769,6 +772,69 @@ TEST(LazyFetch, GlobalRowIdsDoNotAliasAppendedStorageLocalRows) {
 }
 
 #ifdef HAVE_CUDA
+TEST(DeviceColumnarFragments, MetadataUsesOwningContextAndRestoresCaller) {
+  auto& data_mgr = Catalog_Namespace::SysCatalog::instance().getDataMgr();
+  const auto mgr = data_mgr.getCudaMgr();
+  if (!mgr || mgr->getDeviceCount() < 2) {
+    GTEST_SKIP() << "Requires two GPUs";
+  }
+  CUcontext original{};
+  ASSERT_EQ(CUDA_SUCCESS, cuCtxGetCurrent(&original));
+  ScopeGuard restore = [original] { cuCtxSetCurrent(original); };
+  for (int device : {0, 1}) {
+    mgr->setContext(device);
+    const auto stream = mgr->getDeviceTransferStream(device);
+    auto owner = std::make_shared<CudaAllocator>(&data_mgr, device, stream);
+    const SQLTypeInfo int_type(kINT, false);
+    const SQLTypeInfo fp_type(kDOUBLE, false);
+    const std::array<int32_t, 3> ints{
+        {-7, 13 + device, inline_int_null_value<int32_t>()}};
+    const std::array<double, 3> fps{{2.5 + device, -1.25, inline_fp_null_val(fp_type)}};
+    auto* ibuf = owner->alloc(sizeof(ints));
+    auto* fbuf = owner->alloc(sizeof(fps));
+    owner->copyToDevice(ibuf, ints.data(), sizeof(ints), "integer fragment test");
+    owner->copyToDevice(fbuf, fps.data(), sizeof(fps), "floating fragment test");
+    auto event = owner->recordReadyEvent();
+    ASSERT_EQ(CUDA_SUCCESS, cuStreamSynchronize(stream));
+    for (bool with_event : {false, true}) {
+      for (bool no_current : {false, true}) {
+        const CUcontext caller =
+            no_current ? nullptr : mgr->getDeviceContexts().at(1 - device);
+        // A fresh worker has no context stack left by test initialization.
+        std::thread worker([&] {
+          if (caller) {
+            ASSERT_EQ(CUDA_SUCCESS, cuCtxSetCurrent(caller));
+          }
+          CUcontext initial{};
+          ASSERT_EQ(CUDA_SUCCESS, cuCtxGetCurrent(&initial));
+          ASSERT_EQ(caller, initial);
+          for (bool fp : {false, true}) {
+            ResultSet::DeviceColumnarBufferFragment fragment{
+                fp ? fbuf : ibuf, 3, device, owner, with_event ? event : nullptr};
+            DeviceColumnFragmentStats stats;
+            ASSERT_TRUE(
+                compute_device_fragment_stats(fragment, fp ? fp_type : int_type, stats));
+            CUcontext current{};
+            ASSERT_EQ(CUDA_SUCCESS, cuCtxGetCurrent(&current));
+            EXPECT_EQ(caller, current);
+            EXPECT_TRUE(stats.has_nulls);
+            ASSERT_TRUE(stats.has_values);
+            if (fp) {
+              EXPECT_EQ(-1.25, stats.fp_min);
+              EXPECT_EQ(2.5 + device, stats.fp_max);
+            } else {
+              EXPECT_EQ(-7, stats.int_min);
+              EXPECT_EQ(13 + device, stats.int_max);
+            }
+          }
+        });
+        worker.join();
+      }
+    }
+    mgr->setContext(device);
+  }
+}
+
 TEST(DeviceColumnarFragments, ExactGroupByCoverageSuppliesRowCountMetadata) {
   if (!QR::get()->gpusPresent()) {
     GTEST_SKIP() << "GPU not available";

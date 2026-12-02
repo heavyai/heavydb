@@ -1949,7 +1949,6 @@ bool publish_group_by_device_columns_from_rowwise(
                                                           device_excluded_keys,
                                                           sorted_excluded_keys.size(),
                                                           row_count_device,
-                                                          device_id,
                                                           cuda_stream);
     if (publish_row_count == 0 || publish_row_count > row_count ||
         publish_row_count > std::numeric_limits<size_t>::max() / row_size) {
@@ -1966,7 +1965,6 @@ bool publish_group_by_device_columns_from_rowwise(
                                                         key_width,
                                                         device_excluded_keys,
                                                         sorted_excluded_keys.size(),
-                                                        device_id,
                                                         cuda_stream);
     uint64_t verified_row_count{0};
     device_allocator.copyFromDevice(&verified_row_count,
@@ -1995,7 +1993,6 @@ bool publish_group_by_device_columns_from_rowwise(
                                                    spec.dict_entry_count.value_or(-1),
                                                    spec.source_null_val,
                                                    spec.normalized_null_val,
-                                                   device_id,
                                                    cuda_stream);
     result_set.addDeviceColumnarBufferFragment(
         spec.column_idx, device_id, column_buffer, publish_row_count);

@@ -30,7 +30,7 @@
 #include "QueryEngine/Execute.h"
 #include "QueryEngine/ExpressionRewrite.h"
 #ifdef HAVE_CUDA
-#include "QueryEngine/GpuInitGroups.h"
+#include "QueryEngine/DeviceColumnarFragmentStats.h"
 #endif
 #include "QueryEngine/JoinHashTable/PerfectJoinHashTable.h"
 #include "QueryEngine/JoinHashTable/RankedBitmapHashTable.h"
@@ -121,14 +121,7 @@ synthesize_device_columnar_fragment_column_metadata(const ResultSet* rows,
   CHECK(encoder);
   const auto null_val = inline_int_null_val(col_ti);
   DeviceColumnFragmentStats stats;
-  fragment.owner->waitForReadyEvent(fragment.ready_event);
-  if (!compute_columnar_fragment_int_stats_on_device(fragment.buffer,
-                                                     fragment.entry_count,
-                                                     static_cast<size_t>(elem_size),
-                                                     null_val,
-                                                     fragment.device_id,
-                                                     stats,
-                                                     fragment.owner->getCudaStream())) {
+  if (!compute_device_fragment_stats(fragment, col_ti, stats)) {
     return std::nullopt;
   }
   if (stats.has_values) {
@@ -174,8 +167,6 @@ std::shared_ptr<ChunkMetadata> get_fragment_column_metadata(
   if (!metadata) {
     return nullptr;
   }
-  auto& mutable_fragment = const_cast<Fragmenter_Namespace::FragmentInfo&>(fragment);
-  mutable_fragment.setChunkMetadata(column_id, *metadata);
   return *metadata;
 #else
   return nullptr;

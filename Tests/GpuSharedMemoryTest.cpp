@@ -304,8 +304,7 @@ void run_baseline_hash_reduction(
         key_count,
         reinterpret_cast<DeviceBaselineHashReductionSlot*>(slots_device.ptr()),
         slots.size(),
-        reinterpret_cast<int*>(reduction_scratch.ptr()),
-        kReductionTestDeviceId);
+        reinterpret_cast<int*>(reduction_scratch.ptr()));
   };
   if (!reduce(source_device.ptr(), source_entry_count)) {
     ASSERT_NO_FATAL_FAILURE(
@@ -428,8 +427,7 @@ void run_perfect_hash_reduction(
       key_init_val,
       reinterpret_cast<DeviceBaselineHashReductionSlot*>(slots_device.ptr()),
       slots.size(),
-      reinterpret_cast<int*>(reduction_scratch.ptr()),
-      kReductionTestDeviceId));
+      reinterpret_cast<int*>(reduction_scratch.ptr())));
   destination_device.copyToHost(destination);
 }
 
@@ -1124,7 +1122,6 @@ void run_peer_access_producer_event_test(const bool use_remote_kernel) {
                                                      -1,
                                                      std::numeric_limits<int64_t>::min(),
                                                      0,
-                                                     destination_device_id,
                                                      destination_stream);
       ASSERT_EQ(CUDA_SUCCESS, cuCtxGetCurrent(&context_after_kernel));
       ASSERT_EQ(context_before_kernel, context_after_kernel);
@@ -1155,7 +1152,6 @@ void run_peer_access_producer_event_test(const bool use_remote_kernel) {
           entry_count,
           sizeof(int64_t),
           std::numeric_limits<int64_t>::min(),
-          destination_device_id,
           stats,
           destination_stream));
       ASSERT_TRUE(stats.has_values);
@@ -1420,8 +1416,7 @@ TEST(GpuResultReductionRuntime, BaselineHashRejectsPublicationSentinelKeys) {
         1,
         nullptr,
         0,
-        reinterpret_cast<int*>(reduction_scratch.ptr()),
-        kReductionTestDeviceId);
+        reinterpret_cast<int*>(reduction_scratch.ptr()));
   };
 
   EXPECT_FALSE(rejects_key(sizeof(int32_t)));
@@ -1481,8 +1476,7 @@ TEST(GpuResultReductionRuntime, BaselineHashPublishesRowsUnderContention) {
       1,
       reinterpret_cast<DeviceBaselineHashReductionSlot*>(slots_device.ptr()),
       slots.size(),
-      reinterpret_cast<int*>(reduction_scratch.ptr()),
-      kReductionTestDeviceId);
+      reinterpret_cast<int*>(reduction_scratch.ptr()));
   if (!reduced) {
     ASSERT_NO_FATAL_FAILURE(
         expect_pending_key_fallback(reduction_scratch, source_device, source));
