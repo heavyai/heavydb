@@ -127,7 +127,7 @@ class PerfectJoinHashTableBuilder {
       if (shard_count) {
         const size_t entries_per_shard = get_entries_per_shard(
             hash_entry_info.bucketized_hash_entry_count, shard_count);
-        CHECK_GT(device_count, 0);
+        CHECK_GT(device_count, 0u);
         decltype(&fill_hash_join_buff_on_device_sharded) const hash_table_fill_func =
             use_bucketization ? fill_hash_join_buff_on_device_sharded_bucketized
                               : fill_hash_join_buff_on_device_sharded;
@@ -156,7 +156,7 @@ class PerfectJoinHashTableBuilder {
       if (shard_count) {
         const size_t entries_per_shard = get_entries_per_shard(
             hash_entry_info.bucketized_hash_entry_count, shard_count);
-        CHECK_GT(device_count, 0);
+        CHECK_GT(device_count, 0u);
         for (size_t shard = device_id; shard < shard_count; shard += device_count) {
           auto const shard_info =
               ShardInfo{shard, entries_per_shard, shard_count, device_count};

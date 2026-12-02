@@ -12,6 +12,7 @@
 #include "QueryEngine/ExternalCacheInvalidators.h"
 #include "QueryEngine/JoinHashTable/BoundingBoxIntersectJoinHashTable.h"
 #include "QueryEngine/JoinHashTable/Builders/BaselineHashTableBuilder.h"
+#include "QueryEngine/JoinHashTable/Builders/PerfectHashTableBuilder.h"
 #include "QueryEngine/JoinHashTable/Runtime/HashJoinRuntime.h"
 #include "QueryEngine/ResultSet.h"
 #include "QueryRunner/QueryRunner.h"
@@ -121,6 +122,68 @@ TEST_F(Build, EmptyBaselineTableInitializesAllocatedSlots) {
   auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
   checkEmptyBaselineSlots<int32_t>(executor.get(), false);
   checkEmptyBaselineSlots<int64_t>(executor.get(), false);
+}
+
+TEST_F(Build, PerfectFillRespectsKeyRangeAndDictionaryDomain) {
+  const auto check_fill = [](std::array<int32_t, 3> keys, const int32_t* translation) {
+    std::array<int32_t, 4> storage{{91, -1, -1, 92}};
+    const JoinChunk chunk{reinterpret_cast<const int8_t*>(keys.data()), keys.size(), 0};
+    const JoinColumn column{reinterpret_cast<const int8_t*>(&chunk),
+                            sizeof(chunk),
+                            1,
+                            keys.size(),
+                            sizeof(int32_t)};
+    const JoinColumnTypeInfo type{
+        sizeof(int32_t), 4, 5, inline_int_null_value<int32_t>(), false, 0, Signed};
+    OneToOnePerfectJoinHashTableFillFuncArgs args{
+        storage.data() + 1, nullptr, -1, false, column, type, translation, 1, 2, 1};
+    EXPECT_EQ(0, fill_hash_join_buff(args, 0, 1));
+    EXPECT_EQ((std::array<int32_t, 4>{91, -1, 1, 92}), storage);
+  };
+  check_fill({3, 5, 6}, nullptr);
+  // Only ID 1 is in the declared translation domain [1,2). Its neighbors
+  // have backing storage too, so an erroneous lookup is visible in the result.
+  const std::array<int32_t, 3> map{{4, 5, 4}};
+  check_fill({0, 1, 2}, map.data() + 1);
+}
+
+TEST_F(Build, EmptyPerfectBuildInitializesItsNonemptyKeyRange) {
+  auto exec = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+  const Analyzer::ColumnVar key(SQLTypeInfo(kINT, false), shared::ColumnKey{1, 1, 1}, 0);
+  const auto range = ExpressionRange::makeIntRange(4, 6, 0, false);
+  for (const auto layout : {HashType::OneToOne, HashType::OneToMany}) {
+    PerfectJoinHashTableBuilder builder;
+    const PerfectHashTableEntryInfo info(3, 0, sizeof(int32_t), layout);
+    if (layout == HashType::OneToOne) {
+      builder.initOneToOneHashTableOnCpu({},
+                                         range,
+                                         false,
+                                         {&key, &key},
+                                         nullptr,
+                                         JoinType::INNER,
+                                         {3, 1},
+                                         info,
+                                         -1,
+                                         exec.get());
+    } else {
+      builder.initOneToManyHashTableOnCpu({},
+                                          range,
+                                          false,
+                                          {&key, &key},
+                                          nullptr,
+                                          JoinType::INNER,
+                                          {3, 1},
+                                          info,
+                                          -1,
+                                          exec.get());
+    }
+    auto table = builder.getHashTable();
+    const auto* slots = reinterpret_cast<const int32_t*>(table->getCpuBuffer());
+    ASSERT_TRUE(slots);
+    for (size_t i = 0; i < 3; ++i) {
+      EXPECT_EQ(-1, slots[i]);
+    }
+  }
 }
 
 #ifdef HAVE_CUDA

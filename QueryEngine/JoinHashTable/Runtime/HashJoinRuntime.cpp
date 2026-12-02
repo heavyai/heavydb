@@ -765,6 +765,11 @@ DEVICE int fill_hash_join_buff_sharded_impl(
   for (auto item : col.slice(start, step)) {
     const size_t index = item.index;
     int64_t elem = item.element;
+    // The stored key determines the fragment's shard, including for SQL NULL.
+    const size_t shard = SHARD_FOR_KEY(elem, shard_info.num_shards);
+    if (shard != shard_info.shard) {
+      continue;
+    }
     if (elem == type_info.null_val) {
       if (type_info.uses_bw_eq) {
         elem = type_info.translated_null_val;
@@ -788,10 +793,6 @@ DEVICE int fill_hash_join_buff_sharded_impl(
     }
 #endif
     if (!SUFFIX(is_valid_perfect_hash_join_key)(elem, type_info)) {
-      continue;
-    }
-    size_t shard = SHARD_FOR_KEY(elem, shard_info.num_shards);
-    if (shard != shard_info.shard) {
       continue;
     }
     if (filling_func(elem, shard, index)) {

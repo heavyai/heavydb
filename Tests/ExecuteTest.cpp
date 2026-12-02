@@ -12926,6 +12926,78 @@ TEST_F(Select, BitmapJoinsMatchSqliteForNullsDuplicatesAndRanges) {
 #endif
 }
 
+TEST_F(Select, ShardedNullSafeEqualityKeepsTheNullPair) {
+  SKIP_WITH_TEMP_TABLES();
+  const std::array<std::string, 2> tables{"shard_eq_probe", "shard_eq_build"};
+  for (const auto& table : tables) {
+    run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
+  }
+  ScopeGuard cleanup = [&] {
+    for (const auto& table : tables) {
+      run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
+    }
+  };
+  for (const auto& table : tables) {
+    run_ddl_statement("CREATE TABLE " + table +
+                      " (k INT, SHARD KEY (k)) WITH (shard_count=2);");
+    run_multiple_agg("INSERT INTO " + table + " VALUES (1),(2),(3),(4),(NULL);",
+                     ExecutorDeviceType::CPU);
+  }
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    const std::string from{" FROM shard_eq_probe p JOIN shard_eq_build b ON p.k "};
+    EXPECT_EQ(int64_t(4),
+              v<int64_t>(run_simple_agg("SELECT COUNT(*)" + from + "= b.k;", dt)));
+    EXPECT_EQ(int64_t(5),
+              v<int64_t>(run_simple_agg(
+                  "SELECT COUNT(*)" + from + "IS NOT DISTINCT FROM b.k;", dt)));
+  }
+}
+
+TEST_F(Select, OrderedBuildSubqueryKeepsTheSelectedRow) {
+  SKIP_WITH_TEMP_TABLES();
+  ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline,
+                        bitmap = g_enable_bitmap_hashjoin,
+                        ranked = g_enable_ranked_bitmap_hashjoin] {
+    g_enable_result_reduction_pipeline = pipeline;
+    g_enable_bitmap_hashjoin = bitmap;
+    g_enable_ranked_bitmap_hashjoin = ranked;
+  };
+  run_ddl_statement("DROP TABLE IF EXISTS ordered_probe;");
+  run_ddl_statement("DROP TABLE IF EXISTS ordered_source;");
+  run_ddl_statement("CREATE TABLE ordered_probe(id INT, a INT);");
+  run_ddl_statement("CREATE TABLE ordered_source(z INT);");
+  ScopeGuard cleanup = [] {
+    run_ddl_statement("DROP TABLE ordered_probe;");
+    run_ddl_statement("DROP TABLE ordered_source;");
+  };
+  run_multiple_agg("INSERT INTO ordered_probe VALUES (11,1),(33,3),(55,5);",
+                   ExecutorDeviceType::CPU);
+  run_multiple_agg("INSERT INTO ordered_source VALUES (1),(3),(5);",
+                   ExecutorDeviceType::CPU);
+  for (bool enabled : {false, true}) {
+    g_enable_result_reduction_pipeline = enabled;
+    g_enable_bitmap_hashjoin = enabled;
+    g_enable_ranked_bitmap_hashjoin = enabled;
+    for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+      SKIP_NO_GPU();
+      for (bool desc : {false, true, false}) {
+        const auto query = std::string(
+                               "SELECT f.id, f.a FROM ordered_probe f JOIN "
+                               "(SELECT x.z AS m FROM ordered_source x ORDER BY x.z ") +
+                           (desc ? "DESC" : "ASC") + " LIMIT 1) e ON f.a=e.m;";
+        ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(run_multiple_agg(query, dt),
+                                                     {{desc ? 55 : 11, desc ? 5 : 1}}));
+      }
+      EXPECT_EQ(int64_t(0),
+                v<int64_t>(run_simple_agg("SELECT COUNT(*) FROM ordered_probe f JOIN "
+                                          "(SELECT z FROM ordered_source WHERE MOD(z, 2) "
+                                          "= 0 GROUP BY z) e ON f.a=e.z;",
+                                          dt)));
+    }
+  }
+}
+
 TEST_F(Select, RankedBitmapJoinWithBuildKeysUpdatedToNull) {
   SKIP_WITH_TEMP_TABLES();
   RankedBitmapHashJoinTestMode ranked_bitmap_mode;
