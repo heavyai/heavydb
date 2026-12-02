@@ -359,6 +359,21 @@ int64_t max_perfect_hash_entry_count(const RelAlgExecutionUnit& ra_exe_unit,
 }
 }  // namespace
 
+bool GroupByAndAggregate::canClaimSharedGroupKey(
+    const QueryMemoryDescriptor& desc) const {
+  CHECK_EQ(desc.getQueryDescriptionType(), QueryDescriptionType::GroupByPerfectHash);
+  CHECK(!desc.hasKeylessHash());
+  if (desc.isSingleColumnGroupByWithPerfectHash()) {
+    return gpu_shared_memory::can_claim_first_key(
+        desc.getMaxVal(), desc.getBucket(), desc.hasNulls());
+  }
+  // A composite descriptor's min/max describe the bin index, not a stored key.
+  const auto first = get_expr_range_info(
+      ra_exe_unit_, query_infos_, ra_exe_unit_.groupby_exprs.front().get(), executor_);
+  return first.hash_type_ == QueryDescriptionType::GroupByPerfectHash &&
+         gpu_shared_memory::can_claim_first_key(first.max, first.bucket, first.has_nulls);
+}
+
 ColRangeInfo GroupByAndAggregate::getColRangeInfo() {
   // Use baseline layout more eagerly on the GPU if the query uses count distinct,
   // because our HyperLogLog implementation is 4x less memory efficient on GPU.

@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -25,6 +26,13 @@
 extern bool g_enable_smem_keyed_group_by;
 
 namespace gpu_shared_memory {
+
+inline bool can_claim_first_key(const int64_t max, const int64_t bucket, bool has_nulls) {
+  // The first stored key is both the ownership word and the empty-bin marker.
+  constexpr auto empty = std::numeric_limits<int64_t>::max();
+  return bucket >= 0 && max < empty &&
+         (!has_nulls || max < empty - (bucket ? bucket : 1));
+}
 
 void claim_group_key(llvm::IRBuilder<>& builder,
                      llvm::Value* dest,

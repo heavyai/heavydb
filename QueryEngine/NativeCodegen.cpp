@@ -3644,18 +3644,20 @@ bool is_gpu_shared_mem_supported(const QueryMemoryDescriptor* query_mem_desc_ptr
       if (g_enable_smem_grouped_non_count_agg) {
         supported_aggs = {kCOUNT, kCOUNT_IF, kMIN, kMAX, kSUM, kSUM_IF, kAVG};
       }
-      if (std::find_if(target_infos.begin(),
-                       target_infos.end(),
-                       [&supported_aggs](const TargetInfo& ti) {
-                         if (ti.sql_type.is_varlen() ||
-                             !supported_aggs.count(ti.agg_kind)) {
-                           return true;
-                         } else {
-                           return false;
-                         }
-                       }) == target_infos.end()) {
-        return true;
+      for (size_t i = 0; i < target_infos.size(); ++i) {
+        const auto& ti = target_infos[i];
+        if (ti.sql_type.is_varlen() || !supported_aggs.count(ti.agg_kind)) {
+          return false;
+        }
+        // A projected key must be read from the claimed key words. An extra
+        // agg_id slot would still be written concurrently without ownership.
+        if (!query_mem_desc_ptr->hasKeylessHash() && !ti.is_agg &&
+            (i >= query_mem_desc_ptr->targetGroupbyIndicesSize() ||
+             query_mem_desc_ptr->getTargetGroupbyIndex(i) < 0)) {
+          return false;
+        }
       }
+      return true;
     }
   }
   return false;
@@ -3802,7 +3804,11 @@ Executor::compileWorkUnit(const std::vector<InputTableInfo>& query_infos,
                                   cuda_mgr,
                                   co.device_type,
                                   cuda_mgr ? this->blockSize() : 1,
-                                  cuda_mgr ? this->numBlocksPerMP() : 1);
+                                  cuda_mgr ? this->numBlocksPerMP() : 1) &&
+      (query_mem_desc->getQueryDescriptionType() !=
+           QueryDescriptionType::GroupByPerfectHash ||
+       query_mem_desc->hasKeylessHash() ||
+       group_by_and_aggregate.canClaimSharedGroupKey(*query_mem_desc));
   if (gpu_shared_mem_optimization) {
     query_mem_desc->enableGpuSharedMemory();
     // disable interleaved bins optimization on the GPU

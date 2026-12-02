@@ -12648,12 +12648,14 @@ TEST_F(Select, GpuSharedMemoryKeyedAndReductionPolicies) {
   ScopeGuard restore = [columnar = g_enable_columnar_output,
                         reuse = g_use_query_resultset_cache,
                         grouped = g_enable_smem_group_by,
+                        non_count = g_enable_smem_grouped_non_count_agg,
                         keyed = g_enable_smem_keyed_group_by,
                         scalar = g_enable_smem_non_grouped_agg,
                         threshold = g_gpu_smem_threshold] {
     g_enable_columnar_output = columnar;
     g_use_query_resultset_cache = reuse;
     g_enable_smem_group_by = grouped;
+    g_enable_smem_grouped_non_count_agg = non_count;
     g_enable_smem_keyed_group_by = keyed;
     g_enable_smem_non_grouped_agg = scalar;
     g_gpu_smem_threshold = threshold;
@@ -12664,9 +12666,11 @@ TEST_F(Select, GpuSharedMemoryKeyedAndReductionPolicies) {
   const std::string table = "test_gpu_smem_policy";
   run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
   ScopeGuard drop = [&] { run_ddl_statement("DROP TABLE IF EXISTS " + table + ";"); };
-  run_ddl_statement("CREATE TABLE " + table + "(k INT NOT NULL, v BIGINT);");
-  run_multiple_agg("INSERT INTO " + table + " VALUES (0,3), (0,7), (1,NULL), (2,-2);",
-                   ExecutorDeviceType::CPU);
+  run_ddl_statement("CREATE TABLE " + table +
+                    "(k SMALLINT NOT NULL, v BIGINT, j INT NOT NULL);");
+  run_multiple_agg(
+      "INSERT INTO " + table + " VALUES (0,3,17), (0,7,19), (1,NULL,5), (2,-2,11);",
+      ExecutorDeviceType::CPU);
 
   const auto check = [&](const std::string& sql,
                          std::optional<bool> keyless,
@@ -12706,17 +12710,20 @@ TEST_F(Select, GpuSharedMemoryKeyedAndReductionPolicies) {
     }
   }
   // More rows than one CUDA block, with the same key in different blocks.
-  std::string insert = "INSERT INTO " + table + " VALUES (0,3)";
+  g_enable_smem_grouped_non_count_agg = true;
+  std::string insert = "INSERT INTO " + table + " VALUES (0,3,17)";
   for (size_t i = 1; i < 2048; ++i) {
-    insert += ",(0,3)";
+    insert += ",(0,3,17)";
   }
   run_multiple_agg(insert + ";", ExecutorDeviceType::CPU);
-  check(
-      "SELECT COUNT(v) FROM " + table + " GROUP BY k;", false, true, {{0}, {1}, {2050}});
-  check("SELECT COUNT(v) FROM " + table + " GROUP BY k,v;",
+  check("SELECT k, COUNT(v) FROM " + table + " GROUP BY k;",
         false,
         true,
-        {{0}, {1}, {1}, {2049}});
+        {{0, 2050}, {1, 0}, {2, 1}});
+  check("SELECT k, j, COUNT(v) FROM " + table + " GROUP BY k,j;",
+        false,
+        true,
+        {{0, 17, 2049}, {0, 19, 1}, {1, 5, 0}, {2, 11, 1}});
 }
 
 TEST_F(Select, SubstringPrefixEqualityOnNotNullDictionaryColumn) {
