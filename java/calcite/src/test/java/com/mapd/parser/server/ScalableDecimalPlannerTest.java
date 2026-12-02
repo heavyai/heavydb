@@ -30,10 +30,12 @@ public class ScalableDecimalPlannerTest {
     String java = Paths.get(System.getProperty("java.home"), "bin", "java").toString();
     String cp = System.getProperty(
             "surefire.test.class.path", System.getProperty("java.class.path"));
+    String logDir = System.getProperty("LOG_DIR", System.getProperty("java.io.tmpdir"));
     for (String mode : new String[] {"absent", "false", "true"}) {
       Process child = new ProcessBuilder(java,
               "-ea",
               "-Xmx256m",
+              "-DLOG_DIR=" + logDir,
               "-D" + HeavyDBPlanner.SCALABLE_DECIMAL_OPS_PROPERTY + "="
                       + !Boolean.parseBoolean(mode),
               "-cp",
