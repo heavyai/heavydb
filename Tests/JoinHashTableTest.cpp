@@ -186,6 +186,51 @@ TEST_F(Build, EmptyPerfectBuildInitializesItsNonemptyKeyRange) {
   }
 }
 
+TEST_F(Build, RankedPayloadReservesTheEmptyRowId) {
+  constexpr size_t invalid = UINT32_MAX;
+  const int32_t key{1};
+  const uint32_t bitmap{1}, rank{0}, offset{0};
+  const JoinColumnTypeInfo type{
+      sizeof(key), key, key, inline_int_null_value<int32_t>(), false, 0, Signed};
+  const auto filter = make_empty_join_column_filter();
+  for (const size_t row : {invalid - 1, invalid, invalid + 1}) {
+    SCOPED_TRACE(row);
+    const JoinChunk chunk{reinterpret_cast<const int8_t*>(&key), 1, row};
+    const JoinColumn col{
+        reinterpret_cast<const int8_t*>(&chunk), sizeof(chunk), 1, 1, sizeof(key)};
+    uint32_t payload = UINT32_MAX, count = 0;
+    uint64_t segment = reinterpret_cast<uint64_t>(&payload);
+    const auto check = [&](const char* layout, int result, bool many = false) {
+      SCOPED_TRACE(layout);
+      EXPECT_EQ(row < invalid ? 0 : -1, result);
+      EXPECT_EQ(row < invalid ? static_cast<uint32_t>(row) : UINT32_MAX, payload);
+      EXPECT_EQ(many && row < invalid ? 1u : 0u, count);
+      payload = UINT32_MAX;
+      count = 0;
+    };
+    check("one-to-one",
+          fill_ranked_bitmap_payload(
+              &payload, &bitmap, &rank, col, type, filter, 1, 1, 1, 1, 0, 1));
+    check("unique",
+          fill_ranked_bitmap_payload_unique(
+              &payload, &bitmap, &rank, col, type, 1, 1, 1, 1, 0, 1));
+    check("segmented",
+          fill_ranked_bitmap_payload_segmented(
+              &segment, 1, &bitmap, &rank, col, type, filter, 1, 1, 1, 1, 0, 1));
+    check("unique segmented",
+          fill_ranked_bitmap_payload_unique_segmented(
+              &segment, 1, &bitmap, &rank, col, type, 1, 1, 1, 1, 0, 1));
+    check("one-to-many",
+          fill_ranked_bitmap_payload_one_to_many(
+              &payload, &count, &offset, &bitmap, &rank, col, type, 1, 1, 1, 1, 0, 1),
+          true);
+    check("one-to-many segmented",
+          fill_ranked_bitmap_payload_one_to_many_segmented(
+              &segment, 1, &count, &offset, &bitmap, &rank, col, type, 1, 1, 1, 1, 0, 1),
+          true);
+  }
+}
+
 #ifdef HAVE_CUDA
 TEST_F(Build, EmptyGpuBaselineTableInitializesAllocatedSlots) {
   if (!QR::get()->gpusPresent()) {
