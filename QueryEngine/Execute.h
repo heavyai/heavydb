@@ -394,6 +394,8 @@ struct TemporaryTableSourceInfo {
 
 using TemporaryTableSourceInfoMap = std::unordered_map<int32_t, TemporaryTableSourceInfo>;
 
+extern bool g_enable_filtered_count_cache;
+
 struct CardinalityCacheKey {
   CardinalityCacheKey(const RelAlgExecutionUnit& ra_exe_unit,
                       const std::string& cache_context = {},
@@ -1492,6 +1494,7 @@ class Executor {
   static void clearCardinalityCache();
   static void invalidateCardinalityCacheForTable(const shared::TableKey& table_key);
   size_t getNumCachedCardinality() const;
+  size_t getNumCachedFilteredCounts() const;
 
   heavyai::shared_mutex& getDataRecyclerLock();
   QueryPlanDagCache& getQueryPlanDagCache();
@@ -1715,7 +1718,7 @@ class Executor {
   static heavyai::shared_mutex recycler_mutex_;
 
   static std::unordered_map<CardinalityCacheKey, size_t> cardinality_cache_;
-  static std::unordered_map<CardinalityCacheKey, FilteredCountCacheValue>
+  static std::unordered_map<CardinalityCacheKey, std::optional<FilteredCountCacheValue>>
       filtered_count_cache_;
   static ResultSetRecyclerHolder resultset_recycler_holder_;
 

@@ -63,6 +63,7 @@ extern bool g_allow_query_step_cpu_retry;
 extern bool g_enable_result_reduction_pipeline;
 extern bool g_enable_watchdog;
 extern bool g_skip_intermediate_count;
+extern bool g_use_estimator_result_cache;
 extern bool g_enable_left_join_filter_hoisting;
 extern size_t g_default_max_groups_buffer_entry_guess;
 extern size_t g_baseline_groupby_threshold;
@@ -12025,6 +12026,107 @@ TEST_F(Select, GroupByConstrainedByInQueryRewrite) {
       "ORDER BY n DESC;",
       dt);
   }
+}
+
+TEST_F(Select, FilteredCountCacheAgreement) {
+  const auto exec = QR::get()->getExecutor();
+  ScopeGuard restore = [enabled = g_enable_filtered_count_cache] {
+    g_enable_filtered_count_cache = enabled;
+    Executor::clearCardinalityCache();
+  };
+  g_enable_filtered_count_cache = true;
+  Executor::clearCardinalityCache();
+  const RelAlgExecutionUnit unit{
+      {InputDescriptor(1, 1, 0)}, {}, {}, {}, {}, {}, {}, nullptr, SortInfo(), 0};
+  const CardinalityCacheKey key{unit, "test filtered count agreement"};
+  exec->addToFilteredCountCache(key, {3, {{{0, 1}, 3}}});
+  exec->addToFilteredCountCache(key, {3, {{{0}, 1}, {{1}, 2}}});
+  const auto agreed = exec->getCachedFilteredCount(key);
+  ASSERT_TRUE(agreed.first);
+  EXPECT_EQ(size_t(3), agreed.second.count);
+  EXPECT_TRUE(agreed.second.per_device_cardinality.empty());
+
+  exec->addToFilteredCountCache(key, {4, {}});
+  exec->addToFilteredCountCache(key, {3, {}});
+  EXPECT_FALSE(exec->getCachedFilteredCount(key).first);
+  EXPECT_EQ(size_t(0), exec->getNumCachedFilteredCounts());
+  Executor::clearCardinalityCache();
+  exec->addToFilteredCountCache(key, {4, {}});
+  EXPECT_TRUE(exec->getCachedFilteredCount(key).first);
+}
+
+TEST_F(Select, FilteredCountCachePolicy) {
+  SKIP_WITH_TEMP_TABLES();
+  constexpr auto cpu = ExecutorDeviceType::CPU;
+  const auto exec = QR::get()->getExecutor();
+  ScopeGuard restore = [filtered = g_enable_filtered_count_cache,
+                        estimator = g_use_estimator_result_cache,
+                        reuse = g_use_query_resultset_cache] {
+    g_enable_filtered_count_cache = filtered;
+    g_use_estimator_result_cache = estimator;
+    g_use_query_resultset_cache = reuse;
+    Executor::clearCardinalityCache();
+    run_ddl_statement("DROP TABLE IF EXISTS preflight_policy;");
+    run_ddl_statement("DROP TABLE IF EXISTS preflight_unversioned;");
+  };
+  g_use_query_resultset_cache = false;
+  run_ddl_statement("DROP TABLE IF EXISTS preflight_policy;");
+  run_ddl_statement("DROP TABLE IF EXISTS preflight_unversioned;");
+  run_ddl_statement("CREATE TABLE preflight_policy (x INT);");
+  run_ddl_statement("CREATE TEMPORARY TABLE preflight_unversioned (x INT);");
+  run_multiple_agg("INSERT INTO preflight_policy VALUES (NULL),(1),(2),(3);", cpu);
+  run_multiple_agg("INSERT INTO preflight_unversioned VALUES (2),(3);", cpu);
+  Executor::clearCardinalityCache();
+  const auto check =
+      [&](const char* phase, const char* sql, const std::vector<int64_t>& expected) {
+        LOG(INFO) << "filtered count policy begin: " << phase;
+        const auto result = run_multiple_agg(sql, cpu);
+        std::vector<int64_t> actual;
+        for (;;) {
+          const auto row = result->getNextRow(false, false);
+          if (row.empty()) {
+            break;
+          }
+          ASSERT_EQ(size_t(1), row.size());
+          actual.push_back(v<int64_t>(row.front()));
+        }
+        std::sort(actual.begin(), actual.end());
+        EXPECT_EQ(expected, actual) << phase;
+        LOG(INFO) << "filtered count policy end: " << phase;
+      };
+  constexpr auto projection = "SELECT x FROM preflight_policy WHERE x > 1;";
+  EXPECT_FALSE(g_enable_filtered_count_cache);
+  g_enable_filtered_count_cache = false;
+  g_use_estimator_result_cache = true;
+  check("off-first", projection, {2, 3});
+  check("off-repeat", projection, {2, 3});
+  EXPECT_EQ(size_t(0), exec->getNumCachedFilteredCounts());
+  g_use_estimator_result_cache = false;
+  g_enable_filtered_count_cache = true;
+  check("on-first", projection, {2, 3});
+  check("on-repeat", projection, {2, 3});
+  EXPECT_EQ(size_t(1), exec->getNumCachedFilteredCounts());
+  EXPECT_EQ(size_t(0), exec->getNumCachedCardinality());
+
+  g_enable_filtered_count_cache = false;
+  run_multiple_agg("INSERT INTO preflight_policy VALUES (4);", cpu);
+  g_enable_filtered_count_cache = true;
+  check("after-insert", projection, {2, 3, 4});
+  check("after-insert-repeat", projection, {2, 3, 4});
+  run_multiple_agg("UPDATE preflight_policy SET x = 0 WHERE x = 3;", cpu);
+  check("after-update", projection, {2, 4});
+  check("after-update-repeat", projection, {2, 4});
+
+  Executor::clearCardinalityCache();
+  constexpr auto temporary = "SELECT x FROM preflight_unversioned WHERE x > 1;";
+  check("temp-first", temporary, {2, 3});
+  check("temp-repeat", temporary, {2, 3});
+  EXPECT_EQ(size_t(0), exec->getNumCachedFilteredCounts());
+  check("no-qual-scan", "SELECT x FROM preflight_unversioned;", {2, 3});
+  check("no-qual-product",
+        "SELECT a.x FROM preflight_unversioned a CROSS JOIN preflight_unversioned b;",
+        {2, 2, 3, 3});
+  EXPECT_EQ(size_t(0), exec->getNumCachedFilteredCounts());
 }
 
 TEST_F(Select, GroupByCardinalityCacheInvalidation) {
