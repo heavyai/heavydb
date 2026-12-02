@@ -55,12 +55,17 @@ int8_t* VarlenOutputInfo::computeCpuOffset(const int64_t gpu_offset_address) con
 ResultSetStorage::ResultSetStorage(const std::vector<TargetInfo>& targets,
                                    const QueryMemoryDescriptor& query_mem_desc,
                                    int8_t* buff,
-                                   const bool buff_is_provided)
+                                   const bool buff_is_provided,
+                                   const std::vector<int64_t>* target_init_vals)
     : targets_(targets)
     , query_mem_desc_(query_mem_desc)
     , buff_(buff)
     , buff_is_provided_(buff_is_provided)
-    , target_init_vals_(result_set::initialize_target_values_for_storage(targets)) {}
+    , target_init_vals_(target_init_vals
+                            ? *target_init_vals
+                            : result_set::initialize_target_values_for_storage(targets)) {
+  initializeKeylessMarker();
+}
 
 int8_t* ResultSetStorage::getUnderlyingBuffer() const {
   return buff_;
