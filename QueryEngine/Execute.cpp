@@ -10568,11 +10568,6 @@ void Executor::clearCudaAllocator() {
   cuda_allocators_.clear();
 }
 
-size_t Executor::getCudaAllocatorCount() const {
-  heavyai::shared_lock<heavyai::shared_mutex> read_lock(executors_cache_mutex_);
-  return cuda_allocators_.size();
-}
-
 std::map<int, std::shared_ptr<Executor>> Executor::executors_;
 
 // contain the interrupt flag's status per query session
