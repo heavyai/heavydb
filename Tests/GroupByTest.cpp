@@ -25,6 +25,9 @@
 extern bool g_is_test_env;
 extern bool g_enable_watchdog;
 extern bool g_use_query_resultset_cache;
+extern bool g_use_estimator_result_cache;
+extern bool g_allow_cpu_retry;
+extern bool g_allow_query_step_cpu_retry;
 extern size_t g_big_group_threshold;
 extern size_t kMaxBufferSize;
 extern size_t kMaxNumElemsForBucketizedRange;
@@ -539,6 +542,181 @@ TEST(StaticGroupByWatchdog, LaterAggregateKeepsFixedServerLimit) {
     std::sort(groups.begin(), groups.end());
     EXPECT_EQ((std::vector<std::pair<double, int64_t>>{{2.0, 2}, {7.0, 1}}), groups);
   }
+}
+
+class CardinalityCacheSource : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    g_use_estimator_result_cache = true;
+    g_use_query_resultset_cache = g_enable_result_reduction_pipeline = false;
+    g_allow_cpu_retry = g_allow_query_step_cpu_retry = false;
+    g_big_group_threshold = 0;  // Estimate a baseline GROUP BY even on this small input.
+    run_ddl_statement("DROP TABLE IF EXISTS estimate_source;");
+    run_ddl_statement(
+        "CREATE TABLE estimate_source (k INT NOT NULL, x DOUBLE NOT NULL)"
+        " WITH (FRAGMENT_SIZE=2);");
+    QR::get()->runSQL("INSERT INTO estimate_source VALUES (1,2),(1,3),(2,2),(3,7);",
+                      ExecutorDeviceType::CPU);
+    Executor::clearCardinalityCache();
+  }
+
+  void TearDown() override {
+    Executor::clearCardinalityCache();
+    run_ddl_statement("DROP TABLE estimate_source;");
+    g_use_estimator_result_cache = estimator_;
+    g_use_query_resultset_cache = results_;
+    g_enable_result_reduction_pipeline = pipeline_;
+    g_allow_cpu_retry = retry_;
+    g_allow_query_step_cpu_retry = step_retry_;
+    g_big_group_threshold = threshold_;
+  }
+
+  // Copy keys actually inserted by SQL. The projection count map is unrelated.
+  static std::unordered_set<CardinalityCacheKey> keys() {
+    heavyai::shared_lock<heavyai::shared_mutex> lock(Executor::recycler_mutex_);
+    std::unordered_set<CardinalityCacheKey> result;
+    for (const auto& entry : Executor::cardinality_cache_) {
+      result.insert(entry.first);
+    }
+    return result;
+  }
+
+  using Groups = std::vector<std::pair<double, int64_t>>;
+  static Groups grouped(const std::string& sql,
+                        const ExecutorDeviceType device,
+                        const std::vector<size_t>& fragments = {}) {
+    auto eo = QR::defaultExecutionOptionsForRunSQL();
+    eo.outer_fragment_indices = fragments;
+    const auto rows = QR::get()->runSQL(sql, CompilationOptions::defaults(device), eo);
+    Groups result;
+    for (auto row = rows->getNextRow(false, false); !row.empty();
+         row = rows->getNextRow(false, false)) {
+      result.emplace_back(v<double>(row.at(0)), v<int64_t>(row.at(1)));
+    }
+    std::sort(result.begin(), result.end());
+    return result;
+  }
+
+ private:
+  const bool estimator_{g_use_estimator_result_cache};
+  const bool results_{g_use_query_resultset_cache};
+  const bool pipeline_{g_enable_result_reduction_pipeline};
+  const bool retry_{g_allow_cpu_retry};
+  const bool step_retry_{g_allow_query_step_cpu_retry};
+  const size_t threshold_{g_big_group_threshold};
+};
+
+TEST_F(CardinalityCacheSource, InsertEvictsEstimateForSubquery) {
+  constexpr auto cpu = ExecutorDeviceType::CPU;
+  const std::string sql =
+      "SELECT m, COUNT(*) FROM "
+      "(SELECT k, MIN(x) AS m FROM estimate_source GROUP BY k) s "
+      "GROUP BY m;";
+  // The integer inner key uses perfect hashing; the floating-point outer key
+  // requires a baseline estimate whose input is the temporary grouped result.
+  const Groups before{{2.0, 2}, {7.0, 1}};
+  ASSERT_EQ(grouped(sql, cpu), before);
+  const auto real_keys = keys();
+  ASSERT_EQ(real_keys.size(), size_t(1));
+  const auto key = *real_keys.begin();
+  const auto catalog = QR::get()->getCatalog();
+  const shared::TableKey source{catalog->getDatabaseId(),
+                                catalog->getMetadataForTable("estimate_source")->tableId};
+  EXPECT_TRUE(key.containsTableKey(source));
+  auto exec = QR::get()->getExecutor();
+  const auto cached = exec->getCachedCardinality(key);
+  ASSERT_TRUE(cached.first);
+  ASSERT_GT(cached.second, size_t(0));
+  ASSERT_EQ(grouped(sql, cpu), before);
+  EXPECT_EQ(cached, exec->getCachedCardinality(key));
+  QR::get()->runSQL("INSERT INTO estimate_source VALUES (3,2);", cpu);
+  EXPECT_FALSE(exec->getCachedCardinality(key).first);
+  EXPECT_EQ(grouped(sql, cpu), (Groups{{2.0, 3}}));
+}
+
+TEST_F(CardinalityCacheSource, DeviceSharingAndFragmentScopes) {
+  constexpr auto cpu = ExecutorDeviceType::CPU;
+  constexpr auto gpu = ExecutorDeviceType::GPU;
+  const std::string sql = "SELECT x, COUNT(*) FROM estimate_source GROUP BY x;";
+  const Groups all{{2.0, 2}, {3.0, 1}, {7.0, 1}};
+  const auto check_fragments =
+      [&](std::vector<size_t> ids, const Groups& expected, size_t expected_entries) {
+        EXPECT_EQ(grouped(sql, cpu, ids), expected);
+        EXPECT_EQ(keys().size(), expected_entries);
+      };
+  check_fragments({0}, {{2, 1}, {3, 1}}, 1);
+  check_fragments({1}, {{2, 1}, {7, 1}}, 2);
+  check_fragments({0, 1}, all, 3);
+  const auto distinct_subsets = keys();
+  check_fragments({1, 0, 1}, all, 3);
+  EXPECT_EQ(keys(), distinct_subsets);
+  check_fragments({}, all, 4);
+
+  if (skip_tests(gpu)) {
+    return;
+  }
+  const auto off_keys = keys();
+  ASSERT_EQ(grouped(sql, gpu), all);
+  EXPECT_EQ(keys(), off_keys);
+  Executor::clearCardinalityCache();
+  ASSERT_EQ(grouped(sql, gpu), all);
+  const auto gpu_only = keys();
+  ASSERT_EQ(gpu_only.size(), size_t(1));
+  EXPECT_TRUE(off_keys.count(*gpu_only.begin()));
+  ASSERT_EQ(grouped(sql, cpu), all);
+  EXPECT_EQ(keys(), gpu_only);
+  g_enable_result_reduction_pipeline = true;
+  ASSERT_EQ(grouped(sql, cpu), all);
+  ASSERT_EQ(keys().size(), size_t(2));
+  ASSERT_EQ(grouped(sql, gpu), all);
+  EXPECT_EQ(keys().size(), size_t(3));
+}
+
+TEST_F(CardinalityCacheSource, ColumnFreeInputsRetainPhysicalDependencies) {
+  const auto catalog = QR::get()->getCatalog();
+  const shared::TableKey source{catalog->getDatabaseId(),
+                                catalog->getMetadataForTable("estimate_source")->tableId};
+  const auto unit = [](const shared::TableKey& key) {
+    return RelAlgExecutionUnit{{InputDescriptor(key.db_id, key.table_id, 0)},
+                               {},
+                               {},
+                               {},
+                               {},
+                               {},
+                               {},
+                               nullptr,
+                               SortInfo(),
+                               0};
+  };
+  auto exec = QR::get()->getExecutor();
+  const CardinalityCacheKey scan(unit(source));
+  ASSERT_TRUE(scan.containsTableKey(source));
+  exec->addToCardinalityCache(scan, 17);
+  exec->addToCardinalityCache(scan, 19);
+  EXPECT_EQ(exec->getCachedCardinality(scan), Executor::CachedCardinality(true, 17));
+  auto hinted = unit(source);
+  hinted.query_hint.registerHint(QueryHint::kNDVGroupsEstimatorMultiplier);
+  hinted.query_hint.ndv_groups_estimator_multiplier = 1.5000001;
+  exec->addToCardinalityCache(CardinalityCacheKey(hinted), 21);
+  hinted.query_hint.ndv_groups_estimator_multiplier = 1.5000002;
+  EXPECT_FALSE(exec->getCachedCardinality(CardinalityCacheKey(hinted)).first);
+  constexpr int temporary_id = -7;
+  const auto tmp = unit({0, temporary_id});
+  TemporaryTableSourceInfoMap producers{{temporary_id, {41, 73, {source}}}};
+  const CardinalityCacheKey original(tmp, {}, &producers);
+  ASSERT_TRUE(original.containsTableKey(source));
+  exec->addToCardinalityCache(original, 11);
+  EXPECT_EQ(exec->getCachedCardinality(original), Executor::CachedCardinality(true, 11));
+  // Same result id and producer hashes but different physical dependencies.
+  producers.at(temporary_id).physical_table_keys = {{source.db_id + 1, source.table_id}};
+  EXPECT_FALSE(
+      exec->getCachedCardinality(CardinalityCacheKey(tmp, {}, &producers)).first);
+  producers.at(temporary_id).physical_table_keys.clear();
+  EXPECT_FALSE(CardinalityCacheKey(tmp, {}, &producers).isCacheable());
+  EXPECT_FALSE(CardinalityCacheKey(tmp).isCacheable());
+  QR::get()->runSQL("INSERT INTO estimate_source VALUES (3,2);", ExecutorDeviceType::CPU);
+  EXPECT_FALSE(exec->getCachedCardinality(scan).first);
+  EXPECT_FALSE(exec->getCachedCardinality(original).first);
 }
 
 class LowCardinalityThresholdTest : public ::testing::Test {

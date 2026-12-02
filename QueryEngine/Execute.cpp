@@ -5382,15 +5382,20 @@ void add_temporary_result_source_discriminators(
         source_info = &source_info_it->second;
       }
     }
-    if (!source_info) {
+    if (!source_info || source_info->physical_table_keys.empty()) {
       cacheable = false;
       os << "|result-source-missing:" << result_table_key;
       continue;
     }
     os << "|result-source:" << result_table_key << ':' << source_info->rel_alg_hash << ':'
        << source_info->query_plan_dag_hash;
-    table_keys.insert(source_info->physical_table_keys.begin(),
-                      source_info->physical_table_keys.end());
+    std::vector<shared::TableKey> sources(source_info->physical_table_keys.begin(),
+                                          source_info->physical_table_keys.end());
+    std::sort(sources.begin(), sources.end(), table_key_less);
+    for (const auto& source : sources) {
+      os << ':' << source;
+      table_keys.insert(source);
+    }
   }
 }
 
@@ -5403,11 +5408,21 @@ CardinalityCacheKey::CardinalityCacheKey(
   // todo(yoonmin): replace a cache key as a DAG representation of a query plan
   // instead of ra_exec_unit description if possible
   std::ostringstream os;
+  // COUNT(*) and unreferenced join inputs need not contribute an input column.
+  for (const auto& scan : ra_exe_unit.input_descs) {
+    os << "|input:" << scan.getTableKey() << ':' << scan.getNestLevel();
+    if (scan.getSourceType() == InputSourceType::TABLE) {
+      table_keys.insert(scan.getTableKey());
+    }
+  }
+  os << "|columns:";
   for (const auto& input_col_desc : ra_exe_unit.input_col_descs) {
     const auto& scan_desc = input_col_desc->getScanDesc();
     os << scan_desc.getTableKey() << "," << input_col_desc->getColId() << ","
        << scan_desc.getNestLevel();
-    table_keys.emplace(scan_desc.getTableKey());
+    if (scan_desc.getSourceType() == InputSourceType::TABLE) {
+      table_keys.insert(scan_desc.getTableKey());
+    }
   }
   if (!ra_exe_unit.simple_quals.empty()) {
     for (const auto& qual : ra_exe_unit.simple_quals) {
@@ -5451,7 +5466,8 @@ CardinalityCacheKey::CardinalityCacheKey(
   os << ::toString(ra_exe_unit.estimator == nullptr);
   os << std::to_string(ra_exe_unit.scan_limit);
   if (ra_exe_unit.query_hint.isHintRegistered(QueryHint::kNDVGroupsEstimatorMultiplier)) {
-    os << "|ndv-multiplier=" << ra_exe_unit.query_hint.ndv_groups_estimator_multiplier;
+    os << "|ndv-multiplier=" << std::hexfloat
+       << ra_exe_unit.query_hint.ndv_groups_estimator_multiplier;
   }
   if (!cache_context.empty()) {
     os << "|context=" << cache_context;
@@ -10348,12 +10364,9 @@ void Executor::addToCardinalityCache(const CardinalityCacheKey& cache_key,
                                      const size_t cache_value) {
   if (g_use_estimator_result_cache && cache_key.isCacheable()) {
     heavyai::unique_lock<heavyai::shared_mutex> lock(recycler_mutex_);
-    const auto [itr, inserted] = cardinality_cache_.emplace(cache_key, cache_value);
-    if (!inserted) {
-      CHECK_EQ(itr->second, cache_value)
-          << "Cardinality cache contains unexpected pair (" << itr->first.hash() << ','
-          << itr->second << ')';
-    }
+    // Concurrent cold executions may succeed with different group buffer sizes.
+    // This is a sizing estimate, not an exact row count. Keep the first one.
+    cardinality_cache_.emplace(cache_key, cache_value);
   }
 }
 

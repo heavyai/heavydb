@@ -74,6 +74,21 @@ namespace {
 RegisteredQueryHint get_query_hint_for_work_unit(const RelAlgDag* query_dag,
                                                  const RelAlgNode* body);
 
+std::string outer_fragment_cache_context(const std::vector<size_t>& fragments) {
+  if (fragments.empty()) {
+    return {};
+  }
+  auto ids = fragments;
+  std::sort(ids.begin(), ids.end());
+  ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+  std::ostringstream context;
+  context << ",outer_fragments=";
+  for (const auto id : ids) {
+    context << id << ',';
+  }
+  return context.str();
+}
+
 std::string estimator_cache_context(const CompilationOptions& co,
                                     const Executor* executor,
                                     const std::vector<size_t>& outer_fragment_indices) {
@@ -81,7 +96,7 @@ std::string estimator_cache_context(const CompilationOptions& co,
   std::ostringstream context;
   context << "device=" << ::toString(co.device_type)
           << ",reduction_pipeline=" << g_enable_result_reduction_pipeline
-          << ",ndv_multiplier=" << g_ndv_groups_estimator_multiplier
+          << ",ndv_multiplier=" << std::hexfloat << g_ndv_groups_estimator_multiplier
           << ",estimator_failure_cap=" << g_estimator_failure_max_groupby_size;
   if (co.device_type == ExecutorDeviceType::GPU) {
     context << ",slab=" << executor->maxGpuSlabSize() << ",devices=";
@@ -91,17 +106,7 @@ std::string estimator_cache_context(const CompilationOptions& co,
   } else {
     context << ",slab=" << executor->maxCpuSlabSize();
   }
-  if (!outer_fragment_indices.empty()) {
-    auto normalized_fragment_indices = outer_fragment_indices;
-    std::sort(normalized_fragment_indices.begin(), normalized_fragment_indices.end());
-    normalized_fragment_indices.erase(std::unique(normalized_fragment_indices.begin(),
-                                                  normalized_fragment_indices.end()),
-                                      normalized_fragment_indices.end());
-    context << ",outer_fragments=";
-    for (const auto fragment_idx : normalized_fragment_indices) {
-      context << fragment_idx << ',';
-    }
-  }
+  context << outer_fragment_cache_context(outer_fragment_indices);
   return context.str();
 }
 
@@ -6342,7 +6347,9 @@ ExecutionResult RelAlgExecutor::executeWorkUnit(
   }
   CardinalityCacheKey cache_key{
       ra_exe_unit,
-      estimator_cache_context(co, executor_, eo.outer_fragment_indices),
+      g_enable_result_reduction_pipeline
+          ? estimator_cache_context(co, executor_, eo.outer_fragment_indices)
+          : outer_fragment_cache_context(eo.outer_fragment_indices),
       &temporary_table_source_info_};
   try {
     auto cached_cardinality = executor_->getCachedCardinality(cache_key);
