@@ -28,6 +28,8 @@
 #include <numeric>
 
 extern bool g_enable_dynamic_watchdog;
+extern bool g_enable_result_reduction_pipeline;
+extern bool g_enable_partitioned_baseline_gpu_reduction;
 
 namespace {
 
@@ -35,13 +37,14 @@ bool use_multithreaded_reduction(const size_t entry_count) {
   return entry_count > 100000;
 }
 
-size_t baseline_reduction_entry_count(const size_t source_entry_count) {
-  CHECK_GT(source_entry_count, size_t(0));
-  constexpr size_t baseline_reduction_load_factor_denominator = 2;
-  CHECK_LE(
-      source_entry_count,
-      std::numeric_limits<size_t>::max() / baseline_reduction_load_factor_denominator);
-  return source_entry_count * baseline_reduction_load_factor_denominator;
+size_t baseline_reduction_hash(const int64_t* key,
+                               const uint32_t count,
+                               const size_t width) {
+  if (!g_enable_result_reduction_pipeline &&
+      !g_enable_partitioned_baseline_gpu_reduction) {
+    return key_hash(key, count, width);
+  }
+  return MurmurHash64A(key, count * width, 0);
 }
 
 size_t get_row_qw_count(const QueryMemoryDescriptor& query_mem_desc) {
@@ -671,8 +674,8 @@ GroupValueInfo get_group_value_columnar_reduction(int64_t* groups_buffer,
                                                   const size_t groups_buffer_entry_count,
                                                   const int64_t* key,
                                                   const uint32_t key_qw_count) {
-  size_t h =
-      MurmurHash64A(key, key_qw_count * sizeof(int64_t), 0) % groups_buffer_entry_count;
+  size_t h = baseline_reduction_hash(key, key_qw_count, sizeof(int64_t)) %
+             groups_buffer_entry_count;
   auto matching_gvi = get_matching_group_value_columnar_reduction(
       groups_buffer, h, key, key_qw_count, groups_buffer_entry_count);
   if (matching_gvi.first) {
@@ -796,7 +799,8 @@ GroupValueInfo result_set::get_group_value_reduction(
     const size_t that_entry_idx,
     const size_t that_entry_count,
     const size_t row_size_quad) {
-  size_t h = MurmurHash64A(key, key_count * key_width, 0) % groups_buffer_entry_count;
+  size_t h =
+      baseline_reduction_hash(key, key_count, key_width) % groups_buffer_entry_count;
   auto matching_gvi = get_matching_group_value_reduction(groups_buffer,
                                                          h,
                                                          key,
@@ -849,9 +853,8 @@ void ResultSetStorage::reduceOneEntryBaseline(int8_t* this_buff,
         QueryDescriptionType::GroupByBaselineHash);
   CHECK(!query_mem_desc_.hasKeylessHash());
   CHECK(query_mem_desc_.didOutputColumnar());
-  const auto key_off =
-      key_offset_colwise(that_entry_idx, 0, query_mem_desc_.didOutputColumnar());
-  if (isEmptyEntry(that_entry_idx, that_buff)) {
+  const auto key_off = key_offset_colwise(that_entry_idx, 0, that_entry_count);
+  if (that.isEmptyEntry(that_entry_idx, that_buff)) {
     return;
   }
   auto this_buff_i64 = reinterpret_cast<int64_t*>(this_buff);
@@ -1058,11 +1061,15 @@ void ResultSet::initializeStorage() const {
   }
 }
 
-// Driver for reductions. Needed because the result of a reduction on the baseline
-// layout, which can have collisions, cannot be done in place and something needs
-// to take the ownership of the new result set with the bigger underlying buffer.
 ResultSet* ResultSetManager::reduce(std::vector<ResultSet*>& result_sets,
                                     const size_t executor_id) {
+  return reduce(result_sets, executor_id, BaselineDestination::NewTable);
+}
+
+// Own a fresh destination when a kernel baseline table cannot be reused.
+ResultSet* ResultSetManager::reduce(std::vector<ResultSet*>& result_sets,
+                                    const size_t executor_id,
+                                    const BaselineDestination baseline_destination) {
   CHECK(!result_sets.empty());
   auto result_rs = result_sets.front();
   // A GPU result may deliberately defer its host copy. CPU reduction must never use
@@ -1078,29 +1085,58 @@ ResultSet* ResultSetManager::reduce(std::vector<ResultSet*>& result_sets,
   }
   if (first_result.query_mem_desc_.getQueryDescriptionType() ==
       QueryDescriptionType::GroupByBaselineHash) {
-    // Compacted baseline sources can still contain duplicate keys across fragments,
-    // so reduce the first source through the same insertion path as the rest.
-    const auto total_entry_count =
-        std::accumulate(result_sets.begin(),
-                        result_sets.end(),
-                        size_t(0),
-                        [](const size_t init, const ResultSet* rs) {
-                          return init + rs->query_mem_desc_.getEntryCount();
-                        });
-    CHECK(total_entry_count);
-    auto query_mem_desc = first_result.query_mem_desc_;
-    query_mem_desc.setEntryCount(baseline_reduction_entry_count(total_entry_count));
-    rs_.reset(new ResultSet(first_result.targets_,
-                            ExecutorDeviceType::CPU,
-                            query_mem_desc,
-                            row_set_mem_owner,
-                            0,
-                            0));
-    rs_->allocateStorage(first_result.target_init_vals_);
-    rs_->initializeStorage();
-    result = rs_->storage_.get();
-    result_rs = rs_.get();
-    first_result_set_to_reduce = 0;
+    size_t occupied = 0;
+    size_t max_source_capacity = 1;
+    const bool default_reduction = !g_enable_result_reduction_pipeline &&
+                                   !g_enable_partitioned_baseline_gpu_reduction;
+    bool reusable = default_reduction &&
+                    baseline_destination == BaselineDestination::ReuseKernelTableIfItFits;
+    for (const auto source : result_sets) {
+      const auto* storage = source->getStorage();
+      CHECK(storage);
+      const auto capacity = storage->getEntryCount();
+      max_source_capacity = std::max(capacity, max_source_capacity);
+      const bool plain = !source->hasMultipleStorages() && !source->isTruncated() &&
+                         source->isPermutationBufferEmpty();
+      const bool kernel_slots = plain && !source->isBaselineHashDenseForReduction();
+      reusable = reusable && kernel_slots;
+      // Count physical entries, never a LIMIT/OFFSET-truncated logical row count.
+      size_t rows = capacity;
+      if (default_reduction && kernel_slots) {
+        rows = 0;
+        for (size_t i = 0; i < capacity; ++i) {
+          rows += !storage->isEmptyEntry(i);
+        }
+      }
+      if (rows > std::numeric_limits<size_t>::max() - occupied) {
+        throw std::overflow_error("Baseline reduction row count overflow");
+      }
+      occupied += rows;
+    }
+    if (!reusable || max_source_capacity > first_result.getEntryCount() ||
+        occupied > first_result.getEntryCount()) {
+      if (occupied > std::numeric_limits<size_t>::max() / 2) {
+        throw std::overflow_error("Baseline reduction capacity overflow");
+      }
+      auto query_mem_desc = first_result.query_mem_desc_;
+      query_mem_desc.setEntryCount(std::max(max_source_capacity, occupied * 2));
+      rs_.reset(new ResultSet(first_result.targets_,
+                              ExecutorDeviceType::CPU,
+                              query_mem_desc,
+                              row_set_mem_owner,
+                              0,
+                              0));
+      rs_->allocateStorage(first_result.target_init_vals_);
+      rs_->initializeStorage();
+      result = rs_->storage_.get();
+      result_rs = rs_.get();
+      first_result_set_to_reduce = 0;
+    }
+    VLOG(1) << "CPU baseline reduction: destination="
+            << (result == &first_result ? "in_place" : "new_table")
+            << " capacity=" << result->getEntryCount()
+            << " first_capacity=" << first_result.getEntryCount()
+            << " union_upper_bound=" << occupied << " sources=" << result_sets.size();
   }
 
   auto& serialized_varlen_buffer = result_sets.front()->serialized_varlen_buffer_;
@@ -1139,6 +1175,7 @@ ResultSet* ResultSetManager::reduce(std::vector<ResultSet*>& result_sets,
   result_rs->clearDeviceColumnarBufferFragments();
   result_rs->clearDeviceRowwiseBufferFragments();
   result_rs->markDeviceColumnarCpuStorageValid();
+  result_rs->invalidateCachedRowCount();
   return result_rs;
 }
 
@@ -1261,7 +1298,7 @@ void ResultSetStorage::initializeColWise() const {
 
   // Key initialization
   for (size_t key_idx = 0; key_idx < key_count; ++key_idx) {
-    const auto first_key_off = key_offset_colwise(0, key_idx, key_count);
+    const auto first_key_off = key_offset_colwise(0, key_idx, entry_count);
     tbb::parallel_for(tbb::blocked_range<size_t>(0, entry_count, grain_size),
                       [&](const tbb::blocked_range<size_t>& range) {
                         for (size_t row_idx = range.begin(); row_idx != range.end();

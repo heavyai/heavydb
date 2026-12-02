@@ -3726,14 +3726,17 @@ ResultSetPtr try_reduce_perfect_hash_result_sets_on_gpu(
     return nullptr;
   }
   const auto& first = *perfect_hash_results.front();
+  if (first.getQueryMemDesc().didOutputColumnar()) {
+    return nullptr;
+  }
   const auto first_input_bytes =
       checked_size_multiply(first.entryCount(), first.getQueryMemDesc().getRowSize());
   const auto total_input_bytes =
       first_input_bytes
           ? checked_size_multiply(*first_input_bytes, perfect_hash_results.size())
           : std::nullopt;
-  if (first.getQueryMemDesc().didOutputColumnar() || !first_input_bytes ||
-      *first_input_bytes < kMinGpuPerfectHashReductionInputBytes || !total_input_bytes ||
+  if (!first_input_bytes || *first_input_bytes < kMinGpuPerfectHashReductionInputBytes ||
+      !total_input_bytes ||
       *total_input_bytes < kMinGpuPerfectHashReductionTotalInputBytes) {
     return nullptr;
   }
@@ -4914,9 +4917,10 @@ bool has_dense_baseline_hash_result(
                      });
 }
 
-ResultSetPtr reduce_baseline_hash_result_sets_with_rehashing(
+ResultSetPtr reduce_baseline_hash_result_sets_on_cpu(
     const std::vector<std::pair<ResultSetPtr, std::vector<size_t>>>& results_per_device,
-    const size_t executor_id) {
+    const size_t executor_id,
+    const ResultSetManager::BaselineDestination destination) {
   std::vector<ResultSet*> result_sets;
   result_sets.reserve(results_per_device.size());
   for (const auto& result : results_per_device) {
@@ -4924,13 +4928,11 @@ ResultSetPtr reduce_baseline_hash_result_sets_with_rehashing(
     result_sets.push_back(result.first.get());
   }
   ResultSetManager rs_manager;
-  rs_manager.reduce(result_sets, executor_id);
+  if (rs_manager.reduce(result_sets, executor_id, destination) == result_sets.front()) {
+    return results_per_device.front().first;
+  }
   auto reduced_results = rs_manager.getOwnResultSet();
   CHECK(reduced_results);
-  reduced_results->clearDeviceColumnarBufferFragments();
-  reduced_results->clearDeviceRowwiseBufferFragments();
-  reduced_results->markDeviceColumnarCpuStorageValid();
-  reduced_results->invalidateCachedRowCount();
   return reduced_results;
 }
 
@@ -4985,10 +4987,22 @@ ResultSetPtr Executor::reduceMultiDeviceResultSets(
   auto timer = DEBUG_TIMER(__func__);
   std::shared_ptr<ResultSet> reduced_results = results_per_device.front().first;
 
+  const bool baseline = query_mem_desc.getQueryDescriptionType() ==
+                        QueryDescriptionType::GroupByBaselineHash;
   int64_t compilation_queue_time = 0;
   if (results_per_device.size() > size_t(1)) {
-    const auto append_plan = get_baseline_groupby_append_plan(
-        ra_exe_unit, query_infos, query_mem_desc, results_per_device);
+    if (!g_enable_result_reduction_pipeline &&
+        !g_enable_partitioned_baseline_gpu_reduction && baseline) {
+      return reduce_baseline_hash_result_sets_on_cpu(
+          results_per_device,
+          executor_id_,
+          ResultSetManager::BaselineDestination::ReuseKernelTableIfItFits);
+    }
+    const auto append_plan =
+        g_enable_result_reduction_pipeline && baseline
+            ? get_baseline_groupby_append_plan(
+                  ra_exe_unit, query_infos, query_mem_desc, results_per_device)
+            : BaselineGroupByAppendPlan{};
     if (append_plan.kind == BaselineGroupByAppendPlan::Kind::AppendDisjoint) {
       if (ra_exe_unit.defer_sparse_baseline_append_compaction) {
         if (ra_exe_unit.deferred_sparse_baseline_filter &&
@@ -5041,8 +5055,7 @@ ResultSetPtr Executor::reduceMultiDeviceResultSets(
       appended_results->addCompilationQueueTime(compilation_queue_time);
       return appended_results;
     }
-    if (query_mem_desc.getQueryDescriptionType() ==
-        QueryDescriptionType::GroupByBaselineHash) {
+    if (baseline) {
       compact_sparse_baseline_hash_results(results_per_device, "before reduction");
       reduced_results = results_per_device.front().first;
       const auto total_entry_count = total_result_set_entry_count(results_per_device);
@@ -5067,12 +5080,15 @@ ResultSetPtr Executor::reduceMultiDeviceResultSets(
                 })) {
           return gpu_reduced;
         }
-        return reduce_baseline_hash_result_sets_with_rehashing(results_per_device,
-                                                               executor_id_);
+        return reduce_baseline_hash_result_sets_on_cpu(
+            results_per_device,
+            executor_id_,
+            ResultSetManager::BaselineDestination::NewTable);
       }
     }
-    if (query_mem_desc.getQueryDescriptionType() ==
-        QueryDescriptionType::GroupByPerfectHash) {
+    if (g_enable_result_reduction_pipeline &&
+        query_mem_desc.getQueryDescriptionType() ==
+            QueryDescriptionType::GroupByPerfectHash) {
       std::vector<ResultSetPtr> perfect_hash_results;
       perfect_hash_results.reserve(results_per_device.size());
       for (const auto& result : results_per_device) {
@@ -5094,8 +5110,10 @@ ResultSetPtr Executor::reduceMultiDeviceResultSets(
 
     for (size_t i = 1; i < results_per_device.size(); ++i) {
       auto reduction_source = results_per_device[i].first;
-      if (auto compacted_source = reduction_source->compactBaselineHashForReduction()) {
-        reduction_source = std::move(compacted_source);
+      if (baseline) {
+        if (auto compacted_source = reduction_source->compactBaselineHashForReduction()) {
+          reduction_source = std::move(compacted_source);
+        }
       }
       reduced_results->getStorage()->reduce(
           *(reduction_source->getStorage()), {}, reduction_code, executor_id_);
@@ -5106,6 +5124,7 @@ ResultSetPtr Executor::reduceMultiDeviceResultSets(
     reduced_results->invalidateCachedRowCount();
   }
   if (results_per_device.size() == size_t(1) && !g_enable_result_reduction_pipeline) {
+    reduced_results->materializeDeviceColumnarCpuStorageIfNeeded();
     reduced_results->clearDeviceColumnarBufferFragments();
     reduced_results->clearDeviceRowwiseBufferFragments();
     reduced_results->markDeviceColumnarCpuStorageValid();
