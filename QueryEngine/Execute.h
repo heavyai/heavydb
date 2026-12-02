@@ -1784,6 +1784,7 @@ class Executor {
   friend class QueryMemoryInitializer;
   friend class QueryFragmentDescriptor;
   friend class FragmentSkippingTest;
+  friend class CardinalityCacheSource;
   friend class QueryExecutionContext;
   friend class ResultSet;
   friend class InValuesBitmap;
