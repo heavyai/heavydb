@@ -9743,6 +9743,94 @@ TEST_F(Select, SkipFragments) {
     ExecutorDeviceType::CPU);
 }
 
+TEST_F(Select, ReduceLeafPreservesPartialGroupsBeforeTopN) {
+  const auto dt = ExecutorDeviceType::CPU;
+  const auto session = QR::get()->getSession();
+  auto executor = QR::get()->getExecutor();
+  std::map<int64_t, int64_t> merged;
+  for (const int leaf_id : {1, 2}) {
+    const std::string table = "reduce_leaf_" + std::to_string(leaf_id);
+    run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
+    run_ddl_statement("CREATE TABLE " + table + " (g INT, n INT);");
+    ScopeGuard drop_table = [&] { run_ddl_statement("DROP TABLE " + table + ";"); };
+    run_multiple_agg(
+        "INSERT INTO " + table + " VALUES (" + std::to_string(leaf_id) + ",101),(3,100);",
+        dt);
+    const auto sql =
+        "SELECT g, SUM(n) FROM " + table + " GROUP BY g ORDER BY 2 DESC LIMIT 1;";
+    RelAlgExecutor leaf(executor.get(),
+                        QR::get()->getRelAlgDag(sql),
+                        *session,
+                        QR::create_query_state(session, sql));
+    const auto root = leaf.getRootRelAlgNodeShPtr();
+    ASSERT_NE(nullptr, dynamic_cast<const RelSort*>(root.get()));
+    RaExecutionSequence seq(std::make_unique<RaExecutionDesc>(root.get()));
+    ScopeGuard finish_leaf = [&] { leaf.cleanupPostExecution(); };
+    leaf.prepareLeafExecution(leaf.computeColRangesCache(),
+                              leaf.computeStringDictionaryGenerations(),
+                              leaf.computeTableGenerations());
+    const auto result = leaf.executeRelAlgQuerySingleStep(
+        seq, 0, CompilationOptions::defaults(dt), ExecutionOptions::defaults(), nullptr);
+    ASSERT_EQ(MergeType::Reduce, result.merge_type);
+    const auto rows = result.result.getRows();
+    ASSERT_EQ(2U, rows->rowCount());
+    for (size_t i = 0; i < 2; ++i) {
+      auto row = rows->getNextRow(false, false);
+      ASSERT_EQ(2U, row.size());
+      merged[v<int64_t>(row[0])] += v<int64_t>(row[1]);
+    }
+  }
+  const std::map<int64_t, int64_t> expected{{1, 101}, {2, 101}, {3, 200}};
+  EXPECT_EQ(expected, merged);
+}
+
+TEST_F(Select, LeafCleanupRefreshesFragmentsAfterSuccessAndError) {
+  const auto cpu = ExecutorDeviceType::CPU;
+  const auto session = QR::get()->getSession();
+  const auto executor = QR::get()->getExecutor();
+  run_ddl_statement("CREATE TABLE leaf_lifetime (v INT) WITH (fragment_size=1);");
+  ScopeGuard drop = [] { run_ddl_statement("DROP TABLE leaf_lifetime;"); };
+  auto& catalog = session->getCatalog();
+  const shared::TableKey key{catalog.getDatabaseId(),
+                             catalog.getMetadataForTable("leaf_lifetime")->tableId};
+  const auto run_leaf = [&](const std::string& aggregate,
+                            const size_t fragments,
+                            const int64_t expected) {
+    const auto sql = "SELECT " + aggregate + "(v) FROM leaf_lifetime;";
+    RelAlgExecutor leaf(executor.get(),
+                        QR::get()->getRelAlgDag(sql),
+                        *session,
+                        QR::create_query_state(session, sql));
+    ScopeGuard finish_leaf = [&] { leaf.cleanupPostExecution(); };
+    leaf.prepareLeafExecution(leaf.computeColRangesCache(),
+                              leaf.computeStringDictionaryGenerations(),
+                              leaf.computeTableGenerations());
+    ASSERT_EQ(fragments, executor->getTableInfo(key).fragments.size());
+    const auto root = leaf.getRootRelAlgNodeShPtr();
+    RaExecutionSequence seq(std::make_unique<RaExecutionDesc>(root.get()));
+    const auto step = leaf.executeRelAlgQuerySingleStep(
+        seq, 0, CompilationOptions::defaults(cpu), ExecutionOptions::defaults(), nullptr);
+    const auto rows = step.result.getRows();
+    ASSERT_EQ(size_t(1), rows->rowCount());
+    const auto row = rows->getNextRow(false, false);
+    ASSERT_EQ(size_t(1), row.size());
+    EXPECT_EQ(expected, v<int64_t>(row.front()));
+  };
+  run_ddl_statement("INSERT INTO leaf_lifetime VALUES (2);");
+  ASSERT_NO_FATAL_FAILURE(run_leaf("SUM", 1, 2));
+  run_ddl_statement("INSERT INTO leaf_lifetime VALUES (3);");
+  try {
+    run_leaf("SINGLE_VALUE", 2, 0);
+    FAIL() << "Expected SINGLE_VALUE to reject the two distinct values";
+  } catch (const std::runtime_error& e) {
+    ASSERT_NE(std::string::npos,
+              std::string(e.what()).find("Multiple distinct values encountered"))
+        << e.what();
+  }
+  run_ddl_statement("INSERT INTO leaf_lifetime VALUES (5);");
+  ASSERT_NO_FATAL_FAILURE(run_leaf("SUM", 3, 10));
+}
+
 TEST_F(Select, PerDeviceCardinality) {
   for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
     SKIP_NO_GPU();

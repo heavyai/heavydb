@@ -1074,8 +1074,7 @@ class Executor {
                           std::list<std::shared_ptr<Chunk_NS::Chunk>>&,
                           DeviceAllocator* device_allocator,
                           const size_t thread_idx,
-                          const bool allow_runtime_interrupt,
-                          const bool materializes_for_later_step);
+                          const bool allow_runtime_interrupt);
 
   FetchResult fetchUnionChunks(const ColumnFetcher&,
                                const RelAlgExecutionUnit& ra_exe_unit,

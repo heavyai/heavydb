@@ -698,10 +698,9 @@ size_t RelAlgExecutor::getOuterFragmentCount(const CompilationOptions& co,
   const auto& ra = query_dag_->getRootNode();
 
   auto lock = executor_->acquireExecuteMutex();
-  ScopeGuard row_set_holder = [this] { cleanupPostExecution(); };
+  ScopeGuard finish_query = [this] { cleanupPostExecution(); };
   setupCaching(&ra);
 
-  ScopeGuard restore_metainfo_cache = [this] { executor_->clearMetaInfoCache(); };
   auto ed_seq = RaExecutionSequence(&ra, executor_, eo.just_validate);
 
   if (!getSubqueries().empty()) {
@@ -897,10 +896,9 @@ ExecutionResult RelAlgExecutor::executeRelAlgQueryNoRetry(const CompilationOptio
   // Notify foreign tables to load prior to caching
   prepare_foreign_table_for_execution(ra);
 
-  ScopeGuard row_set_holder = [this] { cleanupPostExecution(); };
+  ScopeGuard finish_query = [this] { cleanupPostExecution(); };
   setupCaching(&ra);
 
-  ScopeGuard restore_metainfo_cache = [this] { executor_->clearMetaInfoCache(); };
   auto ed_seq = RaExecutionSequence(&ra, executor_, eo.just_validate);
 
   if (just_explain_plan) {
@@ -978,6 +976,7 @@ Executor* RelAlgExecutor::getExecutor() const {
 
 void RelAlgExecutor::cleanupPostExecution() {
   CHECK(executor_);
+  executor_->clearMetaInfoCache();
   executor_->row_set_mem_owner_ = nullptr;
 }
 
@@ -1686,7 +1685,8 @@ QueryStepExecutionResult RelAlgExecutor::executeRelAlgQuerySingleStep(
         CHECK_EQ(temp_seq.size(), size_t(1));
         ExecutionOptions eo_copy = eo;
         eo_copy.just_validate = eo.just_validate || sort->isEmptyResult();
-        // Use subseq to avoid clearing existing temporary tables
+        const auto merge = merge_type(source);
+        // A local Top-N is not a bound on the groups that win after reduction.
         return {executeRelAlgSubSeq(temp_seq,
                                     std::make_pair(0, 1),
                                     co_copied,
@@ -1694,8 +1694,10 @@ QueryStepExecutionResult RelAlgExecutor::executeRelAlgQuerySingleStep(
                                     skip_device_id_selection,
                                     nullptr,
                                     0,
-                                    source_work_unit.exe_unit.sort_info),
-                merge_type(source),
+                                    merge == MergeType::Reduce
+                                        ? SortInfo()
+                                        : source_work_unit.exe_unit.sort_info),
+                merge,
                 source->getId(),
                 false};
       }

@@ -818,7 +818,6 @@ declare i64* @get_group_value_fast_with_original_key(i64*, i64, i64, i64, i64, i
 declare i32 @get_columnar_group_bin_offset(i64*, i64, i64, i64);
 declare i64 @baseline_hash_join_idx_32(i8*, i8*, i64, i64);
 declare i64 @baseline_hash_join_idx_64(i8*, i8*, i64, i64);
-declare i64 @ranked_bitmap_hash_join_idx(i8*, i64, i64, i64, i64, i64, i64, i64);
 declare i64 @get_composite_key_index_32(i32*, i64, i32*, i64);
 declare i64 @get_composite_key_index_64(i64*, i64, i64*, i64);
 declare i64 @get_bucket_key_for_range_compressed(i8*, i64, double);
@@ -2234,14 +2233,13 @@ void Executor::initializeNVPTXBackend() const {
 
 // A small number of runtime functions don't get through CgenState::emitCall. List them
 // explicitly here and always clone their implementation from the runtime module.
-constexpr std::array<std::string_view, 20> TARGET_RUNTIME_FUNCTIONS_FOR_MODULE_CLONING{
+constexpr std::array<std::string_view, 18> TARGET_RUNTIME_FUNCTIONS_FOR_MODULE_CLONING{
     {"query_stub_hoisted_literals",
      "multifrag_query_hoisted_literals",
      "query_stub",
      "multifrag_query",
      "fixed_width_int_decode",
      "fixed_width_unsigned_decode",
-     "segmented_column_ptr",
      "diff_fixed_width_int_decode",
      "fixed_width_double_decode",
      "fixed_width_float_decode",
@@ -2253,8 +2251,7 @@ constexpr std::array<std::string_view, 20> TARGET_RUNTIME_FUNCTIONS_FOR_MODULE_C
      "group_buff_idx_impl",
      "init_shared_mem",
      "init_shared_mem_nop",
-     "write_back_nop",
-     "ranked_bitmap_hash_join_idx"}};
+     "write_back_nop"}};
 bool CodeGenerator::alwaysCloneRuntimeFunction(const llvm::Function* func) {
   auto const candidate_func_name = func->getName().str();
   return std::any_of(TARGET_RUNTIME_FUNCTIONS_FOR_MODULE_CLONING.begin(),

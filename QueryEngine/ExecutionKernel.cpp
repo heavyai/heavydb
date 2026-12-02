@@ -380,8 +380,7 @@ void ExecutionKernel::runImpl(Executor* executor,
                                                 chunks,
                                                 device_allocator,
                                                 thread_idx,
-                                                eo.allow_runtime_query_interrupt,
-                                                eo.materializes_for_later_step);
+                                                eo.allow_runtime_query_interrupt);
     if (fetch_result->fragment_info.num_rows.empty()) {
       return;
     }
@@ -681,30 +680,10 @@ void KernelSubtask::runImpl(Executor* executor) {
   const auto arena_thread_idx = tbb::this_task_arena::current_thread_index();
   const size_t query_thread_idx =
       arena_thread_idx >= 0 ? static_cast<size_t>(arena_thread_idx) : thread_idx_;
-  const bool collect_results_per_subtask =
-      kernel_.query_mem_desc.getQueryDescriptionType() ==
-          QueryDescriptionType::Projection &&
-      !ra_exe_unit_for_launch.estimator;
-  auto subtask_query_mem_desc = kernel_.query_mem_desc;
-  if (collect_results_per_subtask) {
-    size_t subtask_entry_count = num_rows_to_process_;
-    if (query_has_inner_join(ra_exe_unit_for_launch)) {
-      subtask_entry_count *= ra_exe_unit_for_launch.input_descs.size();
-    }
-    if (ra_exe_unit_for_launch.scan_limit != 0) {
-      subtask_entry_count =
-          std::max(subtask_query_mem_desc.getEntryCount(), subtask_entry_count);
-    }
-    subtask_query_mem_desc.setEntryCount(std::max(size_t(1), subtask_entry_count));
-  }
-  const auto& query_mem_desc =
-      collect_results_per_subtask ? subtask_query_mem_desc : kernel_.query_mem_desc;
-  std::unique_ptr<QueryExecutionContext> subtask_query_exe_context_owned;
-  auto& thread_query_exe_context_owned =
+  // Only grouped workloads and estimators enter the CPU subtask scheduler.
+  const auto& query_mem_desc = kernel_.query_mem_desc;
+  auto& query_exe_context_owned =
       shared_context_.getExecutionContextForThread(query_thread_idx);
-  auto& query_exe_context_owned = collect_results_per_subtask
-                                      ? subtask_query_exe_context_owned
-                                      : thread_query_exe_context_owned;
   const bool do_render = kernel_.render_info_ && kernel_.render_info_->isInSitu();
   const CompilationResult& compilation_result =
       kernel_.query_comp_desc.getCompilationResult();
@@ -754,8 +733,7 @@ void KernelSubtask::runImpl(Executor* executor) {
   QueryExecutionContext* query_exe_context{query_exe_context_owned.get()};
   CHECK(query_exe_context);
   int32_t err{0};
-  ResultSetPtr subtask_results;
-  auto subtask_results_ptr = collect_results_per_subtask ? &subtask_results : nullptr;
+  // The shared per-thread context is reduced after all of its subtasks finish.
   bool optimize_cuda_block_and_grid_sizes =
       kernel_.chosen_device_type == ExecutorDeviceType::GPU &&
       kernel_.eo.optimize_cuda_block_and_grid_sizes;
@@ -763,7 +741,7 @@ void KernelSubtask::runImpl(Executor* executor) {
     err = executor->executePlanWithoutGroupBy(ra_exe_unit_for_launch,
                                               compilation_result,
                                               kernel_.query_comp_desc.hoistLiterals(),
-                                              subtask_results_ptr,
+                                              nullptr,
                                               ra_exe_unit_for_launch.target_exprs,
                                               kernel_.chosen_device_type,
                                               fetch_result_->col_buffers,
@@ -780,12 +758,10 @@ void KernelSubtask::runImpl(Executor* executor) {
                                               optimize_cuda_block_and_grid_sizes,
                                               start_rowid_ + num_rows_to_process_);
   } else {
-    const auto scan_limit =
-        collect_results_per_subtask ? int64_t(0) : ra_exe_unit_for_launch.scan_limit;
     err = executor->executePlanWithGroupBy(ra_exe_unit_for_launch,
                                            compilation_result,
                                            kernel_.query_comp_desc.hoistLiterals(),
-                                           subtask_results_ptr,
+                                           nullptr,
                                            kernel_.chosen_device_type,
                                            fetch_result_->col_buffers,
                                            outer_tab_frag_ids,
@@ -794,7 +770,7 @@ void KernelSubtask::runImpl(Executor* executor) {
                                            executor->getDataMgr(),
                                            kernel_.chosen_device_id,
                                            outer_table_key,
-                                           scan_limit,
+                                           ra_exe_unit_for_launch.scan_limit,
                                            start_rowid_,
                                            ra_exe_unit_for_launch.input_descs.size(),
                                            kernel_.eo.with_dynamic_watchdog,
@@ -810,9 +786,6 @@ void KernelSubtask::runImpl(Executor* executor) {
         err,
         kernel_.query_mem_desc.getQueryDescriptionType(),
         kernel_.kernel_dispatch_mode == ExecutorDispatchMode::MultifragmentKernel);
-  }
-  if (subtask_results) {
-    shared_context_.addDeviceResults(std::move(subtask_results), outer_tab_frag_ids);
   }
 }
 
