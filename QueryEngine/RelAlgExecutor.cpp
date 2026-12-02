@@ -30,12 +30,15 @@
 #include "QueryEngine/RelAlgOptimizer.h"
 #include "QueryEngine/RelAlgTranslator.h"
 #include "QueryEngine/RelAlgVisitor.h"
+#include "QueryEngine/ResultCacheLayout.h"
 #include "QueryEngine/ResultSetBuilder.h"
 #include "QueryEngine/RexVisitor.h"
 #include "QueryEngine/TableOptimizer.h"
 #include "QueryEngine/Visitors/CommonVisitors.h"
 #include "QueryEngine/Visitors/RelAlgDagViewer.h"
+#include "QueryEngine/WideDecimalProject.h"
 #include "QueryEngine/WindowContext.h"
+#include "Shared/ScalableDecimalOps.h"
 #include "Shared/TypedDataAccessors.h"
 #include "Shared/measure.h"
 #include "Shared/misc.h"
@@ -1645,9 +1648,11 @@ QueryStepExecutionResult RelAlgExecutor::executeRelAlgQuerySingleStep(
     const RaExecutionSequence& seq,
     const size_t step_idx,
     const CompilationOptions& co,
-    const ExecutionOptions& eo,
+    const ExecutionOptions& eo_in,
     RenderInfo* render_info) {
   INJECT_TIMER(executeRelAlgQueryStep);
+  auto eo = eo_in;
+  eo.accepts_wide_decimal_result = false;
 
   auto exe_desc_ptr = seq.getDescriptor(step_idx);
   CHECK(exe_desc_ptr);
@@ -2128,6 +2133,7 @@ void RelAlgExecutor::executeRelAlgStep(const RaExecutionSequence& seq,
   }
   ExecutionOptions eo_copied = eo;
   CompilationOptions co_copied = co;
+  eo_copied.accepts_wide_decimal_result = eo.accepts_wide_decimal_result && !render_info;
   const bool materializes_for_later_step = step_idx + 1 < seq.size();
   if (g_enable_result_reduction_pipeline && materializes_for_later_step &&
       co_copied.device_type == ExecutorDeviceType::GPU && co_copied.allow_lazy_fetch &&
@@ -2170,9 +2176,12 @@ void RelAlgExecutor::executeRelAlgStep(const RaExecutionSequence& seq,
   }
 
   setHasStepForUnion(seq.hasQueryStepForUnion());
-  const bool can_use_local_result_reuse = g_enable_result_reduction_pipeline &&
-                                          !eo.just_explain && !eo.just_validate &&
-                                          !render_info;
+  const bool recycler_enabled = canUseResultsetCache(eo);
+  const bool local_reuse_enabled = g_enable_result_reduction_pipeline &&
+                                   !eo.just_explain && !eo.just_validate && !render_info;
+  const bool layout_reusable = !(recycler_enabled || local_reuse_enabled) ||
+                               !has_context_dependent_decimal_output(body);
+  const bool can_use_local_result_reuse = local_reuse_enabled && layout_reusable;
   const bool can_use_intra_query_cache = can_use_local_result_reuse;
   const auto can_reuse_shape = [&](const ExecutionResult& result) {
     // A subsequence can return early and a no-op aggregate forwards its input.
@@ -2373,7 +2382,7 @@ void RelAlgExecutor::executeRelAlgStep(const RaExecutionSequence& seq,
   // let's check whether we have a cached query resultset of the input query
   // note that the resultset recycling for a top sort node query will be handled
   // within executeSort(body) function
-  if (canUseResultsetCache(eo) && has_valid_query_plan_dag(body) &&
+  if (layout_reusable && recycler_enabled && has_valid_query_plan_dag(body) &&
       !dynamic_cast<const RelSort*>(body)) {
     if (auto cached_resultset =
             executor_->getResultSetRecyclerHolder().getCachedQueryResultSet(
@@ -2884,11 +2893,71 @@ std::shared_ptr<Analyzer::Expr> cast_dict_to_none(
   return input;
 }
 
+const RelAlgNode* terminal_node(RelAlgDag* dag) {
+  // Single-step execution and nested subqueries can have a hint-only DAG.
+  return dag && !dag->getNodes().empty() ? dag->getNodes().back().get() : nullptr;
+}
+
+bool is_final_result_input(const RelAlgNode* root, const RelAlgNode* node) {
+  const auto* sort = dynamic_cast<const RelSort*>(root);
+  return root == node || (sort && sort->inputCount() == 1 && sort->getInput(0) == node);
+}
+
+// Build the product from the original factors, before ordinary arithmetic
+// translation coerces them to a common type. SQL casts remain part of each factor.
+std::shared_ptr<Analyzer::BinOper> wide_decimal_product(
+    const RexScalar* rex,
+    const RelAlgTranslator& translator,
+    const bool for_sum,
+    const unsigned depth = 0) {
+  const auto* op = dynamic_cast<const RexOperator*>(rex);
+  if (!op || op->getOperator() != kMULTIPLY || op->size() != 2 || depth >= 2) {
+    return nullptr;
+  }
+  const auto factor = [&](const RexScalar* source) -> std::shared_ptr<Analyzer::Expr> {
+    if (const auto* child = dynamic_cast<const RexOperator*>(source);
+        child && child->getOperator() == kMULTIPLY) {
+      return wide_decimal_product(source, translator, for_sum, depth + 1);
+    }
+    return translator.translate(source);
+  };
+  auto lhs = factor(op->getOperand(0));
+  auto rhs = factor(op->getOperand(1));
+  if (!Analyzer::BinOper::supports_wide_decimal_product(lhs.get(), rhs.get())) {
+    return nullptr;
+  }
+  if (!for_sum && !depth &&
+      lhs->get_type_info().get_dimension() + rhs->get_type_info().get_dimension() <=
+          std::numeric_limits<int64_t>::digits10) {
+    return nullptr;
+  }
+  return Analyzer::BinOper::make_wide_decimal_product(std::move(lhs), std::move(rhs));
+}
+
+std::shared_ptr<Analyzer::Expr> wide_decimal_target(const RexScalar* rex,
+                                                    const RelAlgTranslator& translator,
+                                                    bool for_sum) {
+  const auto* op = dynamic_cast<const RexOperator*>(rex);
+  if (op && op->getOperator() == kCAST && op->size() == 1) {
+    auto dest = op->getType();
+    if (dest.is_decimal() && dest.get_dimension() > 0 &&
+        dest.get_dimension() <= std::numeric_limits<int64_t>::digits10) {
+      if (auto product = wide_decimal_product(op->getOperand(0), translator, for_sum)) {
+        dest.set_notnull(product->get_type_info().get_notnull());
+        return makeExpr<Analyzer::UOper>(dest, false, kCAST, std::move(product));
+      }
+    }
+    return nullptr;
+  }
+  return wide_decimal_product(rex, translator, for_sum);
+}
+
 template <class RA>
 std::vector<std::shared_ptr<Analyzer::Expr>> translate_scalar_sources(
     const RA* ra_node,
     const RelAlgTranslator& translator,
-    const ::ExecutorType executor_type) {
+    const ::ExecutorType executor_type,
+    const bool terminal_projection = false) {
   std::vector<std::shared_ptr<Analyzer::Expr>> scalar_sources;
   const size_t scalar_sources_size = get_scalar_sources_size(ra_node);
   VLOG(3) << "get_scalar_sources_size("
@@ -2902,6 +2971,12 @@ std::vector<std::shared_ptr<Analyzer::Expr>> translate_scalar_sources(
       continue;
     }
 
+    if (terminal_projection) {
+      if (auto product = wide_decimal_target(scalar_rex, translator, false)) {
+        scalar_sources.push_back(std::move(product));
+        continue;
+      }
+    }
     const auto scalar_expr =
         rewrite_array_elements(translator.translate(scalar_rex).get());
     const auto rewritten_expr = rewrite_expr(scalar_expr.get());
@@ -2988,15 +3063,32 @@ std::vector<Analyzer::Expr*> translate_targets(
     const std::list<std::shared_ptr<Analyzer::Expr>>& groupby_exprs,
     const RelCompound* compound,
     const RelAlgTranslator& translator,
-    const ExecutorType executor_type) {
+    const ExecutorType executor_type,
+    const bool terminal_native) {
   std::vector<Analyzer::Expr*> target_exprs;
   for (size_t i = 0; i < compound->size(); ++i) {
     const auto target_rex = compound->getTargetExpr(i);
     const auto target_rex_agg = dynamic_cast<const RexAgg*>(target_rex);
     std::shared_ptr<Analyzer::Expr> target_expr;
     if (target_rex_agg) {
-      target_expr =
-          RelAlgTranslator::translateAggregateRex(target_rex_agg, scalar_sources);
+      const auto kind = target_rex_agg->getKind();
+      if (terminal_native && target_rex_agg->size() == 1 &&
+          ((kind == kSUM && !target_rex_agg->isDistinct()) ||
+           shared::is_any<kMIN, kMAX>(kind))) {
+        const size_t idx = target_rex_agg->getOperand(0);
+        if (auto product = wide_decimal_target(
+                compound->getScalarSource(idx), translator, kind == kSUM)) {
+          // Another aggregate can consume the same source with different semantics.
+          auto aggregate_sources = scalar_sources;
+          aggregate_sources.at(idx) = std::move(product);
+          target_expr =
+              RelAlgTranslator::translateAggregateRex(target_rex_agg, aggregate_sources);
+        }
+      }
+      if (!target_expr) {
+        target_expr =
+            RelAlgTranslator::translateAggregateRex(target_rex_agg, scalar_sources);
+      }
     } else {
       const auto target_rex_scalar = dynamic_cast<const RexScalar*>(target_rex);
       const auto target_rex_ref = dynamic_cast<const RexRef*>(target_rex_scalar);
@@ -3006,7 +3098,8 @@ std::vector<Analyzer::Expr*> translate_targets(
         CHECK_LE(ref_idx, groupby_exprs.size());
         const auto groupby_expr = *std::next(groupby_exprs.begin(), ref_idx - 1);
         target_expr = var_ref(groupby_expr.get(), Analyzer::Var::kGROUPBY, ref_idx);
-      } else {
+      } else if (!terminal_native || !(target_expr = wide_decimal_target(
+                                           target_rex_scalar, translator, false))) {
         target_expr =
             rewrite_array_elements(translator.translate(target_rex_scalar).get());
         auto rewritten_expr = rewrite_expr(target_expr.get());
@@ -3558,6 +3651,36 @@ ExecutionResult RelAlgExecutor::executeProject(
     const std::optional<size_t> previous_count,
     const std::vector<size_t>& device_resident_output_column_indices) {
   auto timer = DEBUG_TIMER(__func__);
+  if (g_enable_scalable_decimal_ops && project->inputCount() == 1) {
+    const auto input = dynamic_cast<const RelCompound*>(project->getInput(0));
+    const auto it =
+        input ? temporary_tables_.find(-input->getId()) : temporary_tables_.end();
+    if (it != temporary_tables_.end() && it->second) {
+      const auto& rows = it->second;
+      const auto& targets = rows->getTargetInfos();
+      if (std::any_of(targets.begin(), targets.end(), [](const auto& target) {
+            return target.wide_decimal_layout != WideDecimalLayout::None;
+          })) {
+        const auto plan = wide_decimal_project::match(project, input);
+        if (!query_dag_ || project != &query_dag_->getRootNode() || !plan ||
+            eo.just_explain || eo.just_validate || eo.just_calcite_explain ||
+            render_info || eo.executor_type != ExecutorType::Native) {
+          throw std::runtime_error("Unsupported consumer of a wide DECIMAL aggregate");
+        }
+        std::vector<TargetMetaInfo> meta;
+        for (size_t i = 0; i < plan->size(); ++i) {
+          const auto& slot = plan->at(i);
+          meta.emplace_back(project->getFieldName(i),
+                            slot.cast.value_or(rows->getColType(slot.input)));
+        }
+        auto projected =
+            rows->projectWideDecimal(*plan, meta, executor_, eo.output_columnar_hint);
+        project->setOutputMetainfo(meta);
+        projected->setQueueTime(queue_time_ms);
+        return {projected, meta};
+      }
+    }
+  }
   auto work_unit = createProjectWorkUnit(project, SortInfo(), eo);
   work_unit.exe_unit.device_resident_output_column_indices =
       device_resident_output_column_indices;
@@ -4572,8 +4695,8 @@ ExecutionResult RelAlgExecutor::executeSort(const RelSort* sort,
     SortInfo sort_info{order_entries, sort_algorithm, limit, offset};
     auto source_query_plan_dag = QueryPlanDagExtractor::applyLimitClauseToCacheKey(
         source_node->getQueryPlanDagHash(), sort_info);
-    if (canUseResultsetCache(eo) && has_valid_query_plan_dag(source_node) &&
-        !sort->isEmptyResult()) {
+    if (canUseResultsetCache(eo) && !has_context_dependent_decimal_output(source_node) &&
+        has_valid_query_plan_dag(source_node) && !sort->isEmptyResult()) {
       if (auto cached_resultset =
               executor_->getResultSetRecyclerHolder().getCachedQueryResultSet(
                   source_query_plan_dag)) {
@@ -6357,7 +6480,8 @@ ExecutionResult RelAlgExecutor::executeWorkUnit(
     }
   };
 
-  auto use_resultset_cache = canUseResultsetCache(eo);
+  auto use_resultset_cache =
+      canUseResultsetCache(eo) && !has_context_dependent_decimal_output(body);
   for (const auto& table_info : table_infos) {
     const auto db_id = table_info.table_key.db_id;
     if (db_id > 0) {
@@ -7435,12 +7559,19 @@ RelAlgExecutor::WorkUnit RelAlgExecutor::createCompoundWorkUnit(
   const auto scalar_sources =
       translate_scalar_sources(compound, translator, eo.executor_type);
   const auto groupby_exprs = translate_groupby_exprs(compound, scalar_sources);
-  const auto target_exprs = translate_targets(target_exprs_owned_,
-                                              scalar_sources,
-                                              groupby_exprs,
-                                              compound,
-                                              translator,
-                                              eo.executor_type);
+  const auto target_exprs = translate_targets(
+      target_exprs_owned_,
+      scalar_sources,
+      groupby_exprs,
+      compound,
+      translator,
+      eo.executor_type,
+      g_enable_scalable_decimal_ops && eo.executor_type == ExecutorType::Native &&
+          eo.accepts_wide_decimal_result && !compound->isUpdateViaSelect() &&
+          !compound->isDeleteViaSelect() &&
+          (is_final_result_input(terminal_node(query_dag_.get()), compound) ||
+           wide_decimal_project::match(terminal_node(query_dag_.get()), compound)
+               .has_value()));
 
   auto query_hint = get_query_hint_for_work_unit(query_dag_.get(), compound);
   CHECK_EQ(compound->size(), target_exprs.size());
@@ -8047,8 +8178,14 @@ RelAlgExecutor::WorkUnit RelAlgExecutor::createProjectWorkUnit(
   }
   RelAlgTranslator translator(
       query_state_, executor_, input_to_nest_level, join_types, now_, eo.just_explain);
-  const auto target_exprs_owned =
-      translate_scalar_sources(project, translator, eo.executor_type);
+  const auto target_exprs_owned = translate_scalar_sources(
+      project,
+      translator,
+      eo.executor_type,
+      g_enable_scalable_decimal_ops && eo.executor_type == ExecutorType::Native &&
+          eo.accepts_wide_decimal_result && !project->isUpdateViaSelect() &&
+          !project->isDeleteViaSelect() &&
+          is_final_result_input(terminal_node(query_dag_.get()), project));
 
   target_exprs_owned_.insert(
       target_exprs_owned_.end(), target_exprs_owned.begin(), target_exprs_owned.end());

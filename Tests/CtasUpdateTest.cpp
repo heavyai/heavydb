@@ -10,6 +10,7 @@
 #include "DBHandlerTestHelpers.h"
 #include "LockMgr/LockMgr.h"
 #include "QueryEngine/ErrorHandling.h"
+#include "Shared/ScalableDecimalOps.h"
 #include "TestHelpers.h"
 
 // uncomment to run full test suite
@@ -2536,6 +2537,41 @@ class Select : public DBHandlerTestFixture {
   void TearDown() override { DBHandlerTestFixture::TearDown(); }
 };
 
+class WideDecimalItas : public DBHandlerTestFixture {
+ protected:
+  void TearDown() override {
+    sql("DROP TABLE IF EXISTS wide_decimal_itas_dst;");
+    sql("DROP TABLE IF EXISTS wide_decimal_itas_src;");
+    DBHandlerTestFixture::TearDown();
+  }
+};
+
+TEST_F(WideDecimalItas, PersistsFittingProductsAndSumsAtDestinationScale) {
+  sql("DROP TABLE IF EXISTS wide_decimal_itas_src;");
+  sql("DROP TABLE IF EXISTS wide_decimal_itas_dst;");
+  // The ordinary product has the destination's precision and scale. The opt-in
+  // product has wider metadata, but every non-NULL value still fits FIXED(32).
+  sql(g_enable_scalable_decimal_ops
+          ? "CREATE TABLE wide_decimal_itas_src(g INT,a DECIMAL(15,2),b DECIMAL(15,3));"
+          : "CREATE TABLE wide_decimal_itas_src(g INT,a DECIMAL(4,2),b DECIMAL(5,3));");
+  sql("CREATE TABLE wide_decimal_itas_dst(g INT, v DECIMAL(9,5) ENCODING FIXED(32));");
+  sql("INSERT INTO wide_decimal_itas_src VALUES(1,2.00,0.150),(1,3.00,0.100),"
+      "(2,-2.00,0.150),(3,NULL,0.150);");
+  sql("INSERT INTO wide_decimal_itas_dst SELECT g,a*b FROM wide_decimal_itas_src;");
+  sqlAndCompareResult("SELECT COUNT(*) FROM wide_decimal_itas_dst;", {{i(4)}});
+  sqlAndCompareResult("SELECT g FROM wide_decimal_itas_dst WHERE v=0.30000 ORDER BY g;",
+                      {{i(1)}, {i(1)}});
+  sqlAndCompareResult("SELECT g FROM wide_decimal_itas_dst WHERE v=-0.30000;", {{i(2)}});
+  sqlAndCompareResult("SELECT g FROM wide_decimal_itas_dst WHERE v IS NULL;", {{i(3)}});
+  sql("TRUNCATE TABLE wide_decimal_itas_dst;");
+  sql("INSERT INTO wide_decimal_itas_dst SELECT g,SUM(a*b) FROM wide_decimal_itas_src "
+      "GROUP BY g;");
+  sqlAndCompareResult("SELECT g FROM wide_decimal_itas_dst WHERE v=0.60000;", {{i(1)}});
+  sqlAndCompareResult("SELECT g FROM wide_decimal_itas_dst WHERE v=-0.30000;", {{i(2)}});
+  sqlAndCompareResult("SELECT g FROM wide_decimal_itas_dst WHERE v IS NULL;", {{i(3)}});
+  sqlAndCompareResult("SELECT COUNT(*) FROM wide_decimal_itas_dst;", {{i(3)}});
+}
+
 TEST_F(Select, CtasItasValidation) {
   auto drop_table = []() {
     sql("DROP TABLE IF EXISTS CTAS_ITAS_VALIDATION_1;");
@@ -3836,7 +3872,12 @@ INSTANTIATE_TEST_SUITE_P(
 int main(int argc, char* argv[]) {
   TestHelpers::init_logger_stderr_only(argc, argv);
   testing::InitGoogleTest(&argc, argv);
-  DBHandlerTestFixture::initTestArgs(argc, argv);
+  po::options_description desc("Options");
+  desc.add_options()(
+      "enable-scalable-decimal-ops",
+      po::value<bool>(&g_enable_scalable_decimal_ops)->implicit_value(true),
+      "Enable scalable decimal operations before Calcite starts");
+  DBHandlerTestFixture::initTestArgs(argc, argv, desc);
 
   int err{0};
   try {

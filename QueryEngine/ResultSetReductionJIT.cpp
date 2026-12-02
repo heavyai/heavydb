@@ -6,6 +6,7 @@
 #include "ResultSetReductionJIT.h"
 #include "ResultSetReductionCodegen.h"
 #include "ResultSetReductionInterpreterStubs.h"
+#include "WideDecimalAggregate.h"
 #include "enums.h"
 
 #include "CodeGenerator.h"
@@ -628,6 +629,15 @@ void ResultSetReductionJIT::isEmpty(const ReductionCode& reduction_code) const {
   auto ir_is_empty = reduction_code.ir_is_empty.get();
   CHECK(is_aggregate_query(query_mem_desc_.getQueryDescriptionType()));
   CHECK(!query_mem_desc_.didOutputColumnar());
+  if (query_mem_desc_.getQueryDescriptionType() ==
+      QueryDescriptionType::NonGroupedAggregate) {
+    // There is always one partial, including for empty input. Its first
+    // physical word is aggregate data, not a hash key or occupancy marker.
+    // Reduction IR has integer literals, but no interpreter/JIT i1 literal.
+    const auto zero = ir_is_empty->addConstant<ConstantInt>(0, Type::Int32);
+    ir_is_empty->add<Ret>(ir_is_empty->add<ICmp>(ICmp::Predicate::NE, zero, zero, ""));
+    return;
+  }
   Value* key{nullptr};
   Value* empty_key_val{nullptr};
   const auto keys_ptr = ir_is_empty->arg(0);
@@ -715,6 +725,26 @@ void ResultSetReductionJIT::reduceOneEntryTargetsNoCollisions(
        ++target_logical_idx) {
     const auto& target_info = targets_[target_logical_idx];
     const auto& slots_for_col = col_slot_context.getSlotsForCol(target_logical_idx);
+    if (is_wide_decimal_aggregate(target_info.wide_decimal_layout)) {
+      const auto n = wide_decimal_slot_count(target_info.wide_decimal_layout);
+      CHECK_EQ(n, slots_for_col.size());
+      for (const auto slot : slots_for_col) {
+        CHECK_EQ(query_mem_desc_.getPaddedSlotWidthBytes(slot), sizeof(int64_t));
+      }
+      ir_reduce_one_entry->add<Call>(
+          wide_decimal_aggregate::merge_name(target_info.wide_decimal_layout) +
+              "_row_shared",
+          std::vector<const Value*>{this_targets_ptr, that_targets_ptr},
+          "");
+      const auto off =
+          ir_reduce_one_entry->addConstant<ConstantInt>(n * sizeof(int64_t), Type::Int32);
+      this_targets_ptr = ir_reduce_one_entry->add<GetElementPtr>(
+          this_targets_ptr, off, "after_wide_sum_dst");
+      that_targets_ptr = ir_reduce_one_entry->add<GetElementPtr>(
+          that_targets_ptr, off, "after_wide_sum_src");
+      init_agg_val_idx += n;
+      continue;
+    }
     Value* this_ptr2{nullptr};
     Value* that_ptr2{nullptr};
 
@@ -1071,6 +1101,17 @@ void ResultSetReductionJIT::reduceOneSlot(Value* this_ptr1,
   const bool float_argument_input = takes_float_argument(target_info);
   const auto chosen_bytes = result_set::get_width_for_slot(
       target_slot_idx, float_argument_input, query_mem_desc_);
+  if (is_wide_decimal_aggregate(target_info.wide_decimal_layout)) {
+    // Baseline row buffers are indexed in 64-bit slots. The perfect-hash
+    // emitter advances its byte pointers separately above.
+    CHECK_EQ(chosen_bytes, sizeof(int64_t));
+    ir_reduce_one_entry->add<Call>(
+        wide_decimal_aggregate::merge_name(target_info.wide_decimal_layout) +
+            "_row_shared",
+        std::vector<const Value*>{this_ptr1, that_ptr1},
+        "");
+    return;
+  }
   CHECK_LT(init_agg_val_idx, target_init_vals_.size());
   auto init_val = target_init_vals_[init_agg_val_idx];
   if (target_info.is_agg &&

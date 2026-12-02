@@ -13,6 +13,9 @@
 #include "Geospatial/Compression.h"
 #include "Geospatial/Types.h"
 #include "ParserNode.h"
+#include "QueryEngine/AggregateUtils.h"
+#include "QueryEngine/ArrowDecimalTarget.h"
+#include "QueryEngine/ErrorHandling.h"
 #include "QueryEngine/QueryEngine.h"
 #include "QueryEngine/TargetValue.h"
 #include "QueryEngine/Utils/FlatBuffer.h"
@@ -37,6 +40,73 @@
 namespace {
 
 std::optional<std::string_view> kSkipMemoryActivityLog{std::nullopt};
+
+const std::vector<size_t>& wide_decimal_result_slots(const QueryMemoryDescriptor& desc,
+                                                     const TargetInfo& target,
+                                                     const size_t target_idx) {
+  const auto& slots = desc.getColSlotContext().getSlotsForCol(target_idx);
+  const auto count = wide_decimal_slot_count(target.wide_decimal_layout);
+  if (!count || slots.size() != count) {
+    throw std::runtime_error("Unexpected slot count for wide DECIMAL result");
+  }
+  for (size_t i = 0; i < count; ++i) {
+    if (slots[i] != slots.front() + i || slots[i] >= desc.getSlotCount() ||
+        desc.getPaddedSlotWidthBytes(slots[i]) != 8) {
+      throw std::runtime_error("Unexpected slot layout for wide DECIMAL result");
+    }
+  }
+  return slots;
+}
+
+result_set::FinalizedDecimalTarget read_wide_decimal(
+    const QueryMemoryDescriptor& desc,
+    const TargetInfo& target,
+    const std::vector<size_t>& slots,
+    const int8_t* base,
+    const size_t row_offset,
+    const SQLTypeInfo* destination = nullptr) {
+  const auto read_word = [&](const size_t i) {
+    uint64_t word;
+    std::memcpy(&word, base + desc.getColOffInBytes(slots[i]) + row_offset, sizeof(word));
+    return word;
+  };
+  const auto& ti = destination ? *destination : target.sql_type;
+  const auto scale = ti.get_scale();
+  const auto precision = ti.get_precision();
+  const auto source_scale = target.wide_decimal_source_scale == -1
+                                ? target.sql_type.get_scale()
+                                : target.wide_decimal_source_scale;
+  const auto valid = read_word(slots.size() - 1);
+  if (!ti.is_decimal() || scale < 0 || precision < 1 || precision > 38 ||
+      scale > precision || source_scale < 0 || source_scale > 76 || valid > 1) {
+    throw std::runtime_error("Invalid wide DECIMAL result metadata");
+  }
+  if (!valid) {
+    return {std::nullopt, scale};
+  }
+  const auto value = target.wide_decimal_layout == WideDecimalLayout::Value128
+                         ? wide_decimal::extend({{read_word(0), read_word(1)}})
+                         : wide_decimal::Int256{
+                               {read_word(0), read_word(1), read_word(2), read_word(3)}};
+  wide_decimal::Int128 coefficient;
+  if (wide_decimal::finalize(value, source_scale, precision, scale, coefficient) !=
+      wide_decimal::Status::Ok) {
+    throw std::overflow_error("Wide DECIMAL result exceeds declared precision");
+  }
+  return {coefficient, scale};
+}
+
+TargetValue present_wide_decimal(const result_set::FinalizedDecimalTarget& value,
+                                 const bool decimal_to_double) {
+  if (!decimal_to_double) {
+    return value;
+  }
+  if (!value.coefficient) {
+    return ScalarTargetValue(NULL_DOUBLE);
+  }
+  return ScalarTargetValue(
+      result_set::presentDecimalAsDouble(*value.coefficient, value.scale));
+}
 
 int64_t normalize_translated_group_key_null(const QueryMemoryDescriptor& query_mem_desc,
                                             const TargetInfo& target_info,
@@ -213,6 +283,13 @@ TargetValue make_avg_target_value(const int8_t* ptr1,
 
 }  // namespace
 
+std::ostream& result_set::operator<<(std::ostream& out,
+                                     const FinalizedDecimalTarget& target) {
+  return out << (target.coefficient
+                     ? decimalCoefficient(*target.coefficient).ToString(target.scale)
+                     : "NULL");
+}
+
 // Gets the byte offset, starting from the beginning of the row targets buffer, of
 // the value in position slot_idx (only makes sense for row-wise representation).
 size_t result_set::get_byteoff_of_slot(const size_t slot_idx,
@@ -256,6 +333,37 @@ std::vector<TargetValue> ResultSet::getRowAt(
   }
   for (size_t target_idx = 0; target_idx < storage->targets_.size(); ++target_idx) {
     const auto& agg_info = storage->targets_[target_idx];
+    if (UNLIKELY(agg_info.wide_decimal_layout != WideDecimalLayout::None)) {
+      const auto& desc = storage_query_mem_desc;
+      const auto& slots = wide_decimal_result_slots(desc, agg_info, target_idx);
+      if (slots.front() != agg_col_idx) {
+        throw std::runtime_error("Unexpected slot layout for wide DECIMAL result");
+      }
+      if (!targets_to_skip.empty() && targets_to_skip[target_idx]) {
+        row.emplace_back(NullableString(nullptr));
+      } else if (fixup_count_distinct_pointers) {
+        row.emplace_back(ScalarTargetValue(int64_t(0)));
+      } else {
+        row.push_back(present_wide_decimal(
+            read_wide_decimal(
+                desc,
+                agg_info,
+                slots,
+                keys_ptr,
+                desc.didOutputColumnar() ? local_entry_idx * sizeof(uint64_t) : 0),
+            decimal_to_double));
+      }
+      agg_col_idx += slots.size();
+      if (agg_col_idx < desc.getSlotCount()) {
+        const auto next = keys_ptr + desc.getColOffInBytes(agg_col_idx);
+        if (desc.didOutputColumnar()) {
+          crt_col_ptr = next;
+        } else {
+          rowwise_target_ptr = next;
+        }
+      }
+      continue;
+    }
     if (storage_query_mem_desc.didOutputColumnar()) {
       if (UNLIKELY(!targets_to_skip.empty())) {
         row.push_back(!targets_to_skip[target_idx]
@@ -422,6 +530,160 @@ bool ResultSet::isRowAtEmpty(const size_t logical_index) const {
   return storage->isEmptyEntry(local_entry_idx);
 }
 
+std::shared_ptr<ResultSet> ResultSet::projectWideDecimal(
+    const wide_decimal_project::Plan& plan,
+    const std::vector<TargetMetaInfo>& meta,
+    Executor* executor,
+    const bool columnar) const {
+  if (!executor || plan.empty() || plan.size() != meta.size()) {
+    throw std::invalid_argument("Invalid terminal DECIMAL projection");
+  }
+  materializeDeviceColumnarCpuStorageIfNeeded();
+  // Count occupancy, not decoded values: a final cast may fit even when the raw
+  // coefficient does not fit its nominal output precision.
+  const auto visit = [&](auto&& visitor) {
+    size_t skipped = 0, written = 0;
+    for (size_t i = 0;
+         storage_ && i < entryCount() && (!keep_first_ || written < keep_first_);
+         ++i) {
+      if ((i & 0x3ff) == 0 && executor->checkNonKernelTimeInterrupted()) {
+        throw QueryExecutionError(ErrorCode::INTERRUPTED);
+      }
+      const auto idx = permutation_.empty() ? i : permutation_[i];
+      const auto lookup = findStorage(idx);
+      if (!lookup.storage_ptr->isEmptyEntry(lookup.fixedup_entry_idx)) {
+        if (skipped < drop_first_) {
+          ++skipped;
+        } else {
+          visitor(written++, idx, lookup);
+        }
+      }
+    }
+    return written;
+  };
+  const auto count = visit([](size_t, size_t, const StorageLookupResult&) {});
+  QueryMemoryDescriptor out_desc(executor, count, QueryDescriptionType::Projection);
+  out_desc.resetGroupColWidths({8});
+  std::vector<TargetInfo> out_targets;
+  std::vector<bool> skip(targets_.size(), true);
+  bool need_ordinary = false;
+  for (size_t j = 0; j < plan.size(); ++j) {
+    const auto& source = targets_.at(plan[j].input);
+    const auto& type = meta[j].get_type_info();
+    if (!(type.is_integer() || type.is_decimal()) ||
+        type.get_compression() != kENCODING_NONE ||
+        (plan[j].cast && !source.sql_type.is_decimal())) {
+      throw std::invalid_argument("Unsupported terminal DECIMAL projection type");
+    }
+    out_targets.emplace_back(
+        TargetInfo{false, kCOUNT, type, SQLTypeInfo(kNULLT, false), false, false, false});
+    if (source.wide_decimal_layout == WideDecimalLayout::None) {
+      skip[plan[j].input] = false;
+      need_ordinary = true;
+    }
+    // A checked final cast to <=18 digits fits the legacy native scalar exactly.
+    if (type.is_decimal() &&
+        (plan[j].cast ? type.get_precision() > 18
+                      : source.wide_decimal_layout != WideDecimalLayout::None)) {
+      out_targets.back().wide_decimal_layout = WideDecimalLayout::Value128;
+      out_targets.back().wide_decimal_source_scale = type.get_scale();
+      out_desc.addColSlotInfo({{8, 8}, {8, 8}, {8, 8}});
+    } else {
+      out_desc.addColSlotInfo({{type.get_size(), 8}});
+    }
+  }
+  out_desc.setOutputColumnar(columnar);
+  auto out = std::make_shared<ResultSet>(out_targets,
+                                         ExecutorDeviceType::CPU,
+                                         out_desc,
+                                         row_set_mem_owner_,
+                                         block_size_,
+                                         grid_size_);
+  out->setTargetMetaInfo(meta);
+  out->setCachedRowCount(count);
+  if (!count) {
+    return out;
+  }
+  auto buffer = out->allocateStorage()->getUnderlyingBuffer();
+  const size_t row_stride = columnar ? 0 : out_desc.getRowSize();
+  visit([&](size_t pos, size_t idx, const StorageLookupResult& lookup) {
+    const auto key = static_cast<int64_t>(pos);
+    std::memcpy(buffer + pos * (columnar ? sizeof(key) : row_stride), &key, sizeof(key));
+    const auto ordinary = need_ordinary ? getRowAt(idx, false, false, false, skip)
+                                        : std::vector<TargetValue>{};
+    const auto storage = lookup.storage_ptr;
+    const auto& desc = storage->query_mem_desc_;
+    const auto local = lookup.fixedup_entry_idx;
+    const auto base = desc.didOutputColumnar()
+                          ? storage->buff_
+                          : row_ptr_rowwise(storage->buff_, desc, local);
+    for (size_t j = 0; j < plan.size(); ++j) {
+      const auto src = plan[j].input;
+      const auto& target = storage->targets_.at(src);
+      const auto& type = out_targets[j].sql_type;
+      const auto dst = out_desc.getColSlotContext().getSlotsForCol(j).front();
+      const auto address = [&](size_t slot) {
+        return buffer + out_desc.getColOffInBytes(slot) +
+               pos * (columnar ? out_desc.getPaddedSlotWidthBytes(slot) : row_stride);
+      };
+      result_set::FinalizedDecimalTarget final{std::nullopt, type.get_scale()};
+      if (target.wide_decimal_layout != targets_[src].wide_decimal_layout ||
+          target.sql_type != targets_[src].sql_type ||
+          target.wide_decimal_source_scale != targets_[src].wide_decimal_source_scale) {
+        throw std::runtime_error(
+            "Inconsistent aggregate storage for terminal DECIMAL projection");
+      }
+      if (target.wide_decimal_layout != WideDecimalLayout::None) {
+        const auto& ctx = desc.getColSlotContext();
+        if (src >= ctx.getColCount()) {
+          throw std::runtime_error("Missing wide DECIMAL source column");
+        }
+        final = read_wide_decimal(desc,
+                                  target,
+                                  wide_decimal_result_slots(desc, target, src),
+                                  base,
+                                  desc.didOutputColumnar() ? local * sizeof(uint64_t) : 0,
+                                  &type);
+      } else {
+        const auto value =
+            boost::get<int64_t>(boost::get<ScalarTargetValue>(ordinary.at(src)));
+        if (!plan[j].cast) {
+          set_component(address(dst), out_desc.getPaddedSlotWidthBytes(dst), value);
+          continue;
+        }
+        if (target.sql_type.get_notnull() ||
+            value != inline_int_null_val(target.sql_type)) {
+          const wide_decimal::Int128 signed_value{
+              {static_cast<uint64_t>(value), value < 0 ? UINT64_MAX : 0}};
+          wide_decimal::Int128 coefficient;
+          if (wide_decimal::finalize(wide_decimal::extend(signed_value),
+                                     target.sql_type.get_scale(),
+                                     type.get_precision(),
+                                     type.get_scale(),
+                                     coefficient) != wide_decimal::Status::Ok) {
+            throw std::overflow_error("DECIMAL cast exceeds declared precision");
+          }
+          final.coefficient = coefficient;
+        }
+      }
+      if (out_targets[j].wide_decimal_layout == WideDecimalLayout::Value128) {
+        const auto words = final.coefficient.value_or(wide_decimal::Int128{});
+        const uint64_t seen = final.coefficient.has_value();
+        std::memcpy(address(dst), &words.words[0], 8);
+        std::memcpy(address(dst + 1), &words.words[1], 8);
+        std::memcpy(address(dst + 2), &seen, 8);
+      } else {
+        const auto value =
+            final.coefficient
+                ? shared::reinterpret_bits<int64_t>(final.coefficient->words[0])
+                : inline_int_null_val(type);
+        set_component(address(dst), out_desc.getPaddedSlotWidthBytes(dst), value);
+      }
+    }
+  });
+  return out;
+}
+
 std::vector<TargetValue> ResultSet::getNextRow(const bool translate_strings,
                                                const bool decimal_to_double) const {
   std::lock_guard<std::mutex> lock(row_iteration_mutex_);
@@ -517,6 +779,21 @@ int64_t normalize_encoded_null_value(const SQLTypeInfo& type_info, const int64_t
 
 }  // namespace
 
+result_set::FinalizedDecimalTarget ResultSet::wideDecimalSortKey(
+    const StorageLookupResult& lookup,
+    const size_t target_idx) const {
+  const auto* storage = lookup.storage_ptr;
+  const auto& desc = storage->query_mem_desc_;
+  const auto& target = storage->targets_.at(target_idx);
+  const auto& slots = wide_decimal_result_slots(desc, target, target_idx);
+  const auto i = lookup.fixedup_entry_idx;
+  return desc.didOutputColumnar()
+             ? read_wide_decimal(
+                   desc, target, slots, storage->buff_, i * sizeof(uint64_t))
+             : read_wide_decimal(
+                   desc, target, slots, row_ptr_rowwise(storage->buff_, desc, i), 0);
+}
+
 ResultSet::SortTargetFormat ResultSet::getSortTargetFormat(
     const QueryMemoryDescriptor& desc,
     const TargetInfo& target,
@@ -570,6 +847,15 @@ void ResultSet::RowWiseTargetAccessor::initializeOffsetsForStorage(
     for (size_t target_idx = 0; target_idx < targets.size(); ++target_idx) {
       const auto& agg_info = targets[target_idx];
 
+      if (const auto count = wide_decimal_slot_count(agg_info.wide_decimal_layout)) {
+        storage_offsets.target_offsets.push_back(TargetOffsets{});
+        agg_col_idx += count;
+        if (agg_col_idx < query_mem_desc.getSlotCount()) {
+          rowwise_target_ptr = reinterpret_cast<const int8_t*>(
+              query_mem_desc.getColOnlyOffInBytes(agg_col_idx));
+        }
+        continue;
+      }
       auto ptr1 = rowwise_target_ptr;
       const auto compact_sz1 = query_mem_desc.getPaddedSlotWidthBytes(agg_col_idx)
                                    ? query_mem_desc.getPaddedSlotWidthBytes(agg_col_idx)
@@ -717,6 +1003,14 @@ void ResultSet::ColumnWiseTargetAccessor::initializeOffsetsForStorage(
     for (size_t target_idx = 0; target_idx < targets.size(); ++target_idx) {
       const auto& agg_info = targets[target_idx];
 
+      if (const auto count = wide_decimal_slot_count(agg_info.wide_decimal_layout)) {
+        offsets_for_storage_[storage_idx].push_back(TargetOffsets{});
+        agg_col_idx += count;
+        if (agg_col_idx < query_mem_desc.getSlotCount()) {
+          crt_col_ptr = buff + query_mem_desc.getColOffInBytes(agg_col_idx);
+        }
+        continue;
+      }
       const auto compact_sz1 = query_mem_desc.getPaddedSlotWidthBytes(agg_col_idx)
                                    ? query_mem_desc.getPaddedSlotWidthBytes(agg_col_idx)
                                    : query_mem_desc.getEffectiveKeyWidth();
@@ -1529,10 +1823,14 @@ void ResultSet::copyColumnIntoBuffer(const size_t column_idx,
                                      const size_t output_buffer_size) const {
   materializeDeviceColumnarCpuStorageIfNeeded();
   CHECK(isDirectColumnarConversionPossible());
-  CHECK_LT(column_idx, query_mem_desc_.getSlotCount());
+  if (hasWideDecimalColumn(column_idx)) {
+    throw std::invalid_argument("Cannot copy a wide DECIMAL as a scalar column");
+  }
   CHECK(output_buffer_size > 0);
   CHECK(output_buffer);
-  const auto column_width_size = query_mem_desc_.getPaddedSlotWidthBytes(column_idx);
+  const auto first_slot =
+      query_mem_desc_.getColSlotContext().getSlotsForCol(column_idx).front();
+  const auto column_width = query_mem_desc_.getPaddedSlotWidthBytes(first_slot);
   size_t out_buff_offset = 0;
 
   struct CopySegment {
@@ -1545,14 +1843,22 @@ void ResultSet::copyColumnIntoBuffer(const size_t column_idx,
 
   const auto add_copy_segment = [&](const ResultSetStorage* storage) {
     CHECK(storage);
-    const size_t crt_storage_row_count = storage->query_mem_desc_.getEntryCount();
+    const auto& desc = storage->query_mem_desc_;
+    const size_t crt_storage_row_count = desc.getEntryCount();
     if (crt_storage_row_count == 0) {
       return;
     }
     CHECK_LE(out_buff_offset, output_buffer_size);
-    const size_t crt_buffer_size = crt_storage_row_count * column_width_size;
-    CHECK(out_buff_offset + crt_buffer_size <= output_buffer_size);
-    const size_t column_offset = storage->query_mem_desc_.getColOffInBytes(column_idx);
+    const auto slot = desc.getColSlotContext().getSlotsForCol(column_idx).front();
+    if (desc.getPaddedSlotWidthBytes(slot) != column_width) {
+      throw std::invalid_argument("Cannot copy column segments with different strides");
+    }
+    if (column_width &&
+        crt_storage_row_count > (output_buffer_size - out_buff_offset) / column_width) {
+      throw std::length_error("Insufficient space for column segments");
+    }
+    const size_t crt_buffer_size = crt_storage_row_count * column_width;
+    const size_t column_offset = desc.getColOffInBytes(slot);
     copy_segments.push_back(CopySegment{storage->getUnderlyingBuffer() + column_offset,
                                         output_buffer + out_buff_offset,
                                         crt_buffer_size});

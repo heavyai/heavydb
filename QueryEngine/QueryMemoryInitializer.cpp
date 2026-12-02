@@ -12,6 +12,7 @@
 #include "OutputBufferInitialization.h"
 #include "QueryEngine/QueryEngine.h"
 #include "ResultSetBufferAccessors.h"
+#include "ResultSetReductionHelpers.h"
 #include "Shared/checked_alloc.h"
 #include "Shared/likely.h"
 #include "StreamingTopN.h"
@@ -130,29 +131,6 @@ std::pair<int64_t*, bool> alloc_group_by_buffer(
       reinterpret_cast<int64_t*>(mem_owner->allocate(numBytes, thread_idx)), false);
 }
 
-bool baseline_gpu_reduction_target_supported(const TargetInfo& target_info) {
-  if (target_info.is_distinct || target_info.sql_type.is_array() ||
-      target_info.sql_type.is_geometry() || target_info.sql_type.is_varlen()) {
-    return false;
-  }
-  if (!target_info.is_agg) {
-    return false;
-  }
-  switch (target_info.agg_kind) {
-    case kCOUNT:
-    case kCOUNT_IF:
-    case kSUM:
-    case kSUM_IF:
-    case kAVG:
-      return true;
-    case kMIN:
-    case kMAX:
-      return !target_info.sql_type.is_fp() && !takes_float_argument(target_info);
-    default:
-      return false;
-  }
-}
-
 std::optional<size_t> target_init_val_index_for_slot(
     const QueryMemoryDescriptor& query_mem_desc,
     const size_t slot_idx) {
@@ -183,7 +161,7 @@ bool baseline_gpu_reduction_targets_supported(const RelAlgExecutionUnit& ra_exe_
       }
     }
     const auto& target_info = targets[target_idx];
-    if (!baseline_gpu_reduction_target_supported(target_info)) {
+    if (!result_set_reduction::baseline_gpu_reduction_op(target_info)) {
       return false;
     }
     const auto& col_slots = query_mem_desc.getColSlotContext().getSlotsForCol(target_idx);
@@ -260,10 +238,11 @@ bool can_retain_perfect_hash_rowwise_for_gpu_reduction(
     const auto& target_info = targets[target_idx];
     // Non-aggregate targets of a perfect-hash group-by are group-key projections.
     // Equal bins have equal values, so merging the physical keys needs no payload op.
-    if (!target_info.is_agg) {
+    if (!target_info.is_agg &&
+        target_info.wide_decimal_layout == WideDecimalLayout::None) {
       continue;
     }
-    if (!baseline_gpu_reduction_target_supported(target_info)) {
+    if (!result_set_reduction::baseline_gpu_reduction_op(target_info)) {
       return false;
     }
     const auto& col_slots = query_mem_desc.getColSlotContext().getSlotsForCol(target_idx);

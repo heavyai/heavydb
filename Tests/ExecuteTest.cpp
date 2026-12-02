@@ -33,6 +33,7 @@
 #include "../Shared/Compressor.h"
 #include "../Shared/DateConverters.h"
 #include "../Shared/DateTimeParser.h"
+#include "../Shared/ScalableDecimalOps.h"
 #include "../Shared/StringTransform.h"
 #include "../Shared/scope.h"
 #include "../SqliteConnector/SqliteConnector.h"
@@ -34487,6 +34488,10 @@ int main(int argc, char** argv) {
                          ->default_value(g_enable_columnar_output)
                          ->implicit_value(true),
                      "Enable/disable using columnar output format.");
+  desc.add_options()(
+      "enable-scalable-decimal-ops",
+      po::value<bool>(&g_enable_scalable_decimal_ops)->implicit_value(true),
+      "Enable scalable DECIMAL operations at startup.");
   desc.add_options()("enable-bump-allocator",
                      po::value<bool>(&g_enable_bump_allocator)
                          ->default_value(g_enable_bump_allocator)

@@ -13,6 +13,23 @@
 
 extern bool g_bigint_count;
 
+void append_wide_decimal_init_values(std::vector<int64_t>& init,
+                                     const TargetInfo& target,
+                                     const size_t target_idx,
+                                     const QueryMemoryDescriptor& desc) {
+  const auto width = wide_decimal_slot_count(target.wide_decimal_layout);
+  const auto& slots = desc.getColSlotContext().getSlotsForCol(target_idx);
+  if (!width || !target.sql_type.is_decimal() || slots.size() != width ||
+      !std::all_of(slots.begin(), slots.end(), [&](const auto slot) {
+        return desc.getPaddedSlotWidthBytes(slot) == sizeof(int64_t) &&
+               desc.getLogicalSlotWidthBytes(slot) == sizeof(int64_t);
+      })) {
+    throw std::runtime_error("Inconsistent wide DECIMAL result layout");
+  }
+  // A zero coefficient is valid only after the separate validity slot is set.
+  init.insert(init.end(), width, 0);
+}
+
 std::vector<int64_t> init_agg_val_vec(const std::vector<TargetInfo>& targets,
                                       const QueryMemoryDescriptor& query_mem_desc) {
   std::vector<int64_t> agg_init_vals;
@@ -25,6 +42,12 @@ std::vector<int64_t> init_agg_val_vec(const std::vector<TargetInfo>& targets,
     const auto agg_info = targets[target_idx];
     const auto next_agg_col_idx =
         advance_slot(agg_col_idx, agg_info, separate_varlen_storage);
+    if (agg_info.wide_decimal_layout != WideDecimalLayout::None) {
+      append_wide_decimal_init_values(
+          agg_init_vals, agg_info, target_idx, query_mem_desc);
+      agg_col_idx = next_agg_col_idx;
+      continue;
+    }
     const auto& agg_ti = agg_info.sql_type;
     const bool has_separate_varlen_output_slot =
         separate_varlen_storage && !agg_info.is_agg &&

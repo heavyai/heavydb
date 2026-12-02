@@ -2721,6 +2721,13 @@ size_t ResultSet::rowCountImpl(const bool force_parallel) const {
       (targets_.empty() && g_enable_result_reduction_pipeline)) {
     return parallelRowCount();
   }
+  if (std::any_of(targets_.begin(), targets_.end(), [](const TargetInfo& target) {
+        return is_wide_decimal_aggregate(target.wide_decimal_layout);
+      })) {
+    // A downstream explicit CAST may narrow the completed aggregate. Cardinality
+    // must not finalize it at the producer's original scale just to count rows.
+    return parallelRowCount();
+  }
   if (targets_.empty()) {
     // The stock iterator can reach the end of empty storage, but cannot decode
     // a live row with no targets. Check the first position without reading a row.
@@ -3285,6 +3292,18 @@ double decode_sort_fp(int64_t bits, bool stored_as_float) {
 
 }  // namespace
 
+bool ResultSet::hasWideDecimalColumn(const size_t target_idx) const {
+  const auto& target = targets_.at(target_idx);
+  return target.sql_type.is_decimal() &&
+         (target.wide_decimal_layout != WideDecimalLayout::None ||
+          std::any_of(appended_storage_.begin(),
+                      appended_storage_.end(),
+                      [target_idx](const auto& storage) {
+                        return storage->targets_.at(target_idx).wide_decimal_layout !=
+                               WideDecimalLayout::None;
+                      }));
+}
+
 bool ResultSet::sortWithMaterializedNumericKey(
     const std::list<Analyzer::OrderEntry>& order_entries,
     PermutationView permutation) const {
@@ -3297,8 +3316,9 @@ bool ResultSet::sortWithMaterializedNumericKey(
   const auto target_idx = static_cast<size_t>(order_entry.tle_no - 1);
   CHECK_LT(target_idx, targets_.size());
   const auto& target_info = targets_[target_idx];
-  if (!target_info.sql_type.is_number() || is_distinct_target(target_info) ||
-      target_info.agg_kind == kAPPROX_QUANTILE || target_info.agg_kind == kMODE) {
+  if (!target_info.sql_type.is_number() || hasWideDecimalColumn(target_idx) ||
+      is_distinct_target(target_info) || target_info.agg_kind == kAPPROX_QUANTILE ||
+      target_info.agg_kind == kMODE) {
     return false;
   }
 
@@ -3961,6 +3981,48 @@ bool ResultSet::ResultSetComparator<BUFFER_ITERATOR_TYPE>::operator()(
     const auto lhs_entry_ti = get_compact_type(lhs_agg_info);
     const auto rhs_entry_ti = get_compact_type(rhs_agg_info);
     const auto target_idx = static_cast<size_t>(order_entry.tle_no - 1);
+    if (UNLIKELY(lhs_agg_info.wide_decimal_layout != WideDecimalLayout::None ||
+                 rhs_agg_info.wide_decimal_layout != WideDecimalLayout::None)) {
+      // Finalize at the declared SQL scale before ordering. Raw partials that round
+      // to the same coefficient tie, so subsequent ORDER BY terms still participate.
+      const auto decimal_key =
+          [&](const auto& lookup,
+              const TargetInfo& info) -> result_set::FinalizedDecimalTarget {
+        if (info.wide_decimal_layout != WideDecimalLayout::None) {
+          return result_set_->wideDecimalSortKey(lookup, target_idx);
+        }
+        if (!info.sql_type.is_decimal()) {
+          throw RowSortException("Incompatible DECIMAL sort key");
+        }
+        const auto value = buffer_itr_.getColumnInternal(
+            lookup.storage_ptr->buff_, lookup.fixedup_entry_idx, target_idx, lookup);
+        CHECK(value.isInt());
+        if (isNull(info.sql_type, value, false)) {
+          return {std::nullopt, info.sql_type.get_scale()};
+        }
+        return {wide_decimal::multiply(value.i1, 1), info.sql_type.get_scale()};
+      };
+      const auto l = decimal_key(lhs_storage_lookup_result, lhs_agg_info);
+      const auto r = decimal_key(rhs_storage_lookup_result, rhs_agg_info);
+      if (l.scale != r.scale) {
+        throw RowSortException("Incompatible DECIMAL sort scales");
+      }
+      if (!l.coefficient || !r.coefficient) {
+        if (!l.coefficient && !r.coefficient) {
+          continue;
+        }
+        return !l.coefficient ? order_entry.nulls_first : !order_entry.nulls_first;
+      }
+      const auto key = [](const wide_decimal::Int128& v) {
+        return std::make_pair(shared::reinterpret_bits<int64_t>(v.words[1]), v.words[0]);
+      };
+      const auto lhs_key = key(*l.coefficient);
+      const auto rhs_key = key(*r.coefficient);
+      if (lhs_key == rhs_key) {
+        continue;
+      }
+      return (lhs_key < rhs_key) != order_entry.is_desc;
+    }
     const bool lhs_float =
         buffer_itr_.format(lhs_storage_lookup_result.storage_idx, target_idx)
             .float_argument_input;
@@ -4470,7 +4532,8 @@ bool ResultSet::isZeroCopyColumnarConversionPossible(size_t column_idx) const {
          (query_mem_desc_.getQueryDescriptionType() == QueryDescriptionType::Projection ||
           query_mem_desc_.getQueryDescriptionType() ==
               QueryDescriptionType::TableFunction) &&
-         appended_storage_.empty() && storage_ &&
+         appended_storage_.empty() && storage_ && column_idx < targets_.size() &&
+         targets_[column_idx].wide_decimal_layout == WideDecimalLayout::None &&
          (lazy_fetch_info_.empty() || !lazy_fetch_info_[column_idx].is_lazily_fetched) &&
          !isTruncated();
 }
@@ -4478,7 +4541,9 @@ bool ResultSet::isZeroCopyColumnarConversionPossible(size_t column_idx) const {
 const int8_t* ResultSet::getColumnarBuffer(size_t column_idx) const {
   materializeDeviceColumnarCpuStorageIfNeeded();
   CHECK(isZeroCopyColumnarConversionPossible(column_idx));
-  return storage_->getUnderlyingBuffer() + query_mem_desc_.getColOffInBytes(column_idx);
+  const auto& desc = storage_->query_mem_desc_;
+  const auto slot = desc.getColSlotContext().getSlotsForCol(column_idx).front();
+  return storage_->getUnderlyingBuffer() + desc.getColOffInBytes(slot);
 }
 
 const size_t ResultSet::getColumnarBufferSize(size_t column_idx) const {
@@ -5676,7 +5741,8 @@ std::tuple<std::vector<bool>, size_t> ResultSet::getSingleSlotTargetBitmap() con
   size_t num_single_slot_targets = 0;
   for (size_t target_idx = 0; target_idx < targets_.size(); target_idx++) {
     const auto& sql_type = targets_[target_idx].sql_type;
-    if (targets_[target_idx].is_agg && targets_[target_idx].agg_kind == kAVG) {
+    if (hasWideDecimalColumn(target_idx) ||
+        (targets_[target_idx].is_agg && targets_[target_idx].agg_kind == kAVG)) {
       target_bitmap[target_idx] = false;
     } else if (sql_type.is_varlen()) {
       target_bitmap[target_idx] = false;

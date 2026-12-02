@@ -488,6 +488,10 @@ ColumnarResults::ColumnarResults(std::shared_ptr<RowSetMemoryOwner> row_set_mem_
       continue;
     }
     const auto& src_ti = rows.getColType(i);
+    if (src_ti.is_decimal() && rows.hasWideDecimalColumn(i)) {
+      throw std::invalid_argument(
+          "Scalar columnar conversion cannot represent a wide DECIMAL");
+    }
     // ti is initialized in columnarize_result() function in
     // ColumnFetcher.cpp and it may differ from src_ti with respect to
     // uses_flatbuffer attribute

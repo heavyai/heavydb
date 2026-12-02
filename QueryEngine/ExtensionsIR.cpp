@@ -4,6 +4,7 @@
  */
 
 #include "CodeGenerator.h"
+#include "DecimalProductKey.h"
 #include "Execute.h"
 #include "ExtensionFunctions.hpp"
 #include "ExtensionFunctionsBinding.h"
@@ -227,6 +228,28 @@ llvm::Value* CodeGenerator::codegenFunctionOper(
     const CompilationOptions& co) {
   AUTOMATIC_IR_METADATA(cgen_state_);
   const auto& name = function_oper->getName();
+  if (const auto part = decimal_product_ir::keyPart(name)) {
+    const auto* product =
+        dynamic_cast<const Analyzer::BinOper*>(function_oper->getArg(0));
+    if (!product) {
+      throw std::runtime_error("Expected an exact decimal product key");
+    }
+    const auto x = codegenWideDecimalProduct(product, co);
+    auto& ir = cgen_state_->ir_builder_;
+    using decimal_product_ir::KeyPart;
+    // Extract from one word at a time. Combining shifted halves from two
+    // words forms an LLVM funnel shift which the NVVM reader cannot import.
+    const bool leading = *part == KeyPart::Bits127To96;
+    auto* word = leading || *part == KeyPart::Bits95To64 ? x.high : x.low;
+    auto* digit = leading || *part == KeyPart::Bits63To32
+                      ? ir.CreateLShr(word, 32)
+                      : ir.CreateAnd(word, UINT32_MAX);
+    if (leading) {
+      // 1..2^32 in a BIGINT: reserve the all-zero tuple for NULL.
+      digit = ir.CreateAdd(digit, ir.getInt64(1));
+    }
+    return ir.CreateSelect(x.valid, digit, ir.getInt64(0));
+  }
   if (name == "$ANTI_BUILD_FP_KEY" || name == "$ANTI_PROBE_FP_KEY") {
     auto& ir = cgen_state_->ir_builder_;
     auto value = codegen(function_oper->getArg(0), true, co).front();

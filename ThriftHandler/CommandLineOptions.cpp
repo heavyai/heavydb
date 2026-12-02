@@ -28,6 +28,7 @@ using namespace std::string_literals;
 #include "Shared/Compressor.h"
 #include "Shared/Encryption.h"
 #include "Shared/MathUtils.h"
+#include "Shared/ScalableDecimalOps.h"
 #include "Shared/SysDefinitions.h"
 #include "StringDictionary/StringDictionary.h"
 #include "Utils/DdlUtils.h"
@@ -109,6 +110,13 @@ void CommandLineOptions::fillOptions() {
                          ->default_value(allow_loop_joins)
                          ->implicit_value(true),
                      "Enable loop joins.");
+  desc.add_options()(
+      "enable-scalable-decimal-ops",
+      po::value<bool>(&g_enable_scalable_decimal_ops)
+          ->default_value(false)
+          ->implicit_value(true),
+      "Use wide exact arithmetic for supported native DECIMAL products and their "
+      "aggregates (SUM, MIN, MAX).");
   desc.add_options()("bigint-count",
                      po::value<bool>(&g_bigint_count)
                          ->default_value(g_bigint_count)
@@ -1725,6 +1733,9 @@ void CommandLineOptions::validate() {
   }
   // add all parameters to be displayed on startup
   LOG(INFO) << "HeavyDB started with data directory at '" << base_path << "'";
+  LOG(INFO) << " Scalable DECIMAL operations are "
+            << (g_enable_scalable_decimal_ops ? "enabled" : "disabled")
+            << " (--enable-scalable-decimal-ops)";
 
   g_read_only = read_only;
   LOG(INFO) << " Server read-only mode is " << read_only << " (--read-only)";

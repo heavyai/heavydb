@@ -83,6 +83,9 @@ struct ExecutionOptions {
   std::vector<size_t> outer_fragment_indices{};
   bool defer_gpu_result_cpu_materialization{false};
   bool materializes_for_later_step{false};
+  // Raw multi-word results are local to the native result reader, not render or
+  // distributed leaf buffers. This is an execution capability, not a SQL option.
+  bool accepts_wide_decimal_result{true};
 
   static ExecutionOptions defaults() {
     return ExecutionOptions{/*output_columnar_hint=*/false,

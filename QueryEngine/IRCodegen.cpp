@@ -664,6 +664,9 @@ llvm::Value* CodeGenerator::codegen(const Analyzer::BinOper* bin_oper,
                                     const CompilationOptions& co) {
   AUTOMATIC_IR_METADATA(cgen_state_);
   const auto optype = bin_oper->get_optype();
+  if (optype == kWIDE_DECIMAL_PRODUCT) {
+    throw NativeExecutionError("A wide decimal product requires a multiword consumer");
+  }
   if (IS_ARITHMETIC(optype)) {
     return codegenArith(bin_oper, co);
   }

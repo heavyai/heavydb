@@ -13,6 +13,7 @@
 #include "../Analyzer/Analyzer.h"
 #include "Execute.h"
 #include "Shared/DbObjectKeys.h"
+#include "WideDecimalIRValue.h"
 
 class AbstractMLModel;
 class AbstractTreeModel;
@@ -34,6 +35,15 @@ class CodeGenerator {
   std::vector<llvm::Value*> codegen(const Analyzer::Expr*,
                                     const bool fetch_columns,
                                     const CompilationOptions&);
+
+  decimal_product_ir::Coefficient codegenWideDecimalProduct(const Analyzer::BinOper*,
+                                                            const CompilationOptions&);
+  decimal_product_ir::Term codegenWideDecimalTerm(const Analyzer::BinOper*,
+                                                  const CompilationOptions&);
+  // No projection precision check here. SUM may cancel and MIN/MAX may discard
+  // a term. An explicit cast in the argument still rounds before aggregation.
+  decimal_product_ir::Term codegenWideDecimalAggregateTerm(const Analyzer::Expr*,
+                                                           const CompilationOptions&);
 
   llvm::Value* codegenPerRowStringOper(const Analyzer::StringOper* string_oper,
                                        const CompilationOptions& co);

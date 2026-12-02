@@ -108,6 +108,7 @@ set(query_engine_source_files
   ResultSet.cpp
   ResultSetBuilder.cpp
   ResultSetIteration.cpp
+  WideDecimalProject.cpp
   ResultSetReduction.cpp
   ResultSetReductionCodegen.cpp
   ResultSetReductionInterpreter.cpp
@@ -362,6 +363,8 @@ endif()
 
 add_custom_command(
   DEPENDS RuntimeFunctions.h RuntimeFunctions.cpp GeoOpsRuntime.cpp DecodersImpl.h JoinHashTable/Runtime/JoinHashTableQueryRuntime.cpp ${CMAKE_SOURCE_DIR}/Utils/StringLike.cpp GroupByRuntime.cpp TopKRuntime.cpp ${CMAKE_SOURCE_DIR}/Geospatial/Utm.h ${SHARED_SQL_TYPES_H_AND_DEPS}
+          WideDecimalCast.h WideDecimalSumRuntime.h WideDecimalSumState.h ${CMAKE_SOURCE_DIR}/Shared/WideDecimal.h
+          WideDecimalExtremaRuntime.h WideDecimalExtremaState.h
   OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/RuntimeFunctions.bc
   COMMAND ${llvm_clangpp_cmd}
   ARGS -std=c++${CMAKE_CXX_STANDARD} ${RT_OPT_FLAGS} -c -emit-llvm
@@ -478,6 +481,8 @@ target_link_libraries(QueryEngine ${QUERY_ENGINE_LIBS})
 
 add_custom_command(
   DEPENDS cuda_mapd_rt.cu JoinHashTable/Runtime/JoinHashTableQueryRuntime.cpp GpuInitGroups.cu GroupByRuntime.cpp TopKRuntime.cpp DateTruncate.cpp DateAdd.cpp ExtractFromTime.cpp GeoOps.cpp StringFunctions.cpp RegexpFunctions.cpp ${CMAKE_SOURCE_DIR}/Utils/ChunkIter.cpp ${CMAKE_SOURCE_DIR}/Utils/StringLike.cpp ${CMAKE_SOURCE_DIR}/Utils/Regexp.cpp ${CMAKE_CURRENT_SOURCE_DIR}/ExtensionFunctions.hpp ${CMAKE_CURRENT_SOURCE_DIR}/ExtensionFunctionsGeo.hpp ${CMAKE_CURRENT_SOURCE_DIR}/ExtensionFunctionsTesting.hpp
+          WideDecimalCast.h WideDecimalSumRuntime.h WideDecimalSumState.h ${CMAKE_SOURCE_DIR}/Shared/WideDecimal.h
+          WideDecimalExtremaRuntime.h WideDecimalExtremaState.h
   OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/cuda_mapd_rt.fatbin
   COMMAND ${CMAKE_CUDA_COMPILER}
   ARGS

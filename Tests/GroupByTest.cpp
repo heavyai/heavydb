@@ -17,9 +17,12 @@
 #include "../QueryEngine/GpuOomRetryPolicy.h"
 #include "../QueryEngine/GroupByAndAggregate.h"
 #include "../QueryEngine/InputMetadata.h"
+#include "../QueryEngine/QueryPlanDagExtractor.h"
 #include "../QueryEngine/RelAlgExecutionUnit.h"
+#include "../QueryEngine/RelAlgExecutor.h"
 #include "../QueryRunner/QueryRunner.h"
 #include "LogCaptureTestHelper.h"
+#include "Shared/ScalableDecimalOps.h"
 #include "Shared/scope.h"
 
 #ifndef BASE_PATH
@@ -973,6 +976,223 @@ TEST_F(LowCardinalityThresholdTest, ResourceAwareWatchdogAdmitsCpuGroupBy) {
       R"(SELECT fl, ar, dep FROM low_cardinality GROUP BY fl, ar, dep;)",
       ExecutorDeviceType::CPU);
   EXPECT_EQ(result->rowCount(), g_big_group_threshold);
+}
+
+TEST(DecimalProduct, DistinctUsesCompleteCoefficient) {
+  run_ddl_statement("DROP TABLE IF EXISTS exact_product_distinct;");
+  const bool retry = g_allow_cpu_retry;
+  const bool step_retry = g_allow_query_step_cpu_retry;
+  ScopeGuard restore = [&] {
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step_retry;
+    run_ddl_statement("DROP TABLE IF EXISTS exact_product_distinct;");
+  };
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = false;
+  if (g_enable_scalable_decimal_ops) {
+    // In units of 10^-12 the coefficients include 10^20, 10^20-1, 0 and 2^64.
+    // Neither a double key nor a low-word key suffices.
+    run_ddl_statement(
+        "CREATE TABLE exact_product_distinct (g INT, a DECIMAL(18,6), b DECIMAL(18,6)) "
+        "WITH (FRAGMENT_SIZE=2);");
+    QR::get()->runSQL(
+        "INSERT INTO exact_product_distinct VALUES (1,10000,10000),"
+        "(1,9999.999999,10000.000001),(1,10000.000001,9999.999999),"
+        "(1,10000,10000),(1,NULL,10000),(2,NULL,1),(2,1,NULL),"
+        "(3,-10000,10000),(3,0,10000),(3,4294.967296,4294.967296);",
+        ExecutorDeviceType::CPU);
+  } else {
+    // Same duplicates, NULLs and groups, all in the ordinary scalar range.
+    run_ddl_statement(
+        "CREATE TABLE exact_product_distinct (g INT, a DECIMAL(4,2), b DECIMAL(4,2)) "
+        "WITH (FRAGMENT_SIZE=2);");
+    QR::get()->runSQL(
+        "INSERT INTO exact_product_distinct VALUES (1,1,1),(1,.99,1.01),(1,1.01,.99),"
+        "(1,1,1),(1,NULL,1),(2,NULL,1),(2,1,NULL),(3,-1,1),(3,0,1),(3,2,2);",
+        ExecutorDeviceType::CPU);
+  }
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    for (const bool empty : {false, true}) {
+      auto rs = QR::get()->runSQL(
+          std::string("SELECT COUNT(DISTINCT a*b) FROM exact_product_distinct") +
+              (empty ? " WHERE g=7;" : ";"),
+          dt);
+      ASSERT_EQ(rs->rowCount(), size_t(1));
+      EXPECT_EQ(rs->getColType(0).get_type(), kBIGINT);
+      EXPECT_EQ(v<int64_t>(rs->getNextRow(false, false).at(0)), empty ? 0 : 5);
+    }
+    auto grouped = QR::get()->runSQL(
+        "SELECT g,COUNT(DISTINCT a*b) FROM exact_product_distinct GROUP BY g ORDER BY g;",
+        dt);
+    ASSERT_EQ(grouped->rowCount(), size_t(3));
+    const std::array<int64_t, 3> counts{2, 0, 3};
+    for (size_t i = 0; i < counts.size(); ++i) {
+      const auto row = grouped->getNextRow(false, false);
+      EXPECT_EQ(v<int64_t>(row.at(0)), static_cast<int64_t>(i + 1));
+      EXPECT_EQ(v<int64_t>(row.at(1)), counts[i]);
+    }
+  }
+}
+
+static void check_decimal_product_cache(const std::string& targets,
+                                        const std::vector<WideDecimalLayout>& layouts,
+                                        bool with_count = false) {
+  SCOPED_TRACE(targets);
+  const auto product_columns = layouts.size();
+  auto* qr = QR::get();
+  const auto executor = qr->getExecutor();
+  auto& holder = executor->getResultSetRecyclerHolder();
+  ScopeGuard restore = [enabled = g_enable_data_recycler,
+                        reuse = g_use_query_resultset_cache,
+                        skip = g_allow_query_step_skipping,
+                        automatic = g_allow_auto_resultset_caching,
+                        pipeline = g_enable_result_reduction_pipeline] {
+    g_enable_data_recycler = enabled;
+    g_use_query_resultset_cache = reuse;
+    g_allow_query_step_skipping = skip;
+    g_allow_auto_resultset_caching = automatic;
+    g_enable_result_reduction_pipeline = pipeline;
+  };
+  g_enable_data_recycler = g_use_query_resultset_cache = g_allow_query_step_skipping =
+      true;
+  g_enable_result_reduction_pipeline = true;
+  g_allow_auto_resultset_caching = false;
+  const auto co = CompilationOptions::defaults(ExecutorDeviceType::CPU);
+  const auto run = [&](const std::string& sql, bool accepts_wide) {
+    const auto session = qr->getSession();
+    RelAlgExecutor ra(executor.get(),
+                      qr->getRelAlgDag(sql),
+                      *session,
+                      QR::create_query_state(session, sql));
+    auto eo = QR::defaultExecutionOptionsForRunSQL();
+    eo.accepts_wide_decimal_result = accepts_wide;
+    return ra.executeRelAlgQuery(co, eo, false, false, nullptr);
+  };
+
+  for (bool seed_wide : {false, true}) {
+    SCOPED_TRACE(seed_wide);
+    const std::string table = seed_wide ? "cache_wide_first" : "cache_scalar_first";
+    run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
+    run_ddl_statement("CREATE TABLE " + table +
+                      " (g INT, a DECIMAL(18,6), b DECIMAL(18,6), c DECIMAL(8,2));");
+    ScopeGuard drop = [&] { run_ddl_statement("DROP TABLE " + table + ";"); };
+    qr->runSQL("INSERT INTO " + table + " VALUES (7,2,3,2);", ExecutorDeviceType::CPU);
+    const std::string sql =
+        "SELECT /*+ keep_result */ " + targets + " FROM " + table + ";";
+    const auto check_layout = [&](const ResultSet& rows, bool wide) {
+      ASSERT_EQ(product_columns + with_count, rows.getTargetInfos().size());
+      for (size_t i = 0; i < product_columns; ++i) {
+        ASSERT_EQ(wide ? layouts[i] : WideDecimalLayout::None,
+                  rows.getTargetInfos()[i].wide_decimal_layout);
+        ASSERT_TRUE(rows.getColType(i).is_decimal());
+        EXPECT_EQ(12, rows.getColType(i).get_scale());
+      }
+      if (with_count) {
+        EXPECT_EQ(WideDecimalLayout::None,
+                  rows.getTargetInfos().back().wide_decimal_layout);
+      }
+    };
+    auto seed_result = run(sql, seed_wide);
+    auto seed = seed_result.getRows();
+    ASSERT_NO_FATAL_FAILURE(
+        check_layout(*seed, g_enable_scalable_decimal_ops && seed_wide));
+    auto dag = qr->getRelAlgDag(sql);
+    const auto& root = dag->getNodes().back();
+    RaExecutionSequence cold(root.get(), executor.get(), false);
+    ASSERT_NE(EMPTY_HASHED_PLAN_DAG_KEY, root->getQueryPlanDagHash());
+    const auto key = QueryPlanDagExtractor::applyLimitClauseToCacheKey(
+        root->getQueryPlanDagHash(), SortInfo());
+    if (g_enable_scalable_decimal_ops) {
+      ASSERT_FALSE(holder.hasCachedQueryResultSet(key));
+      // Seed the genuine materialization; neither step skipping nor execution
+      // may reuse its context-dependent layout in the other consumer.
+      seed->setQueryPlanHash(key);
+      seed->setTargetMetaInfo(seed_result.getTargetsMeta());
+      seed->setInputTableKeys(ScanNodeTableKeyCollector::getScanNodeTableKey(root.get()));
+      std::vector<std::shared_ptr<Analyzer::Expr>> exprs;
+      holder.putQueryResultSetToCache(key,
+                                      seed->getInputTableKeys(),
+                                      seed,
+                                      seed->getBufferSizeBytes(ExecutorDeviceType::CPU),
+                                      exprs);
+    }
+    // With the feature off, keep_result must have populated the ordinary cache itself.
+    ASSERT_TRUE(holder.hasCachedQueryResultSet(key));
+    const auto metric = holder.getResultSetRecycler()->getCachedItemMetric(
+        CacheItemType::QUERY_RESULTSET, DataRecyclerUtil::CPU_DEVICE_IDENTIFIER, key);
+    ASSERT_TRUE(metric);
+    const auto refs = metric->getRefCount();
+    auto warm = qr->getRelAlgDag(sql);
+    const auto& query_root = warm->getNodes().back();
+    ASSERT_TRUE(query_root->getOutputMetainfo().empty());
+    RaExecutionSequence probe(query_root.get(), executor.get(), false);
+    EXPECT_EQ(g_enable_scalable_decimal_ops, query_root->getOutputMetainfo().empty());
+    ASSERT_EQ(root->getQueryPlanDagHash(), query_root->getQueryPlanDagHash());
+    const auto before_run = metric->getRefCount();
+    auto actual = run(sql, !seed_wide).getRows();
+    const bool actual_wide = g_enable_scalable_decimal_ops && !seed_wide;
+    ASSERT_NO_FATAL_FAILURE(check_layout(*actual, actual_wide));
+    if (g_enable_scalable_decimal_ops) {
+      EXPECT_FALSE(actual->isCached());
+      EXPECT_EQ(refs, metric->getRefCount());
+    } else {
+      EXPECT_GT(metric->getRefCount(), before_run);
+    }
+    ASSERT_EQ(1U, actual->rowCount());
+    const auto row = actual->getNextRow(false, false);
+    ASSERT_EQ(product_columns + with_count, row.size());
+    for (size_t i = 0; i < product_columns; ++i) {
+      if (!actual_wide) {
+        EXPECT_EQ(INT64_C(6000000000000), v<int64_t>(row[i]));
+      } else {
+        const auto& value = boost::get<result_set::FinalizedDecimalTarget>(row[i]);
+        ASSERT_TRUE(value.coefficient);
+        EXPECT_EQ(12, value.scale);
+        EXPECT_EQ(6000000000000ULL, value.coefficient->words[0]);
+        EXPECT_EQ(0ULL, value.coefficient->words[1]);
+      }
+    }
+    if (with_count) {
+      EXPECT_EQ(1, v<int64_t>(row.back()));
+    }
+
+    const bool projection = targets == "a*b";
+    if (!projection && targets != "MAX(a*b)") {
+      continue;
+    }
+    const std::string ordinary = "SELECT /*+ keep_result */ " +
+                                 std::string(projection ? "g*2" : "MIN(g*2),MAX(c*c)") +
+                                 " FROM " + table + ";";
+    const auto first = run(ordinary, false).getRows();
+    const auto ordinary_key = first->getQueryPlanHash();
+    ASSERT_TRUE(holder.hasCachedQueryResultSet(ordinary_key));
+    const auto ordinary_metric = holder.getResultSetRecycler()->getCachedItemMetric(
+        CacheItemType::QUERY_RESULTSET,
+        DataRecyclerUtil::CPU_DEVICE_IDENTIFIER,
+        ordinary_key);
+    ASSERT_TRUE(ordinary_metric);
+    const auto before = ordinary_metric->getRefCount();
+    const auto hit = run(ordinary, true).getRows();
+    EXPECT_GT(ordinary_metric->getRefCount(), before);
+    const auto ordinary_row = hit->getNextRow(false, false);
+    EXPECT_EQ(14, v<int64_t>(ordinary_row.at(0)));
+    if (!projection) {
+      EXPECT_EQ(WideDecimalLayout::None, hit->getTargetInfos()[1].wide_decimal_layout);
+      EXPECT_EQ(40000, v<int64_t>(ordinary_row.at(1)));
+    }
+  }
+}
+
+TEST(DecimalProduct, CacheDoesNotSubstituteTerminalAndScalarLayouts) {
+  check_decimal_product_cache("a*b", {WideDecimalLayout::Value128});
+}
+
+TEST(DecimalProduct, ExtremaCacheDoesNotSubstituteTerminalAndScalarLayouts) {
+  check_decimal_product_cache("MIN(a*b)", {WideDecimalLayout::Min256});
+  check_decimal_product_cache("MAX(a*b)", {WideDecimalLayout::Max256});
+  check_decimal_product_cache("MIN(a*b),MAX(a*b),COUNT(*)",
+                              {WideDecimalLayout::Min256, WideDecimalLayout::Max256},
+                              true);
 }
 
 TEST(CpuSubtaskGroupBy, ReusesArenaSlotContextsAcrossQueries) {
@@ -2158,6 +2378,10 @@ int main(int argc, char** argv) {
   logger::LogOptions log_options(argv[0]);
   log_options.max_files_ = 0;  // stderr only by default
   desc.add(log_options.get_options());
+  desc.add_options()(
+      "enable-scalable-decimal-ops",
+      po::value<bool>(&g_enable_scalable_decimal_ops)->implicit_value(true),
+      "Enable scalable decimal operations before Calcite starts");
 
   po::variables_map vm;
   po::store(po::command_line_parser(argc, argv).options(desc).run(), vm);

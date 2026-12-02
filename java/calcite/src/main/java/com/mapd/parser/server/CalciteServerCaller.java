@@ -9,6 +9,7 @@ import static java.lang.System.exit;
 
 import com.mapd.common.SockTransportProperties;
 
+import org.apache.calcite.prepare.HeavyDBPlanner;
 import org.apache.commons.cli.CommandLine;
 import org.apache.commons.cli.CommandLineParser;
 import org.apache.commons.cli.DefaultParser;
@@ -32,16 +33,13 @@ public class CalciteServerCaller {
   private SockTransportProperties server_skT = null;
   private final static Logger HEAVYDBLOGGER =
           LoggerFactory.getLogger(CalciteServerCaller.class);
-  private CommandLine cmd = null;
 
   public static void main(String[] args) {
     CalciteServerCaller csc = new CalciteServerCaller();
     csc.doWork(args);
   }
 
-  private void doWork(String[] args) {
-    CalciteServerWrapper calciteServerWrapper = null;
-
+  static CommandLine configureFromArgs(String[] args) throws ParseException {
     // create Options object
     Options options = new Options();
 
@@ -109,17 +107,39 @@ public class CalciteServerCaller {
     options.addOption(ssl_keystore_password);
     options.addOption(udf_file);
     options.addOption(config_file);
+    options.addOption(Option.builder()
+                              .longOpt("enable-scalable-decimal-ops")
+                              .hasArg()
+                              .desc("use scalable decimal operations (true or false)")
+                              .build());
 
     CommandLineParser parser = new DefaultParser();
 
+    final CommandLine cmd;
     try {
       cmd = parser.parse(options, args);
     } catch (ParseException ex) {
       HEAVYDBLOGGER.error(ex.getLocalizedMessage());
       help(options);
-      exit(0);
+      throw ex;
     }
+    String mode = cmd.getOptionValue("enable-scalable-decimal-ops", "false");
+    if (!"true".equals(mode) && !"false".equals(mode)) {
+      throw new IllegalArgumentException(
+              "--enable-scalable-decimal-ops expects true or false");
+    }
+    // The native server owns this setting, not JVM options inherited from its shell.
+    System.setProperty(HeavyDBPlanner.SCALABLE_DECIMAL_OPS_PROPERTY, mode);
+    return cmd;
+  }
 
+  private void doWork(String[] args) {
+    final CommandLine cmd;
+    try {
+      cmd = configureFromArgs(args);
+    } catch (ParseException ex) {
+      return;
+    }
     int portNum = Integer.valueOf(cmd.getOptionValue("port", "6279"));
     int dbPortNum = Integer.valueOf(cmd.getOptionValue("db_port", "6274"));
     String dataDir = cmd.getOptionValue("data", "data");
@@ -211,7 +231,7 @@ public class CalciteServerCaller {
       HEAVYDBLOGGER.error("Could not load udf file " + ex1.getMessage());
     }
 
-    calciteServerWrapper = new CalciteServerWrapper(portNum,
+    CalciteServerWrapper calciteServerWrapper = new CalciteServerWrapper(portNum,
             dbPortNum,
             dataDir,
             extensionFunctionsAstFile.toString(),
@@ -237,7 +257,7 @@ public class CalciteServerCaller {
     }
   }
 
-  private void help(Options options) {
+  private static void help(Options options) {
     // automatically generate the help statement
     HelpFormatter formatter = new HelpFormatter();
     formatter.printHelp("CalciteServerCaller", options);

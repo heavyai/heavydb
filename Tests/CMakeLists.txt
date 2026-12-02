@@ -49,6 +49,11 @@ if("${S3CLIENT_CONF}" MATCHES "AWS_REGION=([^\n]+)")
 endif()
 
 set(TEST_ARGS "--gtest_output=xml:../")
+
+add_executable(WideDecimalSumStateTest WideDecimalSumStateTest.cpp)
+target_link_libraries(WideDecimalSumStateTest gtest ${CMAKE_THREAD_LIBS_INIT})
+add_test(WideDecimalSumStateTest WideDecimalSumStateTest ${TEST_ARGS})
+list(APPEND SANITY_TEST_PROGRAMS WideDecimalSumStateTest)
 # Keep unavailable public-S3 fixture tests named normally in source, but omit
 # them from CTest sanity runs until the fixture access issue is resolved.
 string(CONCAT IMPORT_EXPORT_UNAVAILABLE_S3_FILTER
@@ -190,7 +195,7 @@ list(APPEND SANITY_TEST_PROGRAMS CodeCacheTest)
 
 ##########
 
-add_executable(CodeGeneratorTest CodeGeneratorTest.cpp)
+add_executable(CodeGeneratorTest CodeGeneratorTest.cpp WideDecimalIRTest.cpp)
 if(ENABLE_CUDA)
   target_sources(CodeGeneratorTest PRIVATE CachedCubinLoadTest.cpp)
 endif()
@@ -282,7 +287,7 @@ list(APPEND SANITY_TEST_PROGRAMS CrossDatabaseQueryTest)
 
 ##########
 
-add_executable(CtasUpdateTest CtasUpdateTest.cpp)
+add_executable(CtasUpdateTest CtasUpdateTest.cpp FinalizedDecimalInsertTest.cpp)
 target_link_libraries(CtasUpdateTest ${THRIFT_HANDLER_TEST_LIBRARIES})
 add_test(CtasUpdateTest CtasUpdateTest ${TEST_ARGS})
 list(APPEND SANITY_TEST_PROGRAMS CtasUpdateTest)
@@ -340,6 +345,11 @@ target_link_libraries(DateTimeUtilsTest gtest Logger Shared ${LLVM_LINKER_FLAGS}
 add_test(DateTimeUtilsTest DateTimeUtilsTest ${TEST_ARGS})
 list(APPEND SANITY_TEST_PROGRAMS DateTimeUtilsTest)
 
+add_executable(WideDecimalTest Shared/WideDecimalTest.cpp)
+target_link_libraries(WideDecimalTest gtest)
+add_test(NAME WideDecimalTest COMMAND WideDecimalTest)
+list(APPEND SANITY_TEST_PROGRAMS WideDecimalTest)
+
 ##########
 
 add_executable(DBObjectPrivilegesTest DBObjectPrivilegesTest.cpp)
@@ -393,7 +403,7 @@ list(LENGTH SANITY_TESTS _P2_START_T)
 
 ##########
 
-add_executable(ExecuteTest ExecuteTest.cpp)
+add_executable(ExecuteTest ExecuteTest.cpp DecimalProductTest.cpp)
 if(ENABLE_CUDA)
   target_sources(ExecuteTest PRIVATE PersistentCubinTest.cpp)
 endif()
@@ -949,6 +959,11 @@ endif()  # Partition 4
 ##########
 
 find_library(URIPARSER_LIBRARY uriparser REQUIRED)
+add_executable(FinalizedDecimalArrowTest FinalizedDecimalArrowTest.cpp)
+target_link_libraries(FinalizedDecimalArrowTest gtest ${Arrow_LIBRARIES} ${URIPARSER_LIBRARY})
+add_test(FinalizedDecimalArrowTest FinalizedDecimalArrowTest)
+list(APPEND SANITY_TEST_PROGRAMS FinalizedDecimalArrowTest)
+
 add_executable(ArrowIpcIntegrationTest ArrowIpcIntegrationTest.cpp)
 target_link_libraries(ArrowIpcIntegrationTest gtest absl::str_format ThriftClient mapd_thrift Logger Shared ${Arrow_LIBRARIES} ${CUDA_LIBRARIES} ${URIPARSER_LIBRARY})
 add_test(ArrowIpcIntegrationTest ArrowIpcIntegrationTest ${TEST_ARGS})

@@ -28,7 +28,7 @@ using ValueArray = boost::variant<std::vector<bool>,
                                   std::vector<int16_t>,
                                   std::vector<int32_t>,
                                   std::vector<int64_t>,
-                                  std::vector<arrow::Decimal128>,
+                                  std::vector<result_set::FinalizedDecimalTarget>,
                                   std::vector<float>,
                                   std::vector<double>,
                                   std::vector<std::string>,
@@ -74,9 +74,10 @@ class ArrowResultSetRowIterator {
  private:
   const ArrowResultSet* result_set_;
   size_t crt_row_idx_;
+  bool decimal_to_double_;
 
-  ArrowResultSetRowIterator(const ArrowResultSet* rs)
-      : result_set_(rs), crt_row_idx_(0){};
+  ArrowResultSetRowIterator(const ArrowResultSet* rs, const bool decimal_to_double)
+      : result_set_(rs), crt_row_idx_(0), decimal_to_double_(decimal_to_double) {}
 
   friend class ArrowResultSet;
 };
@@ -114,7 +115,7 @@ class ArrowResultSet {
   ArrowResultSetRowIterator rowIterator(size_t from_index,
                                         bool translate_strings,
                                         bool decimal_to_double) const {
-    ArrowResultSetRowIterator iter(this);
+    ArrowResultSetRowIterator iter(this, decimal_to_double);
     for (size_t i = 0; i < from_index; i++) {
       ++iter;
     }
@@ -129,7 +130,8 @@ class ArrowResultSet {
 
   std::vector<std::string> getDictionaryStrings(const size_t col_idx) const;
 
-  std::vector<TargetValue> getRowAt(const size_t index) const;
+  std::vector<TargetValue> getRowAt(const size_t index,
+                                    const bool decimal_to_double = true) const;
 
   std::vector<TargetValue> getNextRow(const bool translate_strings,
                                       const bool decimal_to_double) const;
@@ -180,7 +182,7 @@ class ArrowResultSet {
 };
 
 ArrowResultSetRowIterator::value_type ArrowResultSetRowIterator::operator*() const {
-  return result_set_->getRowAt(crt_row_idx_);
+  return result_set_->getRowAt(crt_row_idx_, decimal_to_double_);
 }
 
 class ExecutionResult;

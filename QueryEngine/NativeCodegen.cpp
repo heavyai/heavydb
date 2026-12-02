@@ -824,6 +824,15 @@ declare i64 @get_bucket_key_for_range_compressed(i8*, i64, double);
 declare i64 @get_bucket_key_for_range_double(i8*, i64, double);
 declare i32 @get_num_buckets_for_bounds(i8*, i32, double, double);
 declare i64 @get_candidate_rows(i32*, i32*, i32, i8*, i32, double, double, i32, i64, i64*, i64, i64, i64, i32);
+declare void @merge_wide_decimal_sum(i64*, i64*, i64*, i64*, i64*, i64, i64, i64, i64, i64);
+declare void @merge_wide_decimal_sum_shared(i64*, i64*, i64*, i64*, i64*, i64, i64, i64, i64, i64);
+declare void @merge_wide_decimal_sum_row_shared(i8*, i8*);
+declare void @merge_wide_decimal_min(i64*, i64*, i64*, i64*, i64*, i64, i64, i64, i64, i64);
+declare void @merge_wide_decimal_max(i64*, i64*, i64*, i64*, i64*, i64, i64, i64, i64, i64);
+declare void @merge_wide_decimal_min_shared(i64*, i64*, i64*, i64*, i64*, i64, i64, i64, i64, i64);
+declare void @merge_wide_decimal_max_shared(i64*, i64*, i64*, i64*, i64*, i64, i64, i64, i64, i64);
+declare void @merge_wide_decimal_min_row_shared(i8*, i8*);
+declare void @merge_wide_decimal_max_row_shared(i8*, i8*);
 declare i64 @agg_count_shared(i64*, i64);
 declare i64 @agg_count_skip_val_shared(i64*, i64, i64);
 declare i32 @agg_count_int32_shared(i32*, i32);
@@ -1017,6 +1026,7 @@ declare void @agg_count_distinct_bitmap_skip_val_gpu(i64*, i64, i64, i64, i64, i
 declare void @agg_approximate_count_distinct_gpu(i64*, i64, i32, i64, i64);
 declare i32 @agg_mode_func_gpu(i64*, i64, i64);
 declare i64 @decimal_division_gpu(i64, i64, i64, i64);
+declare i64 @cast_wide_decimal_to_i64_gpu(i64, i64, i64, i64, i32, i32, i32);
 declare void @record_error_code(i32, i32*);
 declare i32 @get_error_code(i32*);
 declare i1 @dynamic_watchdog();
@@ -3638,13 +3648,10 @@ bool is_gpu_shared_mem_supported(const QueryMemoryDescriptor* query_mem_desc_ptr
       // TODO: relax this if necessary
       const auto target_infos =
           target_exprs_to_infos(ra_exe_unit.target_exprs, *query_mem_desc_ptr);
-      std::unordered_set<SQLAgg> supported_aggs{kCOUNT, kCOUNT_IF};
-      if (g_enable_smem_grouped_non_count_agg) {
-        supported_aggs = {kCOUNT, kCOUNT_IF, kMIN, kMAX, kSUM, kSUM_IF, kAVG};
-      }
       for (size_t i = 0; i < target_infos.size(); ++i) {
         const auto& ti = target_infos[i];
-        if (ti.sql_type.is_varlen() || !supported_aggs.count(ti.agg_kind)) {
+        if (!gpu_shared_memory::supports_grouped_target(
+                ti, g_enable_smem_grouped_non_count_agg)) {
           return false;
         }
         // A projected key must be read from the claimed key words. An extra
@@ -3893,7 +3900,16 @@ Executor::compileWorkUnit(const std::vector<InputTableInfo>& query_infos,
   const auto target_infos =
       target_exprs_to_infos(ra_exe_unit.target_exprs, *query_mem_desc);
 
-  const auto agg_slot_count = ra_exe_unit.estimator ? size_t(1) : agg_fnames.size();
+  // A wide target's physical slots are updated together by one runtime call.
+  // The non-grouped row signature, local accumulators and output columns still
+  // need one pointer per physical slot, not one per aggregate function name.
+  const bool has_wide_target =
+      std::any_of(target_infos.begin(), target_infos.end(), [](const auto& ti) {
+        return ti.wide_decimal_layout != WideDecimalLayout::None;
+      });
+  const auto agg_slot_count = ra_exe_unit.estimator ? size_t(1)
+                              : has_wide_target     ? query_mem_desc->getSlotCount()
+                                                    : agg_fnames.size();
 
   const bool is_group_by{query_mem_desc->isGroupBy()};
   const bool use_selected_rowids =

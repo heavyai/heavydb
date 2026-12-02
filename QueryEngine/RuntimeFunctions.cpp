@@ -17,6 +17,9 @@
 #include "Shared/quantile.h"
 #include "TypePunning.h"
 #include "Utils/SegmentTreeUtils.h"
+#include "WideDecimalCast.h"
+#include "WideDecimalExtremaRuntime.h"
+#include "WideDecimalSumRuntime.h"
 #include "enums.h"
 
 #include <atomic>
@@ -471,6 +474,28 @@ extern "C" RUNTIME_EXPORT ALWAYS_INLINE int64_t decimal_division(int64_t const a
                                                                  int64_t const denom,
                                                                  int64_t const null) {
   return multiply_divide(a, b, denom, null);  // QueryEngine/DecimalDivision.h
+}
+
+extern "C" RUNTIME_EXPORT ALWAYS_INLINE int64_t
+cast_wide_decimal_to_i64(uint64_t w0,
+                         uint64_t w1,
+                         uint64_t w2,
+                         uint64_t w3,
+                         uint32_t source_scale,
+                         uint32_t precision,
+                         uint32_t target_scale) {
+  return wide_decimal::narrow_cast(
+      {{w0, w1, w2, w3}}, source_scale, precision, target_scale);
+}
+
+extern "C" GPU_RT_STUB int64_t cast_wide_decimal_to_i64_gpu(uint64_t,
+                                                            uint64_t,
+                                                            uint64_t,
+                                                            uint64_t,
+                                                            uint32_t,
+                                                            uint32_t,
+                                                            uint32_t) {
+  return {};
 }
 
 extern "C" GPU_RT_STUB int64_t decimal_division_gpu(int64_t const a,
