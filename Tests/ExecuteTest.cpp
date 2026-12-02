@@ -15068,6 +15068,59 @@ TEST_F(Select, CorrelatedHavingPreservesNullKeys) {
   }
 }
 
+TEST_F(Select, TemporaryDictionaryKeyDomainPreservesNullsAndTransients) {
+  SKIP_WITH_TEMP_TABLES();
+  const auto cpu = ExecutorDeviceType::CPU;
+  ResultReductionPipelineTestMode pipeline_mode;
+  run_ddl_statement(
+      "CREATE TABLE temp_dict_domain (n TEXT ENCODING DICT(32), "
+      "v TEXT NOT NULL ENCODING DICT(32));");
+  ScopeGuard drop = [] { run_ddl_statement("DROP TABLE temp_dict_domain;"); };
+  run_multiple_agg("INSERT INTO temp_dict_domain VALUES (NULL, 'stored');", cpu);
+  const std::string sql = "SELECT n,v FROM temp_dict_domain;";
+  const auto rows = run_multiple_agg(sql, cpu);
+  ASSERT_EQ(1u, rows->rowCount());
+  const auto row = rows->getNextRow(true, false);
+  ASSERT_EQ(2u, row.size());
+  const auto nullable = v<NullableString>(row[0]);
+  const auto* null_ptr = boost::get<void*>(&nullable);
+  ASSERT_TRUE(null_ptr && !*null_ptr);
+  ASSERT_EQ("stored", boost::get<std::string>(v<NullableString>(row[1])));
+
+  const auto executor = QR::get()->getExecutor();
+  const auto session = QR::get()->getSession();
+  RelAlgExecutor leaf(executor.get(),
+                      QR::get()->getRelAlgDag(sql),
+                      *session,
+                      QR::create_query_state(session, sql));
+  ScopeGuard finish = [&] { leaf.cleanupPostExecution(); };
+  leaf.prepareLeafExecution(
+      {}, leaf.computeStringDictionaryGenerations(), leaf.computeTableGenerations());
+  InputTableInfo table{{0, -1}, {}};
+  auto& fragment = table.info.fragments.emplace_back();
+  fragment.resultSet = rows.get();
+  fragment.resultSetMutex = std::make_shared<std::mutex>();
+  for (int i = 0; i < 2; ++i) {
+    const auto ti = rows->getColType(i);
+    ASSERT_TRUE(ti.is_dict_encoded_string());
+    auto* proxy = executor->getStringDictionaryProxy(ti.getStringDictKey(), true);
+    ASSERT_EQ(static_cast<size_t>(i), proxy->storageEntryCount());
+    ASSERT_EQ(0u, proxy->transientEntryCount());
+    const Analyzer::ColumnVar column(ti, {0, -1, i}, 0);
+    const auto check_range = [&](int64_t lo, int64_t hi) {
+      const auto range = getExpressionRange(&column, {table}, executor.get());
+      ASSERT_EQ(ExpressionRangeType::Integer, range.getType());
+      EXPECT_EQ(lo, range.getIntMin());
+      EXPECT_EQ(hi, range.getIntMax());
+      EXPECT_EQ(i == 0, range.hasNulls());
+    };
+    check_range(0, i == 0 ? -1 : 0);
+    ASSERT_EQ(-2, proxy->getOrAddTransient(std::string("first")));
+    ASSERT_EQ(-3, proxy->getOrAddTransient(std::string("second")));
+    check_range(-3, i == 0 ? -2 : 0);
+  }
+}
+
 TEST_F(Select, InSubqueryPreservesEmptySetNullSemantics) {
   SKIP_WITH_TEMP_TABLES();
 

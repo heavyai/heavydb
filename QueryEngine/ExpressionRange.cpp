@@ -706,7 +706,10 @@ ExpressionRange getExpressionRange(
         const auto persisted_entries = static_cast<int64_t>(sdp->storageEntryCount());
         const auto transient_entries = static_cast<int64_t>(sdp->transientEntryCount());
         const int64_t min_id = transient_entries ? -transient_entries - 1 : 0;
-        const int64_t max_id = persisted_entries ? persisted_entries - 1 : -2;
+        // A transient-only dictionary ends at -2. With no IDs, use the
+        // canonical empty non-NULL range [0, -1]; NULL rows can still exist.
+        const int64_t max_id =
+            transient_entries && !persisted_entries ? -2 : persisted_entries - 1;
         return ExpressionRange::makeIntRange(
             min_id, max_id, 0, !col_ti.get_notnull() || is_outer_join_proj);
       }
