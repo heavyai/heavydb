@@ -2346,7 +2346,142 @@ TEST(ResultSetCache, MaterializesGpuBuffersWithoutRetainingQueryAllocator) {
          sizeof(recycled_rows));
   EXPECT_EQ(recycled_rows, rows);
 }
+
+TEST(ResultSetCache, CachedEagerGpuProjectionOwnsItsArena) {
+  auto* qr = QR::get();
+  if (!qr->gpusPresent()) {
+    GTEST_SKIP() << "Requires a GPU";
+  }
+  const auto normal_limit = g_max_cacheable_query_resultset_size_bytes;
+  ScopeGuard restore = [normal_limit,
+                        pipeline = g_enable_result_reduction_pipeline,
+                        cache = g_use_query_resultset_cache,
+                        recycler = g_enable_data_recycler,
+                        automatic = g_allow_auto_resultset_caching,
+                        retry = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry] {
+    g_max_cacheable_query_resultset_size_bytes = normal_limit;
+    g_enable_result_reduction_pipeline = pipeline;
+    g_use_query_resultset_cache = cache;
+    g_enable_data_recycler = recycler;
+    g_allow_auto_resultset_caching = automatic;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step;
+  };
+  g_enable_data_recycler = g_use_query_resultset_cache = true;
+  g_allow_auto_resultset_caching = g_allow_cpu_retry = g_allow_query_step_cpu_retry =
+      false;
+  constexpr auto gpu = ExecutorDeviceType::GPU;
+  constexpr auto cpu = ExecutorDeviceType::CPU;
+  auto& holder = qr->getExecutor()->getResultSetRecyclerHolder();
+  const auto recycler = holder.getResultSetRecycler();
+  const auto check_rows = [](const ResultSetPtr& result,
+                             const std::multiset<int64_t>& expected) {
+    std::multiset<int64_t> actual;
+    for (auto row = result->getNextRow(false, false); !row.empty();
+         row = result->getNextRow(false, false)) {
+      ASSERT_EQ(1u, row.size());
+      actual.insert(v<int64_t>(row.front()));
+    }
+    EXPECT_EQ(expected, actual);
+  };
+  for (const bool pipeline : {false, true}) {
+    SCOPED_TRACE(::testing::Message() << "pipeline=" << pipeline);
+    g_enable_result_reduction_pipeline = pipeline;
+    qr->runDDLStatement("DROP TABLE IF EXISTS eager_gpu_cache;");
+    qr->runDDLStatement("CREATE TABLE eager_gpu_cache(k INT NOT NULL);");
+    ScopeGuard drop = [qr] { qr->runDDLStatement("DROP TABLE eager_gpu_cache;"); };
+    qr->runSQL("INSERT INTO eager_gpu_cache VALUES(4),(9);", cpu);
+    const std::string sql = "SELECT /*+ keep_result */ k + 1 FROM eager_gpu_cache;";
+
+    g_max_cacheable_query_resultset_size_bytes = 1;
+    const auto refused = qr->runSQL(sql, gpu);
+    const auto key = refused->getQueryPlanHash();
+    ASSERT_NE(EMPTY_HASHED_PLAN_DAG_KEY, key);
+    ASSERT_GT(refused->getBufferSizeBytes(gpu), 1u);
+    ASSERT_FALSE(holder.getCachedQueryResultSet(key));
+    check_rows(refused, {5, 10});
+
+    g_max_cacheable_query_resultset_size_bytes = normal_limit;
+    auto cold = qr->runSQL(sql, gpu);
+    ASSERT_EQ(key, cold->getQueryPlanHash());
+    ASSERT_EQ(gpu, cold->getDeviceType());
+    ASSERT_TRUE(cold->hasDeviceBufferOwnership());
+    ASSERT_TRUE(holder.hasCachedQueryResultSet(key));
+    // Inspect the resident entry, not getCachedQueryResultSet's retrieval copy.
+    ResultSetPtr resident;
+    std::set<QueryPlanHash> visited;
+    while (!resident) {
+      const auto [entry_key, entry, metadata] =
+          recycler->getCachedResultSetWithoutCacheKey(
+              visited, DataRecyclerUtil::CPU_DEVICE_IDENTIFIER);
+      ASSERT_TRUE(entry);
+      ASSERT_TRUE(visited.insert(entry_key).second);
+      if (entry_key == key) {
+        resident = entry;
+      }
+    }
+    EXPECT_FALSE(resident->hasDeviceBufferOwnership());
+    EXPECT_NE(cold->getRowSetMemOwner(), resident->getRowSetMemOwner());
+    const auto metric = recycler->getCachedItemMetric(
+        CacheItemType::QUERY_RESULTSET, DataRecyclerUtil::CPU_DEVICE_IDENTIFIER, key);
+    ASSERT_TRUE(metric);
+    EXPECT_EQ(cold->getBufferSizeBytes(gpu), metric->getMemSize());
+    const auto refs = metric->getRefCount();
+    std::weak_ptr<RowSetMemoryOwner> query_arena = cold->getRowSetMemOwner();
+    cold.reset();
+    EXPECT_TRUE(query_arena.expired());
+
+    auto hit = qr->runSQL(sql, gpu);
+    EXPECT_GT(metric->getRefCount(), refs);
+    ASSERT_TRUE(hit->isCached());
+    EXPECT_FALSE(hit->hasDeviceBufferOwnership());
+    EXPECT_NE(hit->getRowSetMemOwner(), resident->getRowSetMemOwner());
+    check_rows(hit, {5, 10});
+    std::weak_ptr<RowSetMemoryOwner> hit_arena = hit->getRowSetMemOwner();
+    hit.reset();
+    EXPECT_TRUE(hit_arena.expired());
+    EXPECT_TRUE(holder.hasCachedQueryResultSet(key));
+
+    qr->runSQL("INSERT INTO eager_gpu_cache VALUES(17);", cpu);
+    ASSERT_FALSE(holder.getCachedQueryResultSet(key));
+    check_rows(qr->runSQL(sql, gpu), {5, 10, 18});
+  }
+}
 #endif
+
+TEST(ResultSetCache, RequiresIndependentVarlenPayloadAtAdmission) {
+  ScopeGuard restore = [enabled = g_enable_data_recycler,
+                        cache = g_use_query_resultset_cache] {
+    g_enable_data_recycler = enabled;
+    g_use_query_resultset_cache = cache;
+  };
+  g_enable_data_recycler = g_use_query_resultset_cache = true;
+  auto executor = QR::get()->getExecutor();
+  const SQLTypeInfo array_ti(kARRAY, 0, 0, false, kENCODING_NONE, 0, kINT);
+  const std::vector<TargetInfo> targets{
+      {false, kMIN, array_ti, SQLTypeInfo(kNULLT, false), true, false}};
+  TestQueryMemoryDescriptor desc(executor.get(), 1, QueryDescriptionType::Projection);
+  desc.setGroupColWidths({8});
+  desc.addColSlotInfo({{8, 8}, {8, 8}});
+  const auto owner = std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(),
+                                                         executor->getExecutorId());
+  // Only the representation matters at admission. The one row contains a null
+  // array; no pointer is manufactured or dereferenced, and no kernel is needed.
+  for (auto device : {ExecutorDeviceType::GPU, ExecutorDeviceType::CPU}) {
+    auto rows = std::make_shared<ResultSet>(targets, device, desc, owner, 0, 0);
+    auto storage = rows->allocateStorage({0, 0});
+    const auto bytes = rows->getBufferSizeBytes(device);
+    std::memset(storage->getUnderlyingBuffer(), 0, bytes);
+    ResultSetRecycler cache;
+    constexpr QueryPlanHash key = 62;
+    const auto id = DataRecyclerUtil::CPU_DEVICE_IDENTIFIER;
+    ASSERT_EQ(device == ExecutorDeviceType::GPU, rows->mayHaveDevicePayload());
+    cache.putItemToCache(
+        key, rows, CacheItemType::QUERY_RESULTSET, id, bytes, 1, ResultSetMetaInfo({}));
+    EXPECT_EQ(device == ExecutorDeviceType::CPU, cache.hasItemInCache(key));
+  }
+}
 
 namespace {
 
