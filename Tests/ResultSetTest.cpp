@@ -1224,6 +1224,118 @@ TEST(Sort, ParallelTopMergesSortedRanges) {
   }
 }
 
+TEST(Append, PlainProjectionAndNestedSourceKeepAllRows) {
+  ScopeGuard restore = [saved = g_enable_result_reduction_pipeline,
+                        lazy = g_enable_deferred_lazy_fetch] {
+    g_enable_result_reduction_pipeline = saved;
+    g_enable_deferred_lazy_fetch = lazy;
+  };
+  g_enable_deferred_lazy_fetch = false;
+  auto owner = std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(),
+                                                   Executor::UNITARY_EXECUTOR_ID);
+  for (bool pipeline : {false, true}) {
+    g_enable_result_reduction_pipeline = pipeline;
+    for (bool columnar : {false, true}) {
+      auto make = [&](int64_t value) {
+        QueryMemoryDescriptor desc(QueryDescriptionType::Projection, 0, 0, false, {8});
+        desc.setEntryCount(1);
+        desc.addColSlotInfo({{8, 8}});
+        desc.setOutputColumnar(columnar);
+        const std::vector<TargetInfo> targets{
+            {false, kMIN, SQLTypeInfo(kBIGINT), SQLTypeInfo(kNULLT), false, false}};
+        auto rs = std::make_unique<ResultSet>(
+            targets, ExecutorDeviceType::CPU, desc, owner, 0, 0);
+        auto* buffer = rs->allocateStorage({0})->getUnderlyingBuffer();
+        write_int(buffer, 0, 8);
+        write_int(buffer + 8, value, 8);
+        return rs;
+      };
+      auto first = make(19);
+      auto middle = make(-7);
+      auto tail = make(3);
+      ASSERT_EQ(size_t{1}, first->rowCount());
+      middle->append(*tail);
+      first->append(*middle);
+      ASSERT_EQ(size_t{3}, first->entryCount());
+      ASSERT_EQ(size_t{3}, first->rowCount());
+      for (int64_t value : {19, -7, 3}) {
+        const auto row = first->getNextRow(false, false);
+        ASSERT_EQ(size_t{1}, row.size());
+        EXPECT_EQ(value, v<int64_t>(row.front()));
+      }
+    }
+  }
+}
+
+TEST(Append, RetainsNestedHostArenasUntilResultRelease) {
+  const auto executor = QR::get()->getExecutor();
+  ASSERT_TRUE(executor);
+  const auto make = [&](int64_t value) {
+    auto owner = std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(),
+                                                     Executor::UNITARY_EXECUTOR_ID);
+    TestQueryMemoryDescriptor desc(executor.get(), 1, QueryDescriptionType::Projection);
+    desc.setGroupColWidths({8});
+    desc.setOutputColumnar(false);
+    desc.addColSlotInfo({{8, 8}});
+    const SQLTypeInfo ti(kBIGINT);
+    const std::vector<TargetInfo> targets{
+        {false, kMIN, ti, SQLTypeInfo(kNULLT), false, false}};
+    auto* source = owner->allocate(sizeof(value), 0);
+    std::memcpy(source, &value, sizeof(value));
+    auto rows = std::make_unique<ResultSet>(
+        targets,
+        std::vector<ColumnLazyFetchInfo>{{true, 0, ti, LazyRowId::StorageLocal}},
+        std::vector<std::vector<const int8_t*>>{{source}},
+        ColumnBufferLayouts{},
+        std::vector<std::vector<int64_t>>{{0}},
+        std::vector<int64_t>{1},
+        ExecutorDeviceType::CPU,
+        0,
+        0,
+        desc,
+        owner,
+        0,
+        0);
+    auto* buffer = rows->allocateStorage({0})->getUnderlyingBuffer();
+    write_int(buffer, 0, 8);
+    write_int(buffer + 8, 0, 8);
+    return rows;
+  };
+  auto result = make(19);
+  std::weak_ptr<RowSetMemoryOwner> middle_owner, tail_owner;
+  {
+    auto middle = make(-7);
+    middle_owner = middle->getRowSetMemOwner();
+    {
+      auto tail = make(3);
+      tail_owner = tail->getRowSetMemOwner();
+      middle->append(*tail);
+    }
+    ASSERT_FALSE(tail_owner.expired());
+    result->append(*middle);
+  }
+  ASSERT_FALSE(middle_owner.expired());
+  ASSERT_FALSE(tail_owner.expired());
+  auto inserted = result->copyForCacheInsertion();
+  ASSERT_TRUE(inserted);
+  result.reset();
+  ASSERT_FALSE(middle_owner.expired());
+  ASSERT_FALSE(tail_owner.expired());
+  auto retrieved = inserted->copyForCacheRetrieval();
+  ASSERT_TRUE(retrieved);
+  inserted.reset();
+  ASSERT_FALSE(middle_owner.expired());
+  ASSERT_FALSE(tail_owner.expired());
+  for (int64_t value : {19, -7, 3}) {
+    const auto row = retrieved->getNextRow(false, false);
+    ASSERT_EQ(size_t{1}, row.size());
+    EXPECT_EQ(value, v<int64_t>(row.front()));
+  }
+  retrieved.reset();
+  EXPECT_TRUE(middle_owner.expired());
+  EXPECT_TRUE(tail_owner.expired());
+}
+
 TEST(LazyFetch, GlobalRowIdsDoNotAliasAppendedStorageLocalRows) {
   ScopeGuard restore = [saved = g_enable_result_reduction_pipeline] {
     g_enable_result_reduction_pipeline = saved;

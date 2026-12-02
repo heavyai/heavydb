@@ -833,6 +833,7 @@ class ResultSet {
   CudaAllocator* getCudaAllocator() const;
 
   bool hasDeviceBufferOwnership() const;
+  bool mayHaveDevicePayload() const;
 
   void setCudaStream(const Executor* executor, int device_id);
 
@@ -874,6 +875,8 @@ class ResultSet {
   bool isDeferredLazyFetchColumnMaterializedForAllRows(size_t target_logical_idx) const;
 
   ResultSetPtr copyForCache();
+  void retainAppendBacking(const ResultSet& that);
+  void appendHostInputs(ResultSet& that);
 
   void advanceCursorToNextEntry(ResultSetRowIterator& iter) const;
 
@@ -1397,6 +1400,8 @@ class ResultSet {
   size_t drop_first_;
   size_t keep_first_;
   std::shared_ptr<RowSetMemoryOwner> row_set_mem_owner_;
+  std::vector<std::shared_ptr<RowSetMemoryOwner>> appended_host_owners_;
+  std::vector<std::shared_ptr<CudaAllocator>> appended_payload_owners_;
   Permutation permutation_;
 
   unsigned block_size_{0};
