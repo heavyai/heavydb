@@ -1238,8 +1238,8 @@ void update_input_fragment_device_ids(std::set<int> const& device_ids_to_use,
   std::unordered_map<int, int> updated_device_id_map;
   for (InputTableInfo const& table_info : input_table_info) {
     auto const& table_key = table_info.table_key;
-    if (!table_info.info.fragments.empty() &&
-        (table_key.table_id > 0 || remap_temporary_results)) {
+    if (remap_temporary_results ? !table_info.info.fragments.empty()
+                                : table_key.table_id > 0) {
       Fragmenter_Namespace::TableInfo copied_table_info = table_info.info.copyTableInfo();
       // this logic honors the order of values of existing fragment.deviceIds
       // to follow the previous device id selection logic as much as we can
@@ -6623,6 +6623,11 @@ std::vector<std::unique_ptr<ExecutionKernel>> Executor::createKernels(
                      : std::nullopt);
       if (max_kernel_output_rows &&
           *max_kernel_output_rows < query_mem_desc.getEntryCount()) {
+        if (!g_enable_result_reduction_pipeline) {
+          LOG(INFO) << "Lowering scan limit from " << query_mem_desc.getEntryCount()
+                    << " to match max fragment size " << *max_kernel_output_rows
+                    << " for kernel per fragment execution path.";
+        }
         throw CompilationRetryNewScanLimit(*max_kernel_output_rows);
       }
     }
@@ -9890,7 +9895,20 @@ StringDictionaryGenerations Executor::computeStringDictionaryGenerations(
     const auto& col_ti =
         cd->columnType.is_array() ? cd->columnType.get_elem_type() : cd->columnType;
     if (col_ti.is_string() && col_ti.get_compression() == kENCODING_DICT) {
-      dict_keys.insert(col_ti.getStringDictKey());
+      const auto& key = col_ti.getStringDictKey();
+      if (g_enable_result_reduction_pipeline) {
+        dict_keys.insert(key);
+      } else {
+        const auto owner =
+            key.db_id == phys_input.db_id
+                ? catalog
+                : Catalog_Namespace::SysCatalog::instance().getCatalog(key.db_id);
+        CHECK(owner);
+        const auto dd = owner->getMetadataForDict(key.dict_id);
+        CHECK(dd && dd->stringDict);
+        string_dictionary_generations.setGeneration(key,
+                                                    dd->stringDict->storageEntryCount());
+      }
     }
   }
 
@@ -9899,15 +9917,6 @@ StringDictionaryGenerations Executor::computeStringDictionaryGenerations(
     std::future<int64_t> future;
   };
   if (!g_enable_result_reduction_pipeline) {
-    for (const auto& dict_key : dict_keys) {
-      const auto catalog =
-          Catalog_Namespace::SysCatalog::instance().getCatalog(dict_key.db_id);
-      CHECK(catalog);
-      const auto dd = catalog->getMetadataForDict(dict_key.dict_id);
-      CHECK(dd && dd->stringDict);
-      string_dictionary_generations.setGeneration(
-          dict_key, static_cast<int64_t>(dd->stringDict->storageEntryCount()));
-    }
     return string_dictionary_generations;
   }
   std::vector<DictionaryGeneration> dictionary_generations;
