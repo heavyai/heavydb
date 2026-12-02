@@ -59,7 +59,9 @@ class StringDictionaryTranslationMgr {
       Data_Namespace::DataMgr* data_mgr,
       const bool delay_translation);
 
-  ~StringDictionaryTranslationMgr();
+  StringDictionaryTranslationMgr(const StringDictionaryTranslationMgr&) = delete;
+  StringDictionaryTranslationMgr& operator=(const StringDictionaryTranslationMgr&) =
+      delete;
   void buildTranslationMap();
   void createKernelBuffers();
   llvm::Value* codegen(llvm::Value* str_id_input,
@@ -73,6 +75,7 @@ class StringDictionaryTranslationMgr {
   size_t mapSize() const;
 
  private:
+  friend class DictionaryTranslationBuffers;
   std::unordered_map<int, std::shared_ptr<Analyzer::Constant const>> getConstants() const;
   std::unordered_map<int, std::shared_ptr<Analyzer::Constant const>>
   getTranslationMappedConstants() const;
@@ -92,8 +95,9 @@ class StringDictionaryTranslationMgr {
   const StringDictionaryProxy::TranslationMap<Datum>* host_numeric_translation_map_{
       nullptr};
   std::unordered_map<int, const int8_t*> kernel_translation_maps_;
-  std::unordered_map<int, Data_Namespace::AbstractBuffer*> device_buffers_;
+  std::unordered_map<int, std::shared_ptr<Data_Namespace::AbstractBuffer>>
+      device_buffers_;
   int32_t const* source_sd_to_temp_sd_translation_map_;
-  std::unordered_map<int, Data_Namespace::AbstractBuffer*>
+  std::unordered_map<int, std::shared_ptr<Data_Namespace::AbstractBuffer>>
       source_sd_to_temp_sd_translation_map_device_buffer_;
 };
