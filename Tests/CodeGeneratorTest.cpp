@@ -19,6 +19,7 @@
 #include "QueryEngine/IRCodegenUtils.h"
 #include "QueryEngine/LLVMGlobalContext.h"
 #include "QueryEngine/QueryIR.h"
+#include "QueryEngine/Visitors/TransientStringLiteralsVisitor.h"
 #include "Shared/DbObjectKeys.h"
 #include "TestHelpers.h"
 
@@ -51,6 +52,39 @@ TEST(CodeGeneratorTest, QuietGpuCompilationRetainsDiagnosticIR) {
         EXPECT_NE(std::string::npos,
                   diagnostic.str().find("BEGIN LLVM IR\n" + want + "END LLVM IR"));
       }
+    }
+  }
+}
+
+TEST(CodeGeneratorTest, PendingStringLiteralFlushPreservesBulkIds) {
+  const shared::StringDictKey key{-1, 108};
+  auto dictionary = std::make_shared<StringDictionary>(key, "", true, false, false);
+  ASSERT_EQ(0, dictionary->getOrAdd("stored"));
+  ASSERT_EQ(1, dictionary->getOrAdd("after_generation"));
+  StringDictionaryProxy actual(dictionary, key, 1);
+  StringDictionaryProxy expected(dictionary, key, 1);
+  TransientStringLiteralsVisitor visitor(&actual, nullptr);
+  const std::vector<std::vector<std::string>> groups{
+      {},
+      {"stored"},
+      {"first"},
+      {"first"},
+      {"after_generation"},
+      {""},
+      {"second", "stored", "first", "second", "third"}};
+  for (const auto& group : groups) {
+    for (const auto& text : group) {
+      Datum value{};
+      value.stringval = new std::string(text);  // Constant owns its string.
+      const Analyzer::Constant literal(kTEXT, false, value);
+      visitor.visitConstant(&literal);
+    }
+    EXPECT_EQ(expected.transientEntryCount(), actual.transientEntryCount());
+    expected.getOrAddTransientBulk(group);
+    visitor.flushStringLiterals();
+    EXPECT_EQ(expected.transientEntryCount(), actual.transientEntryCount());
+    for (const auto& text : group) {
+      EXPECT_EQ(expected.getIdOfString(text), actual.getIdOfString(text)) << text;
     }
   }
 }
