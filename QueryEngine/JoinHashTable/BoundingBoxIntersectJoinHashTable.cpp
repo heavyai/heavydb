@@ -884,6 +884,13 @@ void BoundingBoxIntersectJoinHashTable::reifyWithLayout(const HashType layout) {
         VLOG(1) << "Could not find suitable parameters to create hash "
                    "table for bounding box intersectionunder max allowed size ("
                 << bbox_intersect_max_table_size_bytes << ") bytes.";
+        // A tighter spatial tuning limit may decline the hash candidate without
+        // exhausting the query's generic table budget.
+        if (query_hints_.isHintRegistered(QueryHint::kMaxJoinHashTableSize) &&
+            bbox_intersect_max_table_size_bytes == generic_max_join_hash_table_size &&
+            hash_table_size > generic_max_join_hash_table_size) {
+          throw JoinHashTableTooBig(hash_table_size, generic_max_join_hash_table_size);
+        }
         throw TooBigHashTableForBoundingBoxIntersect(bbox_intersect_max_table_size_bytes);
       }
 
