@@ -17,6 +17,9 @@
 #include "Shared/funcannotations.h"
 #include "Shared/scope.h"
 
+extern bool g_enable_result_reduction_pipeline;
+extern bool g_enable_deferred_lazy_fetch;
+
 namespace {
 
 void append_literal_buffer(const Datum& d,
@@ -148,7 +151,25 @@ ResultSetPtr TableFunctionExecutionContext::execute(
       const auto& column_key = col_var->getColumnKey();
       const int8_t* col_buf{nullptr};
       size_t buf_elem_count{0};
-      if (get_column_descriptor_maybe(column_key)) {
+      const auto cd = get_column_descriptor_maybe(column_key);
+      const auto& fragments = table_info_it->info.fragments;
+      if (!g_enable_result_reduction_pipeline && !g_enable_deferred_lazy_fetch &&
+          fragments.size() == 1 &&
+          (cd ? (!cd->columnType.is_varlen() &&
+                 cd->columnType.get_compression() == kENCODING_NONE)
+              : fragments.front().resultSet &&
+                    !fragments.front().resultSet->hasDeferredLazyFetchChunks())) {
+        std::tie(col_buf, buf_elem_count) =
+            ColumnFetcher::getOneColumnFragment(executor,
+                                                *col_var,
+                                                fragments.front(),
+                                                memory_level,
+                                                device_id,
+                                                device_allocator,
+                                                0,
+                                                chunks_owner,
+                                                column_fetcher.columnarized_table_cache_);
+      } else if (cd) {
         col_buf = column_fetcher.getAllTableColumnFragments(table_key,
                                                             column_key.column_id,
                                                             all_tables_fragments,
