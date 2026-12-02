@@ -134,7 +134,11 @@ test_T2() {
     row=$(query_status_row); sid=${row%%|*}; status=${row##*|}
     statuses="$statuses $status"; sleep 0.3
   done
-  [ -n "$sid" ] && hsql "KILL QUERY '$sid';" >/dev/null 2>&1
+  if [ -z "$sid" ]; then
+    kill -9 "$QPID" 2>/dev/null; wait "$QPID" 2>/dev/null; stop_rss_watchdog
+    record T2 "status" "INCONCLUSIVE (no running query session found)"; return
+  fi
+  hsql "KILL QUERY '$sid';" >/dev/null 2>&1
   wait "$QPID" 2>/dev/null; stop_rss_watchdog
   if echo "$statuses" | grep -q RUNNING_REDUCTION; then
     record T2 "SHOW QUERIES reports the real phase" "FAIL (while the kernel step was allocating, statuses seen:${statuses})"
@@ -150,10 +154,14 @@ test_T3() {
   if ! wait_for_growth 300 30; then
     stop_rss_watchdog; record T3 "kill" "INCONCLUSIVE (memory never grew by 300 MB)"; return
   fi
-  local row sid k0 tk
+  local row sid k0 tk kill_out
   row=$(query_status_row); sid=${row%%|*}
+  if [ -z "$sid" ] || ! kill -0 "$QPID" 2>/dev/null; then
+    kill -9 "$QPID" 2>/dev/null; wait "$QPID" 2>/dev/null; stop_rss_watchdog
+    record T3 "kill" "INCONCLUSIVE (no running query session to kill)"; return
+  fi
   k0=$(rss_mb); tk=$(date +%s.%N)
-  hsql "KILL QUERY '$sid';" >/dev/null 2>&1
+  kill_out=$(hsql "KILL QUERY '$sid';")
   local peak=$k0 ended=no i
   for i in $(seq 1 50); do                                   # watch for up to 10 s
     local r; r=$(rss_mb); [ "$r" -gt "$peak" ] && peak=$r
@@ -165,7 +173,11 @@ test_T3() {
   kill -9 "$QPID" 2>/dev/null; wait "$QPID" 2>/dev/null; stop_rss_watchdog
   local after=$((peak - k0))
   local detail="KILL issued at +$((k0 - BASE_MB)) MB; RSS kept growing by ${after} MB after the kill; query ended: ${ended}, ${stop_s} s after the kill"
-  if [ "$ended" = yes ] && [ "$after" -le 100 ] && awk "BEGIN{exit !(${stop_s:-99} <= 2.0)}"; then
+  local kill_ok=yes interrupted=yes
+  printf '%s' "$kill_out" | grep -aqiE "error|exception|fail" && kill_ok=no
+  tr -d '\000' <"$WORK_DIR/query.out" | grep -aqi "interrupted" || interrupted=no
+  detail="$detail; KILL accepted: ${kill_ok}; query reported interrupted: ${interrupted}"
+  if [ "$kill_ok" = yes ] && [ "$interrupted" = yes ] && [ "$ended" = yes ] && [ "$after" -le 100 ] && awk "BEGIN{exit !(${stop_s:-99} <= 2.0)}"; then
     record T3 "KILL QUERY stops allocation promptly" "PASS ($detail)"
   else
     record T3 "KILL QUERY stops allocation promptly" "FAIL ($detail; want <=100 MB and <=2 s)"

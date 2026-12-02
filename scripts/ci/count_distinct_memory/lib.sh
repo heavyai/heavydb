@@ -54,9 +54,14 @@ start_server() {  # start_server [extra heavydb flags...]   (keeps existing data
 }
 
 stop_server() {
+  # Only processes this harness started: the server and its own children (the Calcite JVM
+  # is a child of heavydb). Collect the children first; they are re-parented once the
+  # server dies. Never match by name: another heavydb on the machine must be left alone.
+  local children=""
+  [ -n "$SERVER_PID" ] && children=$(pgrep -P "$SERVER_PID" 2>/dev/null)
   [ -n "$SERVER_PID" ] && kill -9 "$SERVER_PID" 2>/dev/null
   wait "$SERVER_PID" 2>/dev/null
-  pkill -9 -f "calcite-.*jar" 2>/dev/null
+  [ -n "$children" ] && kill -9 $children 2>/dev/null
   SERVER_PID=""
 }
 
