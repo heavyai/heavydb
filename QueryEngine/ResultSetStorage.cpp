@@ -27,6 +27,8 @@
 #include <future>
 #include <numeric>
 
+extern bool g_enable_result_reduction_pipeline;
+
 bool VarlenOutputInfo::containsGpuAddress(const int64_t gpu_address,
                                           const size_t length) const {
   if (!gpu_start_address || !cpu_buffer_ptr || !gpu_address) {
@@ -61,9 +63,11 @@ ResultSetStorage::ResultSetStorage(const std::vector<TargetInfo>& targets,
     , query_mem_desc_(query_mem_desc)
     , buff_(buff)
     , buff_is_provided_(buff_is_provided)
-    , target_init_vals_(target_init_vals
-                            ? *target_init_vals
-                            : result_set::initialize_target_values_for_storage(targets)) {
+    , target_init_vals_(
+          target_init_vals
+              ? *target_init_vals
+              : result_set::initialize_target_values_for_storage(targets,
+                                                                 query_mem_desc)) {
   initializeKeylessMarker();
 }
 
@@ -88,9 +92,19 @@ int64_t ResultSetStorage::mappedPtr(const int64_t remote_ptr) const {
 }
 
 std::vector<int64_t> result_set::initialize_target_values_for_storage(
-    const std::vector<TargetInfo>& targets) {
+    const std::vector<TargetInfo>& targets,
+    const QueryMemoryDescriptor& descriptor) {
   std::vector<int64_t> target_init_vals;
-  for (const auto& target_info : targets) {
+  for (size_t idx = 0; idx < targets.size(); ++idx) {
+    const auto& target_info = targets[idx];
+    if (idx < descriptor.targetGroupbyIndicesSize() &&
+        descriptor.getTargetGroupbyIndex(idx) >= 0) {
+      const auto& slots = descriptor.getColSlotContext().getSlotsForCol(idx);
+      if (slots.size() == 1 && descriptor.getPaddedSlotWidthBytes(slots.front()) == 0) {
+        // This target reads the group key and has no aggregate slot to initialize.
+        continue;
+      }
+    }
     if (shared::is_any<kCOUNT, kCOUNT_IF, kAPPROX_COUNT_DISTINCT>(target_info.agg_kind)) {
       target_init_vals.push_back(0);
       continue;
@@ -99,8 +113,9 @@ std::vector<int64_t> result_set::initialize_target_values_for_storage(
         target_info.is_agg && (target_info.agg_arg_type.get_type() != kNULLT ||
                                shared::is_any<kCOUNT, kCOUNT_IF, kAPPROX_QUANTILE, kMODE>(
                                    target_info.agg_kind));
-    const auto init_type =
-        use_compact_init_type ? get_compact_type(target_info) : target_info.sql_type;
+    const auto init_type = g_enable_result_reduction_pipeline && use_compact_init_type
+                               ? get_compact_type(target_info)
+                               : target_info.sql_type;
     if (!init_type.get_notnull()) {
       int64_t init_val =
           null_val_bit_pattern(init_type, takes_float_argument(target_info));
@@ -108,12 +123,15 @@ std::vector<int64_t> result_set::initialize_target_values_for_storage(
     } else {
       target_init_vals.push_back(target_info.is_agg ? 0xdeadbeef : 0);
     }
-    if (target_info.sql_type.is_geometry() && !target_info.is_varlen_projection) {
-      for (int i = 1; i < 2 * target_info.sql_type.get_physical_coord_cols(); i++) {
+    if (target_info.agg_kind == kAVG) {
+      target_init_vals.push_back(0);
+    } else if (target_info.sql_type.is_geometry()) {
+      // A single varlen projection slot and a decomposed geometry have different
+      // physical shapes even when the logical target types match.
+      const auto& slots = descriptor.getColSlotContext().getSlotsForCol(idx);
+      for (size_t s = 1; s < slots.size(); ++s) {
         target_init_vals.push_back(0);
       }
-    } else if (target_info.agg_kind == kAVG) {
-      target_init_vals.push_back(0);
     } else if (target_info.agg_kind == kSAMPLE && target_info.sql_type.is_varlen()) {
       target_init_vals.push_back(0);
     }
