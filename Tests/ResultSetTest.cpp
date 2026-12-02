@@ -16,6 +16,7 @@
 #include "QueryEngine/ColumnarResults.h"
 #ifdef HAVE_CUDA
 #include "QueryEngine/DeviceColumnarFragmentStats.h"
+#include "QueryEngine/InPlaceSort.h"
 #endif
 #include "QueryEngine/Descriptors/RowSetMemoryOwner.h"
 #include "QueryEngine/Execute.h"
@@ -36,8 +37,10 @@
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <queue>
 #include <random>
+#include <set>
 
 #ifndef BASE_PATH
 #define BASE_PATH "./tmp"
@@ -47,6 +50,9 @@ using QR = QueryRunner::QueryRunner;
 
 extern bool g_is_test_env;
 extern bool g_enable_watchdog;
+extern bool g_allow_cpu_retry;
+extern bool g_allow_query_step_cpu_retry;
+extern bool g_enable_result_reduction_pipeline;
 extern size_t g_parallel_top_min;
 extern size_t g_parallel_top_max;
 extern size_t g_watchdog_baseline_sort_max;
@@ -4319,6 +4325,265 @@ TEST(Util, PairToDouble) {
                            true));
   EXPECT_EQ(2.5, pair_to_double({1000, 4}, SQLTypeInfo(kDECIMAL, 19, 2), true));
 }
+
+namespace {
+
+void check_physical_sort_sql(const ExecutorDeviceType dt) {
+  auto qr = QR::get();
+  ScopeGuard restore = [retry = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry,
+                        columnar = g_enable_columnar_output,
+                        pipeline = g_enable_result_reduction_pipeline] {
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step;
+    g_enable_columnar_output = columnar;
+    g_enable_result_reduction_pipeline = pipeline;
+  };
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = false;
+  g_enable_columnar_output = false;
+  g_enable_result_reduction_pipeline = false;
+  const auto drop = [&] { qr->runDDLStatement("DROP TABLE IF EXISTS physical_sort;"); };
+  drop();
+  qr->runDDLStatement(
+      "CREATE TABLE physical_sort(a INT,b BIGINT,x INT,y INT,"
+      "str_none TEXT ENCODING NONE,f FLOAT);");
+  ScopeGuard cleanup = drop;
+  qr->runSQL(
+      "INSERT INTO physical_sort VALUES (1,0,3,8,'red',-2.5),"
+      "(1,0,7,10,'red',1.25),(1,9000000000,10,6,'blue',-0.5),"
+      "(2,0,2,20,'green',NULL),(2,9000000000,6,4,'gold',3.5),"
+      "(3,0,4,12,'pink',-4),(3,9000000000,1,9,'gray',0);",
+      ExecutorDeviceType::CPU);
+
+  const auto projection = qr->runSQL(
+      "SELECT /*+ columnar_output */ str_none,f FROM physical_sort "
+      "ORDER BY f LIMIT 5;",
+      dt);
+  // The top-sort projection declines columnar output even when requested.
+  EXPECT_FALSE(projection->didOutputColumnar());
+  EXPECT_EQ(dt, projection->getDeviceType());
+  ASSERT_EQ(5u, projection->rowCount());
+  const std::vector<std::pair<std::string, float>> floats{
+      {"pink", -4}, {"red", -2.5}, {"blue", -0.5}, {"gray", 0}, {"red", 1.25}};
+  for (const auto& [label, f] : floats) {
+    auto row = projection->getNextRow(true, true);
+    ASSERT_EQ(2u, row.size());
+    EXPECT_EQ(label, boost::get<std::string>(v<NullableString>(row[0])));
+    EXPECT_EQ(f, v<float>(row[1]));
+  }
+
+  const auto baseline = qr->runSQL(
+      "SELECT AVG(x),SUM(y) AS s FROM physical_sort "
+      "GROUP BY a,b ORDER BY s DESC LIMIT 5;",
+      dt);
+  const auto& desc = baseline->getQueryMemDesc();
+  EXPECT_EQ(dt, baseline->getDeviceType());
+  ASSERT_EQ(2u, baseline->getTargetInfos().size());
+  ASSERT_EQ(kAVG, baseline->getTargetInfos()[0].agg_kind);
+  ASSERT_EQ(kSUM, baseline->getTargetInfos()[1].agg_kind);
+  ASSERT_EQ(QueryDescriptionType::GroupByBaselineHash, desc.getQueryDescriptionType());
+  EXPECT_FALSE(desc.didOutputColumnar());
+  EXPECT_FALSE(desc.hasKeylessHash());
+  EXPECT_FALSE(desc.sortOnGpu());
+  const auto& slots = desc.getColSlotContext();
+  ASSERT_EQ(2u, slots.getSlotsForCol(0).size());
+  ASSERT_EQ(1u, slots.getSlotsForCol(1).size());
+  EXPECT_EQ(2u, desc.getSlotIndexForSingleSlotCol(1));
+  ASSERT_EQ(5u, baseline->rowCount());
+  const std::vector<std::pair<double, int64_t>> aggregates{
+      {2, 20}, {5, 18}, {4, 12}, {1, 9}, {10, 6}};
+  for (const auto& [avg, sum] : aggregates) {
+    auto row = baseline->getNextRow(true, true);
+    ASSERT_EQ(2u, row.size());
+    EXPECT_EQ(avg, v<double>(row[0]));
+    EXPECT_EQ(sum, v<int64_t>(row[1]));
+  }
+
+  const auto sample = qr->runSQL(
+      "SELECT SAMPLE(str_none),a,MIN(x) FROM physical_sort "
+      "GROUP BY a,b;",
+      dt);
+  using Group = std::tuple<std::string, int64_t, int64_t>;
+  EXPECT_EQ(dt, sample->getDeviceType());
+  const std::set<Group> groups{{"red", 1, 3},
+                               {"blue", 1, 10},
+                               {"green", 2, 2},
+                               {"gold", 2, 6},
+                               {"pink", 3, 4},
+                               {"gray", 3, 1}};
+  ASSERT_EQ(groups.size(), sample->rowCount());
+  std::set<Group> actual;
+  for (size_t i = 0; i < groups.size(); ++i) {
+    auto row = sample->getNextRow(true, true);
+    ASSERT_EQ(3u, row.size());
+    actual.emplace(boost::get<std::string>(v<NullableString>(row[0])),
+                   v<int64_t>(row[1]),
+                   v<int64_t>(row[2]));
+  }
+  EXPECT_EQ(groups, actual);
+}
+
+}  // namespace
+
+TEST(PhysicalSortSlots, CpuSql) {
+  check_physical_sort_sql(ExecutorDeviceType::CPU);
+}
+
+TEST(PhysicalSortSlots, GpuSql) {
+  if (skip_tests(ExecutorDeviceType::GPU)) {
+    GTEST_SKIP() << "Requires a GPU";
+  }
+  check_physical_sort_sql(ExecutorDeviceType::GPU);
+}
+
+TEST(PhysicalSortSlots, SingleKeyAvgSumRadix) {
+  auto qr = QR::get();
+  ScopeGuard restore = [retry = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry,
+                        cache = g_use_query_resultset_cache,
+                        pipeline = g_enable_result_reduction_pipeline] {
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step;
+    g_use_query_resultset_cache = cache;
+    g_enable_result_reduction_pipeline = pipeline;
+  };
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = false;
+  g_use_query_resultset_cache = g_enable_result_reduction_pipeline = false;
+  const auto drop = [&] { qr->runDDLStatement("DROP TABLE IF EXISTS slot_radix;"); };
+  drop();
+  qr->runDDLStatement(
+      "CREATE TABLE slot_radix(k INT NOT NULL,x INT NOT NULL,"
+      "y INT NOT NULL);");
+  ScopeGuard cleanup = drop;
+  // One perfect-hash key with range above the block-sharing threshold. Only
+  // four groups are populated, and the AVG count and SUM order differently.
+  qr->runSQL(
+      "INSERT INTO slot_radix VALUES (0,3,14),(0,7,16),(12001,9,-7),"
+      "(2,4,18),(5000,1,3);",
+      ExecutorDeviceType::CPU);
+  for (const auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    if (skip_tests(dt)) {
+      GTEST_SKIP() << "GPU portion requires a GPU";
+    }
+    SCOPED_TRACE(::testing::Message() << "device=" << dt);
+    const auto rows = qr->runSQL(
+        "SELECT AVG(x),SUM(y) AS s FROM slot_radix "
+        "GROUP BY k ORDER BY s DESC NULLS LAST LIMIT 3;",
+        dt);
+    EXPECT_EQ(dt, rows->getDeviceType());
+    if (dt == ExecutorDeviceType::GPU) {
+      const auto& desc = rows->getQueryMemDesc();
+      ASSERT_EQ(QueryDescriptionType::GroupByPerfectHash, desc.getQueryDescriptionType());
+      EXPECT_FALSE(desc.hasKeylessHash());
+      EXPECT_TRUE(desc.didOutputColumnar());
+      EXPECT_TRUE(desc.sortOnGpu());
+      ASSERT_EQ(2u, rows->getTargetInfos().size());
+      ASSERT_EQ(kAVG, rows->getTargetInfos()[0].agg_kind);
+      ASSERT_EQ(kSUM, rows->getTargetInfos()[1].agg_kind);
+      EXPECT_EQ((std::vector<size_t>{2}), desc.getColSlotContext().getSlotsForCol(1));
+    }
+    ASSERT_EQ(3u, rows->rowCount());
+    const std::vector<std::pair<double, int64_t>> expected{{5, 30}, {4, 18}, {1, 3}};
+    for (const auto& [avg, sum] : expected) {
+      const auto row = rows->getNextRow(true, true);
+      ASSERT_EQ(2u, row.size());
+      EXPECT_EQ(avg, v<double>(row[0]));
+      EXPECT_EQ(sum, v<int64_t>(row[1]));
+    }
+  }
+}
+
+TEST(PhysicalSortSlots, ColumnarFloatAfterText) {
+  const SQLTypeInfo text(kTEXT, false);
+  const SQLTypeInfo fp(kFLOAT, false);
+  const std::array<float, 6> values{
+      1.25f, -2.5f, static_cast<float>(inline_fp_null_val(fp)), -0.5f, 0.f, 3.f};
+  const std::array<std::string, 6> labels{"aa", "b", "cc", "d", "ee", "f"};
+  QueryMemoryDescriptor desc(QueryDescriptionType::Projection, 0, 0, false, {8});
+  desc.setEntryCount(values.size());
+  desc.addColSlotInfo({{8, 8}, {8, 8}});
+  desc.addColSlotInfo({{4, 4}});
+  desc.setOutputColumnar(true);
+  const std::vector<TargetInfo> targets{
+      {false, kMIN, text, SQLTypeInfo(kNULLT), false, false},
+      {false, kMIN, fp, SQLTypeInfo(kNULLT), false, false}};
+  auto owner = std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(),
+                                                   Executor::UNITARY_EXECUTOR_ID);
+  auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+  ResultSet rows(targets, ExecutorDeviceType::CPU, desc, owner, 0, 0);
+  auto* buffer = rows.allocateStorage({0, 0, 0})->getUnderlyingBuffer();
+  ASSERT_TRUE(rows.didOutputColumnar());
+  ASSERT_EQ(2u, desc.getSlotIndexForSingleSlotCol(1));
+  ASSERT_EQ(4, desc.getPaddedSlotWidthBytes(2));
+  for (size_t i = 0; i < values.size(); ++i) {
+    write_int(buffer + i * 8, i, 8);
+    write_int(buffer + desc.getColOffInBytes(0) + i * 8,
+              reinterpret_cast<int64_t>(labels[i].data()),
+              8);
+    write_int(buffer + desc.getColOffInBytes(1) + i * 8, labels[i].size(), 8);
+    std::memcpy(buffer + desc.getColOffInBytes(2) + i * 4, &values[i], 4);
+  }
+  rows.sort({{2, false, true}}, 5, ExecutorDeviceType::CPU, executor.get());
+  EXPECT_EQ((Permutation{2, 1, 3, 4, 0}), rows.getPermutationBuffer());
+}
+
+#ifdef HAVE_CUDA
+TEST(PhysicalSortSlots, InplaceGpuAfterAvg) {
+  if (skip_tests(ExecutorDeviceType::GPU)) {
+    GTEST_SKIP() << "Requires a GPU";
+  }
+  constexpr size_t n = 4;
+  QueryMemoryDescriptor desc(
+      QueryDescriptionType::GroupByPerfectHash, 0, n - 1, false, {8});
+  desc.setEntryCount(n);
+  desc.addColSlotInfo({{8, 8}, {8, 8}});  // AVG sum and count
+  desc.addColSlotInfo({{4, 4}});          // ORDER BY the second target
+  desc.addColSlotInfo({{16, 16}});        // exercise the byte-wise payload permutation
+  desc.setOutputColumnar(true);
+  ASSERT_EQ(2u, desc.getSlotIndexForSingleSlotCol(1));
+  const auto prefix = align_to_int64(n * sizeof(int32_t));
+  std::vector<int8_t> before(prefix + desc.getBufferSizeBytes(ExecutorDeviceType::GPU));
+  const std::array<int32_t, n> keys{30, -7, 18, 3};
+  const std::array<int32_t, n> order{1, 3, 2, 0};
+  auto* columns = before.data() + prefix;
+  for (size_t i = 0; i < n; ++i) {
+    write_int(columns + i * 8, 100 + i, 8);
+    write_int(columns + desc.getColOffInBytes(0) + i * 8, 3 * i + 1, 8);
+    write_int(columns + desc.getColOffInBytes(1) + i * 8, i + 1, 8);
+    write_int(columns + desc.getColOffInBytes(2) + i * 4, keys[i], 4);
+    auto* bytes = columns + desc.getColOffInBytes(3) + i * 16;
+    std::iota(bytes, bytes + 16, i * 16);
+  }
+  auto& data_mgr = Catalog_Namespace::SysCatalog::instance().getDataMgr();
+  auto mgr = data_mgr.getCudaMgr();
+  mgr->setContext(0);
+  auto stream = mgr->getDeviceTransferStream(0);
+  CudaAllocator allocator(&data_mgr, 0, stream);
+  auto* device = allocator.alloc(before.size());
+  allocator.copyToDevice(device, before.data(), before.size(), "inplace sort input");
+  inplace_sort_gpu({{2, false, false}},
+                   desc,
+                   {nullptr, device + prefix, n, nullptr},
+                   &allocator,
+                   stream);
+  std::vector<int8_t> after(before.size());
+  allocator.copyFromDevice(after.data(), device, after.size(), "inplace sort output");
+  ASSERT_EQ(CUDA_SUCCESS, cuStreamSynchronize(stream));
+  ASSERT_EQ(0, std::memcmp(after.data(), order.data(), sizeof(order)));
+  for (size_t i = 0; i < n; ++i) {
+    EXPECT_EQ(0, std::memcmp(after.data() + prefix + i * 8, columns + order[i] * 8, 8));
+    for (size_t slot = 0; slot < desc.getSlotCount(); ++slot) {
+      const auto width = desc.getPaddedSlotWidthBytes(slot);
+      const auto offset = desc.getColOffInBytes(slot);
+      EXPECT_EQ(0,
+                std::memcmp(after.data() + prefix + offset + i * width,
+                            columns + offset + order[i] * width,
+                            width))
+          << "row=" << i << " slot=" << slot;
+    }
+  }
+}
+#endif
 
 int main(int argc, char** argv) {
   g_is_test_env = true;
