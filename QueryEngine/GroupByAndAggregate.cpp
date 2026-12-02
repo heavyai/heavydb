@@ -51,6 +51,7 @@ size_t kMaxNumElemsForBucketizedRange{130000000};
 extern size_t g_approx_quantile_buffer;
 extern size_t g_approx_quantile_centroids;
 extern int64_t g_bitmap_memory_limit;
+extern bool g_enable_watchdog;
 extern size_t g_default_max_groups_buffer_entry_guess;
 extern size_t g_baseline_groupby_threshold;
 extern bool g_enable_result_reduction_pipeline;
@@ -112,17 +113,10 @@ size_t count_distinct_single_bitmap_limit_bits(Executor* executor,
   return budget_bytes * 8;
 }
 
-void check_resource_aware_groupby_watchdog(
-    Executor* executor,
-    const ExecutorDeviceType device_type,
-    const QueryMemoryDescriptor& query_mem_desc,
-    const bool allow_multifrag,
-    const bool watchdog_condition_for_baseline,
-    const bool watchdog_condition_for_perfect_hash) {
-  if (!watchdog_condition_for_baseline && !watchdog_condition_for_perfect_hash) {
-    return;
-  }
-
+void check_resource_aware_groupby_watchdog(Executor* executor,
+                                           const ExecutorDeviceType device_type,
+                                           const QueryMemoryDescriptor& query_mem_desc,
+                                           const bool allow_multifrag) {
   const auto required_output_buffer_bytes =
       query_mem_desc.getBufferSizeBytes(device_type);
   const auto available_bytes = min_available_buffer_memory_bytes(executor, device_type);
@@ -152,6 +146,28 @@ void check_resource_aware_groupby_watchdog(
 
 bool ColRangeInfo::isEmpty() const {
   return min == 0 && max == -1;
+}
+
+bool ColRangeInfo::exceedsGroupByWatchdogLimit(const size_t num_keys,
+                                               const size_t baseline_entries,
+                                               const size_t baseline_limit,
+                                               const size_t perfect_range_limit) const {
+  if (hash_type_ == QueryDescriptionType::GroupByBaselineHash) {
+    return baseline_entries > baseline_limit;
+  }
+  if (hash_type_ != QueryDescriptionType::GroupByPerfectHash || num_keys != 1) {
+    return false;
+  }
+  if (isEmpty()) {
+    return false;
+  }
+  if (max < min) {
+    return true;
+  }
+  const auto divisor = static_cast<uint64_t>(std::max(bucket, int64_t(1)));
+  // Ordered int64_t endpoints can span more than INT64_MAX.
+  const auto span = static_cast<uint64_t>(max) - static_cast<uint64_t>(min);
+  return span / divisor > perfect_range_limit;
 }
 
 std::ostream& operator<<(std::ostream& out, const ColRangeInfo& info) {
@@ -1090,17 +1106,14 @@ std::unique_ptr<QueryMemoryDescriptor> GroupByAndAggregate::initQueryMemoryDescr
         col_range_info.hash_type_ == QueryDescriptionType::GroupByPerfectHash)
           ? KeylessInfo{false, -1}
           : get_keyless_info(ra_exe_unit_, query_infos_, is_group_by, executor_);
-  auto const watchdog_condition_for_baseline =
-      col_range_info.hash_type_ == QueryDescriptionType::GroupByBaselineHash &&
-      max_groups_buffer_entry_count > kWatchdogBaselineNumMaxGroups;
-  size_t const bucketized_col_range = (col_range_info.max - col_range_info.min) /
-                                      std::max(col_range_info.bucket, int64_t(1));
-  auto const watchdog_condition_for_perfect_hash =
-      col_range_info.hash_type_ == QueryDescriptionType::GroupByPerfectHash &&
-      ra_exe_unit_.groupby_exprs.size() == 1 &&
-      bucketized_col_range > kMaxNumElemsForBucketizedRange;
-  if (with_watchdog_ && !use_resource_aware_groupby_watchdog() &&
-      (watchdog_condition_for_baseline || watchdog_condition_for_perfect_hash)) {
+  const bool exceeds_watchdog_limit =
+      col_range_info.exceedsGroupByWatchdogLimit(ra_exe_unit_.groupby_exprs.size(),
+                                                 max_groups_buffer_entry_count,
+                                                 kWatchdogBaselineNumMaxGroups,
+                                                 kMaxNumElemsForBucketizedRange);
+  // The fixed limit is server-wide, including later steps whose local watchdog is off.
+  if (g_enable_watchdog && !use_resource_aware_groupby_watchdog() &&
+      exceeds_watchdog_limit) {
     throw WatchdogException("Query would use too much memory");
   }
   size_t const nmode_targets = count<IsMode>(ra_exe_unit_.target_exprs);
@@ -1138,14 +1151,9 @@ std::unique_ptr<QueryMemoryDescriptor> GroupByAndAggregate::initQueryMemoryDescr
   }
 
   CHECK(query_mem_desc);
-  if (with_watchdog_ && use_resource_aware_groupby_watchdog() &&
-      (watchdog_condition_for_baseline || watchdog_condition_for_perfect_hash)) {
-    check_resource_aware_groupby_watchdog(executor_,
-                                          device_type_,
-                                          *query_mem_desc,
-                                          allow_multifrag,
-                                          watchdog_condition_for_baseline,
-                                          watchdog_condition_for_perfect_hash);
+  if (with_watchdog_ && use_resource_aware_groupby_watchdog() && exceeds_watchdog_limit) {
+    check_resource_aware_groupby_watchdog(
+        executor_, device_type_, *query_mem_desc, allow_multifrag);
   }
   return query_mem_desc;
 }

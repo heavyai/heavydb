@@ -11,6 +11,7 @@
 #include <sstream>
 
 #include "../QueryEngine/Execute.h"
+#include "../QueryEngine/GroupByAndAggregate.h"
 #include "../QueryEngine/InputMetadata.h"
 #include "../QueryEngine/RelAlgExecutor.h"
 #include "../QueryRunner/QueryRunner.h"
@@ -22,6 +23,7 @@
 
 extern bool g_is_test_env;
 extern bool g_enable_watchdog;
+extern bool g_use_query_resultset_cache;
 extern size_t g_big_group_threshold;
 extern size_t kMaxBufferSize;
 extern size_t kMaxNumElemsForBucketizedRange;
@@ -436,10 +438,6 @@ TEST_F(HighCardinalityStringEnv, BaselineNoFilters) {
 
   ColumnCacheMap column_cache;
   size_t max_groups_buffer_entry_guess = 1;
-  auto execution_options = ExecutionOptions::defaults();
-  // This test covers the unfiltered baseline-hash cardinality path. Disable the
-  // independent watchdog admission limit so it cannot preempt that invariant.
-  execution_options.with_watchdog = false;
   // no filters, so expect no throw w/out cardinality estimation
   auto result =
       executor->executeWorkUnit(max_groups_buffer_entry_guess,
@@ -447,7 +445,7 @@ TEST_F(HighCardinalityStringEnv, BaselineNoFilters) {
                                 table_infos,
                                 ra_exe_unit,
                                 CompilationOptions::defaults(ExecutorDeviceType::CPU),
-                                execution_options,
+                                ExecutionOptions::defaults(),
                                 nullptr,
                                 /*has_cardinality_estimation=*/false,
                                 column_cache);
@@ -462,6 +460,83 @@ TEST_F(HighCardinalityStringEnv, BaselineNoFilters) {
     auto row = result->getNextRow(false, false);
     EXPECT_EQ(row.size(), size_t(1));
     EXPECT_EQ(v<int64_t>(row[0]), 1);
+  }
+}
+
+TEST(StaticGroupByWatchdog, DescriptorThresholds) {
+  using Kind = QueryDescriptionType;
+  ColRangeInfo range{Kind::GroupByBaselineHash, 0, 0, 0, false};
+  EXPECT_FALSE(range.exceedsGroupByWatchdogLimit(2, 7, 7, 9));
+  EXPECT_TRUE(range.exceedsGroupByWatchdogLimit(2, 8, 7, 9));
+  range = {Kind::GroupByPerfectHash, -10, 9, 2, true};
+  EXPECT_FALSE(range.exceedsGroupByWatchdogLimit(1, 8, 7, 9));
+  ++range.max;
+  EXPECT_TRUE(range.exceedsGroupByWatchdogLimit(1, 8, 7, 9));
+  EXPECT_FALSE(range.exceedsGroupByWatchdogLimit(2, 8, 7, 9));
+  range = {Kind::GroupByPerfectHash, 0, -1, 0, false};
+  EXPECT_FALSE(range.exceedsGroupByWatchdogLimit(1, 0, 0, 0));
+  range.min = 1;
+  EXPECT_TRUE(range.exceedsGroupByWatchdogLimit(1, 0, 0, 0));
+  // A baseline allocation is guarded by its requested entry count, not its key span.
+  range = {Kind::GroupByBaselineHash, 0, -1, 0, false};
+  EXPECT_FALSE(range.exceedsGroupByWatchdogLimit(1, 7, 7, 0));
+  EXPECT_TRUE(range.exceedsGroupByWatchdogLimit(1, 8, 7, 0));
+  range = {Kind::GroupByPerfectHash, INT64_MIN, INT64_MAX, 0, false};
+  EXPECT_TRUE(range.exceedsGroupByWatchdogLimit(1, 0, 7, 9));
+  range.hash_type_ = Kind::Projection;
+  EXPECT_FALSE(range.exceedsGroupByWatchdogLimit(1, 8, 7, 9));
+}
+
+TEST(StaticGroupByWatchdog, LaterAggregateKeepsFixedServerLimit) {
+  constexpr auto cpu = ExecutorDeviceType::CPU;
+  const auto watchdog = g_enable_watchdog;
+  const auto pipeline = g_enable_result_reduction_pipeline;
+  const auto baseline_limit = kWatchdogBaselineNumMaxGroups;
+  const auto result_cache = g_use_query_resultset_cache;
+  ScopeGuard restore = [=] {
+    g_enable_watchdog = watchdog;
+    g_enable_result_reduction_pipeline = pipeline;
+    kWatchdogBaselineNumMaxGroups = baseline_limit;
+    g_use_query_resultset_cache = result_cache;
+  };
+  g_use_query_resultset_cache = false;
+  g_enable_result_reduction_pipeline = false;
+  g_enable_watchdog = true;
+  const std::string table{"static_watchdog_steps"};
+  run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
+  ScopeGuard drop = [&] { run_ddl_statement("DROP TABLE " + table + ";"); };
+  run_ddl_statement("CREATE TABLE " + table + " (k INT NOT NULL, v DOUBLE NOT NULL);");
+  const auto empty =
+      QR::get()->runSQL("SELECT k, COUNT(*) FROM " + table + " GROUP BY k;", cpu);
+  ASSERT_EQ(0u, empty->rowCount());
+  kWatchdogBaselineNumMaxGroups = 0;
+  QR::get()->runSQL("INSERT INTO " + table + " VALUES (1,2), (1,4), (2,2), (3,7);", cpu);
+  const std::string inner = "SELECT k, MIN(v) AS m FROM " + table + " GROUP BY k";
+  const std::string sql = "SELECT m, COUNT(*) FROM (" + inner + ") q GROUP BY m;";
+  const auto first = QR::get()->runSQL(inner + ";", cpu);
+  ASSERT_EQ(QueryDescriptionType::GroupByPerfectHash, first->getQueryDescriptionType());
+  ASSERT_EQ(3u, first->rowCount());
+  // Only the outer floating-point group key requires baseline hashing.
+  try {
+    QR::get()->runSQL(sql, cpu);
+    FAIL() << "later baseline aggregate bypassed the fixed server limit";
+  } catch (const std::runtime_error& e) {
+    EXPECT_STREQ("Query would use too much memory", e.what());
+  }
+  for (bool resource_aware : {false, true}) {
+    g_enable_watchdog = resource_aware;
+    g_enable_result_reduction_pipeline = resource_aware;
+    auto result = QR::get()->runSQL(sql, cpu);
+    ASSERT_EQ(QueryDescriptionType::GroupByBaselineHash,
+              result->getQueryDescriptionType());
+    std::vector<std::pair<double, int64_t>> groups;
+    for (auto row = result->getNextRow(false, false); !row.empty();
+         row = result->getNextRow(false, false)) {
+      ASSERT_EQ(2u, row.size());
+      groups.emplace_back(v<double>(row[0]), v<int64_t>(row[1]));
+    }
+    std::sort(groups.begin(), groups.end());
+    EXPECT_EQ((std::vector<std::pair<double, int64_t>>{{2.0, 2}, {7.0, 1}}), groups);
   }
 }
 
@@ -1614,6 +1689,8 @@ int main(int argc, char** argv) {
   } catch (const std::exception& e) {
     LOG(ERROR) << e.what();
   }
+  // Direct work-unit tests can leave cached executors holding catalog resources.
+  Executor::nukeCacheOfExecutors();
   QR::reset();
   return err;
 }
