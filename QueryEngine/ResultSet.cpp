@@ -4188,46 +4188,77 @@ ResultSet::getUniqueStringsForDictEncodedTargetCols(
     col_types.push_back(col_type);
     null_values.push_back(inline_fixed_encoding_null_val(
         col_type.is_array() ? col_type.get_elem_type() : col_type));
-    targets_to_skip[col_idx] = false;
   }
 
-  using StringIdsByColumn = std::vector<std::vector<int32_t>>;
-  const auto collect_string_ids = [&](const size_t begin,
-                                      const size_t end,
-                                      StringIdsByColumn& string_ids_by_column) {
-    for (size_t row_idx = begin; row_idx < end; ++row_idx) {
-      const auto result_row = getRowAtNoTranslations(row_idx, targets_to_skip);
-      if (result_row.empty()) {
-        continue;
-      }
-      for (size_t selected_col_idx = 0; selected_col_idx < col_indices.size();
-           ++selected_col_idx) {
-        const auto result_col_idx = col_indices[selected_col_idx];
-        auto& string_ids = string_ids_by_column[selected_col_idx];
-        const auto null_val = null_values[selected_col_idx];
-        if (const auto scalar_col_val =
-                boost::get<ScalarTargetValue>(&result_row[result_col_idx])) {
-          const int32_t string_id =
-              static_cast<int32_t>(boost::get<int64_t>(*scalar_col_val));
-          if (string_id != null_val) {
-            string_ids.push_back(string_id);
+  const auto collect_value =
+      [](auto& ids, const TargetValue& value, const int64_t null_id) {
+        const auto insert = [&](const ScalarTargetValue& scalar) {
+          const auto id = static_cast<int32_t>(boost::get<int64_t>(scalar));
+          if (id != null_id) {
+            ids.insert(id);
           }
-        } else if (const auto array_col_val =
-                       boost::get<ArrayTargetValue>(&result_row[result_col_idx])) {
-          if (*array_col_val) {
-            for (const ScalarTargetValue& scalar : array_col_val->value()) {
-              const int32_t string_id = static_cast<int32_t>(boost::get<int64_t>(scalar));
-              if (string_id != null_val) {
-                string_ids.push_back(string_id);
-              }
-            }
+        };
+        if (auto scalar = boost::get<ScalarTargetValue>(&value)) {
+          insert(*scalar);
+        } else if (auto array = boost::get<ArrayTargetValue>(&value); array && *array) {
+          for (const auto& element : array->value()) {
+            insert(element);
           }
         }
-      }
+      };
+  std::vector<UniqueStringsForDictEncodedTargetCol> unique_strings;
+  unique_strings.reserve(col_indices.size());
+  const bool pipeline = g_enable_result_reduction_pipeline;
+  const auto decode = [&](const size_t i, const auto& ids) {
+    std::vector<int32_t> unique_ids(ids.begin(), ids.end());
+    if (pipeline) {
+      std::sort(unique_ids.begin(), unique_ids.end());
     }
+    auto* proxy = getStringDictionaryProxy(col_types[i].getStringDictKey());
+    CHECK(proxy);
+    auto strings = proxy->getStrings(unique_ids);
+    unique_strings.emplace_back(std::move(unique_ids), std::move(strings));
   };
-
   const size_t num_entries = entryCount();
+  if (!pipeline) {
+    for (size_t i = 0; i < col_indices.size(); ++i) {
+      const auto col = col_indices[i];
+      targets_to_skip[col] = false;
+      std::unordered_set<int32_t> ids;
+      for (size_t r = 0; r < num_entries; ++r) {
+        const auto row = getRowAtNoTranslations(r, targets_to_skip);
+        if (!row.empty()) {
+          collect_value(ids, row[col], null_values[i]);
+        }
+      }
+      decode(i, ids);
+      targets_to_skip[col] = true;
+    }
+    return unique_strings;
+  }
+
+  for (const auto col : col_indices) {
+    targets_to_skip[col] = false;
+  }
+  using SegmentIds = robin_hood::unordered_flat_set<int32_t>;
+  using StringIdsByColumn = std::vector<SegmentIds>;
+  const auto collect_string_ids =
+      [&](const size_t begin, const size_t end, StringIdsByColumn& string_ids_by_column) {
+        for (size_t row_idx = begin; row_idx < end; ++row_idx) {
+          const auto result_row = getRowAtNoTranslations(row_idx, targets_to_skip);
+          if (result_row.empty()) {
+            continue;
+          }
+          for (size_t selected_col_idx = 0; selected_col_idx < col_indices.size();
+               ++selected_col_idx) {
+            const auto result_col_idx = col_indices[selected_col_idx];
+            collect_value(string_ids_by_column[selected_col_idx],
+                          result_row[result_col_idx],
+                          null_values[selected_col_idx]);
+          }
+        }
+      };
+
   const bool use_parallel_collection = num_entries > 10000 && !isTruncated();
   const auto worker_count =
       use_parallel_collection
@@ -4239,14 +4270,8 @@ ResultSet::getUniqueStringsForDictEncodedTargetCols(
   for (const auto& interval : makeIntervals<size_t>(0, num_entries, worker_count)) {
     intervals.push_back(interval);
   }
-  std::vector<StringIdsByColumn> string_id_segments;
-  string_id_segments.reserve(intervals.size());
-  for (const auto& interval : intervals) {
-    auto& segment = string_id_segments.emplace_back(col_indices.size());
-    for (auto& string_ids : segment) {
-      string_ids.reserve(interval.end - interval.begin);
-    }
-  }
+  std::vector<StringIdsByColumn> string_id_segments(
+      intervals.size(), StringIdsByColumn(col_indices.size()));
 
   const auto parent_thread_local_ids = logger::thread_local_ids();
   if (intervals.size() == 1) {
@@ -4266,38 +4291,18 @@ ResultSet::getUniqueStringsForDictEncodedTargetCols(
         });
   }
 
-  StringIdsByColumn string_ids_by_column(col_indices.size());
   for (size_t selected_col_idx = 0; selected_col_idx < col_indices.size();
        ++selected_col_idx) {
-    auto& combined_string_ids = string_ids_by_column[selected_col_idx];
-    size_t combined_size{0};
-    for (const auto& segment : string_id_segments) {
-      combined_size += segment[selected_col_idx].size();
-    }
-    combined_string_ids.reserve(combined_size);
+    SegmentIds combined;
     for (auto& segment : string_id_segments) {
-      const auto& segment_string_ids = segment[selected_col_idx];
-      combined_string_ids.insert(combined_string_ids.end(),
-                                 segment_string_ids.begin(),
-                                 segment_string_ids.end());
+      auto ids = std::move(segment[selected_col_idx]);
+      if (combined.empty()) {
+        combined = std::move(ids);
+      } else {
+        combined.insert(ids.begin(), ids.end());
+      }
     }
-  }
-
-  std::vector<UniqueStringsForDictEncodedTargetCol> unique_strings;
-  unique_strings.reserve(col_indices.size());
-  for (size_t selected_col_idx = 0; selected_col_idx < col_indices.size();
-       ++selected_col_idx) {
-    auto& unique_string_ids = string_ids_by_column[selected_col_idx];
-    std::sort(unique_string_ids.begin(), unique_string_ids.end());
-    unique_string_ids.erase(
-        std::unique(unique_string_ids.begin(), unique_string_ids.end()),
-        unique_string_ids.end());
-
-    const auto sdp = row_set_mem_owner_->getOrAddStringDictProxy(
-        col_types[selected_col_idx].getStringDictKey(), /*with_generation=*/true);
-    CHECK(sdp);
-    auto strings = sdp->getStrings(unique_string_ids);
-    unique_strings.emplace_back(std::move(unique_string_ids), std::move(strings));
+    decode(selected_col_idx, combined);
   }
   return unique_strings;
 }
