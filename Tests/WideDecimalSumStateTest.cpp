@@ -46,6 +46,63 @@ TEST(WideDecimalSum, NullZeroAndLateNarrowing) {
   EXPECT_EQ(0u, out.words[1]);
 }
 
+TEST(WideDecimalAvg, MergeCountsRowsNotPartials) {
+  constexpr auto rows = wide_decimal_sum::CountPolicy::Rows;
+  // +2^160 from one row, 1-2^160 from four rows, and a NULL lane.
+  const int64_t w[5][3] = {
+      {0, 1, 0}, {0, 0, 0}, {1LL << 32, -(1LL << 32), 0}, {0, -1, 0}, {1, 4, 0}};
+  const int64_t* cols[] = {w[0], w[1], w[2], w[3], w[4]};
+  const auto empty = wide_decimal_sum::reduce_columns<rows>(cols, 0);
+  EXPECT_EQ(0u, empty.seen);
+  const auto merged = wide_decimal_sum::reduce_columns<rows>(cols, 3);
+  EXPECT_EQ(5u, merged.seen);
+  EXPECT_EQ(1u, merged.total.words[0]);
+  EXPECT_EQ(0u, merged.total.words[1] | merged.total.words[2] | merged.total.words[3]);
+  // A valid zero counts, and the count itself remains an unsigned 64-bit word.
+  uint64_t out[6]{0, 0, 0, 0, UINT64_MAX - 1, 47};
+  merge_wide_decimal_avg(out, out + 1, out + 2, out + 3, out + 4, 0, 0, 0, 0, 1);
+  merge_wide_decimal_avg(out, out + 1, out + 2, out + 3, out + 4, 0, 0, 0, 0, 0);
+  EXPECT_EQ(UINT64_MAX, out[4]);
+  EXPECT_EQ(47u, out[5]);
+}
+
+TEST(WideDecimalAvg, SharedUpdatesPreserveCarriesAndWeights) {
+  constexpr size_t writers = 4, updates = 257;
+  std::array<std::array<uint64_t, 3>, 5> cols{};
+  std::array<std::thread, writers> threads;
+  for (auto& worker : threads) {
+    worker = std::thread([&] {
+      for (size_t i = 0; i < updates; ++i) {
+        // A completed partial with total 2^128-1 and two contributing rows.
+        merge_wide_decimal_avg_shared(&cols[0][1],
+                                      &cols[1][1],
+                                      &cols[2][1],
+                                      &cols[3][1],
+                                      &cols[4][1],
+                                      UINT64_MAX,
+                                      UINT64_MAX,
+                                      0,
+                                      0,
+                                      2);
+      }
+    });
+  }
+  for (auto& worker : threads) {
+    worker.join();
+  }
+  constexpr uint64_t n = writers * updates;
+  uint64_t partial[] = {uint64_t{0} - n, UINT64_MAX, n - 1, 0, 2 * n};
+  for (size_t i = 0; i < 5; ++i) {
+    EXPECT_EQ(partial[i], cols[i][1]);
+    EXPECT_EQ(0u, cols[i][0] | cols[i][2]);
+  }
+  uint64_t out[] = {n, 0, 0, 0, 1, 47};
+  merge_wide_decimal_avg_row_shared(reinterpret_cast<int8_t*>(out),
+                                    reinterpret_cast<const int8_t*>(partial));
+  const uint64_t expected[] = {0, 0, n, 0, 2 * n + 1, 47};
+  EXPECT_TRUE(std::equal(std::begin(out), std::end(out), std::begin(expected)));
+}
+
 TEST(WideDecimalSum, NonGroupedColumnReadbackAndStridedMerge) {
   std::array<std::array<int64_t, 3>, 5> storage{};
   std::array<const int64_t*, 5> columns;

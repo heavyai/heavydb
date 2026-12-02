@@ -17,6 +17,8 @@ inline std::string merge_name(WideDecimalLayout layout) {
   switch (layout) {
     case WideDecimalLayout::Sum256:
       return "merge_wide_decimal_sum";
+    case WideDecimalLayout::Avg256:
+      return "merge_wide_decimal_avg";
     case WideDecimalLayout::Min256:
       return "merge_wide_decimal_min";
     case WideDecimalLayout::Max256:
@@ -32,6 +34,9 @@ inline wide_decimal_sum::Partial reduce_columns(WideDecimalLayout layout,
   switch (layout) {
     case WideDecimalLayout::Sum256:
       return wide_decimal_sum::reduce_columns(cols, entries);
+    case WideDecimalLayout::Avg256:
+      return wide_decimal_sum::reduce_columns<wide_decimal_sum::CountPolicy::Rows>(
+          cols, entries);
     case WideDecimalLayout::Min256:
       return wide_decimal_extrema::reduce_columns<true>(cols, entries);
     case WideDecimalLayout::Max256:
@@ -49,6 +54,9 @@ inline void merge_strided_shared(WideDecimalLayout layout,
   switch (layout) {
     case WideDecimalLayout::Sum256:
       return wide_decimal_sum::merge_strided_shared(dst, dst_stride, src, src_stride);
+    case WideDecimalLayout::Avg256:
+      return wide_decimal_sum::merge_strided_shared<wide_decimal_sum::CountPolicy::Rows>(
+          dst, dst_stride, src, src_stride);
     case WideDecimalLayout::Min256:
       return wide_decimal_extrema::merge_strided_shared<true>(
           dst, dst_stride, src, src_stride);

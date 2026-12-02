@@ -19,6 +19,7 @@
 #include "QueryEngine/QueryEngine.h"
 #include "QueryEngine/TargetValue.h"
 #include "QueryEngine/Utils/FlatBuffer.h"
+#include "QueryEngine/WideDecimalAverage.h"
 #include "ResultSet.h"
 #include "ResultSetDictionaryKey.h"
 #include "ResultSetGeoSerialization.h"
@@ -77,8 +78,9 @@ result_set::FinalizedDecimalTarget read_wide_decimal(
                                 ? target.sql_type.get_scale()
                                 : target.wide_decimal_source_scale;
   const auto valid = read_word(slots.size() - 1);
-  if (!ti.is_decimal() || scale < 0 || precision < 1 || precision > 38 ||
-      scale > precision || source_scale < 0 || source_scale > 76 || valid > 1) {
+  if (target.wide_decimal_layout == WideDecimalLayout::Avg256 || !ti.is_decimal() ||
+      scale < 0 || precision < 1 || precision > 38 || scale > precision ||
+      source_scale < 0 || source_scale > 76 || valid > 1) {
     throw std::runtime_error("Invalid wide DECIMAL result metadata");
   }
   if (!valid) {
@@ -343,6 +345,9 @@ std::vector<TargetValue> ResultSet::getRowAt(
         row.emplace_back(NullableString(nullptr));
       } else if (fixup_count_distinct_pointers) {
         row.emplace_back(ScalarTargetValue(int64_t(0)));
+      } else if (agg_info.wide_decimal_layout == WideDecimalLayout::Avg256) {
+        row.emplace_back(ScalarTargetValue(
+            wideDecimalAverage(storage_lookup_result, target_idx).value_or(NULL_DOUBLE)));
       } else {
         row.push_back(present_wide_decimal(
             read_wide_decimal(
@@ -570,9 +575,19 @@ std::shared_ptr<ResultSet> ResultSet::projectWideDecimal(
   for (size_t j = 0; j < plan.size(); ++j) {
     const auto& source = targets_.at(plan[j].input);
     const auto& type = meta[j].get_type_info();
-    if (!(type.is_integer() || type.is_decimal()) ||
-        type.get_compression() != kENCODING_NONE ||
-        (plan[j].cast && !source.sql_type.is_decimal())) {
+    const bool average = source.wide_decimal_layout == WideDecimalLayout::Avg256;
+    const auto source_type = getColType(plan[j].input);
+    const bool dict_identity = type.is_dict_encoded_string() && !type.get_notnull() &&
+                               type.get_size() == 4 && source_type.get_size() == 4;
+    const bool scalar_identity =
+        !plan[j].cast && source.wide_decimal_layout == WideDecimalLayout::None &&
+        type == source_type &&
+        (dict_identity || (type.get_compression() == kENCODING_NONE &&
+                           (type.is_fp() || type.is_time() || type.is_boolean())));
+    if (!scalar_identity && ((average ? (plan[j].cast || type != source_type)
+                                      : !(type.is_integer() || type.is_decimal())) ||
+                             type.get_compression() != kENCODING_NONE ||
+                             (plan[j].cast && !source.sql_type.is_decimal()))) {
       throw std::invalid_argument("Unsupported terminal DECIMAL projection type");
     }
     out_targets.emplace_back(
@@ -626,13 +641,30 @@ std::shared_ptr<ResultSet> ResultSet::projectWideDecimal(
         return buffer + out_desc.getColOffInBytes(slot) +
                pos * (columnar ? out_desc.getPaddedSlotWidthBytes(slot) : row_stride);
       };
-      result_set::FinalizedDecimalTarget final{std::nullopt, type.get_scale()};
       if (target.wide_decimal_layout != targets_[src].wide_decimal_layout ||
           target.sql_type != targets_[src].sql_type ||
           target.wide_decimal_source_scale != targets_[src].wide_decimal_source_scale) {
         throw std::runtime_error(
             "Inconsistent aggregate storage for terminal DECIMAL projection");
       }
+      if (target.wide_decimal_layout == WideDecimalLayout::Avg256) {
+        const auto value = wideDecimalAverage(lookup, src).value_or(NULL_DOUBLE);
+        std::memcpy(address(dst), &value, sizeof(value));
+        continue;
+      }
+      if (type.is_fp()) {
+        const auto& scalar = boost::get<ScalarTargetValue>(ordinary.at(src));
+        if (type.get_type() == kFLOAT && out_desc.getPaddedSlotWidthBytes(dst) == 4) {
+          const auto value = boost::get<float>(scalar);
+          std::memcpy(address(dst), &value, sizeof(value));
+        } else {
+          const double value = type.get_type() == kFLOAT ? boost::get<float>(scalar)
+                                                         : boost::get<double>(scalar);
+          std::memcpy(address(dst), &value, sizeof(value));
+        }
+        continue;
+      }
+      result_set::FinalizedDecimalTarget final{std::nullopt, type.get_scale()};
       if (target.wide_decimal_layout != WideDecimalLayout::None) {
         const auto& ctx = desc.getColSlotContext();
         if (src >= ctx.getColCount()) {
@@ -778,6 +810,34 @@ int64_t normalize_encoded_null_value(const SQLTypeInfo& type_info, const int64_t
 }
 
 }  // namespace
+
+std::optional<double> ResultSet::wideDecimalAverage(const StorageLookupResult& lookup,
+                                                    const size_t target_idx) const {
+  const auto& storage = *lookup.storage_ptr;
+  const auto& desc = storage.query_mem_desc_;
+  const auto& target = storage.targets_.at(target_idx);
+  const auto scale = target.wide_decimal_source_scale;
+  if (target.wide_decimal_layout != WideDecimalLayout::Avg256 || !target.is_agg ||
+      target.agg_kind != kAVG || target.sql_type.get_type() != kDOUBLE || scale < 0 ||
+      scale > 76) {
+    throw std::runtime_error("Invalid wide DECIMAL AVG result metadata");
+  }
+  const auto& slots = wide_decimal_result_slots(desc, target, target_idx);
+  const auto idx = lookup.fixedup_entry_idx;
+  const auto base = desc.didOutputColumnar() ? storage.buff_ + idx * sizeof(uint64_t)
+                                             : row_ptr_rowwise(storage.buff_, desc, idx);
+  const auto word = [&](size_t i) {
+    uint64_t value;
+    std::memcpy(&value, base + desc.getColOffInBytes(slots[i]), sizeof(value));
+    return value;
+  };
+  const auto count = word(4);
+  if (!count) {
+    return std::nullopt;
+  }
+  return wide_decimal::average_to_double(
+      {{word(0), word(1), word(2), word(3)}}, count, scale);
+}
 
 result_set::FinalizedDecimalTarget ResultSet::wideDecimalSortKey(
     const StorageLookupResult& lookup,

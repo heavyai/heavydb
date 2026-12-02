@@ -14,7 +14,10 @@
 
 namespace wide_decimal_sum {
 
-// A SUM partial, not a finalized DECIMAL. Initialize all five slots to zero.
+// An additive partial, not a finalized value. Initialize all five slots to zero.
+// The fifth word is a presence bit for SUM and the non-NULL row count for AVG.
+enum class CountPolicy { Presence, Rows };
+
 struct Partial {
   wide_decimal::Int256 total;
   uint64_t seen;
@@ -61,8 +64,10 @@ HOST DEVICE inline void mark_seen(uint64_t* dst) {
 // Each limb accounts for its own wraps from the fetch-add's previous value.
 // Other writers can interleave: the next limb ultimately receives exactly the
 // sum of all outgoing carries. No reader may inspect a live destination.
-template <bool shared>
-HOST DEVICE inline void add(const Slots dst, const wide_decimal::Int256 term) {
+template <bool shared, CountPolicy policy = CountPolicy::Presence>
+HOST DEVICE inline void add(const Slots dst,
+                            const wide_decimal::Int256 term,
+                            const uint64_t rows = 1) {
   uint64_t carry = 0;
   for (unsigned i = 0; i < 4; ++i) {
     const uint64_t addend = term.words[i] + carry;
@@ -78,7 +83,14 @@ HOST DEVICE inline void add(const Slots dst, const wide_decimal::Int256 term) {
       carry |= old + addend < old;
     }
   }
-  if constexpr (shared) {
+  if constexpr (policy == CountPolicy::Rows) {
+    // The partials are disjoint subsets of the same bounded input.
+    if constexpr (shared) {
+      fetch_add(dst.seen, rows);
+    } else {
+      *dst.seen += rows;
+    }
+  } else if constexpr (shared) {
     mark_seen(dst.seen);
   } else {
     *dst.seen = 1;
@@ -94,42 +106,47 @@ HOST DEVICE inline void update_shared(const Slots dst, const wide_decimal::Int12
 
 // Sources must be disjoint completed partials of the same aggregate and scale;
 // synchronize producers before reading them. Seen is validity, not a fence.
+template <CountPolicy policy = CountPolicy::Presence>
 HOST DEVICE inline void merge_shared(const Slots dst, const Partial src) {
   if (src.seen) {
-    detail::add<true>(dst, src.total);
+    detail::add<true, policy>(dst, src.total, src.seen);
   }
 }
 
 // Non-grouped row functions update per-thread allocas. In particular these
 // are not global/shared addresses on CUDA and must not receive atomicAdd.
+template <CountPolicy policy = CountPolicy::Presence>
 HOST DEVICE inline void merge_private(const Slots dst, const Partial src) {
   if (src.seen) {
-    detail::add<false>(dst, src.total);
+    detail::add<false, policy>(dst, src.total, src.seen);
   }
 }
 
+template <CountPolicy policy = CountPolicy::Presence>
 HOST DEVICE inline void merge_strided_shared(uint64_t* dst,
                                              const std::size_t dst_stride,
                                              const uint64_t* src,
                                              const std::size_t src_stride) {
-  merge_shared({{dst, dst + dst_stride, dst + 2 * dst_stride, dst + 3 * dst_stride},
-                dst + 4 * dst_stride},
-               {{{src[0], src[src_stride], src[2 * src_stride], src[3 * src_stride]}},
-                src[4 * src_stride]});
+  merge_shared<policy>(
+      {{dst, dst + dst_stride, dst + 2 * dst_stride, dst + 3 * dst_stride},
+       dst + 4 * dst_stride},
+      {{{src[0], src[src_stride], src[2 * src_stride], src[3 * src_stride]}},
+       src[4 * src_stride]});
 }
 
 // launchCpuCode/launchGpuCode return one independent column per physical
 // slot. Keep each lane's five words together through the fragment reduction.
+template <CountPolicy policy = CountPolicy::Presence>
 inline Partial reduce_columns(const int64_t* const* columns, std::size_t entries) {
   Partial out{};
   for (std::size_t i = 0; i < entries; ++i) {
     if (columns[4][i]) {
-      merge_private(slots(out),
-                    {{{static_cast<uint64_t>(columns[0][i]),
-                       static_cast<uint64_t>(columns[1][i]),
-                       static_cast<uint64_t>(columns[2][i]),
-                       static_cast<uint64_t>(columns[3][i])}},
-                     1});
+      merge_private<policy>(slots(out),
+                            {{{static_cast<uint64_t>(columns[0][i]),
+                               static_cast<uint64_t>(columns[1][i]),
+                               static_cast<uint64_t>(columns[2][i]),
+                               static_cast<uint64_t>(columns[3][i])}},
+                             static_cast<uint64_t>(columns[4][i])});
     }
   }
   return out;

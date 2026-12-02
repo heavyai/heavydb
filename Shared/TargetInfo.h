@@ -36,11 +36,11 @@ inline bool target_expr_has_varlen_projection(
 }
 
 // The SQL precision alone does not identify the physical result layout.
-enum class WideDecimalLayout : uint8_t { None, Value128, Sum256, Min256, Max256 };
+enum class WideDecimalLayout : uint8_t { None, Value128, Sum256, Min256, Max256, Avg256 };
 
 inline constexpr bool is_wide_decimal_aggregate(const WideDecimalLayout layout) {
   return layout == WideDecimalLayout::Sum256 || layout == WideDecimalLayout::Min256 ||
-         layout == WideDecimalLayout::Max256;
+         layout == WideDecimalLayout::Max256 || layout == WideDecimalLayout::Avg256;
 }
 
 inline constexpr size_t wide_decimal_slot_count(const WideDecimalLayout layout) {

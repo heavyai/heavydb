@@ -52,6 +52,18 @@ TargetInfo get_target_info_impl(const Analyzer::Expr* target_expr,
   }
 
   if (agg_type == kAVG) {
+    if (!agg_expr->get_is_distinct() &&
+        Analyzer::BinOper::is_wide_decimal_aggregate_arg(agg_arg)) {
+      return {true,
+              kAVG,
+              SQLTypeInfo(kDOUBLE, false),
+              agg_arg_ti,
+              !agg_arg_ti.get_notnull(),
+              false,
+              false,
+              WideDecimalLayout::Avg256,
+              agg_arg_ti.get_scale()};
+    }
     // Upcast the target type for AVG, so that the integer argument does not overflow the
     // sum
     return {true,

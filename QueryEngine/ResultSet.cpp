@@ -3294,7 +3294,8 @@ double decode_sort_fp(int64_t bits, bool stored_as_float) {
 
 bool ResultSet::hasWideDecimalColumn(const size_t target_idx) const {
   const auto& target = targets_.at(target_idx);
-  return target.sql_type.is_decimal() &&
+  return (target.sql_type.is_decimal() || target.sql_type.get_type() == kDOUBLE ||
+          (target.is_agg && target.agg_kind == kAVG)) &&
          (target.wide_decimal_layout != WideDecimalLayout::None ||
           std::any_of(appended_storage_.begin(),
                       appended_storage_.end(),
@@ -3983,6 +3984,39 @@ bool ResultSet::ResultSetComparator<BUFFER_ITERATOR_TYPE>::operator()(
     const auto target_idx = static_cast<size_t>(order_entry.tle_no - 1);
     if (UNLIKELY(lhs_agg_info.wide_decimal_layout != WideDecimalLayout::None ||
                  rhs_agg_info.wide_decimal_layout != WideDecimalLayout::None)) {
+      if (lhs_agg_info.wide_decimal_layout == WideDecimalLayout::Avg256 ||
+          rhs_agg_info.wide_decimal_layout == WideDecimalLayout::Avg256) {
+        const auto key = [&](const auto& lookup,
+                             const TargetInfo& info) -> std::optional<double> {
+          if (info.wide_decimal_layout == WideDecimalLayout::Avg256) {
+            return result_set_->wideDecimalAverage(lookup, target_idx);
+          }
+          if (info.wide_decimal_layout != WideDecimalLayout::None ||
+              (info.sql_type.get_type() != kDOUBLE &&
+               !(info.is_agg && info.agg_kind == kAVG))) {
+            throw RowSortException("Incompatible DOUBLE sort key");
+          }
+          const auto value = buffer_itr_.getColumnInternal(
+              lookup.storage_ptr->buff_, lookup.fixedup_entry_idx, target_idx, lookup);
+          const auto fp =
+              buffer_itr_.format(lookup.storage_idx, target_idx).float_argument_input;
+          const auto ti = get_compact_type(info);
+          if (value.isPair() ? !value.i2 : isNull(ti, value, fp)) {
+            return std::nullopt;
+          }
+          return value.isPair() ? pair_to_double({value.i1, value.i2}, ti, fp)
+                                : decode_sort_fp(value.i1, fp);
+        };
+        const auto l = key(lhs_storage_lookup_result, lhs_agg_info);
+        const auto r = key(rhs_storage_lookup_result, rhs_agg_info);
+        if (l == r) {
+          continue;
+        }
+        if (!l || !r) {
+          return !l ? order_entry.nulls_first : !order_entry.nulls_first;
+        }
+        return order_entry.is_desc ? *r < *l : *l < *r;
+      }
       // Finalize at the declared SQL scale before ordering. Raw partials that round
       // to the same coefficient tie, so subsequent ORDER BY terms still participate.
       const auto decimal_key =

@@ -1032,6 +1032,8 @@ class ResultSet {
   const VarlenOutputInfo* getVarlenOutputInfo(const size_t entry_idx) const;
 
   StorageLookupResult findStorage(const size_t entry_idx) const;
+  std::optional<double> wideDecimalAverage(const StorageLookupResult& lookup,
+                                           size_t target_idx) const;
   result_set::FinalizedDecimalTarget wideDecimalSortKey(const StorageLookupResult& lookup,
                                                         size_t target_idx) const;
 

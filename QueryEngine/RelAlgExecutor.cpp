@@ -36,6 +36,7 @@
 #include "QueryEngine/TableOptimizer.h"
 #include "QueryEngine/Visitors/CommonVisitors.h"
 #include "QueryEngine/Visitors/RelAlgDagViewer.h"
+#include "QueryEngine/WideDecimalAvgPlan.h"
 #include "QueryEngine/WideDecimalProject.h"
 #include "QueryEngine/WindowContext.h"
 #include "Shared/ScalableDecimalOps.h"
@@ -914,6 +915,7 @@ ExecutionResult RelAlgExecutor::executeRelAlgQueryNoRetry(const CompilationOptio
   }
   int64_t queue_time_ms = timer_stop(clock_begin);
 
+  validate_wide_decimal_avg_plan(*query_dag_);
   prepare_for_system_table_execution(ra, co);
 
   // Notify foreign tables to load prior to caching
@@ -2952,6 +2954,16 @@ std::shared_ptr<Analyzer::Expr> wide_decimal_target(const RexScalar* rex,
   return wide_decimal_product(rex, translator, for_sum);
 }
 
+bool is_decimal_product_input(const RexScalar* rex, const RelAlgTranslator& translator) {
+  auto op = dynamic_cast<const RexOperator*>(rex);
+  if (op && op->getOperator() == kCAST && op->size() == 1 && op->getType().is_decimal()) {
+    op = dynamic_cast<const RexOperator*>(op->getOperand(0));
+  }
+  return op && op->getOperator() == kMULTIPLY && op->size() == 2 &&
+         translator.translate(op->getOperand(0))->get_type_info().is_decimal() &&
+         translator.translate(op->getOperand(1))->get_type_info().is_decimal();
+}
+
 template <class RA>
 std::vector<std::shared_ptr<Analyzer::Expr>> translate_scalar_sources(
     const RA* ra_node,
@@ -3064,7 +3076,8 @@ std::vector<Analyzer::Expr*> translate_targets(
     const RelCompound* compound,
     const RelAlgTranslator& translator,
     const ExecutorType executor_type,
-    const bool terminal_native) {
+    const bool terminal_native,
+    const bool local_native) {
   std::vector<Analyzer::Expr*> target_exprs;
   for (size_t i = 0; i < compound->size(); ++i) {
     const auto target_rex = compound->getTargetExpr(i);
@@ -3072,17 +3085,29 @@ std::vector<Analyzer::Expr*> translate_targets(
     std::shared_ptr<Analyzer::Expr> target_expr;
     if (target_rex_agg) {
       const auto kind = target_rex_agg->getKind();
-      if (terminal_native && target_rex_agg->size() == 1 &&
-          ((kind == kSUM && !target_rex_agg->isDistinct()) ||
-           shared::is_any<kMIN, kMAX>(kind))) {
+      const bool average =
+          g_enable_scalable_decimal_ops && kind == kAVG && !target_rex_agg->isDistinct();
+      if (target_rex_agg->size() == 1 &&
+          (average ||
+           (terminal_native && ((kind == kSUM && !target_rex_agg->isDistinct()) ||
+                                shared::is_any<kMIN, kMAX>(kind))))) {
         const size_t idx = target_rex_agg->getOperand(0);
         if (auto product = wide_decimal_target(
-                compound->getScalarSource(idx), translator, kind == kSUM)) {
+                compound->getScalarSource(idx), translator, kind == kSUM || average)) {
+          if (average && !local_native) {
+            throw std::runtime_error(
+                "Scalable DECIMAL product AVG requires a local native aggregate");
+          }
           // Another aggregate can consume the same source with different semantics.
           auto aggregate_sources = scalar_sources;
           aggregate_sources.at(idx) = std::move(product);
           target_expr =
               RelAlgTranslator::translateAggregateRex(target_rex_agg, aggregate_sources);
+        } else if (average &&
+                   is_decimal_product_input(compound->getScalarSource(idx), translator)) {
+          throw std::runtime_error(
+              "Unsupported DECIMAL product for scalable AVG: expected two or three "
+              "DECIMAL factors of precision <= 18 and combined scale <= 38");
         }
       }
       if (!target_expr) {
@@ -3505,13 +3530,36 @@ ExecutionResult RelAlgExecutor::executeCompound(
     work_unit.exe_unit.deferred_sparse_baseline_filter = *deferred_sparse_baseline_filter;
   }
   CompilationOptions co_compound = co;
-  return executeWorkUnit(work_unit,
-                         compound->getOutputMetainfo(),
-                         compound->isAggregate(),
-                         co_compound,
-                         eo,
-                         render_info,
-                         queue_time_ms);
+  auto result = executeWorkUnit(work_unit,
+                                compound->getOutputMetainfo(),
+                                compound->isAggregate(),
+                                co_compound,
+                                eo,
+                                render_info,
+                                queue_time_ms);
+  const auto root = terminal_node(query_dag_.get());
+  if (g_enable_scalable_decimal_ops && !eo.just_explain && !eo.just_validate &&
+      !eo.just_calcite_explain && !result.isFilterPushDownEnabled() && !result.empty() &&
+      !is_final_result_input(root, compound) &&
+      !wide_decimal_project::match(root, compound)) {
+    const auto& rows = result.getRows();
+    const auto& targets = rows->getTargetInfos();
+    if (std::any_of(targets.begin(), targets.end(), [](const auto& target) {
+          return target.wide_decimal_layout == WideDecimalLayout::Avg256;
+        })) {
+      // A downstream SQL operator consumes a DOUBLE, never the five partial words.
+      wide_decimal_project::Plan identity;
+      for (size_t i = 0; i < targets.size(); ++i) {
+        identity.push_back({i, std::nullopt});
+      }
+      const auto& meta = result.getTargetsMeta();
+      auto scalar =
+          rows->projectWideDecimal(identity, meta, executor_, eo.output_columnar_hint);
+      scalar->setQueueTime(queue_time_ms);
+      return {std::move(scalar), meta};
+    }
+  }
+  return result;
 }
 
 ExecutionResult RelAlgExecutor::executeAggregate(
@@ -7571,7 +7619,9 @@ RelAlgExecutor::WorkUnit RelAlgExecutor::createCompoundWorkUnit(
           !compound->isDeleteViaSelect() &&
           (is_final_result_input(terminal_node(query_dag_.get()), compound) ||
            wide_decimal_project::match(terminal_node(query_dag_.get()), compound)
-               .has_value()));
+               .has_value()),
+      eo.executor_type == ExecutorType::Native && eo.accepts_wide_decimal_result &&
+          !compound->isUpdateViaSelect() && !compound->isDeleteViaSelect());
 
   auto query_hint = get_query_hint_for_work_unit(query_dag_.get(), compound);
   CHECK_EQ(compound->size(), target_exprs.size());

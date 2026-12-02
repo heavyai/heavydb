@@ -827,6 +827,9 @@ declare i64 @get_candidate_rows(i32*, i32*, i32, i8*, i32, double, double, i32, 
 declare void @merge_wide_decimal_sum(i64*, i64*, i64*, i64*, i64*, i64, i64, i64, i64, i64);
 declare void @merge_wide_decimal_sum_shared(i64*, i64*, i64*, i64*, i64*, i64, i64, i64, i64, i64);
 declare void @merge_wide_decimal_sum_row_shared(i8*, i8*);
+declare void @merge_wide_decimal_avg(i64*, i64*, i64*, i64*, i64*, i64, i64, i64, i64, i64);
+declare void @merge_wide_decimal_avg_shared(i64*, i64*, i64*, i64*, i64*, i64, i64, i64, i64, i64);
+declare void @merge_wide_decimal_avg_row_shared(i8*, i8*);
 declare void @merge_wide_decimal_min(i64*, i64*, i64*, i64*, i64*, i64, i64, i64, i64, i64);
 declare void @merge_wide_decimal_max(i64*, i64*, i64*, i64*, i64*, i64, i64, i64, i64, i64);
 declare void @merge_wide_decimal_min_shared(i64*, i64*, i64*, i64*, i64*, i64, i64, i64, i64, i64);

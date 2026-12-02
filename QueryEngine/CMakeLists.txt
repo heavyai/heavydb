@@ -108,6 +108,8 @@ set(query_engine_source_files
   ResultSet.cpp
   ResultSetBuilder.cpp
   ResultSetIteration.cpp
+  WideDecimalAverage.cpp
+  WideDecimalAvgPlan.cpp
   WideDecimalProject.cpp
   ResultSetReduction.cpp
   ResultSetReductionCodegen.cpp

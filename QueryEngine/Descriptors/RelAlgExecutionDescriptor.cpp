@@ -59,10 +59,10 @@ bool compound_may_mark_product(const RelCompound* compound) {
     const auto target = compound->getTargetExpr(i);
     if (const auto agg = dynamic_cast<const RexAgg*>(target)) {
       const auto kind = agg->getKind();
-      // DISTINCT does not change MIN/MAX; SUM(DISTINCT) is not a wide producer.
-      if (((kind == kSUM && !agg->isDistinct()) || kind == kMIN || kind == kMAX) &&
+      const bool accumulates = kind == kSUM || kind == kAVG;
+      if (((accumulates && !agg->isDistinct()) || kind == kMIN || kind == kMAX) &&
           agg->size() == 1 &&
-          may_mark_product(compound->getScalarSource(agg->getOperand(0)), kind == kSUM)) {
+          may_mark_product(compound->getScalarSource(agg->getOperand(0)), accumulates)) {
         return true;
       }
     } else if (may_mark_product(target, false)) {

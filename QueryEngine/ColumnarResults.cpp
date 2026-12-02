@@ -226,6 +226,13 @@ bool can_use_direct_columnar_conversion(const ResultSet& rows,
     return true;
   }
   const bool raw_columnar_copy_query = query_type == QueryDescriptionType::Projection;
+  if (raw_columnar_copy_query) {
+    for (size_t i = 0; i < target_types.size(); ++i) {
+      if (rows.getColType(i).get_type() == kDOUBLE && rows.hasWideDecimalColumn(i)) {
+        return false;  // Finalize AVG; copying its first limb is not a DOUBLE column.
+      }
+    }
+  }
   if (raw_columnar_copy_query && !dense_result) {
     return false;
   }

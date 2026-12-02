@@ -4540,7 +4540,8 @@ void InsertIntoTableAsSelectStmt::populateData(QueryStateProxy query_state_proxy
             const auto col_idx = colNum++;
             const auto& target_infos = result_rows->getTargetInfos();
             if (static_cast<size_t>(col_idx) < target_infos.size() &&
-                target_infos[col_idx].wide_decimal_layout != WideDecimalLayout::None) {
+                target_infos[col_idx].wide_decimal_layout != WideDecimalLayout::None &&
+                target_infos[col_idx].sql_type.is_decimal()) {
               value_converters.push_back(factory.createForFinalizedDecimal(
                   targetDescriptor, target_infos[col_idx].sql_type, num_rows_this_itr));
               continue;
