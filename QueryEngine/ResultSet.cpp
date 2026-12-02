@@ -5502,7 +5502,6 @@ std::tuple<std::vector<bool>, size_t> ResultSet::getSupportedSingleSlotTargetBit
     const {
   CHECK(isDirectColumnarConversionPossible());
   auto [single_slot_targets, num_single_slot_targets] = getSingleSlotTargetBitmap();
-  const auto slot_indices = getSlotIndicesForTargetIndices();
 
   for (size_t target_idx = 0; target_idx < single_slot_targets.size(); target_idx++) {
     const auto& target = targets_[target_idx];
@@ -5513,27 +5512,72 @@ std::tuple<std::vector<bool>, size_t> ResultSet::getSupportedSingleSlotTargetBit
       single_slot_targets[target_idx] = false;
       num_single_slot_targets--;
     }
-    if (!single_slot_targets[target_idx]) {
+  }
+  return std::make_tuple(std::move(single_slot_targets), num_single_slot_targets);
+}
+
+std::tuple<std::vector<bool>, size_t> ResultSet::getDirectGroupByCopyTargetBitmap(
+    const std::vector<size_t>& slot_indices,
+    const std::vector<SQLTypeInfo>& output_types) const {
+  auto [direct, count] = getSupportedSingleSlotTargetBitmap();
+  CHECK_EQ(direct.size(), slot_indices.size());
+  CHECK_EQ(direct.size(), output_types.size());
+  const auto supported_width = [](const size_t width, const bool fp) {
+    return width == 4 || width == 8 || (!fp && (width == 1 || width == 2));
+  };
+  for (size_t i = 0; i < direct.size(); ++i) {
+    if (!direct[i]) {
       continue;
     }
-    const auto slot_width =
-        query_mem_desc_.getPaddedSlotWidthBytes(slot_indices[target_idx]);
-    const bool is_supported_scalar_width =
-        slot_width == 1 || slot_width == 2 || slot_width == 4 || slot_width == 8;
-    const bool is_groupby_key = target_idx < query_mem_desc_.targetGroupbyIndicesSize() &&
-                                query_mem_desc_.getTargetGroupbyIndex(target_idx) >= 0;
-    const bool is_direct_groupby_key =
-        is_groupby_key && (query_mem_desc_.getQueryDescriptionType() ==
-                               QueryDescriptionType::GroupByBaselineHash ||
-                           query_mem_desc_.getQueryDescriptionType() ==
-                               QueryDescriptionType::GroupByPerfectHash);
-    if (!is_supported_scalar_width && !is_direct_groupby_key) {
-      single_slot_targets[target_idx] = false;
-      num_single_slot_targets--;
+    const auto& type = output_types[i];
+    // initReadFunctions selects one reader for all storages. Mapped keys live
+    // in the key buffer, not in their (often zero-width) aggregate slot.
+    const auto key_index = [i](const QueryMemoryDescriptor& desc) {
+      return i < desc.targetGroupbyIndicesSize() ? desc.getTargetGroupbyIndex(i) : -1;
+    };
+    const auto reader_width = [&](const QueryMemoryDescriptor& desc) -> size_t {
+      if (const auto key = key_index(desc); key >= 0) {
+        if (static_cast<size_t>(key) >= desc.getGroupbyColCount()) {
+          return 0;
+        }
+        if (desc.getQueryDescriptionType() == QueryDescriptionType::GroupByPerfectHash) {
+          const auto width = static_cast<size_t>(type.get_size());
+          const bool derived =
+              desc.usesGetGroupValueFast() && !desc.mustUseBaselineSort();
+          if (!derived && !desc.didOutputColumnar() &&
+              width > desc.getEffectiveKeyWidth()) {
+            return 0;
+          }
+          return width;
+        }
+        const auto width = desc.getEffectiveKeyWidth();
+        return width == 8 || (!type.is_fp() && width == 4) ? width : 0;
+      }
+      return slot_indices[i] < desc.getSlotCount()
+                 ? desc.getPaddedSlotWidthBytes(slot_indices[i])
+                 : 0;
+    };
+    const auto width = reader_width(query_mem_desc_);
+    if (!supported_width(type.get_size(), type.is_fp()) ||
+        !supported_width(width, type.is_fp()) ||
+        std::any_of(
+            appended_storage_.begin(), appended_storage_.end(), [&](const auto& s) {
+              const auto& d = s->query_mem_desc_;
+              if (d.getQueryDescriptionType() !=
+                      query_mem_desc_.getQueryDescriptionType() ||
+                  d.didOutputColumnar() != query_mem_desc_.didOutputColumnar() ||
+                  key_index(d) != key_index(query_mem_desc_) || i >= d.getColCount()) {
+                return true;
+              }
+              const auto& slots = d.getColSlotContext().getSlotsForCol(i);
+              return slots.size() != 1 || slots.front() != slot_indices[i] ||
+                     reader_width(d) != width;
+            })) {
+      direct[i] = false;
+      --count;
     }
   }
-  CHECK_GE(num_single_slot_targets, size_t(0));
-  return std::make_tuple(std::move(single_slot_targets), num_single_slot_targets);
+  return {std::move(direct), count};
 }
 
 // returns the starting slot index for all targets in the result set
