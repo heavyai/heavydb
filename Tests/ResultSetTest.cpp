@@ -297,6 +297,111 @@ TEST(ColSlotContext, SingleSlotIndexBeyondInt8) {
   }
 }
 
+TEST(ColumnarResults, DirectGroupCopyUsesReaderWidthsInBothModes) {
+  const bool direct = g_enable_direct_columnarization;
+  const bool pipeline = g_enable_result_reduction_pipeline;
+  ScopeGuard restore = [&] {
+    g_enable_direct_columnarization = direct;
+    g_enable_result_reduction_pipeline = pipeline;
+  };
+  g_enable_direct_columnarization = true;
+  auto owner = std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(),
+                                                   Executor::UNITARY_EXECUTOR_ID);
+  for (const bool enabled : {false, true}) {
+    g_enable_result_reduction_pipeline = enabled;
+    for (const auto kind : {QueryDescriptionType::GroupByPerfectHash,
+                            QueryDescriptionType::GroupByBaselineHash}) {
+      const auto check = [&](const SQLTypes type,
+                             const int8_t slot_width,
+                             const int8_t key_width,
+                             const bool mapped_key,
+                             const bool sample,
+                             const bool expected) {
+        SCOPED_TRACE(::testing::Message()
+                     << "pipeline=" << enabled << " kind=" << static_cast<int>(kind)
+                     << " type=" << type << " slot=" << int(slot_width)
+                     << " key=" << int(key_width) << " mapped=" << mapped_key
+                     << " sample=" << sample);
+        QueryMemoryDescriptor desc(kind, 0, 1, false, {key_width});
+        desc.setGroupColCompactWidth(key_width);
+        const SQLTypeInfo ti{type, false};
+        desc.addColSlotInfo({{static_cast<int8_t>(ti.get_size()), slot_width}});
+        desc.setAllTargetGroupbyIndices({mapped_key ? 0 : -1});
+        auto targets = generate_custom_agg_target_infos(
+            {}, {sample ? kSAMPLE : kMIN}, {type}, {type});
+        targets.front().is_agg = !mapped_key;
+        ResultSet rows(targets, ExecutorDeviceType::CPU, desc, owner, 0, 0);
+        const auto [logical, logical_count] = rows.getSupportedSingleSlotTargetBitmap();
+        ASSERT_EQ(std::vector<bool>{!sample}, logical);
+        EXPECT_EQ(static_cast<size_t>(!sample), logical_count);
+        const auto [selected, count] = rows.getDirectGroupByCopyTargetBitmap(
+            rows.getSlotIndicesForTargetIndices(), {ti});
+        EXPECT_EQ(std::vector<bool>{expected}, selected);
+        EXPECT_EQ(static_cast<size_t>(expected), count);
+      };
+      // Descriptor selection only: do not allocate or read these synthetic layouts.
+      for (const int8_t width : {0, 1, 2, 3, 4, 8, 16}) {
+        check(kINT,
+              width,
+              8,
+              false,
+              false,
+              width == 1 || width == 2 || width == 4 || width == 8);
+        check(kFLOAT, width, 8, false, false, width == 4 || width == 8);
+      }
+      check(kFLOAT, 8, 8, false, true, false);  // SAMPLE goes through the iterator.
+      check(kINT, 0, 4, true, false, true);
+      check(kFLOAT, 0, 8, true, false, true);
+      if (kind == QueryDescriptionType::GroupByBaselineHash) {
+        check(kFLOAT, 4, 4, true, false, false);
+        check(kINT, 0, 2, true, false, false);
+        check(kINT, 3, 8, true, false, true);  // Mapped key does not read that slot.
+      }
+    }
+  }
+}
+
+TEST(ColumnarResults, DirectGroupCopyRequiresMatchingAppendedOrientations) {
+  const bool direct = g_enable_direct_columnarization;
+  ScopeGuard restore = [&] { g_enable_direct_columnarization = direct; };
+  g_enable_direct_columnarization = true;
+  const SQLTypeInfo type(kBIGINT);
+  const std::vector<TargetInfo> targets{
+      {true, kCOUNT, type, SQLTypeInfo(kNULLT), true, false}};
+  for (const bool first_columnar : {false, true}) {
+    for (const bool second_columnar : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "first_columnar=" << first_columnar
+                                        << " second_columnar=" << second_columnar);
+      const auto make_rows = [&](const bool columnar, std::array<int64_t, 4>& data) {
+        auto desc = perfect_hash_one_col_desc(targets, 8, 0, 1, {8});
+        desc.setHasKeylessHash(false);
+        desc.setOutputColumnar(columnar);
+        data = columnar ? std::array<int64_t, 4>{0, 1, 2, 3}
+                        : std::array<int64_t, 4>{0, 2, 1, 3};
+        auto rows = std::make_unique<ResultSet>(
+            targets, ExecutorDeviceType::CPU, desc, nullptr, 0, 0);
+        rows->allocateStorage(reinterpret_cast<int8_t*>(data.data()), {0});
+        return rows;
+      };
+      std::array<int64_t, 4> a, b;
+      auto first = make_rows(first_columnar, a);
+      auto second = make_rows(second_columnar, b);
+      const auto selected = [&](const ResultSet& rows) {
+        return rows.getDirectGroupByCopyTargetBitmap(
+            rows.getSlotIndicesForTargetIndices(), {type});
+      };
+      const auto expected = [](const bool allow) {
+        return std::make_tuple(std::vector<bool>{allow}, size_t{allow});
+      };
+      ASSERT_EQ(expected(true), selected(*first));
+      ASSERT_EQ(expected(true), selected(*second));
+      first->append(*second);
+      ASSERT_EQ(size_t(4), first->entryCount());
+      EXPECT_EQ(expected(first_columnar == second_columnar), selected(*first));
+    }
+  }
+}
+
 TEST(ColSlotContext, EqualityRequiresMatchingVectorShapes) {
   ColSlotContext empty;
   ColSlotContext one_slot;

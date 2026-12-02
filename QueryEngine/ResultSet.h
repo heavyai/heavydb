@@ -757,6 +757,9 @@ class ResultSet {
   std::tuple<std::vector<bool>, size_t> getSingleSlotTargetBitmap() const;
 
   std::tuple<std::vector<bool>, size_t> getSupportedSingleSlotTargetBitmap() const;
+  std::tuple<std::vector<bool>, size_t> getDirectGroupByCopyTargetBitmap(
+      const std::vector<size_t>& slot_indices,
+      const std::vector<SQLTypeInfo>& output_types) const;
 
   std::vector<size_t> getSlotIndicesForTargetIndices() const;
 

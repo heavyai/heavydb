@@ -2036,7 +2036,7 @@ void ColumnarResults::compactAndCopyEntries(
 
   const auto slot_idx_per_target_idx = rows.getSlotIndicesForTargetIndices();
   const auto [single_slot_targets_to_skip, num_single_slot_targets] =
-      rows.getSupportedSingleSlotTargetBitmap();
+      rows.getDirectGroupByCopyTargetBitmap(slot_idx_per_target_idx, target_types_);
 
   // We skip multi-slot targets (e.g., AVG). These skipped targets are treated
   // differently and accessed through result set's iterator
@@ -2514,9 +2514,8 @@ std::vector<ColumnarResults::ReadFunction> ColumnarResults::initReadFunctions(
     }
 
     if (QUERY_TYPE == QueryDescriptionType::GroupByBaselineHash) {
-      if (rows.getPaddedSlotWidthBytes(slot_idx_per_target_idx[target_idx]) == 0) {
-        // for key columns only
-        CHECK(rows.query_mem_desc_.getTargetGroupbyIndex(target_idx) >= 0);
+      if (target_idx < rows.query_mem_desc_.targetGroupbyIndicesSize() &&
+          rows.query_mem_desc_.getTargetGroupbyIndex(target_idx) >= 0) {
         if (target_types_[target_idx].is_fp()) {
           CHECK_EQ(size_t(8), rows.query_mem_desc_.getEffectiveKeyWidth());
           switch (target_types_[target_idx].get_type()) {
