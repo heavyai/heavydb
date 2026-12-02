@@ -46,7 +46,7 @@ the [evaluation stages](#recommended-evaluation-sequence), and the
   them on writes, so enabling trust depends on validating the data and keeping future
   writes consistent with the declarations. Invalid trusted keys can produce wrong results.
 - Native compression and sidecar-only metadata change persistent table storage.
-  Compression can be reversed with
+  On unsharded persistent native tables, compression can be reversed with
   `OPTIMIZE TABLE t WITH (STORAGE_COMPRESSION='NONE');`.
   Sidecar-only metadata must be converted back to physical metadata pages before an
   older HeavyDB binary can open the table.
@@ -1326,7 +1326,9 @@ frequently updated data.
 
 ### Rewriting an existing table
 
-Supported commands are:
+The SQL rewrite supports unsharded persistent native tables. Temporary tables, foreign
+tables, and sharded tables are not supported. There is no atomic multi-shard checkpoint
+for this operation. Run vacuum and storage compression as separate commands.
 
 ```sql
 -- Force a named codec. The server compression feature must be enabled.
@@ -1352,10 +1354,10 @@ OPTIMIZE TABLE t WITH (STORAGE_COMPRESSION='NONE');
 table. `NATIVE_STORAGE_COMPRESSION` is accepted as an option-name alias, but
 `STORAGE_COMPRESSION` is preferred for documentation.
 
-The operation takes table write locks, rewrites all physical shards, checkpoints them,
-and clears external, CPU, and GPU caches. It requires table delete privilege. Plan for
-temporary extra disk capacity, a cold cache afterward, and an application maintenance
-window.
+The operation requires table delete privilege. It takes table write locks, invalidates
+the table's query caches, and checkpoints the rewritten table once. Decoded CPU/GPU
+chunks retain their logical values; their memory pools are not flushed. Plan for
+temporary extra disk capacity and a maintenance window.
 
 ### On-disk compatibility
 
@@ -1521,8 +1523,9 @@ inspection is part of an operational procedure, inspect every physical table/sha
 and read `filemgr_version` without modifying it. Pair that inspection with opening and
 querying the logical table to verify the data across its physical shards.
 
-When the compression inventory is uncertain before a downgrade, conservatively rewrite
-every candidate logical table with `STORAGE_COMPRESSION='NONE'` under the new binary. When
+When the compression inventory is uncertain before a downgrade, rewrite each candidate
+unsharded native table with `STORAGE_COMPRESSION='NONE'` under the new binary. Treat
+shards with unknown compression as incompatible until independently verified. When
 sidecar-only inventory is uncertain, use the documented explicit metadata
 conversion for every candidate table. Reopen and validate all physical shards through the
 logical table before starting the old binary.
@@ -1853,7 +1856,7 @@ from the target host's capacity and workload needs.
 | Declarative constraints | Yes, catalog constraint records | A binary without FK support can drop or rename a referenced object | Keep the migrated catalog out of reach of older writers; see below |
 | Advisory manifests | Extra checksummed files | Ordinary table data remains authoritative | Disable flag; retain required manifests for sidecar-only tables |
 | Fragment size | Yes, table layout and fragment boundaries | Supported | Create and reload a table with the prior `FRAGMENT_SIZE`; `OPTIMIZE TABLE` does not refragment it |
-| Native compression | Per-chunk metadata/payload format | Fails fast on a compressed chunk | `OPTIMIZE TABLE t WITH (STORAGE_COMPRESSION='NONE');` under new binary |
+| Native compression | Per-chunk metadata/payload format | Fails fast on a compressed chunk | Unsharded native tables: rewrite to `NONE` under the new binary. Sharded: no in-place rewrite; see Emergency rollback. |
 | Sidecar-only metadata | FileMgr v3 plus mandatory manifest | Fails fast on table format v3 | Set policy to `PAGES` and explicitly rewrite metadata under the new binary |
 
 Before upgrading, take a consistent snapshot of the catalog and table data together.
@@ -2169,9 +2172,11 @@ For a binary downgrade after native compression:
 1. Stop writes and take a storage snapshot.
 2. Consult the conversion inventory and start the new binary with compression read
    support.
-3. Run `OPTIMIZE TABLE t WITH (STORAGE_COMPRESSION='NONE');` for every affected logical table.
-   If the inventory is incomplete, rewriting every candidate table covers formats that
-   may have been written under earlier configurations.
+3. Run `OPTIMIZE TABLE t WITH (STORAGE_COMPRESSION='NONE');` for each affected
+   unsharded persistent native table. There is no supported in-place SQL rewrite of
+   compressed shards. Do not open them with an older binary: retain the compatible
+   binary until you have separately migrated and verified the data, or restore a
+   verified pre-compression backup.
 4. Reopen and validate those tables with the new binary.
 5. If any table also uses sidecar-only metadata, complete its conversion below while
    still running the new binary. Start the old binary only after both formats have been
