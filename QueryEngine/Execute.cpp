@@ -8021,7 +8021,8 @@ FetchResult Executor::fetchChunks(
               add_fragment_metadata(fragment);
             }
           }
-          if (memory_level == Data_Namespace::GPU_LEVEL &&
+          if (g_enable_result_reduction_pipeline &&
+              memory_level == Data_Namespace::GPU_LEVEL &&
               col_id->getScanDesc().getSourceType() == InputSourceType::TABLE &&
               !needed_for_lazy_output) {
             frag_col_buffers[it->second] = nullptr;
@@ -8113,16 +8114,20 @@ FetchResult Executor::fetchChunks(
           CHECK_GE(scan_nest_level, 0);
           const auto scan_idx = static_cast<size_t>(scan_nest_level);
           CHECK_LT(scan_idx, selected_fragments.size());
-          const bool fetch_all_result_fragments = should_fetch_all_fragments_for_scan(
-              scan_idx,
-              ra_exe_unit,
-              selected_fragments,
-              plan_state_->join_info_.sharded_range_table_indices_,
-              plan_state_->join_info_.global_build_rowid_table_indices_,
-              all_tables_fragments.at(ra_exe_unit.input_descs[scan_idx].getTableKey())
-                  ->size());
+          const bool fetch_all_result_fragments =
+              g_enable_result_reduction_pipeline &&
+              should_fetch_all_fragments_for_scan(
+                  scan_idx,
+                  ra_exe_unit,
+                  selected_fragments,
+                  plan_state_->join_info_.sharded_range_table_indices_,
+                  plan_state_->join_info_.global_build_rowid_table_indices_,
+                  all_tables_fragments
+                      .at(ra_exe_unit.input_descs[scan_idx].getTableKey())
+                      ->size());
           const bool selected_result_fragment_is_whole_table =
-              fragments->size() == size_t(1) && fragment.fragmentId == 0 &&
+              g_enable_result_reduction_pipeline && fragments->size() == size_t(1) &&
+              fragment.fragmentId == 0 &&
               fragment.getNumTuples() == result_set->rowCount();
           const int result_frag_id =
               fetch_all_result_fragments || selected_result_fragment_is_whole_table
@@ -8518,8 +8523,8 @@ FetchResult Executor::fetchUnionChunks(
       CHECK(result_set);
       const auto& fragment = (*fragments)[frag_id];
       const bool selected_result_fragment_is_whole_table =
-          fragments->size() == size_t(1) && fragment.fragmentId == 0 &&
-          fragment.getNumTuples() == result_set->rowCount();
+          g_enable_result_reduction_pipeline && fragments->size() == size_t(1) &&
+          fragment.fragmentId == 0 && fragment.getNumTuples() == result_set->rowCount();
       const int result_frag_id =
           selected_result_fragment_is_whole_table ? -1 : static_cast<int>(frag_id);
       col_buffer_layout = result_frag_id < 0 ? ColumnBufferLayout::Linearized
