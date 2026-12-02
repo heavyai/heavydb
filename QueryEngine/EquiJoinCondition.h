@@ -14,6 +14,8 @@ class BinOper;
 class Expr;
 }  // namespace Analyzer
 
+extern bool g_enable_join_key_normalization;
+
 // Go through the qualifiers and group consecutive equality operators to create
 // a list of composite join conditions.
 std::list<std::shared_ptr<Analyzer::Expr>> combine_equi_join_conditions(

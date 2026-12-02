@@ -15,6 +15,7 @@
 #include "../QueryEngine/CgenState.h"
 #include "../QueryEngine/CodeCacheAccessor.h"
 #include "../QueryEngine/Descriptors/RelAlgExecutionDescriptor.h"
+#include "../QueryEngine/EquiJoinCondition.h"
 #include "../QueryEngine/Execute.h"
 #include "../QueryEngine/ExpressionRange.h"
 #include "../QueryEngine/JoinHashTable/BitmapJoinHashTable.h"
@@ -8166,6 +8167,130 @@ TEST_F(Select, SampleFloatSortUsesPhysicalWidth) {
       EXPECT_EQ(key, v<int64_t>(row.front()));
     }
     EXPECT_TRUE(rows->getNextRow(true, true).empty());
+  }
+}
+
+TEST(JoinKeyNormalization, CoalescesReversedKeysOnlyWhenEnabled) {
+  ScopeGuard restore = [saved = g_enable_join_key_normalization] {
+    g_enable_join_key_normalization = saved;
+  };
+  const auto column = [](int rte, int id) {
+    return makeExpr<Analyzer::ColumnVar>(kINT, shared::ColumnKey(1, rte + 1, id), rte);
+  };
+  const auto a1 = column(0, 1), a2 = column(0, 2);
+  const auto b1 = column(1, 1), b2 = column(1, 2);
+  const auto forward = makeExpr<Analyzer::BinOper>(kBOOLEAN, kEQ, kONE, a1, b1);
+  const auto reverse = makeExpr<Analyzer::BinOper>(kBOOLEAN, kEQ, kONE, b2, a2);
+  for (bool enabled : {false, true}) {
+    g_enable_join_key_normalization = enabled;
+    const auto keys = combine_equi_join_conditions({forward, reverse});
+    if (!enabled) {
+      ASSERT_EQ(size_t(2), keys.size());
+      EXPECT_EQ(forward, keys.front());
+      EXPECT_EQ(reverse, keys.back());
+      continue;
+    }
+    ASSERT_EQ(size_t(1), keys.size());
+    const auto eq = dynamic_cast<const Analyzer::BinOper*>(keys.front().get());
+    ASSERT_TRUE(eq);
+    const auto outer =
+        dynamic_cast<const Analyzer::ExpressionTuple*>(eq->get_left_operand());
+    const auto inner =
+        dynamic_cast<const Analyzer::ExpressionTuple*>(eq->get_right_operand());
+    ASSERT_TRUE(outer);
+    ASSERT_TRUE(inner);
+    ASSERT_EQ(size_t(2), outer->getTuple().size());
+    ASSERT_EQ(size_t(2), inner->getTuple().size());
+    EXPECT_EQ(a1, outer->getTuple()[0]);
+    EXPECT_EQ(a2, outer->getTuple()[1]);
+    EXPECT_EQ(b1, inner->getTuple()[0]);
+    EXPECT_EQ(b2, inner->getTuple()[1]);
+  }
+}
+
+TEST_F(Select, JoinKeyNormalizationPreservesSqlComparisons) {
+  SKIP_WITH_TEMP_TABLES();
+  const auto cpu = ExecutorDeviceType::CPU;
+  ScopeGuard restore = [saved = g_enable_join_key_normalization,
+                        reuse = g_use_query_resultset_cache,
+                        retry = g_allow_cpu_retry,
+                        step_retry = g_allow_query_step_cpu_retry] {
+    g_enable_join_key_normalization = saved;
+    g_use_query_resultset_cache = reuse;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step_retry;
+  };
+  g_use_query_resultset_cache = g_allow_cpu_retry = g_allow_query_step_cpu_retry = false;
+  const auto drop = [] {
+    run_ddl_statement("DROP TABLE IF EXISTS key_policy_a;");
+    run_ddl_statement("DROP TABLE IF EXISTS key_policy_b;");
+  };
+  drop();
+  ScopeGuard cleanup = drop;
+  run_ddl_statement("CREATE TABLE key_policy_a (i INT, k INT, d DATE);");
+  run_ddl_statement(
+      "CREATE TABLE key_policy_b (j BIGINT, k INT, d DOUBLE, ts TIMESTAMP(0));");
+  run_multiple_agg(
+      "INSERT INTO key_policy_a VALUES (1,10,'2020-01-01'),(2,11,'2020-01-02'),"
+      "(2,12,'2020-01-03'),(NULL,12,NULL);",
+      cpu);
+  run_multiple_agg("INSERT INTO key_policy_b VALUES (2,11,1.0,'2020-01-02 00:00:00');",
+                   cpu);
+  const auto both_modes = [&](const std::string& sql, int64_t count) {
+    for (bool enabled : {false, true}) {
+      g_enable_join_key_normalization = enabled;
+      for (auto dt : {cpu, ExecutorDeviceType::GPU}) {
+        SKIP_NO_GPU();
+        VLOG(1) << "Join key normalization test: enabled=" << enabled
+                << " requested_device=" << dt << " sql=" << sql;
+        EXPECT_EQ(count, v<int64_t>(run_simple_agg(sql, dt)))
+            << sql << " enabled=" << enabled;
+      }
+    }
+  };
+  both_modes("SELECT COUNT(*) FROM key_policy_a a, key_policy_b b WHERE a.i=b.d;", 1);
+  both_modes("SELECT COUNT(*) FROM key_policy_a c, key_policy_b e WHERE c.d=e.ts;", 1);
+  both_modes("SELECT COUNT(*) FROM key_policy_a a JOIN key_policy_b b ON a.i=b.d;", 1);
+  const std::string composite =
+      "SELECT COUNT(*) FROM key_policy_a a JOIN key_policy_b b "
+      "ON a.i=b.j AND a.k=b.k;";
+  both_modes(composite, 1);
+  // Independently significant second key, duplicate matches and a BIGINT
+  // whose low 32 bits alias the matching probe value.
+  run_multiple_agg(
+      "INSERT INTO key_policy_b VALUES (2,12,1.5,'2020-01-02 01:00:00'),"
+      "(2,12,NULL,NULL),(4294967298,11,NULL,NULL);",
+      cpu);
+  both_modes(composite, 3);
+  both_modes("SELECT COUNT(*) FROM key_policy_a a, key_policy_b b WHERE a.i=b.d;", 1);
+  both_modes("SELECT COUNT(*) FROM key_policy_a c, key_policy_b e WHERE c.d=e.ts;", 1);
+}
+
+TEST_F(Select, JoinKeyNormalizationMixedTextResidual) {
+  SKIP_WITH_TEMP_TABLES();
+  ScopeGuard restore = [saved = g_enable_join_key_normalization,
+                        reuse = g_use_query_resultset_cache,
+                        retry = g_allow_cpu_retry,
+                        step_retry = g_allow_query_step_cpu_retry] {
+    g_enable_join_key_normalization = saved;
+    g_use_query_resultset_cache = reuse;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step_retry;
+  };
+  g_use_query_resultset_cache = g_allow_cpu_retry = false;
+  // The dictionary decode for the none-encoded comparison requires a CPU step.
+  g_allow_query_step_cpu_retry = true;
+  const std::string sql =
+      "SELECT COUNT(1) FROM CTX1 S, CTX2 R WHERE R.v3=S.v3 AND "
+      "R.v4=S.v4 AND R.v2=S.v1;";
+  for (bool enabled : {false, true}) {
+    g_enable_join_key_normalization = enabled;
+    for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+      SKIP_NO_GPU();
+      VLOG(1) << "Join key normalization text test: enabled=" << enabled
+              << " requested_device=" << dt << " sql=" << sql;
+      EXPECT_EQ(int64_t(4), v<int64_t>(run_simple_agg(sql, dt))) << "enabled=" << enabled;
+    }
   }
 }
 
