@@ -387,6 +387,9 @@ list(LENGTH SANITY_TESTS _P2_START_T)
 ##########
 
 add_executable(ExecuteTest ExecuteTest.cpp)
+if(ENABLE_CUDA)
+  target_sources(ExecuteTest PRIVATE PersistentCubinTest.cpp)
+endif()
 target_link_libraries(ExecuteTest ${EXECUTE_TEST_LIBS})
 if(ENABLE_TSAN)
   set(_EXECUTE_TEST_TSAN_SHARDS 4)

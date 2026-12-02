@@ -6,9 +6,13 @@
 #pragma once
 
 #ifdef HAVE_CUDA
+#include <cstdint>
+
 #include "CudaMgr/CudaShared.h"
 
 namespace gpu_cubin_cache {
+
+std::uint64_t executable_hit_count();
 
 // Do not send cached-load failures through the fresh compiler's code-cache OOM retry.
 class LoadOutOfMemory final : public CudaMgr_Namespace::CudaErrorException {
