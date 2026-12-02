@@ -4855,6 +4855,47 @@ void Catalog::removeFragmenterForTable(const int table_id) const {
   }
 }
 
+File_Namespace::StorageRewriteStats Catalog::rewriteTableStorage(
+    const int table_id,
+    const File_Namespace::NativeStorageCompressionConfig& config) const {
+  // The caller's schema write lock keeps td and its retention policy stable.
+  cat_read_lock lock(this);
+  auto td = getMutableMetadataForTableUnlocked(table_id);
+  CHECK(td);
+  lock.unlock();
+  if (td->isView || td->isForeignTable() || td->isTemporaryTable() || td->nShards ||
+      td->shard >= 0) {
+    throw std::runtime_error(
+        "STORAGE_COMPRESSION requires an unsharded persistent native table.");
+  }
+  if (config.enabled && boost::iequals(config.codec, "gdeflate") &&
+      td->maxRollbackEpochs != 0) {
+    throw std::runtime_error("Native GDeflate storage requires zero rollback epochs.");
+  }
+  const auto db_id = getDatabaseId();
+  const ChunkKey prefix{db_id, table_id};
+  auto* file_mgr = dataMgr_->getGlobalFileMgr();
+  file_mgr->prepareTableStorageRewrite(db_id, table_id, td->maxRollbackEpochs);
+  Executor::clearExternalCachesForTable(true, {db_id, table_id}, prefix);
+
+  // getTotalNumRows and cold metadata lookup can both instantiate a fragmenter
+  // and replace its file manager. Do not acquire catalog or DataMgr buffer
+  // locks while holding this mutex; use only the native storage operations.
+  std::lock_guard<std::mutex> table_lock(*td->mutex_);
+  try {
+    const auto stats = file_mgr->rewriteStoragePayloadsWithPrefix(prefix, config);
+    file_mgr->checkpoint(db_id, table_id);
+    return stats;
+  } catch (...) {
+    // Drop staged pages, not the published epoch. A checkpoint may already
+    // have published the complete new representation; zero-retention tables
+    // cannot be rewound to an older version.
+    td->fragmenter.reset();
+    file_mgr->closeFileMgr(db_id, table_id);
+    throw;
+  }
+}
+
 namespace {
 
 std::string constraint_column_list_to_string(const std::vector<std::string>& columns) {

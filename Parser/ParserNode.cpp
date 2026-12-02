@@ -5183,12 +5183,16 @@ void OptimizeTableStmt::execute(const Catalog_Namespace::SessionInfo& session,
         return boost::iequals(*e->get_name(), "STORAGE_METADATA");
       });
   const bool rewrite_storage_metadata = metadata_option != options_.end();
+  const auto storage_compression_option = storageCompressionRewriteOption();
+  const bool rewrite_storage_payloads = !storage_compression_option.empty();
 
   const auto execute_read_lock = legacylockmgr::getExecuteReadLock();
 
   const auto td_with_lock =
       lockmgr::TableSchemaLockContainer<lockmgr::WriteLock>::acquireTableDescriptor(
-          catalog, *table_, /*populate_fragmenter=*/!rewrite_storage_metadata);
+          catalog,
+          *table_,
+          /*populate_fragmenter=*/!rewrite_storage_payloads && !rewrite_storage_metadata);
   const auto td = td_with_lock();
 
   if (!td || !user_can_access_table(session, td, AccessPrivileges::DELETE_FROM_TABLE)) {
@@ -5220,12 +5224,9 @@ void OptimizeTableStmt::execute(const Catalog_Namespace::SessionInfo& session,
     return;
   }
 
-  // Vacuum and recomputation can also checkpoint a SIDECAR_ONLY table.
+  // Vacuum, recomputation and payload rewrites can also checkpoint this table.
   td->checkStorageMetadataWriteAllowed();
-  Executor::clearExternalCaches(true, td, catalog.getDatabaseId());
   const bool vacuum_deleted_rows = shouldVacuumDeletedRows();
-  const auto storage_compression_option = storageCompressionRewriteOption();
-  const bool rewrite_storage_payloads = !storage_compression_option.empty();
   auto compression_config = File_Namespace::configured_native_storage_compression();
   if (storage_compression_option == "none") {
     compression_config = {false, "none", 0};
@@ -5261,17 +5262,19 @@ void OptimizeTableStmt::execute(const Catalog_Namespace::SessionInfo& session,
         "--enable-native-storage-compression=true.");
   }
   if (rewrite_storage_payloads) {
+    if (vacuum_deleted_rows) {
+      throw std::runtime_error(
+          "Run VACUUM and STORAGE_COMPRESSION in separate OPTIMIZE TABLE commands.");
+    }
     File_Namespace::validate_native_storage_compression_config(compression_config);
+    optimizer.rewriteStoragePayloads(compression_config);
+    return;
   }
+  Executor::clearExternalCaches(true, td, catalog.getDatabaseId());
   if (vacuum_deleted_rows) {
     optimizer.vacuumDeletedRows();
   }
-  if (!rewrite_storage_payloads || vacuum_deleted_rows) {
-    optimizer.recomputeMetadata();
-  }
-  if (rewrite_storage_payloads) {
-    optimizer.rewriteStoragePayloads(compression_config);
-  }
+  optimizer.recomputeMetadata();
 }
 
 bool repair_type(std::list<std::unique_ptr<NameValueAssign>>& options) {

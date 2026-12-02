@@ -76,7 +76,9 @@ class TableArchiver;
 
 namespace File_Namespace {
 struct FileMgrParams;
-}
+struct StorageRewriteStats;
+struct NativeStorageCompressionConfig;
+}  // namespace File_Namespace
 namespace Catalog_Namespace {
 struct TableEpochInfo {
   int32_t table_id, table_epoch;
@@ -180,6 +182,9 @@ class Catalog final {
   void invalidateCachesForTable(const int table_id);
   void markTableStatisticsDirty(int table_id) const;
   void removeFragmenterForTable(const int table_id) const;
+  File_Namespace::StorageRewriteStats rewriteTableStorage(
+      const int table_id,
+      const File_Namespace::NativeStorageCompressionConfig& config) const;
   std::vector<TableConstraint> getTableConstraints(const TableDescriptor* td) const;
   std::vector<std::pair<std::string, TableConstraint>> getReferencingConstraints(
       int parent_id) const;
