@@ -61,7 +61,14 @@ size_t count_distinct_bitmap_memory_budget_bytes(const Executor* executor,
   return available_bytes - (available_bytes / kCountDistinctMemoryHeadroomDivisor);
 }
 
-size_t count_distinct_bitmap_memory_bytes(const QueryMemoryDescriptor& query_mem_desc) {
+}  // namespace
+
+size_t QueryMemoryInitializer::checkedCountDistinctBitmapBytes(
+    const QueryMemoryDescriptor& query_mem_desc,
+    const std::optional<size_t> budget) {
+  const size_t overflow_diagnostic = g_enable_result_reduction_pipeline
+                                         ? std::numeric_limits<size_t>::max()
+                                         : std::numeric_limits<int64_t>::max() / 8;
   size_t bytes_per_entry{0};
   const auto descriptor_count = query_mem_desc.getCountDistinctDescriptorsSize();
   for (size_t descriptor_idx = 0; descriptor_idx < descriptor_count; ++descriptor_idx) {
@@ -71,28 +78,24 @@ size_t count_distinct_bitmap_memory_bytes(const QueryMemoryDescriptor& query_mem
     }
     const auto bitmap_bytes = descriptor.bitmapPaddedSizeBytes();
     if (__builtin_add_overflow(bytes_per_entry, bitmap_bytes, &bytes_per_entry)) {
-      throw OutOfHostMemory(std::numeric_limits<size_t>::max());
+      throw OutOfHostMemory(overflow_diagnostic);
     }
   }
 
   size_t total_bytes{0};
   if (__builtin_mul_overflow(
-          bytes_per_entry, query_mem_desc.getEntryCount(), &total_bytes)) {
-    throw OutOfHostMemory(std::numeric_limits<size_t>::max());
+          bytes_per_entry, query_mem_desc.getEntryCount(), &total_bytes) ||
+      (!g_enable_result_reduction_pipeline &&
+       total_bytes > static_cast<size_t>(std::numeric_limits<int64_t>::max()))) {
+    throw OutOfHostMemory(overflow_diagnostic);
+  }
+  if (budget && total_bytes >= *budget) {
+    throw OutOfHostMemory(total_bytes);
   }
   return total_bytes;
 }
 
-inline void check_total_bitmap_memory(const QueryMemoryDescriptor& query_mem_desc,
-                                      const ExecutorDeviceType device_type,
-                                      const Executor* executor) {
-  const auto total_bytes = count_distinct_bitmap_memory_bytes(query_mem_desc);
-  const auto bitmap_memory_budget =
-      count_distinct_bitmap_memory_budget_bytes(executor, device_type);
-  if (total_bytes >= bitmap_memory_budget) {
-    throw OutOfHostMemory(total_bytes);
-  }
-}
+namespace {
 
 std::pair<int64_t*, bool> alloc_group_by_buffer(
     const size_t numBytes,
@@ -519,12 +522,14 @@ QueryMemoryInitializer::QueryMemoryInitializer(
       collect_target_expr_metadata(query_mem_desc, ra_exe_unit);
   if (agg_op_metadata.has_count_distinct) {
     check_count_distinct_expr_metadata(query_mem_desc, ra_exe_unit);
-    if (!ra_exe_unit.use_bump_allocator) {
-      check_total_bitmap_memory(query_mem_desc, device_type, executor);
-    }
+    const auto total_buffer_size = checkedCountDistinctBitmapBytes(
+        query_mem_desc,
+        ra_exe_unit.use_bump_allocator
+            ? std::nullopt
+            : std::optional<size_t>{
+                  count_distinct_bitmap_memory_budget_bytes(executor, device_type)});
     agg_op_metadata.count_distinct_buf_size =
         calculateCountDistinctBufferSize(query_mem_desc, ra_exe_unit);
-    const auto total_buffer_size = count_distinct_bitmap_memory_bytes(query_mem_desc);
     if (device_type == ExecutorDeviceType::GPU) {
       allocateCountDistinctGpuMem(query_mem_desc, total_buffer_size);
       row_set_mem_owner_->initCountDistinctBufferForFastAllocation(
@@ -2042,9 +2047,8 @@ void QueryMemoryInitializer::compactProjectionBuffersGpu(
 
   CHECK(!result_sets_.empty());
   auto* const result_set = result_sets_.front().get();
-  result_set->updateStorageEntryCount(num_allocated_rows);
-  result_set->setCachedRowCount(num_allocated_rows);
-  if (defer_cpu_materialization && num_allocated_rows > 0) {
+  if (g_enable_result_reduction_pipeline && defer_cpu_materialization &&
+      num_allocated_rows > 0) {
     const auto col_slot_context = query_mem_desc.getColSlotContext();
     for (size_t column_idx = 0; column_idx < result_set->colCount(); ++column_idx) {
       const auto logical_ti = get_logical_type_info(result_set->getColType(column_idx));
@@ -2074,13 +2078,16 @@ void QueryMemoryInitializer::compactProjectionBuffersGpu(
     }
   }
 
-  const bool can_defer_cpu_materialization =
-      defer_cpu_materialization && result_set->canDeferDeviceColumnarCpuMaterialization();
-  if (can_defer_cpu_materialization) {
-    result_set->markDeviceColumnarCpuStorageInvalid();
-    return;
+  if (g_enable_result_reduction_pipeline) {
+    result_set->updateStorageEntryCount(num_allocated_rows);
+    result_set->setCachedRowCount(num_allocated_rows);
+    if (defer_cpu_materialization &&
+        result_set->canDeferDeviceColumnarCpuMaterialization()) {
+      result_set->markDeviceColumnarCpuStorageInvalid();
+      return;
+    }
+    result_set->clearDeviceColumnarBufferFragments();
   }
-  result_set->clearDeviceColumnarBufferFragments();
 
   // copy the results from the main buffer into projection_buffer
   copy_projection_buffer_from_gpu_columnar(
@@ -2090,6 +2097,9 @@ void QueryMemoryInitializer::compactProjectionBuffersGpu(
       reinterpret_cast<int8_t*>(group_by_buffers_[buffer_start_idx]),
       num_allocated_rows,
       device_id);
+  if (!g_enable_result_reduction_pipeline) {
+    result_set->updateStorageEntryCount(num_allocated_rows);
+  }
 }
 
 void QueryMemoryInitializer::copyGroupByBuffersFromGpu(

@@ -82,6 +82,9 @@ class QueryMemoryInitializer {
     return count_distinct_bitmap_mem_size_;
   }
 
+  static size_t checkedCountDistinctBitmapBytes(const QueryMemoryDescriptor&,
+                                                std::optional<size_t> budget);
+
   std::vector<int8_t> getAggModeHashTablesGpu() const;
 
   // Number of mode hash table gpu objects

@@ -29,6 +29,7 @@
 #include "QueryEngine/GpuSharedMemoryUtils.h"
 #include "QueryEngine/InputMetadata.h"
 #include "QueryEngine/JoinHashTable/PerfectJoinHashTable.h"
+#include "QueryEngine/QueryMemoryInitializer.h"
 #include "QueryEngine/QueryPlanDagExtractor.h"
 #include "QueryEngine/QueryTemplateGenerator.h"
 #include "QueryEngine/ResultSet.h"
@@ -750,6 +751,51 @@ TEST(CountDistinctLayout, WirePreservesBucketAndDefaultsAbsentField) {
   ASSERT_FALSE(received.__isset.bucket_size);
   bitmap.bucket_size = 0;
   EXPECT_EQ(bitmap, ThriftSerializers::count_distinct_descriptor_from_thrift(received));
+}
+
+TEST(CountDistinctLayout, BitmapAdmissionUsesCheckedBytesAndExclusiveBudget) {
+  const auto saved = g_enable_result_reduction_pipeline;
+  ScopeGuard restore = [&] { g_enable_result_reduction_pipeline = saved; };
+  QueryMemoryDescriptor empty(QueryDescriptionType::NonGroupedAggregate, 0, 0, false, {});
+  auto wire = QueryMemoryDescriptor::toThrift(empty);
+  const CountDistinctDescriptor bitmap{
+      CountDistinctImplType::Bitmap, 0, 1, 64, false, ExecutorDeviceType::CPU, 1};
+  auto sent = ThriftSerializers::count_distinct_descriptor_to_thrift(bitmap);
+  wire.count_distinct_descriptors = {sent, sent};
+  QueryMemoryDescriptor desc(wire);
+  const auto expect_oom = [&](const std::optional<size_t> budget,
+                              const size_t requested_bytes) {
+    try {
+      QueryMemoryInitializer::checkedCountDistinctBitmapBytes(desc, budget);
+      ADD_FAILURE() << "Expected bitmap admission to reject the metadata";
+    } catch (const OutOfHostMemory& error) {
+      EXPECT_EQ("Not enough CPU memory available to allocate " +
+                    std::to_string(requested_bytes),
+                error.what());
+    }
+  };
+  for (const bool pipeline : {false, true}) {
+    g_enable_result_reduction_pipeline = pipeline;
+    desc.setEntryCount(3);
+    EXPECT_EQ(48u, QueryMemoryInitializer::checkedCountDistinctBitmapBytes(desc, 49));
+    expect_oom(48, 48);
+    desc.setEntryCount(0);
+    EXPECT_EQ(0u, QueryMemoryInitializer::checkedCountDistinctBitmapBytes(desc, 1));
+    constexpr size_t signed_ceiling = std::numeric_limits<int64_t>::max();
+    const size_t overflow_diagnostic =
+        pipeline ? std::numeric_limits<size_t>::max() : signed_ceiling / 8;
+    // Two eight-byte bitmaps per entry: the product fits size_t but not int64_t.
+    desc.setEntryCount(signed_ceiling / 16 + 1);
+    if (pipeline) {
+      EXPECT_EQ(
+          signed_ceiling + 1,
+          QueryMemoryInitializer::checkedCountDistinctBitmapBytes(desc, std::nullopt));
+    } else {
+      expect_oom(std::nullopt, overflow_diagnostic);
+    }
+    desc.setEntryCount(std::numeric_limits<size_t>::max());
+    expect_oom(std::nullopt, overflow_diagnostic);
+  }
 }
 
 TEST(CountDistinctLayout, CompareBucketAndSubBitmapShape) {
