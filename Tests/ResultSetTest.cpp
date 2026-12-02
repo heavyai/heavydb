@@ -2800,9 +2800,11 @@ TEST(SharedMemoryPolicy, InitAndReductionIRUseTheSamePhysicalLayout) {
       {true, kCOUNT, type, SQLTypeInfo(kNULLT), true, false},
       {true, kSUM, type, type, true, false}};
   const auto null_value = inline_int_null_value<int64_t>();
-  for (bool keyless : {false, true}) {
-    SCOPED_TRACE(keyless);
-    auto desc = perfect_hash_one_col_desc(targets, 8, 0, 2);
+  for (size_t key_words : {0u, 1u, 2u}) {
+    SCOPED_TRACE(key_words);
+    const bool keyless = key_words == 0;
+    auto desc = key_words == 2 ? perfect_hash_two_col_desc(targets, 8)
+                               : perfect_hash_one_col_desc(targets, 8, 0, 2);
     desc.setHasKeylessHash(keyless);
     desc.setTargetIdxForKey(1);
     CgenState cgen(0, false, executor.get());
@@ -2834,9 +2836,7 @@ TEST(SharedMemoryPolicy, InitAndReductionIRUseTheSamePhysicalLayout) {
     }
     EXPECT_TRUE(physical_stride);
     std::vector<int64_t> expected{0, null_value};
-    if (!keyless) {
-      expected.insert(expected.begin(), EMPTY_KEY_64);
-    }
+    expected.insert(expected.begin(), key_words, EMPTY_KEY_64);
     EXPECT_EQ(expected, init_values);
     const auto* is_empty = module->getFunction("is_empty_entry");
     ASSERT_NE(nullptr, is_empty);
@@ -2855,6 +2855,8 @@ TEST(SharedMemoryPolicy, InitAndReductionIRUseTheSamePhysicalLayout) {
     ASSERT_NE(nullptr, reduce);
     size_t shared_calls = 0;
     size_t key_stores = 0;
+    const llvm::AtomicCmpXchgInst* claim = nullptr;
+    const llvm::StoreInst* tail = nullptr;
     for (const auto& inst : llvm::instructions(reduce)) {
       if (const auto* call = llvm::dyn_cast<llvm::CallInst>(&inst)) {
         const auto* callee = call->getCalledFunction();
@@ -2863,12 +2865,33 @@ TEST(SharedMemoryPolicy, InitAndReductionIRUseTheSamePhysicalLayout) {
           EXPECT_TRUE(callee->getName().endswith("_shared"));
           ++shared_calls;
         }
-      } else if (llvm::isa<llvm::StoreInst>(inst)) {
+      } else if (const auto* cas = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(&inst)) {
+        ASSERT_EQ(nullptr, claim);
+        claim = cas;
+        EXPECT_EQ(1u, cas->getPointerAddressSpace());
+        const auto* empty = llvm::dyn_cast<llvm::ConstantInt>(cas->getCompareOperand());
+        ASSERT_NE(nullptr, empty);
+        EXPECT_EQ(EMPTY_KEY_64, empty->getSExtValue());
+      } else if (const auto* store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+        tail = store;
         ++key_stores;
       }
     }
     EXPECT_EQ(2u, shared_calls);
-    EXPECT_EQ(keyless ? 0u : 1u, key_stores);
+    EXPECT_EQ(keyless, claim == nullptr);
+    EXPECT_EQ(key_words > 1 ? key_words - 1 : 0, key_stores);
+    if (tail) {
+      ASSERT_NE(nullptr, claim);
+      const auto* branch =
+          llvm::dyn_cast<llvm::BranchInst>(claim->getParent()->getTerminator());
+      ASSERT_TRUE(branch && branch->isConditional());
+      const auto* won = llvm::dyn_cast<llvm::ExtractValueInst>(branch->getCondition());
+      ASSERT_NE(nullptr, won);
+      EXPECT_EQ(claim, won->getAggregateOperand());
+      EXPECT_EQ(1u, won->getIndices().front());
+      EXPECT_EQ(tail->getParent(), branch->getSuccessor(0));
+      EXPECT_NE(tail->getParent(), branch->getSuccessor(1));
+    }
   }
 }
 

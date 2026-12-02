@@ -1338,6 +1338,10 @@ ReductionCode GpuReductionHelperJIT::codegen() const {
   const auto hash_type = query_mem_desc_.getQueryDescriptionType();
   auto reduction_code = setup_functions_ir(hash_type);
   CHECK(hash_type == QueryDescriptionType::GroupByPerfectHash);
+  if (!query_mem_desc_.hasKeylessHash()) {
+    CHECK_EQ(query_mem_desc_.getEffectiveKeyWidth(), sizeof(int64_t));
+    reduction_code.shared_group_key_count = query_mem_desc_.getGroupbyColCount();
+  }
   isEmpty(reduction_code);
   reduceOneEntryNoCollisions(reduction_code);
   reduceOneEntryNoCollisionsIdx(reduction_code);
