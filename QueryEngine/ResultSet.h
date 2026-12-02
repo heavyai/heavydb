@@ -361,6 +361,8 @@ class ResultSet {
   }
 
   const ResultSetStorage* getStorage() const;
+  size_t getStorageBufferSizeBytes() const { return storage_buffer_size_bytes_; }
+  int8_t* replaceDeferredBufferForCopyBack(size_t required_bytes);
 
   size_t colCount() const;
 

@@ -27,6 +27,7 @@
 extern size_t g_max_memory_allocation_size;
 extern size_t g_min_memory_allocation_size;
 extern double g_bump_allocator_step_reduction;
+extern bool g_enable_result_reduction_pipeline;
 
 void copy_to_nvidia_gpu(Data_Namespace::DataMgr* data_mgr,
                         CUstream cuda_stream,
@@ -209,6 +210,7 @@ std::optional<size_t> reduce_and_compact_baseline_group_by_buffers_from_gpu(
     DeviceAllocator& device_allocator,
     const std::vector<int64_t*>& group_by_buffers,
     const size_t groups_buffer_size,
+    const size_t host_buffer_capacity,
     const int8_t* group_by_dev_buffers_mem,
     const QueryMemoryDescriptor& query_mem_desc,
     const unsigned block_size_x,
@@ -222,7 +224,8 @@ std::optional<size_t> reduce_and_compact_baseline_group_by_buffers_from_gpu(
     int8_t** compacted_device_buffer,
     const bool skip_host_copy_for_compacted) {
 #ifdef HAVE_CUDA
-  if (!target_infos || !init_vals || block_buffer_count <= 1) {
+  if (!g_enable_result_reduction_pipeline || !target_infos || !init_vals ||
+      block_buffer_count <= 1) {
     return std::nullopt;
   }
   const auto slots =
@@ -334,6 +337,10 @@ std::optional<size_t> reduce_and_compact_baseline_group_by_buffers_from_gpu(
   }
   const auto compacted_bytes = checked_size_multiply(
       compacted_row_count, row_size, "Compacted baseline buffer size overflow");
+  // The union of several blocks need not fit in the first host allocation.
+  if (!skip_host_copy_for_compacted && compacted_bytes > host_buffer_capacity) {
+    return std::nullopt;
+  }
   auto* compacted_dev_buffer = device_allocator.alloc(compacted_bytes);
   if (compacted_device_buffer) {
     *compacted_device_buffer = compacted_dev_buffer;
@@ -557,6 +564,7 @@ namespace {
 std::optional<size_t> compact_and_copy_baseline_group_by_buffer_from_gpu(
     DeviceAllocator& device_allocator,
     const std::vector<int64_t*>& group_by_buffers,
+    const size_t host_buffer_capacity,
     const int8_t* group_by_dev_buffers_mem,
     const QueryMemoryDescriptor& query_mem_desc,
     const int device_id,
@@ -569,7 +577,8 @@ std::optional<size_t> compact_and_copy_baseline_group_by_buffer_from_gpu(
     const std::vector<int64_t>* preserved_keys,
     bool* entry_filter_applied) {
 #ifdef HAVE_CUDA
-  if (query_mem_desc.getQueryDescriptionType() !=
+  if (!g_enable_result_reduction_pipeline ||
+      query_mem_desc.getQueryDescriptionType() !=
           QueryDescriptionType::GroupByBaselineHash ||
       query_mem_desc.didOutputColumnar() || query_mem_desc.hasKeylessHash() ||
       query_mem_desc.hasVarlenOutput() ||
@@ -691,6 +700,9 @@ std::optional<size_t> compact_and_copy_baseline_group_by_buffer_from_gpu(
 
   const auto compacted_bytes = checked_size_multiply(
       compacted_row_count, row_size, "Compacted group-by buffer size overflow");
+  if (!skip_host_copy_for_compacted && compacted_bytes > host_buffer_capacity) {
+    return std::nullopt;
+  }
   auto* compacted_dev_buffer = device_allocator.alloc(compacted_bytes);
   if (compacted_device_buffer) {
     *compacted_device_buffer = compacted_dev_buffer;
@@ -783,6 +795,7 @@ std::optional<size_t> copy_group_by_buffers_from_gpu(
     DeviceAllocator& device_allocator,
     const std::vector<int64_t*>& group_by_buffers,
     const size_t groups_buffer_size,
+    const size_t host_buffer_capacity,
     const int8_t* group_by_dev_buffers_mem,
     const QueryMemoryDescriptor& query_mem_desc,
     const unsigned block_size_x,
@@ -799,7 +812,8 @@ std::optional<size_t> copy_group_by_buffers_from_gpu(
     bool* host_copy_performed,
     const ResultSetEntryFilter* entry_filter,
     const std::vector<int64_t>* preserved_keys,
-    bool* entry_filter_applied) {
+    bool* entry_filter_applied,
+    const std::function<size_t(size_t)>& grow_sparse_host_buffers) {
   if (host_copy_performed) {
     *host_copy_performed = false;
   }
@@ -813,6 +827,12 @@ std::optional<size_t> copy_group_by_buffers_from_gpu(
     return std::nullopt;
   }
   const size_t first_group_buffer_idx = has_varlen_output ? 1 : 0;
+  const auto ensure_sparse_capacity = [&](const size_t required) {
+    if (required > host_buffer_capacity &&
+        (!grow_sparse_host_buffers || grow_sparse_host_buffers(required) < required)) {
+      throw std::length_error("Group-by copy exceeds host allocation");
+    }
+  };
 
   const unsigned block_buffer_count{query_mem_desc.blocksShareMemory() ? 1 : grid_size_x};
   if (block_buffer_count == 1 && !prepend_index_buffer) {
@@ -821,6 +841,7 @@ std::optional<size_t> copy_group_by_buffers_from_gpu(
     if (auto compacted_row_count = compact_and_copy_baseline_group_by_buffer_from_gpu(
             device_allocator,
             group_by_buffers,
+            host_buffer_capacity,
             group_by_dev_buffers_mem,
             query_mem_desc,
             device_id,
@@ -843,6 +864,7 @@ std::optional<size_t> copy_group_by_buffers_from_gpu(
                                                        query_mem_desc.getEntryCount()))) {
       return std::nullopt;
     }
+    ensure_sparse_capacity(groups_buffer_size);
     device_allocator.copyFromDevice(group_by_buffers[first_group_buffer_idx],
                                     group_by_dev_buffers_mem,
                                     groups_buffer_size,
@@ -857,6 +879,7 @@ std::optional<size_t> copy_group_by_buffers_from_gpu(
             device_allocator,
             group_by_buffers,
             groups_buffer_size,
+            host_buffer_capacity,
             group_by_dev_buffers_mem,
             query_mem_desc,
             block_size_x,
@@ -877,6 +900,9 @@ std::optional<size_t> copy_group_by_buffers_from_gpu(
                                                    sizeof(int64_t),
                                                    "Group-by index buffer size overflow")
                            : 0;
+  const auto bytes_per_host_buffer = checked_size_add(
+      groups_buffer_size, index_buffer_sz, "Host group-by buffer size overflow");
+  ensure_sparse_capacity(bytes_per_host_buffer);
   std::vector<int8_t> buff_from_gpu(checked_size_add(
       coalesced_size(query_mem_desc, groups_buffer_size, block_buffer_count),
       index_buffer_sz,
@@ -892,11 +918,7 @@ std::optional<size_t> copy_group_by_buffers_from_gpu(
   for (size_t i = 0; i < block_buffer_count; ++i) {
     const size_t buffer_idx = (i * block_size_x) + first_group_buffer_idx;
     CHECK_LT(buffer_idx, group_by_buffers.size());
-    memcpy(
-        group_by_buffers[buffer_idx],
-        buff_from_gpu_ptr,
-        checked_size_add(
-            groups_buffer_size, index_buffer_sz, "Host group-by buffer size overflow"));
+    memcpy(group_by_buffers[buffer_idx], buff_from_gpu_ptr, bytes_per_host_buffer);
     buff_from_gpu_ptr += groups_buffer_size;
   }
   return std::nullopt;

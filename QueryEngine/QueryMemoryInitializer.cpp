@@ -2243,10 +2243,30 @@ void QueryMemoryInitializer::copyGroupByBuffersFromGpu(
   int8_t* compacted_device_buffer{nullptr};
   bool host_copy_performed{false};
   bool entry_filter_applied{false};
+  const size_t host_capacity =
+      result_sets_.empty() ? 0 : result_sets_.front()->getStorageBufferSizeBytes();
+  // A retained device result needs no host rows. Only replace its placeholders
+  // if the reducer declines and the ordinary sparse images must be copied.
+  const auto grow_sparse_host_buffers = [&](const size_t required_bytes) {
+    if (!defer_gpu_baseline_hash_host_storage_) {
+      return host_capacity;
+    }
+    CHECK(!query_mem_desc.hasVarlenOutput());
+    CHECK_EQ(result_sets_.size(), group_by_buffers_.size());
+    for (size_t i = 0; i < result_sets_.size(); ++i) {
+      if (result_sets_[i]) {
+        group_by_buffers_[i] = reinterpret_cast<int64_t*>(
+            result_sets_[i]->replaceDeferredBufferForCopyBack(required_bytes));
+      }
+    }
+    defer_gpu_baseline_hash_host_storage_ = false;
+    return result_sets_.front()->getStorageBufferSizeBytes();
+  };
   const auto compacted_row_count =
       copy_group_by_buffers_from_gpu(device_allocator,
                                      group_by_buffers_,
                                      total_buff_size,
+                                     host_capacity,
                                      gpu_group_by_buffers.data,
                                      query_mem_desc,
                                      block_size_x,
@@ -2263,7 +2283,8 @@ void QueryMemoryInitializer::copyGroupByBuffersFromGpu(
                                      &host_copy_performed,
                                      entry_filter,
                                      preserved_keys,
-                                     &entry_filter_applied);
+                                     &entry_filter_applied,
+                                     grow_sparse_host_buffers);
   if (entry_filter_applied) {
     CHECK(!result_sets_.empty());
     result_sets_.front()->markSparseBaselineEntryFilterAppliedBeforeCopy();
