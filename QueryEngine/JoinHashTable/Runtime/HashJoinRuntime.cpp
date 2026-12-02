@@ -461,7 +461,7 @@ DEVICE int SUFFIX(fill_ranked_bitmap_payload)(uint32_t* payload,
     if (rank < 0) {
       continue;
     }
-    if (rank >= payload_count || item.index > static_cast<size_t>(UINT32_MAX)) {
+    if (rank >= payload_count || item.index >= static_cast<size_t>(UINT32_MAX)) {
       return -1;
     }
     const auto row_slot = static_cast<uint32_t>(item.index);
@@ -503,7 +503,7 @@ DEVICE int SUFFIX(fill_ranked_bitmap_payload_unique)(uint32_t* payload,
     if (rank < 0) {
       continue;
     }
-    if (rank >= payload_count || item.index > static_cast<size_t>(UINT32_MAX)) {
+    if (rank >= payload_count || item.index >= static_cast<size_t>(UINT32_MAX)) {
       return -1;
     }
     payload[rank] = static_cast<uint32_t>(item.index);
@@ -556,7 +556,7 @@ DEVICE int SUFFIX(fill_ranked_bitmap_payload_segmented)(
     if (rank < 0) {
       continue;
     }
-    if (rank >= payload_count || item.index > static_cast<size_t>(UINT32_MAX)) {
+    if (rank >= payload_count || item.index >= static_cast<size_t>(UINT32_MAX)) {
       return -1;
     }
     const auto chunk_idx = rank / payload_chunk_word_count;
@@ -603,7 +603,7 @@ DEVICE int SUFFIX(fill_ranked_bitmap_payload_unique_segmented)(
     if (rank < 0) {
       continue;
     }
-    if (rank >= payload_count || item.index > static_cast<size_t>(UINT32_MAX)) {
+    if (rank >= payload_count || item.index >= static_cast<size_t>(UINT32_MAX)) {
       return -1;
     }
     const auto chunk_idx = rank / payload_chunk_word_count;
@@ -679,7 +679,7 @@ DEVICE int SUFFIX(fill_ranked_bitmap_payload_one_to_many)(
     if (rank < 0) {
       continue;
     }
-    if (item.index > static_cast<size_t>(UINT32_MAX)) {
+    if (item.index >= static_cast<size_t>(UINT32_MAX)) {
       return -1;
     }
     const uint32_t local_offset = mapd_add_u32(counts + rank, uint32_t(1));
@@ -726,7 +726,7 @@ DEVICE int SUFFIX(fill_ranked_bitmap_payload_one_to_many_segmented)(
     if (rank < 0) {
       continue;
     }
-    if (item.index > static_cast<size_t>(UINT32_MAX)) {
+    if (item.index >= static_cast<size_t>(UINT32_MAX)) {
       return -1;
     }
     const uint32_t local_offset = mapd_add_u32(counts + rank, uint32_t(1));
