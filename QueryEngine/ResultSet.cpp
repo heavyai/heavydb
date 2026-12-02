@@ -5657,8 +5657,7 @@ std::vector<size_t> ResultSet::getSlotIndicesForTargetIndices() const {
   std::vector<size_t> slot_indices(targets_.size(), 0);
   const auto [single_slot_targets, _] = getSingleSlotTargetBitmap();
   size_t slot_index = 0;
-  const bool separate_varlen_storage =
-      query_mem_desc_.hasVarlenOutput() || separate_varlen_storage_valid_;
+  const bool separate_varlen_storage = separate_varlen_storage_valid_;
   for (size_t target_idx = 0; target_idx < targets_.size(); target_idx++) {
     slot_indices[target_idx] =
         single_slot_targets[target_idx]
