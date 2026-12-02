@@ -8116,6 +8116,59 @@ TEST_F(Select, DropSecondaryDB) {
   run_ddl_statement("DROP DATABASE SECONDARY_DB;");
 }
 
+TEST_F(Select, OrderByFloatBeyondSlot127) {
+  SKIP_WITH_TEMP_TABLES();
+  const std::string drop{"DROP TABLE IF EXISTS wide_float_sort;"};
+  run_ddl_statement(drop);
+  ScopeGuard cleanup = [&] { run_ddl_statement(drop); };
+  std::string columns, values;
+  for (size_t i = 0; i < 128; ++i) {
+    columns += "c" + std::to_string(i) + " INT,";
+    if (i) {
+      values += "0,";
+    }
+  }
+  run_ddl_statement("CREATE TABLE wide_float_sort (" + columns + "f FLOAT);");
+  run_multiple_agg("INSERT INTO wide_float_sort VALUES (1," + values + "1.25),(2," +
+                       values + "-2.5),(3," + values + "-0.5);",
+                   ExecutorDeviceType::CPU);
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    const auto rows = run_multiple_agg("SELECT * FROM wide_float_sort ORDER BY f;", dt);
+    for (const auto id : {2, 3, 1}) {
+      const auto row = rows->getNextRow(true, true);
+      ASSERT_EQ(size_t(129), row.size());
+      EXPECT_EQ(id, v<int64_t>(row.front()));
+      EXPECT_EQ(id == 1 ? 1.25f : (id == 2 ? -2.5f : -0.5f), v<float>(row.back()));
+    }
+    EXPECT_TRUE(rows->getNextRow(true, true).empty());
+  }
+}
+
+TEST_F(Select, SampleFloatSortUsesPhysicalWidth) {
+  SKIP_WITH_TEMP_TABLES();
+  const std::string drop{"DROP TABLE IF EXISTS sample_float_sort;"};
+  run_ddl_statement(drop);
+  ScopeGuard cleanup = [&] { run_ddl_statement(drop); };
+  run_ddl_statement("CREATE TABLE sample_float_sort (k INT, f FLOAT);");
+  run_multiple_agg(
+      "INSERT INTO sample_float_sort VALUES "
+      "(1,-2.5),(2,1.25),(3,-0.5),(4,NULL);",
+      ExecutorDeviceType::CPU);
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    const auto rows = run_multiple_agg(
+        "SELECT k, SAMPLE(f) v FROM sample_float_sort GROUP BY k ORDER BY v NULLS LAST;",
+        dt);
+    for (const auto key : {1, 3, 2, 4}) {
+      const auto row = rows->getNextRow(true, true);
+      ASSERT_EQ(size_t(2), row.size());
+      EXPECT_EQ(key, v<int64_t>(row.front()));
+    }
+    EXPECT_TRUE(rows->getNextRow(true, true).empty());
+  }
+}
+
 TEST_F(Select, CastDecimalToDecimal) {
   run_ddl_statement("DROP TABLE IF EXISTS decimal_to_decimal_test;");
   run_ddl_statement("create table decimal_to_decimal_test (id INT, val DECIMAL(10,5));");

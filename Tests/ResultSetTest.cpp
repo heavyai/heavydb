@@ -282,6 +282,15 @@ TEST(Construct, Allocate) {
   result_set.allocateStorage();
 }
 
+TEST(ColSlotContext, SingleSlotIndexBeyondInt8) {
+  QueryMemoryDescriptor descriptor;
+  descriptor.addColSlotInfo({{8, 8}, {8, 8}});
+  for (size_t i = 1; i <= 128; ++i) {
+    descriptor.addColSlotInfo({{4, 8}});
+    EXPECT_EQ(i + 1, descriptor.getSlotIndexForSingleSlotCol(i));
+  }
+}
+
 TEST(ColSlotContext, EqualityRequiresMatchingVectorShapes) {
   ColSlotContext empty;
   ColSlotContext one_slot;
