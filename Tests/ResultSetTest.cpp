@@ -28,6 +28,7 @@
 #include "QueryEngine/ResultSet.h"
 #include "QueryEngine/ResultSetReductionJIT.h"
 #include "QueryEngine/RuntimeFunctions.h"
+#include "QueryEngine/ThriftSerializers.h"
 #include "QueryRunner/QueryRunner.h"
 #include "Shared/checked_alloc.h"
 #include "Shared/scope.h"
@@ -37,6 +38,8 @@
 #include "Tests/TestHelpers.h"
 
 #include <gtest/gtest.h>
+#include <thrift/protocol/TBinaryProtocol.h>
+#include <thrift/transport/TBufferTransports.h>
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -411,6 +414,78 @@ TEST(ColSlotContext, EqualityRequiresMatchingVectorShapes) {
 
   EXPECT_NE(empty, one_slot);
   EXPECT_NE(one_slot, empty);
+}
+
+TEST(CountDistinctLayout, WirePreservesBucketAndDefaultsAbsentField) {
+  const auto round_trip = [](const TCountDistinctDescriptor& sent) {
+    auto buffer = std::make_shared<apache::thrift::transport::TMemoryBuffer>();
+    apache::thrift::protocol::TBinaryProtocol protocol(buffer);
+    sent.write(&protocol);
+    TCountDistinctDescriptor received;
+    received.read(&protocol);
+    return received;
+  };
+  CountDistinctDescriptor bitmap{
+      CountDistinctImplType::Bitmap, -12, 7, 64, false, ExecutorDeviceType::GPU, 64};
+  for (int64_t bucket : {7, 0}) {
+    bitmap.bucket_size = bucket;
+    const auto received =
+        round_trip(ThriftSerializers::count_distinct_descriptor_to_thrift(bitmap));
+    ASSERT_TRUE(received.__isset.bucket_size);
+    EXPECT_EQ(bitmap, ThriftSerializers::count_distinct_descriptor_from_thrift(received));
+  }
+  bitmap.bucket_size = 7;
+  auto legacy = ThriftSerializers::count_distinct_descriptor_to_thrift(bitmap);
+  legacy.__isset.bucket_size = false;  // Old writers only sent fields 1 through 6.
+  const auto received = round_trip(legacy);
+  ASSERT_FALSE(received.__isset.bucket_size);
+  bitmap.bucket_size = 0;
+  EXPECT_EQ(bitmap, ThriftSerializers::count_distinct_descriptor_from_thrift(received));
+}
+
+TEST(CountDistinctLayout, CompareBucketAndSubBitmapShape) {
+  const auto query_descriptor = [](const CountDistinctDescriptor& bitmap) {
+    QueryMemoryDescriptor desc(
+        QueryDescriptionType::NonGroupedAggregate, 0, 0, false, {});
+    auto wire = QueryMemoryDescriptor::toThrift(desc);
+    wire.count_distinct_descriptors = {
+        ThriftSerializers::count_distinct_descriptor_to_thrift(bitmap)};
+    return QueryMemoryDescriptor(wire);
+  };
+  const CountDistinctDescriptor cpu{
+      CountDistinctImplType::Bitmap, 0, 1, 64, false, ExecutorDeviceType::CPU, 1};
+  auto gpu = cpu;
+  gpu.device_type = ExecutorDeviceType::GPU;
+  EXPECT_NE(cpu, gpu);
+  EXPECT_EQ(query_descriptor(cpu), query_descriptor(gpu));
+  auto changed = gpu;
+  changed.bucket_size = 2;
+  EXPECT_FALSE(query_descriptor(gpu) == query_descriptor(changed));
+  changed = gpu;
+  changed.sub_bitmap_count = 64;
+  EXPECT_FALSE(query_descriptor(gpu) == query_descriptor(changed));
+  EXPECT_FALSE(query_descriptor(cpu) == query_descriptor(changed));
+  EXPECT_EQ(size_t{8}, gpu.bitmapPaddedSizeBytes());
+  EXPECT_EQ(size_t{512}, changed.bitmapPaddedSizeBytes());
+}
+
+TEST(ColumnarProjectionLayout, AlternateCountSizesAReshapedDescriptor) {
+  QueryMemoryDescriptor original(QueryDescriptionType::Projection, 0, 0, false, {8});
+  original.addColSlotInfo({{4, 4}});
+  original.addColSlotInfo({{8, 8}});
+  original.setEntryCount(64);
+  original.setOutputColumnar(true);
+  auto fragment = original;
+  fragment.setEntryCount(3);
+  // Three row ids, three INTs padded to 16 bytes, then three BIGINTs.
+  EXPECT_EQ(size_t{24}, fragment.getPrependedGroupBufferSizeInBytes());
+  EXPECT_EQ(size_t{40}, fragment.getColOffInBytes(1));
+  for (const auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    EXPECT_EQ(size_t{64}, fragment.getBufferSizeBytes(dt));
+    EXPECT_EQ(fragment.getBufferSizeBytes(dt), original.getBufferSizeBytes(dt, 3));
+    EXPECT_EQ(size_t{1280}, original.getBufferSizeBytes(dt));
+  }
+  EXPECT_EQ(size_t{768}, original.getColOffInBytes(1));
 }
 
 TEST(ColumnarResults, RejectsMergedColumnSizeOverflow) {
