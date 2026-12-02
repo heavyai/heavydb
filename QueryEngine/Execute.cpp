@@ -145,6 +145,7 @@ bool g_enable_gpu_selected_dense_aggregate_payload_fetch{false};
 bool g_enable_runtime_query_interrupt{true};
 bool g_enable_non_kernel_time_query_interrupt{true};
 bool g_use_estimator_result_cache{true};
+bool g_enable_filtered_count_cache{false};
 unsigned g_pending_query_interrupt_freq{1000};
 double g_running_query_interrupt_freq{0.1};
 size_t g_gpu_smem_threshold{
@@ -10421,60 +10422,66 @@ Executor::CachedCardinality Executor::getCachedCardinality(
 
 void Executor::addToFilteredCountCache(const CardinalityCacheKey& cache_key,
                                        const FilteredCountCacheValue& cache_value) {
-  if (g_use_estimator_result_cache && cache_key.isCacheable()) {
+  if (g_enable_filtered_count_cache && cache_key.isCacheable()) {
     heavyai::unique_lock<heavyai::shared_mutex> lock(recycler_mutex_);
     const auto [itr, inserted] = filtered_count_cache_.emplace(cache_key, cache_value);
-    if (!inserted) {
-      CHECK(itr->second == cache_value)
-          << "Filtered count cache contains unexpected pair (" << itr->first.hash() << ','
-          << itr->second.count << ')';
+    if (!inserted && itr->second) {
+      if (itr->second->count != cache_value.count) {
+        // A disputed total cannot size another projection. Count fresh until
+        // invalidation.
+        itr->second.reset();
+      } else if (itr->second->per_device_cardinality !=
+                 cache_value.per_device_cardinality) {
+        // Concurrent counts can cover the same rows with different device groupings.
+        itr->second->per_device_cardinality.clear();
+      }
     }
   }
 }
 
 Executor::CachedFilteredCount Executor::getCachedFilteredCount(
     const CardinalityCacheKey& cache_key) {
-  if (g_use_estimator_result_cache && cache_key.isCacheable()) {
+  if (g_enable_filtered_count_cache && cache_key.isCacheable()) {
     heavyai::shared_lock<heavyai::shared_mutex> lock(recycler_mutex_);
     const auto itr = filtered_count_cache_.find(cache_key);
-    if (itr != filtered_count_cache_.end()) {
-      return {true, itr->second};
+    if (itr != filtered_count_cache_.end() && itr->second) {
+      return {true, *itr->second};
     }
   }
   return {false, {}};
 }
 
 void Executor::clearCardinalityCache() {
-  if (g_use_estimator_result_cache) {
-    heavyai::unique_lock<heavyai::shared_mutex> lock(recycler_mutex_);
-    cardinality_cache_.clear();
-    filtered_count_cache_.clear();
-  }
+  heavyai::unique_lock<heavyai::shared_mutex> lock(recycler_mutex_);
+  cardinality_cache_.clear();
+  filtered_count_cache_.clear();
 }
 
 void Executor::invalidateCardinalityCacheForTable(const shared::TableKey& table_key) {
-  if (g_use_estimator_result_cache) {
-    heavyai::unique_lock<heavyai::shared_mutex> lock(recycler_mutex_);
-    for (auto it = cardinality_cache_.begin(); it != cardinality_cache_.end();) {
+  heavyai::unique_lock<heavyai::shared_mutex> lock(recycler_mutex_);
+  const auto invalidate = [&](auto& cache) {
+    for (auto it = cache.begin(); it != cache.end();) {
       if (it->first.containsTableKey(table_key)) {
-        it = cardinality_cache_.erase(it);
+        it = cache.erase(it);
       } else {
-        it++;
+        ++it;
       }
     }
-    for (auto it = filtered_count_cache_.begin(); it != filtered_count_cache_.end();) {
-      if (it->first.containsTableKey(table_key)) {
-        it = filtered_count_cache_.erase(it);
-      } else {
-        it++;
-      }
-    }
-  }
+  };
+  invalidate(cardinality_cache_);
+  invalidate(filtered_count_cache_);
 }
 
 size_t Executor::getNumCachedCardinality() const {
   heavyai::shared_lock<heavyai::shared_mutex> lock(recycler_mutex_);
-  return cardinality_cache_.size() + filtered_count_cache_.size();
+  return cardinality_cache_.size();
+}
+
+size_t Executor::getNumCachedFilteredCounts() const {
+  heavyai::shared_lock<heavyai::shared_mutex> lock(recycler_mutex_);
+  return std::count_if(filtered_count_cache_.begin(),
+                       filtered_count_cache_.end(),
+                       [](const auto& entry) { return entry.second.has_value(); });
 }
 
 std::vector<QuerySessionStatus> Executor::getQuerySessionInfo(
@@ -10713,7 +10720,7 @@ std::shared_ptr<ExecutorResourceMgr_Namespace::ExecutorResourceMgr>
 QueryPlanDagCache Executor::query_plan_dag_cache_;
 heavyai::shared_mutex Executor::recycler_mutex_;
 std::unordered_map<CardinalityCacheKey, size_t> Executor::cardinality_cache_;
-std::unordered_map<CardinalityCacheKey, Executor::FilteredCountCacheValue>
+std::unordered_map<CardinalityCacheKey, std::optional<Executor::FilteredCountCacheValue>>
     Executor::filtered_count_cache_;
 // Executor has a single global result set recycler holder
 // which contains two recyclers related to query resultset

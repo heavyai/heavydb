@@ -6538,6 +6538,71 @@ bool RelAlgExecutor::hasDeletedRowInQuery(
 }
 
 namespace {
+// An exact count sizes a projection; an estimate can instead be retried. Admit only
+// filters whose complete input is versioned and whose literals stringify losslessly.
+std::optional<CardinalityCacheKey> filtered_count_key(
+    const RelAlgExecutionUnit& unit,
+    const RelAlgExecutionUnit& count_unit,
+    const CompilationOptions& co,
+    const Executor* executor,
+    const std::vector<size_t>& outer_fragment_indices) {
+  if (g_multi_instance || !is_projection(unit) || unit.union_all ||
+      unit.input_descs.size() != size_t(1) || !unit.join_quals.empty() ||
+      (unit.simple_quals.empty() && unit.quals.empty())) {
+    return std::nullopt;
+  }
+  const auto& input = unit.input_descs.front();
+  const auto table = input.getTableKey();
+  if (input.getSourceType() != InputSourceType::TABLE || table.table_id <= 0 ||
+      table.db_id <= 0) {
+    return std::nullopt;
+  }
+  const auto is_scan_column = [&](const Analyzer::Expr* expr) {
+    const auto col = dynamic_cast<const Analyzer::ColumnVar*>(expr);
+    return col && col->getTableKey() == table && col->get_rte_idx() == 0;
+  };
+  const auto is_repeatable_filter = [&](const auto& qual) {
+    const auto cmp = dynamic_cast<const Analyzer::BinOper*>(qual.get());
+    if (!cmp || !IS_COMPARISON(cmp->get_optype()) || cmp->get_qualifier() != kONE) {
+      return false;
+    }
+    const auto lhs = cmp->get_left_operand();
+    const auto rhs = cmp->get_right_operand();
+    return is_scan_column(lhs) && lhs->get_type_info().is_integer() &&
+           dynamic_cast<const Analyzer::Constant*>(rhs) &&
+           rhs->get_type_info().is_integer();
+  };
+  if (!std::all_of(unit.target_exprs.begin(), unit.target_exprs.end(), is_scan_column) ||
+      !std::all_of(
+          unit.simple_quals.begin(), unit.simple_quals.end(), is_repeatable_filter) ||
+      !std::all_of(unit.quals.begin(), unit.quals.end(), is_repeatable_filter)) {
+    return std::nullopt;
+  }
+  const auto cat = Catalog_Namespace::SysCatalog::instance().getCatalog(table.db_id);
+  const auto td = cat ? cat->getMetadataForTable(table.table_id, false) : nullptr;
+  // Administrative epoch resets invalidate the logical table, not a direct shard scan.
+  if (!td || td->shard >= 0 || td->isView || td->isTemporaryTable() ||
+      td->isForeignTable() || td->is_system_table) {
+    return std::nullopt;
+  }
+  std::ostringstream context;
+  context << estimator_cache_context(co, executor, outer_fragment_indices);
+  const auto shards = cat->getPhysicalTableIds(table.table_id);
+  if (shards.empty()) {
+    return std::nullopt;
+  }
+  try {
+    for (const auto shard : shards) {
+      context << "|epoch:" << table.db_id << ':' << shard << ':'
+              << cat->getDataMgr().getTableEpoch(table.db_id, shard);
+    }
+  } catch (const std::runtime_error& e) {
+    VLOG(1) << "Skip filtered count cache: cannot determine table epoch: " << e.what();
+    return std::nullopt;
+  }
+  return CardinalityCacheKey{count_unit, context.str()};
+}
+
 std::string get_table_name_from_table_key(shared::TableKey const& table_key) {
   std::string table_name{""};
   if (table_key.db_id > 0) {
@@ -6558,10 +6623,6 @@ std::optional<size_t> RelAlgExecutor::getFilteredCountAll(
     const CompilationOptions& co,
     const ExecutionOptions& eo) {
   auto const input_tables_info = get_table_infos(ra_exe_unit, executor_);
-  const bool has_ephemeral_input_distribution = std::any_of(
-      input_tables_info.begin(), input_tables_info.end(), [](const auto& table_info) {
-        return table_info.table_key.table_id < 0;
-      });
   if (is_projection(ra_exe_unit) && ra_exe_unit.input_descs.size() == size_t(1) &&
       input_tables_info.size() == size_t(1) && ra_exe_unit.simple_quals.empty() &&
       ra_exe_unit.quals.empty() && ra_exe_unit.join_quals.empty() &&
@@ -6581,22 +6642,23 @@ std::optional<size_t> RelAlgExecutor::getFilteredCountAll(
                                   false,
                                   nullptr);
   const auto count_all_exe_unit = ra_exe_unit.createCountAllExecutionUnit(count.get());
-  const CardinalityCacheKey filtered_count_cache_key{
-      count_all_exe_unit,
-      estimator_cache_context(co, executor_, eo.outer_fragment_indices),
-      &temporary_table_source_info_};
-  if (!(eo.just_validate || eo.just_explain)) {
+  std::optional<CardinalityCacheKey> filtered_count_cache_key;
+  if (g_enable_filtered_count_cache && !(eo.just_validate || eo.just_explain)) {
+    filtered_count_cache_key = filtered_count_key(
+        ra_exe_unit, count_all_exe_unit, co, executor_, eo.outer_fragment_indices);
+  }
+  if (filtered_count_cache_key) {
     const auto cached_filtered_count =
-        executor_->getCachedFilteredCount(filtered_count_cache_key);
+        executor_->getCachedFilteredCount(*filtered_count_cache_key);
     if (cached_filtered_count.first) {
-      if (has_ephemeral_input_distribution) {
-        // A temporary result can have the same logical count while its fragments are
-        // assigned differently on a later execution. Reuse the source-aware total,
-        // but never size a device allocation from a prior execution's distribution.
+      VLOG(1) << "Use cached projection pre-flight count: "
+              << cached_filtered_count.second.count;
+      ra_exe_unit.per_device_cardinality =
+          cached_filtered_count.second.per_device_cardinality;
+      if (co.device_type == ExecutorDeviceType::GPU &&
+          !fragment_dispatch::exact_per_device_projection_output_bound(
+              ra_exe_unit, input_tables_info)) {
         ra_exe_unit.per_device_cardinality.clear();
-      } else {
-        ra_exe_unit.per_device_cardinality =
-            cached_filtered_count.second.per_device_cardinality;
       }
       return std::max(cached_filtered_count.second.count, size_t(1));
     }
@@ -6637,14 +6699,11 @@ std::optional<size_t> RelAlgExecutor::getFilteredCountAll(
   CHECK_GE(*count_ptr, 0);
   auto count_upper_bound = static_cast<size_t>(*count_ptr);
   count_upper_bound = std::max(count_upper_bound, size_t(1));
-  if (!(eo.just_validate || eo.just_explain)) {
+  if (filtered_count_cache_key) {
     executor_->addToFilteredCountCache(
-        filtered_count_cache_key,
-        Executor::FilteredCountCacheValue{
-            count_upper_bound,
-            has_ephemeral_input_distribution
-                ? Executor::PerDeviceCardinality{}
-                : count_all_exe_unit.per_device_cardinality});
+        *filtered_count_cache_key,
+        Executor::FilteredCountCacheValue{count_upper_bound,
+                                          count_all_exe_unit.per_device_cardinality});
   }
   return count_upper_bound;
 }
