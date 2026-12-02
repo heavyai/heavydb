@@ -13,6 +13,7 @@
 #include <llvm/Transforms/Utils/Cloning.h>
 
 #include "Analyzer/Analyzer.h"
+#include "QueryEngine/CgenState.h"
 #include "QueryEngine/CodeGenerator.h"
 #include "QueryEngine/Descriptors/QueryCompilationDescriptor.h"
 #include "QueryEngine/Execute.h"
@@ -22,6 +23,32 @@
 #include "QueryEngine/Visitors/TransientStringLiteralsVisitor.h"
 #include "Shared/DbObjectKeys.h"
 #include "TestHelpers.h"
+
+TEST(CodeGeneratorTest, CloneSegmentedDecoderOnDemand) {
+  auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+  CgenState state(1, false, executor.get());
+  state.set_module_shallow_copy(executor->get_rt_module(), true);
+  std::unique_ptr<llvm::Module> module(state.module_);
+  auto* decoder = module->getFunction("segmented_column_ptr");
+  ASSERT_NE(nullptr, decoder);
+  ASSERT_TRUE(decoder->isDeclaration());
+  ASSERT_EQ(3U, decoder->arg_size());
+
+  auto* caller = llvm::Function::Create(decoder->getFunctionType(),
+                                        llvm::GlobalValue::InternalLinkage,
+                                        "decode_test",
+                                        module.get());
+  auto* entry = llvm::BasicBlock::Create(module->getContext(), "entry", caller);
+  state.ir_builder_.SetInsertPoint(entry);
+  std::vector<llvm::Value*> args;
+  for (auto& arg : caller->args()) {
+    args.push_back(&arg);
+  }
+  state.ir_builder_.CreateRet(state.emitCall("segmented_column_ptr", args));
+  EXPECT_FALSE(decoder->isDeclaration());
+  EXPECT_FALSE(llvm::verifyFunction(*decoder));
+  EXPECT_FALSE(llvm::verifyFunction(*caller));
+}
 
 TEST(CodeGeneratorTest, QuietGpuCompilationRetainsDiagnosticIR) {
   llvm::LLVMContext context;

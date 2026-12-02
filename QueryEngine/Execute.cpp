@@ -7285,8 +7285,7 @@ FetchResult Executor::fetchChunks(
     std::list<std::shared_ptr<Chunk_NS::Chunk>>& chunks,
     DeviceAllocator* device_allocator,
     const size_t thread_idx,
-    const bool allow_runtime_interrupt,
-    const bool materializes_for_later_step) {
+    const bool allow_runtime_interrupt) {
   auto timer = DEBUG_TIMER(__func__);
   INJECT_TIMER(fetchChunks);
   const auto& col_global_ids = ra_exe_unit.input_col_descs;

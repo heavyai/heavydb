@@ -231,10 +231,6 @@ TEST_F(Build, RankedPayloadReservesTheEmptyRowId) {
     check("unique segmented",
           fill_ranked_bitmap_payload_unique_segmented(
               &segment, 1, &bitmap, &rank, col, type, 1, 1, 1, 1, 0, 1));
-    check("one-to-many",
-          fill_ranked_bitmap_payload_one_to_many(
-              &payload, &count, &offset, &bitmap, &rank, col, type, 1, 1, 1, 1, 0, 1),
-          true);
     check("one-to-many segmented",
           fill_ranked_bitmap_payload_one_to_many_segmented(
               &segment, 1, &count, &offset, &bitmap, &rank, col, type, 1, 1, 1, 1, 0, 1),

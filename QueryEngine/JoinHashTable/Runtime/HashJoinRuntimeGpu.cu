@@ -420,65 +420,6 @@ void count_ranked_bitmap_matches_on_device(uint32_t* counts,
                              rank_block_word_count);
 }
 
-__global__ void fill_ranked_bitmap_payload_one_to_many_wrapper(
-    uint32_t* payload,
-    uint32_t* counts,
-    const uint32_t* offsets,
-    const uint32_t* bitmap,
-    const uint32_t* rank_blocks,
-    const JoinColumn join_column,
-    const JoinColumnTypeInfo type_info,
-    const int64_t min_val,
-    const int64_t max_val,
-    const int64_t rank_block_word_count,
-    const int64_t payload_count,
-    int* dev_err_buff) {
-  const int partial_err =
-      SUFFIX(fill_ranked_bitmap_payload_one_to_many)(payload,
-                                                     counts,
-                                                     offsets,
-                                                     bitmap,
-                                                     rank_blocks,
-                                                     join_column,
-                                                     type_info,
-                                                     min_val,
-                                                     max_val,
-                                                     rank_block_word_count,
-                                                     payload_count,
-                                                     -1,
-                                                     -1);
-  atomicCAS(dev_err_buff, 0, partial_err);
-}
-
-void fill_ranked_bitmap_payload_one_to_many_on_device(uint32_t* payload,
-                                                      uint32_t* counts,
-                                                      const uint32_t* offsets,
-                                                      const uint32_t* bitmap,
-                                                      const uint32_t* rank_blocks,
-                                                      const JoinColumn join_column,
-                                                      const JoinColumnTypeInfo type_info,
-                                                      const int64_t min_val,
-                                                      const int64_t max_val,
-                                                      const int64_t rank_block_word_count,
-                                                      const int64_t payload_count,
-                                                      int* dev_err_buff,
-                                                      CUstream cuda_stream) {
-  cuda_kernel_launch_wrapper(fill_ranked_bitmap_payload_one_to_many_wrapper,
-                             cuda_stream,
-                             payload,
-                             counts,
-                             offsets,
-                             bitmap,
-                             rank_blocks,
-                             join_column,
-                             type_info,
-                             min_val,
-                             max_val,
-                             rank_block_word_count,
-                             payload_count,
-                             dev_err_buff);
-}
-
 __global__ void fill_ranked_bitmap_payload_one_to_many_segmented_wrapper(
     uint64_t* payload_chunks,
     const int64_t payload_chunk_word_count,

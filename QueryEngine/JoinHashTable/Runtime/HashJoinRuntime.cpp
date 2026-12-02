@@ -646,52 +646,6 @@ DEVICE void SUFFIX(count_ranked_bitmap_matches)(uint32_t* counts,
   }
 }
 
-DEVICE int SUFFIX(fill_ranked_bitmap_payload_one_to_many)(
-    uint32_t* payload,
-    uint32_t* counts,
-    const uint32_t* offsets,
-    const uint32_t* bitmap,
-    const uint32_t* rank_blocks,
-    const JoinColumn join_column,
-    const JoinColumnTypeInfo type_info,
-    const int64_t min_val,
-    const int64_t max_val,
-    const int64_t rank_block_word_count,
-    const int64_t payload_count,
-    const int32_t cpu_thread_idx,
-    const int32_t cpu_thread_count) {
-#ifdef __CUDACC__
-  int32_t start = threadIdx.x + blockDim.x * blockIdx.x;
-  int32_t step = blockDim.x * gridDim.x;
-#else
-  int32_t start = cpu_thread_idx;
-  int32_t step = cpu_thread_count;
-#endif
-  JoinColumnTyped col{&join_column, &type_info};
-  for (auto item : col.slice(start, step)) {
-    const int64_t rank = SUFFIX(ranked_bitmap_rank)(bitmap,
-                                                    rank_blocks,
-                                                    item.element,
-                                                    min_val,
-                                                    max_val,
-                                                    type_info.null_val,
-                                                    rank_block_word_count);
-    if (rank < 0) {
-      continue;
-    }
-    if (item.index >= static_cast<size_t>(UINT32_MAX)) {
-      return -1;
-    }
-    const uint32_t local_offset = mapd_add_u32(counts + rank, uint32_t(1));
-    const uint64_t payload_idx = static_cast<uint64_t>(offsets[rank]) + local_offset;
-    if (payload_idx >= static_cast<uint64_t>(payload_count)) {
-      return -1;
-    }
-    payload[payload_idx] = static_cast<uint32_t>(item.index);
-  }
-  return 0;
-}
-
 DEVICE int SUFFIX(fill_ranked_bitmap_payload_one_to_many_segmented)(
     uint64_t* payload_chunks,
     const int64_t payload_chunk_word_count,

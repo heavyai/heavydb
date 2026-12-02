@@ -548,6 +548,24 @@ TEST(TemporaryColumnRange, UsesProducerTypeAndRequiresCompleteBounds) {
   EXPECT_EQ(ExpressionRangeType::Invalid, range(wide_type, {fp_meta}).getType());
 }
 
+TEST(ResultSet, RowwiseProjectionBufferSizeUsesFragmentCount) {
+  constexpr size_t descriptor_entries = 99;
+  QueryMemoryDescriptor desc(
+      nullptr, descriptor_entries, QueryDescriptionType::Projection);
+  desc.addColSlotInfo({std::make_tuple(int8_t(8), int8_t(8))});
+  desc.addColSlotInfo({std::make_tuple(int8_t(8), int8_t(8))});
+  ASSERT_FALSE(desc.didOutputColumnar());
+  ASSERT_EQ(16U, desc.getRowSize());
+  for (const auto device : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    EXPECT_EQ(0U, desc.getBufferSizeBytes(device, 0));
+    EXPECT_EQ(48U, desc.getBufferSizeBytes(device, 3));
+    EXPECT_EQ(112U, desc.getBufferSizeBytes(device, 7));
+    EXPECT_EQ(1584U, desc.getBufferSizeBytes(device));
+    EXPECT_THROW(desc.getBufferSizeBytes(device, std::numeric_limits<size_t>::max()),
+                 std::overflow_error);
+  }
+}
+
 TEST(Construct, Allocate) {
   std::vector<TargetInfo> target_infos;
   QueryMemoryDescriptor query_mem_desc;

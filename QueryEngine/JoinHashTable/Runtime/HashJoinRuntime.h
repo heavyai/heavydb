@@ -423,20 +423,6 @@ void count_ranked_bitmap_matches_on_device(uint32_t* counts,
                                            const int64_t rank_block_word_count,
                                            CUstream cuda_stream);
 
-int fill_ranked_bitmap_payload_one_to_many(uint32_t* payload,
-                                           uint32_t* counts,
-                                           const uint32_t* offsets,
-                                           const uint32_t* bitmap,
-                                           const uint32_t* rank_blocks,
-                                           const JoinColumn join_column,
-                                           const JoinColumnTypeInfo type_info,
-                                           const int64_t min_val,
-                                           const int64_t max_val,
-                                           const int64_t rank_block_word_count,
-                                           const int64_t payload_count,
-                                           const int32_t cpu_thread_idx,
-                                           const int32_t cpu_thread_count);
-
 int fill_ranked_bitmap_payload_one_to_many_segmented(
     uint64_t* payload_chunks,
     const int64_t payload_chunk_word_count,
@@ -452,20 +438,6 @@ int fill_ranked_bitmap_payload_one_to_many_segmented(
     const int64_t payload_count,
     const int32_t cpu_thread_idx,
     const int32_t cpu_thread_count);
-
-void fill_ranked_bitmap_payload_one_to_many_on_device(uint32_t* payload,
-                                                      uint32_t* counts,
-                                                      const uint32_t* offsets,
-                                                      const uint32_t* bitmap,
-                                                      const uint32_t* rank_blocks,
-                                                      const JoinColumn join_column,
-                                                      const JoinColumnTypeInfo type_info,
-                                                      const int64_t min_val,
-                                                      const int64_t max_val,
-                                                      const int64_t rank_block_word_count,
-                                                      const int64_t payload_count,
-                                                      int* dev_err_buff,
-                                                      CUstream cuda_stream);
 
 void fill_ranked_bitmap_payload_one_to_many_segmented_on_device(
     uint64_t* payload_chunks,
