@@ -4594,9 +4594,39 @@ TEST_F(Select, ApproxCountDistinctBigintRange) {
     check("COUNT(DISTINCT narrow_key)", narrow, ExecutorDeviceType::CPU);
     for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
       SKIP_NO_GPU();
-      check("APPROX_COUNT_DISTINCT(wide_key)", wide, dt);
-      check("APPROX_COUNT_DISTINCT(wide_key, 1)", wide, dt);
-      check("APPROX_COUNT_DISTINCT(narrow_key)", narrow, dt);
+      const auto check_bitmap = [&](const std::string& arg,
+                                    const int64_t expected,
+                                    const bool approximate,
+                                    const int64_t bits) {
+        const auto sql = "SELECT APPROX_COUNT_DISTINCT(" + arg + ") FROM " + table + ";";
+        SCOPED_TRACE(::testing::Message()
+                     << sql << " device=" << dt << " input rows=" << row_count);
+        auto rows = run_multiple_agg(sql, dt);
+        if (row_count != 0) {
+          // Empty tables may short-circuit; the one-row NULL-only phase cannot.
+          const auto& qmd = rows->getQueryMemDesc();
+          ASSERT_EQ(size_t{1}, qmd.getCountDistinctDescriptorsSize());
+          const auto& desc = qmd.getCountDistinctDescriptor(0);
+          ASSERT_EQ(CountDistinctImplType::Bitmap, desc.impl_type_);
+          ASSERT_EQ(approximate, desc.approximate);
+          ASSERT_EQ(bits, desc.bitmap_sz_bits);
+          EXPECT_EQ(dt, desc.device_type);
+          const auto register_bytes =
+              dt == ExecutorDeviceType::GPU ? sizeof(int32_t) : 1u;
+          EXPECT_EQ(approximate ? (register_bytes << bits) : size_t{1},
+                    desc.bitmapSizeBytes());
+          if (row_count == 1) {
+            EXPECT_EQ(size_t{1}, desc.sub_bitmap_count);
+          }
+        }
+        const auto row = rows->getNextRow(true, true);
+        ASSERT_EQ(size_t{1}, row.size());
+        EXPECT_EQ(expected, v<int64_t>(row[0]));
+      };
+      check_bitmap("wide_key", wide, true, g_hll_precision_bits);
+      check_bitmap("wide_key, 1", wide, true, 14);
+      const bool null_only = row_count == 1;
+      check_bitmap("narrow_key", narrow, null_only, null_only ? g_hll_precision_bits : 3);
       check("APPROX_COUNT_DISTINCT(CAST(wide_key AS FLOAT))", wide, dt);
       check("COUNT(*) - APPROX_COUNT_DISTINCT(wide_key)", row_count - wide, dt);
     }

@@ -124,8 +124,8 @@ Data_Namespace::AbstractBuffer* CudaAllocator::allocGpuAbstractBuffer(
   try {
     ab = data_mgr->alloc(Data_Namespace::GPU_LEVEL, device_id, num_bytes);
   } catch (const std::exception& e) {
-    LOG(WARNING) << "DataMgr GPU allocation failed: device=GPU:" << device_id
-                 << " bytes=" << num_bytes << " error=" << e.what();
+    VLOG(1) << "DataMgr GPU allocation failed: device=GPU:" << device_id
+            << " bytes=" << num_bytes << " error=" << e.what();
     throw;
   }
   CHECK_EQ(ab->getPinCount(), 1);
@@ -139,28 +139,6 @@ Data_Namespace::AbstractBuffer* CudaAllocator::allocGpuAbstractBuffer(
   }
 #endif
   return ab;
-}
-
-void CudaAllocator::freeGpuAbstractBuffer(Data_Namespace::DataMgr* data_mgr,
-                                          Data_Namespace::AbstractBuffer* ab) {
-  CHECK(data_mgr);
-#ifdef HAVE_CUDA
-  auto cuda_mgr = data_mgr->getCudaMgr();
-  CHECK(cuda_mgr);
-  const bool log_memory_activity = cuda_mgr->logMemoryActivity();
-  const auto allocation_size = log_memory_activity ? ab->size() : size_t(0);
-  const auto allocation_address =
-      log_memory_activity ? static_cast<void*>(ab->getMemoryPtr()) : nullptr;
-  const auto allocation_device = log_memory_activity ? ab->getDeviceId() : 0;
-#endif
-  data_mgr->free(ab);
-#ifdef HAVE_CUDA
-  if (log_memory_activity) {
-    VLOG(1) << "DataMgr freeing GPU memory: " << allocation_size
-            << " bytes (address: " << allocation_address << ", device-"
-            << allocation_device << ")";
-  }
-#endif
 }
 
 int8_t* CudaAllocator::alloc(const size_t num_bytes) {

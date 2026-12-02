@@ -167,6 +167,14 @@ inline EncodingType thrift_to_encoding(const TEncodingType::type tEncodingType) 
   }
 }
 
+inline SQLTypes thrift_geo_subtype(const TTypeInfo& ti) {
+  if (ti.precision != kGEOMETRY && ti.precision != kGEOGRAPHY) {
+    throw std::invalid_argument("Invalid serialized geospatial subtype: " +
+                                std::to_string(ti.precision));
+  }
+  return static_cast<SQLTypes>(ti.precision);
+}
+
 inline std::string thrift_to_name(const TTypeInfo& ti) {
   const auto type = thrift_to_type(ti.type);
   const auto encoding = thrift_to_encoding(ti.encoding);
@@ -184,7 +192,7 @@ inline std::string thrift_to_name(const TTypeInfo& ti) {
     internal_ti.set_precision(ti.precision);
   }
   if (IS_GEO(type)) {
-    internal_ti.set_subtype(static_cast<SQLTypes>(ti.precision));
+    internal_ti.set_subtype(thrift_geo_subtype(ti));
     internal_ti.set_input_srid(ti.scale);
     internal_ti.set_output_srid(ti.scale);
   }
@@ -210,11 +218,7 @@ inline SQLTypeInfo type_info_from_thrift(const TTypeInfo& thrift_ti,
   SQLTypeInfo type_info;
   const auto ti = thrift_to_type(thrift_ti.type);
   if (IS_GEO(ti)) {
-    const auto base_type = static_cast<SQLTypes>(thrift_ti.precision);
-    if (base_type != kGEOMETRY && base_type != kGEOGRAPHY) {
-      throw std::invalid_argument("Invalid serialized geospatial subtype: " +
-                                  std::to_string(thrift_ti.precision));
-    }
+    const auto base_type = thrift_geo_subtype(thrift_ti);
     type_info = SQLTypeInfo(
         ti,
         thrift_ti.scale,

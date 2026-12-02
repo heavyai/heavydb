@@ -463,6 +463,8 @@ GpuGroupByBuffers create_dev_group_by_buffers(
         break;
       }
     }
+    LOG(INFO) << "Projection query allocation succeeded with " << mem_size
+              << " bytes allocated (max entry count " << entry_count << ")";
   } else {
     entry_count = query_mem_desc.getEntryCount();
     CHECK_GT(entry_count, size_t(0));

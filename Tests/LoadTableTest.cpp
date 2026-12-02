@@ -13,11 +13,11 @@
 #ifdef HAVE_AWS_S3
 #include "AwsHelpers.h"
 #include "DataMgr/HeavyDbAwsSdk.h"
-#include "Shared/ThriftTypesConvert.h"
 #endif  // HAVE_AWS_S3
 #include "Geospatial/ColumnNames.h"
 #include "Geospatial/GDAL.h"
 #include "Shared/ArrowUtil.h"
+#include "Shared/ThriftTypesConvert.h"
 #include "Tests/DBHandlerTestHelpers.h"
 #include "Tests/TestHelpers.h"
 
@@ -1127,7 +1127,7 @@ class ThriftDetectServerPrivilegeTest : public DBHandlerTestFixture {
     }
     oss << "\n";
     for (const auto& tct : thrift_result.row_set.row_desc) {
-      oss << type_info_from_thrift(tct.col_type).get_type_name();
+      oss << thrift_to_name(tct.col_type);
     }
     oss << "\n";
     for (const auto& row : thrift_result.row_set.rows) {
@@ -1139,17 +1139,9 @@ class ThriftDetectServerPrivilegeTest : public DBHandlerTestFixture {
     oss << "\nCREATE TABLE your_table_name(";
     for (size_t i = 0; i < thrift_result.row_set.row_desc.size(); ++i) {
       const auto tct = thrift_result.row_set.row_desc[i];
-      oss << (i ? ", " : "") << tct.col_name << " "
-          << type_info_from_thrift(tct.col_type).get_type_name();
-      if (type_info_from_thrift(tct.col_type).is_string()) {
+      oss << (i ? ", " : "") << tct.col_name << " " << thrift_to_name(tct.col_type);
+      if (!tct.col_type.is_array && tct.col_type.type == TDatumType::STR) {
         oss << " ENCODING DICT";
-      }
-      if (type_info_from_thrift(tct.col_type).is_array()) {
-        oss << "[";
-        if (type_info_from_thrift(tct.col_type).get_size() > 0) {
-          oss << type_info_from_thrift(tct.col_type).get_size();
-        }
-        oss << "]";
       }
     }
     oss << ");\n";
@@ -1562,6 +1554,9 @@ class ThriftDetectGeoFileTest : public DBHandlerTestFixture {
     ASSERT_EQ(row_set.row_desc[0].col_type.type, TDatumType::STR);
     ASSERT_EQ(row_set.row_desc[0].col_type.encoding, TEncodingType::type::DICT);
     ASSERT_EQ(row_set.row_desc[0].col_type.comp_param, 0);
+    // Detection proposes an encoding before the table or dictionary exists.
+    EXPECT_FALSE(row_set.row_desc[0].col_type.__isset.dict_key);
+    EXPECT_EQ("TEXT", thrift_to_name(row_set.row_desc[0].col_type));
 
     ASSERT_EQ(row_set.row_desc[1].col_name, "test_mls");
     ASSERT_EQ(row_set.row_desc[1].col_type.type, TDatumType::STR);
@@ -1572,6 +1567,8 @@ class ThriftDetectGeoFileTest : public DBHandlerTestFixture {
     ASSERT_EQ(row_set.row_desc[2].col_type.type, TDatumType::MULTILINESTRING);
     ASSERT_EQ(row_set.row_desc[2].col_type.encoding, TEncodingType::type::GEOINT);
     ASSERT_EQ(row_set.row_desc[2].col_type.comp_param, 32);
+    EXPECT_EQ("GEOMETRY(MULTILINESTRING, 4326)",
+              thrift_to_name(row_set.row_desc[2].col_type));
   }
 };
 
