@@ -40,6 +40,9 @@ struct ColRangeInfo {
   int64_t bucket;
   bool has_nulls;
   bool isEmpty() const;
+  size_t countDistinctGroupSlots(size_t num_keys,
+                                 size_t baseline_entries,
+                                 size_t shard_count) const;
   bool exceedsGroupByWatchdogLimit(size_t num_keys,
                                    size_t baseline_entries,
                                    size_t baseline_limit,
@@ -174,7 +177,8 @@ class GroupByAndAggregate {
                             const Analyzer::Expr* target_expr,
                             std::vector<llvm::Value*>& agg_args,
                             const QueryMemoryDescriptor&,
-                            const ExecutorDeviceType);
+                            const ExecutorDeviceType,
+                            const bool skip_input_null);
 
   void codegenApproxQuantile(const size_t target_idx,
                              const Analyzer::Expr* target_expr,

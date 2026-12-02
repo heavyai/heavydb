@@ -4,6 +4,7 @@
  */
 
 #include "QueryEngine/GpuOomRetryPolicy.h"
+#include "QueryEngine/GroupByAndAggregate.h"
 #include "QueryEngine/JoinHashTable/HashJoinFallback.h"
 #include "QueryEngine/RelAlgExecutor.h"
 #include "TestHelpers.h"
@@ -4367,6 +4368,196 @@ TEST(CountDistinctRange, InclusiveBitmapBits) {
   EXPECT_EQ(0, count_distinct_bitmap_bits(0, hi));
   EXPECT_EQ(0, count_distinct_bitmap_bits(-6000000000000000000LL, 6000000000000000000LL));
   EXPECT_EQ(int64_t{1} << 62, count_distinct_bitmap_bits(lo, hi, 4));
+}
+
+TEST(CountDistinctRange, GroupBitmapBudgetUsesLayoutAndDoesNotWrap) {
+  constexpr auto lo = std::numeric_limits<int64_t>::min();
+  constexpr auto hi = std::numeric_limits<int64_t>::max();
+  constexpr auto limit = std::numeric_limits<size_t>::max();
+  ColRangeInfo range{QueryDescriptionType::GroupByBaselineHash, lo, hi, 0, false};
+  EXPECT_EQ(2u, range.countDistinctGroupSlots(1, 2, 0));
+  EXPECT_EQ(3u, range.countDistinctGroupSlots(1, 5, 2));
+  EXPECT_EQ(limit / 2 + 1, range.countDistinctGroupSlots(1, limit, 2));
+  EXPECT_EQ(1u, range.countDistinctGroupSlots(0, 2, 0));
+  range.hash_type_ = QueryDescriptionType::GroupByPerfectHash;
+  EXPECT_EQ(limit, range.countDistinctGroupSlots(1, 2, 0));
+  range.bucket = 4;
+  range.has_nulls = true;
+  EXPECT_EQ((size_t{1} << 62) + 1, range.countDistinctGroupSlots(1, 2, 0));
+  range.min = range.max = 8;
+  EXPECT_EQ(2u, range.countDistinctGroupSlots(1, 2, 0));
+  EXPECT_EQ(8u, range.countDistinctGroupSlots(2, 2, 0));
+  range.min = 0;
+  range.max = -1;
+  EXPECT_EQ(1u, range.countDistinctGroupSlots(1, 2, 0));
+  // Nine bits need two host bytes, or eight aligned bytes per GPU sub-bitmap.
+  EXPECT_FALSE(count_distinct_bitmap_budget_reached(9, 1, false, 2, 5));
+  EXPECT_TRUE(count_distinct_bitmap_budget_reached(9, 1, false, 2, 4));
+  EXPECT_FALSE(count_distinct_bitmap_budget_reached(9, 3, true, 2, 49));
+  EXPECT_TRUE(count_distinct_bitmap_budget_reached(9, 3, true, 2, 48));
+  EXPECT_TRUE(count_distinct_bitmap_budget_reached(9, 3, true, limit, limit));
+  EXPECT_TRUE(count_distinct_bitmap_budget_reached(limit, 64, true, 1, limit));
+  EXPECT_FALSE(count_distinct_bitmap_budget_reached(limit, 64, true, 0, 1));
+  EXPECT_EQ(limit, count_distinct_saturating_product(limit / 2 + 1, 2));
+  EXPECT_EQ(0u, count_distinct_saturating_product(limit, 0));
+}
+
+TEST_F(Select, NarrowDistinctNullsAndProjectedLikelihood) {
+  SKIP_WITH_TEMP_TABLES();
+  ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline,
+                        whole = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry,
+                        cache = g_use_query_resultset_cache] {
+    g_enable_result_reduction_pipeline = pipeline;
+    g_allow_cpu_retry = whole;
+    g_allow_query_step_cpu_retry = step;
+    g_use_query_resultset_cache = cache;
+  };
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = g_use_query_resultset_cache = false;
+  run_ddl_statement("DROP TABLE IF EXISTS narrow_distinct_inputs;");
+  run_ddl_statement(
+      "CREATE TABLE narrow_distinct_inputs "
+      "(id INT, b BOOLEAN, x TINYINT, y SMALLINT, z INT);");
+  ScopeGuard drop = [] { run_ddl_statement("DROP TABLE narrow_distinct_inputs;"); };
+  run_multiple_agg(
+      "INSERT INTO narrow_distinct_inputs VALUES "
+      "(1, TRUE, NULL, NULL, NULL),(2, FALSE, -7, -300, -70000),"
+      "(3, TRUE, -7, -300, -70000),(4, FALSE, 9, 500, 80000);",
+      ExecutorDeviceType::CPU);
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    for (const bool pipeline : {false, true}) {
+      g_enable_result_reduction_pipeline = pipeline;
+      SCOPED_TRACE(::testing::Message() << dt << " pipeline=" << pipeline);
+      const std::string counts =
+          "SELECT COUNT(DISTINCT x), COUNT(DISTINCT y), COUNT(DISTINCT z) "
+          "FROM narrow_distinct_inputs";
+      const auto explain = QR::get()->runSelectQuery(counts, dt, true, false, true);
+      const auto ir_row = explain->getRows()->getNextRow(true, true);
+      ASSERT_EQ(1u, ir_row.size());
+      std::istringstream ir(boost::get<std::string>(v<NullableString>(ir_row[0])));
+      std::string line;
+      std::multiset<int64_t> skip_values;
+      while (std::getline(ir, line)) {
+        const auto call = line.find("@agg_count_distinct_bitmap_skip_val");
+        if (call == std::string::npos || line.find("call ") == std::string::npos) {
+          continue;
+        }
+        // Both bitmap functions take the skip value immediately after their bucket.
+        const auto args = line.find('(', call);
+        std::istringstream operands(line.substr(args + 1));
+        std::string operand;
+        for (int i = 0; i < 5; ++i) {
+          ASSERT_TRUE(static_cast<bool>(std::getline(operands, operand, ','))) << line;
+        }
+        std::istringstream skip(operand);
+        std::string type;
+        int64_t value;
+        ASSERT_TRUE(static_cast<bool>(skip >> type >> value)) << line;
+        ASSERT_EQ("i64", type);
+        skip_values.insert(value);
+      }
+      const auto count_null = inline_int_null_value<int64_t>();
+      EXPECT_EQ((pipeline ? std::multiset<int64_t>{count_null, count_null, count_null}
+                          : std::multiset<int64_t>{inline_int_null_value<int8_t>(),
+                                                   inline_int_null_value<int16_t>(),
+                                                   inline_int_null_value<int32_t>()}),
+                skip_values);
+      for (const bool all_null : {false, true}) {
+        const auto rows =
+            run_multiple_agg(counts + (all_null ? " WHERE id=1;" : ";"), dt);
+        ASSERT_EQ(1u, rows->rowCount());
+        const auto row = rows->getNextRow(false, false);
+        ASSERT_EQ(3u, row.size());
+        for (auto& value : row) {
+          EXPECT_EQ(all_null ? 0 : 2, v<int64_t>(value));
+        }
+      }
+      std::vector<std::pair<int64_t, int64_t>> projected;
+      for (const std::string expr :
+           {"b", "LIKELY(b)", "CASE WHEN b THEN id ELSE -id END"}) {
+        SCOPED_TRACE(expr);
+        const auto result = run_multiple_agg(
+            "SELECT id, " + expr + " FROM narrow_distinct_inputs WHERE id > 0;", dt);
+        ASSERT_EQ(dt, result->getDeviceType());
+        const auto& targets = result->getLazyFetchInfo();
+        ASSERT_EQ(2u, targets.size());
+        const bool computed = expr != "b" && expr != "LIKELY(b)";
+        if (computed || expr == "b") {
+          EXPECT_EQ(!computed, targets[1].is_lazily_fetched);
+        }
+        projected.clear();
+        for (size_t i = 0; i < result->rowCount(); ++i) {
+          const auto row = result->getNextRow(false, false);
+          ASSERT_EQ(2u, row.size());
+          projected.emplace_back(v<int64_t>(row[0]), v<int64_t>(row[1]));
+        }
+        std::sort(projected.begin(), projected.end());
+        using Pairs = std::vector<std::pair<int64_t, int64_t>>;
+        const auto expected = computed ? Pairs{{1, 1}, {2, -2}, {3, 3}, {4, -4}}
+                                       : Pairs{{1, 1}, {2, 0}, {3, 1}, {4, 0}};
+        EXPECT_EQ(expected, projected);
+      }
+      const auto grouped = run_multiple_agg(
+          "SELECT id % 2, COUNT(*) FROM narrow_distinct_inputs GROUP BY id % 2;", dt);
+      projected.clear();
+      for (size_t i = 0; i < grouped->rowCount(); ++i) {
+        const auto row = grouped->getNextRow(false, false);
+        ASSERT_EQ(2u, row.size());
+        projected.emplace_back(v<int64_t>(row[0]), v<int64_t>(row[1]));
+      }
+      std::sort(projected.begin(), projected.end());
+      EXPECT_EQ((std::vector<std::pair<int64_t, int64_t>>{{0, 2}, {1, 2}}), projected);
+    }
+  }
+}
+
+TEST_F(Select, SparseBaselineKeysKeepSmallDistinctBitmap) {
+  SKIP_WITH_TEMP_TABLES();
+  ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline,
+                        whole = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry,
+                        cache = g_use_query_resultset_cache] {
+    g_enable_result_reduction_pipeline = pipeline;
+    g_allow_cpu_retry = whole;
+    g_allow_query_step_cpu_retry = step;
+    g_use_query_resultset_cache = cache;
+  };
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = g_use_query_resultset_cache = false;
+  run_ddl_statement("DROP TABLE IF EXISTS sparse_distinct_groups;");
+  run_ddl_statement(
+      "CREATE TABLE sparse_distinct_groups (k BIGINT NOT NULL, v SMALLINT);");
+  ScopeGuard drop = [] { run_ddl_statement("DROP TABLE sparse_distinct_groups;"); };
+  run_multiple_agg(
+      "INSERT INTO sparse_distinct_groups VALUES "
+      "(-5000000000,1),(-5000000000,1),(-5000000000,NULL),"
+      "(5000000000,1),(5000000000,1000);",
+      ExecutorDeviceType::CPU);
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    for (const bool pipeline : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << dt << " pipeline=" << pipeline);
+      g_enable_result_reduction_pipeline = pipeline;
+      const auto result = run_multiple_agg(
+          "SELECT k, COUNT(DISTINCT v) FROM sparse_distinct_groups GROUP BY k;", dt);
+      ASSERT_EQ(dt, result->getDeviceType());
+      const auto& qmd = result->getQueryMemDesc();
+      EXPECT_EQ(QueryDescriptionType::GroupByBaselineHash, qmd.getQueryDescriptionType());
+      EXPECT_EQ(CountDistinctImplType::Bitmap,
+                qmd.getCountDistinctDescriptor(1).impl_type_);
+      ASSERT_EQ(2u, result->rowCount());
+      std::vector<std::pair<int64_t, int64_t>> rows;
+      for (size_t i = 0; i < 2; ++i) {
+        const auto row = result->getNextRow(false, false);
+        ASSERT_EQ(2u, row.size());
+        rows.emplace_back(v<int64_t>(row[0]), v<int64_t>(row[1]));
+      }
+      std::sort(rows.begin(), rows.end());
+      EXPECT_EQ((std::vector<std::pair<int64_t, int64_t>>{{-5000000000LL, 1},
+                                                          {5000000000LL, 2}}),
+                rows);
+    }
+  }
 }
 
 TEST_F(Select, ApproxCountDistinctBigintRange) {
