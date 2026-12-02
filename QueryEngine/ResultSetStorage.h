@@ -92,7 +92,8 @@ class ResultSetStorage {
   ResultSetStorage(const std::vector<TargetInfo>& targets,
                    const QueryMemoryDescriptor& query_mem_desc,
                    int8_t* buff,
-                   const bool buff_is_provided);
+                   const bool buff_is_provided,
+                   const std::vector<int64_t>* target_init_vals = nullptr);
 
  public:
   void reduce(const ResultSetStorage& that,
@@ -123,6 +124,9 @@ class ResultSetStorage {
 
   void updateEntryCount(const size_t new_entry_count) {
     query_mem_desc_.setEntryCount(new_entry_count);
+    if (query_mem_desc_.didOutputColumnar() && query_mem_desc_.hasKeylessHash()) {
+      initializeKeylessMarker();
+    }
   }
 
   void reduceOneApproxQuantileSlot(int8_t* this_ptr1,
@@ -233,6 +237,14 @@ class ResultSetStorage {
   int8_t* buff_;
   const bool buff_is_provided_;
   std::vector<int64_t> target_init_vals_;
+  struct KeylessMarker {
+    size_t offset{};
+    size_t stride{};
+    size_t width{};
+    int64_t init_val{};
+  } keyless_marker_;
+  void initializeKeylessMarker();
+  bool isEmptyKeylessEntry(size_t entry_idx, const int8_t* buff) const;
   // Provisional field used until count distinct buffers are flattened into the main
   // group by buffer as a single contiguous buffer.
   std::unordered_map<int64_t, int64_t> count_distinct_sets_mapping_;

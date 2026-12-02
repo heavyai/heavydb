@@ -230,36 +230,6 @@ TargetValue make_avg_target_value(const int8_t* ptr1,
   return pair_to_double({sum, count}, target_info.sql_type, false);
 }
 
-// Given the entire buffer for the result set, buff, finds the beginning of the
-// column for slot_idx. Only makes sense for column-wise representation.
-const int8_t* advance_col_buff_to_slot(const int8_t* buff,
-                                       const QueryMemoryDescriptor& query_mem_desc,
-                                       const std::vector<TargetInfo>& targets,
-                                       const size_t slot_idx,
-                                       const bool separate_varlen_storage) {
-  auto crt_col_ptr = get_cols_ptr(buff, query_mem_desc);
-  const auto buffer_col_count = query_mem_desc.getBufferColSlotCount();
-  size_t agg_col_idx{0};
-  for (size_t target_idx = 0; target_idx < targets.size(); ++target_idx) {
-    if (agg_col_idx == slot_idx) {
-      return crt_col_ptr;
-    }
-    CHECK_LT(agg_col_idx, buffer_col_count);
-    const auto& agg_info = targets[target_idx];
-    crt_col_ptr =
-        advance_to_next_columnar_target_buff(crt_col_ptr, query_mem_desc, agg_col_idx);
-    if (agg_info.is_agg && agg_info.agg_kind == kAVG) {
-      if (agg_col_idx + 1 == slot_idx) {
-        return crt_col_ptr;
-      }
-      crt_col_ptr = advance_to_next_columnar_target_buff(
-          crt_col_ptr, query_mem_desc, agg_col_idx + 1);
-    }
-    agg_col_idx = advance_slot(agg_col_idx, agg_info, separate_varlen_storage);
-  }
-  CHECK(false);
-  return nullptr;
-}
 }  // namespace
 
 // Gets the byte offset, starting from the beginning of the row targets buffer, of
@@ -3037,6 +3007,44 @@ TargetValue ResultSet::getTargetValueFromBufferRowwise(
 }
 
 // Returns true iff the entry at position entry_idx in buff contains a valid row.
+void ResultSetStorage::initializeKeylessMarker() {
+  if (!query_mem_desc_.hasKeylessHash() || query_mem_desc_.getQueryDescriptionType() !=
+                                               QueryDescriptionType::GroupByPerfectHash) {
+    return;
+  }
+  const auto slot = query_mem_desc_.getTargetIdxForKey();
+  const auto init_idx = target_init_val_index_for_slot(query_mem_desc_, slot);
+  if (!init_idx || *init_idx >= target_init_vals_.size()) {
+    // Some descriptors have no readable result slots. Diagnose this on use.
+    keyless_marker_ = {};
+    return;
+  }
+  const auto width = keyless_marker_read_width(query_mem_desc_, targets_, slot);
+  size_t offset = 0;
+  size_t stride;
+  if (query_mem_desc_.didOutputColumnar()) {
+    for (int i = 0; i < slot; ++i) {
+      offset += query_mem_desc_.getPaddedSlotBufferSize(i);
+    }
+    stride = query_mem_desc_.getPaddedSlotWidthBytes(slot);
+  } else {
+    offset = result_set::get_byteoff_of_slot(slot, query_mem_desc_);
+    stride = get_row_bytes(query_mem_desc_);
+  }
+  keyless_marker_ = {offset,
+                     stride,
+                     width,
+                     init_value_for_read_width(target_init_vals_[*init_idx], width)};
+}
+
+bool ResultSetStorage::isEmptyKeylessEntry(const size_t entry_idx,
+                                           const int8_t* buff) const {
+  CHECK(keyless_marker_.width);
+  return read_int_from_buff(
+             buff + keyless_marker_.offset + entry_idx * keyless_marker_.stride,
+             keyless_marker_.width) == keyless_marker_.init_val;
+}
+
 bool ResultSetStorage::isEmptyEntry(const size_t entry_idx, const int8_t* buff) const {
   if (QueryDescriptionType::NonGroupedAggregate ==
       query_mem_desc_.getQueryDescriptionType()) {
@@ -3046,24 +3054,7 @@ bool ResultSetStorage::isEmptyEntry(const size_t entry_idx, const int8_t* buff) 
     return isEmptyEntryColumnar(entry_idx, buff);
   }
   if (query_mem_desc_.hasKeylessHash()) {
-    CHECK(query_mem_desc_.getQueryDescriptionType() ==
-          QueryDescriptionType::GroupByPerfectHash);
-    const auto key_slot_idx = query_mem_desc_.getTargetIdxForKey();
-    CHECK_GE(key_slot_idx, 0);
-    CHECK_LT(static_cast<size_t>(key_slot_idx), query_mem_desc_.getSlotCount());
-    const auto init_val_idx =
-        target_init_val_index_for_slot(query_mem_desc_, key_slot_idx);
-    CHECK(init_val_idx);
-    CHECK_LT(*init_val_idx, target_init_vals_.size());
-    const auto marker_width =
-        keyless_marker_read_width(query_mem_desc_, targets_, key_slot_idx);
-    const auto marker_init_val =
-        init_value_for_read_width(target_init_vals_[*init_val_idx], marker_width);
-    const auto rowwise_target_ptr = row_ptr_rowwise(buff, query_mem_desc_, entry_idx);
-    const auto target_slot_off =
-        result_set::get_byteoff_of_slot(key_slot_idx, query_mem_desc_);
-    return read_int_from_buff(rowwise_target_ptr + target_slot_off, marker_width) ==
-           marker_init_val;
+    return isEmptyKeylessEntry(entry_idx, buff);
   } else {
     const auto keys_ptr = row_ptr_rowwise(buff, query_mem_desc_, entry_idx);
     switch (query_mem_desc_.getEffectiveKeyWidth()) {
@@ -3098,24 +3089,7 @@ bool ResultSetStorage::isEmptyEntryColumnar(const size_t entry_idx,
     return false;
   }
   if (query_mem_desc_.hasKeylessHash()) {
-    CHECK(query_mem_desc_.getQueryDescriptionType() ==
-          QueryDescriptionType::GroupByPerfectHash);
-    const auto key_slot_idx = query_mem_desc_.getTargetIdxForKey();
-    CHECK_GE(key_slot_idx, 0);
-    CHECK_LT(static_cast<size_t>(key_slot_idx), query_mem_desc_.getSlotCount());
-    const auto init_val_idx =
-        target_init_val_index_for_slot(query_mem_desc_, key_slot_idx);
-    CHECK(init_val_idx);
-    CHECK_LT(*init_val_idx, target_init_vals_.size());
-    const auto marker_width =
-        keyless_marker_read_width(query_mem_desc_, targets_, key_slot_idx);
-    const auto marker_init_val =
-        init_value_for_read_width(target_init_vals_[*init_val_idx], marker_width);
-    const auto col_buff =
-        advance_col_buff_to_slot(buff, query_mem_desc_, targets_, key_slot_idx, false);
-    const auto entry_buff =
-        col_buff + entry_idx * query_mem_desc_.getPaddedSlotWidthBytes(key_slot_idx);
-    return read_int_from_buff(entry_buff, marker_width) == marker_init_val;
+    return isEmptyKeylessEntry(entry_idx, buff);
   } else {
     // it's enough to find the first group key which is empty
     if (query_mem_desc_.getQueryDescriptionType() == QueryDescriptionType::Projection) {

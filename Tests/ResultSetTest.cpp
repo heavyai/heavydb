@@ -3757,6 +3757,29 @@ TEST(SharedMemoryPolicy, InitAndReductionIRUseTheSamePhysicalLayout) {
   }
 }
 
+TEST(Iterate, KeylessMarkerUsesExplicitInitAndCurrentColumnSize) {
+  const SQLTypeInfo type{kBIGINT, false};
+  const TargetInfo count{true, kCOUNT, type, SQLTypeInfo(kNULLT), true, false};
+  const std::vector<TargetInfo> targets{count, count};
+  auto descriptor = perfect_hash_one_col_desc(targets, 8, 7, 9);
+  descriptor.setHasKeylessHash(true);
+  descriptor.setTargetIdxForKey(1);
+  descriptor.setOutputColumnar(true);
+  auto owner = std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(),
+                                                   Executor::UNITARY_EXECUTOR_ID);
+  ResultSet result(targets, ExecutorDeviceType::CPU, descriptor, owner, 0, 0);
+  auto storage = const_cast<ResultSetStorage*>(result.allocateStorage({0, 99}));
+  auto data = reinterpret_cast<int64_t*>(storage->getUnderlyingBuffer());
+  std::fill_n(data, 6, 7);
+  data[4] = 99;
+  EXPECT_FALSE(result.isRowAtEmpty(0));
+  EXPECT_TRUE(result.isRowAtEmpty(1));
+  storage->updateEntryCount(2);
+  data[2] = 99;
+  EXPECT_TRUE(result.isRowAtEmpty(0));
+  EXPECT_FALSE(result.isRowAtEmpty(1));
+}
+
 TEST(Iterate, PerfectHashOneColKeyless) {
   const auto target_infos = generate_test_target_infos();
   auto query_mem_desc = perfect_hash_one_col_desc(target_infos, 8, 0, 99);

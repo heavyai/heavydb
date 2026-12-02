@@ -1167,9 +1167,8 @@ const ResultSetStorage* ResultSet::allocateStorage(
   storage_buffer_size_bytes_ = provided_buffer_size_bytes
                                    ? provided_buffer_size_bytes
                                    : query_mem_desc_.getBufferSizeBytes(device_type_);
-  storage_.reset(new ResultSetStorage(targets_, query_mem_desc_, buff, true));
-  // TODO: add both to the constructor
-  storage_->target_init_vals_ = target_init_vals;
+  storage_.reset(
+      new ResultSetStorage(targets_, query_mem_desc_, buff, true, &target_init_vals));
   if (varlen_output_info) {
     storage_->varlen_output_info_ = varlen_output_info;
   }
@@ -1183,8 +1182,7 @@ const ResultSetStorage* ResultSet::allocateStorage(
   storage_buffer_size_bytes_ = query_mem_desc_.getBufferSizeBytes(device_type_);
   auto buff = row_set_mem_owner_->allocate(storage_buffer_size_bytes_, /*thread_idx=*/0);
   storage_.reset(
-      new ResultSetStorage(targets_, query_mem_desc_, buff, /*buff_is_provided=*/true));
-  storage_->target_init_vals_ = target_init_vals;
+      new ResultSetStorage(targets_, query_mem_desc_, buff, true, &target_init_vals));
   return storage_.get();
 }
 
@@ -1557,13 +1555,11 @@ ResultSetPtr ResultSet::copyForCache() {
     auto buff = row_set_mem_owner_->allocate(storage_size, /*thread_idx=*/0);
     std::unique_ptr<ResultSetStorage> new_storage;
     new_storage.reset(new ResultSetStorage(
-        prev_storage->targets_, prev_qmd, buff, /*buff_is_provided=*/true));
-    new_storage->target_init_vals_ = prev_storage->target_init_vals_;
+        prev_storage->targets_, prev_qmd, buff, true, &prev_storage->target_init_vals_));
     if (prev_storage->varlen_output_info_) {
       new_storage->varlen_output_info_ = prev_storage->varlen_output_info_;
     }
     memcpy(new_storage->buff_, prev_storage->buff_, storage_size);
-    new_storage->query_mem_desc_ = prev_qmd;
     return new_storage;
   };
 
@@ -5012,9 +5008,8 @@ void ResultSet::materializeDeviceColumnarCpuStorageIfNeeded() const {
       auto varlen_output_info = storage_->varlen_output_info_;
       auto* new_buffer =
           row_set_mem_owner_->allocate(required_storage_bytes, /*thread_idx=*/0);
-      storage_.reset(
-          new ResultSetStorage(targets_, storage_query_mem_desc, new_buffer, true));
-      storage_->target_init_vals_ = target_init_vals;
+      storage_.reset(new ResultSetStorage(
+          targets_, storage_query_mem_desc, new_buffer, true, &target_init_vals));
       storage_->varlen_output_info_ = varlen_output_info;
       storage_buffer_size_bytes_ = required_storage_bytes;
       return;
@@ -5026,9 +5021,8 @@ void ResultSet::materializeDeviceColumnarCpuStorageIfNeeded() const {
     auto varlen_output_info = appended_storage->varlen_output_info_;
     auto* new_buffer =
         row_set_mem_owner_->allocate(required_storage_bytes, /*thread_idx=*/0);
-    appended_storage.reset(
-        new ResultSetStorage(targets_, storage_query_mem_desc, new_buffer, true));
-    appended_storage->target_init_vals_ = target_init_vals;
+    appended_storage.reset(new ResultSetStorage(
+        targets_, storage_query_mem_desc, new_buffer, true, &target_init_vals));
     appended_storage->varlen_output_info_ = varlen_output_info;
   };
 
