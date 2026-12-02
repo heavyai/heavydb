@@ -369,9 +369,8 @@ std::unique_ptr<QueryMemoryDescriptor> QueryMemoryDescriptor::init(
       std::any_of(ra_exe_unit.target_exprs.begin(),
                   ra_exe_unit.target_exprs.end(),
                   [](const auto expr) {
-                    return expr->get_type_info().is_decimal() &&
-                           get_target_info(expr, g_bigint_count).wide_decimal_layout !=
-                               WideDecimalLayout::None;
+                    return get_target_info(expr, g_bigint_count).wide_decimal_layout !=
+                           WideDecimalLayout::None;
                   });
   const auto min_slot_size = QueryMemoryDescriptor::pick_target_compact_width(
       ra_exe_unit, query_infos, crt_min_byte_width);

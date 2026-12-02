@@ -19,14 +19,28 @@ void append_wide_decimal_init_values(std::vector<int64_t>& init,
                                      const QueryMemoryDescriptor& desc) {
   const auto width = wide_decimal_slot_count(target.wide_decimal_layout);
   const auto& slots = desc.getColSlotContext().getSlotsForCol(target_idx);
-  if (!width || !target.sql_type.is_decimal() || slots.size() != width ||
+  const bool valid_type =
+      target.wide_decimal_layout == WideDecimalLayout::Avg256
+          ? target.is_agg && target.agg_kind == kAVG && !target.is_distinct &&
+                target.sql_type.get_type() == kDOUBLE &&
+                target.agg_arg_type.is_decimal() &&
+                target.wide_decimal_source_scale == target.agg_arg_type.get_scale()
+          : target.sql_type.is_decimal();
+  if (!width || !valid_type || slots.size() != width ||
       !std::all_of(slots.begin(), slots.end(), [&](const auto slot) {
         return desc.getPaddedSlotWidthBytes(slot) == sizeof(int64_t) &&
                desc.getLogicalSlotWidthBytes(slot) == sizeof(int64_t);
       })) {
-    throw std::runtime_error("Inconsistent wide DECIMAL result layout");
+    std::string widths;
+    for (const auto slot : slots) {
+      widths += " " + std::to_string(desc.getLogicalSlotWidthBytes(slot)) + "/" +
+                std::to_string(desc.getPaddedSlotWidthBytes(slot));
+    }
+    throw std::runtime_error("Inconsistent wide DECIMAL result layout for " +
+                             target.toString() + " (logical/padded bytes:" + widths +
+                             ")");
   }
-  // A zero coefficient is valid only after the separate validity slot is set.
+  // Zero initializes the coefficient and the presence bit (or AVG row count).
   init.insert(init.end(), width, 0);
 }
 

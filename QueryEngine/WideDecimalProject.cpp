@@ -71,7 +71,7 @@ std::optional<Plan> match(const RelAlgNode* root, const RelCompound* producer) {
       const bool extremum = (kind == kMIN || kind == kMAX) && agg->size() == 1;
       const bool sum = (kind == kSUM || kind == kSUM_IF) && !agg->isDistinct();
       if (!((extremum || sum) && agg->getType().is_decimal()) &&
-          !(kind == kCOUNT && !cast)) {
+          !(kind == kCOUNT && !cast) && !(kind == kAVG && !cast)) {
         return std::nullopt;
       }
     } else if (cast || !is_supported_group_key(*producer, target)) {

@@ -30,6 +30,7 @@
 #include "QueryEngine/GpuSharedMemoryUtils.h"
 #include "QueryEngine/InputMetadata.h"
 #include "QueryEngine/JoinHashTable/PerfectJoinHashTable.h"
+#include "QueryEngine/OutputBufferInitialization.h"
 #include "QueryEngine/QueryMemoryInitializer.h"
 #include "QueryEngine/QueryPlanDagExtractor.h"
 #include "QueryEngine/QueryTemplateGenerator.h"
@@ -4787,16 +4788,14 @@ TEST(Iterate, BaselineHashColumnar) {
   test_iterate(target_infos, query_mem_desc);
 }
 
-TEST(Reduce, NonGroupedSumLowWordIsNotAnEmptyKey) {
+static void check_non_grouped_additive_merge(const WideDecimalLayout layout) {
   const auto id = Executor::UNITARY_EXECUTOR_ID;
   auto owner = std::make_shared<RowSetMemoryOwner>(65536, id);
-  TargetInfo sum{true,
-                 kSUM,
-                 SQLTypeInfo(kDECIMAL, 38, 0, false),
-                 SQLTypeInfo(kDECIMAL, 38, 0, false),
-                 true,
-                 false};
-  sum.wide_decimal_layout = WideDecimalLayout::Sum256;
+  const bool avg = layout == WideDecimalLayout::Avg256;
+  const SQLTypeInfo arg(kDECIMAL, 38, 0, false);
+  TargetInfo sum{
+      true, avg ? kAVG : kSUM, avg ? SQLTypeInfo(kDOUBLE, false) : arg, arg, true, false};
+  sum.wide_decimal_layout = layout;
   sum.wide_decimal_source_scale = 0;
   const std::vector<TargetInfo> targets{
       sum, {true, kCOUNT, SQLTypeInfo(kBIGINT, false), SQLTypeInfo(kNULLT), true, false}};
@@ -4816,16 +4815,53 @@ TEST(Reduce, NonGroupedSumLowWordIsNotAnEmptyKey) {
       return rs;
     };
     auto a = make({1, 0, 0, 0, 1, 2});
-    auto b = make({EMPTY_KEY_64, 0, 0, 0, 1, 3});
+    auto b = make({EMPTY_KEY_64, 0, 0, 0, avg ? 2 : 1, 3});
     ResultSetReductionJIT jit(desc, targets, a->getTargetInitVals(), id);
     a->getStorage()->reduce(*b->getStorage(), {}, jit.codegen(), id);
     auto* result =
         reinterpret_cast<const uint64_t*>(a->getStorage()->getUnderlyingBuffer());
     EXPECT_EQ(uint64_t{1} << 63, result[0]);
     EXPECT_EQ(0u, result[1] | result[2] | result[3]);
-    EXPECT_EQ(1u, result[4]);
+    EXPECT_EQ(avg ? 3u : 1u, result[4]);
     EXPECT_EQ(5u, result[5]);
   }
+}
+
+TEST(Reduce, NonGroupedSumLowWordIsNotAnEmptyKey) {
+  check_non_grouped_additive_merge(WideDecimalLayout::Sum256);
+}
+
+TEST(Reduce, NonGroupedWideAvgMergesCountsAcrossDispatches) {
+  check_non_grouped_additive_merge(WideDecimalLayout::Avg256);
+}
+
+TEST(Reduce, NonGroupedWideAvgPreservesDecimalInputType) {
+  const SQLTypeInfo factor(kDECIMAL, 15, 2, true);
+  const auto a = makeExpr<Analyzer::ColumnVar>(factor, shared::ColumnKey{1, 2, 1}, 0);
+  const auto b = makeExpr<Analyzer::ColumnVar>(factor, shared::ColumnKey{1, 2, 2}, 0);
+  const auto product = Analyzer::BinOper::make_wide_decimal_product(a, b);
+  const auto avg = makeExpr<Analyzer::AggExpr>(
+      SQLTypeInfo(kDOUBLE, false), kAVG, product, false, nullptr);
+  const std::vector<Analyzer::Expr*> targets{avg.get()};
+  QueryMemoryDescriptor desc(QueryDescriptionType::NonGroupedAggregate, 0, 0, false, {});
+  desc.addColSlotInfo(std::vector<std::tuple<int8_t, int8_t>>(5, {8, 8}));
+  const auto infos = target_exprs_to_infos(targets, desc);
+  ASSERT_EQ(1u, infos.size());
+  auto info = infos.front();
+  ASSERT_EQ(WideDecimalLayout::Avg256, info.wide_decimal_layout);
+  EXPECT_EQ(kDOUBLE, info.sql_type.get_type());
+  EXPECT_FALSE(info.sql_type.get_notnull());
+  EXPECT_EQ(kDECIMAL, info.agg_arg_type.get_type());
+  EXPECT_FALSE(info.agg_arg_type.get_notnull());
+  EXPECT_EQ(30, info.agg_arg_type.get_dimension());
+  EXPECT_EQ(4, info.agg_arg_type.get_scale());
+  EXPECT_EQ(4, info.wide_decimal_source_scale);
+  EXPECT_EQ(std::vector<int64_t>(5, 0), init_agg_val_vec(targets, {}, desc));
+  set_notnull(info, true);
+  EXPECT_TRUE(info.agg_arg_type.get_notnull());
+  EXPECT_FALSE(info.skip_null_val);
+  EXPECT_FALSE(info.sql_type.get_notnull());
+  EXPECT_EQ(std::vector<int64_t>(5, 0), init_agg_val_vec({info}, desc));
 }
 
 TEST(Reduce, NonGroupedWideMinCountMaxAcrossDispatches) {
@@ -4888,18 +4924,16 @@ static void check_wide_group_partials(const SQLAgg kind,
                                       const std::array<int64_t, 4>& expected) {
   const auto id = Executor::UNITARY_EXECUTOR_ID;
   auto owner = std::make_shared<RowSetMemoryOwner>(65536, id);
-  TargetInfo wide{true,
-                  kind,
-                  SQLTypeInfo(kDECIMAL, 38, 6, false),
-                  SQLTypeInfo(kDECIMAL, 38, 6, false),
-                  true,
-                  false};
+  const SQLTypeInfo arg(kDECIMAL, 38, 6, false);
+  TargetInfo wide{
+      true, kind, kind == kAVG ? SQLTypeInfo(kDOUBLE, false) : arg, arg, true, false};
   wide.wide_decimal_layout = layout;
   wide.wide_decimal_source_scale = 6;
   const std::vector<TargetInfo> targets{
       wide,
       {true, kCOUNT, SQLTypeInfo(kBIGINT, false), SQLTypeInfo(kNULLT), true, false}};
   for (bool baseline : {false, true}) {
+    bool used_interpreter = false, used_native = false;
     for (bool columnar : {false, true}) {
       for (size_t capacity : {8u, 32u}) {
         SCOPED_TRACE(::testing::Message()
@@ -4954,11 +4988,16 @@ static void check_wide_group_partials(const SQLAgg kind,
         };
         // The contributing values are +2^160 and 1-2^160. Also insert an
         // all-NULL group and preserve its neighboring COUNT.
-        write(*a, 1, {0, 0, int64_t{1} << 32, 0, 1, 3});
-        write(*b, 1, {1, 0, -(int64_t{1} << 32), -1, 1, 5});
+        write(*a, 1, {0, 0, int64_t{1} << 32, 0, kind == kAVG ? 2 : 1, 3});
+        write(*b, 1, {1, 0, -(int64_t{1} << 32), -1, kind == kAVG ? 4 : 1, 5});
         write(*b, 2, {0, 0, 0, 0, 0, 7});
         ResultSetReductionJIT jit(desc, targets, a->getTargetInitVals(), id);
         auto code = jit.codegen();
+        if (!columnar) {
+          ASSERT_TRUE(code.ir_reduce_loop);
+          used_interpreter |= !code.func_ptr;
+          used_native |= code.func_ptr != nullptr;
+        }
         a->getStorage()->reduce(*b->getStorage(), {}, code, id);
         const auto* data =
             reinterpret_cast<const int64_t*>(a->getStorage()->getUnderlyingBuffer());
@@ -4975,17 +5014,23 @@ static void check_wide_group_partials(const SQLAgg kind,
           for (size_t j = 0; j < 4; ++j) {
             EXPECT_EQ(key == 1 ? expected[j] : 0, p[j * stride]);
           }
-          EXPECT_EQ(key == 1, p[4 * stride]);
+          EXPECT_EQ(key == 1 ? (kind == kAVG ? 6 : 1) : 0, p[4 * stride]);
           EXPECT_EQ(key == 1 ? 8 : 7, p[5 * stride]);
         }
         EXPECT_EQ(2u, occupied);
       }
     }
+    EXPECT_TRUE(used_interpreter);
+    EXPECT_TRUE(used_native);
   }
 }
 
 TEST(Reduce, WideDecimalPartialsPreserveNeighborAndNullGroups) {
   check_wide_group_partials(kSUM, WideDecimalLayout::Sum256, {1, 0, 0, 0});
+}
+
+TEST(Reduce, WideDecimalAvgMergesWeightsAndPreservesNullGroups) {
+  check_wide_group_partials(kAVG, WideDecimalLayout::Avg256, {1, 0, 0, 0});
 }
 
 TEST(Reduce, WideDecimalExtremaPreserveNeighborAndNullGroups) {
@@ -6856,6 +6901,215 @@ TEST(WideDecimalResult, ScalarColumnBuffersUseTheFollowingPhysicalSlot) {
         1, reinterpret_cast<int8_t*>(copied.data()), sizeof(copied));
     EXPECT_EQ((std::array<int64_t, 4>{17, 29, 17, 29}), copied);
   }
+}
+
+TEST(WideDecimalResult, AverageUsesCountAndMaterializesDouble) {
+  const auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+  auto owner = std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(),
+                                                   Executor::UNITARY_EXECUTOR_ID);
+  const SQLTypeInfo real(kDOUBLE, false), integer(kBIGINT, true);
+  const TargetInfo avg{true,
+                       kAVG,
+                       real,
+                       SQLTypeInfo(kDECIMAL, 38, 1, false),
+                       true,
+                       false,
+                       false,
+                       WideDecimalLayout::Avg256,
+                       1};
+  const TargetInfo id{false, kCOUNT, integer, SQLTypeInfo(kNULLT), false, false};
+  // Numerator (4 limbs), count, adjacent target. The fourth numerator is 10*2^128.
+  const uint64_t data[][6] = {
+      {60, 0, 0, 0, 3, 10},
+      {40, 0, 0, 0, 2, 20},
+      {UINT64_MAX - 49, UINT64_MAX, UINT64_MAX, UINT64_MAX, 2, 30},
+      {0, 0, 10, 0, 4, 40},
+      {0, 0, 0, 0, 0, 50},
+      {0, 5, 0, 0, UINT64_C(1) << 63, 60}};
+  const std::array<double, 6> expected{2.0, 2.0, -2.5, 0x1p126, NULL_DOUBLE, 1.0};
+  ScopeGuard restore = [saved = g_enable_direct_columnarization] {
+    g_enable_direct_columnarization = saved;
+  };
+  g_enable_direct_columnarization = true;
+  for (const bool columnar : {false, true}) {
+    SCOPED_TRACE(columnar);
+    QueryMemoryDescriptor desc(QueryDescriptionType::Projection, 0, 0, false, {8});
+    desc.addColSlotInfo({{8, 8}, {8, 8}, {8, 8}, {8, 8}, {8, 8}});
+    desc.addColSlotInfo({{8, 8}});
+    desc.setOutputColumnar(columnar);
+    desc.setEntryCount(expected.size());
+    const auto rows = std::make_shared<ResultSet>(
+        std::vector<TargetInfo>{avg, id}, ExecutorDeviceType::CPU, desc, owner, 0, 0);
+    auto* buffer = rows->allocateStorage(std::vector<int64_t>(6))->getUnderlyingBuffer();
+    for (size_t i = 0; i < expected.size(); ++i) {
+      auto* base = buffer + i * (columnar ? sizeof(uint64_t) : desc.getRowSize());
+      write_int(base, i, 8);
+      for (size_t j = 0; j < 6; ++j) {
+        std::memcpy(base + desc.getColOffInBytes(j), &data[i][j], sizeof(uint64_t));
+      }
+    }
+    for (const bool decimal_to_double : {false, true}) {
+      rows->moveToBegin();
+      for (size_t i = 0; i < expected.size(); ++i) {
+        const auto row = rows->getNextRow(false, decimal_to_double);
+        ASSERT_EQ(2u, row.size());
+        EXPECT_EQ(expected[i], v<double>(row[0]));
+        EXPECT_EQ(static_cast<int64_t>(data[i][5]), v<int64_t>(row[1]));
+      }
+    }
+    rows->moveToBegin();
+    ArrowResultSetConverter converter(rows,
+                                      nullptr,
+                                      ExecutorDeviceType::CPU,
+                                      0,
+                                      {"avg", "id"},
+                                      -1,
+                                      ArrowTransport::WIRE);
+    const auto batch = converter.convertToArrow();
+    ASSERT_TRUE(batch->ValidateFull().ok());
+    const auto doubles = std::dynamic_pointer_cast<arrow::DoubleArray>(batch->column(0));
+    ASSERT_TRUE(doubles);
+    ASSERT_EQ(static_cast<int64_t>(expected.size()), doubles->length());
+    EXPECT_EQ(1, doubles->null_count());
+    for (size_t i = 0; i < expected.size(); ++i) {
+      EXPECT_EQ(i == 4, doubles->IsNull(i));
+      if (i != 4) {
+        EXPECT_EQ(expected[i], doubles->Value(i));
+      }
+    }
+    rows->moveToBegin();
+    ColumnarResults columns(
+        owner, *rows, 2, {real, integer}, Executor::UNITARY_EXECUTOR_ID, 0);
+    std::array<double, 6> values;
+    std::memcpy(values.data(), columns.getColumnBuffers().at(0), sizeof(values));
+    EXPECT_EQ(expected, values);
+    rows->sort(
+        {{1, false, true}, {2, true, false}}, 0, ExecutorDeviceType::CPU, executor.get());
+    const auto out = rows->projectWideDecimal({{1, std::nullopt}, {0, std::nullopt}},
+                                              {{"id", integer}, {"avg", real}},
+                                              executor.get(),
+                                              !columnar);
+    ASSERT_EQ(2u, out->getQueryMemDesc().getSlotCount());
+    ASSERT_EQ(WideDecimalLayout::None, out->getTargetInfos()[1].wide_decimal_layout);
+    for (const size_t i : {4, 2, 5, 1, 0, 3}) {
+      const auto row = out->getNextRow(false, false);
+      ASSERT_EQ(2u, row.size());
+      EXPECT_EQ(static_cast<int64_t>(data[i][5]), v<int64_t>(row[0]));
+      EXPECT_EQ(expected[i], v<double>(row[1]));
+    }
+    EXPECT_TRUE(out->getNextRow(false, false).empty());
+  }
+}
+
+TEST(WideDecimalResult, ProjectAverageWithOrdinaryScalarSiblings) {
+  const auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+  auto owner = std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(),
+                                                   Executor::UNITARY_EXECUTOR_ID);
+  const SQLTypeInfo real(kDOUBLE), integer(kBIGINT), fp(kFLOAT), stamp(kTIMESTAMP);
+  const shared::StringDictKey key{-1, 7};
+  auto dictionary = std::make_shared<StringDictionary>(key, "", true, false);
+  auto* proxy = owner->addStringDict(dictionary, key, dictionary->storageEntryCount());
+  const auto string_id = proxy->getOrAddTransient(std::string_view{"west"});
+  SQLTypeInfo text(kTEXT);
+  text.set_compression(kENCODING_DICT);
+  text.set_comp_param(key.dict_id);
+  text.setStringDictKey(key);
+  text.set_size(4);
+  const TargetInfo wide{true,
+                        kAVG,
+                        real,
+                        SQLTypeInfo(kDECIMAL, 38, 0),
+                        true,
+                        false,
+                        false,
+                        WideDecimalLayout::Avg256,
+                        0};
+  const TargetInfo narrow{true, kAVG, integer, integer, true, false};
+  const auto plain = [](const SQLTypeInfo& ti) {
+    return TargetInfo{false, kCOUNT, ti, SQLTypeInfo(kNULLT), false, false};
+  };
+  QueryMemoryDescriptor desc(QueryDescriptionType::Projection, 0, 0, false, {8});
+  desc.addColSlotInfo({{8, 8}, {8, 8}, {8, 8}, {8, 8}, {8, 8}});
+  desc.addColSlotInfo({{8, 8}, {8, 8}});
+  desc.addColSlotInfo({{4, 8}});
+  desc.addColSlotInfo({{4, 8}});
+  desc.addColSlotInfo({{8, 8}});
+  desc.setEntryCount(1);
+  ResultSet rows({wide, narrow, plain(fp), plain(text), plain(stamp)},
+                 ExecutorDeviceType::CPU,
+                 desc,
+                 owner,
+                 0,
+                 0);
+  auto* buffer = rows.allocateStorage(std::vector<int64_t>(10))->getUnderlyingBuffer();
+  write_int(buffer, 0, 8);
+  const double fp_value = -1.25;
+  const std::array<int64_t, 10> words{
+      5, 0, 0, 0, 2, 9, 2, shared::bit_cast<int64_t>(fp_value), string_id, 1700000000};
+  for (size_t i = 0; i < words.size(); ++i) {
+    write_int(buffer + desc.getColOffInBytes(i), words[i], 8);
+  }
+  for (bool columnar : {false, true}) {
+    const auto out = rows.projectWideDecimal(
+        {{0, std::nullopt},
+         {1, std::nullopt},
+         {2, std::nullopt},
+         {3, std::nullopt},
+         {4, std::nullopt}},
+        {{"wide", real}, {"narrow", real}, {"fp", fp}, {"key", text}, {"ts", stamp}},
+        executor.get(),
+        columnar);
+    ASSERT_EQ(5u, out->getQueryMemDesc().getSlotCount());
+    const auto row = out->getNextRow(true, false);
+    ASSERT_EQ(5u, row.size());
+    EXPECT_EQ(2.5, v<double>(row[0]));
+    EXPECT_EQ(4.5, v<double>(row[1]));
+    EXPECT_EQ(-1.25f, v<float>(row[2]));
+    EXPECT_EQ("west", boost::get<std::string>(v<NullableString>(row[3])));
+    EXPECT_EQ(INT64_C(1700000000), v<int64_t>(row[4]));
+  }
+}
+
+TEST(WideDecimalResult, SortEmptyOrdinaryAverageAfterWideAverage) {
+  const auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+  auto owner = std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(),
+                                                   Executor::UNITARY_EXECUTOR_ID);
+  const SQLTypeInfo required(kBIGINT, true);
+  const TargetInfo wide{true,
+                        kAVG,
+                        SQLTypeInfo(kDOUBLE),
+                        SQLTypeInfo(kDECIMAL, 38, 0),
+                        true,
+                        false,
+                        false,
+                        WideDecimalLayout::Avg256,
+                        0};
+  const TargetInfo ordinary{true, kAVG, required, required, false, false};
+  const auto one_average = [&](const TargetInfo& target,
+                               const std::vector<int64_t>& words) {
+    QueryMemoryDescriptor desc(QueryDescriptionType::Projection, 0, 0, false, {8});
+    desc.addColSlotInfo(std::vector<std::tuple<int8_t, int8_t>>(words.size(), {8, 8}));
+    desc.setEntryCount(1);
+    auto r = std::make_shared<ResultSet>(
+        std::vector<TargetInfo>{target}, ExecutorDeviceType::CPU, desc, owner, 0, 0);
+    auto* row =
+        r->allocateStorage(std::vector<int64_t>(words.size()))->getUnderlyingBuffer();
+    write_int(row, 0, 8);
+    for (size_t i = 0; i < words.size(); ++i) {
+      write_int(row + desc.getColOffInBytes(i), words[i], 8);
+    }
+    return r;
+  };
+  auto rows = one_average(wide, {9, 0, 0, 0, 3});
+  auto empty = one_average(ordinary, {0, 0});
+  rows->append(*empty);
+  rows->sort({{1, false, false}}, 0, ExecutorDeviceType::CPU, executor.get());
+  const auto first = rows->getNextRow(false, false);
+  const auto second = rows->getNextRow(false, false);
+  ASSERT_EQ(1u, first.size());
+  ASSERT_EQ(1u, second.size());
+  EXPECT_EQ(3.0, v<double>(first.front()));
+  EXPECT_EQ(NULL_DOUBLE, v<double>(second.front()));
 }
 
 TEST(WideDecimalResult, ProjectCompletedSparseBinsInBothLayouts) {

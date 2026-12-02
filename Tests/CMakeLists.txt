@@ -345,7 +345,8 @@ target_link_libraries(DateTimeUtilsTest gtest Logger Shared ${LLVM_LINKER_FLAGS}
 add_test(DateTimeUtilsTest DateTimeUtilsTest ${TEST_ARGS})
 list(APPEND SANITY_TEST_PROGRAMS DateTimeUtilsTest)
 
-add_executable(WideDecimalTest Shared/WideDecimalTest.cpp)
+add_executable(WideDecimalTest Shared/WideDecimalTest.cpp
+                               ${CMAKE_SOURCE_DIR}/QueryEngine/WideDecimalAverage.cpp)
 target_link_libraries(WideDecimalTest gtest)
 add_test(NAME WideDecimalTest COMMAND WideDecimalTest)
 list(APPEND SANITY_TEST_PROGRAMS WideDecimalTest)

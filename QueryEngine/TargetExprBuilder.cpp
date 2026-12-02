@@ -164,7 +164,8 @@ void TargetExprCodegen::codegen(
         wide_decimal_aggregate::merge_name(target_info.wide_decimal_layout) +
         (is_group_by ? "_shared" : "");
     if (co.device_type == ExecutorDeviceType::GPU &&
-        target_info.wide_decimal_layout != WideDecimalLayout::Sum256) {
+        (target_info.wide_decimal_layout == WideDecimalLayout::Min256 ||
+         target_info.wide_decimal_layout == WideDecimalLayout::Max256)) {
       // The CUDA implementation provides device-scope locking and warp progress.
       executor->cgen_state_->emitExternalCall(merge, LL_BUILDER.getVoidTy(), args);
     } else {

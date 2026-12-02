@@ -115,6 +115,49 @@ class DecimalProduct : public ::testing::TestWithParam<ExecutorDeviceType> {
   const bool recycle_ = g_use_query_resultset_cache;
 };
 
+TEST_P(DecimalProduct, ScalableAverageRejectsUnrepresentedProductPlans) {
+  ddl("CREATE TABLE decimal_product_review (g INT, a DECIMAL(8,2), b DECIMAL(8,2));");
+  insert("(1,2.00,0.25),(2,4.00,0.25)");
+  const auto expect_average = [&](const std::string& sql, double expected) {
+    const auto result = query(sql);
+    const auto row = result->getNextRow(false, false);
+    ASSERT_EQ(size_t(1), row.size());
+    EXPECT_DOUBLE_EQ(expected, v<double>(row[0]));
+    EXPECT_TRUE(result->getNextRow(false, false).empty());
+  };
+
+  expect_average("SELECT AVG(a) FROM decimal_product_review;", 3.0);
+  expect_average("SELECT AVG(CAST(a AS DOUBLE)*b) FROM decimal_product_review;", 0.75);
+  expect_average(
+      "WITH q AS (SELECT a*b AS p FROM decimal_product_review) "
+      "SELECT AVG(p) FROM q;",
+      0.75);
+  expect_average(
+      "WITH q AS (SELECT CAST(a AS DOUBLE)*b AS p FROM decimal_product_review "
+      "ORDER BY g LIMIT 1) SELECT AVG(p) FROM q;",
+      0.5);
+  if (!g_enable_scalable_decimal_ops) {
+    return;
+  }
+  for (const std::string sql :
+       {"SELECT AVG(a*b) OVER (PARTITION BY g) FROM decimal_product_review;",
+        "WITH q AS (SELECT a*b AS p FROM decimal_product_review ORDER BY g LIMIT 1) "
+        "SELECT AVG(p) FROM q;",
+        "SELECT AVG(CASE WHEN g>0 THEN a*b ELSE NULL END) FROM decimal_product_review;",
+        "WITH q AS (SELECT g, a*b AS p FROM decimal_product_review ORDER BY g LIMIT 1) "
+        "SELECT AVG(q.p) FROM decimal_product_review t JOIN q ON t.g=q.g;"}) {
+    SCOPED_TRACE(sql);
+    try {
+      query(sql);
+      ADD_FAILURE() << "unrepresented DECIMAL product AVG executed";
+    } catch (const std::runtime_error& e) {
+      EXPECT_NE(std::string::npos,
+                std::string(e.what()).find("scalable DECIMAL product AVG plan"))
+          << e.what();
+    }
+  }
+}
+
 TEST_P(DecimalProduct, ExtremaObserveOnlyTheWinningTripleAtTheRequestedScale) {
   REQUIRE_SCALABLE_DECIMAL_OPS();
   ddl("CREATE TABLE decimal_product_review "
@@ -497,6 +540,189 @@ TEST_P(DecimalProduct, ProductExtremaHonorPerInputCasts) {
   }
   EXPECT_EQ(3, v<int64_t>(row[1]));
   EXPECT_TRUE(result->getNextRow(false, false).empty());
+}
+
+void expectProductAvgLayout(const ResultSet& r, size_t col, int scale) {
+  const auto type = r.getColType(col);
+  ASSERT_EQ(kDOUBLE, type.get_type());
+  ASSERT_FALSE(type.get_notnull());
+  const auto& target = r.getTargetInfos().at(col);
+  ASSERT_EQ(kAVG, target.agg_kind);
+  ASSERT_EQ(
+      g_enable_scalable_decimal_ops ? WideDecimalLayout::Avg256 : WideDecimalLayout::None,
+      target.wide_decimal_layout);
+  ASSERT_EQ(g_enable_scalable_decimal_ops ? 5u : 2u,
+            r.getQueryMemDesc().getColSlotContext().getSlotsForCol(col).size());
+  if (g_enable_scalable_decimal_ops) {
+    ASSERT_EQ(scale, target.wide_decimal_source_scale);
+  }
+}
+
+TEST_P(DecimalProduct, ProductAvgGlobalNumeratorAndNulls) {
+  ddl("CREATE TABLE decimal_product_review (a DECIMAL(18,6), b DECIMAL(18,6)) "
+      "WITH (fragment_size=1);");
+  const std::string sql =
+      "SELECT COUNT(*), AVG(a*b), SUM(a*b) FROM decimal_product_review;";
+  const auto check = [&](int64_t n, double avg, uint64_t sum, bool empty) {
+    const auto r = query(sql);
+    if (!empty) {
+      ASSERT_NO_FATAL_FAILURE(expectProductAvgLayout(*r, 1, 12));
+      ASSERT_EQ(g_enable_scalable_decimal_ops ? WideDecimalLayout::Sum256
+                                              : WideDecimalLayout::None,
+                r->getTargetInfos().at(2).wide_decimal_layout);
+    }
+    const auto row = r->getNextRow(false, false);
+    ASSERT_EQ(3u, row.size());
+    ASSERT_EQ(n, v<int64_t>(row[0]));
+    ASSERT_DOUBLE_EQ(avg, v<double>(row[1]));
+    ASSERT_NO_FATAL_FAILURE(expectCoefficient(row[2],
+                                              r->getColType(2),
+                                              sum,
+                                              0,
+                                              empty,
+                                              !empty && g_enable_scalable_decimal_ops));
+    ASSERT_TRUE(r->getNextRow(false, false).empty());
+  };
+  ASSERT_NO_FATAL_FAILURE(check(0, NULL_DOUBLE, 0, true));
+  insert("(3,1),(NULL,1),(1,NULL)");
+  ASSERT_NO_FATAL_FAILURE(check(3, 3., UINT64_C(3000000000000), false));
+  if (g_enable_scalable_decimal_ops) {
+    // Each term fits int64; the numerator does not. Only run after checking
+    // this same query selected wide states for both aggregate targets.
+    insert("(6000000,1),(6000000,1)");
+    ASSERT_NO_FATAL_FAILURE(check(5, 4000001., UINT64_C(12000003000000000000), false));
+  }
+}
+
+TEST_P(DecimalProduct, ProductAvgGroupedCancellation) {
+  ddl("CREATE TABLE decimal_product_review (g INT NOT NULL, a DECIMAL(18,6), "
+      "b DECIMAL(18,6)) WITH (fragment_size=1);");
+  insert("(1,.000001,.000001),(2,NULL,1),(2,1,NULL),(3,-3,1)");
+  const auto check = [&](bool expanded) {
+    const auto r = query(
+        "SELECT g, AVG(a*b), COUNT(*) FROM decimal_product_review "
+        "GROUP BY g;");
+    ASSERT_NO_FATAL_FAILURE(expectProductAvgLayout(*r, 1, 12));
+    std::set<int64_t> seen;
+    for (int i = 0; i < 3; ++i) {
+      const auto row = r->getNextRow(false, false);
+      ASSERT_EQ(3u, row.size());
+      const auto g = v<int64_t>(row[0]);
+      ASSERT_TRUE(g >= 1 && g <= 3 && seen.insert(g).second);
+      const double avg = g == 1 ? (expanded ? 2e-13 : 1e-12)
+                                : (g == 2 ? NULL_DOUBLE : (expanded ? 0. : -3.));
+      EXPECT_DOUBLE_EQ(avg, v<double>(row[1]));
+      EXPECT_EQ(g == 1 ? (expanded ? 5 : 1) : (g == 2 || expanded ? 2 : 1),
+                v<int64_t>(row[2]));
+    }
+    ASSERT_TRUE(r->getNextRow(false, false).empty());
+  };
+  ASSERT_NO_FATAL_FAILURE(check(false));
+  if (g_enable_scalable_decimal_ops) {
+    // The scale-12 unit survives cancellation. An all-null group and a true
+    // zero average must also remain distinguishable after reducing fragments.
+    insert("(1,6000000,1),(1,6000000,1),(1,-6000000,1),(1,-6000000,1),(3,3,1)");
+    ASSERT_NO_FATAL_FAILURE(check(true));
+  }
+}
+
+TEST_P(DecimalProduct, ProductAvgRoundsCastInputs) {
+  ddl("CREATE TABLE decimal_product_review (a DECIMAL(18,6), b DECIMAL(18,6)) "
+      "WITH (fragment_size=1);");
+  insert("(-1.125,1),(-1.25,1),(NULL,1)");
+  const auto r = query(
+      "SELECT AVG(CAST(a*b AS DECIMAL(18,2))), AVG(a*b), COUNT(a) "
+      "FROM decimal_product_review;");
+  ASSERT_NO_FATAL_FAILURE(expectProductAvgLayout(*r, 0, 2));
+  ASSERT_NO_FATAL_FAILURE(expectProductAvgLayout(*r, 1, 12));
+  const auto row = r->getNextRow(false, false);
+  ASSERT_EQ(3u, row.size());
+  EXPECT_DOUBLE_EQ(-1.19, v<double>(row[0]));
+  EXPECT_DOUBLE_EQ(-1.1875, v<double>(row[1]));
+  EXPECT_EQ(2, v<int64_t>(row[2]));
+  EXPECT_TRUE(r->getNextRow(false, false).empty());
+}
+
+TEST_P(DecimalProduct, ProductAvgFeedsScalarConsumers) {
+  ddl("CREATE TABLE decimal_product_review (g INT NOT NULL, a DECIMAL(18,6), "
+      "b DECIMAL(18,6)) WITH (fragment_size=1);");
+  insert("(1,3,1),(2,2,1),(2,2,1),(3,NULL,1),(4,-9,1)");
+
+  const auto filtered = query(
+      "SELECT g, AVG(a*b), COUNT(*) FROM decimal_product_review "
+      "GROUP BY g HAVING AVG(a*b) > 2.5;");
+  const auto kept = filtered->getNextRow(false, false);
+  ASSERT_EQ(3u, kept.size());
+  EXPECT_EQ(1, v<int64_t>(kept[0]));
+  EXPECT_DOUBLE_EQ(3., v<double>(kept[1]));
+  EXPECT_EQ(1, v<int64_t>(kept[2]));
+  EXPECT_TRUE(filtered->getNextRow(false, false).empty());
+
+  const auto casted =
+      query("SELECT CAST(AVG(a*b) AS FLOAT) FROM decimal_product_review;");
+  const auto cast_row = casted->getNextRow(false, false);
+  ASSERT_EQ(1u, cast_row.size());
+  ASSERT_EQ(kFLOAT, casted->getColType(0).get_type());
+  EXPECT_FLOAT_EQ(-0.5f, v<float>(cast_row[0]));
+  EXPECT_TRUE(casted->getNextRow(false, false).empty());
+
+  const auto nested = query(
+      "SELECT MAX(m) FROM (SELECT g, AVG(a*b) AS m "
+      "FROM decimal_product_review GROUP BY g) q;");
+  const auto max_row = nested->getNextRow(false, false);
+  ASSERT_EQ(1u, max_row.size());
+  EXPECT_DOUBLE_EQ(3., v<double>(max_row[0]));
+  EXPECT_TRUE(nested->getNextRow(false, false).empty());
+
+  // Group 2 has the larger sum (4 > 3), but group 1 has the larger average.
+  const auto ordered = query(
+      "SELECT g, AVG(a*b) FROM decimal_product_review "
+      "GROUP BY g ORDER BY AVG(a*b) DESC NULLS LAST LIMIT 2;");
+  for (int64_t key : {1, 2}) {
+    const auto row = ordered->getNextRow(false, false);
+    ASSERT_EQ(2u, row.size());
+    EXPECT_EQ(key, v<int64_t>(row[0]));
+    EXPECT_DOUBLE_EQ(key == 1 ? 3. : 2., v<double>(row[1]));
+  }
+  EXPECT_TRUE(ordered->getNextRow(false, false).empty());
+}
+
+TEST_P(DecimalProduct, ProductAvgRejectsUnsupportedExactChainOnlyWhenEnabled) {
+  ddl("CREATE TABLE decimal_product_review (a DECIMAL(10,2), b DECIMAL(10,2));");
+  insert("(1.50,2.00),(-1.00,.50),(NULL,1.00)");
+  const auto ordinary = query(
+      "SELECT AVG(CAST(a AS DOUBLE)*b), AVG(a) "
+      "FROM decimal_product_review;");
+  for (size_t i = 0; i < 2; ++i) {
+    EXPECT_EQ(kDOUBLE, ordinary->getColType(i).get_type());
+    EXPECT_FALSE(ordinary->getColType(i).get_notnull());
+    EXPECT_EQ(WideDecimalLayout::None,
+              ordinary->getTargetInfos().at(i).wide_decimal_layout);
+  }
+  const auto row = ordinary->getNextRow(false, false);
+  ASSERT_EQ(2u, row.size());
+  EXPECT_DOUBLE_EQ(1.25, v<double>(row[0]));
+  EXPECT_DOUBLE_EQ(.25, v<double>(row[1]));
+  EXPECT_TRUE(ordinary->getNextRow(false, false).empty());
+
+  const std::string chain = "SELECT AVG(a*b*a*b) FROM decimal_product_review;";
+  if (g_enable_scalable_decimal_ops) {
+    try {
+      query(chain);
+      FAIL() << "accepted an unsupported exact AVG product";
+    } catch (const std::exception& e) {
+      EXPECT_NE(
+          std::string::npos,
+          std::string(e.what()).find("Unsupported DECIMAL product for scalable AVG"))
+          << e.what();
+    }
+  } else {
+    const auto stock = query(chain);
+    const auto chain_row = stock->getNextRow(false, false);
+    ASSERT_EQ(1u, chain_row.size());
+    EXPECT_DOUBLE_EQ(4.625, v<double>(chain_row[0]));
+    EXPECT_TRUE(stock->getNextRow(false, false).empty());
+  }
 }
 
 TEST_P(DecimalProduct, GroupedChargeKeepsScale) {

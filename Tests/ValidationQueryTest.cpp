@@ -10,6 +10,8 @@
 #include "Shared/ScalableDecimalOps.h"
 #include "ThriftHandler/DBHandler.h"
 
+#include <optional>
+
 using namespace TestHelpers;
 
 class BaseTestFixture : public DBHandlerTestFixture {
@@ -276,9 +278,9 @@ class DecimalResultWire : public DBHandlerTestFixture {
     DBHandlerTestFixture::TearDown();
   }
 
-  // Both public result layouts still transport DECIMAL as a double, not as text.
+  // Both DECIMAL (with a scale) and AVG's nullable DOUBLE use the real fields.
   void expectScalar(const std::string& query,
-                    int scale,
+                    std::optional<int> decimal_scale,
                     double expected,
                     bool is_null = false) {
     for (const bool columnar : {false, true}) {
@@ -289,8 +291,15 @@ class DecimalResultWire : public DBHandlerTestFixture {
       const auto& rs = result.row_set;
       ASSERT_EQ(columnar, rs.is_columnar);
       ASSERT_EQ(size_t(1), rs.row_desc.size());
-      ASSERT_EQ(TDatumType::DECIMAL, rs.row_desc[0].col_type.type);
-      ASSERT_EQ(scale, rs.row_desc[0].col_type.scale);
+      const auto& type = rs.row_desc[0].col_type;
+      if (decimal_scale) {
+        ASSERT_EQ(TDatumType::DECIMAL, type.type);
+        ASSERT_EQ(*decimal_scale, type.scale);
+      } else {
+        ASSERT_EQ(TDatumType::DOUBLE, type.type);
+        EXPECT_TRUE(type.nullable);
+        EXPECT_FALSE(type.is_array);
+      }
       if (columnar) {
         ASSERT_EQ(size_t(1), rs.columns.size());
         const auto& col = rs.columns[0];
@@ -356,6 +365,19 @@ TEST_F(DecimalResultWire, ProductExtremaUseExistingDecimalFields) {
   expectScalar("SELECT MIN(a*b) FROM decimal_result_wire;", 5, -0.3);
   expectScalar("SELECT MAX(a*b) FROM decimal_result_wire;", 5, 0.3);
   expectScalar("SELECT MAX(a*b) FROM decimal_result_wire WHERE a IS NULL;", 5, 0, true);
+}
+
+TEST_F(DecimalResultWire, ProductAverageReturnsNullableDoubleInBothLayouts) {
+  SCOPED_TRACE(::testing::Message()
+               << "scalable decimals: " << g_enable_scalable_decimal_ops);
+  sql("CREATE TABLE decimal_result_wire (a DECIMAL(15,2), b DECIMAL(15,3)) "
+      "WITH (fragment_size=2);");
+  sql("INSERT INTO decimal_result_wire VALUES "
+      "(2.00,0.500),(3.00,0.750),(-1.00,0.250),(0.00,1.000),(NULL,1.000);");
+  const std::string q = "SELECT AVG(a*b) FROM decimal_result_wire";
+  expectScalar(q + ";", std::nullopt, 0.75);
+  expectScalar(q + " WHERE a IS NULL;", std::nullopt, 0.0, true);
+  expectScalar(q + " WHERE a > 10;", std::nullopt, 0.0, true);
 }
 
 TEST_F(DecimalResultWire, EightProductsAndFinalCentsUseLegacyRealField) {

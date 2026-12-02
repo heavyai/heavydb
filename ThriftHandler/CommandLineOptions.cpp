@@ -116,7 +116,7 @@ void CommandLineOptions::fillOptions() {
           ->default_value(false)
           ->implicit_value(true),
       "Use wide exact arithmetic for supported native DECIMAL products and their "
-      "aggregates (SUM, MIN, MAX).");
+      "aggregates (SUM, MIN, MAX, AVG). AVG returns DOUBLE after division.");
   desc.add_options()("bigint-count",
                      po::value<bool>(&g_bigint_count)
                          ->default_value(g_bigint_count)

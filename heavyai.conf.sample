@@ -7,9 +7,9 @@ verbose = false
 
 # Leave false for ordinary HeavyDB DECIMAL arithmetic. Set true at server
 # startup for wide exact arithmetic on supported native DECIMAL products and
-# their SUM, MIN and MAX, such as TPC-H price/discount/tax calculations.
-# This does not widen unrelated SUM(column), AVG or window functions, change
-# public result wire types, or retry a query after overflow.
+# their SUM, MIN, MAX and AVG. Product AVG merges exact sums and non-NULL
+# counts before returning DOUBLE. This does not widen base-column or window
+# aggregates, change public result wire types, or retry a query after overflow.
 enable-scalable-decimal-ops = false
 
 [web]

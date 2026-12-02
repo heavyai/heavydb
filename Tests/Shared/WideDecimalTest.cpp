@@ -2,12 +2,15 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
+#include "QueryEngine/WideDecimalAverage.h"
 #include "Shared/WideDecimal.h"
 
 #include <gtest/gtest.h>
 #include <boost/multiprecision/cpp_int.hpp>
 
 #include <array>
+#include <cmath>
+#include <cstring>
 #include <limits>
 #include <random>
 
@@ -174,6 +177,82 @@ TEST(WideDecimal, PartitionAndScaleOracle) {
     const unsigned to = rand() % (precision + 1);
     check_conversion(sum, from, precision, to);
     check_conversion(extend(multiply(int64_t(i) - 600, int64_t(i))), from, precision, to);
+  }
+}
+
+TEST(WideDecimalAverage, RoundsFullRatioAtAdjacentMidpoints) {
+  constexpr uint64_t count = uint64_t{1} << 54;
+  struct Midpoint {
+    uint64_t numerator;
+    double lower, even, upper;
+  };
+  for (const auto& m :
+       {Midpoint{count + 2, 1.0, 1.0, 0x1.0000000000001p0},
+        Midpoint{
+            count + 6, 0x1.0000000000001p0, 0x1.0000000000002p0, 0x1.0000000000002p0},
+        Midpoint{2 * count - 2, 0x1.fffffffffffffp0, 2.0, 2.0}}) {
+    const cpp_int midpoint = m.numerator * pow10(50);
+    for (int sign : {-1, 1}) {
+      // One coefficient unit decides the rounding direction. Converting the
+      // sum to binary64 before division loses that distinction.
+      for (int delta : {-1, 0, 1}) {
+        const auto input = coefficient(sign * (midpoint + delta));
+        const double expected = sign * (delta < 0   ? m.lower
+                                        : delta > 0 ? m.upper
+                                                    : m.even);
+        EXPECT_EQ(expected, average_to_double(input, count, 50));
+      }
+    }
+  }
+}
+
+// Express a normal positive binary64 exactly in units of the smallest subnormal.
+cpp_int binary64_units(uint64_t bits) {
+  constexpr uint64_t hidden = uint64_t{1} << 52;
+  return cpp_int(hidden | (bits & (hidden - 1))) << ((bits >> 52) - 1);
+}
+
+TEST(WideDecimalAverage, ExactRoundingIntervalOracle) {
+  auto check = [](const Int256& input, uint64_t count, unsigned scale) {
+    const double result = average_to_double(input, count, scale);
+    const cpp_int n = integer(input);
+    EXPECT_EQ(n < 0, std::signbit(result));
+    if (!n) {
+      EXPECT_EQ(0.0, result);
+      return;
+    }
+    const double mag = std::abs(result);
+    ASSERT_GE(mag, 0x1p-318);
+    ASSERT_LE(mag, 0x1p255);
+    uint64_t bits;
+    static_assert(sizeof(bits) == sizeof(mag));
+    std::memcpy(&bits, &mag, sizeof(bits));
+    // Compare the exact rational to both surrounding half-ulp boundaries.
+    // Odd significands do not own either tie. No float division in the oracle.
+    const cpp_int twice_n = abs(n) << 1075;
+    const cpp_int d = count * pow10(scale);
+    const cpp_int center = binary64_units(bits);
+    const cpp_int lower = (binary64_units(bits - 1) + center) * d;
+    const cpp_int upper = (binary64_units(bits + 1) + center) * d;
+    EXPECT_TRUE((bits & 1) ? lower < twice_n && twice_n < upper
+                           : lower <= twice_n && twice_n <= upper);
+  };
+  const uint64_t max_count = std::numeric_limits<uint64_t>::max();
+  const cpp_int limit = cpp_int(1) << 255;
+  for (unsigned scale : {0u, 1u, 38u, 54u, 76u}) {
+    for (uint64_t count : {uint64_t{1}, max_count}) {
+      check(coefficient(0), count, scale);
+      check(coefficient(-1), count, scale);
+      check(coefficient(1), count, scale);
+      check(coefficient(-limit), count, scale);
+      check(coefficient(limit - 1), count, scale);
+    }
+  }
+  std::mt19937_64 rand(2783);
+  for (unsigned i = 0; i < 1000; ++i) {
+    const Int256 input{{rand(), rand(), rand(), rand()}};
+    const uint64_t count = rand();
+    check(input, count ? count : 1, i % 77);
   }
 }
 }  // namespace
