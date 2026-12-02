@@ -13,6 +13,7 @@
 
 #include "DataMgr/Allocators/CudaAllocator.h"
 #include "DataMgr/BufferMgr/BufferMgr.h"
+#include "QueryEngine/ArrowResultSet.h"
 #include "QueryEngine/ColumnarResults.h"
 #ifdef HAVE_CUDA
 #include "QueryEngine/DeviceColumnarFragmentStats.h"
@@ -81,6 +82,127 @@ bool skip_tests(const ExecutorDeviceType device_type) {
     LOG(WARNING) << "GPU not available, skipping GPU tests"; \
     continue;                                                \
   }
+
+TEST(SparseArrowDictionary, StoredAndTransientIdsAcrossSegments) {
+  ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline] {
+    g_enable_result_reduction_pipeline = pipeline;
+  };
+  constexpr size_t n = 10017;  // Above the parallel collection threshold.
+  auto owner = std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(),
+                                                   Executor::UNITARY_EXECUTOR_ID);
+  const shared::StringDictKey key{-1, 7};
+  auto dict =
+      std::make_shared<StringDictionary>(key, "", /*isTemp=*/true, /*recover=*/false);
+  dict->getOrAdd("unused");
+  const int32_t stored = dict->getOrAdd("stored");
+  auto* proxy = owner->addStringDict(dict, key, dict->storageEntryCount());
+  const int32_t transient = proxy->getOrAddTransient(std::string_view{"transient"});
+  ASSERT_GE(stored, 0);
+  ASSERT_LT(transient, -1);
+  const int32_t null_id = inline_int_null_value<int32_t>();
+  SQLTypeInfo text(kTEXT, false);
+  text.set_compression(kENCODING_DICT);
+  text.set_comp_param(key.dict_id);
+  text.setStringDictKey(key);
+  text.set_size(4);
+  const TargetInfo target{false, kMIN, text, SQLTypeInfo(kNULLT), false, false};
+  QueryMemoryDescriptor desc(QueryDescriptionType::Projection, 0, 0, false, {8});
+  desc.setEntryCount(n);
+  desc.addColSlotInfo({{4, 8}});
+  desc.addColSlotInfo({{4, 8}});
+  auto rows = std::make_shared<ResultSet>(std::vector<TargetInfo>{target, target},
+                                          ExecutorDeviceType::CPU,
+                                          desc,
+                                          owner,
+                                          0,
+                                          0);
+  auto* buffer = rows->allocateStorage()->getUnderlyingBuffer();
+  for (size_t r = 0; r < n; ++r) {
+    auto* row = buffer + r * desc.getRowSize();
+    write_int(row, r, 8);
+    write_int(row + desc.getColOffInBytes(0), r % 2 ? transient : stored, 8);
+    write_int(row + desc.getColOffInBytes(1), r % 3 ? stored : null_id, 8);
+  }
+  for (const bool pipeline : {false, true}) {
+    SCOPED_TRACE(pipeline);
+    g_enable_result_reduction_pipeline = pipeline;
+    const auto pairs = rows->getUniqueStringsForDictEncodedTargetCols({1, 0});
+    ASSERT_EQ(2u, pairs.size());
+    for (size_t i = 0; i < pairs.size(); ++i) {
+      const auto& [ids, strings] = pairs[i];
+      ASSERT_EQ(i ? 2u : 1u, ids.size());
+      ASSERT_EQ(ids.size(), strings.size());
+      std::map<int32_t, std::string> expected{{stored, "stored"}};
+      if (i) {
+        expected.emplace(transient, "transient");
+      }
+      for (size_t j = 0; j < ids.size(); ++j) {
+        ASSERT_EQ(1u, expected.count(ids[j]));
+        EXPECT_EQ(expected.at(ids[j]), strings[j]);
+        expected.erase(ids[j]);
+      }
+      EXPECT_TRUE(expected.empty());
+    }
+    // Force the sparse path for both columns even though the dictionary is tiny.
+    ArrowResultSetConverter converter(rows,
+                                      nullptr,
+                                      ExecutorDeviceType::CPU,
+                                      0,
+                                      {"a", "b"},
+                                      -1,
+                                      ArrowTransport::WIRE,
+                                      std::numeric_limits<size_t>::max(),
+                                      0.0);
+    const auto batch = converter.convertToArrow();
+    ASSERT_EQ(static_cast<int64_t>(n), batch->num_rows());
+    for (int c = 0; c < 2; ++c) {
+      const auto col =
+          std::dynamic_pointer_cast<arrow::DictionaryArray>(batch->column(c));
+      ASSERT_TRUE(col);
+      const auto values =
+          std::dynamic_pointer_cast<arrow::StringArray>(col->dictionary());
+      ASSERT_TRUE(values);
+      ASSERT_EQ(c ? 1 : 2, values->length());
+      for (size_t r = 0; r < n; ++r) {
+        const bool is_null = c && r % 3 == 0;
+        ASSERT_EQ(is_null, col->IsNull(r));
+        if (!is_null) {
+          const auto idx = col->GetValueIndex(r);
+          ASSERT_GE(idx, 0);
+          ASSERT_LT(idx, values->length());
+          ASSERT_EQ(!c && r % 2 ? "transient" : "stored", values->GetString(idx));
+        }
+      }
+    }
+  }
+}
+
+TEST(SparseArrowDictionary, DistinctArrayElements) {
+  auto qr = QR::get();
+  qr->runDDLStatement("CREATE TABLE sparse_array_ids (a TEXT[] ENCODING DICT(32));");
+  ScopeGuard cleanup = [qr, pipeline = g_enable_result_reduction_pipeline] {
+    g_enable_result_reduction_pipeline = pipeline;
+    qr->runDDLStatement("DROP TABLE sparse_array_ids;");
+  };
+  for (const auto values : {"{'x', NULL, 'x'}", "{}", "NULL", "{'y', 'x'}"}) {
+    qr->runSQL("INSERT INTO sparse_array_ids VALUES (" + std::string(values) + ");",
+               ExecutorDeviceType::CPU);
+  }
+  auto rows = qr->runSQL("SELECT a FROM sparse_array_ids;", ExecutorDeviceType::CPU);
+  auto* proxy = rows->getStringDictionaryProxy(rows->getColType(0).getStringDictKey());
+  ASSERT_NE(nullptr, proxy);
+  for (const bool pipeline : {false, true}) {
+    g_enable_result_reduction_pipeline = pipeline;
+    const auto [ids, strings] = rows->getUniqueStringsForDictEncodedTargetCol(0);
+    ASSERT_EQ(2u, ids.size());
+    ASSERT_EQ(2u, strings.size());
+    EXPECT_EQ((std::set<std::string>{"x", "y"}),
+              (std::set<std::string>{strings.begin(), strings.end()}));
+    for (size_t i = 0; i < ids.size(); ++i) {
+      EXPECT_EQ(proxy->getIdOfString(strings[i]), ids[i]);
+    }
+  }
+}
 
 TEST(SortedInputCache, IdentityIncludesLogicalOrderAndSlice) {
   const auto key = [](std::list<Analyzer::OrderEntry> entries,
