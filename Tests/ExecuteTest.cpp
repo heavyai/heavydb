@@ -8425,6 +8425,40 @@ TEST_F(Select, JoinKeyNormalizationMixedTextResidual) {
   }
 }
 
+TEST_F(Select, UnaryAndDecimalJoinKeysKeepTheirValues) {
+  const auto cpu = ExecutorDeviceType::CPU;
+  run_ddl_statement("CREATE TABLE join_ops_a (id INT, k BIGINT);");
+  ScopeGuard drop_a = [] { run_ddl_statement("DROP TABLE join_ops_a;"); };
+  run_ddl_statement("CREATE TABLE join_ops_b (id INT, k BIGINT, d DECIMAL(8,2));");
+  ScopeGuard drop_b = [] { run_ddl_statement("DROP TABLE join_ops_b;"); };
+  run_multiple_agg("INSERT INTO join_ops_a VALUES (1,-2),(2,2),(3,100),(4,NULL);", cpu);
+  run_multiple_agg("INSERT INTO join_ops_b VALUES (7,2,1.00),(8,-2,2.00),(9,NULL,NULL);",
+                   cpu);
+  ScopeGuard restore = [normalize = g_enable_join_key_normalization,
+                        reuse = g_use_query_resultset_cache] {
+    g_enable_join_key_normalization = normalize;
+    g_use_query_resultset_cache = reuse;
+  };
+  g_use_query_resultset_cache = false;
+  for (bool normalize : {false, true}) {
+    g_enable_join_key_normalization = normalize;
+    for (const auto& [condition, expected] :
+         std::vector<std::pair<std::string, std::vector<int64_t>>>{
+             {"a.k = -b.k", {17, 28}}, {"a.k = CAST(b.d AS BIGINT)", {28}}}) {
+      const auto sql =
+          "SELECT 10*a.id + b.id AS matched FROM join_ops_a a "
+          "JOIN join_ops_b b ON " +
+          condition + " ORDER BY matched;";
+      auto rows = QR::get()->runSQL(sql, cpu, true, true);
+      std::vector<int64_t> actual;
+      for (size_t i = 0; i < rows->rowCount(); ++i) {
+        actual.push_back(v<int64_t>(rows->getNextRow(false, false).at(0)));
+      }
+      EXPECT_EQ(expected, actual) << sql << " normalization=" << normalize;
+    }
+  }
+}
+
 TEST_F(Select, MixedJoinKeysKeepSqlComparisonTypes) {
   SKIP_WITH_TEMP_TABLES();
   const auto cpu = ExecutorDeviceType::CPU;
