@@ -197,18 +197,36 @@ bool requires_raw_columnar_copy_normalization(const SQLTypeInfo& target_type) {
 }
 
 bool can_use_direct_columnar_conversion(const ResultSet& rows,
-                                        const std::vector<SQLTypeInfo>& target_types) {
+                                        const std::vector<SQLTypeInfo>& target_types,
+                                        const RowSetMemoryOwner* output_owner) {
   if (!rows.isDirectColumnarConversionPossible()) {
     return false;
   }
   const auto query_type = rows.getQueryDescriptionType();
   const bool dense_result = rows.rowCount() == rows.entryCount();
   if (query_type == QueryDescriptionType::TableFunction) {
-    return dense_result &&
-           std::any_of(
-               target_types.begin(), target_types.end(), [](const auto& target_type) {
-                 return target_type.usesFlatBuffer();
-               });
+    if (!dense_result) {
+      return false;
+    }
+    if (std::any_of(target_types.begin(), target_types.end(), [](const auto& ti) {
+          return ti.usesFlatBuffer();
+        })) {
+      return true;
+    }
+    // Native scalar UDTFs write dense columns at the target width. Alias only
+    // an identical representation whose arena also holds the columnar result.
+    if (rows.getRowSetMemOwner().get() != output_owner) {
+      return false;
+    }
+    for (size_t i = 0; i < target_types.size(); ++i) {
+      const auto& ti = target_types[i];
+      if (ti != rows.getColType(i) || ti.is_varlen() || ti.usesFlatBuffer() ||
+          requires_raw_columnar_copy_normalization(ti) ||
+          !can_zero_copy_columnar_result(rows, i, ti)) {
+        return false;
+      }
+    }
+    return true;
   }
   const bool raw_columnar_copy_query = query_type == QueryDescriptionType::Projection;
   if (raw_columnar_copy_query && !dense_result) {
@@ -432,7 +450,8 @@ ColumnarResults::ColumnarResults(std::shared_ptr<RowSetMemoryOwner> row_set_mem_
                                  const std::optional<size_t> selected_column_idx,
                                  const std::vector<size_t>& selected_column_indices)
     : column_buffers_(num_columns)
-    , direct_columnar_conversion_(can_use_direct_columnar_conversion(rows, target_types))
+    , direct_columnar_conversion_(
+          can_use_direct_columnar_conversion(rows, target_types, row_set_mem_owner.get()))
     , num_rows_(direct_columnar_conversion_ ? rows.entryCount() : rows.rowCount())
     , target_types_(target_types)
     , parallel_conversion_(is_parallel_execution_enforced ||
@@ -1633,7 +1652,7 @@ void ColumnarResults::copyAllNonLazyColumns(
   };
 
   // parallelized by assigning each column to a thread
-  std::vector<std::future<void>> direct_copy_threads;
+  std::vector<threading::future<void>> direct_copies;
   for (size_t col_idx = 0; col_idx < num_columns; col_idx++) {
     if (selected_column_idx_ && col_idx != *selected_column_idx_) {
       continue;
@@ -1650,29 +1669,24 @@ void ColumnarResults::copyAllNonLazyColumns(
         // zero-copy columnar conversion.
         UNREACHABLE();
       }
-      direct_copy_threads.push_back(std::async(
-          std::launch::async,
-          [&rows, this](const size_t column_index) {
-            const auto& target_type = target_types_[column_index];
-            if (!target_type.usesFlatBuffer() &&
-                rows.isZeroCopyColumnarConversionPossible(column_index) &&
-                get_columnar_padded_width(rows, column_index) !=
-                    static_cast<size_t>(target_type.get_size())) {
-              copy_dense_columnar_buffer(
-                  rows, column_index, target_type, column_buffers_[column_index]);
-            } else {
-              size_t column_size = rows.getColumnarBufferSize(column_index);
-              rows.copyColumnIntoBuffer(
-                  column_index, column_buffers_[column_index], column_size);
-            }
-          },
-          col_idx));
+      direct_copies.emplace_back(threading::async([&rows, this, column_index = col_idx] {
+        const auto& target_type = target_types_[column_index];
+        if (!target_type.usesFlatBuffer() &&
+            rows.isZeroCopyColumnarConversionPossible(column_index) &&
+            get_columnar_padded_width(rows, column_index) !=
+                static_cast<size_t>(target_type.get_size())) {
+          copy_dense_columnar_buffer(
+              rows, column_index, target_type, column_buffers_[column_index]);
+        } else {
+          size_t column_size = rows.getColumnarBufferSize(column_index);
+          rows.copyColumnIntoBuffer(
+              column_index, column_buffers_[column_index], column_size);
+        }
+      }));
     }
   }
 
-  for (auto& child : direct_copy_threads) {
-    child.get();
-  }
+  finish_compaction_workers(direct_copies);
 }
 
 namespace {
