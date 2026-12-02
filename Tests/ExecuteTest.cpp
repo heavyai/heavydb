@@ -71,6 +71,7 @@ extern unsigned g_trivial_loop_join_threshold;
 extern bool g_enable_bbox_intersect_hashjoin;
 extern bool g_enable_bitmap_hashjoin;
 extern bool g_enable_ranked_bitmap_hashjoin;
+extern bool g_enable_partitioned_baseline_gpu_reduction;
 extern double g_gpu_mem_limit_percent;
 extern size_t g_parallel_top_min;
 extern size_t g_parallel_top_max;
@@ -12764,6 +12765,109 @@ void assertInt64RowsEqual(const std::shared_ptr<ResultSet>& rows,
                           const std::vector<std::vector<int64_t>>& expected);
 void assertInt64RowSetEqual(const std::shared_ptr<ResultSet>& rows,
                             std::vector<std::vector<int64_t>> expected);
+
+TEST(MultiGpuGroupBy, MergeSplitKeys) {
+#ifndef HAVE_CUDA
+  GTEST_SKIP() << "Requires a CUDA build";
+#else
+  const auto* mgr = QR::get()->getSession()->getCatalog().getDataMgr().getCudaMgr();
+  if (!mgr || mgr->getDeviceCount() < 2) {
+    GTEST_SKIP() << "Requires at least two visible GPUs";
+  }
+  ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline,
+                        partitioned = g_enable_partitioned_baseline_gpu_reduction,
+                        retry = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry,
+                        reuse = g_use_query_resultset_cache,
+                        columnar = g_enable_columnar_output,
+                        devices = g_max_num_gpu_per_query] {
+    g_enable_result_reduction_pipeline = pipeline;
+    g_enable_partitioned_baseline_gpu_reduction = partitioned;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step;
+    g_use_query_resultset_cache = reuse;
+    g_enable_columnar_output = columnar;
+    g_max_num_gpu_per_query = devices;
+  };
+  g_enable_partitioned_baseline_gpu_reduction = false;
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = false;
+  g_use_query_resultset_cache = g_enable_columnar_output = false;
+  g_max_num_gpu_per_query = 2;
+
+  const std::string table{"gpu_merge_split_keys"};
+  const auto drop = "DROP TABLE IF EXISTS " + table + ";";
+  run_ddl_statement(drop);
+  ScopeGuard cleanup = [&] { run_ddl_statement(drop); };
+  run_ddl_statement(
+      "CREATE TABLE " + table +
+      "(k BIGINT NOT NULL, h INT NOT NULL, s INT NOT NULL, v BIGINT NOT NULL)"
+      " WITH (FRAGMENT_SIZE=4);");
+  // (7,11) and (7,22) are common; the other three groups are fragment-local.
+  run_multiple_agg(
+      "INSERT INTO " + table +
+          " VALUES (7,11,0,1),(7,11,0,2),(7,22,20000,4),(1000000007,33,0,8);",
+      ExecutorDeviceType::CPU);
+  run_multiple_agg(
+      "INSERT INTO " + table +
+          " VALUES (7,11,0,16),(7,22,20000,32),(7,44,20000,64),(-1000000007,55,0,128);",
+      ExecutorDeviceType::CPU);
+
+  for (const bool pipeline : {false, true}) {
+    g_enable_result_reduction_pipeline = pipeline;
+    const auto check = [&](const char* label,
+                           const std::string& sql,
+                           QueryDescriptionType layout,
+                           std::vector<std::vector<int64_t>> expected) {
+      SCOPED_TRACE(::testing::Message() << sql << " pipeline=" << pipeline);
+      LOG(INFO) << "MultiGpuGroupBy BEGIN " << label << " pipeline=" << int(pipeline);
+      const auto rows = run_multiple_agg(sql, ExecutorDeviceType::GPU);
+      ASSERT_TRUE(rows);
+      const auto& qmd = rows->getQueryMemDesc();
+      ASSERT_EQ(layout, qmd.getQueryDescriptionType());
+      if (layout == QueryDescriptionType::GroupByBaselineHash) {
+        EXPECT_EQ(2u, qmd.getGroupbyColCount());
+        if (!pipeline) {
+          EXPECT_FALSE(rows->isBaselineHashDenseForReduction());
+        }
+      } else if (layout == QueryDescriptionType::GroupByPerfectHash) {
+        EXPECT_TRUE(qmd.hasKeylessHash());
+        EXPECT_EQ(1u, qmd.getGroupbyColCount());
+        EXPECT_EQ(20000, qmd.getMaxVal() - qmd.getMinVal());
+      }
+      std::vector<ResultSet::DeviceRowwiseBufferFragment> fragments;
+      const bool retained = rows->getDeviceRowwiseBufferFragments(fragments);
+      if (!pipeline) {
+        EXPECT_FALSE(retained);
+      }
+      EXPECT_FALSE(rows->isEmpty());
+      ASSERT_NO_FATAL_FAILURE(assertInt64RowSetEqual(rows, std::move(expected)));
+      EXPECT_TRUE(rows->getNextRow(true, true).empty());
+      LOG(INFO) << "MultiGpuGroupBy END " << label << " pipeline=" << int(pipeline)
+                << " dense=" << rows->isBaselineHashDenseForReduction()
+                << " retained=" << retained << " entries=" << rows->entryCount();
+    };
+    const auto baseline = QueryDescriptionType::GroupByBaselineHash;
+    const auto groups = " FROM " + table + " GROUP BY k,h;";
+    check("all_keys",
+          "SELECT k,h,COUNT(*),SUM(v)" + groups,
+          baseline,
+          {{7, 11, 3, 19},
+           {7, 22, 2, 36},
+           {7, 44, 1, 64},
+           {1000000007, 33, 1, 8},
+           {-1000000007, 55, 1, 128}});
+    check(
+        "hidden_key",
+        "SELECT k,COUNT(*),SUM(v)" + groups,
+        baseline,
+        {{7, 3, 19}, {7, 2, 36}, {7, 1, 64}, {1000000007, 1, 8}, {-1000000007, 1, 128}});
+    check("keyless",
+          "SELECT COUNT(*), SUM(v) FROM " + table + " GROUP BY s;",
+          QueryDescriptionType::GroupByPerfectHash,
+          {{5, 155}, {3, 100}});
+  }
+#endif
+}
 
 TEST_F(Select, GpuSharedMemoryKeyedAndReductionPolicies) {
   constexpr auto gpu = ExecutorDeviceType::GPU;
