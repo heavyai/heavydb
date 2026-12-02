@@ -4923,6 +4923,76 @@ TEST(MoreReduce, MissingValuesKeyless) {
   }
 }
 
+TEST(MoreReduce, ImplicitInitialValuesFollowModeAndGeometrySlots) {
+  ScopeGuard restore = [saved = g_enable_result_reduction_pipeline] {
+    g_enable_result_reduction_pipeline = saved;
+  };
+  const SQLTypeInfo result{kBIGINT, false}, arg{kINT, true};
+  const TargetInfo sum{true, kSUM, result, arg, true, false};
+  const auto owner = std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(),
+                                                         Executor::UNITARY_EXECUTOR_ID);
+  for (const size_t geo_slots : {1u, 4u}) {
+    const SQLTypeInfo geometry{geo_slots == 1 ? kPOINT : kPOLYGON, true};
+    const TargetInfo geo{
+        false, kMIN, geometry, SQLTypeInfo(kNULLT), false, false, geo_slots == 1};
+    QueryMemoryDescriptor desc(QueryDescriptionType::Projection, 0, 0, false, {8});
+    desc.setEntryCount(1);
+    desc.addColSlotInfo(std::vector<std::tuple<int8_t, int8_t>>(geo_slots, {8, 8}));
+    desc.addColSlotInfo({{8, 8}});
+    for (const bool pipeline : {false, true}) {
+      g_enable_result_reduction_pipeline = pipeline;
+      std::vector<int64_t> expected(geo_slots, 0);
+      expected.push_back(pipeline ? int64_t{0xdeadbeef} : NULL_BIGINT);
+      ResultSet inferred({geo, sum}, ExecutorDeviceType::CPU, desc, owner, 0, 0);
+      inferred.allocateStorage();
+      EXPECT_EQ(expected, inferred.getTargetInitVals());
+      ResultSet supplied({geo, sum}, ExecutorDeviceType::CPU, desc, owner, 0, 0);
+      expected.back() = 91;
+      supplied.allocateStorage(expected);
+      EXPECT_EQ(expected, supplied.getTargetInitVals());
+    }
+  }
+}
+
+TEST(MoreReduce, ColumnarPerfectInitSkipsInterleavedMappedKey) {
+  ScopeGuard restore = [saved = g_enable_result_reduction_pipeline] {
+    g_enable_result_reduction_pipeline = saved;
+  };
+  const SQLTypeInfo type{kBIGINT, false}, null_type{kNULLT, false};
+  const std::vector<TargetInfo> targets{{true, kCOUNT, type, null_type, true, false},
+                                        {false, kMIN, type, null_type, false, false},
+                                        {true, kSUM, type, type, true, false}};
+  QueryMemoryDescriptor desc(QueryDescriptionType::GroupByPerfectHash, 7, 7, false, {8});
+  desc.setEntryCount(1);
+  desc.setOutputColumnar(true);
+  desc.addColSlotInfo({{8, 8}});
+  desc.addColSlotInfo({{0, 0}});
+  desc.addColSlotInfo({{8, 8}});
+  desc.setAllTargetGroupbyIndices({-1, 0, -1});
+  const auto executor = Executor::UNITARY_EXECUTOR_ID;
+  auto owner =
+      std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(), executor);
+  for (const bool pipeline : {false, true}) {
+    g_enable_result_reduction_pipeline = pipeline;
+    ResultSet lhs(targets, ExecutorDeviceType::CPU, desc, owner, 0, 0);
+    ResultSet rhs(targets, ExecutorDeviceType::CPU, desc, owner, 0, 0);
+    auto left = lhs.allocateStorage();
+    auto right = rhs.allocateStorage();
+    ASSERT_EQ((std::vector<int64_t>{0, NULL_BIGINT}), lhs.getTargetInitVals());
+    ASSERT_EQ(3 * sizeof(int64_t), desc.getBufferSizeBytes(ExecutorDeviceType::CPU));
+    const std::array<int64_t, 3> a{{7, 2, NULL_BIGINT}}, b{{7, 3, 13}};
+    std::copy(
+        a.begin(), a.end(), reinterpret_cast<int64_t*>(left->getUnderlyingBuffer()));
+    std::copy(
+        b.begin(), b.end(), reinterpret_cast<int64_t*>(right->getUnderlyingBuffer()));
+    left->reduce(*right, {}, ReductionCode{}, executor);
+    const auto values = reinterpret_cast<const int64_t*>(left->getUnderlyingBuffer());
+    EXPECT_EQ(7, values[0]);
+    EXPECT_EQ(5, values[1]);
+    EXPECT_EQ(13, values[2]);
+  }
+}
+
 TEST(MoreReduce, OffsetRewrite) {
   std::vector<TargetInfo> target_infos;
   SQLTypeInfo bigint_ti(kBIGINT, false);
