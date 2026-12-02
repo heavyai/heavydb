@@ -705,13 +705,21 @@ void QueryFragmentDescriptor::checkDeviceMemoryUsage(
       available_gpu_mem_bytes_[device_id] * gpu_input_mem_limit_percent_;
   if (!g_enable_result_reduction_pipeline) {
     auto& tuple_count = tuple_count_per_device_[device_id];
-    if (fragment.getNumTuples() > std::numeric_limits<size_t>::max() - tuple_count) {
+    const auto fragment_rows = fragment.getNumTuples();
+    if (fragment_rows > std::numeric_limits<size_t>::max() - tuple_count) {
+      LOG(WARNING) << "Input tuple count on device " << device_id << " exceeds size_t";
       throw QueryMustRunOnCpu();
     }
-    tuple_count += fragment.getNumTuples();
-    if (num_bytes_for_row && tuple_count > gpu_bytes_limit / num_bytes_for_row) {
+    tuple_count += fragment_rows;
+    size_t required_bytes;
+    if (__builtin_mul_overflow(tuple_count, num_bytes_for_row, &required_bytes)) {
+      LOG(WARNING) << "Input byte count on device " << device_id << " exceeds size_t"
+                   << " (available device memory: " << gpu_bytes_limit << " bytes)";
+      throw QueryMustRunOnCpu();
+    }
+    if (required_bytes > gpu_bytes_limit) {
       LOG(WARNING) << "Not enough memory on device " << device_id
-                   << " for input chunks totaling more than " << gpu_bytes_limit
+                   << " for input chunks totaling " << required_bytes
                    << " bytes (available device memory: " << gpu_bytes_limit << " bytes)";
       throw QueryMustRunOnCpu();
     }
