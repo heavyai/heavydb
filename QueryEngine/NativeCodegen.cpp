@@ -79,6 +79,7 @@ static_assert(false, "LLVM Version >= 14 is required.");
 
 #include "CudaMgr/CudaMgr.h"
 #include "Geospatial/GeosVersion.h"
+#include "QueryEngine/CachedCubinLoad.h"
 #include "QueryEngine/CodeGenerator.h"
 #include "QueryEngine/CodegenHelper.h"
 #include "QueryEngine/DotProductReturnTypes.h"
@@ -1459,6 +1460,26 @@ void remove_gpu_cubin_cache_file(const boost::filesystem::path& cache_file,
   remove_gpu_cubin_cache_file_unlocked(cache_file, reason);
 }
 
+std::shared_ptr<GpuCompilationContext> load_cached_cubin(
+    CachedCubin& cached,
+    const std::string& function_name,
+    const std::set<int>& device_ids,
+    const CudaMgr_Namespace::CudaMgr* cuda_mgr) {
+  return gpu_cubin_cache::load_or_invalidate(
+      [&] {
+        auto context = std::make_shared<GpuCompilationContext>(std::move(cached.cubin),
+                                                               function_name);
+        context->createGpuDeviceCompilationContextForDevices(
+            device_ids, cuda_mgr, /*parallel_load=*/true);
+        return context;
+      },
+      [&](const auto& error) {
+        remove_gpu_cubin_cache_file(
+            cached.path,
+            "invalid cached module for " + function_name + ": " + error.what());
+      });
+}
+
 void prune_gpu_cubin_cache_unlocked(
     const boost::filesystem::path& cache_dir,
     const boost::filesystem::path& current_generation_dir) {
@@ -1988,13 +2009,11 @@ std::shared_ptr<GpuCompilationContext> CodeGenerator::generateNativeGPUCode(
     auto cached_cubin = read_gpu_cubin_cache(
         code_cache_key, gpu_target.cuda_mgr, /*require_current_executable=*/false);
     if (cached_cubin && cached_cubin->ptx_digest == ptx_digest) {
-      try {
-        auto gpu_compilation_context = std::make_shared<GpuCompilationContext>(
-            std::move(cached_cubin->cubin), wrapper_func->getName().str());
-        gpu_compilation_context->createGpuDeviceCompilationContextForDevices(
-            executor->getAvailableDevicesToProcessQuery(),
-            gpu_target.cuda_mgr,
-            /*parallel_load=*/true);
+      if (auto gpu_compilation_context =
+              load_cached_cubin(*cached_cubin,
+                                wrapper_func->getName().str(),
+                                executor->getAvailableDevicesToProcessQuery(),
+                                gpu_target.cuda_mgr)) {
         // Record trust only after this exact executable reproduced the cached PTX and
         // CUDA loaded the module on every selected device. Future restarts can then skip
         // GPU code generation entirely.
@@ -2003,10 +2022,6 @@ std::shared_ptr<GpuCompilationContext> CodeGenerator::generateNativeGPUCode(
                               gpu_compilation_context->cubinResult(),
                               ptx_digest);
         return gpu_compilation_context;
-      } catch (const std::exception& e) {
-        remove_gpu_cubin_cache_file(cached_cubin->path,
-                                    "failed to load PTX-validated GPU module for " +
-                                        wrapper_func->getName().str() + ": " + e.what());
       }
     }
   }
@@ -2058,18 +2073,13 @@ std::shared_ptr<CompilationContext> Executor::optimizeAndCodegenGPU(
         read_gpu_cubin_cache(key, cuda_mgr, /*require_current_executable=*/true);
   }
   if (cached_cubin) {
-    try {
-      auto compilation_context = std::make_shared<GpuCompilationContext>(
-          std::move(cached_cubin->cubin), multifrag_query_func->getName().str());
-      compilation_context->createGpuDeviceCompilationContextForDevices(
-          getAvailableDevicesToProcessQuery(), cuda_mgr, /*parallel_load=*/true);
+    if (auto compilation_context =
+            load_cached_cubin(*cached_cubin,
+                              multifrag_query_func->getName().str(),
+                              getAvailableDevicesToProcessQuery(),
+                              cuda_mgr)) {
       QueryEngine::getInstance()->gpu_code_accessor->put(key, compilation_context);
-      return std::dynamic_pointer_cast<CompilationContext>(compilation_context);
-    } catch (const std::exception& e) {
-      remove_gpu_cubin_cache_file(cached_cubin->path,
-                                  "failed to load cached GPU module for " +
-                                      multifrag_query_func->getName().str() + ": " +
-                                      e.what());
+      return compilation_context;
     }
   }
 
@@ -2107,7 +2117,9 @@ std::shared_ptr<CompilationContext> Executor::optimizeAndCodegenGPU(
                                                                co,
                                                                gpu_target,
                                                                key);
-  } catch (CudaMgr_Namespace::CudaErrorException& cuda_error) {
+  } catch (const gpu_cubin_cache::LoadOutOfMemory&) {
+    throw;
+  } catch (const CudaMgr_Namespace::CudaErrorException& cuda_error) {
     if (cuda_error.getStatus() == CUDA_ERROR_OUT_OF_MEMORY) {
       // Thrown if memory not able to be allocated on gpu
       // Retry once after evicting portion of code cache
