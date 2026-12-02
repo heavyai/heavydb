@@ -1315,7 +1315,9 @@ size_t QueryMemoryDescriptor::getBufferSizeBytes(
 }
 
 /**
- * Returns total amount of output buffer memory for each device (CPU/GPU)
+ * Returns total output buffer memory for a layout with entry_count rows.
+ * For columnar data, addressing that layout requires a descriptor with the
+ * same entry count: this estimate does not change the column offsets.
  *
  * Columnar:
  *  if projection: it returns index buffer + columnar buffer (all non-lazy columns)
