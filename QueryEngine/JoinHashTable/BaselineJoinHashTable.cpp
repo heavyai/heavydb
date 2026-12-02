@@ -14,6 +14,7 @@
 #include "QueryEngine/ExpressionRewrite.h"
 #include "QueryEngine/JoinHashTable/BaselineHashTable.h"
 #include "QueryEngine/JoinHashTable/Builders/BaselineHashTableBuilder.h"
+#include "QueryEngine/JoinHashTable/JoinColumnFetchPolicy.h"
 #include "QueryEngine/JoinHashTable/PerfectJoinHashTable.h"
 #include "QueryEngine/JoinHashTable/Runtime/HashJoinKeyHandlers.h"
 #include "QueryEngine/JoinHashTable/Runtime/JoinHashTableGpuUtils.h"
@@ -463,9 +464,11 @@ void BaselineJoinHashTable::reifyWithLayout(const HashType layout) {
     return fetchColumnsForDevice(
         fragments_per_device.at(device_id), device_id, device_allocator);
   };
-  if (device_ids_.size() == 1) {
-    const auto device_id = *device_ids_.begin();
-    columns_per_device.emplace(device_id, fetch_columns(device_id));
+  if (device_ids_.size() == 1 ||
+      !can_fetch_join_columns_in_parallel(getInnerTableId(), effective_memory_level)) {
+    for (const auto device_id : device_ids_) {
+      columns_per_device.emplace(device_id, fetch_columns(device_id));
+    }
   } else {
     std::vector<std::future<std::pair<int, ColumnsForDevice>>> column_fetch_threads;
     column_fetch_threads.reserve(device_ids_.size());

@@ -14,6 +14,7 @@
 #include "QueryEngine/JoinHashTable/BoundingBoxIntersectJoinHashTable.h"
 #include "QueryEngine/JoinHashTable/Builders/BaselineHashTableBuilder.h"
 #include "QueryEngine/JoinHashTable/Builders/PerfectHashTableBuilder.h"
+#include "QueryEngine/JoinHashTable/JoinColumnFetchPolicy.h"
 #include "QueryEngine/JoinHashTable/Runtime/HashJoinRuntime.h"
 #include "QueryEngine/ResultSet.h"
 #include "QueryRunner/QueryRunner.h"
@@ -45,6 +46,14 @@ using namespace Catalog_Namespace;
 using namespace TestHelpers;
 
 using QR = QueryRunner::QueryRunner;
+
+extern bool g_allow_cpu_retry;
+extern bool g_allow_query_step_cpu_retry;
+extern bool g_enable_result_reduction_pipeline;
+extern bool g_from_table_reordering;
+extern unsigned g_trivial_loop_join_threshold;
+extern bool g_use_hashtable_cache;
+extern bool g_use_query_resultset_cache;
 
 namespace {
 ExecutorDeviceType g_device_type;
@@ -1364,6 +1373,87 @@ TEST_F(MultiFragmentTest, KeyedOneToMany) {
       drop table if exists table3;
       drop table if exists table4;
     )");
+  }
+}
+
+TEST(JoinColumnFetch, PhysicalAndGroupedBuilds) {
+  ScopeGuard restore = [parallel = g_enable_parallel_join_column_fetch,
+                        pipeline = g_enable_result_reduction_pipeline,
+                        reorder = g_from_table_reordering,
+                        threshold = g_trivial_loop_join_threshold,
+                        ht_cache = g_use_hashtable_cache,
+                        rs_cache = g_use_query_resultset_cache,
+                        retry = g_allow_cpu_retry,
+                        step_retry = g_allow_query_step_cpu_retry] {
+    g_enable_parallel_join_column_fetch = parallel;
+    g_enable_result_reduction_pipeline = pipeline;
+    g_from_table_reordering = reorder;
+    g_trivial_loop_join_threshold = threshold;
+    g_use_hashtable_cache = ht_cache;
+    g_use_query_resultset_cache = rs_cache;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step_retry;
+  };
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = false;
+  g_use_query_resultset_cache = g_use_hashtable_cache = false;
+  g_from_table_reordering = false;
+  g_trivial_loop_join_threshold = 1;
+
+  const auto qr = QR::get();
+  auto drop = [&] {
+    qr->runDDLStatement("DROP TABLE IF EXISTS jcf_left;");
+    qr->runDDLStatement("DROP TABLE IF EXISTS jcf_right;");
+  };
+  drop();
+  ScopeGuard cleanup = drop;
+  for (const std::string name : {"jcf_left", "jcf_right"}) {
+    qr->runDDLStatement("CREATE TABLE " + name +
+                        "(k INT, x INT, v INT) WITH (fragment_size=2);");
+  }
+  qr->runSQL(
+      "INSERT INTO jcf_left VALUES "
+      "(1,4,10),(1,5,20),(2,4,30),(9,9,40),(1,4,50),(2,6,60);",
+      ExecutorDeviceType::CPU);
+  qr->runSQL("INSERT INTO jcf_right VALUES (1,4,2),(1,4,3),(1,5,7),(2,4,11),(2,7,13);",
+             ExecutorDeviceType::CPU);
+  using Rows = std::multiset<std::pair<int64_t, int64_t>>;
+  for (const auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    for (bool pipeline : {false, true}) {
+      g_enable_result_reduction_pipeline = pipeline;
+      for (bool parallel : {false, true}) {
+        g_enable_parallel_join_column_fetch = parallel;
+        EXPECT_EQ(parallel,
+                  can_fetch_join_columns_in_parallel({1, 1}, Data_Namespace::GPU_LEVEL));
+        EXPECT_FALSE(
+            can_fetch_join_columns_in_parallel({1, -1}, Data_Namespace::GPU_LEVEL));
+        EXPECT_FALSE(
+            can_fetch_join_columns_in_parallel({1, 1}, Data_Namespace::CPU_LEVEL));
+        for (const bool grouped : {false, true}) {
+          SCOPED_TRACE(::testing::Message()
+                       << dt << " pipeline=" << pipeline << " parallel=" << parallel
+                       << " grouped=" << grouped);
+          const std::string build =
+              grouped ? "(SELECT k,x,SUM(v) v FROM jcf_right GROUP BY k,x)" : "jcf_right";
+          const auto rs = qr->runSQL("SELECT l.v,r.v FROM jcf_left l JOIN " + build +
+                                         " r ON l.k=r.k AND l.x=r.x;",
+                                     dt,
+                                     true,
+                                     false);
+          ASSERT_EQ(dt, rs->getDeviceType());
+          Rows actual;
+          for (size_t i = 0; i < rs->rowCount(); ++i) {
+            const auto row = rs->getNextRow(true, false);
+            ASSERT_EQ(2u, row.size());
+            actual.emplace(v<int64_t>(row[0]), v<int64_t>(row[1]));
+          }
+          const Rows expected =
+              grouped ? Rows{{10, 5}, {20, 7}, {30, 11}, {50, 5}}
+                      : Rows{{10, 2}, {10, 3}, {20, 7}, {30, 11}, {50, 2}, {50, 3}};
+          EXPECT_EQ(expected, actual);
+        }
+      }
+    }
   }
 }
 

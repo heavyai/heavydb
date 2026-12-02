@@ -14,6 +14,7 @@
 #include "QueryEngine/JoinHashTable/BitmapJoinHashTable.h"
 #include "QueryEngine/JoinHashTable/BoundingBoxIntersectJoinHashTable.h"
 #include "QueryEngine/JoinHashTable/HashJoinFallback.h"
+#include "QueryEngine/JoinHashTable/JoinColumnFetchPolicy.h"
 #include "QueryEngine/JoinHashTable/PerfectJoinHashTable.h"
 #include "QueryEngine/JoinHashTable/RankedBitmapJoinHashTable.h"
 #include "QueryEngine/RangeTableIndexVisitor.h"
@@ -27,6 +28,7 @@ extern bool g_enable_bbox_intersect_hashjoin;
 extern size_t g_ratio_num_hash_entry_to_num_tuple_switch_to_baseline;
 bool g_enable_bitmap_hashjoin{false};
 bool g_enable_hash_join_layout_fallback{false};
+bool g_enable_parallel_join_column_fetch{false};
 bool g_enable_ranked_bitmap_hashjoin{false};
 
 void ColumnsForDevice::setBucketInfo(
@@ -64,6 +66,12 @@ JoinColumn HashJoin::fetchJoinColumn(
     ColumnCacheMap* column_cache,
     const bool preserve_result_set_fragment_offsets,
     const std::map<std::pair<int, int>, size_t>* physical_fragment_rowid_offsets) {
+  static std::mutex fragment_fetch_mutex;
+  std::unique_lock<std::mutex> fetch_lock(fragment_fetch_mutex, std::defer_lock);
+  if (!can_fetch_join_columns_in_parallel(hash_col->getTableKey(),
+                                          effective_memory_level)) {
+    fetch_lock.lock();
+  }
   try {
     JoinColumn join_column =
         ColumnFetcher::makeJoinColumn(executor,

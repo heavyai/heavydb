@@ -115,7 +115,7 @@ inline const ColumnarResults* columnarize_result(
 }
 
 std::shared_ptr<const ColumnarResults> find_columnarized_result_alias(
-    ColumnCacheMap& column_cache,
+    const ColumnCacheMap::Entries& column_cache,
     const TemporaryTables* temporary_tables,
     const shared::TableKey& table_key,
     const ResultSetPtr& result,
@@ -779,7 +779,6 @@ std::pair<const int8_t*, size_t> ColumnFetcher::getOneColumnFragment(
     std::vector<std::shared_ptr<Chunk_NS::Chunk>>& chunks_owner,
     ColumnCacheMap& column_cache,
     const ColumnarResults::RowOrderMode row_order_mode) {
-  static std::mutex columnar_conversion_mutex;
   auto timer = DEBUG_TIMER(__func__);
   if (fragment.isEmptyPhysicalFragment()) {
     return {nullptr, 0};
@@ -814,17 +813,12 @@ std::pair<const int8_t*, size_t> ColumnFetcher::getOneColumnFragment(
     CHECK(ab->getMemoryPtr());
     col_buff = reinterpret_cast<int8_t*>(ab->getMemoryPtr());
   } else {  // temporary table
-    const ColumnarResults* col_frag{nullptr};
+    std::shared_ptr<const ColumnarResults> col_frag;
     {
-      std::lock_guard<std::mutex> columnar_conversion_guard(columnar_conversion_mutex);
+      std::lock_guard<std::mutex> columnar_conversion_guard(column_cache.mutex_);
       const auto frag_id = fragment.fragmentId;
       shared::TableKey table_key{column_key.db_id, column_key.table_id};
-      if (column_cache.empty() || !column_cache.count(table_key)) {
-        column_cache.insert(std::make_pair(
-            table_key,
-            std::unordered_map<int, std::shared_ptr<const ColumnarResults>>()));
-      }
-      auto& frag_id_to_result = column_cache[table_key];
+      auto& frag_id_to_result = column_cache.entries_[table_key];
       const auto& temporary_table =
           get_temporary_table(executor->temporary_tables_, table_key.table_id);
       auto cached_result_it = frag_id_to_result.find(frag_id);
@@ -842,15 +836,14 @@ std::pair<const int8_t*, size_t> ColumnFetcher::getOneColumnFragment(
           }
         }
         const auto alias =
-            selected_column_indices.empty()
-                ? find_columnarized_result_alias(column_cache,
+            g_enable_result_reduction_pipeline && selected_column_indices.empty()
+                ? find_columnarized_result_alias(column_cache.entries_,
                                                  executor->temporary_tables_,
                                                  table_key,
                                                  temporary_table,
                                                  frag_id)
                 : nullptr;
-        if (g_enable_result_reduction_pipeline &&
-            has_column_buffer(alias, column_key.column_id)) {
+        if (has_column_buffer(alias, column_key.column_id)) {
           frag_id_to_result[frag_id] = alias;
         } else {
           if (!selected_column_indices.empty()) {
@@ -868,10 +861,10 @@ std::pair<const int8_t*, size_t> ColumnFetcher::getOneColumnFragment(
                                  selected_column_indices));
         }
       }
-      col_frag = frag_id_to_result.at(frag_id).get();
+      col_frag = frag_id_to_result.at(frag_id);
     }
     col_buff = transferColumnIfNeeded(
-        col_frag,
+        col_frag.get(),
         hash_col.getColumnKey().column_id,
         executor->getDataMgr(),
         effective_mem_lvl,
@@ -2785,7 +2778,7 @@ const int8_t* ColumnFetcher::getResultSetColumn(
   CHECK_GE(frag_id, -1);
   CHECK(buffer);
   CHECK_GE(col_id, 0);
-  const ColumnarResults* result{nullptr};
+  std::shared_ptr<const ColumnarResults> result;
   if (g_enable_result_reduction_pipeline && memory_level == Data_Namespace::GPU_LEVEL) {
     const ResultSetColumnCache::Key cache_key{
         buffer.get(), col_id, memory_level, device_id, frag_id, true, false, false};
@@ -2855,15 +2848,10 @@ const int8_t* ColumnFetcher::getResultSetColumn(
                                                ColumnarResults::RowOrderMode::Preserve,
                                                static_cast<size_t>(col_id))));
       }
-      result = columns.at(col_id).get();
+      result = columns.at(col_id);
     } else {
-      if (columnarized_table_cache_.empty() ||
-          !columnarized_table_cache_.count(table_key)) {
-        columnarized_table_cache_.insert(std::make_pair(
-            table_key,
-            std::unordered_map<int, std::shared_ptr<const ColumnarResults>>()));
-      }
-      auto& frag_id_to_result = columnarized_table_cache_[table_key];
+      std::lock_guard<std::mutex> cache_guard(columnarized_table_cache_.mutex_);
+      auto& frag_id_to_result = columnarized_table_cache_.entries_[table_key];
       int frag_id = 0;
       auto cached_result_it = frag_id_to_result.find(frag_id);
       if (cached_result_it == frag_id_to_result.end() ||
@@ -2879,14 +2867,14 @@ const int8_t* ColumnFetcher::getResultSetColumn(
           selected_column_indices.clear();
         }
         if (const auto alias =
-                selected_column_indices.empty()
-                    ? find_columnarized_result_alias(columnarized_table_cache_,
+                g_enable_result_reduction_pipeline && selected_column_indices.empty()
+                    ? find_columnarized_result_alias(columnarized_table_cache_.entries_,
                                                      executor_->temporary_tables_,
                                                      table_key,
                                                      buffer,
                                                      frag_id)
                     : nullptr;
-            g_enable_result_reduction_pipeline && has_column_buffer(alias, col_id)) {
+            has_column_buffer(alias, col_id)) {
           frag_id_to_result[frag_id] = alias;
         } else {
           if (!selected_column_indices.empty()) {
@@ -2904,8 +2892,7 @@ const int8_t* ColumnFetcher::getResultSetColumn(
                                  selected_column_indices));
         }
       }
-      CHECK_NE(size_t(0), columnarized_table_cache_.count(table_key));
-      result = frag_id_to_result.at(frag_id).get();
+      result = frag_id_to_result.at(frag_id);
     }
   }
   if (g_enable_result_reduction_pipeline && memory_level == Data_Namespace::GPU_LEVEL) {
@@ -2915,7 +2902,7 @@ const int8_t* ColumnFetcher::getResultSetColumn(
       return cached_column;
     }
     auto allocator_owner = makeResultSetColumnCacheAllocator(executor_, device_id);
-    const auto gpu_column = transferColumnIfNeeded(result,
+    const auto gpu_column = transferColumnIfNeeded(result.get(),
                                                    col_id,
                                                    executor_->getDataMgr(),
                                                    memory_level,
@@ -2927,6 +2914,10 @@ const int8_t* ColumnFetcher::getResultSetColumn(
     return result_set_column_cache_->putOrGetExisting(
         cache_key, buffer, gpu_column, std::move(allocator_owner));
   }
-  return transferColumnIfNeeded(
-      result, col_id, executor_->getDataMgr(), memory_level, device_id, device_allocator);
+  return transferColumnIfNeeded(result.get(),
+                                col_id,
+                                executor_->getDataMgr(),
+                                memory_level,
+                                device_id,
+                                device_allocator);
 }
