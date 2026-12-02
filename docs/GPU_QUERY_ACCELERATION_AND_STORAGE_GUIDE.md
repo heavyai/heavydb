@@ -954,6 +954,13 @@ than one algorithm:
   they require them.
 - Unsupported or unsafe shapes use the established materialization and reduction path.
 
+Keyed perfect-hash GROUP BY has a separate opt-in:
+`--enable-keyed-shared-mem-group-by=true`. With `--enable-shared-mem-group-by`
+enabled, keyless layouts are eligible without this opt-in; explicit-key layouts are
+not. Both still have to fit the per-block byte budget and satisfy the aggregate and
+layout checks. The keyed switch does not enable non-grouped SUM, and the reduction
+pipeline does not enable keyed shared memory.
+
 This family includes eligible CPU result-reduction and materialization paths. The flag
 does not mean that every result remains on a GPU, nor does it activate the separately
 controlled partitioned reducer or temporary ResultSet peer reads. Input prefetch,

@@ -107,6 +107,7 @@ extern int32_t g_llm_transform_call_timeout_ms;
 extern int64_t g_llm_transform_max_num_unique_value;
 
 extern bool g_enable_gpu_dynamic_smem;
+extern bool g_enable_smem_keyed_group_by;
 extern bool g_enable_bitmap_hashjoin;
 extern bool g_enable_ranked_bitmap_hashjoin;
 
@@ -1198,6 +1199,12 @@ void CommandLineOptions::fillDeveloperOptions() {
                          ->default_value(g_enable_smem_group_by)
                          ->implicit_value(true),
                      "Enable using GPU shared memory for some GROUP BY queries.");
+  desc.add_options()(
+      "enable-keyed-shared-mem-group-by",
+      po::value<bool>(&g_enable_smem_keyed_group_by)
+          ->default_value(g_enable_smem_keyed_group_by)
+          ->implicit_value(true),
+      "Allow explicit keys in eligible GPU shared-memory perfect hash GROUP BY queries.");
   desc.add_options()(
       "use-cpu-mem-pool-for-output-buffers",
       po::value<bool>(&g_use_cpu_mem_pool_for_output_buffers)
