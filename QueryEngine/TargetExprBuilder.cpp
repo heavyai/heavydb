@@ -20,6 +20,8 @@
 
 #include <optional>
 
+extern bool g_enable_result_reduction_pipeline;
+
 #define LL_CONTEXT executor->cgen_state_->context_
 #define LL_BUILDER executor->cgen_state_->ir_builder_
 #define LL_BOOL(v) executor->ll_bool(v)
@@ -501,7 +503,13 @@ void TargetExprCodegen::codegenAggregate(
 
     auto target_lv = target_lvs[target_lv_idx];
     const auto need_skip_null = target_info.skip_null_val;
-    if (need_skip_null && !is_agg_domain_range_equivalent(target_info.agg_kind)) {
+    // Exact integer DISTINCT can pass the widened input sentinel directly to
+    // the skip-value aggregate; it need not remap every row to the COUNT null.
+    const bool skip_input_null = !g_enable_result_reduction_pipeline &&
+                                 target_info.agg_kind == kCOUNT &&
+                                 target_info.is_distinct && arg_type.is_integer();
+    if (need_skip_null && !skip_input_null &&
+        !is_agg_domain_range_equivalent(target_info.agg_kind)) {
       target_lv = group_by_and_agg->convertNullIfAny(arg_type, target_info, target_lv);
     } else if (is_fp_arg) {
       target_lv = executor->castToFP(target_lv, arg_type, target_info.sql_type);
@@ -565,8 +573,12 @@ void TargetExprCodegen::codegenAggregate(
         non_null_hll_key.emplace(
             non_null, executor, true, "non_null_hll_key", nullptr, false);
       }
-      group_by_and_agg->codegenCountDistinct(
-          target_idx, target_expr, agg_args, query_mem_desc, co.device_type);
+      group_by_and_agg->codegenCountDistinct(target_idx,
+                                             target_expr,
+                                             agg_args,
+                                             query_mem_desc,
+                                             co.device_type,
+                                             skip_input_null);
     } else if (target_info.agg_kind == kAPPROX_QUANTILE) {
       CHECK_EQ(agg_chosen_bytes, sizeof(int64_t));
       group_by_and_agg->codegenApproxQuantile(

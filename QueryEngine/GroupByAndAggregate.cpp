@@ -100,13 +100,7 @@ size_t count_distinct_bitmap_memory_budget_bytes(Executor* executor,
   return available_bytes - (available_bytes / kGroupByWatchdogMemoryHeadroomDivisor);
 }
 
-size_t count_distinct_single_bitmap_limit_bits(Executor* executor,
-                                               const ExecutorDeviceType device_type) {
-  if (!use_resource_aware_groupby_limits(device_type)) {
-    return static_cast<size_t>(g_bitmap_memory_limit);
-  }
-  const auto budget_bytes =
-      count_distinct_bitmap_memory_budget_bytes(executor, device_type);
+size_t count_distinct_single_bitmap_limit_bits(const size_t budget_bytes) {
   if (budget_bytes > std::numeric_limits<size_t>::max() / 8) {
     return std::numeric_limits<size_t>::max();
   }
@@ -146,6 +140,34 @@ void check_resource_aware_groupby_watchdog(Executor* executor,
 
 bool ColRangeInfo::isEmpty() const {
   return min == 0 && max == -1;
+}
+
+size_t ColRangeInfo::countDistinctGroupSlots(const size_t num_keys,
+                                             const size_t baseline_entries,
+                                             const size_t shard_count) const {
+  if (!num_keys) {
+    return 1;
+  }
+  if (hash_type_ == QueryDescriptionType::GroupByBaselineHash) {
+    // The buffer has this many slots, not one slot per possible key value.
+    return shard_count
+               ? baseline_entries / shard_count + (baseline_entries % shard_count != 0)
+               : baseline_entries;
+  }
+  if (hash_type_ != QueryDescriptionType::GroupByPerfectHash || isEmpty()) {
+    return 1;
+  }
+  if (num_keys > 1) {
+    // getColRangeInfo stores the composite cardinality, not the last bin index.
+    CHECK_GE(max, 0);
+    return static_cast<size_t>(max);
+  }
+  CHECK_GE(max, min);
+  const auto span = static_cast<uint64_t>(max) - static_cast<uint64_t>(min);
+  const auto last = span / static_cast<uint64_t>(std::max(bucket, int64_t(1)));
+  const size_t extra = 1 + static_cast<size_t>(has_nulls);
+  const auto limit = std::numeric_limits<size_t>::max();
+  return last > limit - extra ? limit : static_cast<size_t>(last) + extra;
 }
 
 bool ColRangeInfo::exceedsGroupByWatchdogLimit(const size_t num_keys,
@@ -354,14 +376,11 @@ bool can_expand_perfect_hash_for_gpu_resources(const RelAlgExecutionUnit& ra_exe
   return single_base_table_input(ra_exe_unit);
 }
 
-int64_t max_perfect_hash_entry_count(const RelAlgExecutionUnit& ra_exe_unit,
-                                     const ExecutorDeviceType device_type,
-                                     Executor* executor) {
+int64_t resource_perfect_hash_entry_count(const RelAlgExecutionUnit& ra_exe_unit,
+                                          const ExecutorDeviceType device_type,
+                                          Executor* executor,
+                                          const int64_t max_entry_count) {
   CHECK(executor);
-  const int64_t max_entry_count = fixed_perfect_hash_entry_count(ra_exe_unit);
-  if (!can_expand_perfect_hash_for_gpu_resources(ra_exe_unit, device_type)) {
-    return max_entry_count;
-  }
 
   const checked_int64_t col_count = static_cast<int64_t>(std::max(
       ra_exe_unit.groupby_exprs.size() + ra_exe_unit.target_exprs.size(), size_t(1)));
@@ -464,20 +483,21 @@ ColRangeInfo GroupByAndAggregate::getColRangeInfo() {
     return col_range_info;
   }
   int64_t fixed_max_entry_count = fixed_perfect_hash_entry_count(ra_exe_unit_);
+  const bool resource_limits =
+      can_expand_perfect_hash_for_gpu_resources(ra_exe_unit_, device_type_);
   int64_t max_entry_count =
-      max_perfect_hash_entry_count(ra_exe_unit_, device_type_, executor_);
+      resource_limits ? resource_perfect_hash_entry_count(
+                            ra_exe_unit_, device_type_, executor_, fixed_max_entry_count)
+                      : fixed_max_entry_count;
   if (any<IsCountDistinct, IsMode>(ra_exe_unit_.target_exprs)) {
     fixed_max_entry_count = std::min(fixed_max_entry_count, baseline_threshold);
     max_entry_count = std::min(max_entry_count, baseline_threshold);
   }
   auto const is_baseline_candidate =
       is_column_range_too_big_for_perfect_hash(col_range_info, max_entry_count);
-  auto const is_fixed_baseline_candidate =
-      is_column_range_too_big_for_perfect_hash(col_range_info, fixed_max_entry_count);
   const bool resource_expanded_perfect_hash_candidate =
-      !col_range_info.bucket &&
-      can_expand_perfect_hash_for_gpu_resources(ra_exe_unit_, device_type_) &&
-      is_fixed_baseline_candidate && !is_baseline_candidate;
+      resource_limits && !col_range_info.bucket && !is_baseline_candidate &&
+      is_column_range_too_big_for_perfect_hash(col_range_info, fixed_max_entry_count);
   if (resource_expanded_perfect_hash_candidate &&
       (!group_cardinality_estimation_ ||
        cardinality_estimate_less_than_column_range(*group_cardinality_estimation_,
@@ -803,17 +823,10 @@ CountDistinctDescriptors init_count_distinct_descriptors(
     const std::vector<InputTableInfo>& query_infos,
     const ColRangeInfo& group_by_range_info,
     const ExecutorDeviceType device_type,
-    Executor* executor) {
+    Executor* executor,
+    const size_t baseline_entries,
+    const size_t shard_count) {
   CountDistinctDescriptors count_distinct_descriptors;
-  auto compute_bytes_per_group =
-      [](size_t bitmap_sz, size_t sub_bitmap_count, ExecutorDeviceType device_type) {
-        size_t effective_size_bytes = (bitmap_sz + 7) / 8;
-        const auto padded_size =
-            (device_type == ExecutorDeviceType::GPU || sub_bitmap_count > 1)
-                ? align_to_int64(effective_size_bytes)
-                : effective_size_bytes;
-        return padded_size * sub_bitmap_count;
-      };
   for (size_t i = 0; i < ra_exe_unit.target_exprs.size(); i++) {
     const auto target_expr = ra_exe_unit.target_exprs[i];
     auto agg_info = get_target_info(target_expr, g_bigint_count);
@@ -894,54 +907,62 @@ CountDistinctDescriptors init_count_distinct_descriptors(
       }
       const auto sub_bitmap_count =
           get_count_distinct_sub_bitmap_count(bitmap_sz_bits, ra_exe_unit, device_type);
-      const auto bitmap_memory_budget_bytes =
-          count_distinct_bitmap_memory_budget_bytes(executor, device_type);
-      const auto single_bitmap_limit_bits =
-          count_distinct_single_bitmap_limit_bits(executor, device_type);
       size_t worst_case_num_groups{1};
       if (arg_range_info.hash_type_ == QueryDescriptionType::GroupByPerfectHash &&
           !(arg_ti.is_buffer() || arg_ti.is_geometry())) {  // TODO(alex): allow bitmap
                                                             // implementation for arrays
         count_distinct_impl_type = CountDistinctImplType::Bitmap;
         if (shared::is_any<kCOUNT, kCOUNT_IF>(agg_info.agg_kind)) {
+          const auto bitmap_memory_budget_bytes =
+              count_distinct_bitmap_memory_budget_bytes(executor, device_type);
           bitmap_sz_bits = count_distinct_bitmap_bits(
               arg_range_info.min, arg_range_info.max, arg_range_info.bucket);
-          if (bitmap_sz_bits <= 0 ||
-              single_bitmap_limit_bits <= static_cast<size_t>(bitmap_sz_bits)) {
+          if (bitmap_sz_bits <= 0 || (use_resource_aware_groupby_limits(device_type)
+                                          ? count_distinct_single_bitmap_limit_bits(
+                                                bitmap_memory_budget_bytes) <=
+                                                static_cast<size_t>(bitmap_sz_bits)
+                                          : g_bitmap_memory_limit <= bitmap_sz_bits)) {
             count_distinct_impl_type = CountDistinctImplType::UnorderedSet;
           }
           // check a potential OOM when using bitmap-based approach
-          const auto total_bytes_per_entry =
-              compute_bytes_per_group(bitmap_sz_bits, sub_bitmap_count, device_type);
-          const auto range_bucket = std::max(group_by_range_info.bucket, (int64_t)1);
-          const auto maximum_num_groups =
-              (group_by_range_info.max - group_by_range_info.min + 1) / range_bucket;
-          const auto total_bitmap_bytes_for_groups =
-              total_bytes_per_entry * maximum_num_groups;
+          const auto maximum_num_groups = group_by_range_info.countDistinctGroupSlots(
+              ra_exe_unit.groupby_exprs.size(), baseline_entries, shard_count);
           // we can estimate a potential OOM of bitmap-based count-distinct operator
           // by using the logic "check_total_bitmap_memory"
-          if (total_bitmap_bytes_for_groups >= bitmap_memory_budget_bytes) {
+          if (count_distinct_bitmap_budget_reached(bitmap_sz_bits,
+                                                   sub_bitmap_count,
+                                                   device_type == ExecutorDeviceType::GPU,
+                                                   maximum_num_groups,
+                                                   bitmap_memory_budget_bytes)) {
             const auto agg_expr_max_entry_count =
                 count_distinct_bitmap_bits(arg_range_info.min, arg_range_info.max);
-            int64_t max_agg_expr_table_cardinality{1};
+            size_t max_agg_expr_table_cardinality{1};
             std::set<const Analyzer::ColumnVar*,
                      bool (*)(const Analyzer::ColumnVar*, const Analyzer::ColumnVar*)>
                 colvar_set(Analyzer::ColumnVar::colvar_comp);
             agg_expr->collect_column_var(colvar_set, true);
+            std::set<std::pair<shared::TableKey, int>> counted_scans;
             for (const auto cv : colvar_set) {
+              if (!counted_scans.emplace(cv->getTableKey(), cv->get_rte_idx()).second) {
+                continue;
+              }
               auto it =
                   std::find_if(query_infos.begin(),
                                query_infos.end(),
                                [&](const auto& input_table_info) {
                                  return input_table_info.table_key == cv->getTableKey();
                                });
-              int64_t cur_table_cardinality =
-                  it != query_infos.end()
-                      ? static_cast<int64_t>(it->info.getNumTuplesUpperBound())
-                      : -1;
+              if (it == query_infos.end()) {
+                // The watchdog has no finite upper bound for this scan.
+                worst_case_num_groups = count_distinct_saturating_product(
+                    worst_case_num_groups, std::numeric_limits<size_t>::max());
+                continue;
+              }
+              const auto cur_table_cardinality = it->info.getNumTuplesUpperBound();
               max_agg_expr_table_cardinality =
                   std::max(max_agg_expr_table_cardinality, cur_table_cardinality);
-              worst_case_num_groups *= cur_table_cardinality;
+              worst_case_num_groups = count_distinct_saturating_product(
+                  worst_case_num_groups, cur_table_cardinality);
             }
             if (!agg_expr_max_entry_count) {
               // Bucketing can make the bitmap representable without making the
@@ -961,7 +982,7 @@ CountDistinctDescriptors init_count_distinct_descriptors(
               const auto bits_for_agg_table =
                   std::ceil(log(max_agg_expr_table_cardinality));
               const auto avg_num_unique_entries_per_group =
-                  std::ceil(max_agg_expr_table_cardinality / maximum_num_groups);
+                  max_agg_expr_table_cardinality / maximum_num_groups;
               // case a) given a range of entry count of agg_expr and the maximum
               // cardinality among source tables of the agg_expr , we try to detect the
               // misleading case of too sparse column range , i.e., agg_expr has 1M column
@@ -969,7 +990,8 @@ CountDistinctDescriptors init_count_distinct_descriptors(
               // using bitmap is really beneficial when considering uniform distribution
               // of (unique) keys.
               if ((bits_for_agg_entry - bits_for_agg_table) >= unordered_set_threshold ||
-                  agg_expr_max_entry_count >= avg_num_unique_entries_per_group) {
+                  static_cast<size_t>(agg_expr_max_entry_count) >=
+                      avg_num_unique_entries_per_group) {
                 count_distinct_impl_type = CountDistinctImplType::UnorderedSet;
               } else {
                 throw std::runtime_error(
@@ -1117,8 +1139,14 @@ std::unique_ptr<QueryMemoryDescriptor> GroupByAndAggregate::initQueryMemoryDescr
     throw WatchdogException("Query would use too much memory");
   }
   size_t const nmode_targets = count<IsMode>(ra_exe_unit_.target_exprs);
-  const auto count_distinct_descriptors = init_count_distinct_descriptors(
-      ra_exe_unit_, query_infos_, col_range_info, device_type_, executor_);
+  const auto count_distinct_descriptors =
+      init_count_distinct_descriptors(ra_exe_unit_,
+                                      query_infos_,
+                                      col_range_info,
+                                      device_type_,
+                                      executor_,
+                                      max_groups_buffer_entry_count,
+                                      shard_count);
   auto approx_quantile_descriptors = initApproxQuantileDescriptors();
   auto init_query_mem_desc = [&](const bool streaming_top_n_hint) {
     return QueryMemoryDescriptor::init(executor_,
@@ -1142,19 +1170,21 @@ std::unique_ptr<QueryMemoryDescriptor> GroupByAndAggregate::initQueryMemoryDescr
                                        threads_can_reuse_group_by_buffers);
   };
 
-  std::unique_ptr<QueryMemoryDescriptor> query_mem_desc;
-  try {
-    query_mem_desc = init_query_mem_desc(/*streaming_top_n_hint=*/true);
-  } catch (const StreamingTopNOOM& e) {
-    LOG(WARNING) << e.what() << " Disabling Streaming Top N.";
-    query_mem_desc = init_query_mem_desc(/*streaming_top_n_hint=*/false);
+  const auto make_descriptor = [&] {
+    try {
+      return init_query_mem_desc(/*streaming_top_n_hint=*/true);
+    } catch (const StreamingTopNOOM& e) {
+      LOG(WARNING) << e.what() << " Disabling Streaming Top N.";
+      return init_query_mem_desc(/*streaming_top_n_hint=*/false);
+    }
+  };
+  if (!use_resource_aware_groupby_watchdog() || !with_watchdog_ ||
+      !exceeds_watchdog_limit) {
+    return make_descriptor();
   }
-
-  CHECK(query_mem_desc);
-  if (with_watchdog_ && use_resource_aware_groupby_watchdog() && exceeds_watchdog_limit) {
-    check_resource_aware_groupby_watchdog(
-        executor_, device_type_, *query_mem_desc, allow_multifrag);
-  }
+  auto query_mem_desc = make_descriptor();
+  check_resource_aware_groupby_watchdog(
+      executor_, device_type_, *query_mem_desc, allow_multifrag);
   return query_mem_desc;
 }
 
@@ -2074,7 +2104,8 @@ void GroupByAndAggregate::codegenCountDistinct(
     const Analyzer::Expr* target_expr,
     std::vector<llvm::Value*>& agg_args,
     const QueryMemoryDescriptor& query_mem_desc,
-    const ExecutorDeviceType device_type) {
+    const ExecutorDeviceType device_type,
+    const bool skip_input_null) {
   AUTOMATIC_IR_METADATA(executor_->cgen_state_.get());
   const auto agg_info = get_target_info(target_expr, g_bigint_count);
   const auto& arg_ti =
@@ -2124,8 +2155,9 @@ void GroupByAndAggregate::codegenCountDistinct(
         null_input_lv = executor_->cgen_state_->inlineFpNull(arg_ti);
       } else {
         null_input_lv = executor_->cgen_state_->inlineIntNull(
-            is_agg_domain_range_equivalent(agg_info.agg_kind) ? arg_ti
-                                                              : agg_info.sql_type);
+            skip_input_null || is_agg_domain_range_equivalent(agg_info.agg_kind)
+                ? arg_ti
+                : agg_info.sql_type);
       }
       null_lv = executor_->cgen_state_->castToTypeIn(null_input_lv, 64);
     }
@@ -2305,7 +2337,8 @@ std::vector<llvm::Value*> GroupByAndAggregate::codegenAggArg(
   // TODO(alex): handle arrays uniformly?
   CodeGenerator code_generator(executor_);
   if (target_expr) {
-    if (!force_fetch_column && !agg_expr && !ra_exe_unit_.groupby_exprs.empty()) {
+    if (g_enable_result_reduction_pipeline && !force_fetch_column && !agg_expr &&
+        !ra_exe_unit_.groupby_exprs.empty()) {
       size_t groupby_idx = 0;
       for (const auto& groupby_expr : ra_exe_unit_.groupby_exprs) {
         if (groupby_expr && *groupby_expr == *target_expr) {
