@@ -38,18 +38,6 @@
 class HashtableRecycler;
 class RankedBitmapHashTable;
 
-namespace Data_Namespace {
-class DataMgr;
-}
-
-#ifdef HAVE_CUDA
-void allreduce_payload_free_ranked_bitmaps_for_test(
-    const std::vector<int>& device_ids,
-    const std::vector<std::shared_ptr<RankedBitmapHashTable>>& hash_tables,
-    Data_Namespace::DataMgr* data_mgr,
-    size_t expected_distinct_count);
-#endif
-
 class RankedBitmapJoinHashTable : public HashJoin {
  public:
   struct BuildSideFilter {
