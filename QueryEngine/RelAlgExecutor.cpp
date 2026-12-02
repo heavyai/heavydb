@@ -12,6 +12,7 @@
 #include "QueryEngine/CalciteDeserializerUtils.h"
 #include "QueryEngine/CardinalityEstimator.h"
 #include "QueryEngine/ColumnFetcher.h"
+#include "QueryEngine/CountDistinctRange.h"
 #include "QueryEngine/EquiJoinCondition.h"
 #include "QueryEngine/ErrorHandling.h"
 #include "QueryEngine/ExpressionRewrite.h"
@@ -5891,7 +5892,11 @@ RelAlgExecutionUnit decide_approx_count_distinct_implementation(
       }
       // Use a consistent threshold for the precise count-distinct implementation.
       const auto device_type = device_type_in;
-      const auto bitmap_sz_bits = arg_range.getIntMax() - arg_range.getIntMin() + 1;
+      const auto bitmap_sz_bits =
+          count_distinct_bitmap_bits(arg_range.getIntMin(), arg_range.getIntMax());
+      if (!bitmap_sz_bits) {
+        continue;
+      }
       const auto sub_bitmap_count =
           get_count_distinct_sub_bitmap_count(bitmap_sz_bits, ra_exe_unit, device_type);
       int64_t approx_bitmap_sz_bits{0};

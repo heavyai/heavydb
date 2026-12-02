@@ -8,6 +8,7 @@
 
 #include "CardinalityEstimator.h"
 #include "CodeGenerator.h"
+#include "CountDistinctRange.h"
 #include "Descriptors/QueryMemoryDescriptor.h"
 #include "ErrorHandling.h"
 #include "ExpressionRange.h"
@@ -536,26 +537,6 @@ int64_t GroupByAndAggregate::getBucketedCardinality(const ColRangeInfo& col_rang
                               (1 + (col_range_info.has_nulls ? 1 : 0)));
 }
 
-namespace {
-// Like getBucketedCardinality() without counting nulls.
-int64_t get_bucketed_cardinality_without_nulls(const ColRangeInfo& col_range_info) {
-  if (col_range_info.min <= col_range_info.max) {
-    size_t size = col_range_info.max - col_range_info.min;
-    if (col_range_info.bucket) {
-      size /= col_range_info.bucket;
-    }
-    if (size >= static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
-      // try to use unordered_set instead of crashing due to CHECK failure
-      // i.e., CHECK_LT(size, std::numeric_limits<int64_t>::max());
-      return 0;
-    }
-    return static_cast<int64_t>(size + 1);
-  } else {
-    return 0;
-  }
-}
-}  // namespace
-
 #define LL_CONTEXT executor_->cgen_state_->context_
 #define LL_BUILDER executor_->cgen_state_->ir_builder_
 #define LL_BOOL(v) executor_->cgen_state_->llBool(v)
@@ -885,14 +866,14 @@ CountDistinctDescriptors init_count_distinct_descriptors(
         }
       }
       if (arg_range_info.isEmpty()) {
-        count_distinct_descriptors.emplace_back(
-            CountDistinctDescriptor{CountDistinctImplType::Bitmap,
-                                    0,
-                                    arg_range_info.bucket,
-                                    64,
-                                    agg_info.agg_kind == kAPPROX_COUNT_DISTINCT,
-                                    device_type,
-                                    1});
+        count_distinct_descriptors.emplace_back(CountDistinctDescriptor{
+            CountDistinctImplType::Bitmap,
+            0,
+            arg_range_info.bucket,
+            agg_info.agg_kind == kAPPROX_COUNT_DISTINCT ? bitmap_sz_bits : 64,
+            agg_info.agg_kind == kAPPROX_COUNT_DISTINCT,
+            device_type,
+            1});
         continue;
       }
       const auto sub_bitmap_count =
@@ -907,7 +888,8 @@ CountDistinctDescriptors init_count_distinct_descriptors(
                                                             // implementation for arrays
         count_distinct_impl_type = CountDistinctImplType::Bitmap;
         if (shared::is_any<kCOUNT, kCOUNT_IF>(agg_info.agg_kind)) {
-          bitmap_sz_bits = get_bucketed_cardinality_without_nulls(arg_range_info);
+          bitmap_sz_bits = count_distinct_bitmap_bits(
+              arg_range_info.min, arg_range_info.max, arg_range_info.bucket);
           if (bitmap_sz_bits <= 0 ||
               single_bitmap_limit_bits <= static_cast<size_t>(bitmap_sz_bits)) {
             count_distinct_impl_type = CountDistinctImplType::UnorderedSet;
@@ -924,7 +906,7 @@ CountDistinctDescriptors init_count_distinct_descriptors(
           // by using the logic "check_total_bitmap_memory"
           if (total_bitmap_bytes_for_groups >= bitmap_memory_budget_bytes) {
             const auto agg_expr_max_entry_count =
-                arg_range_info.max - arg_range_info.min + 1;
+                count_distinct_bitmap_bits(arg_range_info.min, arg_range_info.max);
             int64_t max_agg_expr_table_cardinality{1};
             std::set<const Analyzer::ColumnVar*,
                      bool (*)(const Analyzer::ColumnVar*, const Analyzer::ColumnVar*)>
@@ -945,11 +927,11 @@ CountDistinctDescriptors init_count_distinct_descriptors(
                   std::max(max_agg_expr_table_cardinality, cur_table_cardinality);
               worst_case_num_groups *= cur_table_cardinality;
             }
-            auto has_valid_stat = [agg_expr_max_entry_count, maximum_num_groups]() {
-              return agg_expr_max_entry_count > 0 && maximum_num_groups > 0;
-            };
-            // if we have valid stats regarding input expr, we can try to relax the OOM
-            if (has_valid_stat()) {
+            if (!agg_expr_max_entry_count) {
+              // Bucketing can make the bitmap representable without making the
+              // raw range representable. Do not admit an over-budget bitmap.
+              count_distinct_impl_type = CountDistinctImplType::UnorderedSet;
+            } else if (maximum_num_groups > 0) {
               // a threshold related to a ratio of a range of agg expr (let's say R)
               // and table cardinality (C), i.e., use unordered_set if the # bits to build
               // a bitmap based on R is four times larger than that of C

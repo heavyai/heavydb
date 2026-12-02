@@ -16,6 +16,9 @@
 #include "GroupByAndAggregate.h"
 #include "Logger/Logger.h"
 #include "OutputBufferInitialization.h"
+#include "Shared/scope.h"
+
+#include <optional>
 
 #define LL_CONTEXT executor->cgen_state_->context_
 #define LL_BUILDER executor->cgen_state_->ir_builder_
@@ -119,6 +122,18 @@ void TargetExprCodegen::codegen(
   AUTOMATIC_IR_METADATA(executor->cgen_state_.get());
   auto agg_out_ptr_w_idx = agg_out_ptr_w_idx_in;
   const auto arg_expr = agg_arg(target_expr);
+  // Other targets can share this ColumnVar. Only the exact counter consumes
+  // encoded days (and their physical NULL); the HLL hashes decoded DATE values.
+  auto& encoded_dates = executor->cgen_state_->count_distinct_on_encoded_date_arg_;
+  const bool marked = target_info.is_distinct && target_info.agg_kind == kCOUNT &&
+                      dynamic_cast<const Analyzer::ColumnVar*>(arg_expr) &&
+                      arg_expr->get_type_info().is_date_in_days() &&
+                      encoded_dates.insert(arg_expr).second;
+  ScopeGuard restore_date_decoder = [&] {
+    if (marked) {
+      encoded_dates.erase(arg_expr);
+    }
+  };
   const bool varlen_projection = is_varlen_projection(target_expr, target_info.sql_type);
   const bool uses_flatbuffer = target_info.sql_type.usesFlatBuffer();
   const auto agg_fn_names = agg_fn_base_names(target_info, varlen_projection);
@@ -538,6 +553,18 @@ void TargetExprCodegen::codegenAggregate(
     if (is_distinct_target(target_info)) {
       CHECK_EQ(agg_chosen_bytes, sizeof(int64_t));
       CHECK(!chosen_type.is_fp());
+      std::optional<DiamondCodegen> non_null_hll_key;
+      if (target_info.agg_kind == kAPPROX_COUNT_DISTINCT && need_skip_null &&
+          !arg_type.get_notnull()) {
+        // HLL hashes the key bits. Compare the input in its SQL type before
+        // widening or reinterpreting it, and skip only this aggregate update.
+        auto* input = target_lvs[target_lv_idx];
+        auto* null_key = executor->cgen_state_->inlineNull(arg_type);
+        auto* non_null = arg_type.is_fp() ? LL_BUILDER.CreateFCmpUNE(input, null_key)
+                                          : LL_BUILDER.CreateICmpNE(input, null_key);
+        non_null_hll_key.emplace(
+            non_null, executor, true, "non_null_hll_key", nullptr, false);
+      }
       group_by_and_agg->codegenCountDistinct(
           target_idx, target_expr, agg_args, query_mem_desc, co.device_type);
     } else if (target_info.agg_kind == kAPPROX_QUANTILE) {
@@ -693,11 +720,6 @@ void TargetExprCodegenBuilder::operator()(const Analyzer::Expr* target_expr,
       target_info.skip_null_val = true;
     } else if (constrained_not_null(arg_expr, ra_exe_unit.quals)) {
       target_info.skip_null_val = false;
-    }
-    if (dynamic_cast<const Analyzer::ColumnVar*>(arg_expr) && target_info.is_distinct &&
-        target_info.agg_kind == kCOUNT && arg_expr->get_type_info().get_type() == kDATE &&
-        arg_expr->get_type_info().get_compression() == kENCODING_DATE_IN_DAYS) {
-      executor->cgen_state_->count_distinct_on_encoded_date_arg_.insert(arg_expr);
     }
   }
 
