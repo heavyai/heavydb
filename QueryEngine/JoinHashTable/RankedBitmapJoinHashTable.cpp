@@ -1263,6 +1263,35 @@ std::shared_ptr<RankedBitmapHashTable> promote_ranked_bitmap_to_one_to_many_gpu(
 
 }  // namespace
 
+#ifdef HAVE_CUDA
+void allreduce_payload_free_ranked_bitmaps_for_test(
+    const std::vector<int>& device_ids,
+    const std::vector<std::shared_ptr<RankedBitmapHashTable>>& hash_tables,
+    Data_Namespace::DataMgr* data_mgr,
+    const size_t expected_distinct_count) {
+  CHECK(data_mgr);
+  std::vector<std::shared_ptr<CudaAllocator>> allocator_owners;
+  std::vector<DeviceAllocator*> device_allocators;
+  std::vector<CUstream> cuda_streams;
+  allocator_owners.reserve(device_ids.size());
+  device_allocators.reserve(device_ids.size());
+  cuda_streams.reserve(device_ids.size());
+  for (const auto device_id : device_ids) {
+    const auto cuda_stream = getQueryEngineCudaStreamForDevice(device_id);
+    allocator_owners.push_back(
+        std::make_shared<CudaAllocator>(data_mgr, device_id, cuda_stream));
+    device_allocators.push_back(allocator_owners.back().get());
+    cuda_streams.push_back(cuda_stream);
+  }
+  allreduce_payload_free_ranked_bitmaps_with_resources(device_ids,
+                                                       hash_tables,
+                                                       data_mgr->getCudaMgr(),
+                                                       device_allocators,
+                                                       cuda_streams,
+                                                       expected_distinct_count);
+}
+#endif
+
 HashtableRecycler* RankedBitmapJoinHashTable::getHashTableCache() {
   CHECK(hash_table_cache_);
   return hash_table_cache_.get();
