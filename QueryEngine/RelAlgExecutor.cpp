@@ -20,6 +20,7 @@
 #include "QueryEngine/ExternalExecutor.h"
 #include "QueryEngine/FragmentDispatchPolicy.h"
 #include "QueryEngine/FromTableReordering.h"
+#include "QueryEngine/GpuOomRetryPolicy.h"
 #include "QueryEngine/QueryEngine.h"
 #include "QueryEngine/QueryPhysicalInputsCollector.h"
 #include "QueryEngine/QueryPlanDagExtractor.h"
@@ -6301,23 +6302,16 @@ ExecutionResult RelAlgExecutor::executeWorkUnit(
         LOG(INFO) << err << ": " << to_description(err);
         throw QueryMustRunOnCpu(to_string(err));
       }
-      if (e.hasErrorCode(ErrorCode::OUT_OF_GPU_MEM) && e.wasMultifragKernelLaunch()) {
-        return handleOutOfMemoryRetry(
-            {local_ra_exe_unit, work_unit.body, local_groups_buffer_entry_guess},
-            column_cache,
-            targets_meta,
-            is_agg,
-            co,
-            local_eo,
-            render_info,
-            e,
-            queue_time_ms);
+      const bool retry_on_gpu = g_enable_gpu_oom_retry_policy &&
+                                co.device_type == ExecutorDeviceType::GPU &&
+                                e.hasErrorCode(ErrorCode::OUT_OF_GPU_MEM);
+      if (!retry_on_gpu || !e.wasMultifragKernelLaunch()) {
+        handlePersistentError(e.getErrorCode());
+        if (retry_on_gpu && g_allow_query_step_cpu_retry) {
+          // The persistent handler has already checked whole-query CPU permission.
+          throw QueryMustRunOnCpu(e.what());
+        }
       }
-      if (e.hasErrorCode(ErrorCode::OUT_OF_GPU_MEM) &&
-          co.device_type == ExecutorDeviceType::GPU && g_allow_query_step_cpu_retry) {
-        throw QueryMustRunOnCpu(e.what());
-      }
-      handlePersistentError(e.getErrorCode());
       return handleOutOfMemoryRetry(
           {local_ra_exe_unit, work_unit.body, local_groups_buffer_entry_guess},
           column_cache,
@@ -6762,14 +6756,11 @@ ExecutionResult RelAlgExecutor::handleOutOfMemoryRetry(
     const QueryExecutionError& e,
     const int64_t queue_time_ms) {
   auto ra_exe_unit_in = work_unit.exe_unit;
-  const bool preserve_projection_bump_allocator =
-      ra_exe_unit_in.use_bump_allocator && compute_output_buffer_size(ra_exe_unit_in);
-  if (is_agg && !preserve_projection_bump_allocator) {
-    // Disable the bump allocator for true aggregate retries. Projection-shaped aggregate
-    // nodes can still use the kernel-per-fragment bump path to size output buffers from
-    // fragment-local input.
-    ra_exe_unit_in.use_bump_allocator = false;
-  }
+  // The CPU fallback and legacy fragment attempt never use the GPU bump allocator.
+  // An eligible enhanced GPU attempt can enable it on its own copy below.
+  ra_exe_unit_in.use_bump_allocator = false;
+  const bool enhanced =
+      g_enable_gpu_oom_retry_policy && co.device_type == ExecutorDeviceType::GPU;
 
   auto result = ExecutionResult{std::make_shared<ResultSet>(std::vector<TargetInfo>{},
                                                             co.device_type,
@@ -6786,12 +6777,12 @@ ExecutionResult RelAlgExecutor::handleOutOfMemoryRetry(
   eo_no_multifrag.allow_multifrag = false;
   eo_no_multifrag.find_push_down_candidates = false;
   const bool can_use_projection_bump_allocator_retry =
-      co.device_type == ExecutorDeviceType::GPU &&
-      eo.executor_type != ::ExecutorType::Extern && !render_info &&
-      ra_exe_unit_in.sort_info.order_entries.empty() &&
+      enhanced && g_enable_bump_allocator && eo.executor_type != ::ExecutorType::Extern &&
+      !render_info && ra_exe_unit_in.sort_info.order_entries.empty() &&
       compute_output_buffer_size(ra_exe_unit_in);
   if (e.wasMultifragKernelLaunch()) {
-    if (co.device_type == ExecutorDeviceType::GPU) {
+    bool reduced_group_guess = false;
+    if (enhanced) {
       LOG(WARNING) << "Releasing transient GPU query buffers before "
                       "kernel-per-fragment OOM retry.";
       eo_no_multifrag.max_gpu_kernel_concurrency = 1;
@@ -6800,23 +6791,32 @@ ExecutionResult RelAlgExecutor::handleOutOfMemoryRetry(
       executor_->clearCudaAllocator();
       executor_->initializeCudaAllocator();
 #endif
-    }
-    const auto fragment_groups_buffer_entry_guess =
-        kernel_per_fragment_groupby_entry_guess(ra_exe_unit_in, table_infos, executor_);
-    if (fragment_groups_buffer_entry_guess < max_groups_buffer_entry_guess) {
-      LOG(WARNING) << "Lowering max groups buffer entry guess from "
-                   << max_groups_buffer_entry_guess << " to "
-                   << fragment_groups_buffer_entry_guess
-                   << " for kernel-per-fragment GPU retry.";
-      max_groups_buffer_entry_guess = fragment_groups_buffer_entry_guess;
-    } else if (temporary_result_groupby_entry_floor(
-                   ra_exe_unit_in, table_infos, executor_) &&
-               fragment_groups_buffer_entry_guess > max_groups_buffer_entry_guess) {
-      LOG(WARNING) << "Raising max groups buffer entry guess from "
-                   << max_groups_buffer_entry_guess << " to "
-                   << fragment_groups_buffer_entry_guess
-                   << " for temporary-result kernel-per-fragment GPU retry.";
-      max_groups_buffer_entry_guess = fragment_groups_buffer_entry_guess;
+      // Only the outer input is restricted to a fragment. Do not lower a join
+      // guess using the product of the per-table fragment sizes.
+      if (is_groupby_execution_unit(ra_exe_unit_in) &&
+          (ra_exe_unit_in.input_descs.size() == size_t(1) ||
+           outer_only_join_groupby_fragment_upper_bound(
+               ra_exe_unit_in, table_infos, executor_))) {
+        const auto fragment_groups_buffer_entry_guess =
+            kernel_per_fragment_groupby_entry_guess(
+                ra_exe_unit_in, table_infos, executor_);
+        if (fragment_groups_buffer_entry_guess < max_groups_buffer_entry_guess) {
+          LOG(WARNING) << "Lowering max groups buffer entry guess from "
+                       << max_groups_buffer_entry_guess << " to "
+                       << fragment_groups_buffer_entry_guess
+                       << " for kernel-per-fragment GPU retry.";
+          max_groups_buffer_entry_guess = fragment_groups_buffer_entry_guess;
+          reduced_group_guess = true;
+        } else if (temporary_result_groupby_entry_floor(
+                       ra_exe_unit_in, table_infos, executor_) &&
+                   fragment_groups_buffer_entry_guess > max_groups_buffer_entry_guess) {
+          LOG(WARNING) << "Raising max groups buffer entry guess from "
+                       << max_groups_buffer_entry_guess << " to "
+                       << fragment_groups_buffer_entry_guess
+                       << " for temporary-result kernel-per-fragment GPU retry.";
+          max_groups_buffer_entry_guess = fragment_groups_buffer_entry_guess;
+        }
+      }
     }
     constexpr size_t max_kernel_per_fragment_gpu_retry_shrinks = 8;
     size_t kernel_per_fragment_gpu_retry_shrinks = 0;
@@ -6846,12 +6846,16 @@ ExecutionResult RelAlgExecutor::handleOutOfMemoryRetry(
                                              column_cache),
                   targets_meta};
         result.setQueueTime(queue_time_ms);
-        return result;
+        if (enhanced) {
+          return result;
+        }
+        // The established retry path completes on CPU even after the fragment attempt.
       } catch (const QueryExecutionError& new_e) {
         const bool retry_memory_exhausted =
             new_e.hasErrorCode(ErrorCode::OUT_OF_GPU_MEM) ||
             new_e.hasErrorCode(ErrorCode::OUT_OF_CPU_MEM);
-        if (co.device_type == ExecutorDeviceType::GPU && retry_memory_exhausted &&
+        if (enhanced && retry_memory_exhausted &&
+            is_groupby_execution_unit(ra_exe_unit_in) &&
             kernel_per_fragment_gpu_retry_shrinks <
                 max_kernel_per_fragment_gpu_retry_shrinks &&
             max_groups_buffer_entry_guess > size_t(1)) {
@@ -6863,6 +6867,7 @@ ExecutionResult RelAlgExecutor::handleOutOfMemoryRetry(
                          << max_groups_buffer_entry_guess << " to "
                          << next_groups_buffer_entry_guess << " and retrying on GPU.";
             max_groups_buffer_entry_guess = next_groups_buffer_entry_guess;
+            reduced_group_guess = true;
             ++kernel_per_fragment_gpu_retry_shrinks;
             result_set_column_cache_.clear();
 #ifdef HAVE_CUDA
@@ -6872,18 +6877,28 @@ ExecutionResult RelAlgExecutor::handleOutOfMemoryRetry(
             continue;
           }
         }
-        if (co.device_type == ExecutorDeviceType::GPU && retry_memory_exhausted &&
-            g_allow_query_step_cpu_retry) {
-          throw QueryMustRunOnCpu(new_e.what());
+        // A speculative smaller table may run out of slots. Do not lose the
+        // original memory fallback because our own GPU retry reduced the guess.
+        const auto failure =
+            gpu_oom_retry::fragment_failure(e.getErrorCode(),
+                                            new_e.getErrorCode(),
+                                            reduced_group_guess,
+                                            enhanced,
+                                            g_allow_cpu_retry,
+                                            g_allow_query_step_cpu_retry);
+        if (failure.restart_step_on_cpu) {
+          throw QueryMustRunOnCpu(failure.error == new_e.getErrorCode() ? new_e.what()
+                                                                        : e.what());
         }
-        handlePersistentError(new_e.getErrorCode());
+        handlePersistentError(failure.error);
+        if (enhanced) {
+          max_groups_buffer_entry_guess = work_unit.max_groups_buffer_entry_guess;
+        }
         LOG(WARNING) << "Kernel per fragment query ran out of memory, retrying on CPU: "
                      << new_e.what();
       }
       break;
     }
-  } else {
-    handlePersistentError(e.getErrorCode());
   }
 
   if (render_info) {

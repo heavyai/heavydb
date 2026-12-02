@@ -7,6 +7,7 @@
 #include "ErrorHandling.h"
 #include "ExpressionRewrite.h"
 #include "HyperLogLog.h"
+#include "QueryEngine/GpuOomRetryPolicy.h"
 #include "RelAlgExecutor.h"
 #include "Shared/threading.h"
 
@@ -82,12 +83,13 @@ size_t RelAlgExecutor::getNDVEstimation(const WorkUnit& work_unit,
     if (e.hasErrorCode(ErrorCode::INTERRUPTED)) {
       throw std::runtime_error("Cardinality estimation query has been interrupted");
     }
-    if (e.hasErrorCode(ErrorCode::OUT_OF_GPU_MEM)) {
+    if (g_enable_gpu_oom_retry_policy && e.hasErrorCode(ErrorCode::OUT_OF_GPU_MEM)) {
       LOG(WARNING) << "Cardinality estimation query ran out of GPU memory; falling "
                       "back to approximate group-by buffer sizing.";
       return 0;
     }
-    if (e.hasErrorCode(ErrorCode::OVERFLOW_OR_UNDERFLOW)) {
+    if (g_enable_gpu_oom_retry_policy &&
+        e.hasErrorCode(ErrorCode::OVERFLOW_OR_UNDERFLOW)) {
       LOG(WARNING) << "Cardinality estimation query overflowed; falling back to "
                       "approximate group-by buffer sizing.";
       return 0;

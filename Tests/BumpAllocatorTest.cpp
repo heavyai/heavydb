@@ -7,6 +7,7 @@
 
 #include <Catalog/Catalog.h>
 #include <CudaMgr/CudaMgr.h>
+#include <QueryEngine/GpuOomRetryPolicy.h>
 #include <QueryEngine/ResultSet.h>
 #include <QueryRunner/QueryRunner.h>
 
@@ -19,6 +20,9 @@
 using QR = QueryRunner::QueryRunner;
 
 extern bool g_allow_cpu_retry;
+extern bool g_allow_query_step_cpu_retry;
+extern bool g_enable_result_reduction_pipeline;
+extern bool g_use_query_resultset_cache;
 extern size_t g_max_memory_allocation_size;
 extern size_t g_min_memory_allocation_size;
 extern bool g_enable_bump_allocator;
@@ -28,6 +32,9 @@ namespace {
 size_t g_num_gpus{0};
 bool g_keep_data{false};
 constexpr size_t row_count_per_gpu = 64;
+constexpr size_t fixture_pool_bytes = 64UL << 20;
+// BufferMgr rejects this at its configured slab limit, before device allocation.
+constexpr size_t multifrag_request = fixture_pool_bytes + (1UL << 20);
 
 bool skip_tests(const ExecutorDeviceType device_type) {
 #ifdef HAVE_CUDA
@@ -56,6 +63,30 @@ std::string select_test_rows_query() {
          std::to_string(test_row_count()) + ";";
 }
 
+std::shared_ptr<ResultSet> run_with_fragment_budget() {
+  // Even one 32-row output fragment exceeds this configured projection limit.
+  g_max_memory_allocation_size = g_min_memory_allocation_size = 64;
+  auto eo = QR::defaultExecutionOptionsForRunSQL();
+  eo.allow_multifrag = false;
+  return QR::get()->runSQL(select_test_rows_query(),
+                           CompilationOptions::defaults(ExecutorDeviceType::GPU),
+                           eo);
+}
+
+void expect_test_values(const std::shared_ptr<ResultSet>& rows) {
+  std::vector<int64_t> actual;
+  for (auto row = rows->getNextRow(false, false); !row.empty();
+       row = rows->getNextRow(false, false)) {
+    ASSERT_EQ(size_t(1), row.size());
+    actual.push_back(TestHelpers::v<int64_t>(row.front()));
+  }
+  std::sort(actual.begin(), actual.end());
+  ASSERT_EQ(test_row_count(), actual.size());
+  for (size_t i = 0; i < actual.size(); ++i) {
+    EXPECT_EQ(static_cast<int64_t>(i), actual[i]);
+  }
+}
+
 // Note: This assumes a homogenous GPU setup
 struct GpuInfo {
   size_t global_memory_size;
@@ -77,7 +108,7 @@ GpuInfo get_gpu_info() {
 bool setup() {
   // Only initialize the QueryRunner once. We will reset the system catalog using the
   // resetWithParameters method as needed for each test.
-  QR::init(BASE_PATH, /*udf_filename=*/"", /*max_gpu_mem=*/1000000000);
+  QR::init(BASE_PATH, /*udf_filename=*/"", /*max_gpu_mem=*/fixture_pool_bytes);
 
   if (!QR::get()->gpusPresent()) {
     LOG(WARNING) << "No GPUs detected. Skipping all Bump Allocator tests.";
@@ -90,6 +121,33 @@ bool setup() {
 }
 
 }  // namespace
+
+TEST(GpuOomRetryPolicy, FragmentFailure) {
+  using heavyai::ErrorCode;
+  const auto oom = static_cast<int32_t>(ErrorCode::OUT_OF_GPU_MEM);
+  const auto host = static_cast<int32_t>(ErrorCode::OUT_OF_CPU_MEM);
+  const auto interrupt = static_cast<int32_t>(ErrorCode::INTERRUPTED);
+  const auto slots = static_cast<int32_t>(ErrorCode::OUT_OF_SLOTS);
+  for (bool cpu : {false, true}) {
+    for (bool step : {false, true}) {
+      for (auto code : {-17, slots, oom, host, interrupt}) {
+        const auto failure =
+            gpu_oom_retry::fragment_failure(oom, code, true, true, cpu, step);
+        const auto expected = code == -17 || code == slots ? oom : code;
+        EXPECT_EQ(expected, failure.error);
+        EXPECT_EQ(cpu && step && (expected == oom || expected == host),
+                  failure.restart_step_on_cpu);
+        const auto legacy =
+            gpu_oom_retry::fragment_failure(oom, code, false, false, cpu, step);
+        EXPECT_EQ(code, legacy.error);
+        EXPECT_FALSE(legacy.restart_step_on_cpu);
+        const auto unshrunk =
+            gpu_oom_retry::fragment_failure(oom, code, false, true, cpu, step);
+        EXPECT_EQ(code, unshrunk.error);
+      }
+    }
+  }
+}
 
 class LowGpuBufferMemory : public ::testing::Test {
  public:
@@ -107,13 +165,10 @@ class LowGpuBufferMemory : public ::testing::Test {
       run_multiple_agg(insert_stmt, ExecutorDeviceType::CPU);
     }
 
-    // Min memory allocation size set to 2GB to guarantee OOM during allocation
-    min_mem_allocation_state_ = g_min_memory_allocation_size;
-    g_min_memory_allocation_size = 2000000000;
-
-    // CPU retry off to disable automatic punt to CPU
-    allow_cpu_retry_state_ = g_allow_cpu_retry;
-    g_allow_cpu_retry = false;
+    g_max_memory_allocation_size = g_min_memory_allocation_size = multifrag_request;
+    g_enable_result_reduction_pipeline = g_use_query_resultset_cache = false;
+    g_allow_query_step_cpu_retry = g_allow_cpu_retry = false;
+    g_enable_gpu_oom_retry_policy = true;
   }
 
   void TearDown() override {
@@ -122,13 +177,22 @@ class LowGpuBufferMemory : public ::testing::Test {
       QR::get()->runDDLStatement(drop_table_stmt);
     }
 
-    g_min_memory_allocation_size = min_mem_allocation_state_;
-    g_allow_cpu_retry = allow_cpu_retry_state_;
+    g_max_memory_allocation_size = saved_max_;
+    g_min_memory_allocation_size = saved_min_;
+    g_allow_cpu_retry = saved_cpu_;
+    g_allow_query_step_cpu_retry = saved_step_;
+    g_enable_gpu_oom_retry_policy = saved_policy_;
+    g_enable_result_reduction_pipeline = saved_pipeline_;
+    g_use_query_resultset_cache = saved_recycle_;
   }
 
  private:
-  size_t min_mem_allocation_state_;
-  bool allow_cpu_retry_state_;
+  const size_t saved_max_{g_max_memory_allocation_size},
+      saved_min_{g_min_memory_allocation_size};
+  const bool saved_cpu_{g_allow_cpu_retry}, saved_step_{g_allow_query_step_cpu_retry};
+  const bool saved_policy_{g_enable_gpu_oom_retry_policy},
+      saved_pipeline_{g_enable_result_reduction_pipeline};
+  const bool saved_recycle_{g_use_query_resultset_cache};
 };
 
 TEST_F(LowGpuBufferMemory, CPUMode) {
@@ -136,6 +200,29 @@ TEST_F(LowGpuBufferMemory, CPUMode) {
   auto result_rows = run_multiple_agg(select_test_rows_query(), ExecutorDeviceType::CPU);
   ASSERT_EQ(result_rows->getDeviceType(), ExecutorDeviceType::CPU);
   ASSERT_EQ(result_rows->rowCount(), test_row_count());
+}
+
+TEST_F(LowGpuBufferMemory, OutOfMemory) {
+  g_enable_gpu_oom_retry_policy = false;
+  g_allow_query_step_cpu_retry = true;
+  try {
+    run_multiple_agg("SELECT x FROM test WHERE x < 500;", ExecutorDeviceType::GPU);
+    FAIL() << "Expected a terminal GPU allocation error";
+  } catch (const std::runtime_error& e) {
+    EXPECT_STREQ("Query ran out of GPU memory, unable to automatically retry on CPU",
+                 e.what());
+  }
+}
+
+TEST_F(LowGpuBufferMemory, FragmentDoesNotFit) {
+  g_allow_query_step_cpu_retry = true;
+  try {
+    run_with_fragment_budget();
+    FAIL() << "Expected a terminal GPU allocation error";
+  } catch (const std::runtime_error& e) {
+    EXPECT_STREQ("Query ran out of GPU memory, unable to automatically retry on CPU",
+                 e.what());
+  }
 }
 
 TEST_F(LowGpuBufferMemory, OOMRetryOnGpuKernelPerFragment) {
@@ -148,51 +235,19 @@ TEST_F(LowGpuBufferMemory, OOMRetryOnGpuKernelPerFragment) {
         run_multiple_agg(select_test_rows_query(), ExecutorDeviceType::GPU);
     ASSERT_EQ(result_rows->getDeviceType(), ExecutorDeviceType::GPU);
     ASSERT_EQ(result_rows->rowCount(), test_row_count());
+    expect_test_values(result_rows);
   } catch (const std::exception& e) {
     ASSERT_TRUE(false) << "Expected GPU kernel-per-fragment retry to recover. "
                        << "Query threw: " << e.what();
   }
 }
 
-class LowGpuBufferMemoryCpuRetry : public ::testing::Test {
+class LowGpuBufferMemoryCpuRetry : public LowGpuBufferMemory {
  public:
   void SetUp() override {
-    const std::string drop_table_stmt{"DROP TABLE IF EXISTS test;"};
-    QR::get()->runDDLStatement(drop_table_stmt);
-    const std::string create_table_stmt{
-        "CREATE TABLE test (x INT, y BIGINT) WITH (FRAGMENT_SIZE=32);"};
-    QR::get()->runDDLStatement(create_table_stmt);
-
-    // Insert enough data to exceed the max buffer entry guess and force a pre-flight CPU
-    // count
-    for (size_t i = 0; i < test_row_count(); i++) {
-      const std::string insert_stmt{"INSERT INTO test VALUES (" + std::to_string(i) +
-                                    ", " + std::to_string(i) + ");"};
-      run_multiple_agg(insert_stmt, ExecutorDeviceType::CPU);
-    }
-
-    // Min memory allocation size set to 2GB to guarantee OOM during allocation
-    min_mem_allocation_state_ = g_min_memory_allocation_size;
-    g_min_memory_allocation_size = 2000000000;
-
-    // allow CPU retry on
-    allow_cpu_retry_state_ = g_allow_cpu_retry;
+    LowGpuBufferMemory::SetUp();
     g_allow_cpu_retry = true;
   }
-
-  void TearDown() override {
-    if (!g_keep_data) {
-      const std::string drop_table_stmt{"DROP TABLE IF EXISTS test;"};
-      QR::get()->runDDLStatement(drop_table_stmt);
-    }
-
-    g_min_memory_allocation_size = min_mem_allocation_state_;
-    g_allow_cpu_retry = allow_cpu_retry_state_;
-  }
-
- private:
-  size_t min_mem_allocation_state_;
-  bool allow_cpu_retry_state_;
 };
 
 TEST_F(LowGpuBufferMemoryCpuRetry, OOMRecoveryPrefersGpuBeforeCpuFallback) {
@@ -205,10 +260,18 @@ TEST_F(LowGpuBufferMemoryCpuRetry, OOMRecoveryPrefersGpuBeforeCpuFallback) {
     // should recover first.
     ASSERT_EQ(result_rows->getDeviceType(), ExecutorDeviceType::GPU);
     ASSERT_EQ(result_rows->rowCount(), test_row_count());
+    expect_test_values(result_rows);
   } catch (const std::exception& e) {
     ASSERT_TRUE(false) << "Expected query to not throw exception. Query threw: "
                        << e.what();
   }
+}
+
+TEST_F(LowGpuBufferMemoryCpuRetry, ExhaustedFragmentsFinishOnCpu) {
+  const auto rows = run_with_fragment_budget();
+  ASSERT_EQ(ExecutorDeviceType::CPU, rows->getDeviceType());
+  EXPECT_EQ(test_row_count(), rows->rowCount());
+  expect_test_values(rows);
 }
 
 class MediumGpuBufferMemory : public ::testing::Test {
