@@ -1836,6 +1836,7 @@ std::shared_ptr<GpuCompilationContext> CodeGenerator::generateNativeGPUCode(
     const CodeCacheKey& code_cache_key) {
 #ifdef HAVE_CUDA
   auto timer = DEBUG_TIMER(__func__);
+  const auto compile_start = timer_start();
   auto llvm_module = func->getParent();
   /*
     `func` is one of the following generated functions:
@@ -2027,7 +2028,10 @@ std::shared_ptr<GpuCompilationContext> CodeGenerator::generateNativeGPUCode(
   }
   CubinResult cubin_result = ptx_to_cubin(
       ptx, gpu_target.cuda_mgr, *executor->getAvailableDevicesToProcessQuery().begin());
+  VLOG(1) << "GPU code compilation finished: " << timer_stop(compile_start) << " ms";
   if (use_persistent_cache) {
+    const auto bytes = static_cast<const int8_t*>(cubin_result.cubin);
+    cubin_result.cubin_storage.assign(bytes, bytes + cubin_result.cubin_size);
     write_gpu_cubin_cache(code_cache_key, gpu_target.cuda_mgr, cubin_result, ptx_digest);
   }
   auto gpu_compilation_context = std::make_shared<GpuCompilationContext>(

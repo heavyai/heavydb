@@ -4,9 +4,12 @@
  */
 
 #include "QueryEngine/CachedCubinLoad.h"
+#include "QueryEngine/NvidiaKernel.h"
+#include "Shared/scope.h"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <optional>
 
 namespace {
@@ -78,5 +81,28 @@ TEST_F(CachedCubinLoad, UnrelatedExceptionsPropagate) {
   EXPECT_EQ(0, invalidations);
   EXPECT_EQ(0, compilations);
 }
+
+#if CUDA_VERSION >= 13000
+TEST(CudaJitOptions, SplitCompileOnlyWhenRequested) {
+  const auto saved = g_cuda_jit_max_parallel_threads;
+  ScopeGuard restore = [&] { g_cuda_jit_max_parallel_threads = saved; };
+  for (const unsigned threads : {1U, 0U, 2U}) {
+    SCOPED_TRACE(threads);
+    g_cuda_jit_max_parallel_threads = threads;
+    const CubinResult result;
+    ASSERT_EQ(result.option_keys.size(), result.option_values.size());
+    EXPECT_EQ(CU_JIT_WALL_TIME, result.option_keys.at(result.jit_wall_time_idx));
+    const auto& keys = result.option_keys;
+    const auto it = std::find(keys.begin(), keys.end(), CU_JIT_SPLIT_COMPILE);
+    if (threads == 1) {
+      EXPECT_EQ(it, keys.end());
+    } else {
+      ASSERT_NE(it, keys.end());
+      EXPECT_EQ(threads,
+                reinterpret_cast<uintptr_t>(result.option_values.at(it - keys.begin())));
+    }
+  }
+}
+#endif
 
 }  // namespace
