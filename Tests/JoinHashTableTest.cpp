@@ -7,6 +7,7 @@
 #include "Catalog/DBObject.h"
 #include "DataMgr/DataMgr.h"
 #include "Logger/Logger.h"
+#include "QueryEngine/ColumnFetcher.h"
 #include "QueryEngine/Execute.h"
 #include "QueryEngine/ExtensionFunctionsWhitelist.h"
 #include "QueryEngine/ExternalCacheInvalidators.h"
@@ -16,6 +17,7 @@
 #include "QueryEngine/JoinHashTable/Runtime/HashJoinRuntime.h"
 #include "QueryEngine/ResultSet.h"
 #include "QueryRunner/QueryRunner.h"
+#include "Shared/scope.h"
 #include "Shared/thread_count.h"
 #include "TestHelpers.h"
 
@@ -280,6 +282,85 @@ TEST_F(Build, PerfectOneToOneNullSlotBoundary) {
           EXPECT_EQ((std::array<int32_t, 5>{{guard, 0, 1, 2, guard}}), buffer);
         }
       }
+    }
+  }
+}
+
+TEST_F(MultiFragmentTest, LinearizedIteratorBelongsToFetchingKernel) {
+  const auto cpu = ExecutorDeviceType::CPU;
+  QR::get()->runDDLStatement("DROP TABLE IF EXISTS iter_owners;");
+  QR::get()->runDDLStatement(
+      "CREATE TABLE iter_owners (s TEXT ENCODING NONE, a INT[]) WITH (fragment_size=2);");
+  ScopeGuard drop = [] { QR::get()->runDDLStatement("DROP TABLE iter_owners;"); };
+  QR::get()->runMultipleStatements(
+      "INSERT INTO iter_owners VALUES ('one', ARRAY[1]);"
+      "INSERT INTO iter_owners VALUES ('two', ARRAY[2]);"
+      "INSERT INTO iter_owners VALUES ('three', ARRAY[3,4]);",
+      cpu);
+
+  const auto cat = QR::get()->getCatalog();
+  const auto td = cat->getMetadataForTable("iter_owners");
+  ASSERT_TRUE(td);
+  const auto info = td->fragmenter->getFragmentsForQuery();
+  ASSERT_EQ(2u, info.fragments.size());
+  const shared::TableKey key{cat->getDatabaseId(), td->tableId};
+  const std::map<shared::TableKey, const TableFragments*> fragments{
+      {key, &info.fragments}};
+  const auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+  ColumnCacheMap cache;
+  ColumnFetcher fetcher(executor.get(), cache);
+  ScopeGuard release = [&] {
+    fetcher.freeLinearizedBuf();
+    fetcher.freeTemporaryCpuLinearizedIdxBuf();
+  };
+  for (const auto name : {"s", "a"}) {
+    SCOPED_TRACE(name);
+    const auto cd = cat->getMetadataForColumn(td->tableId, name);
+    ASSERT_TRUE(cd);
+    std::array<std::list<std::shared_ptr<Chunk_NS::Chunk>>, 3> chunks;
+    std::array<std::list<ChunkIter>, 3> iters;
+    for (size_t kernel = 0; kernel < iters.size(); ++kernel) {
+      const auto ptr = fetcher.linearizeColumnFragments(key,
+                                                        cd->columnId,
+                                                        fragments,
+                                                        chunks[kernel],
+                                                        iters[kernel],
+                                                        Data_Namespace::CPU_LEVEL,
+                                                        0,
+                                                        nullptr,
+                                                        kernel);
+      ASSERT_EQ(1u, iters[kernel].size());
+      auto& iter = iters[kernel].back();
+      ASSERT_EQ(ptr, reinterpret_cast<const int8_t*>(&iter));
+      EXPECT_EQ(iter.start_pos, iter.current_pos);
+      if (kernel == 0) {
+        // A caller's cursor must not become the cached starting position.
+        iter.current_pos = iter.end_pos;
+      }
+    }
+    auto& first = iters[0].back();
+    auto& second = iters[1].back();
+    ASSERT_NE(&first, &second);
+    EXPECT_EQ(first.start_pos, second.start_pos);
+    EXPECT_EQ(first.second_buf, second.second_buf);
+    ASSERT_EQ(3u, second.num_elems);
+    bool end{};
+    if (cd->columnType.is_array()) {
+      ArrayDatum value;
+      ChunkIter_get_nth(&second, 2, &value, &end);
+      ASSERT_FALSE(end);
+      ASSERT_FALSE(value.is_null);
+      ASSERT_EQ(2 * sizeof(int32_t), value.length);
+      std::array<int32_t, 2> actual;
+      std::memcpy(actual.data(), value.pointer, value.length);
+      EXPECT_EQ((std::array<int32_t, 2>{3, 4}), actual);
+    } else {
+      VarlenDatum value;
+      ChunkIter_get_nth(&second, 2, false, &value, &end);
+      ASSERT_FALSE(end);
+      ASSERT_FALSE(value.is_null);
+      EXPECT_EQ("three",
+                std::string(reinterpret_cast<char*>(value.pointer), value.length));
     }
   }
 }
