@@ -1596,10 +1596,39 @@ ResultSetPtr ResultSet::copyForCache() {
 
   auto executor = getExecutor();
   CHECK(executor);
+  // Eager inline numbers need neither the query arena nor pointers into input chunks.
+  // Give retrieval copies their own arena too: serving a hit must not grow the cache.
+  const auto kind = getQueryDescriptionType();
+  // QMI installs this descriptor even for a kernel with no varlen allocation.
+  const auto& varlen = storage_->varlen_output_info_;
+  const bool has_varlen_payload =
+      varlen &&
+      (varlen->gpu_start_address || varlen->cpu_buffer_ptr || varlen->buffer_size_bytes);
+  const bool independent_storage =
+      device_type_ == ExecutorDeviceType::GPU &&
+      (kind == QueryDescriptionType::Projection ||
+       kind == QueryDescriptionType::NonGroupedAggregate) &&
+      appended_storage_.empty() && !targets_.empty() &&
+      !query_mem_desc_.hasVarlenOutput() && !has_varlen_payload &&
+      !separate_varlen_storage_valid_ && deferred_lazy_fetch_chunks_.empty() &&
+      lazy_fetch_source_metadata_.empty() &&
+      std::none_of(lazy_fetch_info_.begin(),
+                   lazy_fetch_info_.end(),
+                   [](const auto& col) { return col.is_lazily_fetched; }) &&
+      std::all_of(targets_.begin(), targets_.end(), [](const auto& t) {
+        return t.sql_type.is_number() && !is_distinct_target(t) &&
+               (!t.is_agg ||
+                shared::is_any<kCOUNT, kCOUNT_IF, kSUM, kSUM_IF, kAVG, kMIN, kMAX>(
+                    t.agg_kind));
+      });
+  const auto owner = independent_storage
+                         ? std::make_shared<RowSetMemoryOwner>(
+                               Executor::getArenaBlockSize(), executor->getExecutorId())
+                         : row_set_mem_owner_;
   ResultSetPtr copied_rs = std::make_shared<ResultSet>(targets_,
                                                        device_type_,
                                                        query_mem_desc_,
-                                                       row_set_mem_owner_,
+                                                       owner,
                                                        executor->blockSize(),
                                                        executor->gridSize());
 
@@ -1607,11 +1636,11 @@ ResultSetPtr ResultSet::copyForCache() {
       [&](const ResultSetStorage* prev_storage) -> std::unique_ptr<ResultSetStorage> {
     const auto& prev_qmd = prev_storage->query_mem_desc_;
     const auto storage_size = prev_qmd.getBufferSizeBytes(device_type_);
-    auto buff = row_set_mem_owner_->allocate(storage_size, /*thread_idx=*/0);
+    auto buff = owner->allocate(storage_size, /*thread_idx=*/0);
     std::unique_ptr<ResultSetStorage> new_storage;
     new_storage.reset(new ResultSetStorage(
         prev_storage->targets_, prev_qmd, buff, true, &prev_storage->target_init_vals_));
-    if (prev_storage->varlen_output_info_) {
+    if (!independent_storage && prev_storage->varlen_output_info_) {
       new_storage->varlen_output_info_ = prev_storage->varlen_output_info_;
     }
     memcpy(new_storage->buff_, prev_storage->buff_, storage_size);
@@ -1624,36 +1653,22 @@ ResultSetPtr ResultSet::copyForCache() {
       copied_rs->appended_storage_.push_back(allocate_and_copy_storage(storage.get()));
     }
   }
-  std::copy(chunks_.begin(), chunks_.end(), std::back_inserter(copied_rs->chunks_));
-  std::copy(chunk_iters_.begin(),
-            chunk_iters_.end(),
-            std::back_inserter(copied_rs->chunk_iters_));
-  std::copy(col_buffers_.begin(),
-            col_buffers_.end(),
-            std::back_inserter(copied_rs->col_buffers_));
-  std::copy(deferred_lazy_fetch_chunks_.begin(),
-            deferred_lazy_fetch_chunks_.end(),
-            std::back_inserter(copied_rs->deferred_lazy_fetch_chunks_));
-  copied_rs->deferred_lazy_fetch_columns_materialized_for_all_rows_ =
-      deferred_lazy_fetch_columns_materialized_for_all_rows_;
-  copied_rs->lazy_fetch_source_metadata_ = lazy_fetch_source_metadata_;
-  std::copy(col_buffer_layouts_.begin(),
-            col_buffer_layouts_.end(),
-            std::back_inserter(copied_rs->col_buffer_layouts_));
-  std::copy(frag_offsets_.begin(),
-            frag_offsets_.end(),
-            std::back_inserter(copied_rs->frag_offsets_));
-  std::copy(consistent_frag_sizes_.begin(),
-            consistent_frag_sizes_.end(),
-            std::back_inserter(copied_rs->consistent_frag_sizes_));
-  if (separate_varlen_storage_valid_) {
-    std::copy(serialized_varlen_buffer_.begin(),
-              serialized_varlen_buffer_.end(),
-              std::back_inserter(copied_rs->serialized_varlen_buffer_));
+  if (!independent_storage) {
+    copied_rs->chunks_ = chunks_;
+    copied_rs->chunk_iters_ = chunk_iters_;
+    copied_rs->col_buffers_ = col_buffers_;
+    copied_rs->deferred_lazy_fetch_chunks_ = deferred_lazy_fetch_chunks_;
+    copied_rs->deferred_lazy_fetch_columns_materialized_for_all_rows_ =
+        deferred_lazy_fetch_columns_materialized_for_all_rows_;
+    copied_rs->lazy_fetch_source_metadata_ = lazy_fetch_source_metadata_;
+    copied_rs->col_buffer_layouts_ = col_buffer_layouts_;
+    copied_rs->frag_offsets_ = frag_offsets_;
+    copied_rs->consistent_frag_sizes_ = consistent_frag_sizes_;
+    if (separate_varlen_storage_valid_) {
+      copied_rs->serialized_varlen_buffer_ = serialized_varlen_buffer_;
+    }
+    copied_rs->literal_buffers_ = literal_buffers_;
   }
-  std::copy(literal_buffers_.begin(),
-            literal_buffers_.end(),
-            std::back_inserter(copied_rs->literal_buffers_));
   std::copy(lazy_fetch_info_.begin(),
             lazy_fetch_info_.end(),
             std::back_inserter(copied_rs->lazy_fetch_info_));

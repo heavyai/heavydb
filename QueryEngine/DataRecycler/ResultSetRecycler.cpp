@@ -120,6 +120,11 @@ void ResultSetRecycler::putItemToCache(QueryPlanHash key,
       key == EMPTY_HASHED_PLAN_DAG_KEY) {
     return;
   }
+  // Cache copies do not carry a CUDA allocator to resolve indirect payloads.
+  if (item_ptr->mayHaveDevicePayload()) {
+    VLOG(1) << "Not caching a result with a device-dependent payload";
+    return;
+  }
   CHECK(meta_info.has_value());
   std::lock_guard<std::mutex> lock(getCacheLock());
   auto resultset_cache = getCachedItemContainer(item_type, device_identifier);
