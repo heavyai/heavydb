@@ -17,6 +17,8 @@
 #include <functional>
 #include <vector>
 
+extern bool g_enable_inner_loop_join_condition;
+
 enum class JoinLoopKind {
   UpperBound,  // loop join
   Set,         // one to many hash join
