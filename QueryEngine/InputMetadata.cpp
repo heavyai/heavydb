@@ -6,7 +6,8 @@
 #include "InputMetadata.h"
 #include "Execute.h"
 #ifdef HAVE_CUDA
-#include "GpuInitGroups.h"
+#include "DeviceColumnarFragmentStats.h"
+#include "Shared/scope.h"
 #endif
 
 #include "../Fragmenter/Fragmenter.h"
@@ -87,6 +88,46 @@ bool uses_int_meta(const SQLTypeInfo& col_ti) {
 }
 
 #ifdef HAVE_CUDA
+}  // namespace
+
+bool compute_device_fragment_stats(
+    const ResultSet::DeviceColumnarBufferFragment& fragment,
+    const SQLTypeInfo& col_ti,
+    DeviceColumnFragmentStats& stats) {
+  const auto logical_ti = get_logical_type_info(col_ti);
+  const auto width = logical_ti.get_size();
+  if (!fragment.owner || fragment.device_id != fragment.owner->getDeviceId() ||
+      width <= 0 || (!uses_int_meta(col_ti) && !logical_ti.is_fp())) {
+    return false;
+  }
+  // An event is optional: even an already-ready buffer belongs to its owner.
+  const auto& contexts = fragment.owner->getDataMgr()->getCudaMgr()->getDeviceContexts();
+  CudaMgr_Namespace::check_error(cuCtxPushCurrent(contexts.at(fragment.device_id)));
+  ScopeGuard restore = [] {
+    CUcontext popped{};
+    if (const auto status = cuCtxPopCurrent(&popped); status != CUDA_SUCCESS) {
+      LOG(ERROR) << "Could not restore context after reading fragment stats: " << status;
+    }
+  };
+  fragment.owner->waitForReadyEvent(fragment.ready_event);
+  const auto stream = fragment.owner->getCudaStream();
+  if (logical_ti.is_fp()) {
+    return compute_columnar_fragment_fp_stats_on_device(fragment.buffer,
+                                                        fragment.entry_count,
+                                                        width,
+                                                        inline_fp_null_val(col_ti),
+                                                        stats,
+                                                        stream);
+  }
+  return compute_columnar_fragment_int_stats_on_device(fragment.buffer,
+                                                       fragment.entry_count,
+                                                       width,
+                                                       inline_int_null_val(col_ti),
+                                                       stats,
+                                                       stream);
+}
+
+namespace {
 std::optional<ChunkMetadataMap> synthesize_device_columnar_metadata(
     const ResultSet* rows) {
   if (!rows || rows->colCount() == 0 || rows->areAnyColumnsLazyFetched() ||
@@ -137,16 +178,8 @@ std::optional<ChunkMetadataMap> synthesize_device_columnar_metadata(
         if (!fragment.entry_count) {
           continue;
         }
-        fragment.owner->waitForReadyEvent(fragment.ready_event);
         DeviceColumnFragmentStats stats;
-        if (!compute_columnar_fragment_int_stats_on_device(
-                fragment.buffer,
-                fragment.entry_count,
-                column.elem_size,
-                null_val,
-                fragment.device_id,
-                stats,
-                fragment.owner->getCudaStream())) {
+        if (!compute_device_fragment_stats(fragment, column.col_ti, stats)) {
           return std::nullopt;
         }
         if (stats.has_nulls) {
@@ -168,16 +201,8 @@ std::optional<ChunkMetadataMap> synthesize_device_columnar_metadata(
         if (!fragment.entry_count) {
           continue;
         }
-        fragment.owner->waitForReadyEvent(fragment.ready_event);
         DeviceColumnFragmentStats stats;
-        if (!compute_columnar_fragment_fp_stats_on_device(
-                fragment.buffer,
-                fragment.entry_count,
-                column.elem_size,
-                null_val,
-                fragment.device_id,
-                stats,
-                fragment.owner->getCudaStream())) {
+        if (!compute_device_fragment_stats(fragment, column.col_ti, stats)) {
           return std::nullopt;
         }
         if (stats.has_nulls) {

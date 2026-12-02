@@ -2001,7 +2001,6 @@ ResultSetPtr ResultSet::extractAndClearBaselineHashEntries(
           device_keys,
           sorted_keys.size(),
           true,
-          fragment.device_id,
           fragment.owner ? fragment.owner->getCudaStream() : 0);
       uint64_t host_matching_row_count{0};
       scratch_allocator.copyFromDevice(&host_matching_row_count,

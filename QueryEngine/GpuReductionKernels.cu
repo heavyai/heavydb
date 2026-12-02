@@ -1376,7 +1376,6 @@ size_t count_non_empty_baseline_hash_rows_on_device(const int8_t* groups_buffer,
                                                     const size_t row_size,
                                                     const size_t key_width,
                                                     uint64_t* row_count,
-                                                    const int device_id,
                                                     CUstream cuda_stream) {
   CHECK(groups_buffer);
   CHECK(row_count);
@@ -1403,7 +1402,6 @@ void compact_baseline_hash_rows_on_device(const int8_t* groups_buffer,
                                           const size_t entry_count,
                                           const size_t row_size,
                                           const size_t key_width,
-                                          const int device_id,
                                           CUstream cuda_stream) {
   CHECK(groups_buffer);
   CHECK(compacted_buffer);
@@ -1432,7 +1430,6 @@ void count_baseline_hash_partition_rows_on_device(const int8_t* groups_buffer,
                                                   const size_t key_width,
                                                   const size_t key_count,
                                                   const size_t partition_count,
-                                                  const int device_id,
                                                   CUstream cuda_stream) {
   CHECK(groups_buffer);
   CHECK(partition_counts);
@@ -1467,7 +1464,6 @@ void partition_baseline_hash_rows_on_device(const int8_t* groups_buffer,
                                             const size_t key_width,
                                             const size_t key_count,
                                             const size_t partition_count,
-                                            const int device_id,
                                             CUstream cuda_stream) {
   CHECK(groups_buffer);
   CHECK(partitioned_buffer);
@@ -1504,7 +1500,6 @@ size_t count_non_empty_keyless_hash_rows_on_device(const int8_t* groups_buffer,
                                                    const size_t key_slot_width,
                                                    const int64_t key_init_val,
                                                    uint64_t* row_count,
-                                                   const int device_id,
                                                    CUstream cuda_stream) {
   CHECK(groups_buffer);
   CHECK(row_count);
@@ -1542,7 +1537,6 @@ void compact_keyless_hash_rows_on_device(const int8_t* groups_buffer,
                                          const size_t key_slot_offset,
                                          const size_t key_slot_width,
                                          const int64_t key_init_val,
-                                         const int device_id,
                                          CUstream cuda_stream) {
   CHECK(groups_buffer);
   CHECK(compacted_buffer);
@@ -1580,7 +1574,6 @@ size_t count_matching_baseline_hash_rows_on_device(
     const int64_t* preserved_keys,
     const size_t preserved_key_count,
     uint64_t* row_count,
-    const int device_id,
     CUstream cuda_stream) {
   CHECK(groups_buffer);
   CHECK(comparison_count == 0 || comparisons);
@@ -1621,7 +1614,6 @@ void compact_matching_baseline_hash_rows_on_device(
     const size_t comparison_count,
     const int64_t* preserved_keys,
     const size_t preserved_key_count,
-    const int device_id,
     CUstream cuda_stream) {
   CHECK(groups_buffer);
   CHECK(compacted_buffer);
@@ -1661,7 +1653,6 @@ void compact_matching_keyless_hash_rows_on_device(
     const int64_t key_init_val,
     const DeviceResultSetEntryComparison* comparisons,
     const size_t comparison_count,
-    const int device_id,
     CUstream cuda_stream) {
   CHECK(groups_buffer);
   CHECK(compacted_buffer);
@@ -1701,7 +1692,6 @@ void synthesize_perfect_hash_group_key_column_on_device(const uint64_t* entry_in
                                                         const int64_t bucket,
                                                         const int64_t source_null_val,
                                                         const int64_t normalized_null_val,
-                                                        const int device_id,
                                                         CUstream cuda_stream) {
   CHECK(entry_indices);
   CHECK(columnar_buffer);
@@ -1729,7 +1719,6 @@ size_t count_baseline_hash_rows_excluding_keys_on_device(const int8_t* groups_bu
                                                          const int64_t* excluded_keys,
                                                          const size_t excluded_key_count,
                                                          uint64_t* row_count,
-                                                         const int device_id,
                                                          CUstream cuda_stream) {
   CHECK(groups_buffer);
   CHECK(row_count);
@@ -1765,7 +1754,6 @@ void compact_baseline_hash_rows_excluding_keys_on_device(const int8_t* groups_bu
                                                          const size_t key_width,
                                                          const int64_t* excluded_keys,
                                                          const size_t excluded_key_count,
-                                                         const int device_id,
                                                          CUstream cuda_stream) {
   CHECK(groups_buffer);
   CHECK(compacted_buffer);
@@ -1800,7 +1788,6 @@ void compact_baseline_hash_rows_matching_keys_on_device(int8_t* groups_buffer,
                                                         const int64_t* matching_keys,
                                                         const size_t matching_key_count,
                                                         const bool clear_matching_keys,
-                                                        const int device_id,
                                                         CUstream cuda_stream) {
   CHECK(groups_buffer);
   CHECK(compacted_buffer);
@@ -1837,7 +1824,6 @@ void extract_fixed_width_column_from_rows_on_device(const int8_t* rowwise_buffer
                                                     const int64_t dict_entry_count,
                                                     const int64_t source_null_val,
                                                     const int64_t normalized_null_val,
-                                                    const int device_id,
                                                     CUstream cuda_stream) {
   CHECK(rowwise_buffer);
   CHECK(columnar_buffer);
@@ -1886,7 +1872,6 @@ bool reduce_baseline_hash_rows_on_device(int8_t* destination_buffer,
                                          const DeviceBaselineHashReductionSlot* slots,
                                          const size_t slot_count,
                                          int* error_code,
-                                         const int device_id,
                                          CUstream cuda_stream) {
   CHECK(destination_buffer);
   CHECK(source_buffer);
@@ -1935,7 +1920,6 @@ bool reduce_baseline_hash_buffers_on_device(int8_t* destination_buffer,
                                             const DeviceBaselineHashReductionSlot* slots,
                                             const size_t slot_count,
                                             int* error_code,
-                                            const int device_id,
                                             CUstream cuda_stream) {
   CHECK(destination_buffer);
   CHECK(source_buffers);
@@ -1992,7 +1976,6 @@ bool reduce_perfect_hash_rows_on_device(int8_t* destination_buffer,
                                         const DeviceBaselineHashReductionSlot* slots,
                                         const size_t slot_count,
                                         int* error_code,
-                                        const int device_id,
                                         CUstream cuda_stream) {
   CHECK(destination_buffer);
   CHECK(source_buffer);
@@ -2042,7 +2025,6 @@ bool compute_columnar_fragment_int_stats_on_device(const int8_t* column_buffer,
                                                    const size_t entry_count,
                                                    const size_t elem_size,
                                                    const int64_t null_val,
-                                                   const int device_id,
                                                    DeviceColumnFragmentStats& stats,
                                                    CUstream cuda_stream) {
   CHECK(column_buffer);
@@ -2093,7 +2075,6 @@ bool compute_columnar_fragment_fp_stats_on_device(const int8_t* column_buffer,
                                                   const size_t entry_count,
                                                   const size_t elem_size,
                                                   const double null_val,
-                                                  const int device_id,
                                                   DeviceColumnFragmentStats& stats,
                                                   CUstream cuda_stream) {
   CHECK(column_buffer);

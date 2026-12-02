@@ -2547,7 +2547,6 @@ bool publish_group_by_device_columns_from_rowwise(
                                                    spec.dict_entry_count.value_or(-1),
                                                    spec.source_null_val,
                                                    spec.normalized_null_val,
-                                                   device_id,
                                                    device_allocator.getCudaStream());
     result_set.addDeviceColumnarBufferFragment(
         spec.column_idx, device_id, column_buffer, row_count);
@@ -2598,7 +2597,6 @@ bool publish_group_by_device_columns_from_rowwise(
           query_mem_desc.getBucket(),
           translated_null.value_or(QueryMemoryDescriptor::noTranslatedGroupbyNull()),
           translated_null ? inline_fixed_encoding_null_val(logical_ti) : int64_t(0),
-          device_id,
           device_allocator.getCudaStream());
       result_set.addDeviceColumnarBufferFragment(
           column_idx, device_id, column_buffer, row_count);
@@ -2692,7 +2690,6 @@ std::optional<ResultSetPtr> try_filter_sparse_baseline_hash_on_gpu(
                                                   nullptr,
                                                   0,
                                                   device_row_count,
-                                                  device_id,
                                                   cuda_stream);
   if (filtered_row_count > fragment.entry_count) {
     return std::nullopt;
@@ -2716,7 +2713,6 @@ std::optional<ResultSetPtr> try_filter_sparse_baseline_hash_on_gpu(
                                                 comparisons.size(),
                                                 nullptr,
                                                 0,
-                                                device_id,
                                                 cuda_stream);
   uint64_t verified_row_count{0};
   transient_allocator->copyFromDevice(&verified_row_count,
@@ -2907,7 +2903,6 @@ ResultSetPtr try_reduce_baseline_hash_result_sets_partitioned_on_gpu(
                                                  key_width,
                                                  key_count,
                                                  partition_count,
-                                                 source.fragment.device_id,
                                                  source.allocator->getCudaStream());
     allocator->copyFromDevice(source.counts.data(),
                               source.counts_device,
@@ -2955,7 +2950,6 @@ ResultSetPtr try_reduce_baseline_hash_result_sets_partitioned_on_gpu(
                                            key_width,
                                            key_count,
                                            partition_count,
-                                           source.fragment.device_id,
                                            source.allocator->getCudaStream());
     source.partition_ready_event = allocator->recordReadyEvent();
   }
@@ -3096,7 +3090,6 @@ ResultSetPtr try_reduce_baseline_hash_result_sets_partitioned_on_gpu(
                                               slots_device,
                                               slots->size(),
                                               reinterpret_cast<int*>(reduction_scratch),
-                                              destination_device_id,
                                               cuda_stream);
       if (!reduction_success) {
         return {nullptr, partition_input_rows, 0};
@@ -3109,7 +3102,6 @@ ResultSetPtr try_reduce_baseline_hash_result_sets_partitioned_on_gpu(
                                                      row_size,
                                                      key_width,
                                                      reduction_scratch,
-                                                     destination_device_id,
                                                      cuda_stream);
     if (compacted_row_count == 0 || compacted_row_count > *destination_entry_count) {
       return {nullptr, partition_input_rows, 0};
@@ -3131,7 +3123,6 @@ ResultSetPtr try_reduce_baseline_hash_result_sets_partitioned_on_gpu(
                                          *destination_entry_count,
                                          row_size,
                                          key_width,
-                                         destination_device_id,
                                          cuda_stream);
     uint64_t verified_row_count{0};
     transient_allocator_ptr->copyFromDevice(
@@ -3406,7 +3397,6 @@ ResultSetPtr try_reduce_baseline_hash_result_sets_on_gpu(
                                             slots_device,
                                             slots->size(),
                                             reinterpret_cast<int*>(reduction_scratch),
-                                            destination_device_id,
                                             cuda_stream);
     if (!reduction_success) {
       return nullptr;
@@ -3419,7 +3409,6 @@ ResultSetPtr try_reduce_baseline_hash_result_sets_on_gpu(
                                                    row_size,
                                                    query_mem_desc.getEffectiveKeyWidth(),
                                                    reduction_scratch,
-                                                   destination_device_id,
                                                    cuda_stream);
   if (compacted_row_count == 0 || compacted_row_count > *destination_entry_count) {
     return nullptr;
@@ -3459,7 +3448,6 @@ ResultSetPtr try_reduce_baseline_hash_result_sets_on_gpu(
                                        *destination_entry_count,
                                        row_size,
                                        query_mem_desc.getEffectiveKeyWidth(),
-                                       destination_device_id,
                                        cuda_stream);
   uint64_t verified_row_count{0};
   transient_allocator_ptr->copyFromDevice(&verified_row_count,
@@ -3672,7 +3660,6 @@ try_reduce_perfect_hash_fragments_as_tree_on_gpu(
                                             slots_device,
                                             slots.size(),
                                             reinterpret_cast<int*>(reduction_scratch),
-                                            destination_device_id,
                                             cuda_stream)) {
       return std::nullopt;
     }
@@ -3882,7 +3869,6 @@ ResultSetPtr try_reduce_perfect_hash_result_sets_on_gpu(
                                            slots_device,
                                            slots->size(),
                                            reinterpret_cast<int*>(reduction_scratch),
-                                           destination_device_id,
                                            cuda_stream);
     if (!reduction_success) {
       return nullptr;
@@ -3898,7 +3884,6 @@ ResultSetPtr try_reduce_perfect_hash_result_sets_on_gpu(
                                                         keyless_info->key_slot_width,
                                                         keyless_info->key_init_val,
                                                         reduction_scratch,
-                                                        destination_device_id,
                                                         cuda_stream)
           : count_non_empty_baseline_hash_rows_on_device(
                 destination_buffer,
@@ -3906,7 +3891,6 @@ ResultSetPtr try_reduce_perfect_hash_result_sets_on_gpu(
                 row_size,
                 query_mem_desc.getEffectiveKeyWidth(),
                 reduction_scratch,
-                destination_device_id,
                 cuda_stream);
   if (compacted_row_count > entry_count) {
     return nullptr;
@@ -3962,7 +3946,6 @@ ResultSetPtr try_reduce_perfect_hash_result_sets_on_gpu(
                                                      keyless_info->key_init_val,
                                                      device_entry_filter_ptr,
                                                      device_entry_filter->size(),
-                                                     destination_device_id,
                                                      cuda_stream);
       } else {
         compact_keyless_hash_rows_on_device(destination_buffer,
@@ -3974,7 +3957,6 @@ ResultSetPtr try_reduce_perfect_hash_result_sets_on_gpu(
                                             keyless_info->key_slot_offset,
                                             keyless_info->key_slot_width,
                                             keyless_info->key_init_val,
-                                            destination_device_id,
                                             cuda_stream);
       }
     } else {
@@ -3984,7 +3966,6 @@ ResultSetPtr try_reduce_perfect_hash_result_sets_on_gpu(
                                            entry_count,
                                            row_size,
                                            query_mem_desc.getEffectiveKeyWidth(),
-                                           destination_device_id,
                                            cuda_stream);
     }
     uint64_t verified_row_count{0};
