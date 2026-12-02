@@ -9920,6 +9920,57 @@ TEST_F(Select, HashQualifierOrderUsesFirstEquivalenceUnlessRanked) {
   }
 }
 
+TEST_F(Select, InnerLoopJoinEvaluatesNullableConditionOnce) {
+  run_ddl_statement("CREATE TABLE loop_a (k INT, x INT);");
+  ScopeGuard drop_a = [] { run_ddl_statement("DROP TABLE loop_a;"); };
+  run_ddl_statement("CREATE TABLE loop_b (k INT, y INT);");
+  ScopeGuard drop_b = [] { run_ddl_statement("DROP TABLE loop_b;"); };
+  run_multiple_agg("INSERT INTO loop_a VALUES (1,1),(2,2),(1,NULL);",
+                   ExecutorDeviceType::CPU);
+  run_multiple_agg("INSERT INTO loop_b VALUES (1,2),(2,3),(2,NULL);",
+                   ExecutorDeviceType::CPU);
+  ScopeGuard restore = [early = g_enable_inner_loop_join_condition,
+                        cache = g_use_query_resultset_cache,
+                        whole = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry] {
+    g_enable_inner_loop_join_condition = early;
+    g_use_query_resultset_cache = cache;
+    g_allow_cpu_retry = whole;
+    g_allow_query_step_cpu_retry = step;
+  };
+  g_use_query_resultset_cache = g_allow_cpu_retry = g_allow_query_step_cpu_retry = false;
+  const std::string sql = "SELECT COUNT(*) FROM loop_a a JOIN loop_b b ON a.x < b.y";
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    for (const bool early : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "device=" << dt << " early=" << early);
+      g_enable_inner_loop_join_condition = early;
+      auto run = [dt](const std::string& query, bool explain) {
+        return QR::get()->runSelectQuery(query, dt, true, true, explain)->getRows();
+      };
+      auto row = run(sql, true)->getNextRow(true, true);
+      ASSERT_EQ(1u, row.size());
+      std::istringstream ir(boost::get<std::string>(v<NullableString>(row.front())));
+      std::string function, line;
+      std::vector<std::string> sites;
+      while (std::getline(ir, line)) {
+        if (line.find("define ") == 0) {
+          function = line.substr(line.find('@'), line.find('(') - line.find('@'));
+        } else if (line.find("call ") != std::string::npos &&
+                   line.find("@lt_int32_t_nullable(") != std::string::npos) {
+          sites.push_back(function);
+        }
+      }
+      ASSERT_EQ(1u, sites.size());
+      EXPECT_EQ(0u, sites.front().find(early ? "@row_func" : "@filter_func"));
+      EXPECT_EQ(3, v<int64_t>(run(sql, false)->getNextRow(true, true).at(0)));
+      EXPECT_EQ(
+          2,
+          v<int64_t>(run(sql + " AND a.k = b.k", false)->getNextRow(true, true).at(0)));
+    }
+  }
+}
+
 TEST_F(Select, FilteredCountallWithLimit) {
   ScopeGuard reset = [old_val = g_preflight_count_query_threshold] {
     g_preflight_count_query_threshold = old_val;

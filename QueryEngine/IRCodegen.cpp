@@ -1245,7 +1245,8 @@ std::vector<JoinLoop> Executor::buildJoinLoops(
           },
           /*outer_condition_match=*/
           (current_level_join_conditions.type == JoinType::LEFT ||
-           current_level_join_conditions.type == JoinType::INNER ||
+           (g_enable_inner_loop_join_condition &&
+            current_level_join_conditions.type == JoinType::INNER) ||
            current_level_join_conditions.type == JoinType::ANTI)
               ? std::function<llvm::Value*(const std::vector<llvm::Value*>&)>(
                     loop_join_condition_cb)
@@ -1621,7 +1622,12 @@ std::shared_ptr<HashJoin> Executor::buildCurrentLevelHashTable(
         current_level_hash_table->isBuildSideQualifierPushedDown(join_qual.get())) {
       continue;
     }
-    handleNonHashtableQual(current_level_join_conditions.type, join_qual);
+    // Only an INNER nested loop with a match callback has already evaluated
+    // every level predicate. A hash join must still test its residuals.
+    if (current_level_hash_table || !g_enable_inner_loop_join_condition ||
+        current_level_join_conditions.type != JoinType::INNER) {
+      handleNonHashtableQual(current_level_join_conditions.type, join_qual);
+    }
   }
   return current_level_hash_table;
 }

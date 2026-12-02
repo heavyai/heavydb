@@ -11,6 +11,8 @@
 
 #include <stack>
 
+bool g_enable_inner_loop_join_condition{false};
+
 JoinLoop::JoinLoop(const JoinLoopKind kind,
                    const JoinType type,
                    const std::function<JoinLoopDomain(const std::vector<llvm::Value*>&)>&
@@ -33,7 +35,9 @@ JoinLoop::JoinLoop(const JoinLoopKind kind,
     , nested_loop_join_(nested_loop_join)
     , name_(name) {
   CHECK(outer_condition_match == nullptr || type == JoinType::LEFT ||
-        type == JoinType::INNER || type == JoinType::ANTI);
+        type == JoinType::ANTI ||
+        (type == JoinType::INNER && nested_loop_join &&
+         g_enable_inner_loop_join_condition));
   CHECK_EQ(static_cast<bool>(found_outer_matches), (type == JoinType::LEFT));
 }
 
