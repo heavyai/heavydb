@@ -3483,7 +3483,7 @@ bool window_function_can_execute_on_gpu(const Analyzer::WindowFunction* window_f
 bool can_execute_window_unit_on_single_gpu(const RelAlgExecutionUnit& ra_exe_unit,
                                            const Executor* executor) {
 #ifdef HAVE_CUDA
-  if (!executor->getDataMgr()->getCudaMgr()) {
+  if (!g_enable_result_reduction_pipeline || !executor->getDataMgr()->getCudaMgr()) {
     return false;
   }
   if (!executor->isDevicesToUseInitialized() ||
@@ -3922,7 +3922,7 @@ std::unique_ptr<WindowFunctionContext> RelAlgExecutor::createWindowFunctionConte
   const bool needs_window_function_expression_columns =
       context->getWindowFunction()->hasFraming() ||
       context->getWindowFunction()->isMissingValueFillingFunction() ||
-      (co.device_type == ExecutorDeviceType::GPU &&
+      (g_enable_result_reduction_pipeline && co.device_type == ExecutorDeviceType::GPU &&
        window_function_can_precompute_partition_extrema_on_gpu(
            context->getWindowFunction()));
   if (needs_window_function_expression_columns) {

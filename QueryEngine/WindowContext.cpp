@@ -123,21 +123,19 @@ void WindowFunctionContext::addOrderColumn(
     const SQLTypeInfo& ti,
     const std::vector<std::shared_ptr<Chunk_NS::Chunk>>& chunks_owner,
     ExecutorDeviceType device_type) {
-  size_t order_column_count = 0;
   if (device_type == ExecutorDeviceType::CPU) {
     column_chunk_owned_.order_columns_owner_.push_back(chunks_owner);
     column_chunk_owned_.order_columns_.push_back(column);
-    order_column_count = column_chunk_owned_.order_columns_.size();
+    column_chunk_owned_.order_columns_ti_.push_back(ti);
   } else {
     column_chunk_owned_.order_columns_for_gpu_owner_.push_back(chunks_owner);
     column_chunk_owned_.order_columns_for_gpu_.push_back(column);
-    order_column_count = column_chunk_owned_.order_columns_for_gpu_.size();
-  }
-  CHECK_GT(order_column_count, size_t(0));
-  if (column_chunk_owned_.order_columns_ti_.size() < order_column_count) {
-    column_chunk_owned_.order_columns_ti_.push_back(ti);
-  } else {
-    CHECK_EQ(column_chunk_owned_.order_columns_ti_[order_column_count - 1], ti);
+    const auto order_column_count = column_chunk_owned_.order_columns_for_gpu_.size();
+    if (column_chunk_owned_.order_columns_ti_.size() < order_column_count) {
+      column_chunk_owned_.order_columns_ti_.push_back(ti);
+    } else {
+      CHECK_EQ(column_chunk_owned_.order_columns_ti_[order_column_count - 1], ti);
+    }
   }
 }
 
