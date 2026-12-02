@@ -585,6 +585,16 @@ class CardinalityCacheSource : public ::testing::Test {
     return result;
   }
 
+  static std::vector<InputTableInfo> describe_temp(Executor* exec,
+                                                   const RelAlgExecutionUnit& unit,
+                                                   const ResultSetPtr& rows) {
+    const TemporaryTables temps{{-1, rows}};
+    const auto previous = exec->temporary_tables_;
+    ScopeGuard restore = [&] { exec->temporary_tables_ = previous; };
+    exec->temporary_tables_ = &temps;
+    return get_table_infos(unit, exec);
+  }
+
   using Groups = std::vector<std::pair<double, int64_t>>;
   static Groups grouped(const std::string& sql,
                         const ExecutorDeviceType device,
@@ -609,6 +619,52 @@ class CardinalityCacheSource : public ::testing::Test {
   const bool step_retry_{g_allow_query_step_cpu_retry};
   const size_t threshold_{g_big_group_threshold};
 };
+
+TEST_F(CardinalityCacheSource, TemporaryProjectionWatchdogUsesLogicalSize) {
+  const auto cpu = ExecutorDeviceType::CPU;
+  const auto exec = QR::get()->getExecutor();
+  const auto col = makeExpr<Analyzer::ColumnVar>(
+      SQLTypeInfo(kINT, true), shared::ColumnKey{0, -1, 0}, 0);
+  RelAlgExecutionUnit unit{{InputDescriptor(0, -1, 0)},
+                           {},
+                           {},
+                           {},
+                           {},
+                           {nullptr},
+                           {col.get()},
+                           nullptr,
+                           SortInfo(),
+                           0};
+  unit.query_hint.registerHint(QueryHint::kWatchdogMaxProjectedRowsPerDevice);
+  unit.query_hint.watchdog_max_projected_rows_per_device = 2;
+  for (const bool pipeline : {false, true}) {
+    g_enable_result_reduction_pipeline = pipeline;
+    for (const bool empty : {false, true}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "pipeline=" << pipeline << ", empty=" << empty);
+      const auto rows =
+          QR::get()->runSQL(empty ? "SELECT k FROM estimate_source WHERE k < 0;"
+                                  : "SELECT k FROM estimate_source;",
+                            cpu);
+      const auto infos = describe_temp(exec.get(), unit, rows);
+      ASSERT_EQ(1u, infos.size());
+      const auto& ti = infos.front().info;
+      ASSERT_FALSE(ti.fragments.empty());
+      if (!pipeline) {
+        ASSERT_EQ(1u, ti.fragments.size());
+        EXPECT_EQ(0u, ti.getPhysicalNumTuples());
+        EXPECT_EQ(0u, ti.fragments.front().getPhysicalNumTuples());
+      }
+      if (empty) {
+        EXPECT_NO_THROW(fragment_dispatch::check_work_unit_watchdog(unit, infos, cpu, 1));
+      } else {
+        EXPECT_THROW(fragment_dispatch::check_work_unit_watchdog(unit, infos, cpu, 1),
+                     WatchdogException);
+      }
+      EXPECT_EQ(empty ? 0u : 4u, ti.getNumTuples());
+    }
+  }
+}
 
 TEST_F(CardinalityCacheSource, InsertEvictsEstimateForSubquery) {
   constexpr auto cpu = ExecutorDeviceType::CPU;

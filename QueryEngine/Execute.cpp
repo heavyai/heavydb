@@ -46,6 +46,7 @@
 #include "QueryEngine/ExecutorResourceMgr/ExecutorResourceMgr.h"
 #include "QueryEngine/ExpressionRewrite.h"
 #include "QueryEngine/ExternalCacheInvalidators.h"
+#include "QueryEngine/FragmentDispatchPolicy.h"
 #include "QueryEngine/GpuInitGroups.h"
 #include "QueryEngine/GpuOomRetryPolicy.h"
 #include "QueryEngine/JoinHashTable/BaselineJoinHashTable.h"
@@ -5153,10 +5154,13 @@ inline size_t getDeviceBasedWatchdogScanLimit(
   return watchdog_max_projected_rows_per_device;
 }
 
-void checkWorkUnitWatchdog(const RelAlgExecutionUnit& ra_exe_unit,
-                           const std::vector<InputTableInfo>& table_infos,
-                           const ExecutorDeviceType device_type,
-                           const size_t device_count) {
+}  // namespace
+
+void fragment_dispatch::check_work_unit_watchdog(
+    const RelAlgExecutionUnit& ra_exe_unit,
+    const std::vector<InputTableInfo>& table_infos,
+    const ExecutorDeviceType device_type,
+    const size_t device_count) {
   for (const auto target_expr : ra_exe_unit.target_exprs) {
     if (dynamic_cast<const Analyzer::AggExpr*>(target_expr)) {
       return;
@@ -5172,8 +5176,7 @@ void checkWorkUnitWatchdog(const RelAlgExecutionUnit& ra_exe_unit,
             << watchdog_max_projected_rows_per_device << " by a query hint";
   }
   if (!ra_exe_unit.scan_limit && table_infos.size() == 1 &&
-      table_infos.front().info.getPhysicalNumTuples() <
-          watchdog_max_projected_rows_per_device) {
+      table_infos.front().info.getNumTuples() < watchdog_max_projected_rows_per_device) {
     // Allow a query with no scan limit to run on small tables
     return;
   }
@@ -5208,8 +5211,6 @@ void checkWorkUnitWatchdog(const RelAlgExecutionUnit& ra_exe_unit,
     }
   }
 }
-
-}  // namespace
 
 size_t get_loop_join_size(const std::vector<InputTableInfo>& query_infos,
                           const RelAlgExecutionUnit& ra_exe_unit) {
@@ -6556,7 +6557,7 @@ std::vector<std::unique_ptr<ExecutionKernel>> Executor::createKernels(
       g_inner_join_fragment_skipping,
       this);
   if (eo.with_watchdog && fragment_descriptor.shouldCheckWorkUnitWatchdog()) {
-    checkWorkUnitWatchdog(
+    fragment_dispatch::check_work_unit_watchdog(
         ra_exe_unit, table_infos, device_type, device_ids_to_use_.size());
   }
 
