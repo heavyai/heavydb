@@ -1752,6 +1752,7 @@ void RelAlgExecutor::prepareLeafExecution(
   projection_result_cache_.clear();
   compound_projection_result_cache_.clear();
   aggregate_prefix_result_cache_.clear();
+  prefiltered_filter_result_cache_.clear();
   column_cache_.clear();
   result_set_column_cache_.clear();
 }
@@ -1772,6 +1773,7 @@ ExecutionResult RelAlgExecutor::executeRelAlgSeq(const RaExecutionSequence& seq,
     projection_result_cache_.clear();
     compound_projection_result_cache_.clear();
     aggregate_prefix_result_cache_.clear();
+    prefiltered_filter_result_cache_.clear();
     column_cache_.clear();
     result_set_column_cache_.clear();
   }
@@ -2152,6 +2154,11 @@ void RelAlgExecutor::executeRelAlgStep(const RaExecutionSequence& seq,
                                           !eo.just_explain && !eo.just_validate &&
                                           !render_info;
   const bool can_use_intra_query_cache = can_use_local_result_reuse;
+  const auto can_reuse_shape = [&](const ExecutionResult& result) {
+    // A subsequence can return early and a no-op aggregate forwards its input.
+    // Trimming targets_meta does not trim the physical result they publish.
+    return result.getDataPtr() && result.getDataPtr()->colCount() == body->size();
+  };
   std::vector<QueryPlanHash> intra_query_cache_keys;
   if (can_use_intra_query_cache) {
     if (has_valid_query_plan_dag(body)) {
@@ -2166,7 +2173,7 @@ void RelAlgExecutor::executeRelAlgStep(const RaExecutionSequence& seq,
     for (const auto cache_key : intra_query_cache_keys) {
       const auto cached_result_it = intra_query_result_cache_.find(cache_key);
       if (cached_result_it != intra_query_result_cache_.end() &&
-          cached_result_it->second.getDataPtr()) {
+          can_reuse_shape(cached_result_it->second)) {
         body->setOutputMetainfo(cached_result_it->second.getTargetsMeta());
         exec_desc.setResult(cached_result_it->second);
         addTemporaryTable(-body->getId(), exec_desc.getResult().getDataPtr(), body);
@@ -2183,7 +2190,8 @@ void RelAlgExecutor::executeRelAlgStep(const RaExecutionSequence& seq,
   };
   if (dynamic_cast<const RelFilter*>(body)) {
     const auto prefiltered_it = prefiltered_filter_result_cache_.find(body->getId());
-    if (prefiltered_it != prefiltered_filter_result_cache_.end()) {
+    if (prefiltered_it != prefiltered_filter_result_cache_.end() &&
+        can_reuse_shape(prefiltered_it->second)) {
       body->setOutputMetainfo(prefiltered_it->second.getTargetsMeta());
       exec_desc.setResult(prefiltered_it->second);
       prefiltered_filter_result_cache_.erase(prefiltered_it);
@@ -2223,7 +2231,7 @@ void RelAlgExecutor::executeRelAlgStep(const RaExecutionSequence& seq,
     }
     const ProjectionResultCacheEntry* best_match = nullptr;
     for (const auto& entry : cache_it->second) {
-      if (!entry.result.getDataPtr() ||
+      if (!can_reuse_shape(entry.result) ||
           entry.target_expr_hashes.size() < target_expr_hashes.size() ||
           entry.targets_meta.size() < entry.target_expr_hashes.size() ||
           !std::equal(target_expr_hashes.begin(),
@@ -2273,7 +2281,7 @@ void RelAlgExecutor::executeRelAlgStep(const RaExecutionSequence& seq,
     const auto target_expr_hashes = get_compound_target_expr_hashes(compound);
     const ProjectionResultCacheEntry* best_match = nullptr;
     for (const auto& entry : cache_it->second) {
-      if (!entry.result.getDataPtr() ||
+      if (!can_reuse_shape(entry.result) ||
           entry.target_expr_hashes.size() < target_expr_hashes.size() ||
           entry.targets_meta.size() < entry.target_expr_hashes.size() ||
           !std::equal(target_expr_hashes.begin(),
@@ -2322,7 +2330,7 @@ void RelAlgExecutor::executeRelAlgStep(const RaExecutionSequence& seq,
     const auto target_expr_hashes = get_compound_target_expr_hashes(compound);
     const AggregatePrefixResultCacheEntry* best_match = nullptr;
     for (const auto& entry : cache_it->second) {
-      if (!entry.result.getDataPtr() ||
+      if (!can_reuse_shape(entry.result) ||
           entry.target_expr_hashes.size() < target_expr_hashes.size() ||
           entry.targets_meta.size() < entry.target_expr_hashes.size() ||
           !std::equal(target_expr_hashes.begin(),
@@ -6032,7 +6040,9 @@ ExecutionResult RelAlgExecutor::executeWorkUnit(
                                                                     temporary_tables_)) {
     co.allow_lazy_fetch = false;
   }
-  ColumnCacheMap& column_cache = column_cache_;
+  ColumnCacheMap step_column_cache;
+  ColumnCacheMap& column_cache =
+      g_enable_result_reduction_pipeline ? column_cache_ : step_column_cache;
   ScopeGuard clearWindowContextIfNecessary = [&]() {
     if (is_window_execution_unit(work_unit.exe_unit)) {
       WindowProjectNodeContext::reset(executor_);

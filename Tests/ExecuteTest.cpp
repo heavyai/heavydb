@@ -9743,6 +9743,106 @@ TEST_F(Select, SkipFragments) {
     ExecutorDeviceType::CPU);
 }
 
+TEST_F(Select, PrefixReuseRequiresExactPhysicalWidth) {
+  const auto cpu = ExecutorDeviceType::CPU;
+  const auto session = QR::get()->getSession();
+  const auto executor = QR::get()->getExecutor();
+  ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline,
+                        reuse = g_use_query_resultset_cache] {
+    g_enable_result_reduction_pipeline = pipeline;
+    g_use_query_resultset_cache = reuse;
+  };
+  g_use_query_resultset_cache = false;
+  run_ddl_statement("CREATE TABLE prefix_width (k INT, v INT);");
+  ScopeGuard drop = [] { run_ddl_statement("DROP TABLE prefix_width;"); };
+  run_multiple_agg("INSERT INTO prefix_width VALUES (4,40),(9,90),(4,41);", cpu);
+
+  const auto project = [](std::shared_ptr<const RelAlgNode> source,
+                          const std::vector<std::string>& fields) {
+    std::vector<std::unique_ptr<const RexScalar>> exprs;
+    for (size_t i = 0; i < fields.size(); ++i) {
+      exprs.push_back(std::make_unique<RexInput>(source.get(), i));
+    }
+    return std::make_shared<RelProject>(exprs, fields, source);
+  };
+  using Rows = std::multiset<std::vector<int64_t>>;
+  const auto check = [](const ExecutionResult& result,
+                        const std::vector<std::string>& names,
+                        const Rows& expected) {
+    const auto& rows = result.getDataPtr();
+    ASSERT_TRUE(rows);
+    ASSERT_EQ(names.size(), rows->colCount());
+    ASSERT_EQ(names.size(), result.getTargetsMeta().size());
+    for (size_t i = 0; i < names.size(); ++i) {
+      EXPECT_EQ(names[i], result.getTargetsMeta()[i].get_resname());
+    }
+    rows->moveToBegin();
+    Rows actual;
+    for (size_t i = 0; i < expected.size(); ++i) {
+      const auto row = rows->getNextRow(false, false);
+      ASSERT_EQ(names.size(), row.size());
+      std::vector<int64_t> values;
+      for (const auto& cell : row) {
+        values.push_back(v<int64_t>(cell));
+      }
+      actual.insert(values);
+    }
+    EXPECT_TRUE(rows->getNextRow(false, false).empty());
+    EXPECT_EQ(expected, actual);
+    rows->moveToBegin();
+  };
+  for (const bool pipeline : {false, true}) {
+    SCOPED_TRACE(::testing::Message() << "pipeline=" << pipeline);
+    g_enable_result_reduction_pipeline = pipeline;
+    const std::string sql = "SELECT k, v FROM prefix_width;";
+    auto dag = QR::get()->getRelAlgDag(sql);
+    std::shared_ptr<const RelScan> scan;
+    for (const auto& node : dag->getNodes()) {
+      if (const auto input = std::dynamic_pointer_cast<const RelScan>(node)) {
+        ASSERT_FALSE(scan);
+        scan = input;
+      }
+    }
+    ASSERT_TRUE(scan);
+    const auto wide = project(scan, {"k", "v"});
+    const auto renamed = project(scan, {"alias_k", "alias_v"});
+    const auto narrow = project(scan, {"only_k"});
+    const auto forward = project(narrow, {"answer"});
+    ASSERT_NE(wide->toHash(), renamed->toHash());
+    RelAlgExecutor leaf(
+        executor.get(), std::move(dag), *session, QR::create_query_state(session, sql));
+    ScopeGuard finish_leaf = [&] { leaf.cleanupPostExecution(); };
+    leaf.prepareLeafExecution(leaf.computeColRangesCache(),
+                              leaf.computeStringDictionaryGenerations(),
+                              leaf.computeTableGenerations());
+    auto co = CompilationOptions::defaults(cpu);
+    co.allow_lazy_fetch = false;
+    const auto run = [&](const RaExecutionSequence& seq, const size_t index) {
+      return leaf.executeRelAlgSubSeq(
+          seq, {index, index + 1}, co, ExecutionOptions::defaults(), false, nullptr, 0);
+    };
+    RaExecutionSequence first(std::make_unique<RaExecutionDesc>(wide.get()));
+    RaExecutionSequence second(std::make_unique<RaExecutionDesc>(renamed.get()));
+    const Rows two{{4, 40}, {9, 90}, {4, 41}};
+    const auto warm = run(first, 0);
+    ASSERT_NO_FATAL_FAILURE(check(warm, {"k", "v"}, two));
+    // Different structural keys and no extracted DAG key: only prefix reuse can hit.
+    ASSERT_EQ(EMPTY_HASHED_PLAN_DAG_KEY, renamed->getQueryPlanDagHash());
+    const auto equal = run(second, 0);
+    EXPECT_EQ(pipeline, warm.getDataPtr() == equal.getDataPtr());
+    ASSERT_NO_FATAL_FAILURE(check(equal, {"alias_k", "alias_v"}, two));
+
+    RaExecutionSequence chain(forward.get(), executor.get(), false);
+    ASSERT_EQ(size_t(2), chain.size());
+    ASSERT_EQ(narrow.get(), chain.getDescriptor(0)->getBody());
+    const auto intermediate = run(chain, 0);
+    ASSERT_NE(warm.getDataPtr(), intermediate.getDataPtr());
+    const Rows one{{4}, {9}, {4}};
+    ASSERT_NO_FATAL_FAILURE(check(intermediate, {"only_k"}, one));
+    ASSERT_NO_FATAL_FAILURE(check(run(chain, 1), {"answer"}, one));
+  }
+}
+
 TEST_F(Select, ReduceLeafPreservesPartialGroupsBeforeTopN) {
   const auto dt = ExecutorDeviceType::CPU;
   const auto session = QR::get()->getSession();
