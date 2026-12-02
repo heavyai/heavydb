@@ -34,6 +34,7 @@ using namespace std::string_literals;
 #include "QueryEngine/JoinHashTable/JoinColumnFetchPolicy.h"
 #include "QueryEngine/JoinHashTable/PerfectJoinHashTable.h"
 #include "QueryEngine/JoinHashTable/RankedBitmapJoinHashTable.h"
+#include "QueryEngine/LoopControlFlow/JoinLoop.h"
 #include "Shared/Compressor.h"
 #include "Shared/Encryption.h"
 #include "Shared/MathUtils.h"
@@ -463,6 +464,12 @@ void CommandLineOptions::fillOptions() {
                          ->default_value(g_enable_hash_join_layout_fallback)
                          ->implicit_value(true),
                      "Allow additional hash join layouts and eligible loop fallbacks.");
+  desc.add_options()(
+      "enable-inner-loop-join-condition",
+      po::value<bool>(&g_enable_inner_loop_join_condition)
+          ->default_value(false)
+          ->implicit_value(true),
+      "Test INNER nested-loop join conditions in the loop instead of the row filter.");
   desc.add_options()("enable-parallel-join-column-fetch",
                      po::value<bool>(&g_enable_parallel_join_column_fetch)
                          ->default_value(false)

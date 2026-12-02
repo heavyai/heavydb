@@ -928,6 +928,10 @@ inner joins. The rank maps a present key to a compact payload position. The impl
 also supports filtered build sides and payload-free unique probes where the plan proves
 they are valid.
 
+Without the ranked switch, the executor tries equality keys in their incoming order.
+Enabling it ranks candidates by build-key range and row count, including on CPU;
+only eligible GPU builds can use a ranked bitmap.
+
 Ranked bitmap selection is restricted to real GPU query builds with a usable build-side
 expression graph; CPU cache tests and synthetic perfect/baseline hash-table paths retain
 their existing implementations.
@@ -1734,6 +1738,7 @@ listed in the relevant row below.
 | `--enable-bitmap-hashjoin` | `false` | Allows exact bitmap membership for eligible CPU/GPU semi and anti joins. Independent of ranked bitmap and the result pipeline; ineligible joins use another layout. |
 | `--enable-ranked-bitmap-hashjoin` | `false` | Allows ranked bitmap for eligible GPU inner joins with a usable build-side expression graph. Independent of exact bitmap and the result pipeline; layout-forcing hints and eligibility checks can prevent selection. |
 | `--enable-hash-join-layout-fallback` | `false` | Allows additional layout and loop fallbacks without relaxing explicit size limits or loop permissions. |
+| `--enable-inner-loop-join-condition` | `false` | For an INNER nested-loop join, evaluate its join predicates inside the loop instead of the row filter. Does not enable loop joins, change hash-join residual filters, or change LEFT/ANTI match semantics. |
 | `--enable-parallel-join-column-fetch` | `false` | By default hash joins fetch their build columns serially. Enable to allow concurrent fetches for physical GPU build columns; temporary inputs and CPU fetches remain serialized. Independent of GPU input prefetch. |
 
 ### Result execution and reduction
