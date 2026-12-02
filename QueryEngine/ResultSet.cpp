@@ -2690,17 +2690,44 @@ size_t ResultSet::rowCountImpl(const bool force_parallel) const {
     materializeDeviceColumnarCpuStorageIfNeeded();
     return binSearchRowCount();
   }
-  if (query_mem_desc_.getQueryDescriptionType() ==
-      QueryDescriptionType::GroupByPerfectHash) {
+  const auto query_type = query_mem_desc_.getQueryDescriptionType();
+  if (targets_.empty()) {
+    const auto capacity = entryCount();
+    if (!capacity) {
+      return 0;
+    }
+    const auto has_occupancy = [](const ResultSetStorage& storage) {
+      const auto& desc = storage.query_mem_desc_;
+      return (desc.getQueryDescriptionType() ==
+                  QueryDescriptionType::GroupByPerfectHash ||
+              desc.getQueryDescriptionType() ==
+                  QueryDescriptionType::GroupByBaselineHash) &&
+             (desc.hasKeylessHash() ? storage.keyless_marker_.width != 0
+                                    : desc.getGroupbyColCount() != 0);
+    };
+    if (!has_occupancy(*storage_) ||
+        !std::all_of(appended_storage_.begin(),
+                     appended_storage_.end(),
+                     [&](const auto& s) { return has_occupancy(*s); })) {
+      throw std::runtime_error(
+          "Cannot count target-free rows without a group occupancy marker");
+    }
+  }
+  if (query_type == QueryDescriptionType::GroupByPerfectHash) {
     // An explicit host count of raw bins must not inspect a deferred placeholder.
     materializeDeviceColumnarCpuStorageIfNeeded();
   }
-  if (targets_.empty()) {
+  if (force_parallel || entryCount() >= auto_parallel_row_count_threshold ||
+      (targets_.empty() && g_enable_result_reduction_pipeline)) {
     return parallelRowCount();
   }
-
-  if (force_parallel || entryCount() >= auto_parallel_row_count_threshold) {
-    return parallelRowCount();
+  if (targets_.empty()) {
+    // The stock iterator can reach the end of empty storage, but cannot decode
+    // a live row with no targets. Check the first position without reading a row.
+    if (rowIterator(false, false).global_entry_idx_valid_) {
+      throw std::runtime_error("Cannot iterate a populated result without targets");
+    }
+    return 0;
   }
   std::lock_guard<std::mutex> lock(row_iteration_mutex_);
   moveToBegin();
@@ -2977,7 +3004,8 @@ void ResultSet::sort(const std::list<Analyzer::OrderEntry>& order_entries,
       throw WatchdogException("Sorting the result would be too slow");
     }
     PermutationView pv;
-    if (!top_n && sort_entry_count > g_parallel_top_min) {
+    if (g_enable_result_reduction_pipeline && !top_n &&
+        sort_entry_count > g_parallel_top_min) {
       pv = parallelInitPermutationBuffer(sort_entry_count);
     } else {
       permutation_.resize(sort_entry_count);
@@ -2986,7 +3014,8 @@ void ResultSet::sort(const std::list<Analyzer::OrderEntry>& order_entries,
       pv = initPermutationBuffer(pv, 0, permutation_.size());
     }
     if (top_n == 0) {
-      if (sortWithMaterializedNumericKey(order_entries, pv)) {
+      if (g_enable_result_reduction_pipeline &&
+          sortWithMaterializedNumericKey(order_entries, pv)) {
         if (pv.size() < permutation_.size()) {
           permutation_.resize(pv.size());
           permutation_.shrink_to_fit();
@@ -3003,8 +3032,12 @@ void ResultSet::sort(const std::list<Analyzer::OrderEntry>& order_entries,
             MaterializedSortBuffersBase::TopNDictionarySortContext{pv.size(), top_n};
       }
     }
-    initMaterializedSortBuffers(
-        order_entries, false, pv.size(), top_n_dictionary_sort_context);
+    initMaterializedSortBuffers(order_entries,
+                                false,
+                                g_enable_result_reduction_pipeline
+                                    ? std::optional<size_t>(pv.size())
+                                    : std::nullopt,
+                                top_n_dictionary_sort_context);
     pv = topPermutation(
         pv, top_n, createComparator(order_entries, pv, executor, false).get());
     if (pv.size() < permutation_.size()) {

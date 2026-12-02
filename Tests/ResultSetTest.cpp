@@ -1325,6 +1325,114 @@ TEST(Sort, WatchdogUsesLiveRowsWhenCapacityExceedsLimit) {
   }
 }
 
+TEST(RowCount, CachedCountUsesSignedStorageBoundary) {
+  QueryMemoryDescriptor desc(QueryDescriptionType::Projection, 0, 0, false, {8});
+  ResultSet rows({}, ExecutorDeviceType::CPU, desc, nullptr, 0, 0);
+  const auto max = static_cast<size_t>(std::numeric_limits<int64_t>::max());
+  rows.setCachedRowCount(max);
+  EXPECT_EQ(rows.rowCount(), max);
+  EXPECT_THROW(rows.setCachedRowCount(max + size_t{1}), std::overflow_error);
+  EXPECT_EQ(rows.rowCount(), max);
+}
+
+TEST(RowCount, TargetFreeGroupsUsePhysicalKeys) {
+  const ScopeGuard restore = [saved = g_enable_result_reduction_pipeline] {
+    g_enable_result_reduction_pipeline = saved;
+  };
+  std::array<int64_t, 4> bins{EMPTY_KEY_64, 1, EMPTY_KEY_64, 3};
+  QueryMemoryDescriptor desc(QueryDescriptionType::GroupByPerfectHash, 0, 3, false, {8});
+  desc.setEntryCount(bins.size());
+  for (const bool pipeline : {false, true}) {
+    g_enable_result_reduction_pipeline = pipeline;
+    ResultSet placeholder({}, ExecutorDeviceType::CPU, desc, nullptr, 0, 0);
+    EXPECT_EQ(size_t{0}, placeholder.rowCount());
+    for (const bool parallel : {false, true}) {
+      ResultSet groups({}, ExecutorDeviceType::CPU, desc, nullptr, 0, 0);
+      groups.allocateStorage(
+          reinterpret_cast<int8_t*>(bins.data()), {}, nullptr, sizeof(bins));
+      if (pipeline || parallel) {
+        EXPECT_EQ(size_t{2}, groups.rowCount(parallel));
+      } else {
+        EXPECT_THROW(groups.rowCount(), std::runtime_error);
+      }
+    }
+    std::array<int64_t, 4> empty_bins;
+    empty_bins.fill(EMPTY_KEY_64);
+    ResultSet empty({}, ExecutorDeviceType::CPU, desc, nullptr, 0, 0);
+    empty.allocateStorage(
+        reinterpret_cast<int8_t*>(empty_bins.data()), {}, nullptr, sizeof(empty_bins));
+    EXPECT_EQ(size_t{0}, empty.rowCount());
+  }
+}
+
+TEST(Sort, FullFloatAcrossAppendedStorages) {
+  const ScopeGuard restore = [saved = g_enable_result_reduction_pipeline] {
+    g_enable_result_reduction_pipeline = saved;
+  };
+  auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+  auto owner = std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(),
+                                                   Executor::UNITARY_EXECUTOR_ID);
+  const std::vector<TargetInfo> targets{
+      {false, kMIN, SQLTypeInfo(kFLOAT, false), SQLTypeInfo(kNULLT), false, false}};
+  const std::array<float, 6> values{2.5f, NULL_FLOAT, -1.5f, -1.5f, 8.f, NULL_FLOAT};
+  for (bool pipeline : {false, true}) {
+    g_enable_result_reduction_pipeline = pipeline;
+    for (int8_t width : {4, 8}) {
+      const auto make = [&](size_t first) {
+        QueryMemoryDescriptor desc(QueryDescriptionType::Projection, 0, 0, false, {8});
+        desc.setEntryCount(3);
+        desc.addColSlotInfo({{width, width}});
+        const bool columnar = width == 4;
+        desc.setOutputColumnar(columnar);
+        auto rs = std::make_unique<ResultSet>(
+            targets, ExecutorDeviceType::CPU, desc, owner, 0, 0);
+        auto* buff = rs->allocateStorage({0})->getUnderlyingBuffer();
+        for (size_t i = 0; i < 3; ++i) {
+          auto* row = buff + i * (columnar ? 8 : desc.getRowSize());
+          write_int(row, first + i, 8);
+          const auto val = values[first + i];
+          auto* slot = columnar ? buff + desc.getColOffInBytes(0) + i * width : row + 8;
+          if (width == 4) {
+            std::memcpy(slot, &val, sizeof(val));
+          } else {
+            // Widen the FLOAT value, including FLOAT's sentinel. NULL_DOUBLE
+            // is the sentinel of SQL DOUBLE, not of a widened SQL FLOAT.
+            const double wide = static_cast<double>(val);
+            if (val == NULL_FLOAT) {
+              EXPECT_EQ(shared::reinterpret_bits<int64_t>(wide),
+                        null_val_bit_pattern(targets.front().sql_type, false));
+            }
+            std::memcpy(slot, &wide, sizeof(wide));
+          }
+        }
+        return rs;
+      };
+      for (bool desc : {false, true}) {
+        for (bool nulls_first : {false, true}) {
+          SCOPED_TRACE(::testing::Message() << pipeline << "/" << int(width) << "/"
+                                            << desc << "/" << nulls_first);
+          auto rs = make(0);
+          auto tail = make(3);
+          rs->append(*tail);
+          rs->sort({{1, desc, nulls_first}}, 0, ExecutorDeviceType::CPU, executor.get());
+          const auto& perm = rs->getPermutationBuffer();
+          ASSERT_EQ(perm.size(), values.size());
+          EXPECT_EQ(std::set<size_t>(perm.begin(), perm.end()),
+                    (std::set<size_t>{0, 1, 2, 3, 4, 5}));
+          std::vector<float> expected{-1.5f, -1.5f, 2.5f, 8.f};
+          if (desc) {
+            std::reverse(expected.begin(), expected.end());
+          }
+          expected.insert(nulls_first ? expected.begin() : expected.end(), 2, NULL_FLOAT);
+          for (size_t i = 0; i < perm.size(); ++i) {
+            EXPECT_EQ(values.at(perm[i]), expected[i]);
+          }
+        }
+      }
+    }
+  }
+}
+
 TEST(Sort, ParallelTopMergesSortedRanges) {
   ScopeGuard restore = [parallel_min = g_parallel_top_min,
                         cpu_threads = g_cpu_threads_override] {
@@ -6436,6 +6544,42 @@ TEST(PhysicalSortSlots, GpuSql) {
     GTEST_SKIP() << "Requires a GPU";
   }
   check_physical_sort_sql(ExecutorDeviceType::GPU);
+}
+
+TEST(PhysicalSortSlots, FullDecimalAndAverageInBothSortModes) {
+  auto* qr = QR::get();
+  const ScopeGuard restore = [saved = g_enable_result_reduction_pipeline,
+                              cache = g_use_query_resultset_cache] {
+    g_enable_result_reduction_pipeline = saved;
+    g_use_query_resultset_cache = cache;
+  };
+  g_use_query_resultset_cache = false;
+  qr->runDDLStatement("DROP TABLE IF EXISTS sort_exact_pairs;");
+  qr->runDDLStatement("CREATE TABLE sort_exact_pairs(k INT,d DECIMAL(12,2));");
+  ScopeGuard drop = [qr] { qr->runDDLStatement("DROP TABLE sort_exact_pairs;"); };
+  const auto cpu = ExecutorDeviceType::CPU;
+  qr->runSQL(
+      "INSERT INTO sort_exact_pairs VALUES(1,-1.25),(1,2.25),(2,NULL),"
+      "(3,5.75),(4,-1.25);",
+      cpu);
+  for (bool pipeline : {false, true}) {
+    g_enable_result_reduction_pipeline = pipeline;
+    const auto check = [&](const std::string& sql, const std::vector<double>& expected) {
+      const auto rows = qr->runSQL(sql, cpu);
+      ASSERT_EQ(rows->rowCount(), expected.size());
+      for (const auto value : expected) {
+        const auto row = rows->getNextRow(false, true);
+        ASSERT_EQ(row.size(), size_t{1});
+        EXPECT_EQ(v<double>(row.front()), value);
+      }
+    };
+    check("SELECT d FROM sort_exact_pairs ORDER BY d NULLS LAST;",
+          {-1.25, -1.25, 2.25, 5.75, NULL_DOUBLE});
+    check(
+        "SELECT AVG(d) AS a FROM sort_exact_pairs GROUP BY k ORDER BY a DESC NULLS "
+        "FIRST;",
+        {NULL_DOUBLE, 5.75, 0.5, -1.25});
+  }
 }
 
 TEST(PhysicalSortSlots, SingleKeyAvgSumRadix) {
