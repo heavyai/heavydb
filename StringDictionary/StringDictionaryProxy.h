@@ -73,6 +73,8 @@ class StringDictionaryProxy {
   std::string getString(int32_t string_id) const;
   std::vector<std::string> getStrings(const std::vector<int32_t>& string_ids) const;
   std::pair<const char*, size_t> getStringBytes(int32_t string_id) const noexcept;
+  std::pair<const char*, size_t> getStringBytesIfVisible(
+      int32_t string_id) const noexcept;
   bool canDecodeStringId(int32_t string_id) const;
 
   template <typename T>

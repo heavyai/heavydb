@@ -11,6 +11,7 @@
 #include "QueryEngine/ResultSet.h"
 #include "QueryEngine/TargetValue.h"
 #include "Shared/TargetInfo.h"
+#include "StringOps/StringOps.h"
 #include "Tests/DataMgrTestHelpers.h"
 #include "Tests/ResultSetTestUtils.h"
 #include "Tests/TestHelpers.h"
@@ -21,6 +22,7 @@
 #include <thread>
 
 extern bool g_is_test_env;
+extern "C" StringView string_decompress(int32_t, int64_t);
 
 class ColumnarResultsTester : public ColumnarResults {
  public:
@@ -161,7 +163,7 @@ class DirectDict32 : public ::testing::Test {
   std::shared_ptr<RowSetMemoryOwner> owner =
       std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(),
                                           Executor::UNITARY_EXECUTOR_ID);
-  int32_t stored_id, transient_id;
+  int32_t stored_id, transient_id, missing_id;
 
   void SetUp() override {
     type.set_compression(kENCODING_DICT);
@@ -173,8 +175,10 @@ class DirectDict32 : public ::testing::Test {
     stored_id = dict->getOrAdd("stored");
     auto* proxy = owner->addStringDict(dict, {0, 1}, dict->storageEntryCount());
     transient_id = proxy->getOrAddTransient(std::string_view{"transient"});
+    missing_id = proxy->getIdOfString("absent");
     ASSERT_GE(stored_id, 0);
     ASSERT_LT(transient_id, StringDictionary::INVALID_STR_ID);
+    ASSERT_EQ(StringDictionary::INVALID_STR_ID, missing_id);
   }
 
   std::unique_ptr<ResultSet> makeRows(int64_t raw,
@@ -220,10 +224,34 @@ TEST_F(DirectDict32, RowIteratorDistinguishesNullFromUnknownId) {
       EXPECT_EQ("stored", boost::get<std::string>(read(stored_id)));
       EXPECT_EQ("transient", boost::get<std::string>(read(transient_id)));
       EXPECT_EQ(nullptr, boost::get<void*>(read(NULL_INT)));
-      EXPECT_EQ(nullptr, boost::get<void*>(read(StringDictionary::INVALID_STR_ID)));
+      EXPECT_EQ(nullptr, boost::get<void*>(read(missing_id)));
       EXPECT_THROW(read(stored_id + 1), std::runtime_error);
       EXPECT_THROW(read(transient_id - 1), std::runtime_error);
     }
+  }
+}
+
+TEST_F(DirectDict32, DecompressIntersectionHitsAndMiss) {
+  const shared::StringDictKey source_key{0, 2};
+  auto source_dict = std::make_shared<StringDictionary>(source_key, "", true, false);
+  const auto hit = source_dict->getOrAdd("stored");
+  const auto transient = source_dict->getOrAdd("transient");
+  const auto miss = source_dict->getOrAdd("not in destination");
+  StringDictionaryProxy source(source_dict, source_key, source_dict->storageEntryCount());
+  const auto* dest = owner->getStringDictProxy(type.getStringDictKey());
+  const auto map = source.buildIntersectionTranslationMapToOtherProxy(dest, {});
+  ASSERT_EQ(stored_id, map[hit]);
+  ASSERT_EQ(transient_id, map[transient]);
+  ASSERT_EQ(StringDictionary::INVALID_STR_ID, map[miss]);
+  const auto decompress = [&](int32_t id) {
+    return string_decompress(id, reinterpret_cast<int64_t>(dest));
+  };
+  EXPECT_EQ("stored", decompress(map[hit]).stringView());
+  EXPECT_EQ("transient", decompress(map[transient]).stringView());
+  for (const auto id : {map[miss], int32_t{NULL_INT}}) {
+    const auto value = decompress(id);
+    EXPECT_EQ(nullptr, value.ptr_);
+    EXPECT_EQ(uint64_t{0}, value.len_);
   }
 }
 
@@ -235,7 +263,7 @@ TEST_F(DirectDict32, PreservesValuesAndNormalizesNull) {
       EXPECT_EQ(stored_id, convert(stored_id, width, columnar));
       EXPECT_EQ(transient_id, convert(transient_id, width, columnar));
       EXPECT_EQ(NULL_INT, convert(NULL_INT, width, columnar));
-      EXPECT_EQ(NULL_INT, convert(StringDictionary::INVALID_STR_ID, width, columnar));
+      EXPECT_EQ(NULL_INT, convert(missing_id, width, columnar));
       if (width == 8) {
         EXPECT_EQ(transient_id,
                   convert(static_cast<uint32_t>(transient_id), width, columnar));

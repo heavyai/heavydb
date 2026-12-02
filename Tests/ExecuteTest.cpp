@@ -14887,9 +14887,12 @@ TEST_F(Select, PipelinedSampleStringsPreserveDictionaryIds) {
   SKIP_WITH_TEMP_TABLES();
   ResultReductionPipelineTestMode pipeline_mode;
   ExperimentalConstraintTrustTestMode rewrite_mode(false, false);
-  ScopeGuard restore_columnar = [columnar = g_enable_columnar_output] {
+  ScopeGuard restore_columnar = [columnar = g_enable_columnar_output,
+                                 reuse = g_use_query_resultset_cache] {
     g_enable_columnar_output = columnar;
+    g_use_query_resultset_cache = reuse;
   };
+  g_use_query_resultset_cache = false;
   const std::string table{"sample_string_nulls"};
   ScopeGuard drop_table = [&] {
     if (!g_keep_test_data) {
@@ -14916,10 +14919,10 @@ TEST_F(Select, PipelinedSampleStringsPreserveDictionaryIds) {
       run_multiple_agg(
           "INSERT INTO " + table + " VALUES (-1," + (notnull ? "''" : "NULL") + ");",
           ExecutorDeviceType::CPU);
-      const std::optional<std::string> empty_value =
-          notnull ? std::make_optional(std::string{}) : std::nullopt;
       for (const bool pipeline : {false, true}) {
         g_enable_result_reduction_pipeline = pipeline;
+        const std::optional<std::string> empty_value =
+            notnull && pipeline ? std::make_optional(std::string{}) : std::nullopt;
         for (const bool columnar : {false, true}) {
           g_enable_columnar_output = columnar;
           for (const auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
@@ -14955,6 +14958,10 @@ TEST_F(Select, PipelinedSampleStringsPreserveDictionaryIds) {
               assert_strings(grouped + " ORDER BY label NULLS FIRST;",
                              {empty_value, "alpha", "mango", "zulu"},
                              true);
+              assert_strings(grouped + " ORDER BY label NULLS LAST;",
+                             empty_value ? Strings{empty_value, "alpha", "mango", "zulu"}
+                                         : Strings{"alpha", "mango", "zulu", empty_value},
+                             true);
               assert_strings(grouped + " ORDER BY label DESC NULLS LAST LIMIT 2;",
                              {"zulu", "mango"},
                              true);
@@ -14963,6 +14970,19 @@ TEST_F(Select, PipelinedSampleStringsPreserveDictionaryIds) {
                                " WHERE k IS NULL OR k>=0 GROUP BY k "
                                "ORDER BY label LIMIT 1;",
                            {"alpha"},
+                           true);
+            assert_strings("SELECT SAMPLE(s) FROM " + table + " WHERE k = 99;",
+                           {std::nullopt},
+                           true);
+            assert_strings(
+                "SELECT s FROM " + table + " WHERE k = -1;", {empty_value}, true);
+            // The scalar slot alone cannot distinguish one NULL_INT input from none.
+            assert_strings("SELECT SAMPLE(s) FROM " + table + " WHERE k = -1;",
+                           {std::nullopt},
+                           true);
+            assert_strings("SELECT SAMPLE(b.s) FROM " + table + " a LEFT JOIN " + table +
+                               " b ON a.k = b.k + 10 WHERE a.k = 1 GROUP BY a.k;",
+                           {std::nullopt},
                            true);
             assert_strings(
                 "SELECT s FROM " + table + " GROUP BY s ORDER BY s NULLS FIRST;",

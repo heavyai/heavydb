@@ -319,6 +319,54 @@ TEST(SparseArrowDictionary, StoredAndTransientIdsAcrossSegments) {
   }
 }
 
+TEST(Sort, EmptyDictionaryEncodingsTieBeforeSecondaryKey) {
+  const ScopeGuard restore = [saved = g_enable_result_reduction_pipeline] {
+    g_enable_result_reduction_pipeline = saved;
+  };
+  auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+  auto owner = std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(),
+                                                   Executor::UNITARY_EXECUTOR_ID);
+  const shared::StringDictKey key{-1, 7};
+  auto dict = std::make_shared<StringDictionary>(key, "", true, false);
+  const auto alpha = dict->getOrAdd("alpha");
+  const auto zulu = dict->getOrAdd("zulu");
+  auto* proxy = owner->addStringDict(dict, key, dict->storageEntryCount());
+  const auto empty_id = proxy->getOrAddTransient(std::string_view{""});
+  ASSERT_LT(empty_id, -1);
+  ASSERT_NE(NULL_INT, empty_id);
+  SQLTypeInfo text(kTEXT, true);
+  text.set_compression(kENCODING_DICT);
+  text.set_comp_param(key.dict_id);
+  text.setStringDictKey(key);
+  text.set_size(4);
+  const TargetInfo target{false, kMIN, text, SQLTypeInfo(kNULLT), false, false};
+  QueryMemoryDescriptor desc(QueryDescriptionType::Projection, 0, 0, false, {8});
+  desc.setEntryCount(2);
+  desc.addColSlotInfo({{4, 8}});
+  desc.addColSlotInfo({{4, 8}});
+  for (const bool pipeline : {false, true}) {
+    g_enable_result_reduction_pipeline = pipeline;
+    for (const bool descending : {false, true}) {
+      ResultSet rows({target, target}, ExecutorDeviceType::CPU, desc, owner, 0, 0);
+      auto* buffer = rows.allocateStorage()->getUnderlyingBuffer();
+      for (size_t i = 0; i < 2; ++i) {
+        auto* row = buffer + i * desc.getRowSize();
+        write_int(row, i, 8);
+        write_int(row + desc.getColOffInBytes(0), i ? empty_id : NULL_INT, 8);
+        write_int(row + desc.getColOffInBytes(1), i ? alpha : zulu, 8);
+      }
+      rows.sort({{1, descending, true}, {2, false, false}},
+                0,
+                ExecutorDeviceType::CPU,
+                executor.get());
+      // Stock has NULL before a real empty string. The pipeline renders both
+      // as empty in this NOT NULL projection, so the secondary key decides.
+      EXPECT_EQ((pipeline ? Permutation{1, 0} : Permutation{0, 1}),
+                rows.getPermutationBuffer());
+    }
+  }
+}
+
 TEST(SparseArrowDictionary, DistinctArrayElements) {
   auto qr = QR::get();
   qr->runDDLStatement("CREATE TABLE sparse_array_ids (a TEXT[] ENCODING DICT(32));");
