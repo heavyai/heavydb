@@ -26,11 +26,16 @@ extern bool g_enable_smem_keyed_group_by;
 
 namespace gpu_shared_memory {
 
+void claim_group_key(llvm::IRBuilder<>& builder,
+                     llvm::Value* dest,
+                     llvm::ArrayRef<llvm::Value*> key);
+
 inline bool supports_grouped_layout(const QueryMemoryDescriptor& desc,
                                     const bool allow_keyed,
                                     const size_t byte_budget) {
   return desc.getQueryDescriptionType() == QueryDescriptionType::GroupByPerfectHash &&
-         !desc.didOutputColumnar() && (allow_keyed || desc.hasKeylessHash()) &&
+         !desc.didOutputColumnar() &&
+         (desc.hasKeylessHash() || (allow_keyed && desc.getEffectiveKeyWidth() == 8)) &&
          desc.countDistinctDescriptorsLogicallyEmpty() && !desc.useStreamingTopN() &&
          desc.getEntryCount() && desc.getRowSize() <= byte_budget / desc.getEntryCount();
 }

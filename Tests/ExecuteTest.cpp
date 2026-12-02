@@ -12705,6 +12705,18 @@ TEST_F(Select, GpuSharedMemoryKeyedAndReductionPolicies) {
           "SELECT SUM(v) FROM " + table + " WHERE k < 3;", std::nullopt, pipeline, {{8}});
     }
   }
+  // More rows than one CUDA block, with the same key in different blocks.
+  std::string insert = "INSERT INTO " + table + " VALUES (0,3)";
+  for (size_t i = 1; i < 2048; ++i) {
+    insert += ",(0,3)";
+  }
+  run_multiple_agg(insert + ";", ExecutorDeviceType::CPU);
+  check(
+      "SELECT COUNT(v) FROM " + table + " GROUP BY k;", false, true, {{0}, {1}, {2050}});
+  check("SELECT COUNT(v) FROM " + table + " GROUP BY k,v;",
+        false,
+        true,
+        {{0}, {1}, {1}, {2049}});
 }
 
 TEST_F(Select, SubstringPrefixEqualityOnNotNullDictionaryColumn) {

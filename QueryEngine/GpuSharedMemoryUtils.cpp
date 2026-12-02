@@ -12,6 +12,33 @@
 
 bool g_enable_smem_keyed_group_by{false};
 
+void gpu_shared_memory::claim_group_key(llvm::IRBuilder<>& builder,
+                                        llvm::Value* dest,
+                                        llvm::ArrayRef<llvm::Value*> key) {
+  CHECK(!key.empty());
+  // A bin has one owner for its key, not for its aggregates. Consumers read the
+  // key after the CTA barrier (shared) or kernel completion (global).
+  auto* claim = builder.CreateAtomicCmpXchg(dest,
+                                            builder.getInt64(EMPTY_KEY_64),
+                                            key.front(),
+                                            llvm::Align(8),
+                                            llvm::AtomicOrdering::Monotonic,
+                                            llvm::AtomicOrdering::Monotonic);
+  if (key.size() > 1) {
+    auto* function = builder.GetInsertBlock()->getParent();
+    auto* owner = llvm::BasicBlock::Create(builder.getContext(), "key_owner", function);
+    auto* done = llvm::BasicBlock::Create(builder.getContext(), "key_done", function);
+    builder.CreateCondBr(builder.CreateExtractValue(claim, 1), owner, done);
+    builder.SetInsertPoint(owner);
+    for (size_t i = 1; i < key.size(); ++i) {
+      builder.CreateStore(
+          key[i], builder.CreateGEP(builder.getInt64Ty(), dest, builder.getInt64(i)));
+    }
+    builder.CreateBr(done);
+    builder.SetInsertPoint(done);
+  }
+}
+
 GpuSharedMemCodeBuilder::GpuSharedMemCodeBuilder(
     llvm::Module* llvm_module,
     llvm::LLVMContext& context,

@@ -36,6 +36,7 @@ struct ReductionCode {
   std::unique_ptr<Function> ir_reduce_one_entry;
   std::unique_ptr<Function> ir_reduce_one_entry_idx;
   std::unique_ptr<Function> ir_reduce_loop;
+  size_t shared_group_key_count{0};
 };
 
 class ResultSetReductionJIT {

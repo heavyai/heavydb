@@ -13,6 +13,7 @@
 #include "ExpressionRange.h"
 #include "ExpressionRewrite.h"
 #include "GpuInitGroups.h"
+#include "GpuSharedMemoryUtils.h"
 #include "InPlaceSort.h"
 #include "LLVMFunctionAttributesUtil.h"
 #include "OutputBufferInitialization.h"
@@ -1563,6 +1564,27 @@ GroupByAndAggregate::codegenSingleColumnPerfectHash(
     const int32_t row_size_quad) {
   AUTOMATIC_IR_METADATA(executor_->cgen_state_.get());
   CHECK(query_mem_desc.usesGetGroupValueFast());
+  if (query_mem_desc.isGpuSharedMemoryUsed() && !query_mem_desc.hasKeylessHash()) {
+    CHECK(!query_mem_desc.didOutputColumnar());
+    // Match get_group_value_fast's bin calculation, including bucketed DATE keys.
+    auto* index = LL_BUILDER.CreateSub(group_expr_lv_translated,
+                                       LL_INT(query_mem_desc.getMinVal()));
+    if (query_mem_desc.getBucket()) {
+      index = LL_BUILDER.CreateSDiv(index, LL_INT(query_mem_desc.getBucket()));
+    }
+    auto* bin = LL_BUILDER.CreateGEP(
+        LL_BUILDER.getInt64Ty(),
+        groups_buffer,
+        LL_BUILDER.CreateMul(index, LL_BUILDER.getInt64(row_size_quad)));
+    auto* shared_bin =
+        LL_BUILDER.CreatePointerCast(bin, llvm::Type::getInt64PtrTy(LL_CONTEXT, 3));
+    auto* key = group_expr_lv_original && query_mem_desc.mustUseBaselineSort()
+                    ? group_expr_lv_original
+                    : group_expr_lv_translated;
+    gpu_shared_memory::claim_group_key(LL_BUILDER, shared_bin, {key});
+    return {LL_BUILDER.CreateGEP(LL_BUILDER.getInt64Ty(), bin, LL_BUILDER.getInt64(1)),
+            nullptr};
+  }
   std::string get_group_fn_name{query_mem_desc.didOutputColumnar()
                                     ? "get_columnar_group_bin_offset"
                                     : "get_group_value_fast"};
@@ -1617,6 +1639,26 @@ std::tuple<llvm::Value*, llvm::Value*> GroupByAndAggregate::codegenMultiColumnPe
   auto perfect_hash_func = codegenPerfectHashFunction();
   auto hash_lv =
       LL_BUILDER.CreateCall(perfect_hash_func, std::vector<llvm::Value*>{group_key});
+
+  if (query_mem_desc.isGpuSharedMemoryUsed() && !query_mem_desc.hasKeylessHash()) {
+    CHECK(!query_mem_desc.didOutputColumnar());
+    auto* bin = emitCall("get_matching_group_value_perfect_hash_keyless",
+                         {groups_buffer, hash_lv, LL_INT(row_size_quad)});
+    auto* shared_bin =
+        LL_BUILDER.CreatePointerCast(bin, llvm::Type::getInt64PtrTy(LL_CONTEXT, 3));
+    const auto count = query_mem_desc.getGroupbyColCount();
+    std::vector<llvm::Value*> key;
+    for (size_t i = 0; i < count; ++i) {
+      key.push_back(LL_BUILDER.CreateLoad(
+          LL_BUILDER.getInt64Ty(),
+          LL_BUILDER.CreateGEP(
+              LL_BUILDER.getInt64Ty(), group_key, LL_BUILDER.getInt64(i))));
+    }
+    gpu_shared_memory::claim_group_key(LL_BUILDER, shared_bin, key);
+    return {
+        LL_BUILDER.CreateGEP(LL_BUILDER.getInt64Ty(), bin, LL_BUILDER.getInt64(count)),
+        nullptr};
+  }
 
   if (query_mem_desc.didOutputColumnar()) {
     if (!query_mem_desc.hasKeylessHash()) {

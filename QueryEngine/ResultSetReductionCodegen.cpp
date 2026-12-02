@@ -5,6 +5,7 @@
 
 #include "ResultSetReductionCodegen.h"
 
+#include "GpuSharedMemoryUtils.h"
 #include "IRCodegenUtils.h"
 #include "LoopControlFlow/JoinLoop.h"
 #include "ResultSetReductionJIT.h"
@@ -258,52 +259,23 @@ void translate_body(const std::vector<std::unique_ptr<Instruction>>& body,
           alloca->label());
     } else if (auto memcpy = dynamic_cast<const MemCpy*>(instr_ptr)) {
       auto* memcpy_size = mapped_value(memcpy->size(), m);
-      if (const auto constant_size = llvm::dyn_cast<llvm::ConstantInt>(memcpy_size);
-          constant_size &&
-          reduction_code.module->getTargetTriple() == "nvptx64-nvidia-cuda") {
-        auto* dest = mapped_value(memcpy->dest(), m);
-        auto* source = mapped_value(memcpy->source(), m);
-        auto* i8_type = llvm::Type::getInt8Ty(ctx);
-        auto* index_type = llvm::Type::getInt64Ty(ctx);
-        auto pointer_to = [](llvm::Value* ptr, llvm::Type* elem_type) {
-          const auto ptr_type = llvm::cast<llvm::PointerType>(ptr->getType());
-          return llvm::PointerType::get(elem_type, ptr_type->getAddressSpace());
-        };
-        auto* dest_i8 = cgen_state->ir_builder_.CreatePointerCast(
-            dest, pointer_to(dest, i8_type), "memcpy_dest_i8");
-        auto* source_i8 = cgen_state->ir_builder_.CreatePointerCast(
-            source, pointer_to(source, i8_type), "memcpy_source_i8");
-
-        uint64_t offset = 0;
-        auto emit_copy = [&](const unsigned byte_width, llvm::Type* value_type) {
-          auto* offset_lv = llvm::ConstantInt::get(index_type, offset);
-          auto* dest_addr =
-              cgen_state->ir_builder_.CreateGEP(i8_type, dest_i8, offset_lv);
-          auto* source_addr =
-              cgen_state->ir_builder_.CreateGEP(i8_type, source_i8, offset_lv);
-          auto* typed_dest = cgen_state->ir_builder_.CreatePointerCast(
-              dest_addr, pointer_to(dest_addr, value_type));
-          auto* typed_source = cgen_state->ir_builder_.CreatePointerCast(
-              source_addr, pointer_to(source_addr, value_type));
-          auto* copied_value =
-              cgen_state->ir_builder_.CreateLoad(value_type, typed_source);
-          cgen_state->ir_builder_.CreateStore(copied_value, typed_dest);
-          offset += byte_width;
-        };
-
-        const auto total_bytes = constant_size->getZExtValue();
-        while (offset + sizeof(int64_t) <= total_bytes) {
-          emit_copy(sizeof(int64_t), llvm::Type::getInt64Ty(ctx));
+      if (reduction_code.shared_group_key_count) {
+        const auto count = reduction_code.shared_group_key_count;
+        CHECK_EQ(reduction_code.module->getTargetTriple(), "nvptx64-nvidia-cuda");
+        CHECK_EQ(llvm::cast<llvm::ConstantInt>(memcpy_size)->getZExtValue(),
+                 count * sizeof(int64_t));
+        auto& builder = cgen_state->ir_builder_;
+        auto* dest = builder.CreatePointerCast(mapped_value(memcpy->dest(), m),
+                                               llvm::Type::getInt64PtrTy(ctx, 1));
+        auto* src = builder.CreatePointerCast(mapped_value(memcpy->source(), m),
+                                              llvm::Type::getInt64PtrTy(ctx, 3));
+        std::vector<llvm::Value*> key;
+        for (size_t i = 0; i < count; ++i) {
+          key.push_back(builder.CreateLoad(
+              builder.getInt64Ty(),
+              builder.CreateGEP(builder.getInt64Ty(), src, builder.getInt64(i))));
         }
-        while (offset + sizeof(int32_t) <= total_bytes) {
-          emit_copy(sizeof(int32_t), llvm::Type::getInt32Ty(ctx));
-        }
-        while (offset + sizeof(int16_t) <= total_bytes) {
-          emit_copy(sizeof(int16_t), llvm::Type::getInt16Ty(ctx));
-        }
-        while (offset + sizeof(int8_t) <= total_bytes) {
-          emit_copy(sizeof(int8_t), llvm::Type::getInt8Ty(ctx));
-        }
+        gpu_shared_memory::claim_group_key(builder, dest, key);
       } else {
         cgen_state->ir_builder_.CreateMemCpy(mapped_value(memcpy->dest(), m),
                                              LLVM_MAYBE_ALIGN(0),
