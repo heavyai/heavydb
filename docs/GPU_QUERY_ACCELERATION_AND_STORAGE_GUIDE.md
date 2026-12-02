@@ -1734,6 +1734,7 @@ listed in the relevant row below.
 | Option | Default | Effect and disable behavior |
 |---|---:|---|
 | `--enable-extended-fragment-skipping` | `false` | Allows DECIMAL range pruning, including same-scale precision-widening casts, and bypasses pruning on intermediate results. False ignores DECIMAL bounds and permits pruning with synthesized intermediate statistics. Independent of inner-join fragment skipping. |
+| `--enable-join-key-normalization` | `false` | Orients equijoin operands by input order so reversed equalities can form a composite hash key. False groups adjacent equalities in their supplied order. Both settings retain value-changing casts and check physical key compatibility. |
 | `--enable-gpu-input-cpu-prefetch` | `false` | For GPU execution, prefetches into the CPU pool only when GPU prefetch is false. Can remove the CPU-cache-miss condition needed by bypass. Independent of the result pipeline. |
 | `--enable-gpu-input-prefetch` | `false` | Prefetches eligible fixed-width input toward the target GPU; takes precedence over CPU prefetch. Independent of the result pipeline and bypass. |
 | `--enable-gpu-input-batched-prefetch` | `false` | Groups eligible input requests when GPU prefetch is true. False keeps scalar GPU prefetch if its parent switch is true. Does not enable compression or bypass. |

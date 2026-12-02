@@ -25,6 +25,7 @@ using namespace std::string_literals;
 #include "ImportExport/ForeignDataImporter.h"
 #include "MapDRelease.h"
 #include "MigrationMgr/MigrationMgr.h"
+#include "QueryEngine/EquiJoinCondition.h"
 #include "QueryEngine/GroupByAndAggregate.h"
 #include "QueryEngine/JoinHashTable/BaselineJoinHashTable.h"
 #include "QueryEngine/JoinHashTable/BitmapJoinHashTable.h"
@@ -617,6 +618,12 @@ void CommandLineOptions::fillOptions() {
                          ->implicit_value(true),
                      "Use DECIMAL bounds for fragment skipping and bypass fragment "
                      "skipping on intermediate results.");
+  desc.add_options()("enable-join-key-normalization",
+                     po::value<bool>(&g_enable_join_key_normalization)
+                         ->default_value(false)
+                         ->implicit_value(true),
+                     "Orient equijoin keys to combine equalities written in opposite "
+                     "operand orders into a composite hash key.");
   desc.add_options()("inner-join-fragment-skipping",
                      po::value<bool>(&g_inner_join_fragment_skipping)
                          ->default_value(g_inner_join_fragment_skipping)
