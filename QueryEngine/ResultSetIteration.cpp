@@ -17,6 +17,7 @@
 #include "QueryEngine/TargetValue.h"
 #include "QueryEngine/Utils/FlatBuffer.h"
 #include "ResultSet.h"
+#include "ResultSetDictionaryKey.h"
 #include "ResultSetGeoSerialization.h"
 #include "RuntimeFunctions.h"
 #include "Shared/SqlTypesLayout.h"
@@ -36,26 +37,6 @@
 namespace {
 
 std::optional<std::string_view> kSkipMemoryActivityLog{std::nullopt};
-
-bool is_notnull_dictionary_string_translated_null(
-    const SQLTypeInfo& type_info,
-    const QueryMemoryDescriptor& query_mem_desc,
-    const size_t target_idx,
-    const int32_t string_id,
-    const bool is_aggregate) {
-  if (!type_info.is_dict_encoded_string() || !type_info.get_notnull()) {
-    return false;
-  }
-  if (string_id == inline_int_null_value<int32_t>()) {
-    return true;
-  }
-  if (is_aggregate) {
-    return false;
-  }
-  const auto translated_null_key =
-      query_mem_desc.getTranslatedGroupbyNullForTarget(target_idx);
-  return translated_null_key && string_id == *translated_null_key;
-}
 
 int64_t normalize_translated_group_key_null(const QueryMemoryDescriptor& query_mem_desc,
                                             const TargetInfo& target_info,
@@ -2568,12 +2549,12 @@ ScalarTargetValue ResultSet::makeStringTargetValue(
     std::optional<size_t> target_logical_idx) const {
   if (translate_strings) {
     const auto string_id = static_cast<int32_t>(ival);
-    if (target_logical_idx.has_value() && is_notnull_dictionary_string_translated_null(
-                                              chosen_type,
-                                              query_mem_desc_,
-                                              *target_logical_idx,
-                                              string_id,
-                                              targets_[*target_logical_idx].is_agg)) {
+    if (target_logical_idx &&
+        is_populated_group_empty_string(chosen_type,
+                                        targets_[*target_logical_idx],
+                                        query_mem_desc_,
+                                        *target_logical_idx,
+                                        string_id)) {
       return NullableString(std::string{});
     }
     // TODO(alex): this isn't nice, fix it
@@ -2715,7 +2696,7 @@ TargetValue ResultSet::makeTargetValue(const int8_t* ptr,
     return ival;
   }
   if (chosen_type.is_string() && chosen_type.get_compression() == kENCODING_DICT) {
-    if (!chosen_type.get_notnull()) {
+    if (!g_enable_result_reduction_pipeline || !chosen_type.get_notnull()) {
       ival = normalize_translated_group_key_null(
           query_mem_desc, target_info, target_logical_idx, ival);
     }

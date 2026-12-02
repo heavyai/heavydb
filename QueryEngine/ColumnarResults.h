@@ -219,6 +219,8 @@ class ColumnarResults {
                                  const ResultSet& rows);
 
   const std::vector<SQLTypeInfo> target_types_;
+  // Inclusive lowest transient and exclusive stored end for finished result columns.
+  std::vector<std::pair<int64_t, int64_t>> direct_dictionary_bounds_;
   bool parallel_conversion_;  // multi-threaded execution of columnar conversion
   size_t thread_idx_;
   std::shared_ptr<Executor> executor_;

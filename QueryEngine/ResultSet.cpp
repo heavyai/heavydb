@@ -24,6 +24,7 @@
 #include "OutputBufferInitialization.h"
 #include "QueryEngine/QueryEngine.h"
 #include "RelAlgExecutionUnit.h"
+#include "ResultSetDictionaryKey.h"
 #include "ResultSetReductionHelpers.h"
 #include "RuntimeFunctions.h"
 #include "Shared/Intervals.h"
@@ -3394,26 +3395,6 @@ struct IsAggKind {
   }
 };
 
-bool is_notnull_dictionary_string_translated_null(
-    const SQLTypeInfo& type_info,
-    const QueryMemoryDescriptor& query_mem_desc,
-    const size_t target_idx,
-    const int32_t string_id,
-    const bool is_aggregate) {
-  if (!type_info.is_dict_encoded_string() || !type_info.get_notnull()) {
-    return false;
-  }
-  if (string_id == inline_int_null_value<int32_t>()) {
-    return true;
-  }
-  if (is_aggregate) {
-    return false;
-  }
-  const auto translated_null_key =
-      query_mem_desc.getTranslatedGroupbyNullForTarget(target_idx);
-  return translated_null_key && string_id == *translated_null_key;
-}
-
 size_t ceil_log2(const size_t value) {
   if (value <= 1) {
     return 0;
@@ -3594,12 +3575,11 @@ ResultSet::MaterializedSortBuffers<BUFFER_ITERATOR_TYPE>::
     const auto decode_sort_string =
         [this, &entry_ti, string_dict_proxy, target_idx](
             const int32_t string_id) -> std::optional<std::string> {
-      if (is_notnull_dictionary_string_translated_null(
-              entry_ti,
-              result_set_->query_mem_desc_,
-              target_idx,
-              string_id,
-              result_set_->targets_[target_idx].is_agg)) {
+      if (is_populated_group_empty_string(entry_ti,
+                                          result_set_->targets_[target_idx],
+                                          result_set_->query_mem_desc_,
+                                          target_idx,
+                                          string_id)) {
         return std::string{};
       }
       if (string_id == inline_int_null_value<int32_t>() ||
@@ -4013,9 +3993,55 @@ bool ResultSet::ResultSetComparator<BUFFER_ITERATOR_TYPE>::operator()(
                                                      order_entry.tle_no - 1,
                                                      rhs_storage_lookup_result);
 
-    const bool lhs_null = isNull(lhs_entry_ti, lhs_v, lhs_float);
-    const bool rhs_null = isNull(rhs_entry_ti, rhs_v, rhs_float);
+    // Even a NOT NULL dictionary target can carry the physical null sentinel.
+    // Resolve it before consulting a dictionary permutation.
+    const auto is_dict_null = [](const SQLTypeInfo& ti, const InternalTargetValue& v) {
+      return ti.is_dict_encoded_string() && v.isInt() &&
+             (v.i1 == NULL_INT || v.i1 == StringDictionary::INVALID_STR_ID);
+    };
+    const bool lhs_null =
+        isNull(lhs_entry_ti, lhs_v, lhs_float) || is_dict_null(lhs_entry_ti, lhs_v);
+    const bool rhs_null =
+        isNull(rhs_entry_ti, rhs_v, rhs_float) || is_dict_null(rhs_entry_ti, rhs_v);
+    if (lhs_entry_ti.is_dict_encoded_string() &&
+        (lhs_entry_ti.get_notnull() || rhs_entry_ti.get_notnull())) {
+      const bool lhs_empty =
+          lhs_v.isInt() && is_populated_group_empty_string(lhs_entry_ti,
+                                                           lhs_agg_info,
+                                                           lhs_storage->query_mem_desc_,
+                                                           target_idx,
+                                                           lhs_v.i1);
+      const bool rhs_empty =
+          rhs_v.isInt() && is_populated_group_empty_string(rhs_entry_ti,
+                                                           rhs_agg_info,
+                                                           rhs_storage->query_mem_desc_,
+                                                           target_idx,
+                                                           rhs_v.i1);
+      if (lhs_empty && rhs_empty) {
+        ++dictionary_string_sorted_permutation_idx;
+        continue;
+      }
+      if (lhs_empty || rhs_empty) {
+        if (lhs_empty ? rhs_null : lhs_null) {
+          return lhs_empty != order_entry.nulls_first;
+        }
+        const auto& other_ti = lhs_empty ? rhs_entry_ti : lhs_entry_ti;
+        const auto& other = lhs_empty ? rhs_v : lhs_v;
+        CHECK(other.isInt());
+        const auto* proxy =
+            result_set_->getStringDictionaryProxy(other_ti.getStringDictKey());
+        const auto [bytes, size] = proxy->getStringBytesIfVisible(other.i1);
+        if (bytes && !size) {
+          // A regular dictionary ID can represent the same empty string.
+          ++dictionary_string_sorted_permutation_idx;
+          continue;
+        }
+        return !bytes ? lhs_empty != order_entry.nulls_first
+                      : lhs_empty != order_entry.is_desc;
+      }
+    }
     if (UNLIKELY(lhs_null && rhs_null)) {
+      dictionary_string_sorted_permutation_idx += lhs_entry_ti.is_dict_encoded_string();
       continue;
     }
     if (UNLIKELY(lhs_null)) {

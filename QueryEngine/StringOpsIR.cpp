@@ -31,11 +31,7 @@ extern "C" RUNTIME_EXPORT StringView string_decompress(const int32_t string_id,
                                                        const int64_t string_dict_handle) {
   auto string_dict_proxy =
       reinterpret_cast<const StringDictionaryProxy*>(string_dict_handle);
-  if (!string_dict_proxy->canDecodeStringId(string_id)) {
-    return {nullptr, 0};
-  }
-  auto string_bytes = string_dict_proxy->getStringBytes(string_id);
-  CHECK(string_bytes.first);
+  const auto string_bytes = string_dict_proxy->getStringBytesIfVisible(string_id);
   return {string_bytes.first, string_bytes.second};
 }
 

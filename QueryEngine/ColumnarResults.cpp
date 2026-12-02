@@ -100,7 +100,8 @@ inline int64_t direct_columnar_nullable_val(int64_t val,
                                             const SQLTypeInfo& type_info,
                                             const ResultSet& rows,
                                             const size_t target_idx,
-                                            const size_t slot_idx) {
+                                            const size_t slot_idx,
+                                            const std::pair<int64_t, int64_t>& bounds) {
   if (!rows.getTargetInfos()[target_idx].is_agg) {
     const auto translated_null_key =
         rows.getQueryMemDesc().getTranslatedGroupbyNullForTarget(target_idx);
@@ -127,11 +128,7 @@ inline int64_t direct_columnar_nullable_val(int64_t val,
         val == inline_int_null_val(type_info)) {
       return null_val;
     }
-    const auto string_dict_proxy =
-        rows.getStringDictionaryProxy(type_info.getStringDictKey());
-    if (val < std::numeric_limits<int32_t>::min() ||
-        val > std::numeric_limits<int32_t>::max() ||
-        !string_dict_proxy->canDecodeStringId(static_cast<int32_t>(val))) {
+    if (val < bounds.first || val >= bounds.second) {
       throw std::runtime_error("Cannot decode dictionary id " + std::to_string(val));
     }
   }
@@ -1522,8 +1519,13 @@ void ColumnarResults::writeBackCellDirect(const ResultSet& rows,
                                           const ReadFunction& read_from_function) {
   const auto raw_val =
       read_from_function(rows, input_buffer_entry_idx, target_idx, slot_idx);
-  const auto normalized_val = direct_columnar_nullable_val(
-      raw_val, target_types_[target_idx], rows, target_idx, slot_idx);
+  const auto normalized_val =
+      direct_columnar_nullable_val(raw_val,
+                                   target_types_[target_idx],
+                                   rows,
+                                   target_idx,
+                                   slot_idx,
+                                   direct_dictionary_bounds_[target_idx]);
   const auto val = static_cast<DATA_TYPE>(normalized_val);
   reinterpret_cast<DATA_TYPE*>(column_buffers_[target_idx])[output_buffer_entry_idx] =
       val;
@@ -2292,6 +2294,7 @@ std::vector<ColumnarResults::WriteFunction> ColumnarResults::initWriteFunctions(
 
   std::vector<WriteFunction> result;
   result.reserve(target_types_.size());
+  direct_dictionary_bounds_.resize(target_types_.size());
 
   for (size_t target_idx = 0; target_idx < target_types_.size(); target_idx++) {
     if (!targets_to_skip.empty() && !targets_to_skip[target_idx]) {
@@ -2306,6 +2309,13 @@ std::vector<ColumnarResults::WriteFunction> ColumnarResults::initWriteFunctions(
       continue;
     }
 
+    if (target_types_[target_idx].is_dict_encoded_string()) {
+      const auto* proxy =
+          rows.getStringDictionaryProxy(target_types_[target_idx].getStringDictKey());
+      direct_dictionary_bounds_[target_idx] = {
+          -1 - static_cast<int64_t>(proxy->transientEntryCount()),
+          static_cast<int64_t>(proxy->storageEntryCount())};
+    }
     if (target_types_[target_idx].is_fp()) {
       switch (target_types_[target_idx].get_size()) {
         case 8:
