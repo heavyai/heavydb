@@ -29,7 +29,16 @@ class TransientStringLiteralsVisitor : public ScalarExprVisitor<void*> {
     if (pending_string_literals_.empty()) {
       return;
     }
-    sdp_->getOrAddTransientBulk(pending_string_literals_);
+    const auto& first = pending_string_literals_.front();
+    // Bulk lookup handles empty strings and length checks, and can avoid recovering
+    // the stored dictionary's hash table. Preserve those paths.
+    if (pending_string_literals_.size() == 1 &&
+        !g_enable_lazy_string_dictionary_hash_recovery && !first.empty() &&
+        first.size() <= StringDictionary::MAX_STRLEN) {
+      sdp_->getOrAddTransient(first);
+    } else {
+      sdp_->getOrAddTransientBulk(pending_string_literals_);
+    }
     pending_string_literals_.clear();
   }
 
