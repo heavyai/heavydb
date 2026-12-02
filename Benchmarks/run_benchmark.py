@@ -34,6 +34,13 @@ def _positive_int(text):
     return n
 
 
+def _non_negative_int(text):
+    n = int(text)
+    if n < 0:
+        raise argparse.ArgumentTypeError("must be 0 or more")
+    return n
+
+
 def parse_args(argv):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -52,10 +59,13 @@ def parse_args(argv):
                    help="do not adapt column types to the Parquet files (fail on a mismatch)")
     r.add_argument("--queries", help="comma-separated query names (default: all enabled)")
     r.add_argument("--iterations", type=_positive_int)
-    r.add_argument("--warmup", type=int)
+    r.add_argument("--warmup", type=_non_negative_int)
     r.add_argument("--expected", metavar="DIR",
                    help="verify results against reference Parquet files DIR/q01.parquet, ... "
                    "(needs pandas, pyarrow, sqlglot: see requirements-verify.txt)")
+    r.add_argument("--client", choices=["heavysql", "thrift"], default="heavysql",
+                   help="how SQL is sent: heavysql (run inside the runtime, text output; default) or\n"
+                   "thrift (pyheavydb over the server port; needs `pip install heavyai`)")
     r.add_argument("--import-mode", choices=["native", "foreign"], default="native")
     r.add_argument("--output", default=str(Path(__file__).resolve().parent / "results"),
                    help="results directory (default: Benchmarks/results)")
@@ -144,7 +154,13 @@ def cmd_run(a):
 
 def _run(a, bench, data, work, queries_arg):
     kw = dict(data_root=data, work_dir=work, cpu_only=a.cpu_only, server_args=a.server_arg,
-              dry_run=a.dry_run)
+              dry_run=a.dry_run, publish_port=a.client == "thrift")
+    if a.client == "thrift" and not a.dry_run:
+        try:
+            from harness.thrift_client import ThriftClient
+        except ImportError as e:
+            raise SystemExit("--client thrift needs the heavyai package (%s); "
+                             "pip install -r requirements-thrift.txt" % e)
     if a.runtime == "docker":
         kw.update(image=a.image, docker_args=a.runtime_arg)
     elif a.runtime == "enroot":
@@ -172,12 +188,15 @@ def _run(a, bench, data, work, queries_arg):
     print("benchmark=%s data=%s runtime=%s mode=%s queries=%d iters=%d warmup=%d" % (
         bench.name, data, a.runtime, a.import_mode, len(queries), iters, warm))
     stats, results = {}, []
-    path, outcome = None, "aborted"
+    path, outcome, report_failed = None, "aborted", False
     if a.import_mode == "foreign":
         print("foreign mode: import times cover table creation only; the data is read on first query")
+    client = None
     with rt:
         try:
-            client = HeavySqlClient(rt)
+            client = ThriftClient(rt) if a.client == "thrift" and not a.dry_run else HeavySqlClient(rt)
+            if not a.dry_run:
+                rt.server_version = client.server_version()
             print("importing tables:")
             importer.import_dataset(bench, client, rt, data, a.import_mode,
                                     adapt_types=not a.strict_schema, stats=stats)
@@ -185,13 +204,19 @@ def _run(a, bench, data, work, queries_arg):
                 client.execute(s)
             print("running queries:")
             runner.run_queries(bench, client, queries, iters, warm, out=results, verifier=verifier)
-            for s in bench.teardown_sql:
-                client.execute(s)
-            outcome = "complete"
+            lost = next((r for r in results if r["status"] == "skipped"), None)
+            if lost:  # the server is gone: no teardown, and the report must not say "complete"
+                outcome = "aborted: server became unavailable before %s" % lost["query"]
+            else:
+                for s in bench.teardown_sql:
+                    client.execute(s)
+                outcome = "complete"
         except BaseException as e:
             outcome = "aborted: %s: %s" % (type(e).__name__, str(e).splitlines()[0] if str(e) else "")
             raise
         finally:
+            if client is not None:
+                client.close()
             if not a.dry_run and (stats or results):
                 try:  # keep whatever was measured, even if the run did not finish
                     path = report.write_report(a.output, a.label, bench, data, a.import_mode, stats,
@@ -199,12 +224,14 @@ def _run(a, bench, data, work, queries_arg):
                     if outcome != "complete":
                         print("partial report (%s): %s" % (outcome, path), file=sys.stderr)
                 except Exception as e:  # never mask the original error
+                    report_failed = True
                     print("warning: could not write the report: %s" % e, file=sys.stderr)
     if a.dry_run:
         return 0
     report.print_summary(results, stats)
-    print("report: %s" % path)
-    ok = all(r["status"] == "ok" for r in results) and not report.verification_failed(results)
+    print("report: %s" % (path or "NOT WRITTEN"))
+    ok = (all(r["status"] == "ok" for r in results) and not report.verification_failed(results)
+          and not report_failed)
     return 0 if ok else 1
 
 

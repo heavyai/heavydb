@@ -25,6 +25,7 @@ def run_queries(bench, client, queries, iterations, warmup, log=print, out=None,
     out = [] if out is None else out
     for i, (name, sql) in enumerate(queries):
         rec = {"query": name, "status": "ok"}
+        gone = None  # set when the server/container is gone, so the rest cannot run
         try:
             first = None
             for _ in range(warmup):
@@ -41,7 +42,7 @@ def run_queries(bench, client, queries, iterations, warmup, log=print, out=None,
                        exec_ms_all=execs, cold_total_ms=first.total_ms if first else None)
             line = "  %-8s rows=%-6s exec med %8.1f ms   total med %8.1f ms (min %.1f)" % (
                 name, rows, rec["exec_ms"]["median"], rec["total_ms"]["median"], rec["total_ms"]["min"])
-            if verifier:
+            if verifier and r.table is not None:  # a dry run executes nothing: nothing to verify
                 v = rec["verification"] = verifier.check(name, sql, r.table)
                 line += "  [%s]" % v["status"].upper()
                 if v["message"]:
@@ -50,15 +51,19 @@ def run_queries(bench, client, queries, iterations, warmup, log=print, out=None,
         except SqlError as e:
             rec.update(status="error", error=str(e)[:500])
             log("  %-8s FAILED: %s" % (name, str(e).splitlines()[-1][:120]))
+            try:  # a dead server also shows up as a failed statement (e.g. a failed docker exec)
+                client.runtime.check_alive()
+            except RuntimeError as dead:
+                gone = str(dead).splitlines()[0]
         except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
-            # not a query error: the server/container is gone, so the rest cannot run
             rec.update(status="error", error=str(e)[:500])
             log("  %-8s FAILED (server unavailable): %s" % (name, str(e).splitlines()[-1][:120]))
-            out.append(rec)
+            gone = str(e).splitlines()[0]
+        out.append(rec)
+        if gone:
             for n, _ in queries[i + 1:]:
                 out.append({"query": n, "status": "skipped", "error": "server unavailable"})
-            log("  skipping %d remaining quer%s" % (len(queries) - i - 1,
-                                                    "y" if len(queries) - i - 1 == 1 else "ies"))
+            log("  server unavailable (%s): skipping %d remaining quer%s" % (
+                gone[:100], len(queries) - i - 1, "y" if len(queries) - i - 1 == 1 else "ies"))
             break
-        out.append(rec)
     return out

@@ -14,6 +14,7 @@ Each --data path becomes one array task (one node run per dataset).
 
 import argparse
 import os
+import re
 import shlex
 import string
 import subprocess
@@ -22,6 +23,13 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 BENCH_ROOT = HERE.parent
+
+
+def directive_value(flag, value):
+    """A value for an '#SBATCH --flag=value' line, which sbatch splits on whitespace."""
+    if re.search(r"[\s%]", str(value)):
+        raise SystemExit("--%s must not contain whitespace or '%%': %r" % (flag, value))
+    return value
 
 
 def main(argv=None):
@@ -52,22 +60,32 @@ def main(argv=None):
         argv, extra = argv[:i], argv[i + 1:]
     a = p.parse_args(argv)
 
+    if not (BENCH_ROOT / "benchmarks" / a.benchmark / "benchmark.toml").is_file():
+        avail = sorted(x.parent.name for x in (BENCH_ROOT / "benchmarks").glob("*/benchmark.toml"))
+        raise SystemExit("unknown benchmark %r (available: %s)" % (a.benchmark, ", ".join(avail)))
+    # The compute nodes may mount storage this host does not see (e.g. /scratch): warn only.
+    for what, path in [("--data", x) for x in a.data] + [("--image", a.image)]:
+        if not Path(path).exists():
+            print("warning: %s %s is not visible on this host (fine if only the compute nodes mount it)"
+                  % (what, path), file=sys.stderr)
     out_dir = Path(a.output_dir).resolve()
-    job = a.job_name or "bench-%s" % a.benchmark
+    job = directive_value("job-name", a.job_name or "bench-%s" % a.benchmark)
     d = ["#SBATCH --job-name=%s" % job, "#SBATCH --nodes=1", "#SBATCH --ntasks=1",
-         "#SBATCH --time=%s" % a.time, "#SBATCH --output=%s/slurm-%%A_%%a.out" % out_dir,
+         "#SBATCH --time=%s" % directive_value("time", a.time),
+         "#SBATCH --output=%s/slurm-%%A_%%a.out" % directive_value("output-dir", out_dir),
          "#SBATCH --array=0-%d" % (len(a.data) - 1)]
     for flag, val in [("partition", a.partition), ("account", a.account), ("gres", a.gres),
                       ("cpus-per-task", a.cpus_per_task), ("mem", a.mem), ("nodelist", a.nodelist)]:
         if val is not None:
-            d.append("#SBATCH --%s=%s" % (flag, val))
+            d.append("#SBATCH --%s=%s" % (flag, directive_value(flag, val)))
     tpl = string.Template((HERE / "run_benchmark.sbatch").read_text())
     script = tpl.substitute(
         SBATCH_DIRECTIVES="\n".join(d),
         DATASETS=" ".join(shlex.quote(str(Path(x).resolve())) for x in a.data),
-        BENCH_ROOT=BENCH_ROOT, OUTPUT_DIR=out_dir, BENCHMARK=a.benchmark,
+        BENCH_ROOT=shlex.quote(str(BENCH_ROOT)), OUTPUT_DIR=shlex.quote(str(out_dir)),
+        BENCHMARK=shlex.quote(a.benchmark),
         SCRATCH_BASE=shlex.quote(a.scratch_dir) if a.scratch_dir else '"${SLURM_TMPDIR:-${TMPDIR:-/tmp}}"',
-        IMAGE=Path(a.image).resolve(), LABEL=a.label, PRE_COMMANDS="\n".join(a.pre_command),
+        IMAGE=shlex.quote(str(Path(a.image).resolve())), LABEL=shlex.quote(a.label), PRE_COMMANDS="\n".join(a.pre_command),
         EXTRA_ARGS=" ".join(shlex.quote(x) for x in extra))
     if a.dry_run:
         print(script)

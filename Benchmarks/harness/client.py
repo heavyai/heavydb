@@ -9,6 +9,8 @@ import subprocess
 import time
 from dataclasses import dataclass
 
+from .sqltext import split_statements
+
 _TIMING = re.compile(r"Execution time: (\d+) ms,\s*Total time: (\d+) ms")
 _ROWS = re.compile(r"^(\d+) rows? returned", re.M)
 # heavysql prints errors to stderr ("SQL Error: ...", "Thrift error: ..."), and its exit code
@@ -18,36 +20,6 @@ _ERROR = re.compile(r"^(SQL Error|Thrift error|Exception|Error)\b", re.M)
 # Field separator used when the rows are kept for verification: a control character cannot
 # occur in TPC-H text, unlike the default '|'.
 ROW_DELIM = "\x1f"
-
-
-def split_statements(sql):
-    """Split a SQL script on top-level ';' (ignoring ';' in quotes and '--' comments)."""
-    out, cur, quote, i = [], [], None, 0
-    while i < len(sql):
-        c = sql[i]
-        if quote:
-            cur.append(c)
-            if c == quote:
-                quote = None
-        elif c in "'\"":
-            quote = c
-            cur.append(c)
-        elif c == "-" and sql.startswith("--", i):
-            j = sql.find("\n", i)
-            i = len(sql) if j < 0 else j  # drop the comment, keep the newline
-            continue
-        elif c == ";":
-            stmt = "".join(cur).strip()
-            if stmt:
-                out.append(stmt + ";")
-            cur = []
-        else:
-            cur.append(c)
-        i += 1
-    tail = "".join(cur).strip()
-    if tail:
-        out.append(tail + ";")
-    return out
 
 
 class SqlError(RuntimeError):
@@ -68,6 +40,17 @@ class Result:
 class HeavySqlClient:
     def __init__(self, runtime):
         self.runtime = runtime
+
+    def server_version(self):
+        """Build version of the running server (e.g. '10.1.0dev-20261005-1399a06226'), or None."""
+        try:
+            m = re.search(r"Version:\s*(\S+)", self.execute("\\version").output)
+        except Exception:
+            return None
+        return m.group(1) if m else None
+
+    def close(self):
+        """Nothing to release: every statement is its own heavysql process."""
 
     def execute(self, sql, timeout=None, rows=False):
         """Run SQL through heavysql and return the Result of the last statement.
@@ -107,8 +90,12 @@ class HeavySqlClient:
         # Result rows are everything except the timing and "N rows returned." lines
         body = [l for l in out.splitlines() if l and not _TIMING.search(l) and not _ROWS.match(l)]
         m = _ROWS.search(out)
+        if not m and body == ["No rows returned."]:  # heavysql's message for an empty result
+            body = []
         res.rows = int(m.group(1)) if m else len(body)
-        res.digest = hashlib.sha256("\n".join(sorted(body)).encode()).hexdigest()[:16]
+        # hashed with heavysql's default '|' separator, whether or not the rows were kept
+        lines = [l.replace(ROW_DELIM, "|") for l in body] if rows else body
+        res.digest = hashlib.sha256("\n".join(sorted(lines)).encode()).hexdigest()[:16]
         if rows:
             res.table = [[None if c == "NULL" else c for c in l.split(ROW_DELIM)] for l in body]
         return res

@@ -6,7 +6,6 @@
 import os
 import signal
 import subprocess
-import shutil
 from pathlib import Path
 
 from .base import STOP_TIMEOUT, Runtime
@@ -36,8 +35,7 @@ class LocalRuntime(Runtime):
                 self.storage, " ".join(self.heavydb_args(str(self.storage), import_root))))
             return
         self.work_dir.mkdir(parents=True, exist_ok=True)
-        shutil.rmtree(self.storage, ignore_errors=True)
-        self.storage.mkdir(parents=True)
+        self.fresh_storage()
         (self.work_dir / "tmp").mkdir(exist_ok=True)
         subprocess.run([str(self.bin_dir / "initheavy"), "-f", str(self.storage)],
                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -67,7 +65,7 @@ class LocalRuntime(Runtime):
             except subprocess.TimeoutExpired:
                 os.killpg(self.proc.pid, signal.SIGKILL)
         self.preserve_logs()
-        shutil.rmtree(self.storage, ignore_errors=True)
+        self.remove_storage()
 
     def heavysql_prefix(self):
         return [str(self.bin_dir / "heavysql")]

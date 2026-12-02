@@ -9,10 +9,16 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .sqltext import split_statements
+
 try:
     import tomllib
 except ImportError:  # pragma: no cover
     sys.exit("Python >= 3.11 is required (tomllib)")
+
+# CREATE TABLE [IF NOT EXISTS] name | "name" ( ... : the table name is group 1 (quoted) or 2
+_CREATE_TABLE = re.compile(r'CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:"([^"]+)"|(\w+))\s*\(',
+                           re.I)
 
 BENCH_DIR = Path(__file__).resolve().parent.parent / "benchmarks"
 
@@ -44,10 +50,14 @@ class BenchmarkDef:
     def schema_statements(self):
         text = (self.directory / self.schema_file).read_text()  # absolute paths win
         text = string.Template(text).substitute(self.vars)
-        text = re.sub(r"--.*", "", text)
-        return {m.group(1): m.group(0).strip()
-                for m in re.finditer(r"CREATE\s+TABLE\s+(\w+)\s*\(.*?\)\s*(?:WITH\s*\(.*?\))?\s*;",
-                                     text, re.S | re.I)}
+        out = {}
+        for stmt in split_statements(text):
+            m = _CREATE_TABLE.match(stmt)
+            if not m:  # never skip a statement silently: a missing table fails far from its cause
+                raise SystemExit("%s: unsupported statement (only CREATE TABLE is allowed): %s"
+                                 % (self.schema_file, stmt[:80].replace("\n", " ")))
+            out[(m.group(1) or m.group(2)).lower()] = stmt
+        return out
 
     def render_query(self, name, text, extra_vars=None):
         """Substitute ${NAME} in query text from [vars] plus run-time values such as ${SF}."""

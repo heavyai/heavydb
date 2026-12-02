@@ -8,10 +8,10 @@ docker/Dockerfile.{cpu,cuda}: binaries live in /opt/heavyai/bin.
 """
 
 import os
-import shutil
 import subprocess
 
-from .base import DATA_MOUNT, STOP_TIMEOUT, Runtime, server_shell_script
+from ..paths import check_mountable, container_path
+from .base import DATA_MOUNT, STOP_TIMEOUT, Runtime, has_gpu, server_shell_script
 
 CONTAINER_BIN = "/opt/heavyai/bin"
 CONTAINER_STORAGE = "/var/lib/heavyai/storage"
@@ -42,18 +42,21 @@ class DockerRuntime(Runtime):
         self.docker_args = list(docker_args or [])
         self.container = "hdb-bench-%d" % os.getpid()
         self.storage = self.work_dir / "storage"
+        check_mountable(self.data_root, "--data")
+        check_mountable(self.storage, "--work-dir")
         self.started = False
 
     def server_path(self, host_path):
-        rel = os.path.relpath(os.path.realpath(host_path), self.data_root)
-        return "%s/%s" % (DATA_MOUNT, rel)
+        return container_path(self.data_root, host_path, DATA_MOUNT)
 
     def _run_cmd(self):
         cmd = ["docker", "run", "-d", "--name", self.container,  # no --rm: keep logs of a dead container
                "--user", "%d:%d" % (os.getuid(), os.getgid()), "-e", "HOME=/tmp",
                "-v", "%s:%s:ro" % (self.data_root, DATA_MOUNT),
                "-v", "%s:%s" % (self.storage, CONTAINER_STORAGE)]
-        if not self.cpu_only:
+        if self.publish_port:
+            cmd += ["-p", "127.0.0.1:%d:%d" % (self.port, self.port)]
+        if has_gpu():  # also with --cpu-only: the CUDA image needs libcuda; the server flag does the rest
             cmd += ["--gpus", "all"]
         cmd += self.docker_args + [self.image, "bash", "-c",
                server_shell_script(CONTAINER_BIN, CONTAINER_STORAGE,
@@ -62,8 +65,8 @@ class DockerRuntime(Runtime):
 
     def start_server(self):
         if not self.dry_run:
-            shutil.rmtree(self.storage, ignore_errors=True)
-            self.storage.mkdir(parents=True)
+            self.work_dir.mkdir(parents=True, exist_ok=True)
+            self.fresh_storage()
         self.started = True  # set first: a failed `docker run` can still leave a created container
         self.run(self._run_cmd(), check=True)
 
@@ -91,7 +94,7 @@ class DockerRuntime(Runtime):
         self.run(["docker", "rm", "-f", "-v", self.container], stdout=subprocess.DEVNULL,
                  stderr=subprocess.DEVNULL)
         if not self.dry_run:
-            shutil.rmtree(self.storage, ignore_errors=True)
+            self.remove_storage()
 
     def heavysql_prefix(self):
         return ["docker", "exec", "-i", self.container, CONTAINER_BIN + "/heavysql"]

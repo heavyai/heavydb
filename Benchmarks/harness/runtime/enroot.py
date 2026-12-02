@@ -10,9 +10,9 @@ is run in it with `enroot exec`.
 """
 
 import os
-import shutil
 import subprocess
 
+from ..paths import check_mountable, container_path
 from .base import DATA_MOUNT, STOP_TIMEOUT, Runtime, server_shell_script
 from .docker import CONTAINER_BIN, CONTAINER_STORAGE
 
@@ -30,6 +30,8 @@ class EnrootRuntime(Runtime):
         slurm_job = os.environ.get("SLURM_JOB_ID", str(os.getpid()))
         self.container = "hdb-bench-%s-%d" % (slurm_job, os.getpid())
         self.storage = self.work_dir / "storage"
+        check_mountable(self.data_root, "--data")
+        check_mountable(self.storage, "--work-dir")
         # Mounted read-write by default: a ":ro" bind mount fails with "No such device"
         # on some cluster filesystems under enroot. The harness never writes to the data.
         # Set HEAVYDB_ENROOT_DATA_RO=1 to mount it read-only.
@@ -38,14 +40,12 @@ class EnrootRuntime(Runtime):
         self.log_path = self.work_dir / "heavydb.log"
 
     def server_path(self, host_path):
-        rel = os.path.relpath(os.path.realpath(host_path), self.data_root)
-        return "%s/%s" % (DATA_MOUNT, rel)
+        return container_path(self.data_root, host_path, DATA_MOUNT)
 
     def start_server(self):
         if not self.dry_run:
             self.work_dir.mkdir(parents=True, exist_ok=True)
-            shutil.rmtree(self.storage, ignore_errors=True)
-            self.storage.mkdir(parents=True)
+            self.fresh_storage()
         self.run(["enroot", "create", "--name", self.container, self.image], check=True)
         start = (["enroot", "start", "--rw",
                   "-m", "%s:%s%s" % (self.data_root, DATA_MOUNT, self.data_mount_opts),
@@ -96,7 +96,7 @@ class EnrootRuntime(Runtime):
         self.run(["enroot", "remove", "-f", self.container])
         self.preserve_logs()
         if not self.dry_run:
-            shutil.rmtree(self.storage, ignore_errors=True)
+            self.remove_storage()
 
     def describe(self):
         d = super().describe()

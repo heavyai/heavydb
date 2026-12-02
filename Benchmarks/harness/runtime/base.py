@@ -22,6 +22,7 @@ DATA_MOUNT = "/data"
 # Grace period (s) before the server is killed on shutdown. Kept below Slurm's default KillWait
 # (30 s from SIGTERM to SIGKILL) so cleanup can finish; the server's storage is discarded anyway.
 STOP_TIMEOUT = 15
+STORAGE_MARKER = ".hdb-bench-storage"  # in work_dir: <work_dir>/storage was created by us
 DEFAULT_USER = "admin"
 DEFAULT_PASSWORD = "HyperInteractive"
 DEFAULT_DB = "heavyai"
@@ -46,12 +47,14 @@ class Runtime(abc.ABC):
     name = "base"
 
     def __init__(self, data_root=None, work_dir=None, cpu_only=None, server_args=None,
-                 dry_run=False):
+                 dry_run=False, publish_port=False):
         self.data_root = Path(data_root).resolve() if data_root else None
         self.work_dir = Path(work_dir or ".").resolve()
         self.cpu_only = (not has_gpu()) if cpu_only is None else cpu_only
         self.server_args = list(server_args or [])
         self.dry_run = dry_run
+        self.publish_port = publish_port  # a client on the host connects to the server port
+        self.server_version = None  # set by the driver once the server answers
         self.port = free_port()
         self.http_port = free_port()
         self.calcite_port = free_port()
@@ -72,7 +75,7 @@ class Runtime(abc.ABC):
             "--calcite-port", str(self.calcite_port),
             "--allowed-import-paths", '["%s"]' % import_root,
         ]
-        if self.cpu_only:
+        if self.cpu_only and "--cpu-only" not in self.server_args:
             args.append("--cpu-only")
         return args + self.server_args
 
@@ -93,6 +96,27 @@ class Runtime(abc.ABC):
     def heavysql_prefix(self):
         """argv prefix (list) that runs heavysql; heavysql_args() are appended."""
 
+    def fresh_storage(self):
+        """Create an empty <work_dir>/storage for the server.
+
+        An existing, non-empty one is only replaced if an earlier harness run left the marker,
+        so a --work-dir that holds a real HeavyDB data directory is never wiped.
+        """
+        marker = self.work_dir / STORAGE_MARKER
+        if self.storage.exists() and any(self.storage.iterdir()) and not marker.exists():
+            raise SystemExit("refusing to delete %s: it was not created by this harness "
+                             "(pass an empty or new --work-dir)" % self.storage)
+        shutil.rmtree(self.storage, ignore_errors=True)
+        self.storage.mkdir(parents=True)
+        marker.touch()
+
+    def remove_storage(self):
+        """Delete the storage directory fresh_storage() created (never a foreign one)."""
+        marker = self.work_dir / STORAGE_MARKER
+        if marker.exists():
+            shutil.rmtree(self.storage, ignore_errors=True)
+            marker.unlink()
+
     def preserve_logs(self):
         """Copy the server's log directory (<storage>/log: heavydb.INFO etc.) to <work_dir>/logs.
 
@@ -107,7 +131,8 @@ class Runtime(abc.ABC):
             print("warning: could not save the server logs: %s" % e, file=sys.stderr)
 
     def describe(self):
-        return {"runtime": self.name, "cpu_only": self.cpu_only}
+        return {"runtime": self.name, "cpu_only": self.cpu_only or "--cpu-only" in self.server_args,
+                "server_version": self.server_version}
 
     # ---- readiness -----------------------------------------------------------
     def wait_ready(self, timeout=600):

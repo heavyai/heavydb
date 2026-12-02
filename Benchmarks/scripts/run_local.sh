@@ -10,7 +10,7 @@ set -euo pipefail
 [ $# -ge 2 ] || { sed -n '5,8p' "$0"; exit 1; }
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 bench="$1"; data="$2"; shift 2
-if [ -d "$bench" ] || [ ! -d "$data" ]; then
+if [ ! -d "$here/benchmarks/$bench" ] || [ ! -d "$data" ]; then
   echo "error: expected '<benchmark> <dataset-root>' (e.g. 'tpch /path/to/dataset'), got '$bench' '$data'" >&2
   echo "available benchmarks: $(python3 "$here/run_benchmark.py" list 2>/dev/null | awk '{print $1}' | tr '\n' ' ')" >&2
   exit 1

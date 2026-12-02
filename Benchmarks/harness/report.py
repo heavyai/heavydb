@@ -8,11 +8,11 @@ import datetime
 import json
 import os
 import platform
-import re
 import subprocess
 from pathlib import Path
 
 from .dataset import read_metadata
+from .paths import safe_name
 
 
 def _git_sha():
@@ -23,8 +23,23 @@ def _git_sha():
         return ""
 
 
+def _gpus():
+    """(GPU names, driver versions) from nvidia-smi on this host, or ([], [])."""
+    try:
+        r = subprocess.run(["nvidia-smi", "--query-gpu=name,driver_version", "--format=csv,noheader"],
+                           capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return [], []
+    rows = [[x.strip() for x in l.split(",")] for l in r.stdout.splitlines() if l.strip()] \
+        if r.returncode == 0 else []
+    return [x[0] for x in rows], sorted({x[1] for x in rows if len(x) > 1})
+
+
 def environment(runtime):
-    env = {"host": platform.node(), "cpus": os.cpu_count(), "git_sha": _git_sha(),
+    gpus, drivers = _gpus()
+    env = {"host": platform.node(), "cpus": os.cpu_count(), "harness_git_sha": _git_sha(),
+           "gpu_count": len(gpus), "gpus": gpus, "gpu_driver": ", ".join(drivers) or None,
+           "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
            "slurm_job_id": os.environ.get("SLURM_JOB_ID"),
            "slurm_array_task_id": os.environ.get("SLURM_ARRAY_TASK_ID"), "python": platform.python_version()}
     env.update(runtime.describe())
@@ -36,8 +51,8 @@ def write_report(out_dir, label, bench, data_root, import_mode, import_stats, re
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-    dataset = re.sub(r"[^A-Za-z0-9._-]", "_", Path(data_root).name)
-    stem = "%s-%s-%s-%s" % (bench.name, label or "run", dataset, stamp)
+    dataset = safe_name(Path(data_root).name)
+    stem = "%s-%s-%s-%s" % (safe_name(bench.name), safe_name(label) if label else "run", dataset, stamp)
     if os.environ.get("SLURM_JOB_ID"):  # array tasks share the label, so tell them apart
         stem += "-j%s_%s" % (os.environ["SLURM_JOB_ID"], os.environ.get("SLURM_ARRAY_TASK_ID", "0"))
     scale = read_metadata(data_root).get("scale_factor")

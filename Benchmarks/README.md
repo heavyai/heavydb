@@ -28,10 +28,11 @@ Same thing without the wrapper: `Benchmarks/run_benchmark.py run tpch --data <di
 | `--queries q01,q06` | subset (default: every query not listed under `[disabled]`) |
 | `--iterations N --warmup N` | timed runs per query / untimed runs first (first warmup = cold time) |
 | `--import-mode native\|foreign` | `COPY FROM` into HeavyDB storage (default) or foreign tables over the Parquet files |
-| `--cpu-only` / `--gpu` | default: GPU if `nvidia-smi` works |
+| `--cpu-only` / `--gpu` | default: GPU if `nvidia-smi` works; `--cpu-only` starts the server in CPU mode (with docker the GPUs stay visible: the CUDA image needs the driver's libcuda even then) |
 | `--server-arg X` | extra `heavydb` flag, repeatable (e.g. `--server-arg=--enable-watchdog=false`) |
 | `--output DIR --label L` | results JSON + CSV go to DIR (default `results/`), named `<benchmark>-<label>-<dataset>-<time>[-j<jobid>_<task>].json`; an existing report is never overwritten (`-2`, `-3`, ... is appended) |
 | `--expected DIR` | verify each query's result against reference Parquet files (see below) |
+| `--client heavysql\|thrift` | how SQL is sent: `heavysql` run inside the runtime (default), or `thrift` (pyheavydb over the server port, which the runtime publishes on localhost; `pip install -r requirements-thrift.txt`). Timings are the server's own either way; row digests and verification results agree, but not the timing noise |
 | `--dry-run` | print the docker/enroot/heavysql commands only |
 
 Output: per-query rows, server-side execution/total time (min/median/mean/max), a result
@@ -108,8 +109,9 @@ uses it for its scale-dependent threshold (`0.0001 / SF`). Write a literal dolla
 (`q01.parquet`, `q1.parquet` or `01.parquet`; one file per query, made for the same dataset and
 scale factor, e.g. by DuckDB or Presto). The comparison is velox-testing's
 (`harness/result_comparison.py`, copied unchanged): float columns use rel 1e-5 / abs 1e-8,
-columns heavysql prints as fixed-point decimals use half a unit of their last digit, other columns
-must be equal; rows are compared in a canonical order, after checking that `ORDER BY` was
+columns heavysql prints as fixed-point decimals use half a unit of their last digit (Decimal
+reference columns are compared as floats too: heavysql prints DECIMAL through a double, so values
+wider than ~15 significant digits cannot match exactly), other columns must be equal; rows are compared in a canonical order, after checking that `ORDER BY` was
 respected, and ties at a `LIMIT` cutoff are compared by their `ORDER BY` values only.
 It needs `pip install -r requirements-verify.txt` (on Slurm, activate it with `--pre-command`).
 
@@ -156,6 +158,15 @@ writes results to `--output-dir`. `--dry-run` prints the sbatch script
   Slurm jobs copy them to `<output-dir>/heavydb-logs-<jobid>_<task>/` next to `heavydb-<jobid>_<task>.log`
   (the server's stdout/stderr).
 
+- **Paths:** `--data` and `--work-dir` must not contain `:` for the docker/enroot runtimes, and a table
+  directory that is a symlink leaving `--data` is rejected (it would not exist in the container). The
+  harness only deletes `<work-dir>/storage` if it created it, so `--work-dir` cannot wipe a real HeavyDB
+  data directory. Labels are sanitized for report file names. `slurm/submit.py` shell-quotes its values and
+  warns when `--data`/`--image` are not visible on the submit host (they may only exist on compute nodes).
+
+- **No GPU on the host:** the product images are CUDA images, which fail in `initheavy` without the driver's
+  `libcuda`, even with `--cpu-only`. On a host without GPUs pass an image that was built for CPU (`--image`)
+  or use `--runtime local --build-dir <build tree>`.
 - TPC-H Q21 is disabled: HeavyDB cannot plan its correlated `EXISTS`/`NOT EXISTS` with `<>`.
 - Query text is the standard TPC-H text with the spec's validation parameters; columns used
   in GROUP BY are dictionary-encoded in `schema.sql` (HeavyDB cannot group by none-encoded text).

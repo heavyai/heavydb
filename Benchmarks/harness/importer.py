@@ -13,13 +13,16 @@ import re
 import time
 from pathlib import Path
 
-from .parquet_schema import read_column_types
+from .parquet_schema import read_column_types, read_num_rows
 
 
 def path_filter_regex(glob):
     """Glob (e.g. '*.parquet') -> regex for HeavyDB's regex_path_filter option, so stray
-    non-data files in a table directory (logs, .jsonl, _SUCCESS) are ignored."""
-    return "".join(".*" if c == "*" else "." if c == "?" else re.escape(c) for c in glob) + "$"
+    non-data files in a table directory (logs, .jsonl, _SUCCESS) are ignored. The regex is
+    matched against the whole path, so it covers the file name only and skips hidden or
+    '_'-prefixed names (AppleDouble '._x.parquet', Spark '_temporary')."""
+    name = "".join("[^/]*" if c == "*" else "[^/]" if c == "?" else re.escape(c) for c in glob)
+    return ".*/(?![._])" + name + "$"
 
 
 def _natural(p):
@@ -30,7 +33,7 @@ def table_files(root, table):
     p = Path(root) / table.path
     if p.is_file():
         return [p]
-    files = sorted(p.glob(table.glob), key=_natural)
+    files = sorted((f for f in p.glob(table.glob) if not f.name.startswith((".", "_"))), key=_natural)
     if not files:
         raise SystemExit("no files matching %s in %s" % (table.glob, p))
     return files
@@ -63,10 +66,61 @@ def adjust_ddl(ddl, error):
     new = heavy_type_for(parquet_type)
     if not new:
         return None
-    pat = re.compile(_COL_DEF % re.escape(col))
+    pat = re.compile(_COL_DEF % re.escape(col), re.I)
     if not pat.search(ddl):
         return None
     return pat.sub(lambda mo: mo.group(1) + new, ddl, count=1), "%s %s -> %s" % (col, old, new)
+
+
+_DECIMAL_TYPE = re.compile(r"DECIMAL\((\d+),\s*(\d+)\)")
+MAX_DECIMAL_PRECISION = 18  # HeavyDB's limit; COPY cannot narrow a wider Parquet decimal
+
+
+def check_decimal_precision(table, file):
+    """Fail early, with a clear message, for Parquet decimals HeavyDB cannot hold."""
+    for col, typ in (read_column_types(file) or {}).items():
+        m = _DECIMAL_TYPE.match(typ or "")
+        if m and int(m.group(1)) > MAX_DECIMAL_PRECISION:
+            raise SystemExit(
+                "table %s: column %s is DECIMAL(%s,%s) in %s, but HeavyDB supports a precision of "
+                "at most %d and cannot load a wider Parquet decimal into a narrower column. "
+                "Rewrite the dataset with decimal(<=%d,s) or double columns."
+                % (table, col, m.group(1), m.group(2), file.name,
+                   MAX_DECIMAL_PRECISION, MAX_DECIMAL_PRECISION))
+
+
+def ddl_columns(ddl):
+    """Column names of a CREATE TABLE statement, in order (lower-case)."""
+    depth, cur, items = 0, [], []
+    for c in ddl[ddl.index("(") + 1:]:
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            if depth == 0:
+                break
+            depth -= 1
+        if c == "," and depth == 0:
+            items.append("".join(cur))
+            cur = []
+        else:
+            cur.append(c)
+    items.append("".join(cur))
+    return [i.split()[0].strip('"').lower() for i in items
+            if i.split() and i.split()[0].upper() != "SHARD"]
+
+
+def check_column_order(table, ddl, files):
+    """COPY maps Parquet columns to table columns by position: fail if a file has the schema's
+    columns in another order (files with different column names are loaded positionally)."""
+    want = ddl_columns(ddl)
+    for f in files:
+        cols = read_column_types(f)
+        have = [c.lower() for c in cols] if cols else []
+        if have != want and sorted(have) == sorted(want):
+            raise SystemExit(
+                "table %s: %s has the schema's columns in a different order, but COPY maps "
+                "columns by position.\n  file:   %s\n  schema: %s\nPass a --schema file with "
+                "the columns in the file's order." % (table, f.name, ", ".join(have), ", ".join(want)))
 
 
 def adapt_ddl_to_files(ddl, first_file):
@@ -82,7 +136,7 @@ def adapt_ddl_to_files(ddl, first_file):
     for col, new in types.items():
         if not new:
             continue
-        m = re.search(_COL_DEF % re.escape(col), ddl)
+        m = re.search(_COL_DEF % re.escape(col), ddl, re.I)
         if not m:
             continue
         old = re.sub(r"\s+", "", m.group(2)).upper()
@@ -107,11 +161,13 @@ def import_dataset(bench, client, runtime, data_root, mode="native", log=print, 
     schemas = bench.schema_statements()
     stats = {} if stats is None else stats  # filled in place, so a failure keeps the tables done so far
     for t in bench.tables:
-        if t.name not in schemas:
+        if t.name.lower() not in schemas:
             raise SystemExit("table %s has no CREATE TABLE in %s" % (t.name, bench.schema_file))
         files = table_files(data_root, t)
+        check_column_order(t.name, schemas[t.name.lower()], files)
+        check_decimal_precision(t.name, files[0])
         src = Path(data_root) / t.path
-        ddl_native, adjusted = schemas[t.name], []
+        ddl_native, adjusted = schemas[t.name.lower()], []
         if adapt_types:  # take column types from the data itself
             ddl_native, adjusted = adapt_ddl_to_files(ddl_native, files[0])
         t0 = time.perf_counter()
@@ -132,6 +188,8 @@ def import_dataset(bench, client, runtime, data_root, mode="native", log=print, 
                 adjusted.append(change)
         else:
             raise SystemExit("too many schema adjustments for table %s" % t.name)
+        if rows is not None and not client.runtime.dry_run:
+            _check_row_count(t.name, rows, files)
         stats[t.name] = {"seconds": time.perf_counter() - t0, "files": len(files),
                          "bytes": sum(f.stat().st_size for f in files), "rows": rows,
                          "adjusted": adjusted}
@@ -160,7 +218,21 @@ _COPY_RESULT = re.compile(r"Loaded:\s*(\d+)\s*recs,\s*Rejected:\s*(\d+)\s*recs")
 
 
 class ImportRejected(RuntimeError):
-    """COPY loaded fewer rows than the source holds (rejected rows or a loader failure)."""
+    """COPY did not load exactly the rows the source holds (rejected rows, a loader failure,
+    or files the harness did not expect)."""
+
+
+def _check_row_count(table, loaded, files):
+    """COPY must have loaded exactly the rows the matched files hold (footer num_rows)."""
+    counts = [read_num_rows(f) for f in files]
+    if None in counts:
+        return  # a footer could not be read: nothing to compare with
+    expected = sum(counts)
+    if loaded != expected:
+        raise ImportRejected(
+            "COPY into %s loaded %d rows but the %d matched file(s) hold %d: the directory may "
+            "contain subdirectories or other parquet files that COPY also reads"
+            % (table, loaded, len(files), expected))
 
 
 def _copy_checked(client, table, sql):

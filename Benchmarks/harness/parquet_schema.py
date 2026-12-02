@@ -16,6 +16,11 @@ _STOP, _TRUE, _FALSE, _BYTE, _I16, _I32, _I64, _DOUBLE, _BINARY, _LIST, _SET, _M
 _BOOLEAN, _INT32, _INT64, _INT96, _FLOAT, _DOUBLE_T, _BYTE_ARRAY, _FIXED = range(8)
 # ConvertedType values we care about
 _CT_DECIMAL, _CT_DATE, _CT_INT_8, _CT_INT_16 = 5, 6, 15, 16
+_CT_UINT = {11: 8, 12: 16, 13: 32}  # UINT_8/16/32 -> bit width
+_LT_INTEGER = 10  # LogicalType.INTEGER {1: bitWidth, 2: isSigned}
+# Unsigned bit width -> the HeavyDB type COPY loads without overflow (it refuses INTEGER for
+# uint8 and BIGINT for uint16, and silently truncates uint32 into INTEGER).
+_UNSIGNED = {8: "SMALLINT", 16: "INTEGER", 32: "BIGINT"}
 _CT_TEMPORAL = {7, 8, 9, 10}  # TIME_MILLIS, TIME_MICROS, TIMESTAMP_MILLIS, TIMESTAMP_MICROS
 _LT_DATE, _LT_TIME, _LT_TIMESTAMP = 6, 7, 8  # LogicalType union fields
 
@@ -104,6 +109,10 @@ def _heavy_type(el):
     if phys == _INT32:
         if _LT_DATE in logical:
             return "DATE"
+        it = logical.get(_LT_INTEGER)
+        width = it.get(1) if it is not None and not it.get(2) else _CT_UINT.get(conv)
+        if width:
+            return _UNSIGNED.get(width, "INTEGER")
         return {_CT_DATE: "DATE", _CT_INT_8: "TINYINT", _CT_INT_16: "SMALLINT"}.get(conv, "INTEGER")
     if phys == _INT64:
         return "BIGINT" if conv is None else None  # timestamps etc.: keep declared type
@@ -114,18 +123,30 @@ def _heavy_type(el):
     return None  # strings, booleans, nested: keep the benchmark schema's type
 
 
+def _read_footer(path):
+    """FileMetaData of a Parquet file as {field_id: value}."""
+    with open(path, "rb") as f:
+        f.seek(-8, 2)
+        tail = f.read(8)
+        if tail[4:] != b"PAR1":
+            raise ValueError("not a Parquet file")
+        n = struct.unpack("<I", tail[:4])[0]
+        f.seek(-8 - n, 2)
+        return _Reader(f.read(n)).struct()
+
+
+def read_num_rows(path):
+    """Number of rows recorded in a Parquet file's footer, or None if unreadable."""
+    try:
+        return int(_read_footer(path)[3])
+    except (OSError, ValueError, KeyError, IndexError, struct.error):
+        return None
+
+
 def read_column_types(path):
     """Return {column_name: heavydb_type_or_None} for a Parquet file, or None if unreadable."""
     try:
-        with open(path, "rb") as f:
-            f.seek(-8, 2)
-            tail = f.read(8)
-            if tail[4:] != b"PAR1":
-                return None
-            n = struct.unpack("<I", tail[:4])[0]
-            f.seek(-8 - n, 2)
-            meta = _Reader(f.read(n)).struct()
-        elems = meta[2]
+        elems = _read_footer(path)[2]
         cols, i = {}, 1  # elems[0] is the root
         while i < len(elems):
             el = elems[i]

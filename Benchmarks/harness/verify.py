@@ -53,6 +53,18 @@ def _fixed_scale(cells):
     return scales.pop() if len(scales) == 1 else None
 
 
+def decimals_to_float(expected):
+    """Decimal reference columns (what DuckDB writes for decimal data) as float64, so they are
+    compared like float columns: heavysql prints DECIMAL through a double, so the last digits
+    of values wider than ~15 significant digits cannot match the exact reference."""
+    expected = expected.copy()
+    for i in range(expected.shape[1]):
+        col = expected.iloc[:, i]
+        if isinstance(next((v for v in col if v is not None), None), decimal.Decimal):
+            expected.isetitem(i, col.astype("float64"))
+    return expected
+
+
 def frame_from_rows(rows, expected):
     """DataFrame of heavysql's text rows, columns typed after `expected`; also returns the
     per-column type names used for the decimal tolerance (None where not a decimal)."""
@@ -71,8 +83,6 @@ def frame_from_rows(rows, expected):
             series = pd.to_numeric(series)
         elif pd.api.types.is_numeric_dtype(e) and not pd.api.types.is_bool_dtype(e):
             series = pd.to_numeric(series)
-        elif any(isinstance(v, decimal.Decimal) for v in e.head(1)):
-            series = series.map(lambda v: None if v is None else decimal.Decimal(v))
         cols.append(series)
         types.append(None if scale is None else "decimal(38,%d)" % scale)
     actual = pd.concat(cols, axis=1) if cols else pd.DataFrame()
@@ -104,12 +114,17 @@ class Verifier:
         if path is None:
             return {"status": FAILED, "message": "no reference file for %s in %s" % (query, self.dir)}
         try:
-            expected = pd.read_parquet(path)
+            raw = pd.read_parquet(path)
+            expected = decimals_to_float(raw)
             if expected.empty and all(t is object for t in expected.dtypes):
                 return {"status": NOT_VALIDATED,
                         "message": "reference file is empty (no schema): %s" % path.name}
             actual, types = frame_from_rows(rows, expected)
-            if query.lower() in XFAIL_IF_EMPTY and actual.empty:
+            # velox's float-precision exception: only for a float reference that has rows (on
+            # decimal data q15 is exact, so an empty result is a wrong answer)
+            if (query.lower() in XFAIL_IF_EMPTY and actual.empty and not expected.empty
+                    and "total_revenue" in raw.columns
+                    and pd.api.types.is_float_dtype(raw["total_revenue"])):
                 return {"status": XFAIL,
                         "message": "%s returned no rows: known float calculation mismatch" % query}
             compare_result_frames(actual, expected, sql, types)
