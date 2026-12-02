@@ -191,6 +191,23 @@ TEST_P(UnionDictionaryTest, ProjectFromAggregateOnlyInput) {
   }
 }
 
+TEST_P(UnionDictionaryTest, FinalProjectionOverRelatedTemporaryAggregates) {
+  ScopeGuard restore = [saved = g_enable_result_reduction_pipeline] {
+    g_enable_result_reduction_pipeline = saved;
+  };
+  for (bool pipeline : {false, true}) {
+    SCOPED_TRACE(pipeline);
+    g_enable_result_reduction_pipeline = pipeline;
+    const auto result = query(
+        "SELECT a.k FROM (SELECT k, COUNT(*) AS n, MAX(k) AS m FROM ud_left GROUP BY k) "
+        "a "
+        "JOIN (SELECT k, COUNT(*) AS n FROM ud_left GROUP BY k) b ON a.k = b.k "
+        "WHERE a.m >= 2 AND a.n = b.n;");
+    ASSERT_EQ(1u, result->colCount());
+    EXPECT_EQ((Rows{{"2"}, {"3"}}), values(*result));
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(Output,
                          UnionDictionaryTest,
                          ::testing::Bool(),
