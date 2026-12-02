@@ -25,6 +25,7 @@
 #include "QueryEngine/ErrorHandling.h"
 #include "QueryEngine/Execute.h"
 #include "QueryEngine/ExpressionRange.h"
+#include "QueryEngine/FromTableReordering.h"
 #include "QueryEngine/GpuSharedMemoryUtils.h"
 #include "QueryEngine/InputMetadata.h"
 #include "QueryEngine/JoinHashTable/PerfectJoinHashTable.h"
@@ -187,6 +188,36 @@ TEST(HashJoinSizing, SparseResultOccupancyIsNotSlotCapacity) {
                          Executor::UNITARY_EXECUTOR_ID,
                          0);
     EXPECT_EQ(2u, cols.size());
+  }
+}
+
+TEST(JoinReordering, SparseGroupCountChangesOnlyTheOptInPermutation) {
+  const auto qr = QR::get();
+  const auto cpu = ExecutorDeviceType::CPU;
+  qr->runDDLStatement("CREATE TABLE sparse_order (k INT NOT NULL);");
+  ScopeGuard restore = [qr, pipeline = g_enable_result_reduction_pipeline] {
+    g_enable_result_reduction_pipeline = pipeline;
+    qr->runDDLStatement("DROP TABLE sparse_order;");
+  };
+  qr->runSQL("INSERT INTO sparse_order VALUES (1), (16);", cpu);
+  auto sparse = qr->runSQL("SELECT k, COUNT(*) FROM sparse_order GROUP BY k;", cpu);
+  ASSERT_EQ(2u, sparse->rowCount());
+  ASSERT_GT(sparse->entryCount(), 4u);
+  std::vector<InputTableInfo> inputs(2);
+  auto& frag = inputs[0].info.fragments.emplace_back();
+  frag.resultSet = sparse.get();
+  frag.resultSetMutex = std::make_shared<std::mutex>();
+  inputs[1].info.setPhysicalNumTuples(4);
+  auto a = std::make_shared<Analyzer::ColumnVar>(
+      SQLTypeInfo{kINT, true}, shared::ColumnKey{0, 0, 0}, 0);
+  auto b = std::make_shared<Analyzer::ColumnVar>(
+      SQLTypeInfo{kINT, true}, shared::ColumnKey{1, 1, 1}, 1);
+  auto condition = std::make_shared<Analyzer::BinOper>(kINT, kGT, kONE, a, b);
+  JoinQualsPerNestingLevel quals{{{condition}, JoinType::INNER}};
+  for (bool pipeline : {false, true}) {
+    g_enable_result_reduction_pipeline = pipeline;
+    EXPECT_EQ((pipeline ? std::vector<size_t>{1, 0} : std::vector<size_t>{0, 1}),
+              get_node_input_permutation(quals, inputs, nullptr));
   }
 }
 
