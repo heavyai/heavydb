@@ -31,6 +31,7 @@
 #include <vector>
 
 extern bool g_enable_string_functions;
+extern bool g_enable_extended_fragment_skipping;
 
 namespace Analyzer {
 class Expr;

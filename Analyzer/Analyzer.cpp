@@ -25,6 +25,8 @@
 #include <iostream>
 #include <stdexcept>
 
+bool g_enable_extended_fragment_skipping{false};
+
 namespace Analyzer {
 
 Constant::~Constant() {
@@ -1582,11 +1584,11 @@ bool BinOper::simple_predicate_has_simple_cast(
     } else if (ti.is_integer() && u_expr->get_operand()->get_type_info().is_integer()) {
       // Allow casts between integer types to pass through
       return true;
-    } else if (ti.is_decimal() && u_expr->get_operand()->get_type_info().is_decimal() &&
-               ti.get_scale() == u_expr->get_operand()->get_type_info().get_scale()) {
-      // Allow precision-only decimal casts to pass through. Fragment min/max metadata is
-      // stored in the same scaled integer domain when the scale is unchanged.
-      return true;
+    } else if (g_enable_extended_fragment_skipping && ti.is_decimal()) {
+      const auto& source = u_expr->get_operand()->get_type_info();
+      // Widening precision preserves both the range and the scaled integer domain.
+      return source.is_decimal() && ti.get_scale() == source.get_scale() &&
+             ti.get_precision() >= source.get_precision();
     }
   }
   return false;

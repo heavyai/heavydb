@@ -148,6 +148,13 @@ list(APPEND SANITY_TEST_PROGRAMS CachingFileMgrTest)
 
 ##########
 
+add_executable(FragmentSkippingTest FragmentSkippingTest.cpp)
+target_link_libraries(FragmentSkippingTest ${EXECUTE_TEST_LIBS})
+add_test(FragmentSkippingTest FragmentSkippingTest ${TEST_ARGS})
+list(APPEND SANITY_TEST_PROGRAMS FragmentSkippingTest)
+
+##########
+
 add_executable(CalciteOptimizeTest CalciteOptimizeTest.cpp)
 target_link_libraries(CalciteOptimizeTest ${THRIFT_HANDLER_TEST_LIBRARIES})
 add_test(CalciteOptimizeTest CalciteOptimizeTest ${TEST_ARGS})

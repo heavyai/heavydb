@@ -809,6 +809,17 @@ std::optional<ChunkMetadataMap> synthesize_lazy_fetch_source_metadata(
 }
 }  // namespace
 
+bool can_synthesize_fragment_bounds(const ResultSet& rows) {
+  // Metadata synthesis visits every target, not just the filtered column.
+  for (size_t col = 0; col < rows.colCount(); ++col) {
+    const auto& ti = rows.getColType(col);
+    if (!uses_int_meta(ti) && !ti.is_fp()) {
+      return false;
+    }
+  }
+  return true;
+}
+
 ChunkMetadataMap synthesize_metadata(const ResultSet* rows) {
   auto timer = DEBUG_TIMER(__func__);
   ChunkMetadataMap metadata_map;
