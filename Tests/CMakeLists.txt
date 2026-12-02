@@ -162,6 +162,13 @@ list(APPEND SANITY_TEST_PROGRAMS CatalogMigrationTest)
 
 ##########
 
+add_executable(LazyComparisonTest LazyComparisonTest.cpp)
+target_link_libraries(LazyComparisonTest ${EXECUTE_TEST_LIBS})
+add_test(LazyComparisonTest LazyComparisonTest ${TEST_ARGS})
+list(APPEND SANITY_TEST_PROGRAMS LazyComparisonTest)
+
+##########
+
 add_executable(CodeCacheTest CodeCacheTest.cpp)
 target_link_libraries(CodeCacheTest ${THRIFT_HANDLER_TEST_LIBRARIES})
 add_test(CodeCacheTest CodeCacheTest ${TEST_ARGS})

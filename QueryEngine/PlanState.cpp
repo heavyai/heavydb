@@ -10,6 +10,7 @@
 #include "Visitors/CommonVisitors.h"
 
 extern bool g_enable_result_reduction_pipeline;
+extern bool g_enable_deferred_lazy_fetch;
 
 namespace {
 
@@ -243,7 +244,10 @@ bool PlanState::hasExpressionNeedsLazyFetch(
 void PlanState::registerNonLazyFetchExpression(
     const std::vector<TargetExprCodegen>& target_exprs_to_codegen) {
   auto const needs_lazy_fetch = hasExpressionNeedsLazyFetch(target_exprs_to_codegen);
-  ComparisonColumnsVisitor comparison_columns_visitor;
+  const bool mark_comparisons = allow_lazy_fetch_ && g_enable_deferred_lazy_fetch;
+  if (!needs_lazy_fetch && !mark_comparisons) {
+    return;
+  }
   for (const auto& expr : target_exprs_to_codegen) {
     if (needs_lazy_fetch && !expr.target_info.sql_type.usesFlatBuffer()) {
       if (auto col_var = dynamic_cast<const Analyzer::ColumnVar*>(expr.target_expr)) {
@@ -251,10 +255,11 @@ void PlanState::registerNonLazyFetchExpression(
         addColumnToFetch(col_var->getColumnKey(), /*unmark_lazy_fetch=*/true);
       }
     }
-    const auto comparison_columns = comparison_columns_visitor.visit(expr.target_expr);
-    for (const auto column : comparison_columns) {
-      if (isLazyFetchColumn(column)) {
-        addColumnToFetch(column->getColumnKey(), /*unmark_lazy_fetch=*/true);
+    if (mark_comparisons) {
+      for (const auto column : ComparisonColumnsVisitor{}.visit(expr.target_expr)) {
+        if (isLazyFetchColumn(column)) {
+          addColumnToFetch(column->getColumnKey(), /*unmark_lazy_fetch=*/true);
+        }
       }
     }
   }
