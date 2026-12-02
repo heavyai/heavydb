@@ -13542,18 +13542,25 @@ TEST_F(Select, GroupedDictionarySubqueryCardinalityCache) {
                               big_group_threshold = g_big_group_threshold,
                               baseline_threshold = g_baseline_groupby_threshold,
                               bump_allocator = g_enable_bump_allocator,
-                              reduction_pipeline = g_enable_result_reduction_pipeline] {
+                              reduction_pipeline = g_enable_result_reduction_pipeline,
+                              filtered = g_enable_filtered_count_cache,
+                              reuse = g_use_query_resultset_cache] {
     g_default_max_groups_buffer_entry_guess = default_groups;
     g_big_group_threshold = big_group_threshold;
     g_baseline_groupby_threshold = baseline_threshold;
     g_enable_bump_allocator = bump_allocator;
     g_enable_result_reduction_pipeline = reduction_pipeline;
+    g_enable_filtered_count_cache = filtered;
+    g_use_query_resultset_cache = reuse;
+    Executor::clearCardinalityCache();
   };
   g_default_max_groups_buffer_entry_guess = 1;
   g_big_group_threshold = 1;
   g_baseline_groupby_threshold = 0;
   g_enable_bump_allocator = false;
   g_enable_result_reduction_pipeline = false;
+  g_enable_filtered_count_cache = true;
+  g_use_query_resultset_cache = false;
 
   const std::array<std::string, 2> table_names{"grouped_dict_outer",
                                                "grouped_dict_inner"};
@@ -13584,10 +13591,35 @@ TEST_F(Select, GroupedDictionarySubqueryCardinalityCache) {
 
   for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
     SKIP_NO_GPU();
-    QR::get()->getExecutor()->clearCardinalityCache();
-    EXPECT_EQ(run_multiple_agg(query(20), dt)->rowCount(), size_t(3));
-    EXPECT_EQ(run_multiple_agg(query(30), dt)->rowCount(), size_t(1));
-    EXPECT_EQ(QR::get()->getExecutor()->getNumCachedCardinality(), size_t(2));
+    const auto exec = QR::get()->getExecutor();
+    Executor::clearCardinalityCache();
+    const auto check = [&](const std::string& sql, const std::vector<int64_t>& expected) {
+      const auto result = run_multiple_agg(sql, dt);
+      std::vector<int64_t> values;
+      for (;;) {
+        const auto row = result->getNextRow(false, false);
+        if (row.empty()) {
+          break;
+        }
+        ASSERT_EQ(size_t(1), row.size());
+        values.push_back(v<int64_t>(row.front()));
+      }
+      std::sort(values.begin(), values.end());
+      EXPECT_EQ(expected, values) << sql;
+    };
+    check(query(20), {2, 3, 4});
+    check(query(30), {3});
+    EXPECT_EQ(size_t(0), exec->getNumCachedCardinality());
+    EXPECT_EQ(size_t(0), exec->getNumCachedFilteredCounts());
+
+    // Distinct predicates on a direct scan can each reuse their own count.
+    for (int run = 0; run < 2; ++run) {
+      check("SELECT value FROM grouped_dict_inner WHERE value >= 20;", {20, 30, 40});
+      EXPECT_EQ(run == 0 ? size_t(1) : size_t(2), exec->getNumCachedFilteredCounts());
+      check("SELECT value FROM grouped_dict_inner WHERE value >= 30;", {30, 40});
+      EXPECT_EQ(size_t(2), exec->getNumCachedFilteredCounts());
+      EXPECT_EQ(size_t(0), exec->getNumCachedCardinality());
+    }
   }
 }
 
@@ -15384,8 +15416,7 @@ TEST_F(Select, DeferredGpuIntermediateResultSetRepeatedExecution) {
       run_multiple_agg("SELECT k, v, w FROM " + table_name + " WHERE k >= 0;", dt)));
 
   const auto join_query = makeDeviceResultSetJoinQuery(table_name);
-  // Repeat through the filtered-count cache. The global count remains reusable, but
-  // a temporary result's per-device distribution is rebuilt for each execution.
+  // Repeat with fresh preflight counts for temporary join inputs.
   for (size_t run_idx = 0; run_idx < 4; ++run_idx) {
     ASSERT_NO_FATAL_FAILURE(assertSingleRowAggregateResult(
         run_multiple_agg(join_query, dt), int64_t(4), int64_t(1540)));
