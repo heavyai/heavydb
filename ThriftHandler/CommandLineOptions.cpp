@@ -17,6 +17,7 @@
 using namespace std::string_literals;
 
 #include <filesystem>
+#include "Analyzer/Analyzer.h"
 #include "CommandLineOptions.h"
 #include "CudaMgr/CudaMgr.h"
 #include "DataMgr/FileMgr/FileBuffer.h"
@@ -610,6 +611,12 @@ void CommandLineOptions::fillOptions() {
       "idle-session-duration",
       po::value<int>(&idle_session_duration)->default_value(idle_session_duration),
       "Maximum duration of idle session.");
+  desc.add_options()("enable-extended-fragment-skipping",
+                     po::value<bool>(&g_enable_extended_fragment_skipping)
+                         ->default_value(false)
+                         ->implicit_value(true),
+                     "Use DECIMAL bounds for fragment skipping and bypass fragment "
+                     "skipping on intermediate results.");
   desc.add_options()("inner-join-fragment-skipping",
                      po::value<bool>(&g_inner_join_fragment_skipping)
                          ->default_value(g_inner_join_fragment_skipping)
