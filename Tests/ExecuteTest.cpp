@@ -9890,6 +9890,36 @@ TEST_F(Select, KernelPerFragmentSemiAntiBumpProjection) {
   }
 }
 
+TEST_F(Select, HashQualifierOrderUsesFirstEquivalenceUnlessRanked) {
+  run_ddl_statement("CREATE TABLE qual_probe (a INT, b INT);");
+  ScopeGuard drop_probe = [] { run_ddl_statement("DROP TABLE qual_probe;"); };
+  run_ddl_statement("CREATE TABLE qual_build (a INT, b INT);");
+  ScopeGuard drop_build = [] { run_ddl_statement("DROP TABLE qual_build;"); };
+  const auto cpu = ExecutorDeviceType::CPU;
+  run_multiple_agg("INSERT INTO qual_probe VALUES (NULL,20),(1,10),(1,30),(3,30);", cpu);
+  run_multiple_agg("INSERT INTO qual_build VALUES (NULL,20),(1,10),(2,11),(3,30);", cpu);
+  ScopeGuard restore = [ranked = g_enable_ranked_bitmap_hashjoin,
+                        reorder = g_from_table_reordering,
+                        cache = g_use_query_resultset_cache] {
+    g_enable_ranked_bitmap_hashjoin = ranked;
+    g_from_table_reordering = reorder;
+    g_use_query_resultset_cache = cache;
+  };
+  g_from_table_reordering = g_use_query_resultset_cache = false;
+  const std::string sql =
+      "SELECT COUNT(*) FROM qual_probe p JOIN qual_build b "
+      "ON p.a IS NOT DISTINCT FROM b.a AND p.b = b.b;";
+  for (const bool ranked : {false, true}) {
+    g_enable_ranked_bitmap_hashjoin = ranked;
+    auto explain = QR::get()->runSelectQuery(sql, cpu, true, false, true)->getRows();
+    auto row = explain->getNextRow(true, true);
+    ASSERT_EQ(1u, row.size());
+    const auto ir = boost::get<std::string>(v<NullableString>(row.front()));
+    EXPECT_EQ(!ranked, ir.find("@hash_join_idx_bitwise(") != std::string::npos);
+    EXPECT_EQ(3, v<int64_t>(run_simple_agg(sql, cpu)));
+  }
+}
+
 TEST_F(Select, FilteredCountallWithLimit) {
   ScopeGuard reset = [old_val = g_preflight_count_query_threshold] {
     g_preflight_count_query_threshold = old_val;
