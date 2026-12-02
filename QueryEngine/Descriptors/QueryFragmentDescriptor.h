@@ -31,7 +31,7 @@ namespace Fragmenter_Namespace {
 class FragmentInfo;
 }
 
-namespace Data_Namespace {
+namespace Buffer_Namespace {
 struct MemoryInfo;
 }
 

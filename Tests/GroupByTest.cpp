@@ -10,6 +10,8 @@
 #include <fstream>
 #include <sstream>
 
+#include "../QueryEngine/Descriptors/QueryFragmentDescriptor.h"
+#include "../QueryEngine/ErrorHandling.h"
 #include "../QueryEngine/Execute.h"
 #include "../QueryEngine/FragmentDispatchPolicy.h"
 #include "../QueryEngine/GpuOomRetryPolicy.h"
@@ -17,6 +19,7 @@
 #include "../QueryEngine/InputMetadata.h"
 #include "../QueryEngine/RelAlgExecutionUnit.h"
 #include "../QueryRunner/QueryRunner.h"
+#include "LogCaptureTestHelper.h"
 #include "Shared/scope.h"
 
 #ifndef BASE_PATH
@@ -1188,6 +1191,65 @@ InputTableInfo makeGpuDistributedFragmentedTableInfo(
 }
 
 }  // namespace
+
+class FragmentInputMemory : public ::testing::Test, protected QueryFragmentDescriptor {
+ protected:
+  FragmentInputMemory()
+      : QueryFragmentDescriptor(RelAlgExecutionUnit{},
+                                {},
+                                {Buffer_Namespace::MemoryInfo{8, 4, 0, false, {}}},
+                                1.0,
+                                {}) {}
+  void TearDown() override { g_enable_result_reduction_pipeline = saved_pipeline_; }
+  void check(size_t rows, size_t row_bytes, bool multifrag = false) {
+    Fragmenter_Namespace::FragmentInfo fragment;
+    fragment.setPhysicalNumTuples(rows);
+    checkDeviceMemoryUsage(
+        fragment, 0, row_bytes, heavyai::QueryDescriptionType::Projection, multifrag);
+  }
+
+ private:
+  const bool saved_pipeline_ = g_enable_result_reduction_pipeline;
+};
+
+TEST_F(FragmentInputMemory, DefaultReportsFullAccumulatedRequest) {
+  g_enable_result_reduction_pipeline = false;
+  LogCapture log;
+  EXPECT_NO_THROW(check(4, 8));  // Exactly the device limit.
+  EXPECT_THROW(check(1, 8), QueryMustRunOnCpu);
+  EXPECT_TRUE(
+      log.contains("Not enough memory on device 0 for input chunks totaling 40 "
+                   "bytes (available device memory: 32 bytes)"));
+}
+
+TEST_F(FragmentInputMemory, DefaultRejectsByteOverflow) {
+  g_enable_result_reduction_pipeline = false;
+  LogCapture log;
+  EXPECT_THROW(check(std::numeric_limits<size_t>::max() / 8 + 1, 8), QueryMustRunOnCpu);
+  EXPECT_TRUE(log.contains("Input byte count on device 0 exceeds size_t"));
+}
+
+TEST_F(FragmentInputMemory, DefaultRejectsTupleOverflow) {
+  g_enable_result_reduction_pipeline = false;
+  LogCapture log;
+  EXPECT_NO_THROW(check(std::numeric_limits<size_t>::max(), 0));
+  EXPECT_THROW(check(1, 1), QueryMustRunOnCpu);
+  EXPECT_TRUE(log.contains("Input tuple count on device 0 exceeds size_t"));
+}
+
+TEST_F(FragmentInputMemory, PipelineUsesTheSelectedDispatchScope) {
+  g_enable_result_reduction_pipeline = true;
+  EXPECT_NO_THROW(check(4, 8));
+  EXPECT_NO_THROW(check(4, 8));  // Separate launches each fit.
+  EXPECT_NO_THROW(check(4, 8, true));
+  try {
+    check(1, 8, true);
+    FAIL() << "Expected a multifragment GPU memory error";
+  } catch (const QueryExecutionError& e) {
+    EXPECT_TRUE(e.hasErrorCode(ErrorCode::OUT_OF_GPU_MEM));
+    EXPECT_TRUE(e.wasMultifragKernelLaunch());
+  }
+}
 
 TEST(KernelPerFragmentGroupByDispatch, KeepsSmallFragmentedTempGroupByMultifrag) {
   if (skip_tests(ExecutorDeviceType::GPU)) {
