@@ -7216,7 +7216,10 @@ RegisteredQueryHint extract_work_unit_query_hints(const RegisteredQueryHint& hin
   clear_query_hint(work_unit_hint, QueryHint::kBBoxIntersectAllowGpuBuild);
   clear_query_hint(work_unit_hint, QueryHint::kBBoxIntersectNoCache);
   clear_query_hint(work_unit_hint, QueryHint::kBBoxIntersectKeysPerBin);
-  return work_unit_hint;
+  clear_query_hint(work_unit_hint, QueryHint::kMaxJoinHashTableSize);
+  clear_query_hint(work_unit_hint, QueryHint::kforceBaselineHashJoin);
+  clear_query_hint(work_unit_hint, QueryHint::kforceOneToManyHashJoin);
+  return RegisteredQueryHint::defaults() || work_unit_hint;
 }
 
 RegisteredQueryHint get_query_hint_for_work_unit(const RelAlgDag* query_dag,
@@ -7226,54 +7229,43 @@ RegisteredQueryHint get_query_hint_for_work_unit(const RelAlgDag* query_dag,
     return query_hint;
   }
 
-  bool has_hint = query_hint.isAnyQueryHintDelivered();
-  if (auto candidate = query_dag->getQueryHint(body)) {
-    query_hint = *candidate;
-    has_hint = true;
+  if (query_dag->getQueryHints().empty()) {
+    return query_dag->getGlobalHints();
   }
-  for (size_t input_idx = 0; input_idx < body->inputCount(); ++input_idx) {
-    const auto input = body->getInput(input_idx);
-    if (!is_join_hint_source(input)) {
-      continue;
+  const auto add_local_work_hint = [&](const RelAlgNode* owner) {
+    if (auto local = get_local_query_hint(query_dag, owner)) {
+      query_hint = query_hint || extract_work_unit_query_hints(*local);
     }
-    if (auto candidate = get_local_query_hint(query_dag, input)) {
-      auto work_unit_hint = extract_work_unit_query_hints(*candidate);
-      if (work_unit_hint.isAnyQueryHintDelivered()) {
-        merge_query_hint(query_hint, has_hint, work_unit_hint);
+  };
+  for (auto input : body->getInputs()) {
+    if (is_join_hint_source(input)) {
+      if (auto join = dynamic_cast<const RelLeftDeepInnerJoin*>(input)) {
+        for (const auto& original : join->getOriginalJoins()) {
+          add_local_work_hint(original.get());
+        }
       }
+      add_local_work_hint(input);
     }
+  }
+  // The block's own hints and explicit global settings take precedence.
+  if (auto hint = query_dag->getQueryHint(body)) {
+    query_hint = query_hint || *hint;
   }
   return query_hint;
 }
 
-bool matches_left_deep_join_prefix(const RelAlgNode* candidate,
-                                   const RelLeftDeepInnerJoin* join,
-                                   size_t& level_idx) {
-  if (!candidate || !join || !is_join_hint_source(candidate)) {
+bool has_pinned_join_levels(const RelAlgDag* dag, const RelLeftDeepInnerJoin* join) {
+  if (!dag || dag->getQueryHints().empty() || join->inputCount() <= 2) {
     return false;
   }
-  const auto candidate_input_count = candidate->inputCount();
-  if (candidate_input_count < size_t(2) || candidate_input_count > join->inputCount()) {
-    return false;
-  }
-  for (size_t input_idx = 0; input_idx < candidate_input_count; ++input_idx) {
-    if (candidate->getInput(input_idx) != join->getInput(input_idx)) {
-      return false;
+  if (auto hint = get_local_query_hint(dag, join)) {
+    if (extract_hash_table_query_hints(*hint).isAnyQueryHintDelivered()) {
+      return true;
     }
   }
-  level_idx = candidate_input_count - 2;
-  return true;
-}
-
-using JoinHintQualTranslator =
-    std::function<std::list<std::shared_ptr<Analyzer::Expr>>(const RelAlgNode*)>;
-
-bool contains_join_hint_qual(
-    const JoinCondition& join_condition,
-    const std::list<std::shared_ptr<Analyzer::Expr>>& candidate_quals) {
-  for (const auto& candidate_qual : candidate_quals) {
-    for (const auto& level_qual : join_condition.quals) {
-      if (*level_qual == *candidate_qual) {
+  for (const auto& original : join->getOriginalJoins()) {
+    if (auto hint = get_local_query_hint(dag, original.get())) {
+      if (extract_hash_table_query_hints(*hint).isAnyQueryHintDelivered()) {
         return true;
       }
     }
@@ -7281,66 +7273,8 @@ bool contains_join_hint_qual(
   return false;
 }
 
-std::optional<size_t> find_join_hint_level_by_qual(
-    const RelAlgNode* candidate,
-    const JoinQualsPerNestingLevel& join_quals,
-    const JoinHintQualTranslator& translate_hint_quals) {
-  const auto candidate_quals = translate_hint_quals(candidate);
-  if (candidate_quals.empty()) {
-    return std::nullopt;
-  }
-  for (size_t level_idx = 0; level_idx < join_quals.size(); ++level_idx) {
-    if (contains_join_hint_qual(join_quals[level_idx], candidate_quals)) {
-      return level_idx;
-    }
-  }
-  return std::nullopt;
-}
-
-std::unordered_set<const RelAlgNode*> get_live_query_dag_nodes(
-    const RelAlgDag* query_dag) {
-  std::unordered_set<const RelAlgNode*> live_nodes;
-  if (!query_dag) {
-    return live_nodes;
-  }
-  query_dag->eachNode([&live_nodes](const RelAlgNode* node) { live_nodes.insert(node); });
-  return live_nodes;
-}
-
-void apply_hash_table_query_hints_to_join_levels(
-    const RelAlgDag* query_dag,
-    const RelLeftDeepInnerJoin* join,
-    JoinQualsPerNestingLevel& join_quals,
-    const JoinHintQualTranslator& translate_hint_quals) {
-  if (!query_dag || !join || join_quals.empty()) {
-    return;
-  }
-  const auto live_nodes = get_live_query_dag_nodes(query_dag);
-  for (const auto& hint_entry : query_dag->getQueryHints()) {
-    if (hint_entry.first != join && !live_nodes.count(hint_entry.first)) {
-      continue;
-    }
-    const auto matched_level_idx =
-        find_join_hint_level_by_qual(hint_entry.first, join_quals, translate_hint_quals);
-    size_t level_idx = 0;
-    if (matched_level_idx) {
-      level_idx = *matched_level_idx;
-    } else if (!matches_left_deep_join_prefix(hint_entry.first, join, level_idx) ||
-               level_idx >= join_quals.size()) {
-      continue;
-    }
-    for (const auto& node_hint : hint_entry.second) {
-      auto hash_table_hint = extract_hash_table_query_hints(node_hint.second);
-      if (hash_table_hint.isAnyQueryHintDelivered()) {
-        bool has_hint = join_quals[level_idx].query_hint.isAnyQueryHintDelivered();
-        merge_query_hint(join_quals[level_idx].query_hint, has_hint, hash_table_hint);
-      }
-    }
-  }
-}
-
 void apply_hash_table_query_hint_to_join_level(const RelAlgDag* query_dag,
-                                               const RelJoin* join,
+                                               const RelAlgNode* join,
                                                JoinCondition& join_condition) {
   if (auto candidate = get_local_query_hint(query_dag, join)) {
     auto hash_table_hint = extract_hash_table_query_hints(*candidate);
@@ -7421,7 +7355,8 @@ RelAlgExecutor::WorkUnit RelAlgExecutor::createCompoundWorkUnit(
     left_deep_join_input_sizes = get_left_deep_join_input_sizes(left_deep_join);
     left_deep_join_quals = translateLeftDeepJoinFilter(
         left_deep_join, input_descs, input_to_nest_level, eo.just_explain);
-    if (eo.table_reordering && only_inner_joins(join_types)) {
+    if (eo.table_reordering && only_inner_joins(join_types) &&
+        !has_pinned_join_levels(query_dag_.get(), left_deep_join)) {
       input_permutation = do_table_reordering(input_descs,
                                               input_col_descs,
                                               left_deep_join_quals,
@@ -7692,44 +7627,18 @@ JoinQualsPerNestingLevel RelAlgExecutor::translateLeftDeepJoinFilter(
           join_types[rte_idx - 1] == JoinType::ANTI);
     result[rte_idx - 1].type = join_types[rte_idx - 1];
   }
-  const auto translate_hint_quals =
-      [this, &join_types, &input_to_nest_level, just_explain](const RelAlgNode* node) {
-        const auto all_inputs_are_in_current_work_unit =
-            [&input_to_nest_level](const RelAlgNode* node) {
-              if (!node) {
-                return false;
-              }
-              for (size_t input_idx = 0; input_idx < node->inputCount(); ++input_idx) {
-                if (input_to_nest_level.find(node->getInput(input_idx)) ==
-                    input_to_nest_level.end()) {
-                  return false;
-                }
-              }
-              return true;
-            };
-        if (const auto rel_join = dynamic_cast<const RelJoin*>(node)) {
-          if (!all_inputs_are_in_current_work_unit(rel_join)) {
-            return std::list<std::shared_ptr<Analyzer::Expr>>{};
-          }
-          if (!rel_join->getCondition()) {
-            return std::list<std::shared_ptr<Analyzer::Expr>>{};
-          }
-          return makeJoinQuals(
-              rel_join->getCondition(), join_types, input_to_nest_level, just_explain);
-        }
-        if (const auto left_deep_join = dynamic_cast<const RelLeftDeepInnerJoin*>(node)) {
-          if (!all_inputs_are_in_current_work_unit(left_deep_join)) {
-            return std::list<std::shared_ptr<Analyzer::Expr>>{};
-          }
-          return makeJoinQuals(left_deep_join->getInnerCondition(),
-                               join_types,
-                               input_to_nest_level,
-                               just_explain);
-        }
-        return std::list<std::shared_ptr<Analyzer::Expr>>{};
-      };
-  apply_hash_table_query_hints_to_join_levels(
-      query_dag_.get(), join, result, translate_hint_quals);
+  // Original binary joins are stored outermost first. Preserve that order
+  // during table reordering when a hash-table hint is pinned to a level.
+  if (query_dag_ && !query_dag_->getQueryHints().empty()) {
+    const auto originals = join->getOriginalJoins();
+    CHECK_EQ(originals.size(), result.size());
+    for (size_t level = 0; level < result.size(); ++level) {
+      apply_hash_table_query_hint_to_join_level(
+          query_dag_.get(), originals[result.size() - 1 - level].get(), result[level]);
+    }
+    // A filter absorbed into this join owns the full prefix, i.e. the last build.
+    apply_hash_table_query_hint_to_join_level(query_dag_.get(), join, result.back());
+  }
   return result;
 }
 
@@ -8063,7 +7972,8 @@ RelAlgExecutor::WorkUnit RelAlgExecutor::createProjectWorkUnit(
     left_deep_join_input_sizes = get_left_deep_join_input_sizes(left_deep_join);
     left_deep_join_quals = translateLeftDeepJoinFilter(
         left_deep_join, input_descs, input_to_nest_level, eo.just_explain);
-    if (eo.table_reordering && only_inner_joins(join_types)) {
+    if (eo.table_reordering && only_inner_joins(join_types) &&
+        !has_pinned_join_levels(query_dag_.get(), left_deep_join)) {
       input_permutation = do_table_reordering(input_descs,
                                               input_col_descs,
                                               left_deep_join_quals,

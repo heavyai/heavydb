@@ -12,6 +12,8 @@
 #include "QueryEngine/Execute.h"
 #include "QueryEngine/QueryHint.h"
 #include "QueryEngine/RelAlgDagSerializer/Serializer.h"
+#include "QueryEngine/RelAlgExecutor.h"
+#include "QueryEngine/RelAlgOptimizer.h"
 #include "QueryEngine/RuntimeFunctions.h"
 #include "QueryRunner/QueryRunner.h"
 
@@ -721,6 +723,105 @@ TEST(QueryHint, WindowFunction) {
       "order by v3;";
   EXPECT_EQ(QR::get()->runSQL(q5, ExecutorDeviceType::CPU)->colCount(),
             static_cast<size_t>(7));
+}
+
+TEST(QueryHint, SiblingJoinsKeepLocalHashTableHints) {
+  ScopeGuard restore = [rewrites = g_enable_experimental_query_rewrites,
+                        bbox = g_enable_bbox_intersect_hashjoin] {
+    g_enable_experimental_query_rewrites = rewrites;
+    g_enable_bbox_intersect_hashjoin = bbox;
+    QR::get()->clearCpuMemory();
+  };
+  g_enable_bbox_intersect_hashjoin = true;
+  const auto query = [](const std::string& second_hint) {
+    return "SELECT /*+ g_bbox_intersect_max_size(9999) */ x.id, y.id FROM "
+           "(SELECT /*+ bbox_intersect_max_size(7777) */ a.id FROM geospatial_test a "
+           "JOIN geospatial_inner_join_test b ON ST_Contains(b.poly, a.p)) x JOIN "
+           "(SELECT " +
+           second_hint +
+           " b.id FROM geospatial_inner_join_test b "
+           "JOIN geospatial_test a ON ST_Contains(a.poly, b.p)) y ON x.id=y.id;";
+  };
+  for (const bool rewrites : {false, true}) {
+    SCOPED_TRACE(rewrites);
+    g_enable_experimental_query_rewrites = rewrites;
+    QR::get()->clearCpuMemory();
+    run_query(query(""), ExecutorDeviceType::CPU);
+    ASSERT_EQ(size_t(2),
+              QR::get()->getNumberOfCachedItem(QueryRunner::CacheItemStatus::ALL,
+                                               CacheItemType::BBOX_INTERSECT_HT));
+    QR::get()->clearCpuMemory();
+    run_query(query("/*+ bbox_intersect_no_cache */"), ExecutorDeviceType::CPU);
+    ASSERT_EQ(size_t(1),
+              QR::get()->getNumberOfCachedItem(QueryRunner::CacheItemStatus::ALL,
+                                               CacheItemType::BBOX_INTERSECT_HT));
+    std::set<QueryPlanHash> visited;
+    const auto cached = getCachedHashTable(visited, CacheItemType::BBOX_INTERSECT_HT);
+    ASSERT_TRUE(cached.second);
+    EXPECT_FALSE(cached.second->isHintRegistered(QueryHint::kBBoxIntersectNoCache));
+    EXPECT_EQ(size_t(9999), cached.second->bbox_intersect_max_size);
+  }
+}
+
+TEST(QueryHint, BinaryJoinHashHintDoesNotEscapeItsLevel) {
+  ScopeGuard cleanup = [] { QR::get()->clearCpuMemory(); };
+  const std::string q =
+      "SELECT a.id FROM geospatial_test a JOIN geospatial_inner_join_test b "
+      "ON a.id=b.id JOIN subquery_test c ON a.id=c.x;";
+  for (const int owner : {-1, 0, 1}) {
+    SCOPED_TRACE(owner);
+    QR::get()->clearCpuMemory();
+    auto dag = QR::get()->getRelAlgDag(q);
+    const RelLeftDeepInnerJoin* join = nullptr;
+    dag->eachNode([&](const RelAlgNode* node) {
+      if (auto candidate = dynamic_cast<const RelLeftDeepInnerJoin*>(node)) {
+        if (candidate->inputCount() == 3) {
+          join = candidate;
+        }
+      }
+    });
+    ASSERT_NE(nullptr, join);
+    const auto originals = join->getOriginalJoins();
+    ASSERT_EQ(size_t(2), originals.size());
+    size_t build_rows = 0;
+    if (owner >= 0) {
+      RegisteredQueryHint hint;
+      hint.registerHint(QueryHint::kforceBaselineHashJoin);
+      hint.force_baseline_hash_join = true;
+      hint.registerHint(QueryHint::kforceOneToManyHashJoin);
+      hint.force_one_to_many_hash_join = true;
+      const auto* binary = originals.at(owner).get();
+      dag->getQueryHints()[binary].emplace(binary->getId(), hint);
+      const auto scan = dynamic_cast<const RelScan*>(binary->getInput(1));
+      ASSERT_NE(nullptr, scan);
+      const auto fragmenter = scan->getTableDescriptor()->fragmenter;
+      ASSERT_NE(nullptr, fragmenter);
+      build_rows = fragmenter->getNumRows();
+    }
+    RelAlgExecutor ra(
+        QR::get()->getExecutor().get(), std::move(dag), *QR::get()->getSession());
+    auto eo = QR::defaultExecutionOptionsForRunSQL();
+    eo.table_reordering = true;
+    ra.executeRelAlgQuery(
+        CompilationOptions::defaults(ExecutorDeviceType::CPU), eo, false, false, nullptr);
+    const auto count = [](CacheItemType type) {
+      return QR::get()->getNumberOfCachedItem(QueryRunner::CacheItemStatus::ALL, type);
+    };
+    EXPECT_EQ(owner < 0 ? 2u : 1u, count(CacheItemType::PERFECT_HT));
+    ASSERT_EQ(owner < 0 ? 0u : 1u, count(CacheItemType::BASELINE_HT));
+    if (owner >= 0) {
+      std::set<QueryPlanHash> visited;
+      const auto cached = QR::get()->getCachedHashtableWithoutCacheKey(
+          visited, CacheItemType::BASELINE_HT, DataRecyclerUtil::CPU_DEVICE_IDENTIFIER);
+      ASSERT_TRUE(std::get<1>(cached));
+      EXPECT_EQ(HashType::OneToMany, std::get<1>(cached)->getLayout());
+      EXPECT_EQ(build_rows, std::get<1>(cached)->getEmittedKeysCount());
+      const auto perfect = QR::get()->getCachedHashtableWithoutCacheKey(
+          visited, CacheItemType::PERFECT_HT, DataRecyclerUtil::CPU_DEVICE_IDENTIFIER);
+      ASSERT_TRUE(std::get<1>(perfect));
+      EXPECT_EQ(HashType::OneToOne, std::get<1>(perfect)->getLayout());
+    }
+  }
 }
 
 TEST(QueryHint, GlobalHint_BoundingBox_Intersect) {
@@ -1453,6 +1554,67 @@ TEST(QueryHint, Subquery) {
     const auto rel_alg_dag = QR::get()->getRelAlgDag(q3);
     EXPECT_TRUE(rel_alg_dag->getGlobalHints().isAnyQueryHintDelivered());
   }
+}
+
+TEST(QueryHint, PointPolygonRejectsAnExplicitOneByteBudget) {
+  const auto cpu = ExecutorDeviceType::CPU;
+  run_ddl_statement("CREATE TABLE bbox_budget_pt(p POINT);");
+  ScopeGuard drop_pt = [] { run_ddl_statement("DROP TABLE bbox_budget_pt;"); };
+  run_ddl_statement("CREATE TABLE bbox_budget_area(poly POLYGON);");
+  ScopeGuard drop_area = [] { run_ddl_statement("DROP TABLE bbox_budget_area;"); };
+  run_query("INSERT INTO bbox_budget_pt VALUES ('POINT(1 1)'),('POINT(20 20)');", cpu);
+  run_query("INSERT INTO bbox_budget_area VALUES ('POLYGON((0 0,5 0,5 5,0 5,0 0))');",
+            cpu);
+  const auto query = [](const std::string& hint) {
+    return "SELECT " + hint +
+           " COUNT(*) FROM bbox_budget_pt a JOIN bbox_budget_area b "
+           "ON ST_Intersects(a.p,b.poly);";
+  };
+  for (auto dt : {cpu, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    for (const std::string hint : {"", "/*+ max_join_hashtable_size(1048576) */"}) {
+      QR::get()->clearCpuMemory();
+      const auto row = run_query(query(hint), dt)->getNextRow(true, true);
+      ASSERT_EQ(1u, row.size());
+      EXPECT_EQ(1, TestHelpers::v<int64_t>(row.at(0)));
+      if (dt == cpu) {
+        EXPECT_EQ(size_t(1),
+                  QR::get()->getNumberOfCachedItem(QueryRunner::CacheItemStatus::ALL,
+                                                   CacheItemType::BBOX_INTERSECT_HT));
+      }
+    }
+    QR::get()->clearCpuMemory();
+    EXPECT_TRUE(QR::get()->runSQLThrowingException(
+        query("/*+ max_join_hashtable_size(1) */"), "> 1)", dt));
+    for (const std::string tuning_hint :
+         {"/*+ bbox_intersect_max_size(1) */",
+          "/*+ bbox_intersect_max_size(1), max_join_hashtable_size(1048576) */"}) {
+      QR::get()->clearCpuMemory();
+      const auto row = run_query(query(tuning_hint), dt)->getNextRow(true, true);
+      ASSERT_EQ(1u, row.size());
+      EXPECT_EQ(1, TestHelpers::v<int64_t>(row.at(0)));
+      if (dt == cpu) {
+        EXPECT_EQ(size_t(0),
+                  QR::get()->getNumberOfCachedItem(QueryRunner::CacheItemStatus::ALL,
+                                                   CacheItemType::BBOX_INTERSECT_HT));
+      }
+    }
+  }
+}
+
+TEST(QueryHint, GlobalJoinBudgetWinsOverLocalBudget) {
+  const auto query = [](const size_t global_bytes, const size_t local_bytes) {
+    return "SELECT /*+ g_max_join_hashtable_size(" + std::to_string(global_bytes) +
+           ") */ COUNT(*) FROM (SELECT /*+ max_join_hashtable_size(" +
+           std::to_string(local_bytes) +
+           ") */ R.v FROM JOIN_HINT_TEST R JOIN JOIN_HINT_TEST S ON R.v=S.v "
+           "GROUP BY R.v) T;";
+  };
+  const auto cpu = ExecutorDeviceType::CPU;
+  QR::get()->clearCpuMemory();
+  EXPECT_NO_THROW(run_query(query(1048576, 1), cpu));
+  QR::get()->clearCpuMemory();
+  EXPECT_THROW(run_query(query(1, 1048576), cpu), std::runtime_error);
 }
 
 TEST(QueryHint, HashJoinSpec) {
