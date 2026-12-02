@@ -29,10 +29,14 @@ std::shared_ptr<Analyzer::Expr> remove_safe_join_normalization_cast(
   }
   const auto& operand_ti = uoper->get_operand()->get_type_info();
   const auto& cast_ti = uoper->get_type_info();
-  if (operand_ti.is_decimal() || cast_ti.is_decimal()) {
-    return expr;
+  // A dictionary key can be compared without decoding the string. Other
+  // value-changing casts are part of the SQL comparison, including on fallback.
+  if (operand_ti == cast_ti || (operand_ti.is_dict_encoded_string() &&
+                                operand_ti.get_type() == cast_ti.get_type() &&
+                                cast_ti.get_compression() == kENCODING_NONE)) {
+    return uoper->get_own_operand();
   }
-  return uoper->get_own_operand();
+  return expr;
 }
 
 std::shared_ptr<Analyzer::ColumnVar> get_join_side_col_var(
@@ -75,9 +79,7 @@ std::optional<NormalizedEquiJoinQual> normalize_equi_join_qual(
 
   const auto lhs_max_rte = *lhs_rte_set.rbegin();
   const auto rhs_max_rte = *rhs_rte_set.rbegin();
-  const bool lhs_is_inner =
-      lhs_col && (!rhs_col || lhs_col->get_rte_idx() > rhs_col->get_rte_idx() ||
-                  (!rhs_col && lhs_max_rte > rhs_max_rte));
+  const bool lhs_is_inner = lhs_max_rte > rhs_max_rte;
   const auto inner_expr = lhs_is_inner ? lhs : rhs;
   const auto outer_expr = lhs_is_inner ? rhs : lhs;
   const auto inner_col = lhs_is_inner ? lhs_col : rhs_col;
