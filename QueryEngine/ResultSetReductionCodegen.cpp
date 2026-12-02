@@ -258,7 +258,9 @@ void translate_body(const std::vector<std::unique_ptr<Instruction>>& body,
           alloca->label());
     } else if (auto memcpy = dynamic_cast<const MemCpy*>(instr_ptr)) {
       auto* memcpy_size = mapped_value(memcpy->size(), m);
-      if (const auto constant_size = llvm::dyn_cast<llvm::ConstantInt>(memcpy_size)) {
+      if (const auto constant_size = llvm::dyn_cast<llvm::ConstantInt>(memcpy_size);
+          constant_size &&
+          reduction_code.module->getTargetTriple() == "nvptx64-nvidia-cuda") {
         auto* dest = mapped_value(memcpy->dest(), m);
         auto* source = mapped_value(memcpy->source(), m);
         auto* i8_type = llvm::Type::getInt8Ty(ctx);

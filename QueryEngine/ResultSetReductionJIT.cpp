@@ -1348,6 +1348,7 @@ ReductionCode GpuReductionHelperJIT::codegen() const {
   // CHECK(executor->thread_id_ == logger::thread_id());  // do we need compilation mutex?
   cgen_state->set_module_shallow_copy(executor->get_rt_module());
   reduction_code.module = cgen_state->module_;
+  reduction_code.module->setTargetTriple("nvptx64-nvidia-cuda");
 
   AUTOMATIC_IR_METADATA(cgen_state);
   auto ir_is_empty = create_llvm_function(reduction_code.ir_is_empty.get(), cgen_state);
