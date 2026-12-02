@@ -7,11 +7,15 @@
 #include <string>
 #include <vector>
 
+#include "QueryEngine/Execute.h"
+#include "QueryEngine/StringDictionaryTranslationMgr.h"
 #include "QueryRunner/QueryRunner.h"
 #include "Shared/scope.h"
 #include "Tests/TestHelpers.h"
 
 extern bool g_enable_union;
+extern bool g_allow_cpu_retry;
+extern bool g_allow_query_step_cpu_retry;
 extern bool g_enable_columnar_output;
 extern bool g_use_query_resultset_cache;
 extern bool g_enable_result_reduction_pipeline;
@@ -192,6 +196,142 @@ INSTANTIATE_TEST_SUITE_P(Output,
                          ::testing::Bool(),
                          [](const auto& p) { return p.param ? "Columnar" : "Rowwise"; });
 }  // namespace
+
+class DictionaryTranslationBuffers : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    g_allow_cpu_retry = g_allow_query_step_cpu_retry = false;
+    g_use_query_resultset_cache = false;
+    QR::get()->runDDLStatement("DROP TABLE IF EXISTS numeric_dict;");
+    QR::get()->runDDLStatement(
+        "CREATE TABLE numeric_dict(k INT, s TEXT ENCODING DICT(32));");
+    query("INSERT INTO numeric_dict VALUES (1,'12'),(2,'003');");
+  }
+
+  void TearDown() override {
+    g_allow_cpu_retry = retry_;
+    g_allow_query_step_cpu_retry = step_retry_;
+    g_use_query_resultset_cache = result_cache_;
+    g_enable_result_reduction_pipeline = pipeline_;
+    QR::get()->runDDLStatement("DROP TABLE numeric_dict;");
+  }
+
+  static const int8_t* deviceData(const StringDictionaryTranslationMgr& mgr) {
+    return mgr.kernel_translation_maps_.at(0);
+  }
+
+  static std::weak_ptr<Data_Namespace::AbstractBuffer> privateBuffer(
+      const StringDictionaryTranslationMgr& mgr) {
+    const auto it = mgr.device_buffers_.find(0);
+    return it == mgr.device_buffers_.end()
+               ? std::weak_ptr<Data_Namespace::AbstractBuffer>()
+               : it->second;
+  }
+
+ private:
+  const bool retry_ = g_allow_cpu_retry;
+  const bool step_retry_ = g_allow_query_step_cpu_retry;
+  const bool result_cache_ = g_use_query_resultset_cache;
+  const bool pipeline_ = g_enable_result_reduction_pipeline;
+};
+
+TEST_F(DictionaryTranslationBuffers, NumericMapsInOneQuery) {
+  for (const auto device : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    if (device == ExecutorDeviceType::GPU && !QR::get()->gpusPresent()) {
+      continue;
+    }
+    for (bool pipeline : {false, true}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "device=" << device << " pipeline=" << pipeline);
+      g_enable_result_reduction_pipeline = pipeline;
+      const auto rs = QR::get()->runSQL(
+          "SELECT k,TRY_CAST(s AS BIGINT),TRY_CAST(s AS DOUBLE) FROM numeric_dict;",
+          device);
+      ASSERT_EQ(device, rs->getDeviceType());
+      ASSERT_EQ(2u, rs->rowCount());
+      std::set<int64_t> keys;
+      for (size_t i = 0; i < rs->rowCount(); ++i) {
+        const auto row = rs->getNextRow(true, false);
+        ASSERT_EQ(3u, row.size());
+        const auto k = TestHelpers::v<int64_t>(row[0]);
+        keys.insert(k);
+        const auto expected = k == 1 ? 12 : 3;
+        EXPECT_EQ(expected, TestHelpers::v<int64_t>(row[1]));
+        EXPECT_EQ(expected, TestHelpers::v<double>(row[2]));
+      }
+      EXPECT_EQ((std::set<int64_t>{1, 2}), keys);
+    }
+  }
+}
+
+TEST_F(DictionaryTranslationBuffers, DeviceOwnership) {
+#ifdef HAVE_CUDA
+  if (!QR::get()->gpusPresent()) {
+    GTEST_SKIP() << "Requires a GPU";
+  }
+  const auto cat = QR::get()->getCatalog();
+  const auto td = cat->getMetadataForTable("numeric_dict");
+  const auto cd = cat->getMetadataForColumn(td->tableId, "s");
+  const auto db_id = cat->getDatabaseId();
+  auto exec = QR::get()->getExecutor();
+  exec->setupCaching({PhysicalInput{cd->columnId, td->tableId, db_id}},
+                     {shared::TableKey{db_id, td->tableId}});
+  exec->clearDevicesToUse();
+  exec->mockDeviceIdSelectionLogicToOnlyUseSingleDevice();
+  exec->initializeCudaAllocator();
+  ScopeGuard reset = [&] {
+    exec->clearCudaAllocator();
+    exec->clearDevicesToUse();
+    Executor::nukeCacheOfExecutors();
+  };
+  auto make_mgr = [&](SQLTypes type) {
+    const SQLTypeInfo ti(type, false);
+    return StringDictionaryTranslationMgr(cd->columnType.getStringDictKey(),
+                                          ti,
+                                          {{SqlStringOpKind::TRY_STRING_CAST, ti, {}}},
+                                          Data_Namespace::GPU_LEVEL,
+                                          {0},
+                                          exec.get(),
+                                          &cat->getDataMgr(),
+                                          false);
+  };
+  for (bool pipeline : {false, true}) {
+    SCOPED_TRACE(pipeline);
+    g_enable_result_reduction_pipeline = pipeline;
+    const int8_t* shared_address = nullptr;
+    std::weak_ptr<Data_Namespace::AbstractBuffer> private_buffer;
+    {
+      const auto first = make_mgr(kBIGINT);
+      const auto same = make_mgr(kBIGINT);
+      const auto other = make_mgr(kDOUBLE);
+      ASSERT_GT(first.mapSize(), 0u);
+      ASSERT_EQ(first.mapSize(), other.mapSize());
+      EXPECT_EQ(first.data(), same.data());
+      EXPECT_NE(first.data(), other.data());
+      EXPECT_EQ(pipeline, deviceData(first) == deviceData(same));
+      EXPECT_NE(deviceData(first), deviceData(other));
+      private_buffer = privateBuffer(first);
+      EXPECT_EQ(pipeline, private_buffer.expired());
+      if (pipeline) {
+        shared_address = deviceData(first);
+      }
+      for (auto* mgr : {&first, &same, &other}) {
+        std::vector<int8_t> bytes(mgr->mapSize());
+        cat->getDataMgr().getCudaMgr()->copyDeviceToHost(
+            bytes.data(), deviceData(*mgr), bytes.size(), 0, "translation map check");
+        EXPECT_TRUE(std::equal(bytes.begin(), bytes.end(), mgr->data()));
+      }
+    }
+    EXPECT_TRUE(private_buffer.expired());
+    if (pipeline) {
+      const auto later = make_mgr(kBIGINT);
+      EXPECT_EQ(shared_address, deviceData(later));
+    }
+  }
+#else
+  GTEST_SKIP() << "Requires CUDA";
+#endif
+}
 
 int main(int argc, char** argv) {
   TestHelpers::init_logger_stderr_only(argc, argv);

@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -379,37 +380,20 @@ class RowSetMemoryOwner final : public SimpleAllocator, boost::noncopyable {
   }
 
   Data_Namespace::AbstractBuffer* getOrAddStringProxyTranslationDeviceBuffer(
-      const std::string& map_key,
+      const int8_t* host_data,
       const int device_id,
       const size_t num_bytes,
-      Data_Namespace::DataMgr* data_mgr,
-      const std::function<void(Data_Namespace::AbstractBuffer*)>& initializer) {
-    CHECK(data_mgr);
-    const auto device_map_key = map_key + "{device_id:" + std::to_string(device_id) +
-                                ", bytes:" + std::to_string(num_bytes) + "}";
+      const std::function<std::shared_ptr<Data_Namespace::AbstractBuffer>()>& upload) {
+    // Host translation maps are immutable and retained for this owner's lifetime.
+    const auto key =
+        std::make_tuple(reinterpret_cast<uintptr_t>(host_data), device_id, num_bytes);
     std::lock_guard<std::mutex> lock(state_mutex_);
-    auto it = str_proxy_translation_device_buffers_owned_.find(device_map_key);
+    auto it = str_proxy_translation_device_buffers_owned_.find(key);
     if (it != str_proxy_translation_device_buffers_owned_.end()) {
-      CHECK_EQ(it->second.num_bytes, num_bytes);
-      return it->second.buffer.get();
+      return it->second.get();
     }
-
-    auto buffer = std::shared_ptr<Data_Namespace::AbstractBuffer>(
-        CudaAllocator::allocGpuAbstractBuffer(data_mgr, num_bytes, device_id),
-        [data_mgr](auto* owned_buffer) noexcept {
-          try {
-            data_mgr->free(owned_buffer);
-          } catch (const std::exception& e) {
-            LOG(ERROR) << "Failed to release string translation GPU buffer: " << e.what();
-          } catch (...) {
-            LOG(ERROR) << "Failed to release string translation GPU buffer";
-          }
-        });
-    initializer(buffer.get());
-    it = str_proxy_translation_device_buffers_owned_
-             .emplace(device_map_key, DeviceBufferEntry{std::move(buffer), num_bytes})
-             .first;
-    return it->second.buffer.get();
+    return str_proxy_translation_device_buffers_owned_.emplace(key, upload())
+        .first->second.get();
   }
 
   StringDictionaryProxy* getStringDictProxy(const shared::StringDictKey& dict_key) const {
@@ -626,11 +610,9 @@ class RowSetMemoryOwner final : public SimpleAllocator, boost::noncopyable {
   std::map<std::string, StringDictionaryProxy::TranslationMap<Datum>>
       str_proxy_numeric_translation_maps_owned_;
   std::vector<std::shared_ptr<const void>> external_string_translation_map_owners_;
-  struct DeviceBufferEntry {
-    std::shared_ptr<Data_Namespace::AbstractBuffer> buffer;
-    size_t num_bytes;
-  };
-  std::map<std::string, DeviceBufferEntry> str_proxy_translation_device_buffers_owned_;
+  std::map<std::tuple<uintptr_t, int, size_t>,
+           std::shared_ptr<Data_Namespace::AbstractBuffer>>
+      str_proxy_translation_device_buffers_owned_;
   std::shared_ptr<StringDictionaryProxy> lit_str_dict_proxy_;
   StringDictionaryGenerations string_dictionary_generations_;
 
