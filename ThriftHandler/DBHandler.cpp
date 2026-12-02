@@ -3287,12 +3287,14 @@ std::vector<int> column_ids_by_names(const std::list<const ColumnDescriptor*>& d
 struct CacheMemoryUsage {
   size_t query_resultset{0};
   size_t hash_tables{0};
+  size_t gpu_bitmap_hash_tables{0};
+  size_t gpu_ranked_bitmap_hash_tables{0};
   size_t chunk_metadata{0};
   size_t query_plan_dag{0};
   size_t compiled_gpu_code{0};
   size_t string_dictionary{0};
 
-  size_t total() const {
+  size_t hostTotal() const {
     return query_resultset + hash_tables + chunk_metadata + query_plan_dag +
            compiled_gpu_code + string_dictionary;
   }
@@ -3302,6 +3304,8 @@ std::ostream& operator<<(std::ostream& os, const CacheMemoryUsage& mu) {
   return os << "\"CacheMemoryUsage\": {"
             << "\"query_resultset\": " << mu.query_resultset
             << ", \"hash_tables\": " << mu.hash_tables
+            << ", \"gpu_bitmap_hash_tables\": " << mu.gpu_bitmap_hash_tables
+            << ", \"gpu_ranked_bitmap_hash_tables\": " << mu.gpu_ranked_bitmap_hash_tables
             << ", \"chunk_metadata\": " << mu.chunk_metadata
             << ", \"query_plan_dag\": " << mu.query_plan_dag
             << ", \"compiled_GPU_code\": " << mu.compiled_gpu_code
@@ -3337,21 +3341,18 @@ CacheMemoryUsage get_cache_size() {
       BoundingBoxIntersectJoinHashTable::getBoundingBoxIntersectTuningParamCache()
           ->getCurrentCacheSizeForDevice(CacheItemType::BBOX_INTERSECT_AUTO_TUNER_PARAM,
                                          DataRecyclerUtil::CPU_DEVICE_IDENTIFIER);
-  size_t bitmap_join_ht_cache_size = 0;
-  size_t ranked_bitmap_join_ht_cache_size = 0;
   for (int device_identifier = 1;
        device_identifier <= DataRecyclerUtil::MAX_GPU_CACHE_DEVICE_COUNT;
        ++device_identifier) {
-    bitmap_join_ht_cache_size +=
+    cmu.gpu_bitmap_hash_tables +=
         BitmapJoinHashTable::getHashTableCache()->getCurrentCacheSizeForDevice(
             CacheItemType::BITMAP_HT, device_identifier);
-    ranked_bitmap_join_ht_cache_size +=
+    cmu.gpu_ranked_bitmap_hash_tables +=
         RankedBitmapJoinHashTable::getHashTableCache()->getCurrentCacheSizeForDevice(
             CacheItemType::RANKED_BITMAP_HT, device_identifier);
   }
   cmu.hash_tables = perfect_join_ht_cache_size + baseline_join_ht_cache_size +
-                    bbox_intersect_ht_cache_size + bbox_intersect_ht_tuner_cache_size +
-                    bitmap_join_ht_cache_size + ranked_bitmap_join_ht_cache_size;
+                    bbox_intersect_ht_cache_size + bbox_intersect_ht_tuner_cache_size;
 
   // 1.c Chunk Metadata Recycler
   cmu.chunk_metadata =
@@ -3394,8 +3395,8 @@ void log_system_cpu_memory_status(std::string const& query,
       oss << ", " << cpu_mgr_mem << ", " << string_dict_mem << ", " << import_buf_mem
           << ", \"num_queued_imports\": " << num_imports_in_queue;
       oss << ", \"total_MB\": "
-          << (cpu_mgr_mem.allocated + cache_mem.total() + import_buf_mem.fixed_length +
-              string_dict_mem.total()) /
+          << (cpu_mgr_mem.allocated + cache_mem.hostTotal() +
+              import_buf_mem.fixed_length + string_dict_mem.total()) /
                  (1024 * 1024);
     }
     oss << "}";
