@@ -429,19 +429,18 @@ std::shared_ptr<HashJoin> HashJoin::getInstance(
     const auto device_type = memory_level == Data_Namespace::MemoryLevel::GPU_LEVEL
                                  ? ExecutorDeviceType::GPU
                                  : ExecutorDeviceType::CPU;
-    if (device_type == ExecutorDeviceType::CPU) {
+    // A recycled table must fit the same logical byte limit as a freshly built
+    // one. A perfect table's GPU allocation can reserve a full allocator page.
+    std::shared_lock<std::shared_mutex> lock(join_hash_table->hash_tables_mutex_);
+    for (const auto& entry : join_hash_table->hash_tables_for_device_) {
+      const auto& table = entry.second;
+      CHECK(table);
+      const auto* perfect = dynamic_cast<const PerfectHashTable*>(table.get());
       const auto hash_table_size =
-          join_hash_table->getJoinHashBufferSize(ExecutorDeviceType::CPU);
+          perfect ? perfect->getHashTableEntryInfo().computeHashTableSize()
+                  : table->getHashTableBufferSize(device_type);
       if (hash_table_size > query_hint.max_join_hash_table_size) {
         throw JoinHashTableTooBig(hash_table_size, query_hint.max_join_hash_table_size);
-      }
-    } else {
-      for (const auto device_id : device_ids) {
-        const auto hash_table_size =
-            join_hash_table->getJoinHashBufferSize(ExecutorDeviceType::GPU, device_id);
-        if (hash_table_size > query_hint.max_join_hash_table_size) {
-          throw JoinHashTableTooBig(hash_table_size, query_hint.max_join_hash_table_size);
-        }
       }
     }
   }
