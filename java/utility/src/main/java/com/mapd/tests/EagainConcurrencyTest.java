@@ -86,8 +86,10 @@ public class EagainConcurrencyTest {
   private void runTest(
           String db, String dbaUser, String dbaPassword, String dbUser, String dbPassword)
           throws Exception {
-    int num_threads = 5;
-    final int runs = 25;
+    // Overridable (-Deagain.threads=N -Deagain.runs=N) to stress a server with more
+    // concurrent connections; the defaults are what CI runs.
+    int num_threads = Integer.getInteger("eagain.threads", 5);
+    final int runs = Integer.getInteger("eagain.runs", 25);
     Exception exceptions[] = new Exception[num_threads];
 
     ArrayList<Thread> threads = new ArrayList<>();
