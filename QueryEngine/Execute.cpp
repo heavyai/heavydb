@@ -48,6 +48,7 @@
 #include "QueryEngine/ExternalCacheInvalidators.h"
 #include "QueryEngine/GpuInitGroups.h"
 #include "QueryEngine/JoinHashTable/BaselineJoinHashTable.h"
+#include "QueryEngine/JoinHashTable/HashJoinFallback.h"
 #include "QueryEngine/OutputBufferInitialization.h"
 #include "QueryEngine/QueryDispatchQueue.h"
 #include "QueryEngine/QueryEngine.h"
@@ -9216,25 +9217,21 @@ Executor::JoinHashTableOrError Executor::buildHashTableForQualifier(
                                      build_side_quals,
                                      payload_free_unique_probe);
     return {tbl, ""};
-  } catch (const HashJoinOutOfMemory& e) {
-    if (memory_level == MemoryLevel::GPU_LEVEL) {
-      throw QueryMustRunOnCpu(e.what());
+  } catch (const std::exception& e) {
+    const auto action = hash_join::routeQualifierFailure(
+        e,
+        g_enable_hash_join_layout_fallback,
+        query_hint.isHintRegistered(QueryHint::kMaxJoinHashTableSize),
+        memory_level == MemoryLevel::GPU_LEVEL,
+        g_allow_cpu_retry);
+    switch (action) {
+      case hash_join::QualifierFailure::RequestCpu:
+        throw QueryMustRunOnCpu(e.what());
+      case hash_join::QualifierFailure::RejectCandidate:
+        return {nullptr, e.what()};
+      default:
+        throw;
     }
-    return {nullptr, e.what()};
-  } catch (const JoinHashTableTooBig& e) {
-    if (query_hint.isHintRegistered(QueryHint::kMaxJoinHashTableSize)) {
-      throw;
-    }
-    return {nullptr, e.what()};
-  } catch (const TooManyHashEntries& e) {
-    return {nullptr, e.what()};
-  } catch (const TooBigHashTableForBoundingBoxIntersect& e) {
-    if (query_hint.isHintRegistered(QueryHint::kMaxJoinHashTableSize)) {
-      throw;
-    }
-    return {nullptr, e.what()};
-  } catch (const HashJoinFail& e) {
-    return {nullptr, e.what()};
   }
 }
 

@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "QueryEngine/JoinHashTable/HashJoinFallback.h"
 #include "TestHelpers.h"
 
 #include "../DataMgr/FileMgr/FileBuffer.h"
@@ -14487,15 +14488,85 @@ TEST_F(Select, Joins_AvoidLoopJoin) {
   drop_tables();
 }
 
+TEST(HashJoinFallback, RoutesTypedBuildErrors) {
+  using Action = hash_join::QualifierFailure;
+  const HashJoinOutOfMemory oom("hash build allocation");
+  const HashJoinFail unsupported("not a hash key");
+  const TooManyHashEntries range;
+  const JoinHashTableTooBig size(12, 1);
+  const TooBigHashTableForBoundingBoxIntersect spatial(1);
+  const std::runtime_error unexpected("other error");
+  for (bool enabled : {false, true}) {
+    for (bool cap : {false, true}) {
+      EXPECT_TRUE(hash_join::retryPerfectAsBaseline(range, enabled, cap));
+      EXPECT_EQ(enabled, hash_join::retryPerfectAsBaseline(unsupported, enabled, cap));
+      EXPECT_EQ(enabled && !cap, hash_join::retryPerfectAsBaseline(size, enabled, cap));
+      EXPECT_FALSE(hash_join::retryPerfectAsBaseline(oom, enabled, cap));
+      EXPECT_FALSE(hash_join::retryPerfectAsBaseline(unexpected, enabled, cap));
+      for (bool gpu : {false, true}) {
+        for (bool cpu_retry : {false, true}) {
+          const auto route = [&](const std::exception& e) {
+            return hash_join::routeQualifierFailure(e, enabled, cap, gpu, cpu_retry);
+          };
+          EXPECT_EQ(
+              enabled && gpu && cpu_retry ? Action::RequestCpu : Action::RejectCandidate,
+              route(oom));
+          EXPECT_EQ(Action::RejectCandidate, route(unsupported));
+          EXPECT_EQ(Action::Rethrow, route(unexpected));
+          EXPECT_EQ(cap ? Action::Rethrow : Action::RejectCandidate, route(spatial));
+          const auto bounded =
+              enabled && !cap ? Action::RejectCandidate : Action::Rethrow;
+          EXPECT_EQ(bounded, route(size));
+          EXPECT_EQ(bounded, route(range));
+        }
+      }
+    }
+  }
+}
+
 TEST_F(Select, Joins_Fragmented_SelfJoin_And_LoopJoin) {
+  ScopeGuard restore = [fallback = g_enable_hash_join_layout_fallback,
+                        threshold = g_trivial_loop_join_threshold,
+                        cache = g_use_query_resultset_cache,
+                        whole = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry] {
+    g_enable_hash_join_layout_fallback = fallback;
+    g_trivial_loop_join_threshold = threshold;
+    g_use_query_resultset_cache = cache;
+    g_allow_cpu_retry = whole;
+    g_allow_query_step_cpu_retry = step;
+  };
+  g_use_query_resultset_cache = g_allow_cpu_retry = g_allow_query_step_cpu_retry = false;
+  const std::string same_input =
+      "SELECT COUNT(*) FROM test a, test b WHERE b.x = b.x AND b.y = b.y;";
   for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
     SKIP_NO_GPU();
+    g_enable_hash_join_layout_fallback = false;
+    g_trivial_loop_join_threshold = 1000;
     (c("SELECT COUNT(*) FROM test a, test b WHERE b.x = b.x;", dt));
     (c("SELECT COUNT(*) FROM test a, test b, test c WHERE b.x = b.x;", dt));
     (c("SELECT COUNT(*) FROM test a, test b, test c WHERE c.x = c.x;", dt));
-    // We cannot fold b.y = b.y because y is nullable, but the remaining loop
-    // join shape is now executable and should return the reference result.
-    c("SELECT COUNT(*) FROM test a, test b WHERE b.x = b.x AND b.y = b.y;", dt);
+    for (bool enabled : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "fallback=" << enabled << " device=" << dt);
+      g_enable_hash_join_layout_fallback = enabled;
+      g_trivial_loop_join_threshold = 1000;
+      if (enabled) {
+        c(same_input, dt);
+      } else {
+        try {
+          run_multiple_agg(same_input, dt);
+          FAIL() << "missing unsupported self-join diagnostic";
+        } catch (const std::runtime_error& e) {
+          EXPECT_NE(std::string::npos,
+                    std::string(e.what()).find("not supported self-join pattern"));
+        }
+      }
+      g_trivial_loop_join_threshold = 1;
+      EXPECT_THROW(run_multiple_agg_no_loop_join(same_input, dt), std::runtime_error);
+      c("SELECT a.x, COUNT(*) FROM test a JOIN test b ON a.x=b.x AND a.y=b.y "
+        "GROUP BY a.x ORDER BY a.x;",
+        dt);
+    }
     ASSERT_EQ(
         int64_t(-95),
         v<int64_t>(run_simple_agg(
