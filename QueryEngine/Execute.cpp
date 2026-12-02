@@ -634,70 +634,6 @@ StringDictionaryProxy* RowSetMemoryOwner::getOrAddStringDictProxy(
   return lit_str_dict_proxy_.get();
 }
 
-namespace {
-
-bool is_cacheable_transient_union_translation(
-    const shared::StringDictKey& source_dict_key,
-    const shared::StringDictKey& dest_dict_key,
-    const RowSetMemoryOwner::StringTranslationType translation_type,
-    const std::vector<StringOps_Namespace::StringOpInfo>& string_op_infos,
-    const bool with_generation) {
-  // String ops such as SUBSTRING(dict_col, ...) materialize transient result strings
-  // on the destination proxy. The destination can be either a query-local temp
-  // dictionary or the same persistent dictionary key as the source proxy.
-  return with_generation &&
-         translation_type == RowSetMemoryOwner::StringTranslationType::SOURCE_UNION &&
-         !string_op_infos.empty() && source_dict_key.db_id > 0 &&
-         (dest_dict_key.db_id < 0 || dest_dict_key == source_dict_key);
-}
-
-std::string transient_union_translation_cache_key(
-    const shared::StringDictKey& source_dict_key,
-    const shared::StringDictKey& dest_dict_key,
-    const void* source_dict,
-    const std::vector<StringOps_Namespace::StringOpInfo>& string_op_infos) {
-  std::ostringstream oss;
-  oss << "{source_dict_key:" << source_dict_key << ", dest_dict_key:" << dest_dict_key
-      << ", source_dict:" << source_dict << ", translation_type:SOURCE_UNION"
-      << ", StringOps:" << string_op_infos << "}";
-  return oss.str();
-}
-
-std::vector<std::string> snapshot_dest_transient_strings(
-    const StringDictionaryProxy* dest_proxy) {
-  std::vector<std::string> dest_transient_strings;
-  const auto& transient_strings = dest_proxy->getTransientVector();
-  dest_transient_strings.reserve(transient_strings.size());
-  for (const auto* str : transient_strings) {
-    CHECK(str);
-    dest_transient_strings.emplace_back(*str);
-  }
-  return dest_transient_strings;
-}
-
-bool replay_dest_transient_strings(
-    StringDictionaryProxy* dest_proxy,
-    const std::vector<std::string>& dest_transient_strings) {
-  const auto& existing_transient_strings = dest_proxy->getTransientVector();
-  if (existing_transient_strings.size() > dest_transient_strings.size()) {
-    return false;
-  }
-  for (size_t i = 0; i < existing_transient_strings.size(); ++i) {
-    CHECK(existing_transient_strings[i]);
-    if (*existing_transient_strings[i] != dest_transient_strings[i]) {
-      return false;
-    }
-  }
-  const auto string_ids = dest_proxy->getOrAddTransientBulk(dest_transient_strings);
-  CHECK_EQ(string_ids.size(), dest_transient_strings.size());
-  for (size_t i = 0; i < string_ids.size(); ++i) {
-    CHECK_EQ(StringDictionaryProxy::transientIndexToId(i), string_ids[i]);
-  }
-  return true;
-}
-
-}  // namespace
-
 const StringDictionaryProxy::IdMap* Executor::getStringProxyTranslationMap(
     const shared::StringDictKey& source_dict_key,
     const shared::StringDictKey& dest_dict_key,
@@ -708,68 +644,6 @@ const StringDictionaryProxy::IdMap* Executor::getStringProxyTranslationMap(
   CHECK(row_set_mem_owner);
   std::lock_guard<std::mutex> lock(
       str_dict_mutex_);  // TODO: can we use RowSetMemOwner state mutex here?
-
-  if (g_enable_result_reduction_pipeline &&
-      is_cacheable_transient_union_translation(source_dict_key,
-                                               dest_dict_key,
-                                               translation_type,
-                                               string_op_infos,
-                                               with_generation)) {
-    const auto source_generation =
-        row_set_mem_owner->getStringDictionaryGenerations().getGeneration(
-            source_dict_key);
-    auto source_proxy =
-        row_set_mem_owner->getOrAddStringDictProxy(source_dict_key, with_generation);
-    auto dest_proxy =
-        row_set_mem_owner->getOrAddStringDictProxy(dest_dict_key, with_generation);
-    if (source_generation >= 0) {
-      const auto* source_dictionary = source_proxy->getDictionary();
-      const auto map_key = transient_union_translation_cache_key(
-          source_dict_key, dest_dict_key, source_dictionary, string_op_infos);
-      std::shared_ptr<const CachedStringProxyUnionTranslationMap> cached_entry;
-      {
-        std::lock_guard<std::mutex> cache_lock(
-            cached_string_proxy_union_translation_maps_mutex_);
-        const auto cached_it = cached_string_proxy_union_translation_maps_.find(map_key);
-        if (cached_it != cached_string_proxy_union_translation_maps_.end() &&
-            cached_it->second->source_dictionary == source_dictionary &&
-            cached_it->second->source_generation == source_generation) {
-          cached_entry = cached_it->second;
-        }
-      }
-      if (cached_entry) {
-        if (replay_dest_transient_strings(dest_proxy,
-                                          cached_entry->dest_transient_strings)) {
-          row_set_mem_owner->retainExternalStringTranslationMap(cached_entry);
-          return &cached_entry->id_map;
-        }
-        return row_set_mem_owner->getOrAddStringProxyTranslationMap(source_dict_key,
-                                                                    dest_dict_key,
-                                                                    with_generation,
-                                                                    translation_type,
-                                                                    string_op_infos);
-      }
-
-      auto id_map =
-          source_proxy->buildUnionTranslationMapToOtherProxy(dest_proxy, string_op_infos);
-      auto dest_transient_strings = snapshot_dest_transient_strings(dest_proxy);
-      auto new_entry = std::make_shared<const CachedStringProxyUnionTranslationMap>(
-          CachedStringProxyUnionTranslationMap{source_dictionary,
-                                               source_generation,
-                                               std::move(id_map),
-                                               std::move(dest_transient_strings)});
-      {
-        std::lock_guard<std::mutex> cache_lock(
-            cached_string_proxy_union_translation_maps_mutex_);
-        auto& current_entry = cached_string_proxy_union_translation_maps_[map_key];
-        if (!current_entry || current_entry->source_generation <= source_generation) {
-          current_entry = new_entry;
-        }
-      }
-      row_set_mem_owner->retainExternalStringTranslationMap(new_entry);
-      return &new_entry->id_map;
-    }
-  }
 
   return row_set_mem_owner->getOrAddStringProxyTranslationMap(
       source_dict_key, dest_dict_key, with_generation, translation_type, string_op_infos);
@@ -815,6 +689,43 @@ const StringDictionaryProxy::IdMap* RowSetMemoryOwner::getOrAddStringProxyTransl
     const std::vector<StringOps_Namespace::StringOpInfo>& string_op_infos) {
   const auto source_proxy = getOrAddStringDictProxy(source_dict_key_in, with_generation);
   const auto dest_proxy = getOrAddStringDictProxy(dest_dict_key_in, with_generation);
+  if (g_enable_result_reduction_pipeline && with_generation &&
+      translation_type == StringTranslationType::SOURCE_UNION &&
+      !string_op_infos.empty() && source_dict_key_in.db_id > 0 &&
+      (dest_dict_key_in.db_id < 0 || dest_dict_key_in == source_dict_key_in) &&
+      string_dictionary_generations_.getGeneration(source_dict_key_in) >= 0) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    // These proxies belong to this owner. Source appends extend the map domain;
+    // destination appends preserve previously assigned transient IDs in this proxy.
+    std::ostringstream key;
+    key << "query-union:" << source_dict_key_in << ':' << dest_dict_key_in << ':'
+        << source_proxy->getGeneration() << ':' << source_proxy->transientEntryCount()
+        << ':' << dest_proxy->getGeneration() << ':' << dest_proxy->storageEntryCount();
+    for (const auto& op : string_op_infos) {
+      key << "|op:" << static_cast<int>(op.getOpKind()) << ':'
+          << op.getReturnType().toString();
+      for (const auto& [index, arg] : op.getLiteralArgMap()) {
+        const auto& [type, value] = arg;
+        key << "|arg:" << index << ':' << static_cast<int>(type) << ':';
+        if (IS_STRING(type) && value.stringval) {
+          // Frame literal bytes: they may contain delimiters or the text "NULL".
+          key << value.stringval->size() << ':' << *value.stringval;
+        } else if (IS_INTEGER(type)) {
+          key << extract_int_type_from_datum(value, SQLTypeInfo(type, false));
+        }
+      }
+    }
+    const auto map_key = key.str();
+    auto it = str_proxy_union_translation_maps_owned_.lower_bound(map_key);
+    if (it == str_proxy_union_translation_maps_owned_.end() || it->first != map_key) {
+      it = str_proxy_union_translation_maps_owned_.emplace_hint(
+          it,
+          map_key,
+          source_proxy->buildUnionTranslationMapToOtherProxy(dest_proxy,
+                                                             string_op_infos));
+    }
+    return &it->second;
+  }
   if (translation_type == RowSetMemoryOwner::StringTranslationType::SOURCE_INTERSECTION) {
     return addStringProxyIntersectionTranslationMap(
         source_proxy, dest_proxy, string_op_infos);
@@ -1251,11 +1162,6 @@ void Executor::clearMetaInfoCache() {
   input_table_info_cache_.clear();
   agg_col_range_cache_.clear();
   table_generations_.clear();
-}
-
-void Executor::clearStringProxyUnionTranslationCache() {
-  std::lock_guard<std::mutex> lock(cached_string_proxy_union_translation_maps_mutex_);
-  cached_string_proxy_union_translation_maps_.clear();
 }
 
 /**
@@ -10709,10 +10615,6 @@ std::unordered_map<int, void*> const& Executor::getActiveKernelModule() {
 }
 
 std::map<int, std::shared_ptr<Executor>> Executor::executors_;
-std::mutex Executor::cached_string_proxy_union_translation_maps_mutex_;
-std::map<std::string,
-         std::shared_ptr<const Executor::CachedStringProxyUnionTranslationMap>>
-    Executor::cached_string_proxy_union_translation_maps_;
 
 // contain the interrupt flag's status per query session
 InterruptFlagMap Executor::queries_interrupt_flag_;

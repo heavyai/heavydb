@@ -240,12 +240,6 @@ class RowSetMemoryOwner final : public SimpleAllocator, boost::noncopyable {
     cached_string_like_ids_.emplace(cache_key, std::move(matching_ids));
   }
 
-  void retainExternalStringTranslationMap(std::shared_ptr<const void> owner) {
-    CHECK(owner);
-    std::lock_guard<std::mutex> lock(state_mutex_);
-    external_string_translation_map_owners_.push_back(std::move(owner));
-  }
-
   void addVarlenBuffer(void* varlen_buffer) {
     std::lock_guard<std::mutex> lock(state_mutex_);
     varlen_buffers_.emplace(varlen_buffer);
@@ -609,7 +603,6 @@ class RowSetMemoryOwner final : public SimpleAllocator, boost::noncopyable {
       str_proxy_union_translation_maps_owned_;
   std::map<std::string, StringDictionaryProxy::TranslationMap<Datum>>
       str_proxy_numeric_translation_maps_owned_;
-  std::vector<std::shared_ptr<const void>> external_string_translation_map_owners_;
   std::map<std::tuple<uintptr_t, int, size_t>,
            std::shared_ptr<Data_Namespace::AbstractBuffer>>
       str_proxy_translation_device_buffers_owned_;
