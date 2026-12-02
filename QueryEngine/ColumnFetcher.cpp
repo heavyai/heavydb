@@ -2377,7 +2377,8 @@ MergedChunk ColumnFetcher::linearizeFixedLenArrayColFrags(
     auto chunk_iter_holder_it = local_chunk_iter_holder.begin();
     for (; chunk_holder_it != local_chunk_holder.end();
          chunk_holder_it++, chunk_iter_holder_it++) {
-      if (g_enable_non_kernel_time_query_interrupt && check_interrupt()) {
+      if (g_enable_non_kernel_time_query_interrupt &&
+          executor_->checkNonKernelTimeInterrupted()) {
         throw QueryExecutionError(ErrorCode::INTERRUPTED);
       }
       auto target_chunk = chunk_holder_it->get();

@@ -6,6 +6,7 @@
 #include "ResultSetReductionJIT.h"
 #include "ResultSetReductionCodegen.h"
 #include "ResultSetReductionInterpreterStubs.h"
+#include "enums.h"
 
 #include "CodeGenerator.h"
 #include "DynamicWatchdog.h"
@@ -28,8 +29,6 @@ namespace {
 
 // Error code to be returned when the watchdog timer triggers during the reduction.
 const int32_t WATCHDOG_ERROR{-1};
-// Error code to be returned when the interrupt is triggered during the reduction.
-const int32_t INTERRUPT_ERROR{10};
 // Use the interpreter, not the JIT, for a number of entries lower than the threshold.
 const size_t INTERP_THRESHOLD{25};
 
@@ -507,19 +506,7 @@ extern "C" RUNTIME_EXPORT void get_group_value_reduction_rt(
 }
 
 extern "C" RUNTIME_EXPORT uint8_t check_watchdog_rt(const size_t sample_seed) {
-  if (UNLIKELY(g_enable_dynamic_watchdog && (sample_seed & 0x3F) == 0 &&
-               dynamic_watchdog())) {
-    return true;
-  }
-  return false;
-}
-
-extern "C" uint8_t check_interrupt_rt(const size_t sample_seed) {
-  // this func is called iff we enable runtime query interrupt
-  if (UNLIKELY((sample_seed & 0xFFFF) == 0 && check_interrupt())) {
-    return true;
-  }
-  return false;
+  return (sample_seed & 0x3F) == 0 && g_enable_dynamic_watchdog && dynamic_watchdog();
 }
 
 ResultSetReductionJIT::ResultSetReductionJIT(const QueryMemoryDescriptor& query_mem_desc,
@@ -1000,10 +987,7 @@ void generate_loop_body(For* for_loop,
       that_entry_idx->type() == Type::Int64
           ? that_entry_idx
           : for_loop->add<Cast>(Cast::CastOp::SExt, that_entry_idx, Type::Int64, "");
-  if (g_enable_dynamic_watchdog || g_enable_non_kernel_time_query_interrupt) {
-    const auto checker_rt_name =
-        g_enable_dynamic_watchdog ? "check_watchdog_rt" : "check_interrupt_rt";
-    const auto error_code = g_enable_dynamic_watchdog ? WATCHDOG_ERROR : INTERRUPT_ERROR;
+  const auto add_checker = [&](const char* checker_rt_name, int error_code) {
     const auto checker_triggered = for_loop->add<ExternalCall>(
         checker_rt_name, Type::Int8, std::vector<const Value*>{sample_seed}, "");
     const auto interrupt_triggered_bool =
@@ -1015,6 +999,13 @@ void generate_loop_body(For* for_loop,
         interrupt_triggered_bool,
         ir_reduce_loop->addConstant<ConstantInt>(error_code, Type::Int32),
         "");
+  };
+  if (g_enable_non_kernel_time_query_interrupt) {
+    add_checker("check_interrupt_rt",
+                static_cast<int32_t>(heavyai::ErrorCode::INTERRUPTED));
+  }
+  if (g_enable_dynamic_watchdog) {
+    add_checker("check_watchdog_rt", WATCHDOG_ERROR);
   }
   const auto reduce_rc =
       for_loop->add<Call>(ir_reduce_one_entry_idx,

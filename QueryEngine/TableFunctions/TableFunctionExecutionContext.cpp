@@ -521,6 +521,9 @@ ResultSetPtr TableFunctionExecutionContext::launchCpuCode(
     std::vector<int8_t*>& output_str_dict_proxy_ptrs,
     Executor* executor) {
   auto timer = DEBUG_TIMER(__func__);
+  auto active_kernel = executor->registerCpuKernelInterrupt(
+      g_enable_runtime_query_interrupt || g_enable_non_kernel_time_query_interrupt,
+      false);
   int64_t output_row_count = 0;
 
   // If TableFunctionManager must be a singleton but it has been

@@ -33,6 +33,32 @@ extern bool g_enable_partitioned_baseline_gpu_reduction;
 
 namespace {
 
+// The compiled loop is shared between executors. Bind the owner when invoking it,
+// not when generating it, including on asynchronous reduction workers.
+thread_local const Executor* reduction_executor = nullptr;
+
+bool reduction_interrupted() {
+  return reduction_executor && reduction_executor->checkNonKernelTimeInterrupted();
+}
+
+class ReductionInterruptScope {
+ public:
+  explicit ReductionInterruptScope(size_t executor_id)
+      : owner_(g_enable_non_kernel_time_query_interrupt &&
+                       executor_id != Executor::UNITARY_EXECUTOR_ID &&
+                       executor_id != Executor::INVALID_EXECUTOR_ID
+                   ? Executor::getExecutor(executor_id)
+                   : nullptr)
+      , previous_(reduction_executor) {
+    reduction_executor = owner_.get();
+  }
+  ~ReductionInterruptScope() { reduction_executor = previous_; }
+
+ private:
+  const std::shared_ptr<Executor> owner_;
+  const Executor* previous_;
+};
+
 bool use_multithreaded_reduction(const size_t entry_count) {
   return entry_count > 100000;
 }
@@ -142,6 +168,7 @@ void run_reduction_code(const size_t executor_id,
                         const void* this_qmd,
                         const void* that_qmd,
                         const void* serialized_varlen_buffer) {
+  ReductionInterruptScope scope(executor_id);
   int err = 0;
   if (reduction_code.func_ptr) {
     err = reduction_code.func_ptr(this_buff,
@@ -181,6 +208,10 @@ void run_reduction_code(const size_t executor_id,
 }
 
 }  // namespace
+
+extern "C" uint8_t check_interrupt_rt(const size_t sample_seed) {
+  return (sample_seed & 0xFFFF) == 0 && reduction_interrupted();
+}
 
 void result_set::fill_empty_key(void* key_ptr,
                                 const size_t key_count,
@@ -231,6 +262,15 @@ void ResultSetStorage::reduce(const ResultSetStorage& that,
   CHECK(that_buff);
   if (query_mem_desc_.getQueryDescriptionType() ==
       QueryDescriptionType::GroupByBaselineHash) {
+    const auto reduce_columnar_range = [&](const size_t begin, const size_t end) {
+      ReductionInterruptScope scope(executor_id);
+      for (size_t i = begin; i < end; ++i) {
+        if (((i - begin) & 0xFFFF) == 0 && reduction_interrupted()) {
+          throw QueryExecutionError(ErrorCode::INTERRUPTED);
+        }
+        reduceOneEntryBaseline(this_buff, that_buff, i, that_entry_count, that);
+      }
+    };
     if (use_multithreaded_reduction(that_entry_count)) {
       const size_t thread_count = cpu_threads();
       std::vector<std::future<void>> reduction_threads;
@@ -240,35 +280,33 @@ void ResultSetStorage::reduce(const ResultSetStorage& that,
         const auto start_index = thread_idx * thread_entry_count;
         const auto end_index =
             std::min(start_index + thread_entry_count, that_entry_count);
-        reduction_threads.emplace_back(std::async(
-            std::launch::async,
-            [this,
-             this_buff,
-             that_buff,
-             start_index,
-             end_index,
-             that_entry_count,
-             executor_id,
-             &reduction_code,
-             &that] {
-              if (reduction_code.ir_reduce_loop) {
-                run_reduction_code(executor_id,
-                                   reduction_code,
-                                   this_buff,
-                                   that_buff,
-                                   start_index,
-                                   end_index,
-                                   that_entry_count,
-                                   &query_mem_desc_,
-                                   &that.query_mem_desc_,
-                                   nullptr);
-              } else {
-                for (size_t entry_idx = start_index; entry_idx < end_index; ++entry_idx) {
-                  reduceOneEntryBaseline(
-                      this_buff, that_buff, entry_idx, that_entry_count, that);
-                }
-              }
-            }));
+        reduction_threads.emplace_back(
+            std::async(std::launch::async,
+                       [this,
+                        this_buff,
+                        that_buff,
+                        start_index,
+                        end_index,
+                        that_entry_count,
+                        executor_id,
+                        &reduce_columnar_range,
+                        &reduction_code,
+                        &that] {
+                         if (reduction_code.ir_reduce_loop) {
+                           run_reduction_code(executor_id,
+                                              reduction_code,
+                                              this_buff,
+                                              that_buff,
+                                              start_index,
+                                              end_index,
+                                              that_entry_count,
+                                              &query_mem_desc_,
+                                              &that.query_mem_desc_,
+                                              nullptr);
+                         } else {
+                           reduce_columnar_range(start_index, end_index);
+                         }
+                       }));
       }
       for (auto& reduction_thread : reduction_threads) {
         reduction_thread.wait();
@@ -289,9 +327,7 @@ void ResultSetStorage::reduce(const ResultSetStorage& that,
                            &that.query_mem_desc_,
                            nullptr);
       } else {
-        for (size_t i = 0; i < that_entry_count; ++i) {
-          reduceOneEntryBaseline(this_buff, that_buff, i, that_entry_count, that);
-        }
+        reduce_columnar_range(0, that_entry_count);
       }
     }
     return;
@@ -730,7 +766,7 @@ GroupValueInfo get_matching_group_value_reduction(
     return {groups_buffer + off + slot_off_quad, true};
   }
   while (load_cst(row_ptr) == write_pending) {
-    if (UNLIKELY(check_interrupt())) {
+    if (UNLIKELY(reduction_interrupted())) {
       throw QueryExecutionError(ErrorCode::INTERRUPTED);
     }
     // spin until the winning thread has finished writing the entire key and the init
@@ -817,7 +853,7 @@ GroupValueInfo result_set::get_group_value_reduction(
   size_t h_probe = (h + 1) % groups_buffer_entry_count;
   size_t probe_count = 1;
   while (h_probe != h) {
-    if (UNLIKELY((++probe_count & 0xFFFF) == 0 && check_interrupt())) {
+    if (UNLIKELY((++probe_count & 0xFFFF) == 0 && reduction_interrupted())) {
       throw QueryExecutionError(ErrorCode::INTERRUPTED);
     }
     matching_gvi = get_matching_group_value_reduction(groups_buffer,

@@ -280,28 +280,29 @@ std::vector<int64_t*> QueryExecutionContext::launchGpuCode(
   CHECK(nvidia_kernel);
   auto cuda_mgr = executor_->getDataMgr()->getCudaMgr();
   CHECK(cuda_mgr);
-  if (with_dynamic_watchdog) {
-    CHECK_GT(dynamic_watchdog_time_limit, 0u);
-    executor_->initializeDynamicWatchdog(
+  const bool runtime = allow_runtime_interrupt && !render_allocator;
+  // The code cache can return the same device module to another executor.
+  // Its timer and interrupt globals must have a single owner until completion.
+  std::unique_lock<std::mutex> module_lock;
+  bool registered = false;
+  ScopeGuard unregister_gpu_kernel_module = [&] {
+    if (registered) {
+      executor_->unregisterActiveModule(device_id);
+    }
+  };
+  if (runtime || with_dynamic_watchdog) {
+    CHECK(!with_dynamic_watchdog || dynamic_watchdog_time_limit);
+    const auto* ctx = static_cast<const GpuCompilationContext*>(compilation_context);
+    module_lock = std::unique_lock<std::mutex>(ctx->interruptGlobalsMutex(device_id));
+    executor_->registerGpuKernelInterrupt(
         nvidia_kernel->getModulePtr(),
         device_id,
         cuda_stream,
-        executor_->interrupted_.load(),
-        executor_->deviceCycles(dynamic_watchdog_time_limit),
-        dynamic_watchdog_time_limit);
-  }
-  if (allow_runtime_interrupt && !render_allocator) {
-    executor_->initializeRuntimeInterrupter(
-        nvidia_kernel->getModulePtr(), device_id, cuda_stream);
+        runtime,
+        with_dynamic_watchdog ? dynamic_watchdog_time_limit : 0);
+    registered = true;
   }
 #endif
-  ScopeGuard unregister_gpu_kernel_module = [&]() {
-#if HAVE_CUDA
-    if (allow_runtime_interrupt && !render_allocator) {
-      executor_->unregisterActiveModule(device_id);
-    }
-#endif
-  };
   auto [kernel_params, kernel_params_log] = prepareKernelParams(col_buffers,
                                                                 literal_buff,
                                                                 fragment_info,

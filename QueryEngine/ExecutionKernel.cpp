@@ -385,7 +385,10 @@ void ExecutionKernel::runImpl(Executor* executor,
     if (fetch_result->fragment_info.num_rows.empty()) {
       return;
     }
+    // A per-query GPU time limit uses the module timer. Host reduction checks
+    // the CPU deadline only with the global dynamic watchdog enabled.
     if (eo.with_dynamic_watchdog &&
+        (chosen_device_type == ExecutorDeviceType::CPU || g_enable_dynamic_watchdog) &&
         !shared_context.dynamic_watchdog_set.test_and_set(std::memory_order_acquire)) {
       CHECK_GT(eo.dynamic_watchdog_time_limit, 0u);
       auto cycle_budget = dynamic_watchdog_init(eo.dynamic_watchdog_time_limit);
