@@ -14,6 +14,7 @@
 #include "../QueryEngine/ArrowResultSet.h"
 #include "../QueryEngine/CgenState.h"
 #include "../QueryEngine/CodeCacheAccessor.h"
+#include "../QueryEngine/CountDistinctRange.h"
 #include "../QueryEngine/Descriptors/RelAlgExecutionDescriptor.h"
 #include "../QueryEngine/EquiJoinCondition.h"
 #include "../QueryEngine/Execute.h"
@@ -4349,6 +4350,130 @@ TEST_F(Select, ApproxCountDistinct) {
       "APPROX_COUNT_DISTINCT(col_dict_text2) AS color FROM "
       "data_types_basic3 GROUP BY key0;",
       ExecutorDeviceType::CPU));
+}
+
+TEST(CountDistinctRange, InclusiveBitmapBits) {
+  const auto hi = std::numeric_limits<int64_t>::max();
+  const auto lo = std::numeric_limits<int64_t>::min();
+  EXPECT_EQ(0, count_distinct_bitmap_bits(0, -1));
+  EXPECT_EQ(1, count_distinct_bitmap_bits(hi, hi));
+  EXPECT_EQ(3, count_distinct_bitmap_bits(-2, 0));
+  EXPECT_EQ(hi, count_distinct_bitmap_bits(1, hi));
+  EXPECT_EQ(0, count_distinct_bitmap_bits(0, hi));
+  EXPECT_EQ(0, count_distinct_bitmap_bits(-6000000000000000000LL, 6000000000000000000LL));
+  EXPECT_EQ(int64_t{1} << 62, count_distinct_bitmap_bits(lo, hi, 4));
+}
+
+TEST_F(Select, ApproxCountDistinctBigintRange) {
+  SKIP_WITH_TEMP_TABLES();
+  ScopeGuard restore = [force_exact = g_force_exact_count_for_approx_count_distinct,
+                        retry = g_allow_cpu_retry,
+                        step_retry = g_allow_query_step_cpu_retry,
+                        reuse_result = g_use_query_resultset_cache] {
+    g_force_exact_count_for_approx_count_distinct = force_exact;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step_retry;
+    g_use_query_resultset_cache = reuse_result;
+  };
+  g_force_exact_count_for_approx_count_distinct = false;
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = g_use_query_resultset_cache = false;
+  const std::string table{"approx_distinct_bigint_range"};
+  const auto drop = "DROP TABLE IF EXISTS " + table + ";";
+  run_ddl_statement(drop);
+  ScopeGuard cleanup = [&] { run_ddl_statement(drop); };
+  run_ddl_statement("CREATE TABLE " + table + " (wide_key BIGINT, narrow_key BIGINT);");
+
+  const auto check_counts = [&](const int64_t wide,
+                                const int64_t narrow,
+                                const int64_t row_count) {
+    const auto check = [&](const std::string& agg,
+                           const int64_t expected,
+                           const ExecutorDeviceType dt) {
+      SCOPED_TRACE(::testing::Message() << agg << " device=" << dt);
+      EXPECT_EQ(expected,
+                v<int64_t>(run_simple_agg("SELECT " + agg + " FROM " + table + ";", dt)));
+    };
+    // A wide exact count may need a CPU set; keep it independent of HLL.
+    check("COUNT(DISTINCT wide_key)", wide, ExecutorDeviceType::CPU);
+    check("COUNT(DISTINCT narrow_key)", narrow, ExecutorDeviceType::CPU);
+    for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+      SKIP_NO_GPU();
+      check("APPROX_COUNT_DISTINCT(wide_key)", wide, dt);
+      check("APPROX_COUNT_DISTINCT(wide_key, 1)", wide, dt);
+      check("APPROX_COUNT_DISTINCT(narrow_key)", narrow, dt);
+      check("APPROX_COUNT_DISTINCT(CAST(wide_key AS FLOAT))", wide, dt);
+      check("COUNT(*) - APPROX_COUNT_DISTINCT(wide_key)", row_count - wide, dt);
+    }
+  };
+  check_counts(0, 0, 0);
+  run_multiple_agg("INSERT INTO " + table + " VALUES (NULL, NULL);",
+                   ExecutorDeviceType::CPU);
+  check_counts(0, 0, 1);
+  run_multiple_agg("INSERT INTO " + table +
+                       " VALUES (-6000000000000000000, -1), (6000000000000000000, 0),"
+                       " (6000000000000000000, 1), (NULL, 1);",
+                   ExecutorDeviceType::CPU);
+  check_counts(2, 3, 5);
+}
+
+TEST_F(Select, ExactAndApproxDistinctOnEncodedDate) {
+  SKIP_WITH_TEMP_TABLES();
+  ScopeGuard restore = [force_exact = g_force_exact_count_for_approx_count_distinct,
+                        retry = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry,
+                        reuse = g_use_query_resultset_cache] {
+    g_force_exact_count_for_approx_count_distinct = force_exact;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step;
+    g_use_query_resultset_cache = reuse;
+  };
+  g_force_exact_count_for_approx_count_distinct = false;
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = g_use_query_resultset_cache = false;
+  const std::string table{"distinct_encoded_dates"};
+  const auto drop = "DROP TABLE IF EXISTS " + table + ";";
+  run_ddl_statement(drop);
+  ScopeGuard cleanup = [&] { run_ddl_statement(drop); };
+  run_ddl_statement(
+      "CREATE TABLE " + table +
+      " (d16 DATE ENCODING DAYS(16), d32 DATE ENCODING DAYS(32), tag INT);");
+  run_multiple_agg("INSERT INTO " + table +
+                       " VALUES (NULL,NULL,0), (NULL,NULL,0), "
+                       "('2001-01-01','2001-01-01',1), ('2001-01-01','2001-01-01',1), "
+                       "('2011-01-01','2011-01-01',2);",
+                   ExecutorDeviceType::CPU);
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    for (const std::string col : {"d16", "d32"}) {
+      const auto exact = "COUNT(DISTINCT " + col + ")";
+      const auto approx = "APPROX_COUNT_DISTINCT(" + col + ")";
+      const auto check = [&](const std::string& targets,
+                             const std::string& condition,
+                             const int64_t expected,
+                             const std::vector<bool>& sketches) {
+        const auto sql = "SELECT " + targets + " FROM " + table + condition + ";";
+        SCOPED_TRACE(sql);
+        auto rows = run_multiple_agg(sql, dt);
+        ASSERT_EQ(dt, rows->getDeviceType());
+        const auto& desc = rows->getQueryMemDesc();
+        ASSERT_EQ(sketches.size(), desc.getCountDistinctDescriptorsSize());
+        auto row = rows->getNextRow(true, true);
+        ASSERT_EQ(sketches.size(), row.size());
+        for (size_t i = 0; i < sketches.size(); ++i) {
+          EXPECT_EQ(sketches[i], desc.getCountDistinctDescriptor(i).approximate);
+          EXPECT_EQ(expected, v<int64_t>(row[i]));
+        }
+      };
+      check(exact, "", 2, {false});
+      check(approx, "", 2, {true});
+      check(exact, " WHERE tag = 0", 0, {false});
+      check(approx, " WHERE tag = 0", 0, {true});
+      check(exact + ", " + approx, "", 2, {false, true});
+      check(approx + ", " + exact, "", 2, {true, false});
+      check(exact + ", " + approx, " WHERE tag = 0", 0, {false, true});
+      check(approx + ", " + exact, " WHERE tag = 0", 0, {true, false});
+      check(exact + ", " + approx, " WHERE tag = 1", 1, {false, true});
+    }
+  }
 }
 
 class ForceExactCountTest : public Select {
