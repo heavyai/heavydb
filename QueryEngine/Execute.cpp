@@ -3708,10 +3708,13 @@ try_reduce_perfect_hash_fragments_as_tree_on_gpu(
 }
 #endif
 
+enum class PerfectHashOutput { PhysicalBins, FinalGroups };
+
 ResultSetPtr try_reduce_perfect_hash_result_sets_on_gpu(
     const size_t executor_id,
     const std::vector<ResultSetPtr>& perfect_hash_results,
     const ExecutorDeviceType device_type,
+    const PerfectHashOutput output,
     const ResultSetEntryFilter* deferred_entry_filter = nullptr) {
 #ifdef HAVE_CUDA
   if (!g_enable_result_reduction_pipeline || device_type != ExecutorDeviceType::GPU ||
@@ -3743,7 +3746,9 @@ ResultSetPtr try_reduce_perfect_hash_result_sets_on_gpu(
     return nullptr;
   }
   std::optional<std::vector<DeviceResultSetEntryComparison>> device_entry_filter;
-  if (keyless_info->keyless && deferred_entry_filter && !deferred_entry_filter->empty()) {
+  const bool final_groups = output == PerfectHashOutput::FinalGroups;
+  if (final_groups && keyless_info->keyless && deferred_entry_filter &&
+      !deferred_entry_filter->empty()) {
     device_entry_filter = make_device_entry_filter(
         *deferred_entry_filter, first.getQueryMemDesc(), first.getTargetInfos());
   }
@@ -3876,8 +3881,11 @@ ResultSetPtr try_reduce_perfect_hash_result_sets_on_gpu(
     }
   }
 
+  // Per-device partials are still positional hash tables. Only the final
+  // reduction can count, compact or filter their groups.
   auto compacted_row_count =
-      keyless_info->keyless
+      !final_groups ? entry_count
+      : keyless_info->keyless
           ? count_non_empty_keyless_hash_rows_on_device(destination_buffer,
                                                         entry_count,
                                                         row_size,
@@ -3985,6 +3993,10 @@ ResultSetPtr try_reduce_perfect_hash_result_sets_on_gpu(
     compacted_row_count = static_cast<size_t>(verified_row_count);
   }
 
+  auto output_desc = query_mem_desc;
+  if (final_groups && compacted_row_count == 0) {
+    output_desc.setEntryCount(0);
+  }
   auto reduced_result =
       std::make_shared<ResultSet>(first.getTargetInfos(),
                                   std::vector<ColumnLazyFetchInfo>{},
@@ -3995,17 +4007,33 @@ ResultSetPtr try_reduce_perfect_hash_result_sets_on_gpu(
                                   ExecutorDeviceType::GPU,
                                   destination_device_id,
                                   -1,
-                                  query_mem_desc,
+                                  output_desc,
                                   first.getRowSetMemOwner(),
                                   first.getBlockSize(),
                                   first.getGridSize());
   reduced_result->setCudaAllocator(retained_allocator);
-  auto* reduced_storage = const_cast<ResultSetStorage*>(
-      reduced_result->allocateStorage(first.getTargetInitVals()));
-  reduced_result->setCachedRowCount(compacted_row_count);
-  const bool retain_device_fragments = compacted_row_count < entry_count;
-  if (retain_device_fragments && compacted_row_count > 0) {
-    if (publish_group_by_device_columns_from_rowwise(*reduced_result,
+  if (final_groups) {
+    reduced_result->setCachedRowCount(compacted_row_count);
+  }
+  const bool retain_device_fragments = !final_groups || compacted_row_count < entry_count;
+  if (device_entry_filter_ptr) {
+    reduced_result->markEntryFilterApplied();
+  }
+  if (retain_device_fragments) {
+    // Retain the full device domain for further reduction. Host demand will size
+    // storage from the compact view, or from the raw view if it is all we have.
+    constexpr size_t placeholder_bytes = sizeof(int64_t);
+    reduced_result->allocateStorage(
+        first.getRowSetMemOwner()->allocate(placeholder_bytes, /*thread_idx=*/0),
+        first.getTargetInitVals(),
+        nullptr,
+        placeholder_bytes);
+    if (!output_desc.getEntryCount()) {
+      // No admitted groups: expose an empty result, not the prefilter capacity.
+      return reduced_result;
+    }
+    if (final_groups &&
+        publish_group_by_device_columns_from_rowwise(*reduced_result,
                                                      *retained_allocator,
                                                      compacted_buffer,
                                                      compacted_row_count,
@@ -4016,18 +4044,15 @@ ResultSetPtr try_reduce_perfect_hash_result_sets_on_gpu(
         reduced_result->markDeviceColumnarFragmentsFormDenseCpuRows();
       }
     }
-  }
-  if (retain_device_fragments) {
     reduced_result->addDeviceRowwiseBufferFragment(
         destination_device_id, destination_buffer, entry_count);
-  }
-  if (device_entry_filter_ptr) {
-    reduced_result->markEntryFilterApplied();
-  }
-  if (retain_device_fragments &&
-      reduced_result->canDeferDeviceColumnarCpuMaterialization()) {
+    if (!reduced_result->canDeferDeviceColumnarCpuMaterialization()) {
+      return nullptr;
+    }
     reduced_result->markDeviceColumnarCpuStorageInvalid();
   } else {
+    const auto* reduced_storage =
+        reduced_result->allocateStorage(first.getTargetInitVals());
     retained_allocator->copyFromDevice(reduced_storage->getUnderlyingBuffer(),
                                        destination_buffer,
                                        *destination_bytes,
@@ -4039,6 +4064,7 @@ ResultSetPtr try_reduce_perfect_hash_result_sets_on_gpu(
 #else
   (void)executor_id;
   (void)perfect_hash_results;
+  (void)output;
   (void)device_type;
   (void)deferred_entry_filter;
   return nullptr;
@@ -4281,6 +4307,7 @@ class AsyncResultSetReducer {
                   executor_id_,
                   perfect_hash_results_,
                   device_type_,
+                  PerfectHashOutput::FinalGroups,
                   deferred_sparse_baseline_filter_ ? &*deferred_sparse_baseline_filter_
                                                    : nullptr);
             })) {
@@ -5057,9 +5084,7 @@ ResultSetPtr Executor::reduceMultiDeviceResultSets(
                     executor_id_,
                     perfect_hash_results,
                     ExecutorDeviceType::GPU,
-                    ra_exe_unit.deferred_sparse_baseline_filter
-                        ? &*ra_exe_unit.deferred_sparse_baseline_filter
-                        : nullptr);
+                    PerfectHashOutput::PhysicalBins);
               })) {
         return gpu_reduced;
       }

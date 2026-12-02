@@ -2231,6 +2231,7 @@ void QueryMemoryInitializer::copyGroupByBuffersFromGpu(
       can_retain_perfect_hash_rowwise_for_gpu_reduction(
           query_mem_desc, *target_infos, init_agg_vals_, entry_count);
   const bool can_retain_perfect_hash_rowwise =
+      g_enable_result_reduction_pipeline &&
       query_mem_desc.getQueryDescriptionType() ==
           QueryDescriptionType::GroupByPerfectHash &&
       !query_mem_desc.didOutputColumnar() && !query_mem_desc.hasVarlenOutput() &&
@@ -2359,26 +2360,9 @@ void QueryMemoryInitializer::copyGroupByBuffersFromGpu(
     if (host_copy_performed && !defer_gpu_baseline_hash_host_storage_) {
       result_sets_.front()->markDeviceColumnarCpuStorageValid();
     }
-    result_sets_.front()->setCachedRowCount(entry_count);
-    bool published_column_fragments = false;
-    if (entry_count > 0 && defer_gpu_baseline_hash_host_storage_) {
-      published_column_fragments =
-          publish_group_by_device_columns_from_rowwise(*result_sets_.front(),
-                                                       device_allocator,
-                                                       query_mem_desc,
-                                                       gpu_group_by_buffers.data,
-                                                       entry_count,
-                                                       nullptr,
-                                                       nullptr,
-                                                       device_id,
-                                                       cuda_stream);
-    }
-    if (published_column_fragments && defer_gpu_baseline_hash_host_storage_) {
-      if (!result_sets_.front()->canDeferDeviceColumnarCpuMaterialization()) {
-        throw OutOfHostMemory(total_buff_size);
-      }
-      result_sets_.front()->markDeviceColumnarCpuStorageInvalid();
-    }
+    // Physical bins are sufficient for reduction. Only the reducer's compact
+    // output can publish columns covering the logical rows.
+    result_sets_.front()->invalidateCachedRowCount();
   }
 #else
   static_cast<void>(device_allocator);

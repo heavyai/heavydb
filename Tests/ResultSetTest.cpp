@@ -1258,6 +1258,207 @@ TEST(DeviceColumnarFragments, MetadataUsesOwningContextAndRestoresCaller) {
   }
 }
 
+TEST(DeviceRowwiseFragments, PerfectHashBinsAreNotLogicalRows) {
+  if (!QR::get()->gpusPresent()) {
+    GTEST_SKIP() << "GPU not available";
+  }
+
+  const SQLTypeInfo bigint(kBIGINT, false);
+  const TargetInfo count{true, kCOUNT, bigint, SQLTypeInfo(kNULLT), true, false};
+  const std::array<int64_t, 7> bins{{0, 8, 0, 0, 0, 16, 0}};
+  const std::array<int64_t, 2> occupied{{8, 16}};
+  auto desc = perfect_hash_one_col_desc({count}, 8, 0, bins.size() - 1, {8});
+  desc.setHasKeylessHash(true);
+  desc.setTargetIdxForKey(0);
+  ASSERT_EQ(desc.getRowSize(), sizeof(int64_t));
+  auto owner = std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(),
+                                                   Executor::UNITARY_EXECUTOR_ID);
+  auto& data_mgr = Catalog_Namespace::SysCatalog::instance().getDataMgr();
+  auto allocator = std::make_shared<CudaAllocator>(&data_mgr, 0, nullptr);
+  auto* device_bins = allocator->alloc(sizeof(bins));
+  allocator->copyToDevice(device_bins, bins.data(), sizeof(bins), "Sparse bins");
+  auto* device_column = allocator->alloc(sizeof(occupied));
+  allocator->copyToDevice(
+      device_column, occupied.data(), sizeof(occupied), "Compact counts");
+
+  for (const auto view : {0, 1, 2}) {
+    SCOPED_TRACE(view);
+    const bool incomplete = view == 0;
+    const bool compact = view == 2;
+    ResultSet result(
+        {count}, {}, {}, {}, {}, {}, ExecutorDeviceType::GPU, 0, -1, desc, owner, 0, 0);
+    result.setCudaAllocator(allocator);
+    result.allocateStorage(
+        owner->allocate(sizeof(int64_t), 0), {0}, nullptr, sizeof(int64_t));
+    if (compact) {
+      result.setCachedRowCount(occupied.size());
+      result.addDeviceColumnarBufferFragment(0, 0, device_column, occupied.size());
+      result.markDeviceColumnarFragmentsCoverLogicalRows();
+      result.markDeviceColumnarFragmentsFormDenseCpuRows();
+    }
+    result.addDeviceRowwiseBufferFragment(
+        0, device_bins, incomplete ? bins.size() - 1 : bins.size());
+    if (incomplete) {
+      EXPECT_FALSE(result.canDeferDeviceColumnarCpuMaterialization());
+      continue;
+    }
+    ASSERT_TRUE(result.canDeferDeviceColumnarCpuMaterialization());
+    result.markDeviceColumnarCpuStorageInvalid();
+    std::vector<ResultSet::DeviceRowwiseBufferFragment> fragments;
+    ASSERT_TRUE(result.getDeviceRowwiseBufferFragments(fragments));
+    ASSERT_EQ(fragments.size(), size_t(1));
+    EXPECT_EQ(fragments.front().entry_count, bins.size());
+    std::vector<ResultSet::DeviceColumnarBufferFragment> columns;
+    ASSERT_EQ(result.getDeviceColumnarBufferFragments(0, sizeof(int64_t), columns),
+              compact);
+    EXPECT_EQ(result.rowCount(), occupied.size());
+    EXPECT_EQ(result.entryCount(), bins.size());
+    for (int read = 0; read < 2; ++read) {
+      result.materializeDeviceColumnarCpuStorageIfNeeded();
+      EXPECT_EQ(result.entryCount(), compact ? occupied.size() : bins.size());
+      EXPECT_EQ(result.rowCount(), occupied.size());
+      result.moveToBegin();
+      for (const auto expected : occupied) {
+        const auto row = result.getNextRow(false, false);
+        ASSERT_EQ(row.size(), size_t(1));
+        EXPECT_EQ(v<int64_t>(row.front()), expected);
+      }
+      EXPECT_TRUE(result.getNextRow(false, false).empty());
+    }
+  }
+
+  for (const bool gpu_first : {true, false}) {
+    SCOPED_TRACE(gpu_first);
+    ResultSet gpu(
+        {count}, {}, {}, {}, {}, {}, ExecutorDeviceType::GPU, 0, -1, desc, owner, 0, 0);
+    gpu.setCudaAllocator(allocator);
+    gpu.allocateStorage(owner->allocate(8, 0), {0}, nullptr, 8);
+    gpu.setCachedRowCount(occupied.size());
+    gpu.addDeviceColumnarBufferFragment(0, 0, device_column, occupied.size());
+    gpu.markDeviceColumnarFragmentsCoverLogicalRows();
+    gpu.markDeviceColumnarFragmentsFormDenseCpuRows();
+    gpu.addDeviceRowwiseBufferFragment(0, device_bins, bins.size());
+    gpu.markDeviceColumnarCpuStorageInvalid();
+
+    const std::array<int64_t, 3> host_bins{{0, 3, 0}};
+    auto host_desc = perfect_hash_one_col_desc({count}, 8, 0, host_bins.size() - 1, {8});
+    host_desc.setHasKeylessHash(true);
+    host_desc.setTargetIdxForKey(0);
+    ResultSet cpu({count}, ExecutorDeviceType::CPU, host_desc, owner, 0, 0);
+    auto host_buffer = cpu.allocateStorage({0})->getUnderlyingBuffer();
+    memcpy(host_buffer, host_bins.data(), sizeof(host_bins));
+
+    auto& combined = gpu_first ? gpu : cpu;
+    combined.append(gpu_first ? cpu : gpu);
+    ASSERT_EQ(combined.entryCount(), occupied.size() + host_bins.size());
+    std::vector<ResultSet::DeviceRowwiseBufferFragment> raw;
+    EXPECT_FALSE(combined.getDeviceRowwiseBufferFragments(raw));
+    ASSERT_EQ(combined.rowCount(), size_t(3));
+    const std::array<int64_t, 3> expected = gpu_first
+                                                ? std::array<int64_t, 3>{{8, 16, 3}}
+                                                : std::array<int64_t, 3>{{3, 8, 16}};
+    combined.moveToBegin();
+    for (const auto value : expected) {
+      const auto row = combined.getNextRow(false, false);
+      ASSERT_EQ(row.size(), size_t(1));
+      EXPECT_EQ(v<int64_t>(row.front()), value);
+    }
+    EXPECT_TRUE(combined.getNextRow(false, false).empty());
+  }
+}
+
+TEST(DeviceRowwiseFragments, HiddenPerfectKeysSurvivePositionalSumMerge) {
+  if (!QR::get()->gpusPresent()) {
+    GTEST_SKIP() << "GPU not available";
+  }
+  const SQLTypeInfo bigint(kBIGINT, true);
+  const std::vector<TargetInfo> targets{{true, kSUM, bigint, bigint, false, false}};
+  auto owner = std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(),
+                                                   Executor::UNITARY_EXECUTOR_ID);
+  auto& data_mgr = Catalog_Namespace::SysCatalog::instance().getDataMgr();
+  auto allocator = std::make_shared<CudaAllocator>(&data_mgr, 0, nullptr);
+  constexpr size_t bins = 7;
+  for (const bool keyless : {false, true}) {
+    SCOPED_TRACE(keyless);
+    auto desc = perfect_hash_one_col_desc(targets, 8, 0, bins - 1);
+    desc.setHasKeylessHash(keyless);
+    desc.setTargetIdxForKey(0);
+    const size_t stride = keyless ? 1 : 2;
+    ASSERT_EQ(desc.getRowSize(), stride * sizeof(int64_t));
+    std::vector<std::unique_ptr<ResultSet>> partials;
+    for (const bool left : {true, false}) {
+      auto rs = std::unique_ptr<ResultSet>(new ResultSet(targets,
+                                                         {},
+                                                         {},
+                                                         {},
+                                                         {},
+                                                         {},
+                                                         ExecutorDeviceType::GPU,
+                                                         0,
+                                                         -1,
+                                                         desc,
+                                                         owner,
+                                                         0,
+                                                         0));
+      rs->setCudaAllocator(allocator);
+      rs->allocateStorage(owner->allocate(8, 0), {0}, nullptr, 8);
+      const size_t first_bin = left ? 1 : 2;
+      const std::array<int64_t, 2> sums{{left ? 8 : 5, left ? 16 : 4}};
+      std::vector<int64_t> raw(bins * stride);
+      for (size_t bin = 0; bin < bins; ++bin) {
+        const bool present = bin == first_bin || bin == 5;
+        if (!keyless) {
+          raw[bin * stride] = present ? static_cast<int64_t>(bin) : EMPTY_KEY_64;
+        }
+        if (present) {
+          raw[bin * stride + stride - 1] = sums[bin == 5];
+        }
+      }
+      if (!keyless) {
+        // Both sources have two logical rows. Neither their values nor their
+        // ranks identify the hidden stored key or its position.
+        auto* values = allocator->alloc(sizeof(sums));
+        allocator->copyToDevice(values, sums.data(), sizeof(sums), "Partial sums");
+        rs->setCachedRowCount(sums.size());
+        rs->addDeviceColumnarBufferFragment(0, 0, values, sums.size());
+        rs->markDeviceColumnarFragmentsCoverLogicalRows();
+        EXPECT_FALSE(rs->canDeferDeviceColumnarCpuMaterialization());
+      }
+      const auto bytes = raw.size() * sizeof(int64_t);
+      auto* physical = allocator->alloc(bytes);
+      allocator->copyToDevice(physical, raw.data(), bytes, "Physical group bins");
+      rs->addDeviceRowwiseBufferFragment(0, physical, bins);
+      ASSERT_TRUE(rs->canDeferDeviceColumnarCpuMaterialization());
+      rs->markDeviceColumnarCpuStorageInvalid();
+      partials.push_back(std::move(rs));
+    }
+    std::vector<ResultSet*> inputs{partials[0].get(), partials[1].get()};
+    ResultSetManager manager;
+    auto* merged = manager.reduce(inputs, Executor::UNITARY_EXECUTOR_ID);
+    ASSERT_TRUE(merged);
+    merged->invalidateCachedRowCount();
+    ASSERT_EQ(merged->entryCount(), bins);
+    const std::array<int64_t, bins> expected{{0, 8, 5, 0, 0, 20, 0}};
+    const auto* raw =
+        reinterpret_cast<const int64_t*>(merged->getStorage()->getUnderlyingBuffer());
+    for (size_t i = 0; i < bins; ++i) {
+      if (!keyless) {
+        EXPECT_EQ(raw[i * stride], expected[i] ? static_cast<int64_t>(i) : EMPTY_KEY_64);
+      }
+      EXPECT_EQ(raw[i * stride + stride - 1], expected[i]);
+    }
+    for (int read = 0; read < 2; ++read) {
+      merged->moveToBegin();
+      for (const int value : {8, 5, 20}) {
+        const auto row = merged->getNextRow(false, false);
+        ASSERT_EQ(row.size(), size_t(1));
+        EXPECT_EQ(v<int64_t>(row.front()), value);
+      }
+      EXPECT_TRUE(merged->getNextRow(false, false).empty());
+    }
+  }
+}
+
 TEST(DeviceColumnarFragments, ExactGroupByCoverageSuppliesRowCountMetadata) {
   if (!QR::get()->gpusPresent()) {
     GTEST_SKIP() << "GPU not available";
