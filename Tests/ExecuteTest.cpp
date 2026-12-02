@@ -13778,6 +13778,7 @@ TEST_F(Select, BitmapJoinsMatchSqliteForNullsDuplicatesAndRanges) {
 
 TEST_F(Select, ShardedNullSafeEqualityKeepsTheNullPair) {
   SKIP_WITH_TEMP_TABLES();
+  const auto shard_count = choose_shard_count();
   const std::array<std::string, 2> tables{"shard_eq_probe", "shard_eq_build"};
   for (const auto& table : tables) {
     run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
@@ -13789,7 +13790,8 @@ TEST_F(Select, ShardedNullSafeEqualityKeepsTheNullPair) {
   };
   for (const auto& table : tables) {
     run_ddl_statement("CREATE TABLE " + table +
-                      " (k INT, SHARD KEY (k)) WITH (shard_count=2);");
+                      " (k INT, SHARD KEY (k)) WITH (shard_count=" +
+                      std::to_string(shard_count) + ");");
     run_multiple_agg("INSERT INTO " + table + " VALUES (1),(2),(3),(4),(NULL);",
                      ExecutorDeviceType::CPU);
   }
