@@ -129,6 +129,14 @@ class DataRecyclerUtil {
   static constexpr DeviceIdentifier CPU_DEVICE_IDENTIFIER = 0;
   static constexpr int MAX_GPU_CACHE_DEVICE_COUNT = 16;
 
+  static constexpr bool supportsGpuOrdinal(int device_id) {
+    return device_id >= 0 && device_id < MAX_GPU_CACHE_DEVICE_COUNT;
+  }
+
+  static size_t tableInvalidationKey(const shared::TableKey& table) {
+    return boost::hash_value(ChunkKey{table.db_id, table.table_id});
+  }
+
   static std::string getDeviceIdentifierString(DeviceIdentifier device_identifier) {
     std::string device_type = device_identifier == CPU_DEVICE_IDENTIFIER ? "CPU" : "GPU-";
     return device_identifier != CPU_DEVICE_IDENTIFIER

@@ -834,7 +834,8 @@ RankedBitmapCacheKey ranked_bitmap_build_cache_key(
                                                              &semantic_table_keys);
   if (!semantic_key.empty()) {
     if (semantic_table_keys.empty() && inner_col->getTableKey().table_id > 0) {
-      semantic_table_keys.insert(inner_col->getTableKey().hash());
+      semantic_table_keys.insert(
+          DataRecyclerUtil::tableInvalidationKey(inner_col->getTableKey()));
     }
     const bool globally_recyclable = !semantic_table_keys.empty();
     return {std::move(semantic_key),
@@ -1506,7 +1507,9 @@ std::shared_ptr<RankedBitmapJoinHashTable> RankedBitmapJoinHashTable::getInstanc
   const bool can_use_global_gpu_cache =
       cache_key_info.globally_recyclable &&
       memory_level == Data_Namespace::MemoryLevel::GPU_LEVEL &&
-      !cache_key_info.key.empty();
+      !cache_key_info.key.empty() &&
+      std::all_of(
+          device_ids.begin(), device_ids.end(), DataRecyclerUtil::supportsGpuOrdinal);
   const auto global_cache_key = can_use_global_gpu_cache
                                     ? hash_ranked_bitmap_cache_key(cache_key_info.key)
                                     : EMPTY_HASHED_PLAN_DAG_KEY;
