@@ -11,6 +11,7 @@
 #include "../Shared/checked_alloc.h"
 
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <unordered_map>
 
@@ -227,8 +228,22 @@ class ColumnarResults {
   std::vector<bool> selected_columns_;
 };
 
-using ColumnCacheMap =
-    std::unordered_map<shared::TableKey,
-                       std::unordered_map<int, std::shared_ptr<const ColumnarResults>>>;
+class ColumnCacheMap {
+ public:
+  using Entries =
+      std::unordered_map<shared::TableKey,
+                         std::unordered_map<int, std::shared_ptr<const ColumnarResults>>>;
+
+  void clear() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    entries_.clear();
+  }
+
+ private:
+  friend class ColumnFetcher;
+  // The same cache can serve multiple fetchers and the static join/window fetch path.
+  std::mutex mutex_;
+  Entries entries_;
+};
 
 #endif  // COLUMNAR_RESULTS_H
