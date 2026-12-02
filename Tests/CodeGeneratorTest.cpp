@@ -14,11 +14,46 @@
 
 #include "Analyzer/Analyzer.h"
 #include "QueryEngine/CodeGenerator.h"
+#include "QueryEngine/Descriptors/QueryCompilationDescriptor.h"
 #include "QueryEngine/Execute.h"
 #include "QueryEngine/IRCodegenUtils.h"
 #include "QueryEngine/LLVMGlobalContext.h"
+#include "QueryEngine/QueryIR.h"
 #include "Shared/DbObjectKeys.h"
 #include "TestHelpers.h"
+
+TEST(CodeGeneratorTest, QuietGpuCompilationRetainsDiagnosticIR) {
+  llvm::LLVMContext context;
+  llvm::Module module("diagnostic", context);
+  const auto make_func = [&](const char* name) {
+    auto* type = llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+    return llvm::Function::Create(type, llvm::Function::ExternalLinkage, name, module);
+  };
+  const auto multifrag = make_func("multifrag");
+  const auto query = make_func("query");
+  const auto row = make_func("row");
+  const auto filter = make_func("filter");
+  const auto expected = serialize_llvm_object(multifrag) + serialize_llvm_object(query) +
+                        serialize_llvm_object(row);
+  for (auto device : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    for (bool requested : {false, true}) {
+      for (auto* optional_filter : {static_cast<llvm::Function*>(nullptr), filter}) {
+        CompilationResult result{};
+        result.llvm_ir =
+            capture_query_ir(device, requested, multifrag, query, row, optional_filter);
+        const auto want =
+            requested || device == ExecutorDeviceType::GPU
+                ? expected + (optional_filter ? serialize_llvm_object(filter) : "")
+                : std::string{};
+        EXPECT_EQ(want, result.llvm_ir);
+        std::ostringstream diagnostic;
+        diagnostic << result;
+        EXPECT_NE(std::string::npos,
+                  diagnostic.str().find("BEGIN LLVM IR\n" + want + "END LLVM IR"));
+      }
+    }
+  }
+}
 
 TEST(CodeGeneratorTest, IntegerConstant) {
   auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID).get();
