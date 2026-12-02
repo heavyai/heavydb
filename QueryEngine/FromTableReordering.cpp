@@ -13,6 +13,8 @@
 #include <queue>
 #include <regex>
 
+extern bool g_enable_result_reduction_pipeline;
+
 namespace {
 
 using cost_t = unsigned;
@@ -35,7 +37,8 @@ static std::unordered_map<SQLTypes, cost_t> GEO_TYPE_COSTS{{kPOINT, 60},
                                                            {kMULTIPOLYGON, 90}};
 
 size_t get_reordering_cardinality(const InputTableInfo& table_info) {
-  if (!table_info.info.fragments.empty() && table_info.info.fragments.front().resultSet) {
+  if (g_enable_result_reduction_pipeline && !table_info.info.fragments.empty() &&
+      table_info.info.fragments.front().resultSet) {
     return table_info.info.getNumTuples();
   }
   return table_info.info.getNumTuplesUpperBound();

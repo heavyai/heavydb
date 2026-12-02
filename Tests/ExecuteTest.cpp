@@ -9920,6 +9920,40 @@ TEST_F(Select, HashQualifierOrderUsesFirstEquivalenceUnlessRanked) {
   }
 }
 
+TEST_F(Select, LargestMiddleInputDoesNotSwapLeftJoinSides) {
+  const auto cpu = ExecutorDeviceType::CPU;
+  run_ddl_statement("CREATE TABLE reorder_a (k INT, x INT);");
+  ScopeGuard drop_a = [] { run_ddl_statement("DROP TABLE reorder_a;"); };
+  run_ddl_statement("CREATE TABLE reorder_b (k INT, j INT);");
+  ScopeGuard drop_b = [] { run_ddl_statement("DROP TABLE reorder_b;"); };
+  run_ddl_statement("CREATE TABLE reorder_c (j INT, y INT);");
+  ScopeGuard drop_c = [] { run_ddl_statement("DROP TABLE reorder_c;"); };
+  run_multiple_agg("INSERT INTO reorder_a VALUES (1,10),(2,20);", cpu);
+  run_multiple_agg("INSERT INTO reorder_b VALUES (1,1),(1,2),(2,NULL),(3,1),(4,2);", cpu);
+  run_multiple_agg("INSERT INTO reorder_c VALUES (1,70),(1,71);", cpu);
+  ScopeGuard restore = [reorder = g_from_table_reordering,
+                        cache = g_use_query_resultset_cache] {
+    g_from_table_reordering = reorder;
+    g_use_query_resultset_cache = cache;
+  };
+  g_use_query_resultset_cache = false;
+  for (bool reorder : {false, true}) {
+    g_from_table_reordering = reorder;
+    auto result = run_multiple_agg(
+        "SELECT a.x, COALESCE(c.y,-1) AS y FROM reorder_a a JOIN reorder_b b ON a.k=b.k "
+        "LEFT JOIN reorder_c c ON b.j=c.j ORDER BY a.x,y;",
+        cpu);
+    std::vector<std::pair<int64_t, int64_t>> actual;
+    for (size_t i = 0; i < result->rowCount(); ++i) {
+      const auto row = result->getNextRow(false, false);
+      actual.emplace_back(v<int64_t>(row.at(0)), v<int64_t>(row.at(1)));
+    }
+    EXPECT_EQ((std::vector<std::pair<int64_t, int64_t>>{
+                  {10, -1}, {10, 70}, {10, 71}, {20, -1}}),
+              actual);
+  }
+}
+
 TEST_F(Select, InnerLoopJoinEvaluatesNullableConditionOnce) {
   run_ddl_statement("CREATE TABLE loop_a (k INT, x INT);");
   ScopeGuard drop_a = [] { run_ddl_statement("DROP TABLE loop_a;"); };
