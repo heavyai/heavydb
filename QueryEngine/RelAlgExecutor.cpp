@@ -23,6 +23,7 @@
 #include "QueryEngine/QueryPlanDagExtractor.h"
 #include "QueryEngine/RangeTableIndexVisitor.h"
 #include "QueryEngine/RelAlgDag.h"
+#include "QueryEngine/RelAlgFilterInputs.h"
 #include "QueryEngine/RelAlgOptimizer.h"
 #include "QueryEngine/RelAlgTranslator.h"
 #include "QueryEngine/RelAlgVisitor.h"
@@ -1256,26 +1257,25 @@ get_used_inputs(const RelTableFunction* table_func) {
   return std::make_pair(used_inputs, used_inputs_owned);
 }
 
+}  // namespace
+
 std::pair<std::unordered_set<const RexInput*>, std::vector<std::shared_ptr<RexInput>>>
-get_used_inputs(const RelFilter* filter) {
+collect_filter_inputs(const RelFilter* filter) {
   std::unordered_set<const RexInput*> used_inputs;
   std::vector<std::shared_ptr<RexInput>> used_inputs_owned;
+  RexUsedInputsVisitor visitor;
   const auto data_sink_node = get_data_sink(filter);
   for (size_t nest_level = 0; nest_level < data_sink_node->inputCount(); ++nest_level) {
     const auto source = data_sink_node->getInput(nest_level);
     const auto scan_source = dynamic_cast<const RelScan*>(source);
     if (scan_source) {
       CHECK(source->getOutputMetainfo().empty());
-      RexUsedInputsVisitor visitor;
       for (size_t i = 0; i < scan_source->size(); ++i) {
         auto synthesized_used_input = new RexInput(scan_source, i);
         used_inputs_owned.emplace_back(synthesized_used_input);
         const auto source_inputs = visitor.visit(synthesized_used_input);
         used_inputs.insert(source_inputs.begin(), source_inputs.end());
       }
-      const auto& physical_inputs = visitor.get_inputs_owned();
-      used_inputs_owned.insert(
-          used_inputs_owned.end(), physical_inputs.begin(), physical_inputs.end());
     } else {
       const auto& partial_in_metadata = source->getOutputMetainfo();
       for (size_t i = 0; i < partial_in_metadata.size(); ++i) {
@@ -1285,8 +1285,14 @@ get_used_inputs(const RelFilter* filter) {
       }
     }
   }
+  // get_inputs_meta consumes the logical inputs of every nest in order.
+  const auto& physical_inputs = visitor.get_inputs_owned();
+  used_inputs_owned.insert(
+      used_inputs_owned.end(), physical_inputs.begin(), physical_inputs.end());
   return std::make_pair(used_inputs, used_inputs_owned);
 }
+
+namespace {
 
 std::pair<std::unordered_set<const RexInput*>, std::vector<std::shared_ptr<RexInput>>>
 get_used_inputs(const RelLogicalUnion* logical_union) {
@@ -1316,7 +1322,7 @@ get_used_inputs(const RelAlgNode* node) {
   } else if (auto table_func = dynamic_cast<const RelTableFunction*>(node)) {
     return get_used_inputs(table_func);
   } else if (auto filter = dynamic_cast<const RelFilter*>(node)) {
-    return get_used_inputs(filter);
+    return collect_filter_inputs(filter);
   } else if (auto logical_union = dynamic_cast<const RelLogicalUnion*>(node)) {
     return get_used_inputs(logical_union);
   } else {
