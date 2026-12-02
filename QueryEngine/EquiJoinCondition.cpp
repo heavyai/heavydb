@@ -11,6 +11,8 @@
 
 #include <optional>
 
+bool g_enable_join_key_normalization{false};
+
 namespace {
 
 struct NormalizedEquiJoinQual {
@@ -62,15 +64,34 @@ std::optional<NormalizedEquiJoinQual> normalize_equi_join_qual(
     return std::nullopt;
   }
 
+  AllRangeTableIndexVisitor visitor;
+  if (!g_enable_join_key_normalization) {
+    // As in the original coalescer, inspect the RHS for grouping but keep
+    // the typed comparison and its operand order, including for singletons.
+    const auto inner =
+        get_join_side_col_var(remove_cast(bin_oper->get_own_right_operand()));
+    const auto outer = visitor.visit(bin_oper->get_left_operand());
+    if (!inner || outer.size() != 1 || outer.count(inner->get_rte_idx())) {
+      return std::nullopt;
+    }
+    return NormalizedEquiJoinQual{
+        qual, outer, inner->getTableKey(), inner->get_rte_idx(), bin_oper->get_optype()};
+  }
+
   auto lhs = remove_safe_join_normalization_cast(bin_oper->get_own_left_operand());
   auto rhs = remove_safe_join_normalization_cast(bin_oper->get_own_right_operand());
+  if ((lhs->get_type_info().is_string() || rhs->get_type_info().is_string()) &&
+      !(lhs->get_type_info().is_dict_encoded_string() &&
+        rhs->get_type_info().is_dict_encoded_string())) {
+    // Keep the SQL string comparison, including its decode, as a residual.
+    return std::nullopt;
+  }
   const auto lhs_col = get_join_side_col_var(lhs);
   const auto rhs_col = get_join_side_col_var(rhs);
   if (!lhs_col && !rhs_col) {
     return std::nullopt;
   }
 
-  AllRangeTableIndexVisitor visitor;
   const auto lhs_rte_set = visitor.visit(lhs.get());
   const auto rhs_rte_set = visitor.visit(rhs.get());
   if (lhs_rte_set.size() != 1 || rhs_rte_set.size() != 1 || lhs_rte_set == rhs_rte_set) {
@@ -102,7 +123,7 @@ std::optional<NormalizedEquiJoinQual> normalize_equi_join_qual(
 }
 
 // Returns true iff crt and prev are both equi-join conditions on the same pair of
-// left-deep inputs after orienting the newer input as the inner side.
+// left-deep inputs in the order chosen by the active policy.
 bool can_combine_with(const NormalizedEquiJoinQual& crt,
                       const NormalizedEquiJoinQual& prev) {
   // We could accept a mix of kEQ and kBW_EQ, but don't bother for now.
@@ -129,7 +150,8 @@ std::list<std::shared_ptr<Analyzer::Expr>> make_composite_equals_impl(
     // Coalesce cols for integers, bool, and dict encoded strings. Forces baseline hash
     // join.
     if (IS_NUMBER(lhs_ti.get_type()) ||
-        (IS_STRING(lhs_ti.get_type()) && lhs_ti.get_compression() == kENCODING_DICT) ||
+        (lhs_ti.is_dict_encoded_string() &&
+         rhs_col->get_type_info().is_dict_encoded_string()) ||
         (lhs_ti.get_type() == kBOOLEAN)) {
       lhs_tuple.push_back(lhs_col);
       rhs_tuple.push_back(rhs_col);
