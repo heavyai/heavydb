@@ -127,6 +127,13 @@ list(APPEND SANITY_TEST_PROGRAMS BufferMgrTest)
 
 ##########
 
+add_executable(UnionDictionaryTest UnionDictionaryTest.cpp)
+target_link_libraries(UnionDictionaryTest ${EXECUTE_TEST_LIBS})
+add_test(UnionDictionaryTest UnionDictionaryTest ${TEST_ARGS})
+list(APPEND SANITY_TEST_PROGRAMS UnionDictionaryTest)
+
+##########
+
 add_executable(BumpAllocatorTest BumpAllocatorTest.cpp)
 target_link_libraries(BumpAllocatorTest ${EXECUTE_TEST_LIBS})
 add_test(BumpAllocatorTest BumpAllocatorTest ${TEST_ARGS})

@@ -2421,11 +2421,9 @@ void write_int_to_buff(int8_t* const ptr, const int8_t compact_sz, const int64_t
   }
 }
 
-// Update any dictionary-encoded targets within storage_ with the corresponding
-// dictionary in the given targets parameter, if their comp_param (dictionary) differs.
-// This may modify both the storage_ values and storage_ targets.
-// Does not iterate through appended_storage_.
-// Iterate over targets starting at index target_idx.
+// Translate differing dictionaries in the primary and appended result storages.
+// A lazy target reads its source ID from the fetched column, but materializes the
+// translated ID in the result slot; the fetched column is not a translation buffer.
 void ResultSet::translateDictEncodedColumns(std::vector<TargetInfo> const& targets,
                                             size_t const start_idx) {
   if (storage_) {
