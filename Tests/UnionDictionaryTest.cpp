@@ -8,11 +8,13 @@
 #include <vector>
 
 #include "QueryRunner/QueryRunner.h"
+#include "Shared/scope.h"
 #include "Tests/TestHelpers.h"
 
 extern bool g_enable_union;
 extern bool g_enable_columnar_output;
 extern bool g_use_query_resultset_cache;
+extern bool g_enable_result_reduction_pipeline;
 
 namespace {
 using QR = QueryRunner::QueryRunner;
@@ -166,6 +168,23 @@ TEST_P(UnionDictionaryTest, SharedDictionaryNeedsNoTranslation) {
   EXPECT_EQ((Rows{{std::nullopt}, {std::nullopt}, {"blue"}, {"blue"}, {"red"}, {"red"}}),
             values(*query("SELECT d FROM ud_left UNION ALL SELECT d FROM ud_left;")));
   EXPECT_EQ(before, raw_ids("ud_left"));
+}
+
+TEST_P(UnionDictionaryTest, ProjectFromAggregateOnlyInput) {
+  ScopeGuard restore = [saved = g_enable_result_reduction_pipeline] {
+    g_enable_result_reduction_pipeline = saved;
+  };
+  for (bool pipeline : {false, true}) {
+    SCOPED_TRACE(pipeline);
+    g_enable_result_reduction_pipeline = pipeline;
+    const auto result = query(
+        "SELECT mx,mn+1 FROM "
+        "(SELECT MAX(k) mx,MIN(k) mn FROM ud_right) a;");
+    EXPECT_EQ((Rows{{"7", "5"}}), values(*result));
+    const auto& fetch = result->getLazyFetchInfo();
+    ASSERT_EQ(2u, fetch.size());
+    EXPECT_EQ(!pipeline, fetch.front().is_lazily_fetched);
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(Output,

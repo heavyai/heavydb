@@ -6029,7 +6029,8 @@ ExecutionResult RelAlgExecutor::executeWorkUnit(
 
   auto co = co_in;
   auto eo = eo_in;
-  if (co.allow_lazy_fetch && work_unit.exe_unit.input_descs.size() == size_t(1) &&
+  if (g_enable_result_reduction_pipeline && co.allow_lazy_fetch &&
+      work_unit.exe_unit.input_descs.size() == size_t(1) &&
       execution_unit_requires_materialized_temporary_result_columns(work_unit.exe_unit,
                                                                     temporary_tables_)) {
     co.allow_lazy_fetch = false;
