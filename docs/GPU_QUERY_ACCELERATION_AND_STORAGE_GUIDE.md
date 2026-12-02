@@ -1734,6 +1734,7 @@ listed in the relevant row below.
 | `--enable-bitmap-hashjoin` | `false` | Allows exact bitmap membership for eligible CPU/GPU semi and anti joins. Independent of ranked bitmap and the result pipeline; ineligible joins use another layout. |
 | `--enable-ranked-bitmap-hashjoin` | `false` | Allows ranked bitmap for eligible GPU inner joins with a usable build-side expression graph. Independent of exact bitmap and the result pipeline; layout-forcing hints and eligibility checks can prevent selection. |
 | `--enable-hash-join-layout-fallback` | `false` | Allows additional layout and loop fallbacks without relaxing explicit size limits or loop permissions. |
+| `--enable-parallel-join-column-fetch` | `false` | By default hash joins fetch their build columns serially. Enable to allow concurrent fetches for physical GPU build columns; temporary inputs and CPU fetches remain serialized. Independent of GPU input prefetch. |
 
 ### Result execution and reduction
 
@@ -1742,6 +1743,7 @@ listed in the relevant row below.
 | `--enable-result-reduction-pipeline` | `false` | Parent switch for eligible retained device ResultSets, asynchronous reduction, and associated GPU/CPU materialization paths. Does not turn on the other options; partitioned reduction and temporary peer reads need additional switches. |
 | `--enable-gpu-result-reduction-pipeline` | `false` | Deprecated alias of the preceding option. Prefer the current name and configure just one spelling. |
 | `--enable-filtered-count-cache` | `false` | Reuse exact preflight counts for direct projections of a single native disk table filtered by integer column-to-literal comparisons. Other filters and sources count fresh when a preflight is needed. Independent of both the result pipeline and `--use-estimator-result-cache`. |
+| `--enable-gpu-oom-retry-policy` | `false` | By default a GPU query that runs out of memory requires CPU retry permission before attempting recovery. Enable to let an eligible multi-fragment query retry on GPU one fragment at a time and return that result. This option does not authorize CPU fallback. |
 | `--enable-partitioned-baseline-gpu-reduction` | `false` | Additional reducer within the enabled result pipeline. Requires compatible rowwise baseline-hash inputs from multiple GPUs and the approximately 256 MiB entry-storage threshold; see the exact eligibility discussion above. False retains other reducers. |
 | `--allow-cpu-retry` | `true` | Allows supported query-level CPU retry paths. False exposes those failures; it does not disable the separate step retry, explicit CPU queries, or CPU work inside successful GPU queries. |
 | `--allow-query-step-cpu-retry` | `true` | Allows supported query-step CPU retries. Independent of query-level retry. Set both false for the defined strict GPU validation profile; keep both true for a separate recovery test. |

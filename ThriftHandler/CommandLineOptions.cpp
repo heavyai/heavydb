@@ -26,10 +26,12 @@ using namespace std::string_literals;
 #include "MapDRelease.h"
 #include "MigrationMgr/MigrationMgr.h"
 #include "QueryEngine/EquiJoinCondition.h"
+#include "QueryEngine/GpuOomRetryPolicy.h"
 #include "QueryEngine/GroupByAndAggregate.h"
 #include "QueryEngine/JoinHashTable/BaselineJoinHashTable.h"
 #include "QueryEngine/JoinHashTable/BitmapJoinHashTable.h"
 #include "QueryEngine/JoinHashTable/BoundingBoxIntersectJoinHashTable.h"
+#include "QueryEngine/JoinHashTable/JoinColumnFetchPolicy.h"
 #include "QueryEngine/JoinHashTable/PerfectJoinHashTable.h"
 #include "QueryEngine/JoinHashTable/RankedBitmapJoinHashTable.h"
 #include "Shared/Compressor.h"
@@ -461,6 +463,18 @@ void CommandLineOptions::fillOptions() {
                          ->default_value(g_enable_hash_join_layout_fallback)
                          ->implicit_value(true),
                      "Allow additional hash join layouts and eligible loop fallbacks.");
+  desc.add_options()("enable-parallel-join-column-fetch",
+                     po::value<bool>(&g_enable_parallel_join_column_fetch)
+                         ->default_value(false)
+                         ->implicit_value(true),
+                     "Allow concurrent fetches of physical GPU hash-join columns.");
+  desc.add_options()(
+      "enable-gpu-oom-retry-policy",
+      po::value<bool>(&g_enable_gpu_oom_retry_policy)
+          ->default_value(false)
+          ->implicit_value(true),
+      "Allow a GPU query to recover from memory pressure by retrying "
+      "one fragment at a time. Does not grant permission to retry on CPU.");
   desc.add_options()("enable-hashjoin-many-to-many",
                      po::value<bool>(&g_enable_hashjoin_many_to_many)
                          ->default_value(g_enable_hashjoin_many_to_many)
