@@ -2721,6 +2721,39 @@ TEST(SharedMemoryPolicy, LayoutAndTargetEligibility) {
   EXPECT_EQ(fixed.getRowWidth(), fixed.getRowSize());
 }
 
+TEST(SharedMemoryPolicy, GroupedKernelCacheKeyIncludesOccupancySlot) {
+  const auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+  const SQLTypeInfo type{kBIGINT, false};
+  const TargetInfo count{true, kCOUNT, type, SQLTypeInfo(kNULLT), true, false};
+  const std::vector<TargetInfo> targets{count, count};
+  const auto serialize_helpers = [&](const int32_t marker_slot) {
+    auto desc = perfect_hash_one_col_desc(targets, 8, 0, 2);
+    desc.setHasKeylessHash(true);
+    desc.setTargetIdxForKey(marker_slot);
+    CgenState cgen(0, false, executor.get());
+    cgen.set_module_shallow_copy(executor->get_rt_module());
+    std::unique_ptr<llvm::Module> module(cgen.module_);
+    module->setTargetTriple("nvptx64-nvidia-cuda");
+    module->setDataLayout(
+        "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-"
+        "f32:32:32-f64:64:64-v16:16:16-v32:32:32-v64:64:64-v128:128:128-n16:32:64");
+    GpuSharedMemCodeBuilder builder(module.get(),
+                                    executor->getContext(),
+                                    desc,
+                                    targets,
+                                    {0, 0},
+                                    executor->getExecutorId());
+    builder.codegen();
+    return std::make_pair(builder.toString(), builder.reductionCalleeCacheKey());
+  };
+  const auto first = serialize_helpers(0);
+  const auto second = serialize_helpers(1);
+  // The wrappers are identical. Only their generated callees encode the marker.
+  EXPECT_EQ(first.first, second.first);
+  EXPECT_NE(first.second, second.second);
+  EXPECT_EQ(first, serialize_helpers(0));
+}
+
 TEST(SharedMemoryPolicy, NonGroupedTemplateRetainsCountWriteback) {
   const auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
   const SQLTypeInfo type{kBIGINT, false};

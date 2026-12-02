@@ -77,6 +77,7 @@ class GpuSharedMemCodeBuilder {
 
   llvm::Function* getReductionFunction() const { return reduction_func_; }
   llvm::Function* getInitFunction() const { return init_func_; }
+  std::string reductionCalleeCacheKey() const;
   std::string toString() const;
 
  protected:

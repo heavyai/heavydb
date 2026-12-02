@@ -451,6 +451,18 @@ void GpuSharedMemCodeBuilder::injectFunctionsInto(llvm::Function* query_func) {
   replace_called_function_with(query_func, "write_back_nop", reduction_func_);
 }
 
+std::string GpuSharedMemCodeBuilder::reductionCalleeCacheKey() const {
+  // Printing the wrapper includes call names, not the generated callee bodies.
+  std::string ir;
+  llvm::raw_string_ostream out(ir);
+  for (const auto* name :
+       {"reduce_one_entry_idx", "reduce_one_entry", "is_empty_entry"}) {
+    out << *getFunction(name);
+  }
+  out.flush();
+  return ir;
+}
+
 std::string GpuSharedMemCodeBuilder::toString() const {
   CHECK(reduction_func_);
   CHECK(init_func_);

@@ -1343,6 +1343,7 @@ class Executor {
       const bool no_inline,
       const CudaMgr_Namespace::CudaMgr* cuda_mgr,
       const bool is_gpu_smem_used,
+      std::string grouped_smem_callee_ir,
       const CompilationOptions&);
   std::string generatePTX(const std::string&) const;
   void initializeNVPTXBackend() const;
