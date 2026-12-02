@@ -3,7 +3,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "QueryEngine/GpuOomRetryPolicy.h"
 #include "QueryEngine/JoinHashTable/HashJoinFallback.h"
+#include "QueryEngine/RelAlgExecutor.h"
 #include "TestHelpers.h"
 
 #include "../DataMgr/FileMgr/FileBuffer.h"
@@ -9800,6 +9802,90 @@ TEST_F(Select, FilteredProjectionSizingPreservesRowsAcrossDispatches) {
           {11, 12, 13, 21, 22, 23, 31, 32, 33, 41, 42, 43, 54},
           true,
           false);
+    }
+  }
+}
+
+TEST_F(Select, KernelPerFragmentSemiAntiBumpProjection) {
+  if (skip_tests(ExecutorDeviceType::GPU)) {
+    GTEST_SKIP() << "requires native GPU";
+  }
+  run_ddl_statement("CREATE TABLE kpf_o (id INT, k INT) WITH (FRAGMENT_SIZE=2);");
+  ScopeGuard outer = [] { run_ddl_statement("DROP TABLE kpf_o;"); };
+  run_ddl_statement("CREATE TABLE kpf_i (k INT);");
+  ScopeGuard inner = [] { run_ddl_statement("DROP TABLE kpf_i;"); };
+  run_multiple_agg("INSERT INTO kpf_o VALUES (1,1),(2,1),(3,2),(4,3),(5,4);",
+                   ExecutorDeviceType::CPU);
+  run_multiple_agg("INSERT INTO kpf_i VALUES (1),(3),(1);", ExecutorDeviceType::CPU);
+  ScopeGuard restore = [retry = g_enable_gpu_oom_retry_policy,
+                        bump = g_enable_bump_allocator,
+                        cpu = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry,
+                        cache = g_use_query_resultset_cache,
+                        pipeline = g_enable_result_reduction_pipeline] {
+    g_enable_gpu_oom_retry_policy = retry;
+    g_enable_bump_allocator = bump;
+    g_allow_cpu_retry = cpu;
+    g_allow_query_step_cpu_retry = step;
+    g_use_query_resultset_cache = cache;
+    g_enable_result_reduction_pipeline = pipeline;
+  };
+  g_enable_bump_allocator = true;
+  g_enable_result_reduction_pipeline = g_use_query_resultset_cache = g_allow_cpu_retry =
+      g_allow_query_step_cpu_retry = false;
+  auto eo = QR::defaultExecutionOptionsForRunSQL();
+  eo.allow_multifrag = false;
+  eo.output_columnar_hint = false;
+  eo.max_gpu_kernel_concurrency = 1;
+  const auto gpu = ExecutorDeviceType::GPU;
+  const auto co = CompilationOptions::defaults(gpu);
+  // EXISTS can lower to INNER/LEFT, so also execute the actual SEMI/ANTI operators.
+  // The projection references only the probe table and is valid for both join types.
+  auto plan = QR::get()->getCalcitePlan(
+      "SELECT o.id FROM kpf_o o JOIN kpf_i i ON o.k=i.k;", false, true, false);
+  const auto plan_row = plan->getNextRow(true, false);
+  ASSERT_EQ(1u, plan_row.size());
+  rapidjson::Document native;
+  native.Parse(boost::get<std::string>(v<NullableString>(plan_row.front())).c_str());
+  ASSERT_FALSE(native.HasParseError());
+  ASSERT_TRUE(native.HasMember("rels") && native["rels"].IsArray());
+  rapidjson::Value* join_type = nullptr;
+  for (auto& rel : native["rels"].GetArray()) {
+    if (rel.HasMember("joinType")) {
+      ASSERT_EQ(nullptr, join_type);
+      join_type = &rel["joinType"];
+    }
+  }
+  ASSERT_NE(nullptr, join_type);
+  ASSERT_STREQ("inner", join_type->GetString());
+  const auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+  for (const bool retry : {false, true}) {
+    g_enable_gpu_oom_retry_policy = retry;
+    for (const bool anti : {false, true}) {
+      const auto sql = std::string("SELECT o.id FROM kpf_o o WHERE ") +
+                       (anti ? "NOT " : "") +
+                       "EXISTS (SELECT 1 FROM kpf_i i WHERE i.k=o.k);";
+      const auto check = [&](const ResultSetPtr& rows) {
+        ASSERT_EQ(gpu, rows->getDeviceType());
+        ASSERT_EQ(QueryDescriptionType::Projection,
+                  rows->getQueryMemDesc().getQueryDescriptionType());
+        std::vector<int64_t> ids;
+        for (size_t i = 0; i < rows->rowCount(); ++i) {
+          const auto row = rows->getNextRow(false, false);
+          ASSERT_EQ(1u, row.size());
+          ids.push_back(v<int64_t>(row.front()));
+        }
+        std::sort(ids.begin(), ids.end());
+        EXPECT_EQ(anti ? (std::vector<int64_t>{3, 5}) : (std::vector<int64_t>{1, 2, 4}),
+                  ids);
+      };
+      check(QR::get()->runSQL(sql, co, eo));
+      join_type->SetString(anti ? "anti" : "semi", native.GetAllocator());
+      rapidjson::StringBuffer buffer;
+      rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+      native.Accept(writer);
+      RelAlgExecutor ra(executor.get(), buffer.GetString(), *QR::get()->getSession());
+      check(ra.executeRelAlgQuery(co, eo, false, false, nullptr).getRows());
     }
   }
 }

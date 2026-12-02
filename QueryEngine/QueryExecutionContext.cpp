@@ -1106,10 +1106,8 @@ QueryExecutionContext::prepareKernelParams(
   // Allocate one block for all kernel params and set pointers based on param_sizes.
   VLOG(1) << "Prepare GPU kernel parameters: " << nbytes << " bytes";
   constexpr size_t kernel_param_alignment = alignof(int64_t);
-  auto* const params_allocation =
-      device_allocator_->alloc(nbytes + kernel_param_alignment - 1);
-  params[int(KP::ERROR_CODE)] = reinterpret_cast<int8_t*>(
-      align_to<kernel_param_alignment>(reinterpret_cast<uintptr_t>(params_allocation)));
+  // CudaAllocator suballocates at GPU page boundaries, aligned by DataMgr.
+  params[int(KP::ERROR_CODE)] = device_allocator_->alloc(nbytes);
   CHECK_EQ(
       0u,
       reinterpret_cast<uintptr_t>(params[int(KP::ERROR_CODE)]) % kernel_param_alignment);

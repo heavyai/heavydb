@@ -181,6 +181,9 @@ class WatchdogException : public std::runtime_error {
 enum FragmentSkipStatus { SKIPPABLE, NOT_SKIPPABLE, INVALID };
 
 class Executor;
+namespace kernel_launch {
+struct Policy;
+}
 
 inline llvm::Value* get_arg_by_name(llvm::Function* func, const std::string& name) {
   for (auto& arg : func->args()) {
@@ -1030,7 +1033,8 @@ class Executor {
 
   void launchKernelsLocked(SharedKernelContext& shared_context,
                            std::vector<std::unique_ptr<ExecutionKernel>>&& kernels,
-                           const ExecutorDeviceType device_type);
+                           const ExecutorDeviceType device_type,
+                           const size_t batch_limit);
 
   /**
    * @brief Launches a vector of kernels for a given query step,
@@ -1062,7 +1066,7 @@ class Executor {
       const ExecutorDeviceType device_type,
       const std::vector<InputDescriptor>& input_descs,
       const QueryMemoryDescriptor& query_mem_desc,
-      const ExecutionOptions& eo,
+      const kernel_launch::Policy& policy,
       const size_t available_cpus);
 
   std::vector<size_t> getTableFragmentIndices(

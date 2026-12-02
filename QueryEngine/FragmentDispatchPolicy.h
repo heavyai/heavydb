@@ -6,14 +6,21 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <vector>
 
 class Executor;
+enum class ExecutorDeviceType;
 struct InputTableInfo;
 struct RelAlgExecutionUnit;
 
 namespace fragment_dispatch {
+
+int64_t kernel_per_fragment_projection_input_rows(
+    const RelAlgExecutionUnit& unit,
+    ExecutorDeviceType device,
+    const std::vector<std::vector<int64_t>>& fragment_rows);
 
 bool should_prefer_kernel_per_fragment_groupby(
     const RelAlgExecutionUnit& ra_exe_unit,
