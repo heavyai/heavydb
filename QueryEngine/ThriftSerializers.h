@@ -208,6 +208,10 @@ inline TRowDescriptor target_meta_infos_to_thrift(
 }
 
 inline TTargetInfo target_info_to_thrift(const TargetInfo& target_info) {
+  if (target_info.wide_decimal_layout != WideDecimalLayout::None) {
+    throw std::runtime_error(
+        "A wide DECIMAL result buffer cannot be sent as a legacy partial");
+  }
   TTargetInfo thrift_target_info;
   thrift_target_info.is_agg = target_info.is_agg;
   thrift_target_info.kind = agg_kind_to_thrift(target_info.agg_kind);

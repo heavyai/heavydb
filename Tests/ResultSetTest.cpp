@@ -13,6 +13,7 @@
 
 #include "DataMgr/Allocators/CudaAllocator.h"
 #include "DataMgr/BufferMgr/BufferMgr.h"
+#include "QueryEngine/ArrowDecimalTarget.h"
 #include "QueryEngine/ArrowResultSet.h"
 #include "QueryEngine/ColumnarResults.h"
 #ifdef HAVE_CUDA
@@ -33,6 +34,7 @@
 #include "QueryEngine/QueryPlanDagExtractor.h"
 #include "QueryEngine/QueryTemplateGenerator.h"
 #include "QueryEngine/ResultSet.h"
+#include "QueryEngine/ResultSetReductionHelpers.h"
 #include "QueryEngine/ResultSetReductionJIT.h"
 #include "QueryEngine/RuntimeFunctions.h"
 #include "QueryEngine/ThriftSerializers.h"
@@ -4375,6 +4377,35 @@ TEST(Iterate, PerfectHashOneColColumnar8) {
   test_iterate(target_infos, query_mem_desc);
 }
 
+TEST(WideDecimalPolicy, ScalarReducersRequireScalarLayout) {
+  const SQLTypeInfo decimal(kDECIMAL, 16, 2, false);
+  TargetInfo narrow{true, kSUM, decimal, decimal, true, false, false};
+  auto sum = narrow;
+  sum.wide_decimal_layout = WideDecimalLayout::Sum256;
+  TargetInfo value{false,
+                   kMIN,
+                   decimal,
+                   SQLTypeInfo(kNULLT),
+                   false,
+                   false,
+                   false,
+                   WideDecimalLayout::Value128};
+  const ResultSetEntryComparison comparison{0, kGT, {SQLTypeInfo(kINT), false, 2}};
+  EXPECT_TRUE(result_set_reduction::prepare_comparison(comparison, narrow));
+  EXPECT_TRUE(result_set_reduction::baseline_gpu_reduction_op(narrow));
+  for (const auto& composite : {sum, value}) {
+    EXPECT_FALSE(result_set_reduction::baseline_gpu_reduction_op(composite));
+    EXPECT_FALSE(result_set_reduction::prepare_comparison(comparison, composite));
+    for (const bool allow_sum : {false, true}) {
+      EXPECT_FALSE(gpu_shared_memory::supports_grouped_target(composite, allow_sum));
+      EXPECT_FALSE(gpu_shared_memory::supports_non_grouped_target(composite, allow_sum));
+      EXPECT_EQ(allow_sum, gpu_shared_memory::supports_grouped_target(narrow, allow_sum));
+      EXPECT_EQ(allow_sum,
+                gpu_shared_memory::supports_non_grouped_target(narrow, allow_sum));
+    }
+  }
+}
+
 TEST(SharedMemoryPolicy, LayoutAndTargetEligibility) {
   constexpr int64_t empty = EMPTY_KEY_64;
   EXPECT_FALSE(gpu_shared_memory::can_claim_first_key(empty, 0, false));
@@ -4754,6 +4785,213 @@ TEST(Iterate, BaselineHashColumnar) {
   auto query_mem_desc = baseline_hash_two_col_desc(target_infos, 8);
   query_mem_desc.setOutputColumnar(true);
   test_iterate(target_infos, query_mem_desc);
+}
+
+TEST(Reduce, NonGroupedSumLowWordIsNotAnEmptyKey) {
+  const auto id = Executor::UNITARY_EXECUTOR_ID;
+  auto owner = std::make_shared<RowSetMemoryOwner>(65536, id);
+  TargetInfo sum{true,
+                 kSUM,
+                 SQLTypeInfo(kDECIMAL, 38, 0, false),
+                 SQLTypeInfo(kDECIMAL, 38, 0, false),
+                 true,
+                 false};
+  sum.wide_decimal_layout = WideDecimalLayout::Sum256;
+  sum.wide_decimal_source_scale = 0;
+  const std::vector<TargetInfo> targets{
+      sum, {true, kCOUNT, SQLTypeInfo(kBIGINT, false), SQLTypeInfo(kNULLT), true, false}};
+  for (const bool columnar : {false, true}) {
+    SCOPED_TRACE(columnar);
+    QueryMemoryDescriptor desc(
+        QueryDescriptionType::NonGroupedAggregate, 0, 0, false, {});
+    desc.addColSlotInfo(std::vector<std::tuple<int8_t, int8_t>>(5, {8, 8}));
+    desc.addColSlotInfo({{8, 8}});
+    desc.setEntryCount(1);
+    desc.setOutputColumnar(columnar);
+    auto make = [&](const std::vector<int64_t>& entry) {
+      auto rs = std::make_unique<ResultSet>(
+          targets, ExecutorDeviceType::CPU, desc, owner, 0, 0);
+      rs->allocateStorage();
+      rs->fillOneEntry(entry);
+      return rs;
+    };
+    auto a = make({1, 0, 0, 0, 1, 2});
+    auto b = make({EMPTY_KEY_64, 0, 0, 0, 1, 3});
+    ResultSetReductionJIT jit(desc, targets, a->getTargetInitVals(), id);
+    a->getStorage()->reduce(*b->getStorage(), {}, jit.codegen(), id);
+    auto* result =
+        reinterpret_cast<const uint64_t*>(a->getStorage()->getUnderlyingBuffer());
+    EXPECT_EQ(uint64_t{1} << 63, result[0]);
+    EXPECT_EQ(0u, result[1] | result[2] | result[3]);
+    EXPECT_EQ(1u, result[4]);
+    EXPECT_EQ(5u, result[5]);
+  }
+}
+
+TEST(Reduce, NonGroupedWideMinCountMaxAcrossDispatches) {
+  const auto id = Executor::UNITARY_EXECUTOR_ID;
+  auto owner = std::make_shared<RowSetMemoryOwner>(65536, id);
+  const auto ti = SQLTypeInfo(kDECIMAL, 38, 6, false);
+  TargetInfo min{true, kMIN, ti, ti, true, false};
+  min.wide_decimal_layout = WideDecimalLayout::Min256;
+  min.wide_decimal_source_scale = 6;
+  auto max = min;
+  max.agg_kind = kMAX;
+  max.wide_decimal_layout = WideDecimalLayout::Max256;
+  const std::vector<TargetInfo> targets{
+      min,
+      {true, kCOUNT, SQLTypeInfo(kBIGINT, false), SQLTypeInfo(kNULLT), true, false},
+      max};
+  constexpr std::array<int64_t, 5> positive{{42, 19, int64_t{1} << 32, 0, 1}};
+  constexpr std::array<int64_t, 5> negative{{97, 23, -(int64_t{1} << 32), -1, 1}};
+  for (const bool columnar : {false, true}) {
+    SCOPED_TRACE(columnar);
+    QueryMemoryDescriptor desc(
+        QueryDescriptionType::NonGroupedAggregate, 0, 0, false, {});
+    const std::vector<std::tuple<int8_t, int8_t>> slots(5, {8, 8});
+    desc.addColSlotInfo(slots);
+    desc.addColSlotInfo({{8, 8}});
+    desc.addColSlotInfo(slots);
+    desc.setEntryCount(1);
+    desc.setOutputColumnar(columnar);
+    auto partial = [&](const std::array<int64_t, 5>& value, int64_t count) {
+      auto r = std::make_unique<ResultSet>(
+          targets, ExecutorDeviceType::CPU, desc, owner, 0, 0);
+      r->allocateStorage();
+      std::vector<int64_t> entry(value.begin(), value.end());
+      entry.push_back(count);
+      entry.insert(entry.end(), value.begin(), value.end());
+      r->fillOneEntry(entry);
+      return r;
+    };
+    auto dst = partial({}, 1);
+    auto a = partial(positive, 2);
+    auto b = partial(negative, 3);
+    auto c = partial({}, 4);
+    ResultSetReductionJIT jit(desc, targets, dst->getTargetInitVals(), id);
+    const auto code = jit.codegen();
+    for (const auto* src : {a.get(), b.get(), c.get()}) {
+      dst->getStorage()->reduce(*src->getStorage(), {}, code, id);
+    }
+    const auto* result =
+        reinterpret_cast<const int64_t*>(dst->getStorage()->getUnderlyingBuffer());
+    for (size_t i = 0; i < 5; ++i) {
+      EXPECT_EQ(negative[i], result[i]);
+      EXPECT_EQ(positive[i], result[6 + i]);
+    }
+    EXPECT_EQ(10, result[5]);
+  }
+}
+
+static void check_wide_group_partials(const SQLAgg kind,
+                                      const WideDecimalLayout layout,
+                                      const std::array<int64_t, 4>& expected) {
+  const auto id = Executor::UNITARY_EXECUTOR_ID;
+  auto owner = std::make_shared<RowSetMemoryOwner>(65536, id);
+  TargetInfo wide{true,
+                  kind,
+                  SQLTypeInfo(kDECIMAL, 38, 6, false),
+                  SQLTypeInfo(kDECIMAL, 38, 6, false),
+                  true,
+                  false};
+  wide.wide_decimal_layout = layout;
+  wide.wide_decimal_source_scale = 6;
+  const std::vector<TargetInfo> targets{
+      wide,
+      {true, kCOUNT, SQLTypeInfo(kBIGINT, false), SQLTypeInfo(kNULLT), true, false}};
+  for (bool baseline : {false, true}) {
+    for (bool columnar : {false, true}) {
+      for (size_t capacity : {8u, 32u}) {
+        SCOPED_TRACE(::testing::Message()
+                     << baseline << "/" << columnar << "/" << capacity);
+        const size_t keys = baseline ? 2 : 1;
+        QueryMemoryDescriptor desc(baseline ? QueryDescriptionType::GroupByBaselineHash
+                                            : QueryDescriptionType::GroupByPerfectHash,
+                                   0,
+                                   capacity - 1,
+                                   false,
+                                   std::vector<int8_t>(keys, 8));
+        desc.addColSlotInfo(std::vector<std::tuple<int8_t, int8_t>>(5, {8, 8}));
+        desc.addColSlotInfo({{8, 8}});
+        desc.setOutputColumnar(columnar);
+        desc.setHasKeylessHash(false);
+        desc.setEntryCount(capacity);
+        auto make = [&](size_t n) {
+          auto d = desc;
+          d.setEntryCount(n);
+          auto r = std::make_unique<ResultSet>(
+              targets, ExecutorDeviceType::CPU, d, owner, 0, 0);
+          r->allocateStorage();
+          r->initializeStorage();
+          return r;
+        };
+        auto a = make(capacity);
+        auto b = make(baseline ? capacity / 2 : capacity);
+        const auto write = [&](ResultSet& r,
+                               int64_t key,
+                               const std::array<int64_t, 6>& state) {
+          auto* buf = reinterpret_cast<int64_t*>(r.getStorage()->getUnderlyingBuffer());
+          const size_t n = r.entryCount();
+          int64_t group_keys[] = {key, -key};
+          int64_t* dst;
+          if (baseline) {
+            dst = columnar
+                      ? get_group_value_columnar(buf, n, group_keys, keys)
+                      : get_group_value(buf, n, group_keys, keys, 8, keys + state.size());
+          } else {
+            if (columnar) {
+              buf[key] = key;
+              dst = buf + n + key;
+            } else {
+              dst = buf + key * (keys + state.size());
+              *dst++ = key;
+            }
+          }
+          ASSERT_NE(nullptr, dst);
+          for (size_t j = 0; j < state.size(); ++j) {
+            dst[j * (columnar ? n : 1)] = state[j];
+          }
+        };
+        // The contributing values are +2^160 and 1-2^160. Also insert an
+        // all-NULL group and preserve its neighboring COUNT.
+        write(*a, 1, {0, 0, int64_t{1} << 32, 0, 1, 3});
+        write(*b, 1, {1, 0, -(int64_t{1} << 32), -1, 1, 5});
+        write(*b, 2, {0, 0, 0, 0, 0, 7});
+        ResultSetReductionJIT jit(desc, targets, a->getTargetInitVals(), id);
+        auto code = jit.codegen();
+        a->getStorage()->reduce(*b->getStorage(), {}, code, id);
+        const auto* data =
+            reinterpret_cast<const int64_t*>(a->getStorage()->getUnderlyingBuffer());
+        size_t occupied = 0;
+        for (size_t i = 0; i < capacity; ++i) {
+          const auto key = data[columnar ? i : i * (keys + 6)];
+          if (key == EMPTY_KEY_64) {
+            continue;
+          }
+          ++occupied;
+          ASSERT_TRUE(key == 1 || key == 2);
+          const auto* p = data + (columnar ? keys * capacity + i : i * (keys + 6) + keys);
+          const auto stride = columnar ? capacity : 1;
+          for (size_t j = 0; j < 4; ++j) {
+            EXPECT_EQ(key == 1 ? expected[j] : 0, p[j * stride]);
+          }
+          EXPECT_EQ(key == 1, p[4 * stride]);
+          EXPECT_EQ(key == 1 ? 8 : 7, p[5 * stride]);
+        }
+        EXPECT_EQ(2u, occupied);
+      }
+    }
+  }
+}
+
+TEST(Reduce, WideDecimalPartialsPreserveNeighborAndNullGroups) {
+  check_wide_group_partials(kSUM, WideDecimalLayout::Sum256, {1, 0, 0, 0});
+}
+
+TEST(Reduce, WideDecimalExtremaPreserveNeighborAndNullGroups) {
+  check_wide_group_partials(
+      kMIN, WideDecimalLayout::Min256, {1, 0, -(int64_t{1} << 32), -1});
+  check_wide_group_partials(kMAX, WideDecimalLayout::Max256, {0, 0, int64_t{1} << 32, 0});
 }
 
 TEST(Reduce, PerfectHashOneCol) {
@@ -6544,6 +6782,379 @@ TEST(PhysicalSortSlots, GpuSql) {
     GTEST_SKIP() << "Requires a GPU";
   }
   check_physical_sort_sql(ExecutorDeviceType::GPU);
+}
+
+TEST(WideDecimalResult, ScalarColumnBuffersUseTheFollowingPhysicalSlot) {
+  const auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+  auto owner = std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(),
+                                                   Executor::UNITARY_EXECUTOR_ID);
+  const SQLTypeInfo raw(kDECIMAL, 38, 2, false), integer(kBIGINT, true);
+  const TargetInfo count{true, kCOUNT, integer, SQLTypeInfo(kNULLT), false, false};
+  ScopeGuard restore = [before = g_enable_direct_columnarization] {
+    g_enable_direct_columnarization = before;
+  };
+  g_enable_direct_columnarization = true;
+  for (const auto layout : {WideDecimalLayout::Min256,
+                            WideDecimalLayout::Max256,
+                            WideDecimalLayout::Sum256}) {
+    const auto op = layout == WideDecimalLayout::Min256   ? kMIN
+                    : layout == WideDecimalLayout::Max256 ? kMAX
+                                                          : kSUM;
+    TargetInfo extreme{true, op, raw, raw, true, false, false, layout};
+    QueryMemoryDescriptor desc(
+        QueryDescriptionType::GroupByPerfectHash, 0, 1, false, {8});
+    desc.addColSlotInfo({{8, 8}, {8, 8}, {8, 8}, {8, 8}, {8, 8}});
+    desc.addColSlotInfo({{8, 8}});
+    desc.setEntryCount(2);
+    ResultSet rows({extreme, count}, ExecutorDeviceType::CPU, desc, owner, 0, 0);
+    auto* buffer = rows.allocateStorage()->getUnderlyingBuffer();
+    for (int64_t i = 0; i < 2; ++i) {
+      auto* row = buffer + i * desc.getRowSize();
+      write_int(row, i, 8);
+      const std::array<int64_t, 6> words{i, 1, 0, 0, 1, 17 + 12 * i};
+      for (size_t slot = 0; slot < words.size(); ++slot) {
+        write_int(row + desc.getColOffInBytes(slot), words[slot], 8);
+      }
+    }
+    EXPECT_EQ((std::vector<bool>{false, true}),
+              std::get<0>(rows.getSingleSlotTargetBitmap()));
+    EXPECT_EQ((std::vector<size_t>{0, 5}), rows.getSlotIndicesForTargetIndices());
+    const auto project = [&] {
+      return rows.projectWideDecimal({{0, std::nullopt}, {1, std::nullopt}},
+                                     {{"extreme", raw}, {"n", integer}},
+                                     executor.get(),
+                                     true);
+    };
+    auto result = project();
+    ASSERT_EQ(WideDecimalLayout::Value128,
+              result->getTargetInfos().at(0).wide_decimal_layout);
+    EXPECT_FALSE(result->isZeroCopyColumnarConversionPossible(0));
+    ASSERT_TRUE(result->isZeroCopyColumnarConversionPossible(1));
+    EXPECT_EQ((std::vector<size_t>{0, 3}), result->getSlotIndicesForTargetIndices());
+    const auto* ordinary = result->getColumnarBuffer(1);
+    std::array<int64_t, 2> values;
+    std::memcpy(values.data(), ordinary, sizeof(values));
+    EXPECT_EQ((std::array<int64_t, 2>{17, 29}), values);
+    ColumnarResults selected(owner,
+                             *result,
+                             2,
+                             {raw, integer},
+                             Executor::UNITARY_EXECUTOR_ID,
+                             0,
+                             false,
+                             ColumnarResults::RowOrderMode::Unordered,
+                             1);
+    EXPECT_EQ(ordinary, selected.getColumnBuffers().at(1));
+    EXPECT_THROW(ColumnarResults(
+                     owner, *result, 2, {raw, integer}, Executor::UNITARY_EXECUTOR_ID, 0),
+                 std::invalid_argument);
+    auto tail = project();
+    result->append(*tail);
+    EXPECT_FALSE(result->isZeroCopyColumnarConversionPossible(1));
+    std::array<int64_t, 4> copied;
+    result->copyColumnIntoBuffer(
+        1, reinterpret_cast<int8_t*>(copied.data()), sizeof(copied));
+    EXPECT_EQ((std::array<int64_t, 4>{17, 29, 17, 29}), copied);
+  }
+}
+
+TEST(WideDecimalResult, ProjectCompletedSparseBinsInBothLayouts) {
+  const auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+  auto owner = std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(),
+                                                   Executor::UNITARY_EXECUTOR_ID);
+  const SQLTypeInfo raw(kDECIMAL, 38, 30, false), cents(kDECIMAL, 18, 2, false),
+      tenths(kDECIMAL, 30, 1, false), integer(kINT, true);
+  TargetInfo sum{true, kSUM, raw, raw, true, false};
+  sum.wide_decimal_layout = WideDecimalLayout::Sum256;
+  sum.wide_decimal_source_scale = 30;
+  const TargetInfo count{true, kCOUNT, integer, SQLTypeInfo(kNULLT), false, false};
+  const wide_decimal_project::Plan plan{{0, cents}, {1, std::nullopt}, {0, tenths}};
+  const std::vector<TargetMetaInfo> meta{
+      {"cents", cents}, {"n", integer}, {"tenths", tenths}};
+  // 10^42 as four little-endian limbs, followed by seen and an ordinary count.
+  const uint64_t data[][6] = {
+      {11806718586779598848ULL, 13574535716559052564ULL, 2938, 0, 1, 7},
+      {0, 0, 0, 0, 0, 0},
+      {0, 0, 0, 0, 0, 11}};
+  for (const bool input_columnar : {false, true}) {
+    QueryMemoryDescriptor desc(
+        QueryDescriptionType::GroupByPerfectHash, 0, 2, false, {8});
+    desc.addColSlotInfo({{8, 8}, {8, 8}, {8, 8}, {8, 8}, {8, 8}});
+    desc.addColSlotInfo({{4, 8}});
+    desc.setEntryCount(3);
+    desc.setOutputColumnar(input_columnar);
+    ResultSet rows({sum, count}, ExecutorDeviceType::CPU, desc, owner, 0, 0);
+    auto* buffer = rows.allocateStorage()->getUnderlyingBuffer();
+    for (size_t i = 0; i < 3; ++i) {
+      auto* base = input_columnar ? buffer : buffer + i * desc.getRowSize();
+      write_int(base + (input_columnar ? i * 8 : 0),
+                i == 1 ? EMPTY_KEY_64 : static_cast<int64_t>(i),
+                8);
+      for (size_t j = 0; j < 6; ++j) {
+        std::memcpy(base + desc.getColOffInBytes(j) + (input_columnar ? i * 8 : 0),
+                    &data[i][j],
+                    8);
+      }
+    }
+    for (const bool output_columnar : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << input_columnar << " -> " << output_columnar);
+      const auto r = rows.projectWideDecimal(plan, meta, executor.get(), output_columnar);
+      EXPECT_EQ(output_columnar, r->didOutputColumnar());
+      ASSERT_EQ(size_t(2), r->rowCount());
+      for (int i = 0; i < 2; ++i) {
+        const auto row = r->getNextRow(false, false);
+        ASSERT_EQ(size_t(3), row.size());
+        EXPECT_EQ(i ? inline_int_null_val(cents) : INT64_C(100000000000000),
+                  v<int64_t>(row[0]));
+        EXPECT_EQ(i ? 11 : 7, v<int64_t>(row[1]));
+        const auto& t = boost::get<result_set::FinalizedDecimalTarget>(row[2]);
+        EXPECT_EQ(1, t.scale);
+        ASSERT_EQ(i == 0, t.coefficient.has_value());
+        if (!i) {
+          EXPECT_EQ(UINT64_C(10000000000000), t.coefficient->words[0]);
+          EXPECT_EQ(UINT64_C(0), t.coefficient->words[1]);
+        }
+      }
+      EXPECT_TRUE(r->getNextRow(false, false).empty());
+    }
+  }
+}
+
+TEST(WideDecimalResult, ExactAndLegacyIteration) {
+  const SQLTypeInfo integer(kDECIMAL, 38, 0, false);
+  const SQLTypeInfo fraction(kDECIMAL, 38, 38, false);
+  const SQLTypeInfo narrow(kDECIMAL, 18, 5, true);
+  TargetInfo product{false, kMIN, integer, SQLTypeInfo(kNULLT), false, false};
+  product.wide_decimal_layout = WideDecimalLayout::Value128;
+  TargetInfo sum{true, kSUM, fraction, fraction, true, false};
+  sum.wide_decimal_layout = WideDecimalLayout::Sum256;
+  sum.wide_decimal_source_scale = 39;
+  const TargetInfo legacy{false, kMIN, narrow, SQLTypeInfo(kNULLT), false, false};
+  auto owner = std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(),
+                                                   Executor::UNITARY_EXECUTOR_ID);
+  wide_decimal::Int256 cancelled{{0, 0, 1, 0}};
+  ASSERT_TRUE(wide_decimal::add(cancelled, {{10, 0, UINT64_MAX, UINT64_MAX}}));
+  for (bool columnar : {false, true}) {
+    SCOPED_TRACE(columnar);
+    QueryMemoryDescriptor desc(QueryDescriptionType::Projection, 0, 0, false, {8});
+    desc.addColSlotInfo({{8, 8}, {8, 8}, {8, 8}});
+    desc.addColSlotInfo({{8, 8}, {8, 8}, {8, 8}, {8, 8}, {8, 8}});
+    desc.addColSlotInfo({{8, 8}});
+    desc.setOutputColumnar(columnar);
+    desc.setEntryCount(4);
+    const auto result =
+        std::make_shared<ResultSet>(std::vector<TargetInfo>{product, sum, legacy},
+                                    ExecutorDeviceType::CPU,
+                                    desc,
+                                    owner,
+                                    0,
+                                    0);
+    auto& rows = *result;
+    auto* buffer =
+        rows.allocateStorage(std::vector<int64_t>(9, 0))->getUnderlyingBuffer();
+    const uint64_t data[][9] = {{0, 1, 1, 0, 0, 1, 0, 1, 125000},
+                                {1,
+                                 1,
+                                 1,
+                                 cancelled.words[0],
+                                 cancelled.words[1],
+                                 cancelled.words[2],
+                                 cancelled.words[3],
+                                 1,
+                                 125000},
+                                {UINT64_MAX,
+                                 UINT64_MAX - 1,
+                                 1,
+                                 UINT64_MAX - 14,
+                                 UINT64_MAX,
+                                 UINT64_MAX,
+                                 UINT64_MAX,
+                                 1,
+                                 125000},
+                                {123, 0, 0, 456, 0, 0, 0, 0, 125000}};
+    for (size_t i = 0; i < 4; ++i) {
+      auto* key = buffer + i * (columnar ? 8 : desc.getRowSize());
+      write_int(key, i, 8);
+      for (size_t j = 0; j < 9; ++j) {
+        auto* slot = (columnar ? buffer + i * 8 : key) + desc.getColOffInBytes(j);
+        std::memcpy(slot, &data[i][j], sizeof(uint64_t));
+      }
+    }
+    // Independent expected limbs of round(2^128 / 10), 1, and -2.
+    const uint64_t lows[] = {11068046444225730970ULL, 1, UINT64_MAX - 1};
+    const uint64_t highs[] = {1844674407370955161ULL, 0, UINT64_MAX};
+    for (size_t i = 0; i < 4; ++i) {
+      const auto row = rows.getNextRow(false, false);
+      ASSERT_EQ(3u, row.size());
+      const auto& p = boost::get<result_set::FinalizedDecimalTarget>(row[0]);
+      const auto& s = boost::get<result_set::FinalizedDecimalTarget>(row[1]);
+      EXPECT_EQ(0, p.scale);
+      EXPECT_EQ(38, s.scale);
+      ASSERT_EQ(i != 3, p.coefficient.has_value());
+      ASSERT_EQ(i != 3, s.coefficient.has_value());
+      if (i != 3) {
+        EXPECT_EQ(data[i][0], p.coefficient->words[0]);
+        EXPECT_EQ(data[i][1], p.coefficient->words[1]);
+        EXPECT_EQ(lows[i], s.coefficient->words[0]);
+        EXPECT_EQ(highs[i], s.coefficient->words[1]);
+      }
+      EXPECT_EQ(int64_t{125000}, v<int64_t>(row[2]));
+    }
+    EXPECT_TRUE(rows.getNextRow(false, false).empty());
+    rows.moveToBegin();
+    const double p_values[] = {0x1p64, 0x1p64, -0x1p64, NULL_DOUBLE};
+    const double s_values[] = {
+        0.34028236692093846346337460743176821146, 1e-38, -2e-38, NULL_DOUBLE};
+    for (size_t i = 0; i < 4; ++i) {
+      const auto row = rows.getNextRow(false, true);
+      ASSERT_EQ(3u, row.size());
+      EXPECT_EQ(p_values[i], v<double>(row[0]));
+      EXPECT_EQ(s_values[i], v<double>(row[1]));
+      EXPECT_EQ(1.25, v<double>(row[2]));
+    }
+    EXPECT_TRUE(rows.getNextRow(false, true).empty());
+    ArrowResultSetConverter converter(result,
+                                      nullptr,
+                                      ExecutorDeviceType::CPU,
+                                      0,
+                                      {"product", "total", "legacy"},
+                                      -1,
+                                      ArrowTransport::WIRE);
+    const auto batch = converter.convertToArrow();
+    ASSERT_TRUE(batch->ValidateFull().ok());
+    ASSERT_EQ(3, batch->num_columns());
+    ASSERT_EQ(4, batch->num_rows());
+    for (int col = 0; col < 3; ++col) {
+      const auto array =
+          std::dynamic_pointer_cast<arrow::Decimal128Array>(batch->column(col));
+      ASSERT_TRUE(array);
+      EXPECT_EQ(col == 2 ? 0 : 1, array->null_count());
+      for (size_t i = 0; i < 4; ++i) {
+        const auto value = result_set::readArrowDecimal(*array, i);
+        EXPECT_EQ(col == 0 ? 0 : (col == 1 ? 38 : 5), value.scale);
+        ASSERT_EQ(col == 2 || i != 3, value.coefficient.has_value());
+        if (value.coefficient) {
+          EXPECT_EQ(col == 2 ? 125000 : (col == 0 ? data[i][0] : lows[i]),
+                    value.coefficient->words[0]);
+          EXPECT_EQ(col == 2 ? 0 : (col == 0 ? data[i][1] : highs[i]),
+                    value.coefficient->words[1]);
+        }
+      }
+    }
+    ArrowResultSet loopback(result);
+    const auto exact = loopback.getNextRow(false, false);
+    ASSERT_EQ(3u, exact.size());
+    const auto& coefficient =
+        boost::get<result_set::FinalizedDecimalTarget>(exact[0]).coefficient;
+    ASSERT_TRUE(coefficient);
+    EXPECT_EQ(0u, coefficient->words[0]);
+    EXPECT_EQ(1u, coefficient->words[1]);
+    EXPECT_EQ(int64_t{125000}, v<int64_t>(exact[2]));
+    const auto second = loopback.getNextRow(false, true);
+    ASSERT_EQ(3u, second.size());
+    EXPECT_EQ(0x1p64, v<double>(second[0]));
+    EXPECT_EQ(1e-38, v<double>(second[1]));
+    EXPECT_EQ(1.25, v<double>(second[2]));
+    const auto nulls = *loopback.rowIterator(3, false, false);
+    ASSERT_EQ(3u, nulls.size());
+    EXPECT_FALSE(boost::get<result_set::FinalizedDecimalTarget>(nulls[0]).coefficient);
+    EXPECT_EQ(NULL_DOUBLE, v<double>(loopback.getRowAt(3, true)[1]));
+  }
+}
+
+TEST(WideDecimalResult, SortFinalizedCoefficientsAndFollowingKey) {
+  const auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+  auto owner = std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(),
+                                                   Executor::UNITARY_EXECUTOR_ID);
+  ScopeGuard restore = [saved = g_enable_result_reduction_pipeline] {
+    g_enable_result_reduction_pipeline = saved;
+  };
+  const SQLTypeInfo decimal(kDECIMAL, 38, 0, false);
+  const TargetInfo id{
+      false, kMIN, SQLTypeInfo(kBIGINT), SQLTypeInfo(kNULLT), false, false};
+  struct OrderCase {
+    std::list<Analyzer::OrderEntry> order;
+    size_t limit;
+    std::vector<int64_t> ids;
+    bool unordered_tie{false};
+  };
+  const std::vector<OrderCase> cases{
+      {{{1, true, false}}, 0, {10, 20, 40, 30, 50}, true},
+      {{{1, false, true}, {2, true, false}}, 0, {50, 30, 40, 20, 10}},
+      {{{1, true, false}, {2, true, false}}, 3, {20, 10, 40}},
+      {{{2, false, false}}, 0, {10, 20, 30, 40, 50}}};
+  for (const bool sum : {false, true}) {
+    const TargetInfo target{sum,
+                            sum ? kSUM : kMIN,
+                            decimal,
+                            decimal,
+                            sum,
+                            false,
+                            false,
+                            sum ? WideDecimalLayout::Sum256 : WideDecimalLayout::Value128,
+                            sum ? 1 : 0};
+    const auto slots = wide_decimal_slot_count(target.wide_decimal_layout);
+    for (const bool columnar : {false, true}) {
+      QueryMemoryDescriptor desc(QueryDescriptionType::Projection, 0, 0, false, {8});
+      desc.addColSlotInfo(std::vector<std::tuple<int8_t, int8_t>>(slots, {8, 8}));
+      desc.addColSlotInfo({{8, 8}});
+      desc.setOutputColumnar(columnar);
+      desc.setEntryCount(5);
+      for (const bool pipeline : {false, true}) {
+        g_enable_result_reduction_pipeline = pipeline;
+        SCOPED_TRACE(::testing::Message() << sum << "/" << columnar << "/" << pipeline);
+        for (const auto& c : cases) {
+          ResultSet rows({target, id}, ExecutorDeviceType::CPU, desc, owner, 0, 0);
+          auto* buffer = rows.allocateStorage(std::vector<int64_t>(slots + 1))
+                             ->getUnderlyingBuffer();
+          // IDs 10 and 20 finalize to 2^64+1, 40 to 2^64. Their raw SUMs
+          // differ in the discarded decimal place; the second key breaks the tie.
+          const std::array<int64_t, 5> ids{10, 50, 30, 40, 20};
+          for (size_t i = 0; i < ids.size(); ++i) {
+            auto* base = buffer + i * (columnar ? sizeof(int64_t) : desc.getRowSize());
+            write_int(base, i, 8);
+            const auto put = [&](const size_t slot, const int64_t word) {
+              write_int(base + desc.getColOffInBytes(slot), word, 8);
+            };
+            const int64_t lo = ids[i] == 30   ? (sum ? -24 : -2)
+                               : ids[i] == 40 ? 0
+                               : sum          ? (ids[i] == 10 ? 9 : 11)
+                                              : 1;
+            put(0, lo);
+            put(1, lo < 0 ? -1 : sum ? 10 : 1);
+            if (sum) {
+              put(2, lo < 0 ? -1 : 0);
+              put(3, lo < 0 ? -1 : 0);
+            }
+            put(slots - 1, ids[i] != 50);
+            put(slots, ids[i]);
+          }
+          rows.sort(c.order, c.limit, ExecutorDeviceType::CPU, executor.get());
+          std::vector<int64_t> sorted;
+          for (size_t i = 0; i < c.ids.size(); ++i) {
+            const auto row = rows.getNextRow(false, false);
+            ASSERT_EQ(2u, row.size());
+            const auto key = v<int64_t>(row[1]);
+            sorted.push_back(key);
+            const auto& exact = boost::get<result_set::FinalizedDecimalTarget>(row[0]);
+            ASSERT_EQ(key != 50, exact.coefficient.has_value());
+            if (exact.coefficient) {
+              EXPECT_EQ(key == 30   ? UINT64_MAX - 1
+                        : key == 40 ? 0u
+                                    : 1u,
+                        exact.coefficient->words[0]);
+              EXPECT_EQ(key == 30 ? UINT64_MAX : 1u, exact.coefficient->words[1]);
+            }
+          }
+          EXPECT_TRUE(rows.getNextRow(false, false).empty());
+          if (c.unordered_tie) {
+            std::sort(sorted.begin(), sorted.begin() + 2);
+          }
+          EXPECT_EQ(c.ids, sorted);
+        }
+      }
+    }
+  }
 }
 
 TEST(PhysicalSortSlots, FullDecimalAndAverageInBothSortModes) {

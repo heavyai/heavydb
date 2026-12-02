@@ -10,6 +10,7 @@
  */
 
 #include "TargetExprBuilder.h"
+#include "WideDecimalAggregate.h"
 
 #include "CodeGenerator.h"
 #include "Execute.h"
@@ -124,6 +125,53 @@ void TargetExprCodegen::codegen(
   AUTOMATIC_IR_METADATA(executor->cgen_state_.get());
   auto agg_out_ptr_w_idx = agg_out_ptr_w_idx_in;
   const auto arg_expr = agg_arg(target_expr);
+  if (const auto slots = wide_decimal_slot_count(target_info.wide_decimal_layout)) {
+    const bool aggregate = is_wide_decimal_aggregate(target_info.wide_decimal_layout);
+    if (!aggregate &&
+        query_mem_desc.getQueryDescriptionType() != QueryDescriptionType::Projection) {
+      throw std::runtime_error("Wide decimal values require an ordinary projection");
+    }
+    CodeGenerator code_generator(executor);
+    std::vector<llvm::Value*> args;
+    for (size_t i = 0; i < slots; ++i) {
+      const auto slot = base_slot_index + i;
+      CHECK_EQ(query_mem_desc.getPaddedSlotWidthBytes(slot), 8);
+      args.push_back(
+          is_group_by ? group_by_and_agg->codegenAggColumnPtr(output_buffer_byte_stream,
+                                                              out_row_idx,
+                                                              agg_out_ptr_w_idx,
+                                                              query_mem_desc,
+                                                              8,
+                                                              slot,
+                                                              target_idx)
+                      : agg_out_vec.at(slot));
+    }
+    if (!aggregate) {
+      const auto* product = dynamic_cast<const Analyzer::BinOper*>(target_expr);
+      CHECK(product && product->get_optype() == kWIDE_DECIMAL_PRODUCT);
+      const auto value = code_generator.codegenWideDecimalProduct(product, co);
+      LL_BUILDER.CreateStore(value.low, args[0]);
+      LL_BUILDER.CreateStore(value.high, args[1]);
+      LL_BUILDER.CreateStore(LL_BUILDER.CreateZExt(value.valid, LL_BUILDER.getInt64Ty()),
+                             args[2]);
+      return;
+    }
+    CHECK(target_info.is_agg && !target_info.is_distinct);
+    const auto term = code_generator.codegenWideDecimalAggregateTerm(arg_expr, co);
+    args.insert(args.end(), term.words.begin(), term.words.end());
+    args.push_back(LL_BUILDER.CreateZExt(term.valid, LL_BUILDER.getInt64Ty()));
+    const auto merge =
+        wide_decimal_aggregate::merge_name(target_info.wide_decimal_layout) +
+        (is_group_by ? "_shared" : "");
+    if (co.device_type == ExecutorDeviceType::GPU &&
+        target_info.wide_decimal_layout != WideDecimalLayout::Sum256) {
+      // The CUDA implementation provides device-scope locking and warp progress.
+      executor->cgen_state_->emitExternalCall(merge, LL_BUILDER.getVoidTy(), args);
+    } else {
+      group_by_and_agg->emitCall(merge, args);
+    }
+    return;
+  }
   // Other targets can share this ColumnVar. Only the exact counter consumes
   // encoded days (and their physical NULL); the HLL hashes decoded DATE values.
   auto& encoded_dates = executor->cgen_state_->count_distinct_on_encoded_date_arg_;
@@ -752,9 +800,13 @@ void TargetExprCodegenBuilder::operator()(const Analyzer::Expr* target_expr,
                                          is_group_by);
   }
 
-  const auto agg_fn_names = agg_fn_base_names(
-      target_info, is_varlen_projection(target_expr, target_info.sql_type));
-  slot_index_counter += agg_fn_names.size();
+  if (const auto slots = wide_decimal_slot_count(target_info.wide_decimal_layout)) {
+    slot_index_counter += slots;
+  } else {
+    const auto agg_fn_names = agg_fn_base_names(
+        target_info, is_varlen_projection(target_expr, target_info.sql_type));
+    slot_index_counter += agg_fn_names.size();
+  }
 }
 
 namespace {

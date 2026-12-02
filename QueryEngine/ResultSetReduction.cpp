@@ -20,6 +20,7 @@
 #include "Shared/SqlTypesLayout.h"
 #include "Shared/likely.h"
 #include "Shared/thread_count.h"
+#include "WideDecimalAggregate.h"
 
 #include <llvm/ExecutionEngine/GenericValue.h>
 
@@ -480,6 +481,30 @@ void ResultSetStorage::reduceEntriesNoCollisionsColWise(
     }
     if (g_enable_dynamic_watchdog) {
       check_watchdog();
+    }
+    if (is_wide_decimal_aggregate(agg_info.wide_decimal_layout)) {
+      const auto n = wide_decimal_slot_count(agg_info.wide_decimal_layout);
+      CHECK_EQ(n, slots_for_col.size());
+      CHECK(!target_is_groupby);
+      for (const auto slot : slots_for_col) {
+        CHECK_EQ(query_mem_desc_.getPaddedSlotWidthBytes(slot), sizeof(uint64_t));
+      }
+      const auto stride = query_mem_desc_.getEntryCount();
+      auto* dst = reinterpret_cast<uint64_t*>(this_crt_col_ptr);
+      const auto* src = reinterpret_cast<const uint64_t*>(that_crt_col_ptr);
+      for (size_t i = start_index; i < end_index; ++i) {
+        if (!isEmptyEntryColumnar(i, that_buff)) {
+          if (!query_mem_desc_.hasKeylessHash()) {
+            copyKeyColWise(i, this_buff, that_buff);
+          }
+          wide_decimal_aggregate::merge_strided_shared(
+              agg_info.wide_decimal_layout, dst + i, stride, src + i, stride);
+        }
+      }
+      this_crt_col_ptr += n * stride * sizeof(uint64_t);
+      that_crt_col_ptr += n * stride * sizeof(uint64_t);
+      init_agg_val_idx += n;
+      continue;
     }
     for (size_t target_slot_idx = slots_for_col.front();
          target_slot_idx < slots_for_col.back() + 1;
@@ -959,6 +984,15 @@ void ResultSetStorage::reduceOneSlotBaseline(int64_t* this_buff,
                                              const size_t init_agg_val_idx,
                                              const ResultSetStorage& that) const {
   CHECK(query_mem_desc_.didOutputColumnar());
+  if (is_wide_decimal_aggregate(target_info.wide_decimal_layout)) {
+    wide_decimal_aggregate::merge_strided_shared(
+        target_info.wide_decimal_layout,
+        reinterpret_cast<uint64_t*>(this_buff + this_slot),
+        query_mem_desc_.getEntryCount(),
+        reinterpret_cast<const uint64_t*>(that_buff + that_slot),
+        that_entry_count);
+    return;
+  }
   int8_t* this_ptr2{nullptr};
   const int8_t* that_ptr2{nullptr};
   if (target_info.is_agg &&

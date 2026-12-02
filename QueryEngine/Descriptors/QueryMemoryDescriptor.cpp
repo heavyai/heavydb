@@ -296,6 +296,15 @@ inline std::vector<int8_t> get_col_byte_widths(const T& col_expr_list) {
         continue;
       }
       const auto agg_info = get_target_info(col_expr, g_bigint_count);
+      if (const auto slots = wide_decimal_slot_count(agg_info.wide_decimal_layout)) {
+        if constexpr (std::is_same<T,
+                                   std::list<std::shared_ptr<Analyzer::Expr>>>::value) {
+          throw std::runtime_error("Wide DECIMAL group key requires exact key expansion");
+        }
+        col_widths.insert(col_widths.end(), slots, sizeof(int64_t));
+        ++col_expr_idx;
+        continue;
+      }
       const auto chosen_type = get_compact_type(agg_info);
       if ((chosen_type.is_string() && chosen_type.get_compression() == kENCODING_NONE) ||
           chosen_type.is_array()) {
@@ -353,6 +362,17 @@ std::unique_ptr<QueryMemoryDescriptor> QueryMemoryDescriptor::init(
 
   auto col_slot_context = ColSlotContext(ra_exe_unit.target_exprs, {});
 
+  // Heap and radix sorts address ordinary scalar keys. Keep the complete wide
+  // state in the ordinary native layout even when it precedes a narrow sort key.
+  const bool wide_targets =
+      (sort_on_gpu_hint || streaming_top_n_hint) &&
+      std::any_of(ra_exe_unit.target_exprs.begin(),
+                  ra_exe_unit.target_exprs.end(),
+                  [](const auto expr) {
+                    return expr->get_type_info().is_decimal() &&
+                           get_target_info(expr, g_bigint_count).wide_decimal_layout !=
+                               WideDecimalLayout::None;
+                  });
   const auto min_slot_size = QueryMemoryDescriptor::pick_target_compact_width(
       ra_exe_unit, query_infos, crt_min_byte_width);
 
@@ -521,7 +541,8 @@ std::unique_ptr<QueryMemoryDescriptor> QueryMemoryDescriptor::init(
     case QueryDescriptionType::Projection: {
       CHECK(!must_use_baseline_sort);
 
-      if (streaming_top_n_hint && use_streaming_top_n(ra_exe_unit, output_columnar)) {
+      if (streaming_top_n_hint && !wide_targets &&
+          use_streaming_top_n(ra_exe_unit, output_columnar)) {
         streaming_top_n = true;
         entry_count =
             ra_exe_unit.sort_info.offset + ra_exe_unit.sort_info.limit.value_or(0);
@@ -588,7 +609,7 @@ std::unique_ptr<QueryMemoryDescriptor> QueryMemoryDescriptor::init(
       approx_quantile_descriptors,
       nmode_targets,
       count_distinct_descriptors,
-      sort_on_gpu_hint,
+      sort_on_gpu_hint && !wide_targets,
       output_columnar,
       render_info && render_info->isInSitu(),
       must_use_baseline_sort,

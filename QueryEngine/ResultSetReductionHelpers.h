@@ -16,7 +16,8 @@ namespace result_set_reduction {
 
 inline std::optional<DeviceBaselineHashReductionSlot::Op> baseline_gpu_reduction_op(
     const TargetInfo& target_info) {
-  if (target_info.is_distinct || target_info.sql_type.is_array() ||
+  if (target_info.wide_decimal_layout != WideDecimalLayout::None ||
+      target_info.is_distinct || target_info.sql_type.is_array() ||
       target_info.sql_type.is_geometry() || target_info.sql_type.is_varlen()) {
     return std::nullopt;
   }
@@ -107,7 +108,8 @@ inline std::optional<ResultSetEntryComparison> prepare_comparison(
   const auto numeric = [](const SQLTypeInfo& ti) {
     return ti.is_integer() || ti.is_fp() || ti.is_decimal() || ti.is_boolean();
   };
-  if (!numeric(target.sql_type) || !numeric(comparison.literal.type_info) ||
+  if (target.wide_decimal_layout != WideDecimalLayout::None ||
+      !numeric(target.sql_type) || !numeric(comparison.literal.type_info) ||
       comparison.literal.is_null || target.agg_kind == kAVG ||
       is_distinct_target(target) || target.agg_kind == kAPPROX_QUANTILE ||
       target.agg_kind == kMODE) {

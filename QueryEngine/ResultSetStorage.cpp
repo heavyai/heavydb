@@ -97,6 +97,10 @@ std::vector<int64_t> result_set::initialize_target_values_for_storage(
   std::vector<int64_t> target_init_vals;
   for (size_t idx = 0; idx < targets.size(); ++idx) {
     const auto& target_info = targets[idx];
+    if (target_info.wide_decimal_layout != WideDecimalLayout::None) {
+      append_wide_decimal_init_values(target_init_vals, target_info, idx, descriptor);
+      continue;
+    }
     if (idx < descriptor.targetGroupbyIndicesSize() &&
         descriptor.getTargetGroupbyIndex(idx) >= 0) {
       const auto& slots = descriptor.getColSlotContext().getSlotsForCol(idx);

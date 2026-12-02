@@ -49,13 +49,21 @@ inline bool supports_grouped_layout(const QueryMemoryDescriptor& desc,
 }
 
 inline bool supports_non_grouped_sum(const TargetInfo& target_info) {
-  return target_info.agg_kind == kSUM &&
+  return target_info.wide_decimal_layout == WideDecimalLayout::None &&
+         target_info.agg_kind == kSUM &&
          (target_info.agg_arg_type.is_integer() || target_info.agg_arg_type.is_decimal());
 }
 
 inline bool supports_non_grouped_target(const TargetInfo& ti, const bool allow_sum) {
   return !ti.sql_type.is_varlen() && (ti.agg_kind == kCOUNT || ti.agg_kind == kCOUNT_IF ||
                                       (allow_sum && supports_non_grouped_sum(ti)));
+}
+
+inline bool supports_grouped_target(const TargetInfo& ti, const bool allow_non_count) {
+  return ti.wide_decimal_layout == WideDecimalLayout::None && !ti.sql_type.is_varlen() &&
+         (shared::is_any<kCOUNT, kCOUNT_IF>(ti.agg_kind) ||
+          (allow_non_count &&
+           shared::is_any<kMIN, kMAX, kSUM, kSUM_IF, kAVG>(ti.agg_kind)));
 }
 
 }  // namespace gpu_shared_memory

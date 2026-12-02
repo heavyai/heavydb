@@ -72,6 +72,13 @@ ColSlotContext::ColSlotContext(const std::vector<Analyzer::Expr*>& col_expr_list
       addSlotForColumn(sizeof(int64_t), col_expr_idx);
     } else {
       const auto agg_info = get_target_info(col_expr, g_bigint_count);
+      if (const auto slots = wide_decimal_slot_count(agg_info.wide_decimal_layout)) {
+        for (size_t i = 0; i < slots; ++i) {
+          addSlotForColumn(sizeof(int64_t), col_expr_idx);
+        }
+        ++col_expr_idx;
+        continue;
+      }
       const auto chosen_type = get_compact_type(agg_info);
 
       if ((chosen_type.is_string() && chosen_type.get_compression() == kENCODING_NONE) ||

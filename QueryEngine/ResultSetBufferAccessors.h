@@ -45,6 +45,9 @@ inline size_t get_slots_for_geo_target(const TargetInfo& target_info,
 
 inline size_t get_slots_for_target(const TargetInfo& target_info,
                                    const bool separate_varlen_storage) {
+  if (const auto width = wide_decimal_slot_count(target_info.wide_decimal_layout)) {
+    return width;
+  }
   if (target_info.is_agg) {
     if (target_info.agg_kind == kAVG || is_real_str_or_array(target_info)) {
       return 2;

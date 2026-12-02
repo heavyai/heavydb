@@ -232,6 +232,11 @@ int32_t get_agg_count(const std::vector<Analyzer::Expr*>& target_exprs) {
   int32_t agg_count{0};
   for (auto target_expr : target_exprs) {
     CHECK(target_expr);
+    const auto layout = get_target_info(target_expr, g_bigint_count).wide_decimal_layout;
+    if (const auto slots = wide_decimal_slot_count(layout)) {
+      agg_count += slots;
+      continue;
+    }
     const auto agg_expr = dynamic_cast<Analyzer::AggExpr*>(target_expr);
     if (!agg_expr || agg_expr->get_aggtype() == kSAMPLE) {
       const auto& ti = target_expr->get_type_info();
@@ -666,6 +671,10 @@ KeylessInfo get_keyless_info(const RelAlgExecutionUnit& ra_exe_unit,
   int32_t index{0};
   for (const auto target_expr : ra_exe_unit.target_exprs) {
     const auto agg_info = get_target_info(target_expr, g_bigint_count);
+    // Keyless and interleaved bins derive occupancy from a single aggregate slot.
+    if (agg_info.wide_decimal_layout != WideDecimalLayout::None) {
+      return {false, -1};
+    }
     const auto chosen_type = get_compact_type(agg_info);
     if (agg_info.is_agg) {
       num_agg_expr++;
@@ -1338,7 +1347,8 @@ bool GroupByAndAggregate::codegen(llvm::Value* filter_result,
       } else {
         auto arg_it = ROW_FUNC->arg_begin();
         std::vector<llvm::Value*> agg_out_vec;
-        for (int32_t i = 0; i < get_agg_count(ra_exe_unit_.target_exprs); ++i) {
+        const auto agg_count = get_agg_count(ra_exe_unit_.target_exprs);
+        for (int32_t i = 0; i < agg_count; ++i) {
           agg_out_vec.push_back(&*arg_it++);
         }
         can_return_error = codegenAggCalls(std::make_tuple(nullptr, nullptr),

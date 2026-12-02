@@ -68,6 +68,7 @@
 #include "QueryEngine/TableFunctions/TableFunctionExecutionContext.h"
 #include "QueryEngine/Utils/SerializeLiterals.h"
 #include "QueryEngine/Visitors/TransientStringLiteralsVisitor.h"
+#include "QueryEngine/WideDecimalAggregate.h"
 #include "Shared/DateConverters.h"
 #include "Shared/SystemParameters.h"
 #include "Shared/TypedDataAccessors.h"
@@ -2043,6 +2044,7 @@ std::optional<std::vector<DeviceBaselineHashReductionSlot>> make_rowwise_group_b
     // Non-aggregate targets of a perfect-hash group-by are group-key projections.
     // Equal bins have equal values, so merging the physical keys needs no payload op.
     if (!target_info.is_agg &&
+        target_info.wide_decimal_layout == WideDecimalLayout::None &&
         query_description_type == QueryDescriptionType::GroupByPerfectHash) {
       continue;
     }
@@ -6260,6 +6262,10 @@ void fill_entries_for_empty_input(std::vector<TargetInfo>& target_infos,
     const auto agg_info = get_target_info(target_expr, g_bigint_count);
     CHECK(agg_info.is_agg);
     target_infos.push_back(agg_info);
+    if (is_wide_decimal_aggregate(agg_info.wide_decimal_layout)) {
+      entry.insert(entry.end(), wide_decimal_slot_count(agg_info.wide_decimal_layout), 0);
+      continue;
+    }
     const bool float_argument_input = takes_float_argument(agg_info);
     if (shared::is_any<kCOUNT, kCOUNT_IF, kAPPROX_COUNT_DISTINCT>(agg_info.agg_kind)) {
       entry.push_back(0);
@@ -8828,6 +8834,18 @@ int32_t Executor::executePlanWithoutGroupBy(
       const auto agg_info = get_target_info(target_expr, g_bigint_count);
       CHECK(agg_info.is_agg || dynamic_cast<Analyzer::Constant*>(target_expr))
           << target_expr->toString();
+
+      if (is_wide_decimal_aggregate(agg_info.wide_decimal_layout)) {
+        const auto slots = wide_decimal_slot_count(agg_info.wide_decimal_layout);
+        CHECK_LE(out_vec_idx + slots, out_vec.size());
+        auto partial = wide_decimal_aggregate::reduce_columns(
+            agg_info.wide_decimal_layout, &out_vec[out_vec_idx], entry_count);
+        auto start = reduced_outs.size();
+        reduced_outs.resize(start + slots);
+        memcpy(reduced_outs.data() + start, &partial, sizeof(partial));
+        out_vec_idx += slots;
+        continue;
+      }
 
       const int num_iterations = agg_info.sql_type.is_geometry()
                                      ? agg_info.sql_type.get_physical_coord_cols()

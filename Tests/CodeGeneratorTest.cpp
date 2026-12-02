@@ -13,6 +13,7 @@
 #include <llvm/Transforms/Utils/Cloning.h>
 
 #include "Analyzer/Analyzer.h"
+#include "QueryEngine/CalciteDeserializerUtils.h"
 #include "QueryEngine/CgenState.h"
 #include "QueryEngine/CodeGenerator.h"
 #include "QueryEngine/Descriptors/QueryCompilationDescriptor.h"
@@ -23,6 +24,79 @@
 #include "QueryEngine/Visitors/TransientStringLiteralsVisitor.h"
 #include "Shared/DbObjectKeys.h"
 #include "TestHelpers.h"
+
+TEST(CodeGeneratorTest, WideDecimalLayoutRequiresMarkedProducer) {
+  const SQLTypeInfo factor(kDECIMAL, 15, 2, true);
+  auto a = makeExpr<Analyzer::ColumnVar>(factor, shared::ColumnKey{1, 2, 1}, 0);
+  auto b = makeExpr<Analyzer::ColumnVar>(factor, shared::ColumnKey{1, 2, 2}, 0);
+  const auto wide = Analyzer::BinOper::make_wide_decimal_product(a, b);
+  const auto ordinary =
+      makeExpr<Analyzer::BinOper>(wide->get_type_info(), false, kMULTIPLY, kONE, a, b);
+  EXPECT_EQ(WideDecimalLayout::Value128,
+            get_target_info(wide.get(), true).wide_decimal_layout);
+  EXPECT_EQ(WideDecimalLayout::None,
+            get_target_info(ordinary.get(), true).wide_decimal_layout);
+  for (const auto& arg : {wide, ordinary}) {
+    const auto ti = get_agg_type(kSUM, arg.get());
+    const auto sum = makeExpr<Analyzer::AggExpr>(ti, kSUM, arg, false, nullptr);
+    const auto info = get_target_info(sum.get(), true);
+    EXPECT_EQ(4, ti.get_scale());
+    if (arg == wide) {
+      EXPECT_FALSE(ti.get_notnull());
+      EXPECT_EQ(38, ti.get_dimension());
+      EXPECT_EQ(WideDecimalLayout::Sum256, info.wide_decimal_layout);
+      EXPECT_EQ(4, info.wide_decimal_source_scale);
+    } else {
+      EXPECT_EQ(30, ti.get_dimension());
+      EXPECT_EQ(WideDecimalLayout::None, info.wide_decimal_layout);
+    }
+  }
+  auto cast =
+      makeExpr<Analyzer::UOper>(SQLTypeInfo(kDECIMAL, 18, 2, false), false, kCAST, wide);
+  EXPECT_EQ(WideDecimalLayout::None,
+            get_target_info(cast.get(), true).wide_decimal_layout);
+  const auto sum_ti = get_agg_type(kSUM, cast.get());
+  auto sum = makeExpr<Analyzer::AggExpr>(sum_ti, kSUM, cast, false, nullptr);
+  const auto info = get_target_info(sum.get(), true);
+  EXPECT_EQ(38, sum_ti.get_dimension());
+  EXPECT_EQ(2, sum_ti.get_scale());
+  EXPECT_EQ(2, info.wide_decimal_source_scale);
+  EXPECT_EQ(WideDecimalLayout::Sum256, info.wide_decimal_layout);
+}
+
+TEST(CodeGeneratorTest, WideDecimalExtremaPreserveArgumentType) {
+  const SQLTypeInfo factor(kDECIMAL, 15, 2, true);
+  const auto a = makeExpr<Analyzer::ColumnVar>(factor, shared::ColumnKey{1, 2, 1}, 0);
+  const auto b = makeExpr<Analyzer::ColumnVar>(factor, shared::ColumnKey{1, 2, 2}, 0);
+  const auto wide = Analyzer::BinOper::make_wide_decimal_product(a, b);
+  const auto cast =
+      makeExpr<Analyzer::UOper>(SQLTypeInfo(kDECIMAL, 18, 2, true), false, kCAST, wide);
+  const auto ordinary =
+      makeExpr<Analyzer::BinOper>(wide->get_type_info(), false, kMULTIPLY, kONE, a, b);
+  const std::shared_ptr<Analyzer::Expr> args[]{wide, cast, ordinary};
+  for (const auto kind : {kMIN, kMAX}) {
+    for (const bool distinct : {false, true}) {
+      for (const auto& arg : args) {
+        const auto ti = get_agg_type(kind, arg.get());
+        const auto agg = makeExpr<Analyzer::AggExpr>(ti, kind, arg, distinct, nullptr);
+        const auto info = get_target_info(agg.get(), true);
+        EXPECT_EQ(kDECIMAL, ti.get_type());
+        EXPECT_EQ(arg == cast ? 18 : 30, ti.get_dimension());
+        EXPECT_EQ(arg == cast ? 2 : 4, ti.get_scale());
+        if (arg == ordinary) {
+          EXPECT_EQ(WideDecimalLayout::None, info.wide_decimal_layout);
+          EXPECT_EQ(-1, info.wide_decimal_source_scale);
+        } else {
+          EXPECT_FALSE(ti.get_notnull());
+          EXPECT_EQ(kind == kMIN ? WideDecimalLayout::Min256 : WideDecimalLayout::Max256,
+                    info.wide_decimal_layout);
+          EXPECT_EQ(5u, wide_decimal_slot_count(info.wide_decimal_layout));
+          EXPECT_EQ(ti.get_scale(), info.wide_decimal_source_scale);
+        }
+      }
+    }
+  }
+}
 
 TEST(CodeGeneratorTest, CloneSegmentedDecoderOnDemand) {
   auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);

@@ -22,6 +22,7 @@
 #include "Shared/quantile.h"
 #include "TargetValue.h"
 #include "ThirdParty/robin_hood/robin_hood.h"
+#include "WideDecimalProject.h"
 
 #include <algorithm>
 #include <atomic>
@@ -341,6 +342,11 @@ class ResultSet {
       const std::vector<bool>& targets_to_skip = {}) const;
 
   bool isRowAtEmpty(const size_t index) const;
+
+  std::shared_ptr<ResultSet> projectWideDecimal(const wide_decimal_project::Plan& plan,
+                                                const std::vector<TargetMetaInfo>& meta,
+                                                Executor* executor,
+                                                bool columnar) const;
 
   void sort(const std::list<Analyzer::OrderEntry>& order_entries,
             size_t top_n,
@@ -681,6 +687,7 @@ class ResultSet {
                             const size_t output_buffer_size) const;
 
   bool isDirectColumnarConversionPossible() const;
+  bool hasWideDecimalColumn(size_t target_idx) const;
 
   bool didOutputColumnar() const { return this->query_mem_desc_.didOutputColumnar(); }
 
@@ -1025,6 +1032,8 @@ class ResultSet {
   const VarlenOutputInfo* getVarlenOutputInfo(const size_t entry_idx) const;
 
   StorageLookupResult findStorage(const size_t entry_idx) const;
+  result_set::FinalizedDecimalTarget wideDecimalSortKey(const StorageLookupResult& lookup,
+                                                        size_t target_idx) const;
 
   struct SortTargetFormat {
     size_t read_width;
