@@ -1145,6 +1145,18 @@ const ResultSetStorage* ResultSet::allocateStorage() const {
   return storage_.get();
 }
 
+int8_t* ResultSet::replaceDeferredBufferForCopyBack(const size_t required_bytes) {
+  CHECK(storage_);
+  CHECK(row_set_mem_owner_);
+  CHECK(appended_storage_.empty());
+  CHECK_EQ(storage_buffer_size_bytes_, sizeof(int64_t));
+  CHECK_GT(required_bytes, storage_buffer_size_bytes_);
+  auto* buffer = row_set_mem_owner_->allocate(required_bytes, thread_idx_);
+  storage_->buff_ = buffer;
+  storage_buffer_size_bytes_ = required_bytes;
+  return buffer;
+}
+
 const ResultSetStorage* ResultSet::allocateStorage(
     int8_t* buff,
     const std::vector<int64_t>& target_init_vals,
@@ -4028,6 +4040,7 @@ void ResultSet::radixSortOnGpu(
       *getCudaAllocator(),
       group_by_buffers,
       query_mem_desc_.getBufferSizeBytes(ExecutorDeviceType::GPU),
+      storage_buffer_size_bytes_,
       dev_group_by_buffers.data,
       query_mem_desc_,
       block_size_,

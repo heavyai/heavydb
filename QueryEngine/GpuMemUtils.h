@@ -12,6 +12,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string_view>
@@ -81,6 +82,7 @@ std::optional<size_t> copy_group_by_buffers_from_gpu(
     DeviceAllocator& device_allocator,
     const std::vector<int64_t*>& group_by_buffers,
     const size_t groups_buffer_size,
+    const size_t host_buffer_capacity,
     const int8_t* group_by_dev_buffers_mem,
     const QueryMemoryDescriptor& query_mem_desc,
     const unsigned block_size_x,
@@ -97,7 +99,8 @@ std::optional<size_t> copy_group_by_buffers_from_gpu(
     bool* host_copy_performed = nullptr,
     const ResultSetEntryFilter* entry_filter = nullptr,
     const std::vector<int64_t>* preserved_keys = nullptr,
-    bool* entry_filter_applied = nullptr);
+    bool* entry_filter_applied = nullptr,
+    const std::function<size_t(size_t)>& grow_sparse_host_buffers = {});
 
 size_t get_num_allocated_rows_from_gpu(DeviceAllocator& device_allocator,
                                        int8_t* projection_size_gpu,

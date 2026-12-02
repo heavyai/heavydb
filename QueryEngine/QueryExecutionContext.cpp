@@ -25,6 +25,8 @@
 #include <Shared/nocuda.h>
 #endif
 
+extern bool g_enable_result_reduction_pipeline;
+
 QueryExecutionContext::QueryExecutionContext(
     const RelAlgExecutionUnit& ra_exe_unit,
     const QueryMemoryDescriptor& query_mem_desc,
@@ -179,7 +181,8 @@ ResultSetPtr QueryExecutionContext::getRowSet(
     CHECK_EQ(expected_num_buffers, group_by_buffers_size);
     return groupBufferToResults(0);
   }
-  if (group_by_buffers_size > 0 && !query_mem_desc.hasVarlenOutput()) {
+  if (g_enable_result_reduction_pipeline && group_by_buffers_size > 0 &&
+      !query_mem_desc.hasVarlenOutput()) {
     auto* first_result_set = query_buffers_->getResultSet(0);
     if (first_result_set && first_result_set->isBaselineHashDenseForReduction()) {
       return query_buffers_->getResultSetOwned(0);

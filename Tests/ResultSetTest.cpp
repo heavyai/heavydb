@@ -16,6 +16,8 @@
 #include "QueryEngine/ColumnarResults.h"
 #ifdef HAVE_CUDA
 #include "QueryEngine/DeviceColumnarFragmentStats.h"
+#include "QueryEngine/GpuMemUtils.h"
+#include "QueryEngine/GroupByAndAggregate.h"
 #include "QueryEngine/InPlaceSort.h"
 #endif
 #include "QueryEngine/Descriptors/RowSetMemoryOwner.h"
@@ -43,6 +45,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <map>
 #include <queue>
 #include <random>
 #include <set>
@@ -58,6 +61,7 @@ extern bool g_enable_watchdog;
 extern bool g_allow_cpu_retry;
 extern bool g_allow_query_step_cpu_retry;
 extern bool g_enable_result_reduction_pipeline;
+extern size_t g_max_memory_allocation_size;
 extern size_t g_parallel_top_min;
 extern size_t g_parallel_top_max;
 extern size_t g_watchdog_baseline_sort_max;
@@ -969,6 +973,228 @@ TEST(LazyFetch, GlobalRowIdsDoNotAliasAppendedStorageLocalRows) {
 }
 
 #ifdef HAVE_CUDA
+TEST(GpuGroupByCopyBack, SparseCompactAndDeferredDestinations) {
+  if (skip_tests(ExecutorDeviceType::GPU)) {
+    GTEST_SKIP() << "Requires one GPU";
+  }
+  auto& data_mgr = Catalog_Namespace::SysCatalog::instance().getDataMgr();
+  auto mgr = data_mgr.getCudaMgr();
+  CUcontext caller{};
+  ASSERT_EQ(CUDA_SUCCESS, cuCtxGetCurrent(&caller));
+  ScopeGuard restore = [caller,
+                        pipeline = g_enable_result_reduction_pipeline,
+                        budget = g_max_memory_allocation_size] {
+    g_enable_result_reduction_pipeline = pipeline;
+    g_max_memory_allocation_size = budget;
+    EXPECT_EQ(CUDA_SUCCESS, cuCtxSetCurrent(caller));
+  };
+  mgr->setContext(0);
+  const auto stream = mgr->getDeviceTransferStream(0);
+  const auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+  const auto targets =
+      generate_custom_agg_target_infos({}, {kCOUNT}, {kBIGINT}, {kBIGINT});
+  const std::vector<int64_t> init{0};
+  constexpr size_t row_bytes = 2 * sizeof(int64_t);
+  constexpr unsigned threads = 32;
+  constexpr size_t shared_entries = 1000000;  // The shared-table count gate.
+  struct Case {
+    const char* name;
+    unsigned blocks;
+    size_t entries, host_bytes;
+    bool pipeline, deferred, small_budget, expect_compact;
+  };
+  for (const auto c :
+       {Case{"shared normal",
+             1,
+             shared_entries,
+             shared_entries * row_bytes,
+             false,
+             false,
+             false,
+             false},
+        Case{"shared compact",
+             1,
+             shared_entries,
+             shared_entries * row_bytes,
+             true,
+             false,
+             false,
+             true},
+        Case{"block normal", 2, 4, 4 * row_bytes, false, false, false, false},
+        Case{"union fits exactly", 2, 4, 5 * row_bytes, true, false, false, true},
+        Case{"union exceeds first host table",
+             2,
+             4,
+             4 * row_bytes,
+             true,
+             false,
+             false,
+             false},
+        Case{"retain device union", 2, 4, sizeof(int64_t), true, true, false, true},
+        Case{
+            "promote deferred sparse", 2, 4, sizeof(int64_t), true, true, true, false}}) {
+    SCOPED_TRACE(c.name);
+    const size_t stride = c.entries * row_bytes;
+    g_enable_result_reduction_pipeline = c.pipeline;
+    g_max_memory_allocation_size = c.small_budget ? stride : (size_t(64) << 20);
+    ColSlotContext slots;
+    slots.addColumn({{8, 8}});
+    const QueryMemoryDescriptor desc(
+        executor.get(),
+        {},
+        {},
+        false,
+        false,
+        false,
+        0,
+        ColRangeInfo{QueryDescriptionType::GroupByBaselineHash, 0, 0, 0, false},
+        slots,
+        {8},
+        8,
+        {-1},
+        {},
+        c.entries,
+        {},
+        /*nmode_targets=*/0,
+        {},
+        false,
+        false,
+        false,
+        false,
+        false,
+        false);
+    ASSERT_EQ(row_bytes, desc.getRowSize());
+    ASSERT_EQ(c.blocks == 1, desc.blocksShareMemory());
+
+    // Refuse an oversized transfer before calling CUDA, even on a test regression.
+    struct CheckedAllocator : CudaAllocator {
+      using CudaAllocator::CudaAllocator;
+      const void* first{};
+      size_t capacity{}, sparse_bytes{};
+      void copyFromDevice(void* dst,
+                          const void* src,
+                          size_t bytes,
+                          std::optional<std::string_view> tag) const override {
+        if ((dst == first && bytes > capacity) ||
+            (tag == "Group-by buffer" && sparse_bytes > capacity)) {
+          throw std::length_error("GPU copy requested an undersized test destination");
+        }
+        CudaAllocator::copyFromDevice(dst, src, bytes, tag);
+      }
+    } alloc(&data_mgr, 0, stream);
+    auto owner = std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(),
+                                                     Executor::UNITARY_EXECUTOR_ID);
+    std::vector<std::unique_ptr<ResultSet>> results;
+    std::vector<int64_t*> destinations(c.blocks * threads);
+    std::vector<int64_t> input(c.blocks * c.entries * 2, 0);
+    std::map<int64_t, int64_t> expected;
+    for (unsigned block = 0; block < c.blocks; ++block) {
+      auto* table = input.data() + block * c.entries * 2;
+      for (size_t i = 0; i < c.entries; ++i) {
+        table[2 * i] = EMPTY_KEY_64;
+      }
+      for (auto key : block ? std::vector<int64_t>{11, 29, 31}
+                            : std::vector<int64_t>{11, 17, 17, 23}) {
+        auto* count = get_group_value(table, c.entries, &key, 1, 8, 2);
+        ASSERT_NE(nullptr, count);
+        ++*count;
+        ++expected[key];
+      }
+      auto rs = std::make_unique<ResultSet>(targets,
+                                            std::vector<ColumnLazyFetchInfo>{},
+                                            std::vector<std::vector<const int8_t*>>{},
+                                            ColumnBufferLayouts{},
+                                            std::vector<std::vector<int64_t>>{},
+                                            std::vector<int64_t>{},
+                                            ExecutorDeviceType::GPU,
+                                            0,
+                                            0,
+                                            desc,
+                                            owner,
+                                            threads,
+                                            c.blocks);
+      auto* host = owner->allocate(c.host_bytes);
+      memset(host, 0, c.host_bytes);
+      rs->allocateStorage(host, init, nullptr, c.host_bytes);
+      destinations[block * threads] = reinterpret_cast<int64_t*>(host);
+      results.push_back(std::move(rs));
+    }
+    alloc.first = destinations.front();
+    alloc.capacity = results.front()->getStorageBufferSizeBytes();
+    alloc.sparse_bytes = stride;
+    auto* source = alloc.alloc(stride * c.blocks);
+    alloc.copyToDevice(source, input.data(), stride * c.blocks, "baseline input");
+    const auto checkpoint = alloc.allocationCheckpoint();
+    int8_t* compact_device{};
+    bool sparse_copy{}, promoted{};
+    auto rows = copy_group_by_buffers_from_gpu(
+        alloc,
+        destinations,
+        stride,
+        alloc.capacity,
+        source,
+        desc,
+        threads,
+        c.blocks,
+        0,
+        stream,
+        false,
+        false,
+        &targets,
+        &init,
+        &compact_device,
+        c.deferred,
+        false,
+        &sparse_copy,
+        nullptr,
+        nullptr,
+        nullptr,
+        [&](size_t bytes) {
+          if (!c.deferred || promoted || bytes != stride) {
+            throw std::logic_error("Unexpected sparse host allocation");
+          }
+          for (unsigned block = 0; block < c.blocks; ++block) {
+            destinations[block * threads] = reinterpret_cast<int64_t*>(
+                results[block]->replaceDeferredBufferForCopyBack(bytes));
+          }
+          promoted = true;
+          alloc.first = destinations.front();
+          return alloc.capacity = results.front()->getStorageBufferSizeBytes();
+        });
+    EXPECT_EQ(c.small_budget, promoted);
+    ASSERT_EQ(c.expect_compact, rows.has_value());
+    EXPECT_EQ(!c.expect_compact, sparse_copy);
+    ASSERT_EQ(c.expect_compact, compact_device != nullptr);
+    if (!c.pipeline) {
+      EXPECT_EQ(checkpoint, alloc.allocationCheckpoint());
+    }
+    if (rows) {
+      ASSERT_EQ(expected.size(), *rows);
+      std::vector<int64_t> retained(*rows * 2);
+      if (c.deferred) {
+        EXPECT_EQ(sizeof(int64_t), results.front()->getStorageBufferSizeBytes());
+        EXPECT_EQ(0, *destinations.front());
+        alloc.copyFromDevice(
+            retained.data(), compact_device, *rows * row_bytes, "verify union");
+      }
+      const auto* output = c.deferred ? retained.data() : destinations.front();
+      std::map<int64_t, int64_t> actual;
+      for (size_t i = 0; i < *rows; ++i) {
+        actual.emplace(output[2 * i], output[2 * i + 1]);
+      }
+      EXPECT_EQ(expected, actual);
+    } else {
+      for (unsigned block = 0; block < c.blocks; ++block) {
+        ASSERT_GE(results[block]->getStorageBufferSizeBytes(), stride);
+        EXPECT_EQ(0,
+                  memcmp(results[block]->getStorage()->getUnderlyingBuffer(),
+                         input.data() + block * c.entries * 2,
+                         stride));
+      }
+    }
+  }
+}
+
 TEST(DeviceColumnarFragments, MetadataUsesOwningContextAndRestoresCaller) {
   auto& data_mgr = Catalog_Namespace::SysCatalog::instance().getDataMgr();
   const auto mgr = data_mgr.getCudaMgr();
