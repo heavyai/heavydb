@@ -271,6 +271,8 @@ class HighCardinalityStringEnv : public ::testing::Test {
   }
 
   void TearDown() override {
+    // Direct work units retain table metadata and the mocked device selection.
+    Executor::nukeCacheOfExecutors();
     run_ddl_statement("DROP TABLE IF EXISTS high_cardinality_str;");
   }
 };
@@ -779,6 +781,7 @@ TEST_F(CardinalityCacheSource, MissingTemporaryInputReportsNode) {
 }
 
 TEST_F(CardinalityCacheSource, QualifierPreservesMissingColumnRange) {
+  ScopeGuard release_executor = [] { Executor::nukeCacheOfExecutors(); };
   const auto exec = QR::get()->getExecutor();
   const auto cat = QR::get()->getCatalog();
   const auto td = cat->getMetadataForTable("estimate_source");
