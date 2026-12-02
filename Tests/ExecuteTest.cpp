@@ -24975,6 +24975,77 @@ TEST_F(Select, WindowFunctionJoins) {
   }
 }
 
+TEST_F(Select, WindowExtremaUseSelectedDeviceOnPopulatedAndEmptyInput) {
+  const auto gpu = ExecutorDeviceType::GPU;
+  const auto mgr = QR::get()->getSession()->getCatalog().getDataMgr().getCudaMgr();
+  if (!mgr || mgr->getDeviceCount() != 1) {
+    GTEST_SKIP() << "Requires one visible GPU";
+  }
+  ScopeGuard restore = [retry = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry,
+                        pipeline = g_enable_result_reduction_pipeline,
+                        cache = g_use_query_resultset_cache] {
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step;
+    g_enable_result_reduction_pipeline = pipeline;
+    g_use_query_resultset_cache = cache;
+  };
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = false;
+  g_use_query_resultset_cache = false;
+  run_ddl_statement("DROP TABLE IF EXISTS window_extrema_device;");
+  run_ddl_statement("CREATE TABLE window_extrema_device(y INT,x BIGINT,d DOUBLE);");
+  ScopeGuard cleanup = [] { run_ddl_statement("DROP TABLE window_extrema_device;"); };
+  for (const bool populated : {false, true}) {
+    if (populated) {
+      run_multiple_agg(
+          "INSERT INTO window_extrema_device VALUES "
+          "(1,-7,1.5),(2,-3,8.5),(1,11,-2.5);",
+          ExecutorDeviceType::CPU);
+    }
+    for (const bool pipeline : {false, true}) {
+      g_enable_result_reduction_pipeline = pipeline;
+      for (const bool min_double : {false, true}) {
+        const std::string sql = std::string("SELECT y, ") +
+                                (min_double ? "MIN(d)" : "MAX(x)") +
+                                " OVER (PARTITION BY y) FROM window_extrema_device" +
+                                (populated ? " ORDER BY y;" : ";");
+        SCOPED_TRACE(::testing::Message()
+                     << sql << " populated=" << populated << " pipeline=" << pipeline);
+        // An empty projection can return a host-side placeholder regardless of
+        // compilation device. Inspect native IR for this single window step.
+        const auto explain = QR::get()
+                                 ->runSelectQuery(sql,
+                                                  gpu,
+                                                  /*hoist_literals=*/true,
+                                                  /*allow_loop_joins=*/false,
+                                                  /*just_explain=*/true)
+                                 ->getRows();
+        const auto row = explain->getNextRow(true, true);
+        ASSERT_EQ(1u, row.size());
+        const auto ir = boost::get<std::string>(v<NullableString>(row[0]));
+        ASSERT_EQ(0u, ir.find(pipeline ? "IR for the GPU:" : "IR for the CPU:"))
+            << ir.substr(0, 64);
+
+        const auto rows = run_multiple_agg(sql, gpu);
+        ASSERT_EQ(populated ? 3u : 0u, rows->rowCount());
+        if (populated) {
+          ASSERT_EQ(pipeline ? gpu : ExecutorDeviceType::CPU, rows->getDeviceType());
+          for (const int y : {1, 1, 2}) {
+            const auto result = rows->getNextRow(true, true);
+            ASSERT_EQ(2u, result.size());
+            EXPECT_EQ(y, v<int64_t>(result[0]));
+            if (min_double) {
+              EXPECT_EQ(y == 1 ? -2.5 : 8.5, v<double>(result[1]));
+            } else {
+              EXPECT_EQ(y == 1 ? 11 : -3, v<int64_t>(result[1]));
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 TEST_F(Select, WindowFunctionOneRowPartitions) {
   auto dt = ExecutorDeviceType::CPU;
   for (std::string table_name : {"test_window_func", "test_window_func_multi_frag"}) {
