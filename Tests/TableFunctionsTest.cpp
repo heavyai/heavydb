@@ -681,6 +681,26 @@ TEST_F(TableFunctions, SharedRangeTableLazyOutputs) {
   });
 }
 
+TEST_F(TableFunctions, EmptyInputAndSharedDictionaryGenerations) {
+  run_ddl_statement("DROP TABLE IF EXISTS tf_empty_fetch;");
+  run_ddl_statement("CREATE TABLE tf_empty_fetch (x INT);");
+  ScopeGuard drop = [] { run_ddl_statement("DROP TABLE tf_empty_fetch;"); };
+  check_fragment_fetch_modes([](ExecutorDeviceType dt, bool) {
+    for (const auto& [sql, expected] : std::vector<std::pair<std::string, int>>{
+             {"SELECT COUNT(*) FROM tf_empty_fetch;", 0},
+             {"SELECT COUNT(*) FROM (SELECT x FROM tf_test WHERE x < 0 GROUP BY x) t;",
+              0},
+             {"SELECT COUNT(*) FROM sd_test WHERE t1=t2;", 3}}) {
+      SCOPED_TRACE(sql);
+      const auto result = run_multiple_agg(sql, dt);
+      ASSERT_EQ(1u, result->rowCount());
+      const auto row = result->getNextRow(false, false);
+      ASSERT_EQ(1u, row.size());
+      EXPECT_EQ(expected, TestHelpers::v<int64_t>(row.front()));
+    }
+  });
+}
+
 TEST_F(TableFunctions, BasicProjection) {
   for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
     SKIP_NO_GPU();
