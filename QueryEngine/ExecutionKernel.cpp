@@ -15,6 +15,7 @@
 #include "QueryEngine/ErrorHandling.h"
 #include "QueryEngine/Execute.h"
 #include "QueryEngine/ExternalExecutor.h"
+#include "QueryEngine/GpuOomRetryPolicy.h"
 #include "QueryEngine/QueryEngine.h"
 #include "QueryEngine/SerializeToSql.h"
 
@@ -139,6 +140,9 @@ RelAlgExecutionUnit make_ra_exe_unit_for_kernel_launch(const ExecutionKernel& ke
     const int32_t err,
     const heavyai::QueryDescriptionType query_type,
     const bool was_multifrag_kernel_launch) {
+  if (!g_enable_gpu_oom_retry_policy) {
+    throw QueryExecutionError(err);
+  }
   if (err == static_cast<int32_t>(ErrorCode::OUT_OF_GPU_MEM)) {
     throw QueryExecutionError(
         ErrorCode::OUT_OF_GPU_MEM,
@@ -225,17 +229,17 @@ void ExecutionKernel::run(Executor* executor,
     ErrorCode const ec = chosen_device_type == ExecutorDeviceType::GPU
                              ? ErrorCode::OUT_OF_GPU_MEM
                              : ErrorCode::OUT_OF_CPU_MEM;
-    LOG(WARNING) << "Kernel execution memory failure: device="
-                 << (chosen_device_type == ExecutorDeviceType::GPU ? "GPU" : "CPU") << ":"
-                 << chosen_device_id << " dispatch="
-                 << (kernel_dispatch_mode == ExecutorDispatchMode::MultifragmentKernel
-                         ? "multifragment"
-                         : "kernel-per-fragment")
-                 << " qmd_type=" << query_mem_desc.queryDescTypeToString()
-                 << " entry_count=" << query_mem_desc.getEntryCount() << " row_size="
-                 << (query_mem_desc.didOutputColumnar() ? size_t(0)
-                                                        : query_mem_desc.getRowSize())
-                 << " error=" << e.what();
+    LOG_IF(WARNING, g_enable_gpu_oom_retry_policy)
+        << "Kernel execution memory failure: device="
+        << (chosen_device_type == ExecutorDeviceType::GPU ? "GPU" : "CPU") << ":"
+        << chosen_device_id << " dispatch="
+        << (kernel_dispatch_mode == ExecutorDispatchMode::MultifragmentKernel
+                ? "multifragment"
+                : "kernel-per-fragment")
+        << " qmd_type=" << query_mem_desc.queryDescTypeToString()
+        << " entry_count=" << query_mem_desc.getEntryCount() << " row_size="
+        << (query_mem_desc.didOutputColumnar() ? size_t(0) : query_mem_desc.getRowSize())
+        << " error=" << e.what();
     throw QueryExecutionError(
         ec,
         e.what(),
@@ -359,6 +363,14 @@ void ExecutionKernel::runImpl(Executor* executor,
                 << std::to_string(cycle_budget) << " cycles";
     }
   } catch (const OutOfMemory& e) {
+    const auto ec = memory_level == Data_Namespace::GPU_LEVEL ? ErrorCode::OUT_OF_GPU_MEM
+                                                              : ErrorCode::OUT_OF_CPU_MEM;
+    const QueryExecutionProperties properties{
+        query_mem_desc.getQueryDescriptionType(),
+        kernel_dispatch_mode == ExecutorDispatchMode::MultifragmentKernel};
+    if (!g_enable_gpu_oom_retry_policy) {
+      throw QueryExecutionError(ec, properties);
+    }
     LOG(WARNING) << "Kernel fetch memory failure: device="
                  << (memory_level == Data_Namespace::GPU_LEVEL ? "GPU" : "CPU") << ":"
                  << chosen_device_id << " dispatch="
@@ -370,14 +382,7 @@ void ExecutionKernel::runImpl(Executor* executor,
                  << (query_mem_desc.didOutputColumnar() ? size_t(0)
                                                         : query_mem_desc.getRowSize())
                  << " error=" << e.what();
-    throw QueryExecutionError(
-        memory_level == Data_Namespace::GPU_LEVEL ? ErrorCode::OUT_OF_GPU_MEM
-                                                  : ErrorCode::OUT_OF_CPU_MEM,
-        e.what(),
-        QueryExecutionProperties{
-            query_mem_desc.getQueryDescriptionType(),
-            kernel_dispatch_mode == ExecutorDispatchMode::MultifragmentKernel});
-    return;
+    throw QueryExecutionError(ec, e.what(), properties);
   }
 
   if (eo.executor_type == ExecutorType::Extern) {
@@ -614,7 +619,7 @@ void KernelSubtask::run(Executor* executor) {
     ErrorCode const ec = kernel_.chosen_device_type == ExecutorDeviceType::GPU
                              ? ErrorCode::OUT_OF_GPU_MEM
                              : ErrorCode::OUT_OF_CPU_MEM;
-    LOG(WARNING)
+    LOG_IF(WARNING, g_enable_gpu_oom_retry_policy)
         << "Kernel subtask memory failure: device="
         << (kernel_.chosen_device_type == ExecutorDeviceType::GPU ? "GPU" : "CPU") << ":"
         << kernel_.chosen_device_id << " dispatch="

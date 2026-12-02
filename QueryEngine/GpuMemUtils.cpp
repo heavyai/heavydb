@@ -18,6 +18,7 @@
 
 #include "../CudaMgr/CudaMgr.h"
 #include "GroupByAndAggregate.h"
+#include "QueryEngine/GpuOomRetryPolicy.h"
 #include "Shared/SqlTypesLayout.h"
 
 #include <algorithm>
@@ -419,6 +420,11 @@ GpuGroupByBuffers create_dev_group_by_buffers(
       VLOG(1) << "Prepare query output buffer on GPU, bump_allocator: on, dispatch_mode: "
                  "KernelPerFragment, entry_count: "
               << entry_count << ", buffer_size: " << mem_size << " bytes";
+      if (g_enable_gpu_oom_retry_policy && mem_size > g_max_memory_allocation_size) {
+        throw OutOfMemory(
+            "fragment projection exceeds max-output-projection-allocation-bytes",
+            mem_size);
+      }
       group_by_dev_buffers_mem = device_allocator->alloc(mem_size);
     } else {
       // Attempt to allocate increasingly small buffers until we have less than 256B of

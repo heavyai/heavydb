@@ -47,6 +47,7 @@
 #include "QueryEngine/ExpressionRewrite.h"
 #include "QueryEngine/ExternalCacheInvalidators.h"
 #include "QueryEngine/GpuInitGroups.h"
+#include "QueryEngine/GpuOomRetryPolicy.h"
 #include "QueryEngine/JoinHashTable/BaselineJoinHashTable.h"
 #include "QueryEngine/JoinHashTable/HashJoinFallback.h"
 #include "QueryEngine/OutputBufferInitialization.h"
@@ -146,6 +147,7 @@ bool g_enable_runtime_query_interrupt{true};
 bool g_enable_non_kernel_time_query_interrupt{true};
 bool g_use_estimator_result_cache{true};
 bool g_enable_filtered_count_cache{false};
+bool g_enable_gpu_oom_retry_policy{false};
 unsigned g_pending_query_interrupt_freq{1000};
 double g_running_query_interrupt_freq{0.1};
 size_t g_gpu_smem_threshold{
@@ -8777,8 +8779,9 @@ int32_t Executor::executePlanWithoutGroupBy(
                                                  optimize_cuda_block_and_grid_sizes);
       output_memory_scope.reset(new OutVecOwner(out_vec));
     } catch (const OutOfMemory& e) {
-      LOG(WARNING) << "GPU kernel launch memory failure: device=GPU:" << device_id
-                   << " error=" << e.what();
+      LOG_IF(WARNING, g_enable_gpu_oom_retry_policy)
+          << "GPU kernel launch memory failure: device=GPU:" << device_id
+          << " error=" << e.what();
       return int32_t(ErrorCode::OUT_OF_GPU_MEM);
     } catch (const std::exception& e) {
       LOG(FATAL) << "Error launching the GPU kernel: " << e.what();
@@ -9049,8 +9052,9 @@ int32_t Executor::executePlanWithGroupBy(
           render_allocator_map_ptr,
           optimize_cuda_block_and_grid_sizes);
     } catch (const OutOfMemory& e) {
-      LOG(WARNING) << "GPU kernel launch memory failure: device=GPU:" << device_id
-                   << " error=" << e.what();
+      LOG_IF(WARNING, g_enable_gpu_oom_retry_policy)
+          << "GPU kernel launch memory failure: device=GPU:" << device_id
+          << " error=" << e.what();
       return int32_t(ErrorCode::OUT_OF_GPU_MEM);
     } catch (const OutOfRenderMemory&) {
       return int32_t(ErrorCode::OUT_OF_RENDER_MEM);
