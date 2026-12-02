@@ -10180,6 +10180,51 @@ TEST_F(Select, PerDeviceCardinalityShardedTable) {
   run_ddl_statement("DROP TABLE IF EXISTS pdc_test;");
 }
 
+TEST_F(Select, CompactGpuColumnarProjectionCountsOnlyCopiedRows) {
+  const auto dt = ExecutorDeviceType::GPU;
+  if (skip_tests(dt)) {
+    GTEST_SKIP() << "CUDA device required";
+  }
+  SKIP_WITH_TEMP_TABLES();
+  ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline,
+                        whole = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry,
+                        cache = g_use_query_resultset_cache] {
+    g_enable_result_reduction_pipeline = pipeline;
+    g_allow_cpu_retry = whole;
+    g_allow_query_step_cpu_retry = step;
+    g_use_query_resultset_cache = cache;
+  };
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = g_use_query_resultset_cache = false;
+  run_ddl_statement("DROP TABLE IF EXISTS compact_projection_rows;");
+  run_ddl_statement("CREATE TABLE compact_projection_rows (k INT NOT NULL);");
+  ScopeGuard drop = [] { run_ddl_statement("DROP TABLE compact_projection_rows;"); };
+  run_multiple_agg("INSERT INTO compact_projection_rows VALUES (1),(2),(3),(4),(5);",
+                   ExecutorDeviceType::CPU);
+  for (const bool pipeline : {false, true}) {
+    g_enable_result_reduction_pipeline = pipeline;
+    for (const bool empty : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "pipeline=" << pipeline << " empty=" << empty);
+      auto eo = QR::defaultExecutionOptionsForRunSQL();
+      eo.output_columnar_hint = true;
+      const auto rows = QR::get()->runSQL(
+          std::string("SELECT k + 10 FROM compact_projection_rows WHERE MOD(k, 7) = ") +
+              (empty ? "6;" : "4;"),
+          CompilationOptions::defaults(dt),
+          eo);
+      ASSERT_EQ(empty ? 0u : 1u, rows->rowCount());
+      if (!empty) {
+        ASSERT_EQ(dt, rows->getDeviceType());
+        ASSERT_TRUE(rows->getQueryMemDesc().didOutputColumnar());
+        const auto row = rows->getNextRow(false, false);
+        ASSERT_EQ(1u, row.size());
+        EXPECT_EQ(14, v<int64_t>(row.front()));
+      }
+      EXPECT_TRUE(rows->getNextRow(false, false).empty());
+    }
+  }
+}
+
 TEST_F(Select, FilteredProjectionSizingPreservesRowsAcrossDispatches) {
   run_ddl_statement("DROP TABLE IF EXISTS pdc_payload;");
   run_ddl_statement("DROP TABLE IF EXISTS pdc_keys;");
