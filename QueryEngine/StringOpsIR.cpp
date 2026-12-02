@@ -708,6 +708,9 @@ llvm::Value* CodeGenerator::codegenDictLike(
   CHECK_EQ(kENCODING_DICT, dict_like_arg_ti.get_compression());
   const auto sdp = executor()->getStringDictionaryProxy(
       dict_like_arg_ti.getStringDictKey(), executor()->getRowSetMemoryOwner(), true);
+  if (sdp->storageEntryCount() > 200000000) {
+    return nullptr;
+  }
   if (sdp->getDictKey().isTransientDict()) {
     // If we have a literal dictionary it was a product
     // of string ops applied to none-encoded strings, and
@@ -728,9 +731,11 @@ llvm::Value* CodeGenerator::codegenDictLike(
   CHECK_EQ(kENCODING_NONE, pattern_ti.get_compression());
   const auto& pattern_datum = pattern->get_constval();
   const auto& pattern_str = *pattern_datum.stringval;
+  // Pre-translation can append transient IDs without changing the stored generation.
   std::ostringstream cache_key;
   cache_key << "dict_like{dict:" << sdp->getDictKey()
-            << ",generation:" << sdp->getGeneration() << ",ilike:" << ilike
+            << ",generation:" << sdp->getGeneration()
+            << ",transients:" << sdp->transientEntryCount() << ",ilike:" << ilike
             << ",simple:" << is_simple
             << ",escape:" << static_cast<int>(static_cast<unsigned char>(escape_char))
             << ",pattern_size:" << pattern_str.size() << ",pattern:" << pattern_str

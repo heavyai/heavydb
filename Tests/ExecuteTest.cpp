@@ -12726,6 +12726,35 @@ TEST_F(Select, GpuSharedMemoryKeyedAndReductionPolicies) {
         {{0, 17, 2049}, {0, 19, 1}, {1, 5, 0}, {2, 11, 1}});
 }
 
+TEST_F(Select, DictionaryLikeIncludesNewTransientValues) {
+  SKIP_WITH_TEMP_TABLES();
+  ScopeGuard restore = [retry = g_allow_cpu_retry,
+                        step_retry = g_allow_query_step_cpu_retry,
+                        reuse = g_use_query_resultset_cache] {
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step_retry;
+    g_use_query_resultset_cache = reuse;
+  };
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = g_use_query_resultset_cache = false;
+  const std::string drop{"DROP TABLE IF EXISTS like_transients;"};
+  run_ddl_statement(drop);
+  ScopeGuard cleanup = [&] { run_ddl_statement(drop); };
+  run_ddl_statement("CREATE TABLE like_transients (s TEXT ENCODING DICT(32));");
+  run_multiple_agg("INSERT INTO like_transients VALUES ('abc');",
+                   ExecutorDeviceType::CPU);
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    SCOPED_TRACE(dt == ExecutorDeviceType::CPU ? "CPU" : "GPU");
+    const auto count = [&](const std::string& predicate) {
+      return v<int64_t>(run_simple_agg(
+          "SELECT COUNT(*) FROM like_transients WHERE " + predicate + ";", dt));
+    };
+    EXPECT_EQ(int64_t(1), count("s LIKE 'A%' OR UPPER(s) LIKE 'A%'"));
+    EXPECT_EQ(int64_t(0), count("s LIKE 'A%'"));
+    EXPECT_EQ(int64_t(1), count("UPPER(s) LIKE 'A%'"));
+  }
+}
+
 TEST_F(Select, SubstringPrefixEqualityOnNotNullDictionaryColumn) {
   SKIP_WITH_TEMP_TABLES();
   ScopeGuard restore = [retry = g_allow_cpu_retry,
