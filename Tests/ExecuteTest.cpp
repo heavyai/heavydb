@@ -13258,6 +13258,60 @@ TEST_F(Select, ExistenceCountPreservesDuplicatesNullsAndEmptyInputs) {
   }
 }
 
+TEST_F(Select, JoinHashSizeHintOnColdAndReusedTables) {
+  SKIP_WITH_TEMP_TABLES();
+  ScopeGuard restore = [bitmap = g_enable_bitmap_hashjoin,
+                        ranked = g_enable_ranked_bitmap_hashjoin,
+                        recycler = g_enable_data_recycler,
+                        cache = g_use_hashtable_cache,
+                        results = g_use_query_resultset_cache,
+                        retry = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry] {
+    g_enable_bitmap_hashjoin = bitmap;
+    g_enable_ranked_bitmap_hashjoin = ranked;
+    g_enable_data_recycler = recycler;
+    g_use_hashtable_cache = cache;
+    g_use_query_resultset_cache = results;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step;
+  };
+  g_enable_bitmap_hashjoin = g_enable_ranked_bitmap_hashjoin = false;
+  g_enable_data_recycler = true;
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = g_use_query_resultset_cache = false;
+  const auto drop = [] {
+    run_ddl_statement("DROP TABLE IF EXISTS cap_left;");
+    run_ddl_statement("DROP TABLE IF EXISTS cap_right;");
+  };
+  drop();
+  ScopeGuard cleanup = drop;
+  run_ddl_statement("CREATE TABLE cap_left(k INT);");
+  run_ddl_statement("CREATE TABLE cap_right(k INT);");
+  run_multiple_agg("INSERT INTO cap_left VALUES (1),(2);", ExecutorDeviceType::CPU);
+  run_multiple_agg("INSERT INTO cap_right VALUES (1),(3);", ExecutorDeviceType::CPU);
+  const auto count = [](const std::string& hint, ExecutorDeviceType dt) {
+    return run_multiple_agg(
+        "SELECT /*+ " + hint +
+            " */ COUNT(*) FROM cap_left a JOIN cap_right b ON a.k=b.k;",
+        dt);
+  };
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    for (const bool recycle : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << dt << " recycle=" << recycle);
+      g_use_hashtable_cache = recycle;
+      // A perfect one-to-one table for build keys 1 and 3 needs three 4-byte slots.
+      const auto rows = count("max_join_hashtable_size(12)", dt);
+      ASSERT_EQ(dt, rows->getDeviceType());
+      ASSERT_EQ(1u, rows->rowCount());
+      const auto row = rows->getNextRow(true, true);
+      ASSERT_EQ(1u, row.size());
+      EXPECT_EQ(1, v<int64_t>(row[0]));
+      EXPECT_THROW(count("max_join_hashtable_size(1)", dt), JoinHashTableTooBig);
+      EXPECT_THROW(count("g_max_join_hashtable_size(1)", dt), JoinHashTableTooBig);
+    }
+  }
+}
+
 TEST_F(Select, BitmapJoinsMatchSqliteForNullsDuplicatesAndRanges) {
   SKIP_WITH_TEMP_TABLES();
   BitmapHashJoinTestMode bitmap_mode;
@@ -13415,13 +13469,22 @@ TEST_F(Select, BitmapJoinsMatchSqliteForNullsDuplicatesAndRanges) {
         g_enable_ranked_bitmap_hashjoin = !semi_join && enable_layout;
         BitmapJoinHashTable::invalidateCache();
         RankedBitmapJoinHashTable::invalidateCache();
-        c(semi_join ? membership_query : payload_query, ExecutorDeviceType::GPU);
+        const auto& sql = semi_join ? membership_query : payload_query;
+        const auto capped = [&](const size_t bytes) {
+          return "SELECT /*+ g_max_join_hashtable_size(" + std::to_string(bytes) +
+                 ") */" + sql.substr(sizeof("SELECT") - 1);
+        };
+        c(capped(1 << 20), sql, ExecutorDeviceType::GPU);
         EXPECT_EQ(g_enable_bitmap_hashjoin,
                   gpu_entries(BitmapJoinHashTable::getHashTableCache(),
                               CacheItemType::BITMAP_HT) > 0);
         EXPECT_EQ(g_enable_ranked_bitmap_hashjoin,
                   gpu_entries(RankedBitmapJoinHashTable::getHashTableCache(),
                               CacheItemType::RANKED_BITMAP_HT) > 0);
+        if (enable_layout) {
+          EXPECT_THROW(run_multiple_agg(capped(1), ExecutorDeviceType::GPU),
+                       JoinHashTableTooBig);
+        }
       }
     }
   }
