@@ -50,6 +50,7 @@
 #include "QueryEngine/GpuOomRetryPolicy.h"
 #include "QueryEngine/JoinHashTable/BaselineJoinHashTable.h"
 #include "QueryEngine/JoinHashTable/HashJoinFallback.h"
+#include "QueryEngine/KernelLaunchPolicy.h"
 #include "QueryEngine/OutputBufferInitialization.h"
 #include "QueryEngine/QueryDispatchQueue.h"
 #include "QueryEngine/QueryEngine.h"
@@ -5774,17 +5775,26 @@ ResultSetPtr Executor::executeWorkUnitImpl(
             });
           }
         }
+        const auto device = query_comp_desc_owned->getDeviceType();
+        const auto policy =
+            kernel_launch::Policy::forDevice(device,
+                                             g_enable_gpu_oom_retry_policy,
+                                             g_enable_result_reduction_pipeline,
+                                             eo.max_gpu_kernel_concurrency);
         if (g_enable_executor_resource_mgr) {
-          launchKernelsViaResourceMgr(shared_context,
-                                      std::move(kernels),
-                                      query_comp_desc_owned->getDeviceType(),
-                                      ra_exe_unit.input_descs,
-                                      *query_mem_desc_owned,
-                                      eo,
-                                      available_cpus);
+          kernel_launch::launchBatches(
+              std::move(kernels), policy.batch_limit, [&](auto&& batch) {
+                launchKernelsViaResourceMgr(shared_context,
+                                            std::move(batch),
+                                            device,
+                                            ra_exe_unit.input_descs,
+                                            *query_mem_desc_owned,
+                                            policy,
+                                            available_cpus);
+              });
         } else {
           launchKernelsLocked(
-              shared_context, std::move(kernels), query_comp_desc_owned->getDeviceType());
+              shared_context, std::move(kernels), device, policy.batch_limit);
         }
         if (async_result_reducer) {
           shared_context.clearResultConsumer();
@@ -6737,13 +6747,16 @@ void Executor::launchKernelsImpl(SharedKernelContext& shared_context,
 void Executor::launchKernelsLocked(
     SharedKernelContext& shared_context,
     std::vector<std::unique_ptr<ExecutionKernel>>&& kernels,
-    const ExecutorDeviceType device_type) {
+    const ExecutorDeviceType device_type,
+    const size_t batch_limit) {
   auto clock_begin = timer_start();
   std::lock_guard<std::mutex> kernel_lock(kernel_mutex_);
   kernel_queue_time_ms_ += timer_stop(clock_begin);
 
-  launchKernelsImpl(
-      shared_context, std::move(kernels), device_type, Executor::auto_num_threads);
+  kernel_launch::launchBatches(std::move(kernels), batch_limit, [&](auto&& batch) {
+    launchKernelsImpl(
+        shared_context, std::move(batch), device_type, Executor::auto_num_threads);
+  });
 }
 
 void Executor::launchKernelsViaResourceMgr(
@@ -6752,68 +6765,31 @@ void Executor::launchKernelsViaResourceMgr(
     const ExecutorDeviceType device_type,
     const std::vector<InputDescriptor>& input_descs,
     const QueryMemoryDescriptor& query_mem_desc,
-    const ExecutionOptions& eo,
+    const kernel_launch::Policy& policy,
     const size_t available_cpus) {
   // CPU queries in general, plus some GPU queries, i.e. certain types of top-k sorts,
   // can generate more kernels than cores/GPU devices, so allow handle this for now
   // by capping the number of requested slots from GPU than actual GPUs
   const size_t num_kernels = kernels.size();
-  if (device_type == ExecutorDeviceType::GPU && eo.max_gpu_kernel_concurrency > 0 &&
-      num_kernels > eo.max_gpu_kernel_concurrency) {
-    const auto batch_size = eo.max_gpu_kernel_concurrency;
-    LOG(WARNING) << "Batching " << num_kernels << " GPU kernels into groups of "
-                 << batch_size << " for bounded retry execution.";
-    for (size_t batch_begin = 0; batch_begin < num_kernels; batch_begin += batch_size) {
-      std::vector<std::unique_ptr<ExecutionKernel>> kernel_batch;
-      const auto batch_end = std::min(batch_begin + batch_size, num_kernels);
-      kernel_batch.reserve(batch_end - batch_begin);
-      for (size_t kernel_idx = batch_begin; kernel_idx < batch_end; ++kernel_idx) {
-        kernel_batch.emplace_back(std::move(kernels[kernel_idx]));
-      }
-      launchKernelsViaResourceMgr(shared_context,
-                                  std::move(kernel_batch),
-                                  device_type,
-                                  input_descs,
-                                  query_mem_desc,
-                                  eo,
-                                  available_cpus);
-    }
-    return;
-  }
   const auto slot_resource_type =
       device_type == ExecutorDeviceType::GPU
           ? ExecutorResourceMgr_Namespace::ResourceType::GPU_SLOTS
           : ExecutorResourceMgr_Namespace::ResourceType::CPU_SLOTS;
-  const size_t max_compute_slots = std::max<size_t>(
-      size_t(1), executor_resource_mgr_->get_resource_info(slot_resource_type).second);
   const bool can_stream_kernel_results = shared_context.hasResultConsumer();
   auto const cap_slots =
       num_kernels > available_cpus && query_mem_desc.threadsCanReuseGroupByBuffers();
-  const size_t unconstrained_compute_slots =
-      can_stream_kernel_results || cap_slots ? std::min(num_kernels, max_compute_slots)
-                                             : num_kernels;
-  const size_t num_compute_slots =
-      device_type == ExecutorDeviceType::GPU && eo.max_gpu_kernel_concurrency > 0
-          ? std::min(unconstrained_compute_slots, eo.max_gpu_kernel_concurrency)
-          : unconstrained_compute_slots;
-  const size_t min_compute_slots =
-      can_stream_kernel_results && num_compute_slots > 0 ? size_t(1) : num_compute_slots;
-  const bool uses_bump_projection_kernel_per_fragment =
-      num_kernels > 1 && !kernels.empty() &&
-      kernels.front()->ra_exe_unit_.use_bump_allocator &&
-      query_mem_desc.getQueryDescriptionType() == QueryDescriptionType::Projection;
-  const size_t result_buffer_entry_count_per_kernel =
-      uses_bump_projection_kernel_per_fragment
-          ? query_mem_desc.getEntryCount() / num_kernels +
-                (query_mem_desc.getEntryCount() % num_kernels ? size_t(1) : size_t(0))
-          : query_mem_desc.getEntryCount();
-  const size_t cpu_result_mem_bytes_per_kernel = query_mem_desc.getBufferSizeBytes(
-      device_type, result_buffer_entry_count_per_kernel);
-  if (device_type == ExecutorDeviceType::GPU && eo.max_gpu_kernel_concurrency > 0 &&
-      num_compute_slots < unconstrained_compute_slots) {
-    LOG(WARNING) << "Limiting GPU kernel concurrency from " << unconstrained_compute_slots
-                 << " to " << num_compute_slots << " slots for bounded retry execution.";
-  }
+  const auto pool_slots =
+      can_stream_kernel_results || cap_slots
+          ? executor_resource_mgr_->get_resource_info(slot_resource_type).second
+          : num_kernels;
+  const auto slots = kernel_launch::slotRequest(
+      num_kernels, pool_slots, cap_slots, can_stream_kernel_results);
+  const size_t num_compute_slots = slots.max;
+  const size_t min_compute_slots = slots.min;
+  // This is a descriptor estimate, not the physical size of a bump allocation.
+  // Kernel-per-fragment projections allocate for their actual input, not its average.
+  const size_t cpu_result_mem_bytes_per_kernel =
+      query_mem_desc.getBufferSizeBytes(device_type);
 
   std::vector<std::pair<int32_t, FragmentsList>> kernel_fragments_list;
   kernel_fragments_list.reserve(num_kernels);
@@ -6892,8 +6868,7 @@ void Executor::launchKernelsViaResourceMgr(
   }
   const auto resource_wait_ms = timer_stop(clock_begin);
   kernel_queue_time_ms_ += resource_wait_ms;
-  const auto num_launch_threads =
-      device_type == ExecutorDeviceType::GPU ? num_gpu_slots : num_cpu_threads;
+  const auto num_launch_threads = policy.launchThreads(num_cpu_threads, num_gpu_slots);
   launchKernelsImpl(shared_context, std::move(kernels), device_type, num_launch_threads);
 }
 

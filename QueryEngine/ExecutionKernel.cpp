@@ -15,6 +15,7 @@
 #include "QueryEngine/ErrorHandling.h"
 #include "QueryEngine/Execute.h"
 #include "QueryEngine/ExternalExecutor.h"
+#include "QueryEngine/FragmentDispatchPolicy.h"
 #include "QueryEngine/GpuOomRetryPolicy.h"
 #include "QueryEngine/QueryEngine.h"
 #include "QueryEngine/SerializeToSql.h"
@@ -39,8 +40,19 @@ inline bool query_has_inner_join(const RelAlgExecutionUnit& ra_exe_unit) {
 
 inline bool projection_output_bounded_by_outer_table(
     const RelAlgExecutionUnit& ra_exe_unit) {
-  return !ra_exe_unit.join_quals.empty() &&
-         std::all_of(ra_exe_unit.join_quals.begin(),
+  if (ra_exe_unit.join_quals.empty() ||
+      ra_exe_unit.input_descs.size() != ra_exe_unit.join_quals.size() + 1) {
+    return false;
+  }
+  // An UNNEST in the projection can emit more than one row per outer row.
+  for (const auto* target : ra_exe_unit.target_exprs) {
+    std::list<const Analyzer::Expr*> unnests;
+    target->find_expr(is_unnest, unnests);
+    if (!unnests.empty()) {
+      return false;
+    }
+  }
+  return std::all_of(ra_exe_unit.join_quals.begin(),
                      ra_exe_unit.join_quals.end(),
                      [](const auto& join_condition) {
                        return join_condition.type == JoinType::SEMI ||
@@ -126,14 +138,17 @@ bool need_to_hold_chunk(const std::list<std::shared_ptr<Chunk_NS::Chunk>>& chunk
   return false;
 }
 
-RelAlgExecutionUnit make_ra_exe_unit_for_kernel_launch(const ExecutionKernel& kernel) {
-  auto ra_exe_unit = kernel.ra_exe_unit_;
-  if (kernel.applyDeferredSparseBaselineFilterBeforeCopy()) {
-    ra_exe_unit.apply_deferred_sparse_baseline_filter_before_copy = true;
-    ra_exe_unit.deferred_sparse_baseline_preserved_keys =
-        kernel.deferredSparseBaselinePreservedKeys();
+const RelAlgExecutionUnit& execution_unit_for_launch(
+    const ExecutionKernel& kernel,
+    std::optional<RelAlgExecutionUnit>& modified) {
+  if (!kernel.applyDeferredSparseBaselineFilterBeforeCopy()) {
+    return kernel.ra_exe_unit_;
   }
-  return ra_exe_unit;
+  auto& unit = modified.emplace(kernel.ra_exe_unit_);
+  unit.apply_deferred_sparse_baseline_filter_before_copy = true;
+  unit.deferred_sparse_baseline_preserved_keys =
+      kernel.deferredSparseBaselinePreservedKeys();
+  return unit;
 }
 
 [[noreturn]] void throw_query_execution_error(
@@ -157,6 +172,21 @@ RelAlgExecutionUnit make_ra_exe_unit_for_kernel_launch(const ExecutionKernel& ke
 }
 
 }  // namespace
+
+int64_t fragment_dispatch::kernel_per_fragment_projection_input_rows(
+    const RelAlgExecutionUnit& unit,
+    const ExecutorDeviceType device,
+    const std::vector<std::vector<int64_t>>& fragment_rows) {
+  if (g_enable_gpu_oom_retry_policy && device == ExecutorDeviceType::GPU &&
+      unit.use_bump_allocator && projection_output_bounded_by_outer_table(unit)) {
+    const auto rows = outer_table_rows(fragment_rows);
+    VLOG(2) << "Sizing SEMI/ANTI fragment bump projection for " << rows << " outer rows";
+    return rows;
+  }
+  const auto rows = all_input_rows(fragment_rows);
+  return query_has_inner_join(unit) ? rows * static_cast<int64_t>(unit.input_descs.size())
+                                    : rows;
+}
 
 const std::vector<uint64_t>& SharedKernelContext::getFragOffsets() {
   std::lock_guard<std::mutex> lock(all_frag_row_offsets_mutex_);
@@ -290,7 +320,8 @@ void ExecutionKernel::runImpl(Executor* executor,
                               const size_t thread_idx,
                               SharedKernelContext& shared_context) {
   CHECK(executor);
-  const auto ra_exe_unit_for_launch = make_ra_exe_unit_for_kernel_launch(*this);
+  std::optional<RelAlgExecutionUnit> modified_unit;
+  const auto& ra_exe_unit_for_launch = execution_unit_for_launch(*this, modified_unit);
   const auto memory_level = chosen_device_type == ExecutorDeviceType::GPU
                                 ? Data_Namespace::GPU_LEVEL
                                 : Data_Namespace::CPU_LEVEL;
@@ -417,22 +448,14 @@ void ExecutionKernel::runImpl(Executor* executor,
   int64_t total_num_input_rows{-1};
   if (kernel_dispatch_mode == ExecutorDispatchMode::KernelPerFragment &&
       query_mem_desc.getQueryDescriptionType() == QueryDescriptionType::Projection) {
-    if (projection_output_bounded_by_outer_table(ra_exe_unit_) &&
-        !fetch_result->fragment_info.num_rows.empty()) {
-      total_num_input_rows = outer_table_rows(fetch_result->fragment_info.num_rows);
-    } else {
-      total_num_input_rows = all_input_rows(fetch_result->fragment_info.num_rows);
-    }
+    total_num_input_rows = fragment_dispatch::kernel_per_fragment_projection_input_rows(
+        ra_exe_unit_, chosen_device_type, fetch_result->fragment_info.num_rows);
     VLOG(2) << "total_num_input_rows=" << total_num_input_rows;
     // TODO(adb): we may want to take this early out for all queries, but we are most
     // likely to see this query pattern on the kernel per fragment path (e.g. with HAVING
     // 0=1)
     if (total_num_input_rows == 0) {
       return;
-    }
-
-    if (query_has_inner_join(ra_exe_unit_)) {
-      total_num_input_rows *= ra_exe_unit_.input_descs.size();
     }
   }
 
@@ -650,7 +673,8 @@ void KernelSubtask::run(Executor* executor) {
 }
 
 void KernelSubtask::runImpl(Executor* executor) {
-  const auto ra_exe_unit_for_launch = make_ra_exe_unit_for_kernel_launch(kernel_);
+  std::optional<RelAlgExecutionUnit> modified_unit;
+  const auto& ra_exe_unit_for_launch = execution_unit_for_launch(kernel_, modified_unit);
   const auto arena_thread_idx = tbb::this_task_arena::current_thread_index();
   const size_t query_thread_idx =
       arena_thread_idx >= 0 ? static_cast<size_t>(arena_thread_idx) : thread_idx_;

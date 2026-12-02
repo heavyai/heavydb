@@ -12,6 +12,7 @@
 
 #include "../QueryEngine/Execute.h"
 #include "../QueryEngine/FragmentDispatchPolicy.h"
+#include "../QueryEngine/GpuOomRetryPolicy.h"
 #include "../QueryEngine/GroupByAndAggregate.h"
 #include "../QueryEngine/InputMetadata.h"
 #include "../QueryEngine/RelAlgExecutionUnit.h"
@@ -1673,6 +1674,45 @@ TEST(KernelPerFragmentProjectionDispatch, BalancesFragmentAlignedGpuBatches) {
   EXPECT_EQ(std::optional<size_t>(192),
             fragment_dispatch::projection_batched_fragment_output_upper_bound(
                 table_infos, /*max_rows_per_batch=*/200));
+}
+
+TEST(ProjectionOutputSizing, SemiAntiBumpCapacityUsesOnlyProvenOuterRows) {
+  ScopeGuard restore = [old = g_enable_gpu_oom_retry_policy] {
+    g_enable_gpu_oom_retry_policy = old;
+  };
+  using fragment_dispatch::kernel_per_fragment_projection_input_rows;
+  const auto gpu = ExecutorDeviceType::GPU;
+  const std::vector<std::vector<int64_t>> fragments{{2, 11}, {1, 7}};
+  QueryMemoryDescriptor desc(QueryDescriptionType::Projection, 0, 0, false, {8});
+  desc.addColSlotInfo({{8, 8}});
+  for (const auto join : {JoinType::SEMI, JoinType::ANTI, JoinType::INNER}) {
+    RelAlgExecutionUnit unit{{InputDescriptor(1, 1, 0), InputDescriptor(1, 2, 1)},
+                             {},
+                             {},
+                             {},
+                             {{{}, join}},
+                             {},
+                             {},
+                             nullptr,
+                             SortInfo(),
+                             0};
+    unit.use_bump_allocator = true;
+    for (const bool retry : {false, true}) {
+      g_enable_gpu_oom_retry_policy = retry;
+      const auto rows = kernel_per_fragment_projection_input_rows(unit, gpu, fragments);
+      const auto expected = join == JoinType::INNER ? 42 : (retry ? 3 : 21);
+      EXPECT_EQ(expected, rows);
+      EXPECT_EQ(desc.getRowSize() * expected, desc.getBufferSizeBytes(gpu, rows));
+      EXPECT_EQ(join == JoinType::INNER ? 14 : (retry ? 0 : 7),
+                kernel_per_fragment_projection_input_rows(unit, gpu, {{0, 7}}));
+      EXPECT_EQ(join == JoinType::INNER ? 42 : 21,
+                kernel_per_fragment_projection_input_rows(
+                    unit, ExecutorDeviceType::CPU, fragments));
+    }
+    unit.use_bump_allocator = false;
+    EXPECT_EQ(join == JoinType::INNER ? 42 : 21,
+              kernel_per_fragment_projection_input_rows(unit, gpu, fragments));
+  }
 }
 
 TEST(ProjectionOutputSizing, UsesOnlyCompleteDeviceAlignedPreflightCounts) {
