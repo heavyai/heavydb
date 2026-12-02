@@ -1496,7 +1496,11 @@ inline ResultSetRowIterator& ResultSetRowIterator::operator++(void) {
 
 class ResultSetManager {
  public:
+  enum class BaselineDestination { NewTable, ReuseKernelTableIfItFits };
   ResultSet* reduce(std::vector<ResultSet*>&, const size_t executor_id);
+  ResultSet* reduce(std::vector<ResultSet*>&,
+                    const size_t executor_id,
+                    BaselineDestination);
 
   std::shared_ptr<ResultSet> getOwnResultSet();
 

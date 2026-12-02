@@ -61,6 +61,7 @@ extern bool g_enable_watchdog;
 extern bool g_allow_cpu_retry;
 extern bool g_allow_query_step_cpu_retry;
 extern bool g_enable_result_reduction_pipeline;
+extern bool g_enable_partitioned_baseline_gpu_reduction;
 extern size_t g_max_memory_allocation_size;
 extern size_t g_parallel_top_min;
 extern size_t g_parallel_top_max;
@@ -3131,6 +3132,97 @@ void test_reduce_random_groups(const std::vector<TargetInfo>& target_infos,
   delete rse;
 }
 }  // namespace
+
+TEST(Reduce, BaselineKernelDestinationRequiresSpaceForTheUnion) {
+  auto owner = std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(),
+                                                   Executor::UNITARY_EXECUTOR_ID);
+  const std::vector<TargetInfo> targets{
+      TargetInfo{true, kCOUNT, SQLTypeInfo(kBIGINT), SQLTypeInfo(kNULLT), true, false}};
+  const auto pipeline = g_enable_result_reduction_pipeline;
+  const auto partitioned = g_enable_partitioned_baseline_gpu_reduction;
+  ScopeGuard restore = [&] {
+    g_enable_result_reduction_pipeline = pipeline;
+    g_enable_partitioned_baseline_gpu_reduction = partitioned;
+  };
+  struct Case {
+    const char* name;
+    size_t first_capacity, second_capacity;
+    size_t rows_per_source;
+    bool pipeline, partitioned, reuse;
+    size_t final_capacity;
+  };
+  const Case cases[]{{"Reuse", 1024, 1024, 2, false, false, true, 1024},
+                     {"Grow", 8, 8, 6, false, false, false, 24},
+                     {"LargerSource", 8, 32, 2, false, false, false, 32},
+                     {"Pipeline", 8, 8, 2, true, false, false, 32},
+                     {"Partitioned", 8, 8, 2, false, true, false, 32}};
+  for (auto columnar : {false, true}) {
+    for (const auto& c : cases) {
+      SCOPED_TRACE(::testing::Message() << c.name << " columnar=" << columnar);
+      g_enable_result_reduction_pipeline = c.pipeline;
+      g_enable_partitioned_baseline_gpu_reduction = c.partitioned;
+      auto desc = baseline_hash_two_col_desc(targets, 8);
+      desc.setOutputColumnar(columnar);
+      auto make_result = [&](const size_t capacity) {
+        desc.setEntryCount(capacity);
+        auto result = std::make_unique<ResultSet>(
+            targets, ExecutorDeviceType::CPU, desc, owner, 0, 0);
+        result->allocateStorage({0});
+        result->initializeStorage();
+        return result;
+      };
+      auto a = make_result(c.first_capacity);
+      auto b = make_result(c.second_capacity);
+      std::map<int64_t, int64_t> expected;
+      auto insert = [&](ResultSet& result, int64_t k, int64_t count) {
+        int64_t keys[]{k, -k};
+        auto data =
+            reinterpret_cast<int64_t*>(result.getStorage()->getUnderlyingBuffer());
+        const auto capacity = result.entryCount();
+        auto slot = columnar ? get_group_value_columnar(data, capacity, keys, 2)
+                             : get_group_value(data, capacity, keys, 2, 8, 3);
+        ASSERT_NE(nullptr, slot);
+        *slot = count;
+        expected[k] += count;
+      };
+      const auto rows_per_source = c.rows_per_source;
+      for (size_t i = 0; i < rows_per_source; ++i) {
+        insert(*a, i + 1, 10);
+        insert(*b, i + rows_per_source, 20);
+      }
+      ASSERT_EQ(rows_per_source, a->rowCount());
+      std::vector<ResultSet*> inputs{a.get(), b.get()};
+      ResultSetManager manager;
+      auto result =
+          manager.reduce(inputs,
+                         Executor::UNITARY_EXECUTOR_ID,
+                         ResultSetManager::BaselineDestination::ReuseKernelTableIfItFits);
+      ASSERT_EQ(c.reuse, result == a.get());
+      ASSERT_EQ(c.final_capacity, result->entryCount());
+      ASSERT_EQ(expected.size(), result->rowCount());
+      const auto n = result->entryCount();
+      auto data = reinterpret_cast<int64_t*>(result->getStorage()->getUnderlyingBuffer());
+      for (size_t i = 0; i < n; ++i) {
+        const auto key = data[columnar ? i : 3 * i];
+        if (key == EMPTY_KEY_64) {
+          continue;
+        }
+        ASSERT_EQ(-key, data[columnar ? i + n : 3 * i + 1]);
+        ASSERT_EQ(size_t{1}, expected.count(key));
+        EXPECT_EQ(expected.at(key), data[columnar ? i + 2 * n : 3 * i + 2]);
+        expected.erase(key);
+      }
+      EXPECT_TRUE(expected.empty());
+      const auto allocated =
+          manager.getOwnResultSet()
+              ? result->getQueryMemDesc().getBufferSizeBytes(ExecutorDeviceType::CPU)
+              : 0;
+      RecordProperty(
+          std::string(columnar ? "Columnar" : "Rowwise") + c.name + "NewBufferBytes",
+          std::to_string(allocated));
+    }
+  }
+}
 
 TEST(Iterate, PerfectHashOneCol) {
   const auto target_infos = generate_test_target_infos();
