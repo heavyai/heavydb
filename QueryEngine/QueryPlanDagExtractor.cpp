@@ -12,6 +12,8 @@
 #include "Visitors/QueryPlanDagChecker.h"
 
 extern bool g_is_test_env;
+extern bool g_enable_result_reduction_pipeline;
+extern bool g_enable_ranked_bitmap_hashjoin;
 
 namespace {
 struct IsEquivBinOp {
@@ -124,7 +126,8 @@ void QueryPlanDagExtractor::extractQueryPlanDagImpl(
   CHECK(res.has_value());
   top_node->setRelNodeDagId(res.value());
   dag_extractor.extracted_dag_.push_back(::toString(res.value()));
-  if (dag_extractor.analyze_join_ops_) {
+  if (dag_extractor.analyze_join_ops_ &&
+      (g_enable_result_reduction_pipeline || g_enable_ranked_bitmap_hashjoin)) {
     dag_extractor.addTableIdToNodeLink({0, static_cast<int32_t>(top_node->getId())},
                                        top_node);
   }
@@ -218,7 +221,8 @@ void QueryPlanDagExtractor::register_and_visit(const RelAlgNode* parent_node,
   auto res = global_dag_.addNodeIfAbsent(child_node);
   if (validateNodeId(child_node, res) &&
       registerNodeToDagCache(parent_node, child_node, res)) {
-    if (analyze_join_ops_) {
+    if (analyze_join_ops_ &&
+        (g_enable_result_reduction_pipeline || g_enable_ranked_bitmap_hashjoin)) {
       addTableIdToNodeLink({0, static_cast<int32_t>(child_node->getId())}, child_node);
     }
     for (size_t i = 0; i < child_node->inputCount(); i++) {

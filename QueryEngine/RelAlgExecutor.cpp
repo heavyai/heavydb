@@ -68,6 +68,7 @@ extern size_t g_max_memory_allocation_size;
 extern size_t g_default_max_groups_buffer_entry_guess;
 extern bool g_enable_system_tables;
 extern bool g_enable_result_reduction_pipeline;
+extern bool g_enable_ranked_bitmap_hashjoin;
 extern bool g_enable_deferred_lazy_fetch;
 
 namespace {
@@ -649,11 +650,30 @@ void RelAlgExecutor::addTemporaryTable(const int node_id,
   const auto inserted = temporary_tables_.emplace(node_id, result).second;
   CHECK(inserted) << "Failed to add temporary table (node_id: " << node_id << ")";
   if (source_node) {
-    auto source_node_snapshot = source_node->deepCopy();
-    CHECK(source_node_snapshot);
-    source_node_snapshot->clearContextData();
-    CHECK(temporary_table_source_nodes_.emplace(node_id, std::move(source_node_snapshot))
-              .second);
+    const auto needs_join_source = [&] {
+      // Foreign dictionary ids need scan provenance. A stored slot type alone
+      // also cannot describe, for example, both sides of a logical coercion.
+      const auto& meta = source_node->getOutputMetainfo();
+      const bool same_owner =
+          result->getRowSetMemOwner() &&
+          result->getRowSetMemOwner() == executor_->getRowSetMemoryOwner();
+      for (size_t i = 0; i < result->colCount(); ++i) {
+        const auto stored = result->getColType(i);
+        if ((!same_owner && stored.is_dict_encoded_string()) ||
+            (i < meta.size() && (meta[i].get_type_info() != stored ||
+                                 meta[i].get_physical_type_info() != stored))) {
+          return true;
+        }
+      }
+      return false;
+    };
+    if (g_enable_result_reduction_pipeline || g_enable_ranked_bitmap_hashjoin ||
+        needs_join_source()) {
+      auto snapshot = source_node->deepCopy();
+      CHECK(snapshot);
+      snapshot->clearContextData();
+      CHECK(temporary_table_source_nodes_.emplace(node_id, std::move(snapshot)).second);
+    }
     CHECK(temporary_table_source_info_
               .emplace(node_id,
                        TemporaryTableSourceInfo{source_node->toHash(),
