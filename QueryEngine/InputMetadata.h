@@ -39,6 +39,7 @@ class InputTableInfoCache {
 };
 
 ChunkMetadataMap synthesize_metadata(const ResultSet* rows);
+bool can_synthesize_fragment_bounds(const ResultSet& rows);
 
 size_t get_frag_count_of_table(const shared::TableKey& table_key, Executor* executor);
 

@@ -9600,7 +9600,10 @@ std::pair<bool, int64_t> Executor::skipFragment(
     const std::vector<uint64_t>& frag_offsets,
     const size_t frag_idx) {
   const auto& table_key = table_desc.getTableKey();
-  if (table_key.db_id <= 0 || table_key.table_id <= 0) {
+  const bool intermediate = table_key.db_id <= 0 || table_key.table_id <= 0;
+  if (intermediate &&
+      (g_enable_extended_fragment_skipping || simple_quals.empty() ||
+       (fragment.resultSet && !can_synthesize_fragment_bounds(*fragment.resultSet)))) {
     return {false, -1};
   }
 
@@ -9640,7 +9643,11 @@ std::pair<bool, int64_t> Executor::skipFragment(
       // is this possible?
       return {false, -1};
     }
-    if (!lhs->get_type_info().is_integer() && !lhs->get_type_info().is_decimal() &&
+    const bool use_decimal_bounds = g_enable_extended_fragment_skipping &&
+                                    lhs->get_type_info().is_decimal() &&
+                                    (rhs_const->get_type_info().is_decimal() ||
+                                     rhs_const->get_type_info().is_integer());
+    if (!lhs->get_type_info().is_integer() && !use_decimal_bounds &&
         !lhs->get_type_info().is_time() && !lhs->get_type_info().is_fp()) {
       continue;
     }
@@ -9677,6 +9684,10 @@ std::pair<bool, int64_t> Executor::skipFragment(
     bool is_rowid{false};
     size_t start_rowid{0};
     if (chunk_meta_it == fragment.getChunkMetadataMap().end()) {
+      // Intermediate results have no catalog descriptor or virtual rowid.
+      if (intermediate) {
+        continue;
+      }
       auto cd = get_column_descriptor({table_key, col_id});
       if (cd->isVirtualCol) {
         CHECK(cd->columnName == "rowid");
@@ -9742,11 +9753,13 @@ std::pair<bool, int64_t> Executor::skipFragment(
 
     auto rhs_val =
         CodeGenerator::codegenIntConst(rhs_const, &local_cgen_state)->getSExtValue();
-    bool rhs_value_is_valid{false};
-    std::tie(rhs_value_is_valid, rhs_val) = get_decimal_rhs_value_in_column_scale(
-        rhs_val, lhs_col->get_type_info(), rhs_const->get_type_info());
-    if (!rhs_value_is_valid) {
-      continue;
+    if (use_decimal_bounds) {
+      bool valid;
+      std::tie(valid, rhs_val) = get_decimal_rhs_value_in_column_scale(
+          rhs_val, lhs_col->get_type_info(), rhs_const->get_type_info());
+      if (!valid) {
+        continue;
+      }
     }
 
     bool skippable{false};
