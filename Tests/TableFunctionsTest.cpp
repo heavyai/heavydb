@@ -12,6 +12,7 @@
 #include "QueryEngine/ResultSet.h"
 #include "QueryEngine/TableFunctions/TableFunctionManager.h"
 #include "QueryRunner/QueryRunner.h"
+#include "Shared/scope.h"
 
 #ifndef BASE_PATH
 #define BASE_PATH "./tmp"
@@ -21,6 +22,10 @@ using QR = QueryRunner::QueryRunner;
 
 extern bool g_enable_table_functions;
 extern bool g_enable_dev_table_functions;
+extern bool g_enable_result_reduction_pipeline;
+extern bool g_use_query_resultset_cache;
+extern bool g_allow_cpu_retry;
+extern bool g_allow_query_step_cpu_retry;
 namespace {
 
 inline void run_ddl_statement(const std::string& stmt) {
@@ -606,6 +611,39 @@ class TableFunctions : public ::testing::Test {
     run_ddl_statement("DROP TABLE IF EXISTS bytes_test;");
   }
 };
+
+TEST_F(TableFunctions, CursorIncludesLastUnevenFragment) {
+  ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline,
+                        reuse = g_use_query_resultset_cache,
+                        retry = g_allow_cpu_retry,
+                        step_retry = g_allow_query_step_cpu_retry] {
+    g_enable_result_reduction_pipeline = pipeline;
+    g_use_query_resultset_cache = reuse;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step_retry;
+  };
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = g_use_query_resultset_cache = false;
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    for (bool pipeline : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << dt << ", pipeline=" << pipeline);
+      g_enable_result_reduction_pipeline = pipeline;
+      const auto rows = run_multiple_agg(
+          "SELECT out0 FROM TABLE(row_copier(CURSOR(SELECT d FROM tf_test), 1));", dt);
+      ASSERT_EQ(5u, rows->rowCount());
+      std::vector<double> values;
+      for (size_t i = 0; i < rows->rowCount(); ++i) {
+        const auto row = rows->getNextRow(false, false);
+        ASSERT_EQ(1u, row.size());
+        values.push_back(TestHelpers::v<double>(row.front()));
+      }
+      std::sort(values.begin(), values.end());
+      for (size_t i = 0; i < values.size(); ++i) {
+        EXPECT_NEAR(1.1 * i, values[i], 1e-10);
+      }
+    }
+  }
+}
 
 TEST_F(TableFunctions, BasicProjection) {
   for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
