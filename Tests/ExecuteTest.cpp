@@ -8169,6 +8169,88 @@ TEST_F(Select, SampleFloatSortUsesPhysicalWidth) {
   }
 }
 
+TEST_F(Select, MixedJoinKeysKeepSqlComparisonTypes) {
+  SKIP_WITH_TEMP_TABLES();
+  const auto cpu = ExecutorDeviceType::CPU;
+  const auto drop = [] {
+    run_ddl_statement("DROP TABLE IF EXISTS mixed_key_probe;");
+    run_ddl_statement("DROP TABLE IF EXISTS mixed_key_build;");
+  };
+  drop();
+  ScopeGuard cleanup = drop;
+  run_ddl_statement("CREATE TABLE mixed_key_probe (i INT, d DATE);");
+  run_ddl_statement(
+      "CREATE TABLE mixed_key_build (j BIGINT, s SMALLINT, f DOUBLE, t TIMESTAMP);");
+  run_multiple_agg(
+      "INSERT INTO mixed_key_probe VALUES "
+      "(1,'2020-01-01'),(2,'2020-01-02');",
+      cpu);
+  run_multiple_agg(
+      "INSERT INTO mixed_key_build VALUES "
+      "(1,1,1.5,'2020-01-01 01:00:00'),(2,2,2.0,'2020-01-02 00:00:00');",
+      cpu);
+  const std::string comma{" FROM mixed_key_probe a, mixed_key_build b WHERE "};
+  const std::string join{" FROM mixed_key_probe a JOIN mixed_key_build b ON "};
+  ScopeGuard restore = [old = g_trivial_loop_join_threshold] {
+    g_trivial_loop_join_threshold = old;
+  };
+  for (auto dt : {cpu, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    for (const auto& from : {comma, join}) {
+      for (const auto* pred : {"a.i=b.f", "a.d=b.t"}) {
+        const auto sql = "SELECT COUNT(*)" + from + pred + ";";
+        EXPECT_EQ(int64_t(1), v<int64_t>(run_simple_agg(sql, dt))) << sql;
+      }
+    }
+  }
+  g_trivial_loop_join_threshold = 1;
+  for (auto dt : {cpu, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    for (const auto* pred : {"a.i=b.j", "a.i=b.s", "a.i=b.j AND a.i=b.s"}) {
+      const auto sql = "SELECT COUNT(*)" + comma + pred + ";";
+      const auto rows = run_multiple_agg_no_loop_join(sql, dt);
+      EXPECT_EQ(int64_t(2), v<int64_t>(rows->getNextRow(true, true).at(0))) << sql;
+    }
+#ifdef HAVE_SYSTEM_TFS
+    const auto rows = run_multiple_agg_no_loop_join(
+        "SELECT COUNT(*) FROM mixed_key_probe a JOIN TABLE(generate_series(1,2)) b "
+        "ON a.i=b.generate_series;",
+        dt);
+    EXPECT_EQ(int64_t(2), v<int64_t>(rows->getNextRow(true, true).at(0)));
+#endif
+  }
+}
+
+TEST_F(Select, MixedWidthHashJoinCountsDuplicatesOnBothInputs) {
+  SKIP_WITH_TEMP_TABLES();
+  const auto cpu = ExecutorDeviceType::CPU;
+  const auto drop = [] {
+    run_ddl_statement("DROP TABLE IF EXISTS mixed_many_a;");
+    run_ddl_statement("DROP TABLE IF EXISTS mixed_many_b;");
+  };
+  drop();
+  ScopeGuard cleanup = drop;
+  run_ddl_statement("CREATE TABLE mixed_many_a (k INT);");
+  run_ddl_statement("CREATE TABLE mixed_many_b (k BIGINT);");
+  std::vector<std::string> values;
+  for (int k = 0; k < 3000; ++k) {
+    values.push_back("(" + std::to_string(k) + "),(" + std::to_string(k) + ")");
+    if (values.size() == 250) {
+      const std::string chunk = boost::algorithm::join(values, ",");
+      for (const std::string table : {"mixed_many_a", "mixed_many_b"}) {
+        run_multiple_agg("INSERT INTO " + table + " VALUES " + chunk + ";", cpu);
+      }
+      values.clear();
+    }
+  }
+  for (auto dt : {cpu, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    const auto rows = run_multiple_agg_no_loop_join(
+        "SELECT COUNT(*) FROM mixed_many_a a, mixed_many_b b WHERE a.k=b.k;", dt);
+    EXPECT_EQ(int64_t(12000), v<int64_t>(rows->getNextRow(true, true).at(0)));
+  }
+}
+
 TEST_F(Select, CastDecimalToDecimal) {
   run_ddl_statement("DROP TABLE IF EXISTS decimal_to_decimal_test;");
   run_ddl_statement("create table decimal_to_decimal_test (id INT, val DECIMAL(10,5));");
