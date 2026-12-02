@@ -27,6 +27,7 @@
 #include "QueryEngine/ExpressionRange.h"
 #include "QueryEngine/GpuSharedMemoryUtils.h"
 #include "QueryEngine/InputMetadata.h"
+#include "QueryEngine/JoinHashTable/PerfectJoinHashTable.h"
 #include "QueryEngine/QueryPlanDagExtractor.h"
 #include "QueryEngine/QueryTemplateGenerator.h"
 #include "QueryEngine/ResultSet.h"
@@ -151,6 +152,42 @@ TEST(ReductionInterrupt, MarksOnlyTheAssignedSession) {
   ASSERT_EQ(size_t(1), row.size());
   EXPECT_EQ(int64_t(5), TestHelpers::v<int64_t>(row.front()));
   EXPECT_TRUE(b1->getNextRow(false, false).empty());
+}
+
+TEST(HashJoinSizing, SparseResultOccupancyIsNotSlotCapacity) {
+  auto qr = QR::get();
+  qr->runDDLStatement("CREATE TABLE tmp_hash_sizing (k INT NOT NULL);");
+  ScopeGuard restore = [qr, pipeline = g_enable_result_reduction_pipeline] {
+    g_enable_result_reduction_pipeline = pipeline;
+    qr->runDDLStatement("DROP TABLE tmp_hash_sizing;");
+  };
+  qr->runSQL("INSERT INTO tmp_hash_sizing VALUES (1), (16), (16);",
+             ExecutorDeviceType::CPU);
+  auto result = qr->runSQL("SELECT k, COUNT(*) FROM tmp_hash_sizing GROUP BY k;",
+                           ExecutorDeviceType::CPU);
+  const auto capacity = result->entryCount();
+  ASSERT_EQ(2u, result->rowCount());
+  ASSERT_GT(capacity, 2u);
+  Fragmenter_Namespace::TableInfo info;
+  auto& fragment = info.fragments.emplace_back();
+  fragment.resultSet = result.get();
+  fragment.resultSetMutex = std::make_shared<std::mutex>();
+  auto owner = std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(),
+                                                   Executor::UNITARY_EXECUTOR_ID);
+  for (const bool pipeline : {false, true}) {
+    g_enable_result_reduction_pipeline = pipeline;
+    EXPECT_EQ(pipeline ? 2u : capacity, get_hash_join_table_num_tuples(info));
+    EXPECT_EQ(pipeline ? 2u : capacity, get_hash_join_fragment_num_tuples(info));
+    EXPECT_EQ(2 * capacity,
+              get_hash_join_table_slot_count(info, Data_Namespace::CPU_LEVEL));
+    ColumnarResults cols(owner,
+                         *result,
+                         2,
+                         {result->getColType(0), result->getColType(1)},
+                         Executor::UNITARY_EXECUTOR_ID,
+                         0);
+    EXPECT_EQ(2u, cols.size());
+  }
 }
 
 TEST(SparseArrowDictionary, StoredAndTransientIdsAcrossSegments) {

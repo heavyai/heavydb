@@ -22,6 +22,7 @@
 #include "QueryEngine/RuntimeFunctions.h"
 
 extern bool g_is_test_env;
+extern bool g_enable_result_reduction_pipeline;
 
 // let's only consider CPU hahstable recycler at this moment
 std::unique_ptr<HashtableRecycler> PerfectJoinHashTable::hash_table_cache_ =
@@ -168,20 +169,14 @@ const InputTableInfo& get_inner_query_info(
 }
 
 size_t get_hash_join_table_num_tuples(const Fragmenter_Namespace::TableInfo& table_info) {
-  if (!table_info.fragments.empty() && table_info.fragments.front().resultSet) {
-    return std::accumulate(table_info.fragments.begin(),
-                           table_info.fragments.end(),
-                           size_t(0),
-                           [](const size_t sum, const auto& fragment) {
-                             return sum + fragment.getNumTuples();
-                           });
-  }
-  return table_info.getNumTuples();
+  return g_enable_result_reduction_pipeline ? table_info.getNumTuples()
+                                            : table_info.getNumTuplesUpperBound();
 }
 
 size_t get_hash_join_fragment_num_tuples(
     const Fragmenter_Namespace::TableInfo& table_info) {
-  if (!table_info.fragments.empty() && table_info.fragments.front().resultSet) {
+  if (g_enable_result_reduction_pipeline && !table_info.fragments.empty() &&
+      table_info.fragments.front().resultSet) {
     return get_hash_join_table_num_tuples(table_info);
   }
   return table_info.getFragmentNumTuplesUpperBound();
@@ -189,7 +184,8 @@ size_t get_hash_join_fragment_num_tuples(
 
 size_t get_hash_join_table_slot_count(const Fragmenter_Namespace::TableInfo& table_info,
                                       const Data_Namespace::MemoryLevel memory_level) {
-  const auto num_tuples = get_hash_join_table_num_tuples(table_info);
+  // A planning estimate must not shrink the capacity of the build buffer.
+  const auto num_tuples = table_info.getNumTuplesUpperBound();
   if (num_tuples > HashJoin::MAX_NUM_HASH_ENTRIES / 2) {
     const auto requested_entries = num_tuples > std::numeric_limits<size_t>::max() / 2
                                        ? std::numeric_limits<size_t>::max()
