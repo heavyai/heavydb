@@ -14,6 +14,8 @@
 
 #include "../Parser/ParserNode.h"
 
+extern bool g_enable_deferred_lazy_fetch;
+
 namespace {
 
 llvm::CmpInst::Predicate llvm_icmp_pred(const SQLOps op_type) {
@@ -422,7 +424,9 @@ llvm::Value* CodeGenerator::codegenCmp(const Analyzer::BinOper* bin_oper,
   if (is_unnest(lhs) || is_unnest(rhs)) {
     throw std::runtime_error("Unnest not supported in comparisons");
   }
-  mark_comparison_columns_to_fetch(plan_state_, lhs, rhs);
+  if (g_enable_deferred_lazy_fetch) {
+    mark_comparison_columns_to_fetch(plan_state_, lhs, rhs);
+  }
   check_array_comp_cond(bin_oper);
   const auto& lhs_ti = lhs->get_type_info();
   const auto& rhs_ti = rhs->get_type_info();
