@@ -64,6 +64,7 @@ constexpr size_t local_dictionary_sort_max_result_rows{100000UL};
 constexpr size_t parallel_top_max_worker_count{64UL};
 extern size_t g_baseline_groupby_threshold;
 extern bool g_enable_result_reduction_pipeline;
+extern bool g_enable_deferred_lazy_fetch;
 extern bool g_enable_gpu_input_cpu_buffer_bypass;
 
 namespace {
@@ -1228,6 +1229,33 @@ void ResultSet::append(ResultSet& that) {
   if (this == &that) {
     throw std::invalid_argument("Cannot append a ResultSet to itself");
   }
+  // Ordinary kernel projections already have complete host storage. Test the
+  // actual fragment state too: callers can append results built under another policy.
+  const auto plain_projection = [](const ResultSet& rs) {
+    return rs.storage_ &&
+           rs.getQueryDescriptionType() == QueryDescriptionType::Projection &&
+           rs.device_columnar_fragments_.empty() &&
+           rs.device_rowwise_fragments_.empty() &&
+           rs.device_columnar_cpu_storage_valid_.load(std::memory_order_acquire) &&
+           rs.permutation_.empty() && !rs.isTruncated();
+  };
+  if (!g_enable_result_reduction_pipeline && !g_enable_deferred_lazy_fetch &&
+      plain_projection(*this) && plain_projection(that) &&
+      that.appended_storage_.empty() &&
+      that.storage_->getEntryCount() == that.query_mem_desc_.getEntryCount() &&
+      separate_varlen_storage_valid_ == that.separate_varlen_storage_valid_) {
+    const auto count = that.storage_->getEntryCount();
+    const auto before = query_mem_desc_.getEntryCount();
+    if (count > std::numeric_limits<size_t>::max() - before) {
+      throw std::overflow_error("ResultSet append entry count overflow");
+    }
+    retainAppendBacking(that);
+    invalidateCachedRowCount();
+    appended_storage_.push_back(std::move(that.storage_));
+    query_mem_desc_.setEntryCount(before + count);
+    appendHostInputs(that);
+    return;
+  }
   const auto has_non_empty_columnar_fragments = [](const auto& columns) {
     return std::any_of(columns.begin(), columns.end(), [](const auto& fragments) {
       return !fragments.empty();
@@ -1382,6 +1410,7 @@ void ResultSet::append(ResultSet& that) {
       appending_baseline_hash_results &&
       (target_entry_count == size_t(0) || baseline_hash_dense_for_reduction_) &&
       (appended_entry_count == size_t(0) || that.baseline_hash_dense_for_reduction_);
+  retainAppendBacking(that);
   invalidateCachedRowCount();
   if (that.storage_) {
     const auto that_base_entry_count =
@@ -1400,56 +1429,7 @@ void ResultSet::append(ResultSet& that) {
   }
   that.appended_storage_.clear();
   query_mem_desc_.setEntryCount(target_entry_count + appended_entry_count);
-  chunks_.insert(chunks_.end(), that.chunks_.begin(), that.chunks_.end());
-  const auto target_col_buffer_storage_count = col_buffers_.size();
-  const auto source_col_buffer_storage_count = that.col_buffers_.size();
-  if (!deferred_lazy_fetch_chunks_.empty() || !that.deferred_lazy_fetch_chunks_.empty()) {
-    CHECK_LE(deferred_lazy_fetch_chunks_.size(), target_col_buffer_storage_count);
-    CHECK_LE(that.deferred_lazy_fetch_chunks_.size(), source_col_buffer_storage_count);
-    deferred_lazy_fetch_chunks_.resize(target_col_buffer_storage_count);
-    auto source_deferred_lazy_fetch_chunks = that.deferred_lazy_fetch_chunks_;
-    source_deferred_lazy_fetch_chunks.resize(source_col_buffer_storage_count);
-    deferred_lazy_fetch_chunks_.insert(deferred_lazy_fetch_chunks_.end(),
-                                       source_deferred_lazy_fetch_chunks.begin(),
-                                       source_deferred_lazy_fetch_chunks.end());
-  }
-  deferred_lazy_fetch_columns_materialized_for_all_rows_.clear();
-  for (const auto& [local_col_idx, source_metadata] : that.lazy_fetch_source_metadata_) {
-    auto& target_metadata = lazy_fetch_source_metadata_[local_col_idx];
-    std::unordered_set<const ChunkMetadata*> seen_metadata;
-    seen_metadata.reserve(target_metadata.size() + source_metadata.size());
-    for (const auto& metadata : target_metadata) {
-      seen_metadata.insert(metadata.chunk_metadata.get());
-    }
-    for (const auto& metadata : source_metadata) {
-      if (metadata.chunk_metadata &&
-          seen_metadata.insert(metadata.chunk_metadata.get()).second) {
-        target_metadata.push_back(metadata);
-      }
-    }
-  }
-  col_buffers_.insert(
-      col_buffers_.end(), that.col_buffers_.begin(), that.col_buffers_.end());
-  col_buffer_layouts_.insert(col_buffer_layouts_.end(),
-                             that.col_buffer_layouts_.begin(),
-                             that.col_buffer_layouts_.end());
-  frag_offsets_.insert(
-      frag_offsets_.end(), that.frag_offsets_.begin(), that.frag_offsets_.end());
-  consistent_frag_sizes_.insert(consistent_frag_sizes_.end(),
-                                that.consistent_frag_sizes_.begin(),
-                                that.consistent_frag_sizes_.end());
-  chunk_iters_.insert(
-      chunk_iters_.end(), that.chunk_iters_.begin(), that.chunk_iters_.end());
-  if (separate_varlen_storage_valid_) {
-    serialized_varlen_buffer_.insert(
-        serialized_varlen_buffer_.end(),
-        std::make_move_iterator(that.serialized_varlen_buffer_.begin()),
-        std::make_move_iterator(that.serialized_varlen_buffer_.end()));
-    that.serialized_varlen_buffer_.clear();
-  }
-  for (auto& buff : that.literal_buffers_) {
-    literal_buffers_.push_back(std::move(buff));
-  }
+  appendHostInputs(that);
   if (!that.device_columnar_fragments_.empty()) {
     if (device_columnar_fragments_.size() < that.device_columnar_fragments_.size()) {
       device_columnar_fragments_.resize(that.device_columnar_fragments_.size());
@@ -1519,6 +1499,81 @@ void ResultSet::append(ResultSet& that) {
     if (combined_baseline_hash_dense) {
       setCachedRowCount(query_mem_desc_.getEntryCount());
     }
+  }
+}
+
+void ResultSet::retainAppendBacking(const ResultSet& that) {
+  // Storage, lazy columns and varlen slots can all borrow the source's memory.
+  // Ordinary partials share a query arena; an appended source can have others.
+  const auto retain = [](auto& owners, const auto& owner, const auto& primary) {
+    if (owner && owner != primary &&
+        std::find(owners.begin(), owners.end(), owner) == owners.end()) {
+      owners.push_back(owner);
+    }
+  };
+  retain(appended_host_owners_, that.row_set_mem_owner_, row_set_mem_owner_);
+  for (const auto& owner : that.appended_host_owners_) {
+    retain(appended_host_owners_, owner, row_set_mem_owner_);
+  }
+  if (that.cuda_allocator_ && that.cuda_allocator_ != cuda_allocator_ &&
+      that.mayHaveDevicePayload()) {
+    retain(appended_payload_owners_, that.cuda_allocator_, cuda_allocator_);
+  }
+  for (const auto& owner : that.appended_payload_owners_) {
+    retain(appended_payload_owners_, owner, cuda_allocator_);
+  }
+}
+
+void ResultSet::appendHostInputs(ResultSet& that) {
+  chunks_.insert(chunks_.end(), that.chunks_.begin(), that.chunks_.end());
+  const auto target_col_buffer_storage_count = col_buffers_.size();
+  const auto source_col_buffer_storage_count = that.col_buffers_.size();
+  if (!deferred_lazy_fetch_chunks_.empty() || !that.deferred_lazy_fetch_chunks_.empty()) {
+    CHECK_LE(deferred_lazy_fetch_chunks_.size(), target_col_buffer_storage_count);
+    CHECK_LE(that.deferred_lazy_fetch_chunks_.size(), source_col_buffer_storage_count);
+    deferred_lazy_fetch_chunks_.resize(target_col_buffer_storage_count);
+    auto source_deferred_lazy_fetch_chunks = that.deferred_lazy_fetch_chunks_;
+    source_deferred_lazy_fetch_chunks.resize(source_col_buffer_storage_count);
+    deferred_lazy_fetch_chunks_.insert(deferred_lazy_fetch_chunks_.end(),
+                                       source_deferred_lazy_fetch_chunks.begin(),
+                                       source_deferred_lazy_fetch_chunks.end());
+  }
+  deferred_lazy_fetch_columns_materialized_for_all_rows_.clear();
+  for (const auto& [local_col_idx, source_metadata] : that.lazy_fetch_source_metadata_) {
+    auto& target_metadata = lazy_fetch_source_metadata_[local_col_idx];
+    std::unordered_set<const ChunkMetadata*> seen_metadata;
+    seen_metadata.reserve(target_metadata.size() + source_metadata.size());
+    for (const auto& metadata : target_metadata) {
+      seen_metadata.insert(metadata.chunk_metadata.get());
+    }
+    for (const auto& metadata : source_metadata) {
+      if (metadata.chunk_metadata &&
+          seen_metadata.insert(metadata.chunk_metadata.get()).second) {
+        target_metadata.push_back(metadata);
+      }
+    }
+  }
+  col_buffers_.insert(
+      col_buffers_.end(), that.col_buffers_.begin(), that.col_buffers_.end());
+  col_buffer_layouts_.insert(col_buffer_layouts_.end(),
+                             that.col_buffer_layouts_.begin(),
+                             that.col_buffer_layouts_.end());
+  frag_offsets_.insert(
+      frag_offsets_.end(), that.frag_offsets_.begin(), that.frag_offsets_.end());
+  consistent_frag_sizes_.insert(consistent_frag_sizes_.end(),
+                                that.consistent_frag_sizes_.begin(),
+                                that.consistent_frag_sizes_.end());
+  chunk_iters_.insert(
+      chunk_iters_.end(), that.chunk_iters_.begin(), that.chunk_iters_.end());
+  if (separate_varlen_storage_valid_) {
+    serialized_varlen_buffer_.insert(
+        serialized_varlen_buffer_.end(),
+        std::make_move_iterator(that.serialized_varlen_buffer_.begin()),
+        std::make_move_iterator(that.serialized_varlen_buffer_.end()));
+    that.serialized_varlen_buffer_.clear();
+  }
+  for (auto& buff : that.literal_buffers_) {
+    literal_buffers_.push_back(std::move(buff));
   }
 }
 
@@ -1604,6 +1659,8 @@ ResultSetPtr ResultSet::copyForCache() {
             std::back_inserter(copied_rs->lazy_fetch_info_));
 
   copied_rs->permutation_ = permutation_;
+  // Copied slot and input buffers can still point into these host arenas.
+  copied_rs->appended_host_owners_ = appended_host_owners_;
   copied_rs->drop_first_ = drop_first_;
   copied_rs->keep_first_ = keep_first_;
   copied_rs->separate_varlen_storage_valid_ = separate_varlen_storage_valid_;
@@ -5684,12 +5741,39 @@ CudaAllocator* ResultSet::getCudaAllocator() const {
 }
 
 bool ResultSet::hasDeviceBufferOwnership() const {
-  if (cuda_allocator_ || !device_rowwise_fragments_.empty()) {
+  if (cuda_allocator_ || !appended_payload_owners_.empty() ||
+      !device_rowwise_fragments_.empty()) {
     return true;
   }
   return std::any_of(device_columnar_fragments_.begin(),
                      device_columnar_fragments_.end(),
                      [](const auto& fragments) { return !fragments.empty(); });
+}
+
+bool ResultSet::mayHaveDevicePayload() const {
+  if (!appended_payload_owners_.empty()) {
+    return true;
+  }
+  if (device_type_ != ExecutorDeviceType::GPU) {
+    return false;
+  }
+  for (size_t i = 0; i < targets_.size(); ++i) {
+    const auto& target = targets_[i];
+    const auto& ti = target.sql_type;
+    if (didOutputColumnar() && ti.usesFlatBuffer()) {
+      continue;
+    }
+    if (ti.is_geometry()) {
+      return true;
+    }
+    if (ti.is_array() || (ti.is_string() && ti.get_compression() == kENCODING_NONE)) {
+      if (!(separate_varlen_storage_valid_ && !target.is_agg) &&
+          !(i < lazy_fetch_info_.size() && lazy_fetch_info_[i].is_lazily_fetched)) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 void ResultSet::setCudaStream(const Executor* executor, int device_id) {
