@@ -156,6 +156,7 @@ std::vector<int64_t> translated_groupby_nulls(
 
 std::vector<int64_t> target_expr_proj_indices(const RelAlgExecutionUnit& ra_exe_unit) {
   if (ra_exe_unit.input_descs.size() > 1 ||
+      (g_enable_result_reduction_pipeline && ra_exe_unit.sort_info.offset != 0) ||
       !ra_exe_unit.sort_info.order_entries.empty()) {
     return {};
   }

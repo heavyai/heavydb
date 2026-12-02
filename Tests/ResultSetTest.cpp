@@ -65,6 +65,7 @@ extern bool g_enable_watchdog;
 extern bool g_allow_cpu_retry;
 extern bool g_allow_query_step_cpu_retry;
 extern bool g_enable_result_reduction_pipeline;
+extern bool g_enable_deferred_lazy_fetch;
 extern bool g_enable_partitioned_baseline_gpu_reduction;
 extern size_t g_max_memory_allocation_size;
 extern size_t g_parallel_top_min;
@@ -1200,12 +1201,13 @@ TEST(Sort, ParallelTopMergesSortedRanges) {
 }
 
 TEST(LazyFetch, GlobalRowIdsDoNotAliasAppendedStorageLocalRows) {
+  ScopeGuard restore = [saved = g_enable_result_reduction_pipeline] {
+    g_enable_result_reduction_pipeline = saved;
+  };
   const SQLTypeInfo bigint_ti(kBIGINT, false);
   const SQLTypeInfo null_ti(kNULLT, false);
   const std::vector<TargetInfo> target_infos{
       TargetInfo{false, kMIN, bigint_ti, null_ti, true, false}};
-  const std::vector<ColumnLazyFetchInfo> lazy_fetch_info{
-      ColumnLazyFetchInfo{true, 0, bigint_ti, false}};
   auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
   ASSERT_TRUE(executor);
   QueryMemoryDescriptor query_mem_desc(
@@ -1217,10 +1219,11 @@ TEST(LazyFetch, GlobalRowIdsDoNotAliasAppendedStorageLocalRows) {
   const std::array<int64_t, 2> first_storage_values{{100, 101}};
   const std::array<int64_t, 2> second_storage_values{{200, 201}};
   const auto make_result = [&](const std::array<int64_t, 2>& values,
-                               const int64_t first_fragment_offset) {
+                               const int64_t first_fragment_offset,
+                               const LazyRowId row_id) {
     auto result = std::make_unique<ResultSet>(
         target_infos,
-        lazy_fetch_info,
+        std::vector<ColumnLazyFetchInfo>{{true, 0, bigint_ti, row_id}},
         std::vector<std::vector<const int8_t*>>{
             {reinterpret_cast<const int8_t*>(values.data())}},
         ColumnBufferLayouts{},
@@ -1238,17 +1241,140 @@ TEST(LazyFetch, GlobalRowIdsDoNotAliasAppendedStorageLocalRows) {
     return result;
   };
 
-  auto first = make_result(first_storage_values, 0);
-  auto second = make_result(second_storage_values, 2);
-  first->append(*second);
-  first->moveToBegin();
+  for (const auto row_id :
+       {LazyRowId::Fragment, LazyRowId::Global, LazyRowId::StorageLocal}) {
+    g_enable_result_reduction_pipeline = row_id != LazyRowId::Fragment;
+    auto first = make_result(first_storage_values, 0, row_id);
+    auto second = make_result(second_storage_values, 2, row_id);
+    first->append(*second);
+    first->moveToBegin();
+    // Materialization can happen later; the saved convention belongs to the result.
+    g_enable_result_reduction_pipeline = !g_enable_result_reduction_pipeline;
 
-  const auto first_row = first->getNextRow(true, true);
-  ASSERT_EQ(first_row.size(), size_t(1));
-  EXPECT_EQ(v<int64_t>(first_row.front()), int64_t(100));
-  const auto second_row = first->getNextRow(true, true);
-  ASSERT_EQ(second_row.size(), size_t(1));
-  EXPECT_EQ(v<int64_t>(second_row.front()), int64_t(100));
+    const auto first_row = first->getNextRow(true, true);
+    ASSERT_EQ(first_row.size(), size_t(1));
+    EXPECT_EQ(v<int64_t>(first_row.front()), int64_t(100));
+    const auto second_row = first->getNextRow(true, true);
+    ASSERT_EQ(second_row.size(), size_t(1));
+    EXPECT_EQ(v<int64_t>(second_row.front()), row_id == LazyRowId::Global ? 100 : 200);
+    EXPECT_TRUE(first->getNextRow(true, true).empty());
+  }
+}
+
+TEST(LazyFetch, UnevenFragmentStartsIncludeTheFirstRow) {
+  const SQLTypeInfo ti(kBIGINT, false);
+  const std::vector<TargetInfo> targets{
+      {false, kMIN, ti, SQLTypeInfo(kNULLT, false), true, false}};
+  const auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+  const auto owner = std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(),
+                                                         Executor::UNITARY_EXECUTOR_ID);
+  const std::vector<std::vector<int64_t>> values{{11, 13}, {37}, {61, 67, 71}};
+  std::vector<std::vector<const int8_t*>> buffers;
+  for (const auto& fragment : values) {
+    buffers.push_back({reinterpret_cast<const int8_t*>(fragment.data())});
+  }
+  const std::vector<int64_t> expected{11, 13, 37, 61, 67, 71};
+  TestQueryMemoryDescriptor desc(
+      executor.get(), expected.size(), QueryDescriptionType::Projection);
+  desc.setGroupColWidths({8});
+  desc.addColSlotInfo({{8, 8}});
+  for (const auto convention : {LazyRowId::Fragment, LazyRowId::Global}) {
+    ResultSet rows(targets,
+                   {{true, 0, ti, convention}},
+                   buffers,
+                   {},
+                   {{0}, {2}, {3}},
+                   {-1},
+                   ExecutorDeviceType::CPU,
+                   0,
+                   -1,
+                   desc,
+                   owner,
+                   0,
+                   0);
+    auto* buffer = rows.allocateStorage({0})->getUnderlyingBuffer();
+    for (size_t i = 0; i < expected.size(); ++i) {
+      auto* row = buffer + i * desc.getRowSize();
+      write_int(row, i, 8);
+      write_int(row + desc.getColOffInBytes(0), i, 8);
+    }
+    for (const auto value : expected) {
+      const auto row = rows.getNextRow(false, false);
+      ASSERT_EQ(1u, row.size());
+      EXPECT_EQ(value, v<int64_t>(row[0]));
+    }
+    EXPECT_TRUE(rows.getNextRow(false, false).empty());
+  }
+}
+
+TEST(LazyFetch, UnsortedProjectionAcrossFragments) {
+  const auto qr = QR::get();
+  ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline,
+                        deferred = g_enable_deferred_lazy_fetch,
+                        cache = g_use_query_resultset_cache,
+                        retry = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry] {
+    g_enable_result_reduction_pipeline = pipeline;
+    g_enable_deferred_lazy_fetch = deferred;
+    g_use_query_resultset_cache = cache;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step;
+  };
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = g_use_query_resultset_cache = false;
+  const auto drop = [&] {
+    qr->runDDLStatement("DROP TABLE IF EXISTS lazy_projection_38;");
+  };
+  drop();
+  qr->runDDLStatement(
+      "CREATE TABLE lazy_projection_38(x INT, y INT, z INT) WITH (fragment_size=2);");
+  ScopeGuard cleanup = drop;
+  qr->runSQL(
+      "INSERT INTO lazy_projection_38 VALUES "
+      "(11,101,1),(13,103,0),(37,107,1),(61,109,1),(67,113,1);",
+      ExecutorDeviceType::CPU);
+  const auto td = qr->getCatalog()->getMetadataForTable("lazy_projection_38");
+  ASSERT_TRUE(td && td->fragmenter);
+  const auto table_info = td->fragmenter->getFragmentsForQuery();
+  std::vector<size_t> fragment_sizes;
+  for (const auto& fragment : table_info.fragments) {
+    fragment_sizes.push_back(fragment.getNumTuples());
+  }
+  ASSERT_EQ((std::vector<size_t>{2, 2, 1}), fragment_sizes);
+  const std::vector<std::pair<int64_t, int64_t>> expected{
+      {11, 101}, {37, 107}, {61, 109}, {67, 113}};
+  for (const auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    if (skip_tests(dt)) {
+      continue;
+    }
+    for (const bool pipeline : {false, true}) {
+      g_enable_result_reduction_pipeline = pipeline;
+      for (const bool deferred : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << "device=" << dt << " pipeline=" << pipeline
+                                          << " deferred=" << deferred);
+        g_enable_deferred_lazy_fetch = deferred;
+        const auto rows = qr->runSQL("SELECT x,y FROM lazy_projection_38 WHERE z>0;", dt);
+        ASSERT_EQ(dt, rows->getDeviceType());
+        ASSERT_EQ(2u, rows->getLazyFetchInfo().size());
+        ASSERT_EQ(2u, rows->getQueryMemDesc().targetGroupbyIndicesSize());
+        for (size_t target = 0; target < 2; ++target) {
+          const auto& info = rows->getLazyFetchInfo()[target];
+          ASSERT_TRUE(info.is_lazily_fetched);
+          EXPECT_EQ(0, rows->getQueryMemDesc().getTargetGroupbyIndex(target));
+          EXPECT_EQ(pipeline ? LazyRowId::StorageLocal : LazyRowId::Fragment,
+                    info.row_id);
+        }
+        std::vector<std::pair<int64_t, int64_t>> got;
+        for (size_t i = 0; i < expected.size(); ++i) {
+          const auto row = rows->getNextRow(false, false);
+          ASSERT_EQ(2u, row.size());
+          got.emplace_back(v<int64_t>(row[0]), v<int64_t>(row[1]));
+        }
+        EXPECT_TRUE(rows->getNextRow(false, false).empty());
+        std::sort(got.begin(), got.end());
+        EXPECT_EQ(expected, got);
+      }
+    }
+  }
 }
 
 #ifdef HAVE_CUDA

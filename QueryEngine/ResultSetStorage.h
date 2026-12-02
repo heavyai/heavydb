@@ -64,13 +64,16 @@
 
 struct ReductionCode;
 
+// Fragment: use the producing storage's fragment buffers (#924 convention).
+// StorageLocal: the target aliases projection key 0, which holds the raw scan
+// position. Global: a dedicated lazy slot holds the position plus fragment origin.
+enum class LazyRowId { Fragment, StorageLocal, Global };
+
 struct ColumnLazyFetchInfo {
   const bool is_lazily_fetched;
   const int local_col_id;
   const SQLTypeInfo type;
-  // Fixed-width columns from fragment-local table or temporary-result scans can emit
-  // lazy-fetch row ids local to their producing storage; varlen columns use global ids.
-  const bool use_storage_local_rowid;
+  const LazyRowId row_id{LazyRowId::Global};
 };
 
 struct OneIntegerColumnRow {

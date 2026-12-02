@@ -1369,6 +1369,8 @@ ResultSet::ColumnFragmentLookupResult ResultSet::resolveColumnFragment(
   CHECK_LT(static_cast<size_t>(storage_idx), col_buffers_.size());
   CHECK_GE(local_col_id, 0);
   const auto local_col_idx = static_cast<size_t>(local_col_id);
+  CHECK_LT(col_logical_idx, lazy_fetch_info_.size());
+  const auto row_id = lazy_fetch_info_[col_logical_idx].row_id;
   const auto column_buffer_layout_for = [&](const size_t candidate_storage_idx) {
     ColumnBufferLayout column_buffer_layout = ColumnBufferLayout::Fragment;
     if (candidate_storage_idx < col_buffer_layouts_.size() &&
@@ -1405,6 +1407,11 @@ ResultSet::ColumnFragmentLookupResult ResultSet::resolveColumnFragment(
         << " storage_idx=" << candidate_storage_idx
         << " col_logical_idx=" << col_logical_idx << " local_col_id=" << local_col_id;
 
+    if (row_id == LazyRowId::Fragment &&
+        col_buffers_[candidate_storage_idx].size() == size_t(1)) {
+      result.found = true;
+      return result;
+    }
     if (candidate_storage_idx >= frag_offsets_.size() ||
         frag_offsets_[candidate_storage_idx].empty()) {
       if (col_buffers_[candidate_storage_idx].size() == size_t(1)) {
@@ -1433,7 +1440,9 @@ ResultSet::ColumnFragmentLookupResult ResultSet::resolveColumnFragment(
           consistent_frag_sizes_[candidate_storage_idx][frag_offset_idx] != -1 &&
           consistent_frag_sizes_[candidate_storage_idx][frag_offset_idx] !=
               std::numeric_limits<int64_t>::max()) {
-        const auto relative_idx = resolved_global_idx - first_frag_offset;
+        const auto relative_idx = row_id == LazyRowId::Fragment
+                                      ? candidate_global_idx
+                                      : resolved_global_idx - first_frag_offset;
         if (relative_idx < int64_t(0)) {
           return resolved_result;
         }
@@ -1458,17 +1467,13 @@ ResultSet::ColumnFragmentLookupResult ResultSet::resolveColumnFragment(
       return resolved_result;
     };
 
-    const auto use_storage_local_rowid =
-        col_logical_idx < lazy_fetch_info_.size() &&
-        lazy_fetch_info_[col_logical_idx].is_lazily_fetched &&
-        lazy_fetch_info_[col_logical_idx].use_storage_local_rowid;
-    if (use_storage_local_rowid) {
+    if (row_id == LazyRowId::StorageLocal) {
       // Storage-local lazy row ids are relative to the producing storage. Fragment
       // offsets are global across appended storages, so translate them here.
       return resolve_global_idx(candidate_global_idx + first_frag_offset);
     }
 
-    if (candidate_global_idx >= first_frag_offset) {
+    if (row_id == LazyRowId::Fragment || candidate_global_idx >= first_frag_offset) {
       result = resolve_global_idx(candidate_global_idx);
       if (result.found) {
         return result;
@@ -1478,21 +1483,15 @@ ResultSet::ColumnFragmentLookupResult ResultSet::resolveColumnFragment(
   };
 
   auto lookup_result = find_fragment_for_storage(storage_idx, global_idx);
-  if (!lookup_result.found) {
-    CHECK_LT(col_logical_idx, lazy_fetch_info_.size());
-    const auto use_storage_local_rowid =
-        lazy_fetch_info_[col_logical_idx].is_lazily_fetched &&
-        lazy_fetch_info_[col_logical_idx].use_storage_local_rowid;
-    if (!use_storage_local_rowid) {
-      for (size_t candidate_storage_idx = 0; candidate_storage_idx < col_buffers_.size();
-           ++candidate_storage_idx) {
-        if (candidate_storage_idx == storage_idx) {
-          continue;
-        }
-        lookup_result = find_fragment_for_storage(candidate_storage_idx, global_idx);
-        if (lookup_result.found) {
-          break;
-        }
+  if (!lookup_result.found && row_id == LazyRowId::Global) {
+    for (size_t candidate_storage_idx = 0; candidate_storage_idx < col_buffers_.size();
+         ++candidate_storage_idx) {
+      if (candidate_storage_idx == storage_idx) {
+        continue;
+      }
+      lookup_result = find_fragment_for_storage(candidate_storage_idx, global_idx);
+      if (lookup_result.found) {
+        break;
       }
     }
   }
