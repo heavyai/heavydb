@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 #ifdef HAVE_CUDA
@@ -112,5 +113,6 @@ class CudaAllocator : public DeviceAllocator {
   Data_Namespace::DataMgr* data_mgr_;
   int device_id_;
   CUstream cuda_stream_;
-  std::shared_ptr<CudaReadyEventPool> ready_event_pool_;
+  mutable std::once_flag ready_event_pool_init_;
+  mutable std::shared_ptr<CudaReadyEventPool> ready_event_pool_;
 };

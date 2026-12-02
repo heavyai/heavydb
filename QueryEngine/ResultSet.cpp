@@ -1195,6 +1195,37 @@ size_t ResultSet::getCurrentRowBufferIndex() const {
   return crt_row_buff_idx_ - 1;
 }
 
+namespace {
+
+// A projected column can supply a logical value without supplying the physical
+// key (or, for perfect hash, the bin ordinal) needed by a rowwise reader.
+bool can_rebuild_group_rows_from_targets(const ResultSet& rows) {
+  const auto& desc = rows.getQueryMemDesc();
+  const auto& targets = rows.getTargetInfos();
+  if (desc.getQueryDescriptionType() == QueryDescriptionType::GroupByPerfectHash) {
+    return desc.hasKeylessHash() &&
+           std::all_of(targets.begin(), targets.end(), [](const auto& target) {
+             return target.is_agg;
+           });
+  }
+  CHECK(desc.getQueryDescriptionType() == QueryDescriptionType::GroupByBaselineHash);
+  for (size_t key = 0; key < desc.getGroupbyColCount(); ++key) {
+    bool projected = false;
+    for (size_t i = 0; i < desc.targetGroupbyIndicesSize(); ++i) {
+      if (desc.getTargetGroupbyIndex(i) == static_cast<int64_t>(key)) {
+        projected = true;
+        break;
+      }
+    }
+    if (!projected) {
+      return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
 void ResultSet::append(ResultSet& that) {
   if (this == &that) {
     throw std::invalid_argument("Cannot append a ResultSet to itself");
@@ -1221,34 +1252,6 @@ void ResultSet::append(ResultSet& that) {
     throw std::runtime_error("Cannot append ResultSets with incompatible varlen storage");
   }
 
-  const auto target_entry_count = query_mem_desc_.getEntryCount();
-  const auto appended_entry_count = that.query_mem_desc_.getEntryCount();
-  if (appended_entry_count > std::numeric_limits<size_t>::max() - target_entry_count) {
-    throw std::overflow_error("ResultSet append entry count overflow");
-  }
-  size_t that_appended_storage_entry_count{0};
-  for (const auto& storage : that.appended_storage_) {
-    const auto storage_entry_count = storage ? storage->getEntryCount() : size_t(0);
-    if (storage_entry_count >
-        std::numeric_limits<size_t>::max() - that_appended_storage_entry_count) {
-      throw std::overflow_error("ResultSet appended storage entry count overflow");
-    }
-    that_appended_storage_entry_count += storage_entry_count;
-  }
-  if (that_appended_storage_entry_count > appended_entry_count) {
-    throw std::runtime_error(
-        "ResultSet appended storage exceeds its declared entry count");
-  }
-  const bool appending_baseline_hash_results =
-      query_mem_desc_.getQueryDescriptionType() ==
-          QueryDescriptionType::GroupByBaselineHash &&
-      that.query_mem_desc_.getQueryDescriptionType() ==
-          QueryDescriptionType::GroupByBaselineHash;
-  const bool combined_baseline_hash_dense =
-      appending_baseline_hash_results &&
-      (target_entry_count == size_t(0) || baseline_hash_dense_for_reduction_) &&
-      (appended_entry_count == size_t(0) || that.baseline_hash_dense_for_reduction_);
-
   const auto device_columnar_covers_entries = [&](const ResultSet& result,
                                                   const bool has_columnar_fragments) {
     if (result.query_mem_desc_.getEntryCount() == size_t(0)) {
@@ -1260,7 +1263,8 @@ void ResultSet::append(ResultSet& that) {
     const auto query_type = result.query_mem_desc_.getQueryDescriptionType();
     if (query_type == QueryDescriptionType::GroupByPerfectHash ||
         query_type == QueryDescriptionType::GroupByBaselineHash) {
-      return result.device_columnar_fragments_cover_logical_rows_;
+      return result.device_columnar_fragments_cover_logical_rows_ &&
+             can_rebuild_group_rows_from_targets(result);
     }
     if (query_type != QueryDescriptionType::Projection &&
         query_type != QueryDescriptionType::TableFunction) {
@@ -1316,6 +1320,11 @@ void ResultSet::append(ResultSet& that) {
   const bool combined_rowwise_fragments_cover_entries =
       device_rowwise_covers_entries(*this, target_has_device_rowwise_fragments) &&
       device_rowwise_covers_entries(that, source_has_device_rowwise_fragments);
+  const bool perfect_append_without_full_bins =
+      query_mem_desc_.getQueryDescriptionType() ==
+          QueryDescriptionType::GroupByPerfectHash &&
+      (!combined_rowwise_fragments_cover_entries || entry_filter_applied_ ||
+       that.entry_filter_applied_);
 
   const auto has_valid_cpu_storage = [](const ResultSet& result) {
     const bool has_cpu_storage = result.storage_ || !result.appended_storage_.empty() ||
@@ -1326,8 +1335,8 @@ void ResultSet::append(ResultSet& that) {
   bool target_cpu_storage_valid = has_valid_cpu_storage(*this);
   bool source_cpu_storage_valid = has_valid_cpu_storage(that);
   if ((!target_cpu_storage_valid || !source_cpu_storage_valid) &&
-      !combined_columnar_fragments_cover_entries &&
-      !combined_rowwise_fragments_cover_entries) {
+      (perfect_append_without_full_bins || (!combined_columnar_fragments_cover_entries &&
+                                            !combined_rowwise_fragments_cover_entries))) {
     if (!target_cpu_storage_valid) {
       if (!storage_) {
         throw std::runtime_error(
@@ -1346,6 +1355,35 @@ void ResultSet::append(ResultSet& that) {
     }
   }
 
+  // A final sparse GPU result may have materialized as dense logical rows.
+  // Combine the actual host extents, not those from before the copy.
+  const auto target_entry_count = query_mem_desc_.getEntryCount();
+  const auto appended_entry_count = that.query_mem_desc_.getEntryCount();
+  if (appended_entry_count > std::numeric_limits<size_t>::max() - target_entry_count) {
+    throw std::overflow_error("ResultSet append entry count overflow");
+  }
+  size_t that_appended_storage_entry_count{0};
+  for (const auto& storage : that.appended_storage_) {
+    const auto storage_entry_count = storage ? storage->getEntryCount() : size_t(0);
+    if (storage_entry_count >
+        std::numeric_limits<size_t>::max() - that_appended_storage_entry_count) {
+      throw std::overflow_error("ResultSet appended storage entry count overflow");
+    }
+    that_appended_storage_entry_count += storage_entry_count;
+  }
+  if (that_appended_storage_entry_count > appended_entry_count) {
+    throw std::runtime_error(
+        "ResultSet appended storage exceeds its declared entry count");
+  }
+  const bool appending_baseline_hash_results =
+      query_mem_desc_.getQueryDescriptionType() ==
+          QueryDescriptionType::GroupByBaselineHash &&
+      that.query_mem_desc_.getQueryDescriptionType() ==
+          QueryDescriptionType::GroupByBaselineHash;
+  const bool combined_baseline_hash_dense =
+      appending_baseline_hash_results &&
+      (target_entry_count == size_t(0) || baseline_hash_dense_for_reduction_) &&
+      (appended_entry_count == size_t(0) || that.baseline_hash_dense_for_reduction_);
   invalidateCachedRowCount();
   if (that.storage_) {
     const auto that_base_entry_count =
@@ -1432,6 +1470,9 @@ void ResultSet::append(ResultSet& that) {
             that.device_rowwise_fragments_.end(),
             std::back_inserter(device_rowwise_fragments_));
   that.device_rowwise_fragments_.clear();
+  if (perfect_append_without_full_bins) {
+    clearDeviceRowwiseBufferFragments();
+  }
   device_columnar_fragments_cover_logical_rows_ =
       combined_columnar_fragments_cover_entries;
   device_columnar_fragments_form_dense_cpu_rows_ = false;
@@ -2579,6 +2620,11 @@ size_t ResultSet::rowCountImpl(const bool force_parallel) const {
   if (query_mem_desc_.getQueryDescriptionType() == QueryDescriptionType::Projection) {
     materializeDeviceColumnarCpuStorageIfNeeded();
     return binSearchRowCount();
+  }
+  if (query_mem_desc_.getQueryDescriptionType() ==
+      QueryDescriptionType::GroupByPerfectHash) {
+    // An explicit host count of raw bins must not inspect a deferred placeholder.
+    materializeDeviceColumnarCpuStorageIfNeeded();
   }
   if (targets_.empty()) {
     return parallelRowCount();
@@ -4392,7 +4438,7 @@ bool ResultSet::getDeviceRowwiseBufferFragments(
   const auto query_type = query_mem_desc_.getQueryDescriptionType();
   const bool can_expose_rowwise_group_by =
       query_type == QueryDescriptionType::GroupByBaselineHash ||
-      query_type == QueryDescriptionType::GroupByPerfectHash;
+      (query_type == QueryDescriptionType::GroupByPerfectHash && !entry_filter_applied_);
   if (!can_expose_rowwise_group_by || query_mem_desc_.didOutputColumnar() ||
       (query_mem_desc_.hasKeylessHash() &&
        query_type != QueryDescriptionType::GroupByPerfectHash) ||
@@ -4549,7 +4595,8 @@ bool ResultSet::appendDeviceOnlyColumnarFragmentsFromCpuBaselineHashResult(
     const ResultSet& source) {
   if (query_mem_desc_.getQueryDescriptionType() !=
           QueryDescriptionType::GroupByBaselineHash ||
-      query_mem_desc_.didOutputColumnar()) {
+      query_mem_desc_.didOutputColumnar() ||
+      !can_rebuild_group_rows_from_targets(*this)) {
     return false;
   }
   const auto source_row_count = source.rowCount();
@@ -4604,10 +4651,13 @@ bool ResultSet::canDeferDeviceColumnarCpuMaterialization() const {
   if (columnar_projection_result && device_columnar_fragments_.empty()) {
     return false;
   }
+  const int64_t cached_row_count = cached_row_count_;
+  const bool unknown_perfect_hash_count =
+      query_type == QueryDescriptionType::GroupByPerfectHash &&
+      cached_row_count == uninitialized_cached_row_count;
   if (rowwise_group_by_result) {
-    const int64_t cached_row_count = cached_row_count_;
-    if (cached_row_count == uninitialized_cached_row_count || cached_row_count < 0 ||
-        static_cast<size_t>(cached_row_count) > entryCount()) {
+    if (!unknown_perfect_hash_count &&
+        (cached_row_count < 0 || static_cast<size_t>(cached_row_count) > entryCount())) {
       return false;
     }
     if (query_type == QueryDescriptionType::GroupByBaselineHash &&
@@ -4634,7 +4684,6 @@ bool ResultSet::canDeferDeviceColumnarCpuMaterialization() const {
     }
   }
   if (rowwise_projection_result) {
-    const int64_t cached_row_count = cached_row_count_;
     if (cached_row_count == uninitialized_cached_row_count || cached_row_count < 0 ||
         static_cast<size_t>(cached_row_count) != entryCount()) {
       return false;
@@ -4655,7 +4704,10 @@ bool ResultSet::canDeferDeviceColumnarCpuMaterialization() const {
       return true;
     }
   }
-  if (rowwise_projection_result) {
+  // A raw perfect-hash view can defer with unknown occupancy only when its
+  // rowwise fragments cover every physical bin (the branch above).
+  if (rowwise_projection_result || unknown_perfect_hash_count ||
+      (rowwise_group_by_result && !can_rebuild_group_rows_from_targets(*this))) {
     return false;
   }
   if (device_columnar_fragments_.empty()) {
@@ -4680,7 +4732,9 @@ void ResultSet::markDeviceColumnarCpuStorageInvalid() const {
   device_columnar_cpu_storage_valid_.store(false, std::memory_order_release);
   const int64_t cached_row_count = cached_row_count_;
   if (cached_row_count == uninitialized_cached_row_count) {
-    setCachedRowCount(entryCount());
+    if (getQueryDescriptionType() != QueryDescriptionType::GroupByPerfectHash) {
+      setCachedRowCount(entryCount());
+    }
   } else {
     CHECK_GE(cached_row_count, 0);
     CHECK_LE(static_cast<size_t>(cached_row_count), entryCount());
@@ -4902,6 +4956,7 @@ void ResultSet::materializeDeviceColumnarCpuStorageIfNeeded() const {
 
   if ((device_columnar_fragments_cover_cpu_baseline_boundary_rows_ ||
        device_columnar_fragments_form_dense_cpu_rows_) &&
+      can_rebuild_group_rows_from_targets(*this) &&
       device_columnar_fragments_cover_result && device_columnar_entry_count > size_t(0)) {
     query_mem_desc_.setEntryCount(device_columnar_entry_count);
     resize_storage_entry_counts_to(device_columnar_entry_count);
@@ -5199,11 +5254,12 @@ bool ResultSet::getDeviceColumnarBufferFragments(
       return false;
     }
   }
+  if (can_expose_group_by_device_fragments &&
+      !device_columnar_fragments_cover_logical_rows_) {
+    return false;
+  }
   const auto result_row_count = rowCount();
   if (can_expose_group_by_device_fragments) {
-    if (!device_columnar_fragments_cover_logical_rows_) {
-      return false;
-    }
     fragments = device_columnar_fragments_[column_idx];
     const auto fragment_entry_count = std::accumulate(
         fragments.begin(),

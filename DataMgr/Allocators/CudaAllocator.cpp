@@ -105,8 +105,6 @@ CudaAllocator::CudaAllocator(Data_Namespace::DataMgr* data_mgr,
   const auto cuda_mgr = data_mgr_->getCudaMgr();
   CHECK(cuda_mgr);
   cuda_mgr->setContext(device_id);
-  ready_event_pool_ = std::make_shared<CudaReadyEventPool>(
-      cuda_mgr->getDeviceContexts().at(device_id), device_id);
 #endif  // HAVE_CUDA
 }
 
@@ -232,7 +230,10 @@ std::shared_ptr<CudaStreamReadyEvent> CudaAllocator::recordReadyEvent() const {
   const auto cuda_mgr = data_mgr_->getCudaMgr();
   CHECK(cuda_mgr);
   cuda_mgr->setContext(device_id_);
-  CHECK(ready_event_pool_);
+  std::call_once(ready_event_pool_init_, [&] {
+    ready_event_pool_ = std::make_shared<CudaReadyEventPool>(
+        cuda_mgr->getDeviceContexts().at(device_id_), device_id_);
+  });
   auto ready_event =
       std::make_shared<CudaStreamReadyEvent>(ready_event_pool_, device_id_);
   CudaMgr_Namespace::check_error(cuEventRecord(ready_event->event(), cuda_stream_));

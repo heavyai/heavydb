@@ -13259,6 +13259,84 @@ TEST_F(Select, ExistenceCountPreservesDuplicatesNullsAndEmptyInputs) {
   }
 }
 
+TEST_F(Select, SparsePerfectHashBinsAreNotResultRows) {
+  SKIP_WITH_TEMP_TABLES();
+  const std::string drop{"DROP TABLE IF EXISTS sparse_perfect_bins;"};
+  run_ddl_statement(drop);
+  ScopeGuard cleanup = [&] { run_ddl_statement(drop); };
+  run_ddl_statement("CREATE TABLE sparse_perfect_bins (k INT);");
+  run_multiple_agg("INSERT INTO sparse_perfect_bins VALUES (0),(20000),(0);",
+                   ExecutorDeviceType::CPU);
+  ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline] {
+    g_enable_result_reduction_pipeline = pipeline;
+  };
+  for (const bool pipeline : {false, true}) {
+    g_enable_result_reduction_pipeline = pipeline;
+    for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+      SKIP_NO_GPU();
+      const auto rows =
+          run_multiple_agg("SELECT COUNT(*) FROM sparse_perfect_bins GROUP BY k;", dt);
+      EXPECT_EQ(size_t(2), rows->rowCount());
+      EXPECT_EQ(int64_t(2),
+                v<int64_t>(run_simple_agg("SELECT COUNT(*) FROM (SELECT k, COUNT(*) FROM "
+                                          "sparse_perfect_bins GROUP BY k) g;",
+                                          dt)));
+    }
+  }
+}
+
+TEST_F(Select, PerfectHashHavingAfterFinalMerge) {
+  SKIP_WITH_TEMP_TABLES();
+  constexpr auto dt = ExecutorDeviceType::GPU;
+  SKIP_NO_GPU_P(dt);
+  ResultReductionPipelineTestMode mode;
+  ScopeGuard restore = [columnar = g_enable_columnar_output,
+                        cache = g_use_query_resultset_cache] {
+    g_enable_columnar_output = columnar;
+    g_use_query_resultset_cache = cache;
+  };
+  g_enable_columnar_output = g_use_query_resultset_cache = false;
+  const std::string drop{"DROP TABLE IF EXISTS retained_having;"};
+  run_ddl_statement(drop);
+  ScopeGuard cleanup = [&] { run_ddl_statement(drop); };
+  run_ddl_statement(
+      "CREATE TABLE retained_having (k BIGINT NOT NULL, v BIGINT NOT NULL)"
+      " WITH (FRAGMENT_SIZE=4);");
+  for (int fragment = 0; fragment < 2; ++fragment) {
+    run_multiple_agg("INSERT INTO retained_having VALUES (0,2),(1,5),(0,2),(1,5);",
+                     ExecutorDeviceType::CPU);
+  }
+  constexpr int64_t scale = int64_t{1} << 22;
+  for (const bool pipeline : {false, true}) {
+    g_enable_result_reduction_pipeline = pipeline;
+    for (const int threshold : {15, 21}) {
+      SCOPED_TRACE(::testing::Message() << "pipeline=" << pipeline << " > " << threshold);
+      const auto rows = run_multiple_agg("SELECT k * " + std::to_string(scale) +
+                                             " AS g, SUM(v) FROM retained_having"
+                                             " GROUP BY g HAVING SUM(v) > " +
+                                             std::to_string(threshold) + ";",
+                                         dt);
+      ASSERT_TRUE(rows);
+      if (pipeline) {
+        RecordProperty("returned_perfect_filter_" + std::to_string(threshold),
+                       rows->isEntryFilterApplied() ? 1 : 0);
+      }
+      EXPECT_EQ(rows->rowCount(), threshold == 15 ? 1u : 0u);
+      for (int read = 0; read < 2; ++read) {
+        rows->moveToBegin();
+        if (threshold == 15) {
+          // Neither fragment passes HAVING alone. Only their sum at this bin does.
+          const auto row = rows->getNextRow(false, false);
+          ASSERT_EQ(row.size(), size_t(2));
+          EXPECT_EQ(v<int64_t>(row[0]), scale);
+          EXPECT_EQ(v<int64_t>(row[1]), 20);
+        }
+        EXPECT_TRUE(rows->getNextRow(false, false).empty());
+      }
+    }
+  }
+}
+
 TEST_F(Select, JoinHashSizeHintOnColdAndReusedTables) {
   SKIP_WITH_TEMP_TABLES();
   ScopeGuard restore = [bitmap = g_enable_bitmap_hashjoin,
