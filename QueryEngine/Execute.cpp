@@ -8742,6 +8742,8 @@ int32_t Executor::executePlanWithoutGroupBy(
     CpuCompilationContext* cpu_generated_code =
         dynamic_cast<CpuCompilationContext*>(compilation_result.generated_code.get());
     CHECK(cpu_generated_code);
+    auto active_kernel =
+        registerCpuKernelInterrupt(allow_runtime_interrupt, with_dynamic_watchdog);
     out_vec = query_exe_context->launchCpuCode(ra_exe_unit,
                                                cpu_generated_code,
                                                hoist_literals,
@@ -8778,6 +8780,8 @@ int32_t Executor::executePlanWithoutGroupBy(
                                                  render_allocator_map_ptr,
                                                  optimize_cuda_block_and_grid_sizes);
       output_memory_scope.reset(new OutVecOwner(out_vec));
+    } catch (const QueryExecutionError& e) {
+      return e.getErrorCode();
     } catch (const OutOfMemory& e) {
       LOG_IF(WARNING, g_enable_gpu_oom_retry_policy)
           << "GPU kernel launch memory failure: device=GPU:" << device_id
@@ -9015,6 +9019,8 @@ int32_t Executor::executePlanWithGroupBy(
     CpuCompilationContext* cpu_generated_code =
         dynamic_cast<CpuCompilationContext*>(compilation_result.generated_code.get());
     CHECK(cpu_generated_code);
+    auto active_kernel =
+        registerCpuKernelInterrupt(allow_runtime_interrupt, with_dynamic_watchdog);
     query_exe_context->launchCpuCode(ra_exe_unit_copy,
                                      cpu_generated_code,
                                      hoist_literals,
@@ -9051,6 +9057,8 @@ int32_t Executor::executePlanWithGroupBy(
           join_hash_table_ptrs,
           render_allocator_map_ptr,
           optimize_cuda_block_and_grid_sizes);
+    } catch (const QueryExecutionError& e) {
+      return e.getErrorCode();
     } catch (const OutOfMemory& e) {
       LOG_IF(WARNING, g_enable_gpu_oom_retry_policy)
           << "GPU kernel launch memory failure: device=GPU:" << device_id
@@ -9262,9 +9270,9 @@ size_t Executor::maxCpuSlabSize() const {
   return max_cpu_slab_size_;
 }
 
-int64_t Executor::deviceCycles(int milliseconds) const {
+uint64_t Executor::deviceCycles(int device_id, unsigned milliseconds) const {
   const auto& dev_props = cudaMgr()->getAllDeviceProperties();
-  return static_cast<int64_t>(dev_props.front().clockKhz) * milliseconds;
+  return static_cast<uint64_t>(dev_props.at(device_id).clockKhz) * milliseconds;
 }
 
 llvm::Value* Executor::castToFP(llvm::Value* value,
@@ -10588,10 +10596,6 @@ size_t Executor::getCudaAllocatorCount() const {
   return cuda_allocators_.size();
 }
 
-std::unordered_map<int, void*> const& Executor::getActiveKernelModule() {
-  return gpu_active_kernel_module_;
-}
-
 std::map<int, std::shared_ptr<Executor>> Executor::executors_;
 
 // contain the interrupt flag's status per query session
@@ -10603,7 +10607,6 @@ heavyai::shared_mutex Executor::executor_session_mutex_;
 
 heavyai::shared_mutex Executor::execute_mutex_;
 heavyai::shared_mutex Executor::executors_cache_mutex_;
-std::mutex Executor::gpu_active_modules_mutex_;
 std::mutex Executor::register_runtime_extension_functions_mutex_;
 std::mutex Executor::kernel_mutex_;
 

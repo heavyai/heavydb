@@ -64,6 +64,7 @@
 #include "Shared/funcannotations.h"
 #include "Shared/heavyai_shared_mutex.h"
 #include "Shared/measure.h"
+#include "Shared/scope.h"
 #include "Shared/thread_count.h"
 #include "Shared/toString.h"
 #include "StringDictionary/StringDictionary.h"
@@ -724,17 +725,14 @@ class Executor {
   void interrupt(const QuerySessionId& query_session = "",
                  const QuerySessionId& interrupt_session = "");
   void resetInterrupt();
+  ScopeGuard registerCpuKernelInterrupt(bool runtime, bool watchdog);
 
 #ifdef HAVE_CUDA
-  void initializeDynamicWatchdog(CUmodule module_ptr,
-                                 int device_id,
-                                 CUstream cuda_stream,
-                                 bool could_interrupt,
-                                 uint64_t cycle_budget,
-                                 unsigned time_limit) const;
-  void initializeRuntimeInterrupter(CUmodule module_ptr,
-                                    int device_id,
-                                    CUstream cuda_stream) const;
+  void registerGpuKernelInterrupt(CUmodule module,
+                                  int device_id,
+                                  CUstream stream,
+                                  bool runtime,
+                                  unsigned watchdog_time_limit) const;
 #endif
 
   // only for testing usage
@@ -1353,7 +1351,7 @@ class Executor {
   std::string generatePTX(const std::string&) const;
   void initializeNVPTXBackend() const;
 
-  int64_t deviceCycles(int milliseconds) const;
+  uint64_t deviceCycles(int device_id, unsigned milliseconds) const;
 
   struct GroupColLLVMValue {
     llvm::Value* translated_value;
@@ -1659,9 +1657,19 @@ class Executor {
   static const size_t auto_num_threads{size_t(0)};
 
   std::mutex gpu_exec_mutex_[max_gpu_count];
-  static std::mutex gpu_active_modules_mutex_;
-  mutable std::unordered_map<int, void*> gpu_active_kernel_module_;
-  std::unordered_map<int, void*> const& getActiveKernelModule();
+  mutable std::mutex active_kernels_mutex_;
+  size_t active_cpu_runtime_kernels_{0};
+  size_t active_cpu_watchdog_kernels_{0};
+  bool signalled_cpu_runtime_{false};
+  bool signalled_cpu_watchdog_{false};
+#ifdef HAVE_CUDA
+  struct ActiveGpuKernel {
+    CUmodule module;
+    bool runtime;
+    bool watchdog;
+  };
+  mutable std::unordered_map<int, ActiveGpuKernel> gpu_active_kernel_module_;
+#endif
 
   // indicates whether this executor has been interrupted
   std::atomic<bool> interrupted_{false};

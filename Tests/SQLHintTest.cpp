@@ -12,6 +12,7 @@
 #include "QueryEngine/Execute.h"
 #include "QueryEngine/QueryHint.h"
 #include "QueryEngine/RelAlgDagSerializer/Serializer.h"
+#include "QueryEngine/RuntimeFunctions.h"
 #include "QueryRunner/QueryRunner.h"
 
 namespace po = boost::program_options;
@@ -24,6 +25,8 @@ using namespace Catalog_Namespace;
 
 extern bool g_enable_table_functions;
 extern bool g_enable_test_table_functions;
+extern bool g_allow_cpu_retry;
+extern bool g_allow_query_step_cpu_retry;
 
 using QR = QueryRunner::QueryRunner;
 
@@ -1160,6 +1163,121 @@ TEST(QueryHint, Watchdog) {
     EXPECT_TRUE(check_serialized_rel_alg_dag(watchdog_off_query,
                                              {{QueryHint::kWatchdogOff, false}}));
   }
+}
+
+TEST(QueryHint, GpuWatchdogInterruptSignalsRegisteredModule) {
+#ifdef HAVE_CUDA
+  if (!QR::get()->gpusPresent()) {
+    GTEST_SKIP() << "Requires CUDA";
+  }
+  ScopeGuard restore = [watchdog = g_enable_dynamic_watchdog,
+                        non_kernel = g_enable_non_kernel_time_query_interrupt] {
+    g_enable_dynamic_watchdog = watchdog;
+    g_enable_non_kernel_time_query_interrupt = non_kernel;
+  };
+  g_enable_dynamic_watchdog = false;
+  g_enable_non_kernel_time_query_interrupt = true;
+  auto executor = Executor::getExecutor(1);
+  auto mgr = executor->getDataMgr()->getCudaMgr();
+  CUcontext previous;
+  ASSERT_EQ(CUDA_SUCCESS, cuCtxGetCurrent(&previous));
+  ScopeGuard restore_context = [previous] {
+    EXPECT_EQ(CUDA_SUCCESS, cuCtxSetCurrent(previous));
+  };
+  mgr->setContext(0);
+  // Only the module globals are used. No kernel is launched or timed out.
+  constexpr char ptx[] = R"ptx(
+.version 6.4
+.target sm_70
+.address_size 64
+.visible .global .align 8 .u64 dw_cycle_budget;
+.visible .global .align 8 .u64 dw_sm_cycle_start[1];
+.visible .global .align 4 .u32 dw_abort;
+.visible .global .align 4 .u32 runtime_interrupt_flag;
+.visible .entry unused() { ret; }
+)ptx";
+  CUmodule module;
+  ASSERT_EQ(CUDA_SUCCESS, cuModuleLoadData(&module, ptx));
+  ScopeGuard unload = [module] { EXPECT_EQ(CUDA_SUCCESS, cuModuleUnload(module)); };
+  CUdeviceptr dw, rt, budget;
+  size_t size;
+  ASSERT_EQ(CUDA_SUCCESS, cuModuleGetGlobal(&dw, &size, module, "dw_abort"));
+  ASSERT_EQ(sizeof(uint32_t), size);
+  ASSERT_EQ(CUDA_SUCCESS,
+            cuModuleGetGlobal(&rt, &size, module, "runtime_interrupt_flag"));
+  ASSERT_EQ(sizeof(uint32_t), size);
+  ASSERT_EQ(CUDA_SUCCESS, cuModuleGetGlobal(&budget, &size, module, "dw_cycle_budget"));
+  ASSERT_EQ(sizeof(uint64_t), size);
+  const std::string session = "hint-module-owner", submission = "hint-module-submission";
+  for (const bool watchdog : {true, false}) {
+    SCOPED_TRACE(watchdog);
+    executor->enrollQuerySession(session,
+                                 "SELECT",
+                                 submission,
+                                 executor->getExecutorId(),
+                                 QuerySessionStatus::RUNNING_QUERY_KERNEL);
+    ScopeGuard clear = [&] { executor->clearQuerySessionStatus(session, submission); };
+    ASSERT_EQ(CUDA_SUCCESS, cuMemsetD32(dw, 0, 1));
+    ASSERT_EQ(CUDA_SUCCESS, cuMemsetD32(rt, 0, 1));
+    ASSERT_EQ(CUDA_SUCCESS, cuMemsetD32(budget, 0, 2));
+    executor->registerGpuKernelInterrupt(
+        module, 0, nullptr, !watchdog, watchdog ? 10000 : 0);
+    ScopeGuard unregister = [&] { executor->unregisterActiveModule(0); };
+    uint64_t armed = 0;
+    ASSERT_EQ(CUDA_SUCCESS, cuMemcpyDtoH(&armed, budget, sizeof(armed)));
+    EXPECT_EQ(watchdog, armed != 0);
+    uint32_t signalled = 0;
+    ASSERT_EQ(CUDA_SUCCESS, cuMemcpyDtoH(&signalled, dw, sizeof(signalled)));
+    ASSERT_EQ(0u, signalled);
+    ASSERT_FALSE(check_interrupt());
+    executor->interrupt(session, session);
+    EXPECT_TRUE(executor->checkNonKernelTimeInterrupted());
+    ASSERT_EQ(CUDA_SUCCESS, cuMemcpyDtoH(&signalled, dw, sizeof(signalled)));
+    EXPECT_EQ(static_cast<uint32_t>(watchdog), signalled);
+    ASSERT_EQ(CUDA_SUCCESS, cuMemcpyDtoH(&signalled, rt, sizeof(signalled)));
+    EXPECT_EQ(static_cast<uint32_t>(!watchdog), signalled);
+    EXPECT_FALSE(check_interrupt());
+  }
+#else
+  GTEST_SKIP() << "Requires CUDA";
+#endif
+}
+
+TEST(QueryHint, GpuTimeLimitPartialBlock) {
+  constexpr auto gpu = ExecutorDeviceType::GPU;
+  if (skip_tests(gpu)) {
+    GTEST_SKIP() << "Requires CUDA";
+  }
+  ScopeGuard restore = [watchdog = g_enable_dynamic_watchdog,
+                        retry = g_allow_cpu_retry,
+                        step_retry = g_allow_query_step_cpu_retry,
+                        recycle = g_use_query_resultset_cache] {
+    g_enable_dynamic_watchdog = watchdog;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step_retry;
+    g_use_query_resultset_cache = recycle;
+  };
+  g_enable_dynamic_watchdog = false;
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = g_use_query_resultset_cache = false;
+  run_ddl_statement("CREATE TABLE wd_partial (k INT);");
+  ScopeGuard drop = [] { run_ddl_statement("DROP TABLE wd_partial;"); };
+  std::string insert = "INSERT INTO wd_partial VALUES ";
+  for (int i = 0; i <= 256; ++i) {
+    insert += (i ? ",(" : "(") + std::to_string(i) + ")";
+  }
+  run_query(insert + ";", ExecutorDeviceType::CPU);
+  const std::string query =
+      "SELECT /*+ query_time_limit(10000), cuda_block_size(128) */ "
+      "COUNT(*) FROM wd_partial WHERE MOD(k, 7) = 3;";
+  const auto hints = QR::get()->getParsedQueryHint(query);
+  ASSERT_TRUE(hints.isHintRegistered(QueryHint::kQueryTimeLimit));
+  ASSERT_TRUE(hints.isHintRegistered(QueryHint::kCudaBlockSize));
+  const auto result = run_query(query, gpu);
+  ASSERT_EQ(gpu, result->getDeviceType());
+  ASSERT_EQ(size_t(1), result->rowCount());
+  const auto row = result->getNextRow(true, false);
+  ASSERT_EQ(size_t(1), row.size());
+  EXPECT_EQ(int64_t(37), TestHelpers::v<int64_t>(row.front()));
 }
 
 TEST(QueryHint, DynamicWatchdog) {

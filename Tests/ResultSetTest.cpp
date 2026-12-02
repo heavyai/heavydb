@@ -22,6 +22,7 @@
 #include "QueryEngine/InPlaceSort.h"
 #endif
 #include "QueryEngine/Descriptors/RowSetMemoryOwner.h"
+#include "QueryEngine/ErrorHandling.h"
 #include "QueryEngine/Execute.h"
 #include "QueryEngine/ExpressionRange.h"
 #include "QueryEngine/GpuSharedMemoryUtils.h"
@@ -82,6 +83,75 @@ bool skip_tests(const ExecutorDeviceType device_type) {
     LOG(WARNING) << "GPU not available, skipping GPU tests"; \
     continue;                                                \
   }
+
+TEST(ReductionInterrupt, MarksOnlyTheAssignedSession) {
+  auto target = Executor::getExecutor(1);
+  auto other = Executor::getExecutor(2);
+  const std::string a = "reduction-owner-a", b = "reduction-owner-b", t = "submission";
+  ScopeGuard restore = [&,
+                        prior = g_enable_non_kernel_time_query_interrupt,
+                        watchdog = g_enable_dynamic_watchdog] {
+    target->clearQuerySessionStatus(a, t);
+    other->clearQuerySessionStatus(b, t);
+    g_enable_non_kernel_time_query_interrupt = prior;
+    g_enable_dynamic_watchdog = watchdog;
+  };
+  g_enable_non_kernel_time_query_interrupt = true;
+  g_enable_dynamic_watchdog = false;
+  const auto enroll = [&](const auto& executor, const std::string& session) {
+    executor->enrollQuerySession(session,
+                                 "SELECT",
+                                 t,
+                                 executor->getExecutorId(),
+                                 QuerySessionStatus::RUNNING_QUERY_KERNEL);
+    executor->updateQuerySessionStatus(session, t, QuerySessionStatus::RUNNING_REDUCTION);
+  };
+  enroll(target, a);
+  enroll(other, b);
+  ASSERT_FALSE(check_interrupt());
+  target->interrupt(a, a);
+  EXPECT_TRUE(target->checkNonKernelTimeInterrupted());
+  EXPECT_FALSE(other->checkNonKernelTimeInterrupted());
+  EXPECT_FALSE(check_interrupt());
+  // A cancellation arriving before registration cannot be cleared by a late launch.
+  EXPECT_THROW(target->registerCpuKernelInterrupt(true, false), QueryExecutionError);
+  EXPECT_NO_THROW(other->registerCpuKernelInterrupt(true, false));
+
+  const std::vector<TargetInfo> targets{
+      {true, kCOUNT, SQLTypeInfo(kBIGINT, false), SQLTypeInfo(kNULLT), true, false}};
+  auto desc = perfect_hash_one_col_desc(targets, 8, 7, 38, {8});
+  desc.setHasKeylessHash(false);
+  ASSERT_EQ(size_t(2 * sizeof(int64_t)), desc.getRowSize());
+  const auto partial = [&](const auto& executor, const int64_t count) {
+    auto owner = std::make_shared<RowSetMemoryOwner>(65536, executor->getExecutorId());
+    auto rs =
+        std::make_unique<ResultSet>(targets, ExecutorDeviceType::CPU, desc, owner, 0, 0);
+    auto storage = rs->allocateStorage();
+    rs->initializeStorage();
+    auto bin = reinterpret_cast<int64_t*>(storage->getUnderlyingBuffer());
+    bin[0] = 7;
+    bin[1] = count;
+    return rs;
+  };
+  auto a1 = partial(target, 2), a2 = partial(target, 3);
+  auto b1 = partial(other, 2), b2 = partial(other, 3);
+  // Use a single native loop for both invocations. The first bin is a poll point.
+  ResultSetReductionJIT jit(
+      desc, targets, a1->getTargetInitVals(), target->getExecutorId());
+  const auto code = jit.codegen();
+  ASSERT_NE(nullptr, code.func_ptr);
+  try {
+    a1->getStorage()->reduce(*a2->getStorage(), {}, code, target->getExecutorId());
+    FAIL() << "Marked executor completed a reduction";
+  } catch (const std::runtime_error& e) {
+    EXPECT_STREQ("Query execution has interrupted during result set reduction", e.what());
+  }
+  b1->getStorage()->reduce(*b2->getStorage(), {}, code, other->getExecutorId());
+  const auto row = b1->getNextRow(false, false);
+  ASSERT_EQ(size_t(1), row.size());
+  EXPECT_EQ(int64_t(5), TestHelpers::v<int64_t>(row.front()));
+  EXPECT_TRUE(b1->getNextRow(false, false).empty());
+}
 
 TEST(SparseArrowDictionary, StoredAndTransientIdsAcrossSegments) {
   ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline] {

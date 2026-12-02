@@ -6,6 +6,7 @@
 #pragma once
 
 #include <iostream>
+#include <mutex>
 
 #include "CudaMgr/CudaMgr.h"
 #include "QueryEngine/CompilationContext.h"
@@ -98,6 +99,7 @@ class GpuDeviceCompilationContext {
   std::string const& name() const { return kernel_name_; }
   size_t getModuleSize() const { return module_size_; }
   int getDeviceId() const { return device_id_; }
+  mutable std::mutex interrupt_globals_mutex;
 
  private:
   CUmodule module_;
@@ -138,6 +140,10 @@ class GpuCompilationContext : public CompilationContext {
     auto device_context = it->second.get();
     return std::make_pair<void*, void*>(device_context->kernel(),
                                         device_context->module());
+  }
+
+  std::mutex& interruptGlobalsMutex(const size_t device_id) const {
+    return contexts_per_device_.at(device_id)->interrupt_globals_mutex;
   }
 
   std::unordered_map<int, void*> getNativeFunctionPointers() const {
