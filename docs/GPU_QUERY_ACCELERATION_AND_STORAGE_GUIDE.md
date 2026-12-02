@@ -902,6 +902,14 @@ selected transformation preserves the query's values and row multiplicities.
 
 ## Hash-join options
 
+`--enable-hash-join-layout-fallback` is off by default. A sparse key range can
+still use a keyed table instead of a perfect table. Enabling this option allows
+additional failures to try another layout or a permitted loop join. It does not
+override an explicit hash size limit, a loop restriction, or a disabled CPU
+retry. A GPU hash build that runs out of memory does not retry the perfect
+table as a keyed table on that device; with this option and CPU retry enabled,
+it can instead request execution on CPU.
+
 ### Exact bitmap membership
 
 `--enable-bitmap-hashjoin=true` enables compact exact membership tables for eligible
@@ -1725,6 +1733,7 @@ listed in the relevant row below.
 | `--trust-unenforced-table-constraints` | `false` | Allows proofs from valid declared PK/UNIQUE/FK metadata; the Calcite proofs described here also require experimental rewrites. Does not validate or enforce rows. Keep false for unvalidated data and for the validation queries themselves. |
 | `--enable-bitmap-hashjoin` | `false` | Allows exact bitmap membership for eligible CPU/GPU semi and anti joins. Independent of ranked bitmap and the result pipeline; ineligible joins use another layout. |
 | `--enable-ranked-bitmap-hashjoin` | `false` | Allows ranked bitmap for eligible GPU inner joins with a usable build-side expression graph. Independent of exact bitmap and the result pipeline; layout-forcing hints and eligibility checks can prevent selection. |
+| `--enable-hash-join-layout-fallback` | `false` | Allows additional layout and loop fallbacks without relaxing explicit size limits or loop permissions. |
 
 ### Result execution and reduction
 

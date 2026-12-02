@@ -456,6 +456,11 @@ void CommandLineOptions::fillOptions() {
                          ->default_value(g_enable_ranked_bitmap_hashjoin)
                          ->implicit_value(true),
                      "Enable ranked bitmap hash tables for eligible GPU inner joins.");
+  desc.add_options()("enable-hash-join-layout-fallback",
+                     po::value<bool>(&g_enable_hash_join_layout_fallback)
+                         ->default_value(g_enable_hash_join_layout_fallback)
+                         ->implicit_value(true),
+                     "Allow additional hash join layouts and eligible loop fallbacks.");
   desc.add_options()("enable-hashjoin-many-to-many",
                      po::value<bool>(&g_enable_hashjoin_many_to_many)
                          ->default_value(g_enable_hashjoin_many_to_many)

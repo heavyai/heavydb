@@ -188,6 +188,7 @@ extern bool g_enable_columnar_output;
 extern bool g_optimize_row_initialization;
 extern bool g_enable_bbox_intersect_hashjoin;
 extern bool g_enable_bitmap_hashjoin;
+extern bool g_enable_hash_join_layout_fallback;
 extern bool g_enable_ranked_bitmap_hashjoin;
 extern size_t g_ratio_num_hash_entry_to_num_tuple_switch_to_baseline;
 extern bool g_enable_hashjoin_many_to_many;
