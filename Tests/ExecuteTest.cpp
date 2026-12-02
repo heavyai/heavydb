@@ -13832,6 +13832,17 @@ TEST_F(Select, JoinHashSizeHintOnColdAndReusedTables) {
   }
 }
 
+TEST(BitmapCachePolicy, UsesDmlTablePrefixAndSupportedGpuOrdinals) {
+  EXPECT_EQ(boost::hash_value(ChunkKey{12, 34}),
+            DataRecyclerUtil::tableInvalidationKey({12, 34}));
+  EXPECT_FALSE(DataRecyclerUtil::supportsGpuOrdinal(-1));
+  EXPECT_TRUE(DataRecyclerUtil::supportsGpuOrdinal(0));
+  EXPECT_TRUE(DataRecyclerUtil::supportsGpuOrdinal(
+      DataRecyclerUtil::MAX_GPU_CACHE_DEVICE_COUNT - 1));
+  EXPECT_FALSE(
+      DataRecyclerUtil::supportsGpuOrdinal(DataRecyclerUtil::MAX_GPU_CACHE_DEVICE_COUNT));
+}
+
 TEST_F(Select, BitmapJoinsMatchSqliteForNullsDuplicatesAndRanges) {
   SKIP_WITH_TEMP_TABLES();
   BitmapHashJoinTestMode bitmap_mode;
@@ -14006,6 +14017,44 @@ TEST_F(Select, BitmapJoinsMatchSqliteForNullsDuplicatesAndRanges) {
                        JoinHashTableTooBig);
         }
       }
+    }
+
+    BitmapJoinHashTable::invalidateCache();
+    RankedBitmapJoinHashTable::invalidateCache();
+    const auto check_rows = [&] {
+      for (const bool semi : {true, false}) {
+        ExperimentalConstraintTrustTestMode planner(semi, false);
+        g_enable_bitmap_hashjoin = semi;
+        g_enable_ranked_bitmap_hashjoin = !semi;
+        c(semi ? membership_query
+               : "SELECT p.id, b.v FROM bitmap_probe p JOIN bitmap_build b ON p.k = b.k "
+                 "WHERE p.id IN (1,2,3) ORDER BY p.id, b.v;",
+          ExecutorDeviceType::GPU);
+      }
+    };
+    const auto clean_entries = [](const bool ranked) {
+      auto* cache = ranked ? RankedBitmapJoinHashTable::getHashTableCache()
+                           : BitmapJoinHashTable::getHashTableCache();
+      size_t n = 0;
+      for (int id = 1; id <= DataRecyclerUtil::MAX_GPU_CACHE_DEVICE_COUNT; ++id) {
+        n += cache->getCurrentNumCleanCachedItems(
+            ranked ? CacheItemType::RANKED_BITMAP_HT : CacheItemType::BITMAP_HT, id);
+      }
+      return n;
+    };
+    check_rows();
+    // Neither key changes the build range. A range-only cache key would miss the edit.
+    for (const auto* dml : {"INSERT INTO bitmap_build VALUES (-326,0,0,9001);",
+                            "UPDATE bitmap_build SET k=-289 WHERE v=9001;",
+                            "DELETE FROM bitmap_build WHERE v=9001;"}) {
+      SCOPED_TRACE(dml);
+      ASSERT_GT(clean_entries(false), size_t(0));
+      ASSERT_GT(clean_entries(true), size_t(0));
+      run_multiple_agg(dml, ExecutorDeviceType::CPU);
+      g_sqlite_comparator.query(dml);
+      EXPECT_EQ(size_t(0), clean_entries(false));
+      EXPECT_EQ(size_t(0), clean_entries(true));
+      check_rows();
     }
   }
 #endif
