@@ -182,6 +182,69 @@ TEST_F(ViewObject, BasicTest) {
   EXPECT_EQ(tab_result.plan_result, view_result.plan_result);
 }
 
+static size_t countOccurrences(const std::string& haystack, const std::string& needle) {
+  size_t count = 0;
+  for (size_t pos = 0; (pos = haystack.find(needle, pos)) != std::string::npos;
+       pos += needle.size()) {
+    ++count;
+  }
+  return count;
+}
+
+TEST_F(ViewObject, UnionFilterConstantPruning) {
+  auto session = QR::get()->getSession();
+  CHECK(session);
+
+  auto calciteQueryParsingOption =
+      g_calcite->getCalciteQueryParsingOption(true, false, false);
+  auto calciteOptimizationOption =
+      g_calcite->getCalciteOptimizationOption(false, false, {});
+
+  {
+    // An equality filter on a column bound to a constant in each union branch
+    // prunes the incompatible branch: 'tag=a' drops the 'b' branch, leaving no
+    // union in the optimized plan.
+    auto qs_union = QR::create_query_state(
+        session,
+        R"(SELECT tag FROM (SELECT 'a' AS tag, i1 FROM table1 UNION ALL SELECT 'b' AS tag, i1 FROM table1) WHERE tag = 'a')");
+    TPlanResult union_result =
+        query_parsing::process_and_check_access_privileges(
+            g_calcite.get(),
+            qs_union->createQueryStateProxy(),
+            qs_union->getQueryStr(),
+            calciteQueryParsingOption,
+            calciteOptimizationOption);
+
+    EXPECT_EQ(std::string::npos, union_result.plan_result.find("LogicalUnion"));
+
+    // The surviving branch keeps the pushed filter on the projected field:
+    // Scan -> Project(tag='a', i1) -> Filter(tag = 'a') -> Project(tag).
+    // (Post-rule plans are not re-normalized, so shape-equivalence with a
+    // hand-written single-branch query does not hold; assert the structure
+    // directly instead.)
+    const std::string pruned_plan = normalize_plan_result(union_result.plan_result);
+    ASSERT_EQ(size_t(1), countOccurrences(pruned_plan, "\"relOp\":\"LogicalFilter\""));
+    EXPECT_NE(std::string::npos, pruned_plan.find("\"literal\":\"a\""));
+  }
+
+  {
+    // A non-equality predicate contributes no constant constraints, so the
+    // union is left intact.
+    auto qs_neq = QR::create_query_state(
+        session,
+        R"(SELECT tag FROM (SELECT 'a' AS tag, i1 FROM table1 UNION ALL SELECT 'b' AS tag, i1 FROM table1) WHERE tag <> 'a')");
+    TPlanResult neq_result =
+        query_parsing::process_and_check_access_privileges(
+            g_calcite.get(),
+            qs_neq->createQueryStateProxy(),
+            qs_neq->getQueryStr(),
+            calciteQueryParsingOption,
+            calciteOptimizationOption);
+
+    EXPECT_NE(std::string::npos, neq_result.plan_result.find("LogicalUnion"));
+  }
+}
+
 TEST_F(ViewObject, Joins) {
   auto session = QR::get()->getSession();
   CHECK(session);
