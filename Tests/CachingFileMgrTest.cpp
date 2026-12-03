@@ -278,24 +278,19 @@ TEST_F(CachingFileMgrTest, InitializeFromPartiallyFreedDataFirstPage) {
 }
 
 TEST_F(CachingFileMgrTest, InitializeDiscardsCompressedChunkWithInteriorHole) {
-  const auto saved = fn::configured_native_storage_compression();
-  ScopeGuard restore = [&] {
-    fn::g_enable_native_storage_compression = saved.enabled;
-    fn::g_native_storage_compression_codec = saved.codec;
-    fn::g_native_storage_compression_frame_size = saved.frame_size;
-  };
-  fn::g_enable_native_storage_compression = true;
-  fn::g_native_storage_compression_codec = "snappy";
-  fn::g_native_storage_compression_frame_size = 128;
   {
-    auto cfm = initializeCFM(64);
-    auto* buf = cfm->getBuffer(key_);
+    auto cfm = initializeCFM();
+    TestHelpers::TestBuffer source{std::vector<int8_t>(page_data_size_ * 64, -1)};
+    source.clearDirtyBits();
+    auto* buf = cfm->putBuffer(key_, &source);
+    // Seed a legacy compressed cache entry without opting future cache writes in.
+    buf->rewriteStoragePayload(cfm->epoch(db_, tb_), {true, "snappy", 128});
+    cfm->checkpoint(db_, tb_);
     ASSERT_TRUE(buf->isSnappyStorageCompressed());
     const auto pages = buf->getMultiPage();
     ASSERT_GE(pages.size(), size_t{3});
     buf->freePage(pages[1].current().page);
   }
-  fn::g_enable_native_storage_compression = false;
   auto cfm = initializeCFM();
   auto* buf = cfm->getBuffer(key_);
   EXPECT_EQ(buf->size(), page_data_size_ * 64);

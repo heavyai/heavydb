@@ -1256,23 +1256,26 @@ void CommandLineOptions::fillDeveloperOptions() {
       po::value<bool>(&File_Namespace::g_enable_native_storage_compression)
           ->default_value(File_Namespace::g_enable_native_storage_compression)
           ->implicit_value(true),
-      "Compress newly written native FileMgr chunk payloads when the codec reduces "
-      "physical bytes. Existing chunks are not rewritten by this flag.");
+      "Allow STORAGE_COMPRESSION opt-in on persistent unsharded native tables and "
+      "explicit payload rewrites (including NONE/CURRENT). Tables default to NONE. "
+      "When off, existing compressed chunks remain readable, but ordinary writes to "
+      "tables with a non-NONE policy are rejected.");
   desc.add_options()(
       "native-storage-compression-codec",
       po::value<std::string>(&File_Namespace::g_native_storage_compression_codec)
           ->default_value(File_Namespace::g_native_storage_compression_codec),
-      "Native storage compression codec for newly written chunks. Supported values: "
-      "'none', 'lz4', 'snappy', 'bitcomp-sparse' or 'bitcomp-default' when "
-      "available. 'adaptive' selects the smallest Snappy or Bitcomp-default "
-      "representation supported by the build per FileBuffer, "
-      "and 'gdeflate' when nvCOMP CPU codecs are available. GDeflate requires "
-      "FileBuffer metadata sidecar-only mode and tables with zero rollback epochs.");
+      "Codec selected by STORAGE_COMPRESSION='TRUE' at CREATE or ALTER time; "
+      "not a default for tables without an opt-in. Choices: none, snappy, lz4, "
+      "bitcomp-sparse (bitcomp), bitcomp-default, adaptive (auto), gdeflate. "
+      "Optional codecs require matching build support. GDeflate writes require "
+      "sidecar-only mode and zero rollback epochs; convert existing GDeflate chunks "
+      "before raising table rollback retention.");
   desc.add_options()(
       "native-storage-compression-frame-size",
       po::value<size_t>(&File_Namespace::g_native_storage_compression_frame_size)
           ->default_value(File_Namespace::g_native_storage_compression_frame_size),
-      "Uncompressed frame size for native storage compression. The default is 64 KiB.");
+      "Requested uncompressed frame size in bytes for native compression writes "
+      "(default 64 KiB). Does not select a table policy.");
   desc.add_options()(
       "native-storage-compression-gdeflate-level",
       po::value<int>(&File_Namespace::g_native_storage_compression_gdeflate_level)
@@ -2514,14 +2517,14 @@ void CommandLineOptions::validate() {
   LOG(INFO) << "GPU selected-dense aggregate payload fetch is "
             << (g_enable_gpu_selected_dense_aggregate_payload_fetch ? "enabled"
                                                                     : "disabled");
-  LOG(INFO) << "Native storage compression is "
+  LOG(INFO) << "Native storage compression writer is "
             << (File_Namespace::g_enable_native_storage_compression ? "enabled"
                                                                     : "disabled");
   std::transform(File_Namespace::g_native_storage_compression_codec.begin(),
                  File_Namespace::g_native_storage_compression_codec.end(),
                  File_Namespace::g_native_storage_compression_codec.begin(),
                  [](const unsigned char c) { return std::tolower(c); });
-  LOG(INFO) << "Native storage compression codec is set to "
+  LOG(INFO) << "Native storage compression codec for explicit TRUE table policy is "
             << File_Namespace::g_native_storage_compression_codec;
   LOG(INFO) << "Native storage compression frame size is set to "
             << File_Namespace::g_native_storage_compression_frame_size;

@@ -1753,6 +1753,7 @@ void SysCatalog::createDatabase(const string& name, int owner) {
         "frag_page_size integer, "
         "max_rows bigint, partitions text, shard_column_id integer, shard integer, "
         "sort_column_id integer default 0, storage_type text default '', "
+        "storage_compression text not null default 'none', "
         "storage_metadata text not null default 'PAGES', "
         "max_rollback_epochs integer default -1, "
         "is_system_table boolean default 0, "

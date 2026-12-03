@@ -554,9 +554,11 @@ class FileMgr : public AbstractBufferMgr {  // implements
 
  private:
   static std::string tableDirectory(const GlobalFileMgr& gfm, const TablePair& key);
+  static NativeStorageCompressionConfig storageCompressionForNewChunk(
+      const std::string& codec,
+      int32_t max_rollback_epochs,
+      TableMetadataPolicy policy);
   static void validateNewMetadata(TableMetadataPolicy policy, int32_t retention);
-  static bool scopedGdeflateWritesEnabled();
-  static void validateNewChunkMetadata(TableMetadataPolicy policy, int32_t retention);
   void checkMetadataWritable() const;
   void init(const size_t num_reader_threads, const int32_t epochOverride);
   void init(const std::string& dataPathToConvertFrom, const int32_t epochOverride);
@@ -591,6 +593,7 @@ class FileMgr : public AbstractBufferMgr {  // implements
   GlobalFileMgr* gfm_;  /// Global FileMgr
   TablePair fileMgrKey_;
   // Atomically published by GlobalFileMgr; no callback into its registry on chunk I/O.
+  std::shared_ptr<const std::string> table_storage_codec_;
   std::atomic<TableMetadataPolicy> table_metadata_policy_{TableMetadataPolicy::Pages};
   std::mutex checkpoint_mutex_;
   bool must_publish_committed_metadata_{false};

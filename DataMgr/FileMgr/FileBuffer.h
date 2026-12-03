@@ -17,8 +17,10 @@
 #include <cstdio>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <stdexcept>
+#include <string>
 
 #include "Logger/Logger.h"
 
@@ -47,6 +49,9 @@ struct NativeStorageCompressionConfig {
 };
 
 NativeStorageCompressionConfig configured_native_storage_compression();
+// Catalog names can be read even if this server cannot write that codec.
+std::string canonical_table_storage_compression_codec(const std::string& codec);
+NativeStorageCompressionConfig table_storage_compression_config(const std::string& codec);
 void validate_native_storage_compression_config(
     const NativeStorageCompressionConfig& config);
 
@@ -291,7 +296,11 @@ class FileBuffer : public AbstractBuffer {
                               const int32_t epoch,
                               const NativeStorageCompressionConfig& compression_config);
   NativeStorageCompressionConfig currentStorageCompressionConfig() const;
-  void checkMetadataWriteAllowed() const;
+  void checkInitialStorageWriteAllowed() const;
+  bool writeInitialStoragePayload(const int8_t* src,
+                                  size_t num_bytes,
+                                  size_t offset,
+                                  int32_t epoch);
 
   void freePage(const Page& page, const bool isRolloff);
   void freePagesBeforeEpochForMultiPage(MultiPage& multiPage,
@@ -320,6 +329,8 @@ class FileBuffer : public AbstractBuffer {
   std::vector<uint32_t> bitcompFrameChecksums_;
   void verifyBitcompFrame(size_t frame_idx, const int8_t* bytes) const;
   std::optional<NativeStorageCompressionConfig> pendingStorageCompressionConfig_;
+  // Captured at creation only. Reopening a chunk always uses its physical metadata.
+  std::unique_ptr<NativeStorageCompressionConfig> initial_storage_compression_;
   bool metadataSidecarOnly_{false};
   bool initial_sidecar_metadata_{false};
 };

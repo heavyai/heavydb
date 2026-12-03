@@ -26,6 +26,7 @@
 #include "Catalog/RefreshTimeCalculator.h"
 #include "DBHandlerTestHelpers.h"
 #include "DataMgr/ChunkMetadata.h"
+#include "DataMgr/FileMgr/FileBuffer.h"
 #include "DataMgr/ForeignStorage/DataPreview.h"
 #include "DataMgr/ForeignStorage/ForeignStorageCache.h"
 #include "DataMgr/ForeignStorage/ForeignStorageException.h"
@@ -13092,21 +13093,47 @@ TEST_F(TableInteractionTest, SharedDictionaryDisabled) {
           ".  Foreign table dictionaries cannot currently be shared.");
 }
 
-TEST_F(TableInteractionTest, NativeStorageMetadataRejectsForeignTable) {
+TEST_F(TableInteractionTest, NativeStorageCompressionRejectsForeignTable) {
+  auto& enabled = File_Namespace::g_enable_native_storage_compression;
+  ScopeGuard restore = [&enabled, saved = enabled] { enabled = saved; };
+  enabled = true;
   const std::string columns{"(t TEXT, i INTEGER, d DOUBLE)"};
+  executeLambdaAndAssertPartialException(
+      [&] {
+        sql(getCreateForeignTableQuery(
+            columns, {{"STORAGE_COMPRESSION", "SNAPPY"}}, "example_2", "csv"));
+      },
+      "STORAGE_COMPRESSION");
   executeLambdaAndAssertPartialException(
       [&] {
         sql(getCreateForeignTableQuery(
             columns, {{"STORAGE_METADATA", "PAGES"}}, "example_2", "csv"));
       },
       "STORAGE_METADATA");
+  // Do not drop/recreate on CREATE failure: the same name must still be free.
   sql(getCreateForeignTableQuery(columns, "example_2", "csv"));
-  for (const auto& statement :
-       {"ALTER TABLE " + default_table_name + " SET (STORAGE_METADATA='PAGES');",
-        "OPTIMIZE TABLE " + default_table_name + " WITH (STORAGE_METADATA='CURRENT');"}) {
-    executeLambdaAndAssertPartialException([&] { sql(statement); },
-                                           "unsharded persistent native");
-  }
+  executeLambdaAndAssertPartialException(
+      [&] {
+        sql("ALTER TABLE " + default_table_name + " SET (STORAGE_COMPRESSION='SNAPPY');");
+      },
+      "unsharded persistent native");
+  executeLambdaAndAssertPartialException(
+      [&] {
+        sql("OPTIMIZE TABLE " + default_table_name +
+            " WITH (STORAGE_COMPRESSION='CURRENT');");
+      },
+      "unsharded persistent native");
+  executeLambdaAndAssertPartialException(
+      [&] {
+        sql("ALTER TABLE " + default_table_name + " SET (STORAGE_METADATA='PAGES');");
+      },
+      "unsharded persistent native");
+  executeLambdaAndAssertPartialException(
+      [&] {
+        sql("OPTIMIZE TABLE " + default_table_name +
+            " WITH (STORAGE_METADATA='CURRENT');");
+      },
+      "unsharded persistent native");
   queryAndAssertExample2Result();
 }
 
