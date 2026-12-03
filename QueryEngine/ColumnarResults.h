@@ -101,6 +101,14 @@ class ColumnarResults {
                                      // with minimal usage of result set's iterator access
   size_t num_rows_;
 
+  // Varlen/flatbuffer columnarization cost scales with total value volume,
+  // not row count: a few thousand rows of large arrays can be gigabytes of
+  // per-cell work. Parallelize at a much lower row threshold when flatbuffer
+  // targets exist.
+  static bool use_parallel_varlen_conversion(
+      const ResultSet& rows,
+      const std::vector<SQLTypeInfo>& target_types);
+
  private:
   ColumnarResults(const size_t num_rows,
                   const std::vector<SQLTypeInfo>& target_types,
