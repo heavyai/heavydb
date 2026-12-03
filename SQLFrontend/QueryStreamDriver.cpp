@@ -385,8 +385,9 @@ void write_binary_result(const fs::path& output_file,
 
 class OutputWriter {
  public:
-  explicit OutputWriter(const size_t capacity)
-      : capacity_(validated_capacity(capacity)), worker_([this] { run(); }) {}
+  explicit OutputWriter(const size_t capacity) : capacity_(validated_capacity(capacity)) {
+    worker_ = std::thread([this] { run(); });
+  }
 
   static size_t validated_capacity(const size_t capacity) {
     if (!capacity) {
@@ -477,9 +478,9 @@ class OutputWriter {
   std::condition_variable not_empty_;
   std::condition_variable not_full_;
   std::deque<OutputJob> queue_;
-  std::thread worker_;
   std::exception_ptr error_;
   bool closed_{false};
+  std::thread worker_;
 };
 
 struct WatchdogResult {
@@ -500,11 +501,11 @@ class QueryWatchdog {
       , database_(std::move(database))
       , user_(std::move(user))
       , password_(std::move(password))
-      , timeout_(timeout)
-      , worker_([this] { run(); }) {
+      , timeout_(timeout) {
     if (timeout_ <= std::chrono::milliseconds::zero()) {
       throw std::invalid_argument("query watchdog timeout must be greater than zero");
     }
+    worker_ = std::thread([this] { run(); });
   }
 
   QueryWatchdog(const QueryWatchdog&) = delete;
@@ -612,7 +613,6 @@ class QueryWatchdog {
   std::mutex mutex_;
   std::condition_variable state_changed_;
   std::condition_variable interrupt_finished_;
-  std::thread worker_;
   TSessionId query_session_;
   Clock::time_point deadline_;
   std::string interrupt_error_;
@@ -620,6 +620,7 @@ class QueryWatchdog {
   bool timed_out_{false};
   bool interrupting_{false};
   bool stopping_{false};
+  std::thread worker_;
 };
 
 std::string required_string(const rapidjson::Value& value,
