@@ -138,6 +138,27 @@ HeavyDB selects among these implementations:
 * ``RangeJoinHashTable`` extends the bounding-box implementation for supported
   range predicates.
 
+Reusing a Build Across Queries
+------------------------------
+
+A CPU perfect or baseline hash table contains row IDs from the build input.
+A materialized subquery or table function gets a query-local table ID; a later
+execution can produce different rows in a different order. HeavyDB builds the
+hash table for the current join but does not put that row-ID buffer in the
+global cache or reuse a cached buffer for that input. A zero cache count does
+not mean HeavyDB used a loop join.
+
+The recycler distinguishes a hash table's layout from its row-ID buffer.
+It rejects a temporary input whose producing node cannot be found or is a
+sort, and also rejects builds that require dictionary translation. A known,
+unsorted producer can pass this check without making its temporary row IDs
+reusable.
+
+For a stored build table, changing a filter on the *probe* side can change the
+answer without changing the build. One cached hash table can serve both joins.
+These rules protect correctness; fewer cache entries are not evidence of a
+speedup.
+
 =============================
 Inspecting a Hash Join Buffer
 =============================

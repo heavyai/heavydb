@@ -2125,6 +2125,27 @@ TEST(DataRecycler, TemporaryBuildHashtableIsNotGloballyCacheable) {
       table_id_to_node_map, true, string_op_infos, shared::TableKey{0, 17}));
 }
 
+TEST(DataRecycler, TemporaryBuildEligibilityUsesProducingNode) {
+  std::vector<RelLogicalValues::RowValues> rows;
+  const auto values = std::make_shared<RelLogicalValues>(
+      std::vector<TargetMetaInfo>{{"x", SQLTypeInfo(kINT)}}, rows);
+  const RelSort sorted({SortField{0, SortDirection::Ascending, NullSortedPosition::Last}},
+                       std::nullopt,
+                       0,
+                       values);
+  const shared::TableKey build{7, -17};
+  const auto eligible = [&](const TableIdToNodeMap& nodes, bool translate = false) {
+    return HashtableRecycler::isSafeToCacheHashtable(nodes, translate, {}, build);
+  };
+
+  // Internal plans may register the producer in database 0. A database-specific
+  // entry takes precedence. Passing this check does not cache the row-ID buffer.
+  EXPECT_TRUE(eligible({{{0, 17}, values.get()}}));
+  EXPECT_FALSE(eligible({{{0, 17}, values.get()}}, true));
+  EXPECT_FALSE(eligible({{{0, 17}, values.get()}, {{7, 17}, &sorted}}));
+  EXPECT_FALSE(eligible({{{8, 17}, values.get()}}));
+}
+
 TEST(DataRecycler, Empty_Hashtable) {
   run_ddl_statement("DROP TABLE IF EXISTS T5;");
   run_ddl_statement("DROP TABLE IF EXISTS T6;");
