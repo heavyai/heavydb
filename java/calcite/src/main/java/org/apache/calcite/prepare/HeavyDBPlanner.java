@@ -236,6 +236,10 @@ public class HeavyDBPlanner extends PlannerImpl {
         firstOptPhaseProgram.addRuleInstance(ProjectProjectRemoveRule.INSTANCE);
       }
     }
+    firstOptPhaseProgram.addRuleInstance(CoreRules.FILTER_PROJECT_TRANSPOSE)
+            .addRuleInstance(CoreRules.FILTER_MERGE)
+            .addRuleInstance(new UnionFilterConstantPruningRule(RelFactories.LOGICAL_BUILDER));
+
     HepProgram firstOptPhase = firstOptPhaseProgram.build();
     HepPlanner firstPlanner = HeavyDBPlanner.getHepPlanner(firstOptPhase, true);
     firstPlanner.setRoot(rootNode);
