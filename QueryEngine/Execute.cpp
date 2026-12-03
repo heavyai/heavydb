@@ -133,6 +133,7 @@ bool g_restrict_ml_model_metadata_to_superusers{false};
 bool g_enable_dev_table_functions{false};
 bool g_enable_geo_ops_on_uncompressed_coords{true};
 bool g_enable_geo_bbox_fragment_pruning{true};
+bool g_enable_geo_row_prefilter{true};
 bool g_enable_rf_prop_table_functions{true};
 bool g_allow_memory_status_log{true};
 size_t g_max_memory_allocation_size{2000000000};  // set to max slab size
