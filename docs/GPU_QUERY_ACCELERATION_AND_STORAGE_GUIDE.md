@@ -6,7 +6,7 @@ results, and reductions on GPUs, including plans that previously fell back to CP
 reached memory and hash-table limits. Each feature section describes where an option
 can help, the conditions it needs, and ways to compare its behavior with the existing path.
 
-In the recorded 8xH200 reference evaluation, all 22 TPC-H SF=1000 queries matched their
+In the historical 8xH200 reference evaluation, all 22 TPC-H SF=1000 queries matched their
 references with both CPU retry paths disabled.
 A 20-repetition query-major run averaged 4.925 seconds of start-to-next-start query
 intervals and 4.631 seconds of HeavyDB execution time per 22-query sequence. The same
@@ -21,8 +21,9 @@ execution, and hydration paths are candidates to become defaults, while persiste
 and topology-sensitive options may remain explicit.
 
 Option names, defaults, and selection conditions reflect a source review of revision
-`bae68469dab9bc34eca3ac448637dda2a25311e6` on 2026-10-15. Runtime measurements are recorded
-separately with the revisions and configurations used for those runs. The
+`bae68469dab9bc34eca3ac448637dda2a25311e6` on 2026-10-15, with the native compression
+instructions updated for per-table policy. Runtime measurements are recorded separately
+with the revisions and configurations used for those runs. The
 [test coverage section](#existing-automated-coverage-and-its-limits) describes the cases
 covered and useful next steps for evaluating other workloads and combinations.
 
@@ -37,8 +38,8 @@ the [evaluation stages](#recommended-evaluation-sequence), and the
 - The major planner, hash-join, GPU reduction, dictionary-recovery, input, and storage
   features are opt-in.
 - With their feature flags disabled, HeavyDB does not select the opt-in planner rules,
-  bitmap hash tables, result-reduction pipeline, lazy dictionary scan paths, storage
-  compression writer, or direct temporary ResultSet peer reads.
+  bitmap hash tables, result-reduction pipeline, lazy dictionary scan paths or direct
+  temporary ResultSet peer reads. The storage writer switch is also off by default.
 - CPU retry remains enabled by default. Keeping both paths enabled during an initial
   deployment provides recovery while you evaluate the GPU paths.
 - `--trust-unenforced-table-constraints=true` lets the optimizer rely on declared
@@ -46,8 +47,8 @@ the [evaluation stages](#recommended-evaluation-sequence), and the
   them on writes, so enabling trust depends on validating the data and keeping future
   writes consistent with the declarations. Invalid trusted keys can produce wrong results.
 - Native compression and sidecar-only metadata change persistent table storage.
-  On unsharded persistent native tables, compression can be reversed with
-  `OPTIMIZE TABLE t WITH (STORAGE_COMPRESSION='NONE');`.
+  To remove compression on an eligible table, set its policy to `NONE`, then
+  [rewrite its existing payloads](#rewriting-an-existing-table) with the writer enabled.
   Sidecar-only metadata must be converted back to physical metadata pages before an
   older HeavyDB binary can open the table.
 - The persistent cubin cache is disabled unless an explicit directory is configured.
@@ -108,8 +109,8 @@ The options are organized into six layers.
 4. **Native storage**
 
    Native FileMgr payloads can be written in framed Snappy, LZ4, GDeflate, or Bitcomp
-   form when the build provides the required codec support. Adaptive mode selects the
-   smaller Snappy or Bitcomp-default representation per FileBuffer. Advisory manifests
+  form for opted-in tables when the build provides the required codec support.
+  Adaptive mode selects the smaller Snappy or Bitcomp-default representation per FileBuffer. Advisory manifests
    avoid repeated scattered metadata reads. An additional sidecar-only mode can remove
    physical metadata pages for eligible tables.
 
@@ -232,9 +233,9 @@ comparison do not inflate query intervals.
 
 ### Reference benchmark profiles
 
-The following measurements provide reference points for the listed hardware, datasets,
-and configurations. The evaluation stages below offer a way to explore how these options
-affect your workload.
+These measurements are historical. They predate per-table compression policy; the
+recorded server flags do not recreate the reference data's physical layout. For a new
+comparison, use the [table setup below](#stage-3-native-compression-on-a-disposable-or-backed-up-table).
 
 #### TPC-H SF=1000
 
@@ -289,9 +290,9 @@ with a workload, the main areas of influence are:
 
 The hot reference used the following explicit settings, including disabled experiments
 and non-default capacity choices. To adapt it, choose a service-owned cubin directory
-and memory/watchdog budgets suited to the target host. The Snappy setting describes the
-writer configuration; the reference catalog also retained pre-existing chunks in other
-formats. The split-JIT value `0` requires a CUDA 13+ build; use `1` with older CUDA builds.
+and memory/watchdog budgets suited to the target host. The Snappy setting below records
+the historical writer configuration, not a policy for newly loaded benchmark tables.
+The split-JIT value `0` requires a CUDA 13+ build; use `1` with older CUDA builds.
 For T4 CI runners or other hardware, the [evaluation stages](#recommended-evaluation-sequence)
 provide a starting point for checking capacity and execution behavior.
 
@@ -369,7 +370,8 @@ With the opt-in boolean feature flags at their defaults:
 - Lazy string dictionary hash recovery and its scan/view fast paths are off.
 - GPU input prefetch and CPU-buffer bypass are off.
 - Compressed input overlap and compressed peer exchange are off.
-- New native writes are uncompressed.
+- New native tables default to `STORAGE_COMPRESSION='NONE'`. A table already opted in
+  to compression remains readable with the writer off, but ordinary SQL writes to it fail.
 - Advisory manifests and sidecar-only metadata creation are off.
 - Persistent cubin caching is off because its path is empty.
 - CUDA driver JIT split compilation is off because its thread limit defaults to `1`.
@@ -418,8 +420,8 @@ enabled feature still needs an eligible query, data layout, build, and device.
 | Native CPU-buffer bypass | Independent of prefetch and the result pipeline. Requires its own switch, a positive staging-buffer setting, native storage, and an eligible CPU-cache miss. |
 | Compressed input overlap and peer exchange | Require the native bypass path, eligible compressed batches, and matching nvCOMP support. The scan/join configuration below enables GPU prefetch and batched prefetch to supply those batches. The two compressed-input switches are independent of each other. |
 | Host mapping and selected-dense payload fetch | Independent of the result pipeline and input-prefetch switches. Both target narrow aggregate shapes. Host mapping takes precedence when both are true; test them separately. |
-| Native compression and metadata sidecars | Independent of the query pipeline. GDeflate writes require the codec, its writer gates, an unsharded `SIDECAR_ONLY` table and zero rollback epochs. |
-| Advisory manifests | The manifest switch permits `SIDECAR_CACHE` and the optional header index on a converted `SIDECAR_ONLY` table. Required v3 chunk metadata is read even with both switches off. |
+| Native compression and metadata sidecars | Compressed writes require the writer switch and an explicit table codec. GDeflate payloads require sidecar-only chunk metadata and zero rollback epochs. Neither server switch selects a table. |
+| Advisory manifests | Use `STORAGE_METADATA='SIDECAR_CACHE'` with the manifest switch. Required manifests for existing sidecar-only data remain readable with both switches off. |
 | Lazy dictionary recovery and parallel dictionary sorting | Independent of the result pipeline and of each other. Each controls a different dictionary operation. |
 | Jump buffers, peer-copy transport, cubin cache, split JIT | Independently configured. Background jump-buffer allocation requires lazy allocation and nonzero jump-buffer size. Cubin caching requires a nonempty path; split JIT does not require the cubin cache. |
 
@@ -596,7 +598,7 @@ is rejected at startup by older CUDA builds and by CPU-only builds. Test split J
 compilation misses: a persistent cubin hit can bypass the compiler whose cost is being
 measured. It does not require persistent cubin caching to be enabled.
 
-To evaluate the advisory cache, opt in on a table with
+To evaluate the advisory metadata cache, opt in on a test table with
 `ALTER TABLE test_table SET (STORAGE_METADATA='SIDECAR_CACHE');`. This stage
 can create advisory manifest and cubin-cache files, but it does not change native
 column payload encoding or remove physical metadata pages. To return to eager string
@@ -605,7 +607,7 @@ mapped dictionary payload files are unchanged.
 
 ### Stage 3: native compression on a disposable or backed-up table
 
-Enable Snappy for new native chunks:
+Start the server with the writer available. These flags alone do not compress a table:
 
 ```text
 --enable-native-storage-compression=true
@@ -613,16 +615,27 @@ Enable Snappy for new native chunks:
 --native-storage-compression-frame-size=65536
 ```
 
-Newly created native tables are the simplest evaluation target. Existing chunks are not
-rewritten merely because the server flag is enabled. Convert an existing test table only
-after taking a storage snapshot:
+For a fresh benchmark, create two **persistent, unsharded native tables** and load
+identical data into both. Use the workload's real schema and identical fragment sizes;
+here is a minimal pair:
 
 ```sql
-OPTIMIZE TABLE test_table WITH (STORAGE_COMPRESSION='SNAPPY');
+CREATE TABLE bench_plain (id BIGINT, amount BIGINT);
+CREATE TABLE bench_snappy (id BIGINT, amount BIGINT) WITH (STORAGE_COMPRESSION='SNAPPY');
 ```
 
-Measure disk bytes and cold/lukewarm execution before and after. Hot execution is a guard
-against regression, not the expected source of the compression benefit.
+Alternatively, for an existing eligible table, take a snapshot and measure the
+baseline before changing its policy. The first command changes only metadata; the
+second applies that policy to existing payloads:
+
+```sql
+ALTER TABLE test_table SET (STORAGE_COMPRESSION='SNAPPY');
+OPTIMIZE TABLE test_table WITH (STORAGE_COMPRESSION='CURRENT');
+```
+
+Verify row counts and query results, and measure disk bytes and cold/lukewarm execution
+before and after. Do not report a sharded, temporary or foreign table as compressed by
+this procedure. Hot execution is a regression check, not the expected source of savings.
 To measure compressed H2D transport, also use the eligible native bypass configuration
 and matching nvCOMP GPU decoder. A compression writer setting alone can still yield CPU
 decompression followed by uncompressed H2D transfer.
@@ -1228,27 +1241,31 @@ Compression applies to HeavyDB native FileMgr chunk payloads. It does not turn P
 foreign-table scans into a direct Parquet-to-GPU path, and it does not use Parquet's
 compression metadata.
 
-Compression is process-wide for newly initialized native chunks. It is not a per-table
-`CREATE TABLE` property. A table can contain a mix of compressed and uncompressed chunks,
-and existing compressed chunks retain their recorded codec even if the startup writer
-flag is later disabled.
+Compression is a table policy. The server writer switch grants permission to opt in;
+it never enables compression for every table. In this release the policy is supported
+only for persistent, unsharded native tables. New tables without an explicit choice
+start at `NONE`. Enabling the switch on restart does not change any existing policy.
 
-For an uncompressed chunk, the writer selects compression only when:
+| Table policy | Writer enabled | Writer disabled |
+|---|---|---|
+| `NONE` | Ordinary writes use plain storage for new chunks. | Ordinary writes still work. |
+| Non-`NONE` codec | New chunks use the table policy; a chunk can still be stored plain if compression does not save space or the frame metadata cannot fit. | Ordinary SQL writes are rejected, not silently converted to plain writes. |
 
-- compression is enabled,
-- the codec and frame size are valid,
-- compression metadata fits, and
-- the compressed payload is smaller than the logical payload.
-
-With compression disabled, or when compression is unhelpful or its metadata cannot fit,
-the writer uses the ordinary uncompressed payload. Invalid or unavailable codec
-configurations can instead fail startup or a write. Codec and frame-size validation also
-runs at startup when the writer flag is false, so disabling new compressed writes still
-requires a supported codec configuration.
+Reads use each stored chunk's metadata, not the current policy or writer switch.
+Changing a table to `NONE` changes metadata only, even with the writer disabled:
+new plain chunks can coexist with existing compressed chunks. To convert existing
+chunks, run the explicit rewrite below. Even a rewrite to plain storage requires
+the writer switch.
 
 ### Codec choice
 
-The default configured codec is Snappy with 64 KiB uncompressed frames.
+The default **table policy** is `NONE`. As a convenience, an explicit
+`STORAGE_COMPRESSION='TRUE'` in CREATE or ALTER resolves
+`--native-storage-compression-codec` (default `snappy`) at DDL time. This requires
+the writer enabled and a supported, non-`NONE` configured codec. Only the resolved
+policy is stored in the catalog: changing the server codec does not retarget the table.
+Frame size (default 64 KiB) and GDeflate level remain server tuning, not table
+properties. Readers use the encoding and framing recorded for each chunk.
 
 - **Snappy** is the conservative GPU hydration codec. When HeavyDB is built with nvCOMP
   and the fetch is eligible, compressed bytes can be transferred and decoded into final
@@ -1259,8 +1276,8 @@ The default configured codec is Snappy with 64 KiB uncompressed frames.
   bitstream. LZ4 therefore uses CPU decompression and transfers the decompressed input
   to the GPU; it does not provide compressed H2D transport here.
 - **GDeflate** uses nvCOMP's CPU codec for writes and supports GPU hydration. It requires
-  nvCOMP CPU codec support, the sidecar-only creation switch enabled, and a table with
-  `STORAGE_METADATA='SIDECAR_ONLY'` and `MAX_ROLLBACK_EPOCHS=0`. Compression levels range from 0 through 12; the default level
+  nvCOMP CPU codec support, sidecar-only metadata and zero rollback epochs.
+  Compression levels range from 0 through 12; the default level
   `1` favors load throughput.
 - **Bitcomp-sparse** and **Bitcomp-default** use type-aware nvCOMP Bitcomp storage when
   that API is available in the CUDA build. `bitcomp` is an alias for `bitcomp-sparse`.
@@ -1301,58 +1318,54 @@ For an isolated GDeflate experiment, the server settings are:
 --enable-file-buffer-metadata-sidecar-only=true
 ```
 
-On a backed-up, populated native test table, then run:
+On a backed-up, populated, unsharded native test table, then run:
 
 ```sql
 ALTER TABLE test_table SET MAX_ROLLBACK_EPOCHS = 0;
 ALTER TABLE test_table SET (STORAGE_METADATA='SIDECAR_ONLY');
 OPTIMIZE TABLE test_table WITH (STORAGE_METADATA='CURRENT');
-OPTIMIZE TABLE test_table WITH (STORAGE_COMPRESSION='GDEFLATE');
+ALTER TABLE test_table SET (STORAGE_COMPRESSION='GDEFLATE');
+OPTIMIZE TABLE test_table WITH (STORAGE_COMPRESSION='CURRENT');
 ```
 
 Reopen and validate it. This changes both payload encoding and metadata storage; use the
 [sidecar conversion procedure](#converting-a-sidecar-only-table-back) to reverse them in
-the required order. For Bitcomp or adaptive experiments, select `bitcomp-sparse`,
-`bitcomp-default`, or `adaptive` as the codec and use the corresponding named rewrite.
+the required order. For Bitcomp or adaptive experiments, set the table policy to
+`bitcomp-sparse`, `bitcomp-default`, or `adaptive`, then rewrite with `CURRENT`.
 Keep the sidecar switch false unless sidecar conversion is itself part of that experiment.
 Those codecs require the matching Bitcomp build support but not GDeflate's table setting.
 
 ### Write and update cost
 
-Initial native writes compress on the CPU. Updating or appending to an already-compressed
-FileBuffer currently reconstructs the full logical payload and recompresses it. This is
-appropriate for load-once, read-mostly analytical tables, but it can amplify work for
+Compression of opted-in native writes runs on the CPU. Updating or appending to an
+already-compressed FileBuffer reconstructs the full logical payload and recompresses
+it. This suits load-once, read-mostly analytical tables, but can amplify work for
 frequently updated data.
 
 ### Rewriting an existing table
 
-The SQL rewrite supports unsharded persistent native tables. Temporary tables, foreign
-tables, and sharded tables are not supported. There is no atomic multi-shard checkpoint
+Set the policy first, then use `CURRENT` to rewrite existing payloads to **that table's
+policy**, not the server's configured codec. Enable `--enable-native-storage-compression`
+for every physical compression rewrite, including `NONE` and `CURRENT`. Temporary,
+foreign and sharded tables are not supported. There is no atomic multi-shard checkpoint
 for this operation. Run vacuum and storage compression as separate commands.
 
 ```sql
--- Force a named codec. The server compression feature must be enabled.
-OPTIMIZE TABLE t WITH (STORAGE_COMPRESSION='SNAPPY');
-OPTIMIZE TABLE t WITH (STORAGE_COMPRESSION='LZ4');
-OPTIMIZE TABLE t WITH (STORAGE_COMPRESSION='GDEFLATE');
-OPTIMIZE TABLE t WITH (STORAGE_COMPRESSION='BITCOMP-SPARSE');
-OPTIMIZE TABLE t WITH (STORAGE_COMPRESSION='BITCOMP-DEFAULT');
-OPTIMIZE TABLE t WITH (STORAGE_COMPRESSION='ADAPTIVE');
-
--- Use the server's current enabled/disabled codec configuration.
+-- Opt in an existing table; the ALTER does not rewrite its data.
+ALTER TABLE t SET (STORAGE_COMPRESSION='SNAPPY');
 OPTIMIZE TABLE t WITH (STORAGE_COMPRESSION='CURRENT');
-OPTIMIZE TABLE t WITH (STORAGE_COMPRESSION='REWRITE');
 
--- Use the enabled configured codec. Fails if compression is disabled.
-OPTIMIZE TABLE t WITH (STORAGE_COMPRESSION='TRUE');
-
--- Rewrite to ordinary uncompressed native payloads.
-OPTIMIZE TABLE t WITH (STORAGE_COMPRESSION='NONE');
+-- To convert back later, keep the writer enabled for the rewrite.
+ALTER TABLE t SET (STORAGE_COMPRESSION='NONE');
+OPTIMIZE TABLE t WITH (STORAGE_COMPRESSION='CURRENT');
 ```
 
-`STORAGE_COMPRESSION='FALSE'` requests no storage rewrite; it does not decompress a
-table. `NATIVE_STORAGE_COMPRESSION` is accepted as an option-name alias, but
-`STORAGE_COMPRESSION` is preferred for documentation.
+The older named-codec and `NONE` rewrite spellings are accepted only when they
+match the table's policy. For example, `OPTIMIZE TABLE t WITH (STORAGE_COMPRESSION='NONE')`
+cannot override a `SNAPPY` policy. Use ALTER to change that policy. In OPTIMIZE,
+`REWRITE` means `CURRENT`; `TRUE` requires an already non-`NONE` policy and uses
+that policy, not the server codec. `FALSE` requests no payload rewrite. Plain
+`OPTIMIZE TABLE t;` does not request a compression rewrite either.
 
 The operation requires table delete privilege. It takes table write locks, invalidates
 the table's query caches, and checkpoints the rewritten table once. Decoded CPU/GPU
@@ -1376,14 +1389,15 @@ the [conversion inventory](#storage-format-inventory-and-conversion-records) hel
 - Binary without the optional GDeflate or Bitcomp implementation reading a chunk stored
   with that codec: not supported. Adaptive chunks store the selected concrete codec.
 - Old binary reading a table containing a compressed chunk: not supported.
-- Downgrade path: while still running the new binary, rewrite every affected table with
-  `STORAGE_COMPRESSION='NONE'`, checkpoint, and validate before starting the old binary.
+- On eligible tables, use the new binary with the writer enabled: set the table
+  policy to `NONE`, rewrite with `CURRENT`, checkpoint and validate before downgrade.
+  See [Emergency rollback](#emergency-rollback) for legacy compressed shards.
 
 Take a storage snapshot before either direction of conversion.
 
 ## FileMgr manifests and sidecar-only metadata
 
-The table's metadata policy is independent of payload compression:
+Native metadata and payload compression are separate table policies:
 
 | `STORAGE_METADATA` | Physical chunk metadata pages | Effect at reopen |
 |---|---|---|
@@ -1403,7 +1417,8 @@ existing chunks. It is a metadata operation, not a payload codec rewrite.
 Setting a v3 table to `PAGES` does **not** immediately remove its dependency on
 the durable sidecar.
 
-When upgrading an existing catalog, tables default to `PAGES` for future chunks.
+When upgrading an existing catalog, tables default to `PAGES` for future chunks,
+except tables already configured for GDeflate: those retain `SIDECAR_ONLY`.
 No data files are rewritten by the catalog migration. Old optional caches on
 ordinary tables will not be used unless you opt back in. An existing v3 table
 still opens using its required metadata; the persisted layout, not the catalog
@@ -1469,10 +1484,16 @@ For an unsharded table with compressed payloads, first remove compression while
 running the compatible new binary with the writer enabled:
 
 ```sql
-OPTIMIZE TABLE t WITH (STORAGE_COMPRESSION='NONE');
+ALTER TABLE t SET (STORAGE_COMPRESSION='NONE');
+OPTIMIZE TABLE t WITH (STORAGE_COMPRESSION='CURRENT');
 ```
 
-Keep retention at zero until existing GDeflate payloads have been rewritten. Do not enable new GDeflate writes during a downgrade. Restore physical metadata before requesting rollback history:
+For GDeflate, the ALTER to `NONE` stops new chunks from using GDeflate; it does not
+convert existing chunks. HeavyDB rejects an increase from zero to positive
+`MAX_ROLLBACK_EPOCHS` while any GDeflate chunk remains, even if the catalog policy
+already says `NONE`. Keep retention at zero and the writer enabled until the
+`CURRENT` payload rewrite above finishes. Restore physical metadata before
+requesting rollback history:
 
 ```sql
 ALTER TABLE t SET (STORAGE_METADATA='PAGES');
@@ -1507,15 +1528,15 @@ it does not replace either conversion step.
 
 This revision does not expose a SQL command that inventories the codec and metadata mode
 of every physical chunk. A logical table can contain both compressed and uncompressed
-chunks, and a sharded table has multiple physical FileMgr roots. Current server flags
-describe creation behavior; conversion records help track the formats already stored.
+chunks, and a sharded table has multiple physical FileMgr roots. Neither the current
+server flags nor the catalog policy prove the physical format of an existing chunk.
 
 A useful conversion record includes:
 
 - every logical table selected for conversion,
 - all physical shards covered by that table,
-- the requested compression codec and completed `OPTIMIZE TABLE` operation,
-- the table metadata policy and completed metadata conversions, and
+- the table policy used at load time, subsequent ALTERs and completed payload rewrites,
+- whether sidecar-only conversion was enabled at checkpoint, and
 - the snapshot or backup that precedes each transition.
 
 FileMgr version 3 is the on-disk fence for required sidecar metadata. If storage-level
@@ -1523,11 +1544,12 @@ inspection is part of an operational procedure, inspect every physical table/sha
 and read `filemgr_version` without modifying it. Pair that inspection with opening and
 querying the logical table to verify the data across its physical shards.
 
-When the compression inventory is uncertain before a downgrade, rewrite each candidate
-unsharded native table with `STORAGE_COMPRESSION='NONE'` under the new binary. Treat
-shards with unknown compression as incompatible until independently verified. When
-sidecar-only inventory is uncertain, use the documented explicit metadata
-conversion for every candidate table. Reopen and validate all physical shards through the
+When the compression inventory is uncertain before a downgrade, set each candidate
+unsharded native table to `NONE` and rewrite it with `CURRENT` under the new binary
+with the writer enabled. Treat shards with unknown compression as incompatible until
+independently verified. When
+sidecar-only inventory is uncertain, follow the documented metadata conversion
+procedure for every candidate table. Reopen and validate all physical shards through the
 logical table before starting the old binary.
 
 ## GPU transfer paths
@@ -1796,12 +1818,12 @@ listed in the relevant row below.
 
 | Option | Default | Effect and disable behavior |
 |---|---:|---|
-| `--enable-native-storage-compression` | `false` | Enables compression for eligible new native chunks and named-codec rewrites. Independent of the query pipeline. False does not decompress existing chunks or change their retained codec on ordinary updates. |
-| `--native-storage-compression-codec` | `snappy` | Case-insensitive `none`, `lz4`, `snappy`, `gdeflate`, `bitcomp-sparse` (alias `bitcomp`), `bitcomp-default`, `adaptive` (alias `auto`). Subject to build and table eligibility; does not enable the writer. Invalid configurations can fail even with the writer off. |
+| `--enable-native-storage-compression` | `false` | Allows explicit table opt-in and physical compression rewrites (even to `NONE`). Does not opt in any table. When false, compressed chunks remain readable; ordinary writes to non-`NONE` tables and all explicit compression rewrites are rejected. |
+| `--native-storage-compression-codec` | `snappy` | Resolves explicit `TRUE` at CREATE/ALTER time. Does not change the default table policy of `NONE` or existing policies. Choices: `none`, `lz4`, `snappy`, `gdeflate`, `bitcomp-sparse` (`bitcomp`), `bitcomp-default`, `adaptive` (`auto`), subject to codec support and table eligibility. |
 | `--native-storage-compression-frame-size` | `65536` (64 KiB) | Positive requested uncompressed frame bytes. Codec-specific maxima apply; the writer may increase effective size to fit metadata within those limits. Does not enable compression. |
 | `--native-storage-compression-gdeflate-level` | `1` | GDeflate CPU compression level, 0 through 12. Zero is a valid level, not disabled. Affects GDeflate writes only; needs writer enabled, matching CPU codec support, the sidecar-only switch true, and zero table rollback epochs. |
-| `--enable-file-mgr-manifests` | `false` | Permits `SIDECAR_CACHE` and an optional header index on converted `SIDECAR_ONLY` tables. Required manifests remain readable when false. |
-| `--enable-file-buffer-metadata-sidecar-only` | `false` | Permits `SIDECAR_ONLY` for an eligible table with zero rollback epochs. Neither enabling nor disabling the flag converts a table. |
+| `--enable-file-mgr-manifests` | `false` | Permits advisory manifests for a table opted in with `SIDECAR_CACHE`. Required manifests remain readable when false. |
+| `--enable-file-buffer-metadata-sidecar-only` | `false` | Permits `SIDECAR_ONLY` for a table with zero rollback epochs. Neither enabling nor disabling the flag converts a table. Existing sidecar-only data remains readable. |
 
 ### Host/device and peer transfer
 
@@ -1856,8 +1878,8 @@ from the target host's capacity and workload needs.
 | Declarative constraints | Yes, catalog constraint records | A binary without FK support can drop or rename a referenced object | Keep the migrated catalog out of reach of older writers; see below |
 | Advisory manifests | Extra checksummed files | Ordinary table data remains authoritative | Disable flag; retain required manifests for sidecar-only tables |
 | Fragment size | Yes, table layout and fragment boundaries | Supported | Create and reload a table with the prior `FRAGMENT_SIZE`; `OPTIMIZE TABLE` does not refragment it |
-| Native compression | Per-chunk metadata/payload format | Fails fast on a compressed chunk | Unsharded native tables: rewrite to `NONE` under the new binary. Sharded: no in-place rewrite; see Emergency rollback. |
-| Sidecar-only metadata | FileMgr v3 plus mandatory manifest | Fails fast on table format v3 | Set policy to `PAGES` and explicitly rewrite metadata under the new binary |
+| Native compression | Catalog policy; per-chunk metadata/payload format | Fails fast on a compressed chunk | Unsharded persistent native tables: set policy to `NONE`, then rewrite with `CURRENT` and the writer enabled. Sharded: no in-place rewrite; see Emergency rollback. |
+| Sidecar-only metadata | FileMgr v3 plus mandatory manifest | Fails fast on table format v3 | Set metadata policy to `PAGES` and explicitly rewrite metadata under new binary |
 
 Before upgrading, take a consistent snapshot of the catalog and table data together.
 For a writable rollback, restore that snapshot with its matching binary. To test an
@@ -2170,10 +2192,12 @@ For a query-only issue with no new storage formats:
 For a binary downgrade after native compression:
 
 1. Stop writes and take a storage snapshot.
-2. Consult the conversion inventory and start the new binary with compression read
-   support.
-3. Run `OPTIMIZE TABLE t WITH (STORAGE_COMPRESSION='NONE');` for each affected
-   unsharded persistent native table. There is no supported in-place SQL rewrite of
+2. Consult the conversion inventory and start the new binary with the required codecs
+   and `--enable-native-storage-compression=true`.
+3. For each affected unsharded persistent native table, run
+   `ALTER TABLE t SET (STORAGE_COMPRESSION='NONE');` followed by
+   `OPTIMIZE TABLE t WITH (STORAGE_COMPRESSION='CURRENT');`.
+   The ALTER alone leaves existing bytes untouched. There is no supported in-place SQL rewrite of
    compressed shards. Do not open them with an older binary: retain the compatible
    binary until you have separately migrated and verified the data, or restore a
    verified pre-compression backup.
@@ -2187,7 +2211,7 @@ For a binary downgrade after sidecar-only metadata:
 1. Complete the compression rewrite and new-binary validation above if needed. In
    particular, remove GDeflate compression before increasing rollback epochs.
 2. Under the new binary, set `STORAGE_METADATA='PAGES'` for each affected unsharded
-   native table. Export and reimport legacy sharded v3 tables separately.
+   native table. Export and reimport any legacy sharded v3 tables separately.
 3. Run `OPTIMIZE TABLE t WITH (STORAGE_METADATA='CURRENT');` on each selected table.
 4. Reopen and validate under the new binary.
 5. Disable new compression and sidecar creation in the retained new-binary configuration

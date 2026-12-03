@@ -1400,7 +1400,9 @@ bool FileMgr::hasGdeflateStorageForRollback() const {
     const auto& buf = *entry.second;
     return buf.isGdeflateStorageCompressed() ||
            (buf.pendingStorageCompressionConfig_ &&
-            buf.pendingStorageCompressionConfig_->codec == "gdeflate");
+            buf.pendingStorageCompressionConfig_->codec == "gdeflate") ||
+           (buf.initial_storage_compression_ &&
+            buf.initial_storage_compression_->codec == "gdeflate");
   });
 }
 
@@ -1757,8 +1759,9 @@ void FileMgr::preflightMetadataRewrite(TableMetadataPolicy target) const {
   const bool only = target == TableMetadataPolicy::SidecarOnly;
   if (!only && hasGdeflateStorageForRollback()) {
     throw std::runtime_error(
-        "Cannot use physical metadata pages with stored or pending GDeflate. Rewrite "
-        "the payload without compression or export and reimport the table first.");
+        "Cannot use physical metadata pages with stored or pending GDeflate. Set "
+        "STORAGE_COMPRESSION='NONE' and OPTIMIZE with STORAGE_COMPRESSION='CURRENT' "
+        "first.");
   }
   {
     heavyai::shared_lock<heavyai::shared_mutex> lock(mutex_free_page_);
@@ -1770,7 +1773,7 @@ void FileMgr::preflightMetadataRewrite(TableMetadataPolicy target) const {
   heavyai::shared_lock<heavyai::shared_mutex> lock(chunkIndexMutex_);
   for (const auto& [key, buf] : chunkIndex_) {
     if (buf->isDirty() || buf->pendingStorageCompressionConfig_ ||
-        buf->initial_sidecar_metadata_ ||
+        buf->initial_storage_compression_ || buf->initial_sidecar_metadata_ ||
         (!buf->usesMetadataSidecarOnly() && !buf->numMetadataPages())) {
       throw std::runtime_error(
           "Checkpoint pending chunk changes before rewriting table metadata.");
@@ -1787,8 +1790,8 @@ void FileMgr::preflightMetadataRewrite(TableMetadataPolicy target) const {
         throw std::runtime_error(
             "Stored metadata does not fit in the physical metadata page for " +
             show_chunk(key) +
-            ". Rewrite the payload without compression or export and reimport the "
-            "table before converting its metadata to pages.");
+            ". Rewrite the payload with STORAGE_COMPRESSION='NONE' "
+            "before converting its metadata to pages.");
       }
     }
   }
@@ -1867,29 +1870,38 @@ FileBuffer* FileMgr::createBuffer(const ChunkKey& key,
   return createBufferUnlocked(key, page_size, num_bytes);
 }
 
-bool FileMgr::scopedGdeflateWritesEnabled() {
-  return g_enable_native_storage_compression &&
-         boost::iequals(g_native_storage_compression_codec, "gdeflate");
-}
-
-void FileMgr::validateNewChunkMetadata(TableMetadataPolicy policy, int32_t retention) {
-  if (policy != TableMetadataPolicy::SidecarOnly && scopedGdeflateWritesEnabled()) {
+NativeStorageCompressionConfig FileMgr::storageCompressionForNewChunk(
+    const std::string& codec,
+    const int32_t max_rollback_epochs,
+    const TableMetadataPolicy metadata_policy) {
+  auto config = table_storage_compression_config(codec);
+  if (config.codec == "gdeflate" &&
+      (max_rollback_epochs != 0 || metadata_policy != TableMetadataPolicy::SidecarOnly)) {
     throw std::runtime_error(
-        "New GDeflate chunks require STORAGE_METADATA='SIDECAR_ONLY'.");
+        "Native GDeflate storage requires SIDECAR_ONLY and zero rollback epochs.");
   }
-  validateNewMetadata(policy, retention);
+  return config;
 }
 
 // Assumes checks for a pre-existing key have already occurred.
 FileBuffer* FileMgr::createBufferUnlocked(const ChunkKey& key,
                                           const size_t page_size,
                                           const size_t num_bytes) {
+  std::unique_ptr<NativeStorageCompressionConfig> config;
   checkMetadataWritable();
   const auto policy = table_metadata_policy_.load();
-  validateNewChunkMetadata(policy, maxRollbackEpochs());
+  validateNewMetadata(policy, maxRollbackEpochs());
+  if (auto codec = std::atomic_load(&table_storage_codec_)) {
+    config = std::make_unique<NativeStorageCompressionConfig>(
+        storageCompressionForNewChunk(*codec, maxRollbackEpochs(), policy));
+    if (config->codec == "gdeflate") {
+      may_have_gdeflate_.store(true);
+    }
+  }
   // Reject an unavailable table writer before publishing the key or reserving pages.
   std::unique_ptr<FileBuffer> buf(
       allocateBuffer(page_size ? page_size : page_size_, key, num_bytes));
+  buf->initial_storage_compression_ = std::move(config);
   buf->initial_sidecar_metadata_ = policy == TableMetadataPolicy::SidecarOnly;
   CHECK(chunkIndex_.emplace(key, buf.get()).second);
   return buf.release();
@@ -1991,15 +2003,14 @@ FileBuffer* FileMgr::putBuffer(const ChunkKey& key,
                                AbstractBuffer* srcBuffer,
                                const size_t numBytes) {
   auto chunk = getOrCreateBuffer(key);
-  chunk->checkMetadataWriteAllowed();
+  chunk->checkInitialStorageWriteAllowed();
   const size_t oldChunkSize = chunk->size();
   const bool oldChunkDirty = chunk->isDirty();
   const bool oldChunkAppended = chunk->isAppended();
   const bool oldChunkUpdated = chunk->isUpdated();
   const auto oldChunkSqlType = chunk->getSqlType();
   const bool atomicPhysicalRewrite =
-      chunk->isStorageCompressed() ||
-      (oldChunkSize == 0 && File_Namespace::g_enable_native_storage_compression);
+      chunk->isStorageCompressed() || chunk->initial_storage_compression_;
   std::optional<ChunkMetadata> oldChunkMetadata;
   if (atomicPhysicalRewrite && chunk->hasEncoder()) {
     oldChunkMetadata = chunk->getEncoder()->getMetadata();
@@ -2044,16 +2055,26 @@ FileBuffer* FileMgr::putBuffer(const ChunkKey& key,
       // but when rows are vacuumed or varlen rows are updated (new rows are appended),
       // chunk size will change. For vacuum, checkpoint should sync size from cpu to disk.
       // For varlen update, it takes another route via fragmenter using disk-level buffer.
-      if (0 == numBytes && !chunk->isDirty()) {
-        chunk->setSize(newChunkSize);
+      const bool full_update = !numBytes && !chunk->isDirty();
+      if (full_update && chunk->isStorageCompressed() && newChunkSize != oldChunkSize) {
+        // The source is the complete replacement. Do not resize and then decode the
+        // old frames: their lengths describe the old logical image.
+        CHECK(srcBuffer->getType() == CPU_LEVEL);
+        chunk->replacePhysicalPayload(srcBuffer->getMemoryPtr(),
+                                      newChunkSize,
+                                      chunk->getFileMgrEpoch(),
+                                      chunk->currentStorageCompressionConfig());
+        chunk->setUpdated();
+      } else {
+        if (full_update && !chunk->initial_storage_compression_) {
+          chunk->setSize(newChunkSize);
+        }
+        chunk->write(srcBuffer->getMemoryPtr(),
+                     newChunkSize,
+                     0,
+                     srcBuffer->getType(),
+                     srcBuffer->getDeviceId());
       }
-      //@todo use dirty flags to only flush pages of chunk that need to
-      // be flushed
-      chunk->write((int8_t*)srcBuffer->getMemoryPtr(),
-                   newChunkSize,
-                   0,
-                   srcBuffer->getType(),
-                   srcBuffer->getDeviceId());
     } else if (srcBuffer->isAppended()) {
       CHECK_LT(oldChunkSize, newChunkSize);
       chunk->append((int8_t*)srcBuffer->getMemoryPtr() + oldChunkSize,
@@ -2955,7 +2976,8 @@ bool FileMgr::writeDirtyBuffers(std::optional<TableMetadataPolicy> target) {
   const bool check_gdeflate = may_have_gdeflate_.load();
   bool writes_gdeflate = false;
   for (auto [key, buf] : chunkIndex_) {
-    if (buf->pendingStorageCompressionConfig_) {
+    if (buf->pendingStorageCompressionConfig_ ||
+        (buf->initial_storage_compression_ && buf->isDirty())) {
       buf->finalizePendingStorageCompression(epoch());
     }
     if (buf->isDirty() || target) {

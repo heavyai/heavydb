@@ -15139,10 +15139,11 @@ TEST_F(Select, SelectedDeferredPayloadRowsUseAvailableDecompressionPath) {
     run_ddl_statement(drop_table);
   };
   constexpr size_t row_count = 32768;
-  run_ddl_statement("CREATE TABLE " + table_name +
-                    " (k BIGINT, v BIGINT, w BIGINT) WITH (FRAGMENT_SIZE=" +
-                    std::to_string(row_count) +
-                    ", MAX_ROLLBACK_EPOCHS=0, STORAGE_METADATA='SIDECAR_ONLY');");
+  run_ddl_statement(
+      "CREATE TABLE " + table_name +
+      " (k BIGINT, v BIGINT, w BIGINT) WITH (FRAGMENT_SIZE=" + std::to_string(row_count) +
+      ", MAX_ROLLBACK_EPOCHS=0, STORAGE_METADATA='SIDECAR_ONLY', "
+      "STORAGE_COMPRESSION='SNAPPY');");
 
   auto& catalog = QR::get()->getSession()->getCatalog();
   const auto table = catalog.getMetadataForTable(table_name);
@@ -17893,6 +17894,434 @@ TEST_F(Select, ExperimentalGpuInputFetchModesPreserveAggregateResults) {
   c(segmented_join_query, segmented_join_query, dt);
 }
 
+namespace {
+struct NativeCompressionTestMode {
+  const bool saved_enabled = File_Namespace::g_enable_native_storage_compression;
+  const std::string saved_codec = File_Namespace::g_native_storage_compression_codec;
+  const bool saved_cache = g_use_query_resultset_cache;
+
+  NativeCompressionTestMode() {
+    File_Namespace::g_enable_native_storage_compression = true;
+    File_Namespace::g_native_storage_compression_codec = "snappy";
+    g_use_query_resultset_cache = false;
+  }
+  ~NativeCompressionTestMode() {
+    File_Namespace::g_enable_native_storage_compression = saved_enabled;
+    File_Namespace::g_native_storage_compression_codec = saved_codec;
+    g_use_query_resultset_cache = saved_cache;
+  }
+};
+
+void insertCompressionTestFragment(const std::string& table, int value) {
+  const std::vector<std::string> rows(64, "(" + std::to_string(value) + ")");
+  run_multiple_agg("INSERT INTO " + table + " VALUES " + boost::join(rows, ",") + ";",
+                   ExecutorDeviceType::CPU);
+}
+
+// Verify the persisted payload for each fragment, not the catalog policy or a CPU copy.
+void assertNativeCompressionTable(const std::string& table,
+                                  const std::string& policy,
+                                  const std::vector<bool>& snappy,
+                                  const std::vector<std::vector<int64_t>>& value_counts) {
+  SCOPED_TRACE(table);
+  auto& cat = QR::get()->getSession()->getCatalog();
+  const auto td = cat.getMetadataForTable(table, false);
+  ASSERT_NE(nullptr, td);
+  EXPECT_EQ(policy, td->storageCompression);
+  const auto col = cat.getMetadataForColumn(td->tableId, "v");
+  ASSERT_NE(nullptr, col);
+  ChunkMetadataVector chunks;
+  auto& dm = cat.getDataMgr();
+  dm.getChunkMetadataVecForKeyPrefix(chunks,
+                                     {cat.getDatabaseId(), td->tableId, col->columnId});
+  ASSERT_EQ(snappy.size(), chunks.size());
+  std::sort(chunks.begin(), chunks.end(), [](const auto& lhs, const auto& rhs) {
+    return lhs.first < rhs.first;
+  });
+  for (size_t i = 0; i < chunks.size(); ++i) {
+    SCOPED_TRACE(i);
+    const auto& [key, metadata] = chunks[i];
+    ASSERT_EQ(4u, key.size());
+    ASSERT_EQ(static_cast<int>(i), key.back());
+    ASSERT_EQ(64u, metadata->numElements);
+    const auto buffer = dynamic_cast<File_Namespace::FileBuffer*>(
+        dm.getPersistentStorageMgr()->getBufferIfNativeStorage(key, 0));
+    ASSERT_NE(nullptr, buffer);
+    EXPECT_EQ(64 * sizeof(int64_t), buffer->size());
+    EXPECT_EQ(snappy[i], buffer->isStorageCompressed());
+    EXPECT_EQ(snappy[i], buffer->isSnappyStorageCompressed());
+  }
+  QR::get()->clearCpuMemory();
+  assertInt64RowsEqual(
+      run_multiple_agg("SELECT v, COUNT(*) FROM " + table + " GROUP BY v ORDER BY v;",
+                       ExecutorDeviceType::CPU),
+      value_counts);
+}
+
+struct NativeMetadataTestMode {
+  const bool saved_manifest = File_Namespace::g_enable_file_mgr_manifests;
+  const bool saved_only = File_Namespace::g_enable_file_buffer_metadata_sidecar_only;
+  const bool saved_cache = g_use_query_resultset_cache;
+
+  NativeMetadataTestMode(bool manifest, bool only) {
+    File_Namespace::g_enable_file_mgr_manifests = manifest;
+    File_Namespace::g_enable_file_buffer_metadata_sidecar_only = only;
+    g_use_query_resultset_cache = false;
+  }
+  ~NativeMetadataTestMode() {
+    File_Namespace::g_enable_file_mgr_manifests = saved_manifest;
+    File_Namespace::g_enable_file_buffer_metadata_sidecar_only = saved_only;
+    g_use_query_resultset_cache = saved_cache;
+  }
+};
+
+void reopenMetadataTestTable(const std::string& table) {
+  auto& cat = QR::get()->getSession()->getCatalog();
+  const auto id = cat.getMetadataForTable(table, false)->tableId;
+  auto lock = lockmgr::TableDataLockMgr::getWriteLockForTable({cat.getDatabaseId(), id});
+  cat.invalidateCachesForTable(id);
+}
+
+void assertNativeMetadataLayout(const std::string& table,
+                                const std::string& policy,
+                                int retention,
+                                const std::vector<bool>& expect_sidecar_only) {
+  SCOPED_TRACE(table + ": " + policy);
+  auto& cat = QR::get()->getSession()->getCatalog();
+  const auto td = cat.getMetadataForTable(table, false);
+  ASSERT_NE(nullptr, td);
+  EXPECT_EQ(policy, File_Namespace::table_metadata_policy_name(td->storageMetadata));
+  EXPECT_EQ(retention, td->maxRollbackEpochs);
+  auto& sqlite = cat.getSqliteConnector();
+  sqlite.query_with_text_params(
+      "SELECT storage_metadata, max_rollback_epochs FROM mapd_tables WHERE tableid=?",
+      std::vector<std::string>{std::to_string(td->tableId)});
+  ASSERT_EQ(1u, sqlite.getNumRows());
+  EXPECT_EQ(policy, sqlite.getData<std::string>(0, 0));
+  EXPECT_EQ(retention, sqlite.getData<int>(0, 1));
+  const auto col = cat.getMetadataForColumn(td->tableId, "v");
+  ASSERT_NE(nullptr, col);
+  auto& dm = cat.getDataMgr();
+  ChunkMetadataVector chunks;
+  dm.getChunkMetadataVecForKeyPrefix(chunks,
+                                     {cat.getDatabaseId(), td->tableId, col->columnId});
+  ASSERT_EQ(expect_sidecar_only.size(), chunks.size());
+  for (const auto& [key, metadata] : chunks) {
+    ASSERT_EQ(4u, key.size());
+    const auto fragment = key.back();
+    SCOPED_TRACE(fragment);
+    ASSERT_GE(fragment, 0);
+    ASSERT_LT(static_cast<size_t>(fragment), expect_sidecar_only.size());
+    ASSERT_GT(metadata->numElements, 0u);
+    const auto buffer = dynamic_cast<File_Namespace::FileBuffer*>(
+        dm.getPersistentStorageMgr()->getBufferIfNativeStorage(key, 0));
+    ASSERT_NE(nullptr, buffer);
+    EXPECT_EQ(expect_sidecar_only[fragment], buffer->numMetadataPages() == 0);
+  }
+}
+
+template <typename Error = std::runtime_error, typename F>
+void assertStoragePolicyRejected(F&& statement, const std::string& reason) {
+  try {
+    statement();
+    FAIL() << "Expected rejection: " << reason;
+  } catch (const Error& e) {
+    ASSERT_NE(std::string::npos, std::string(e.what()).find(reason)) << e.what();
+  }
+}
+}  // namespace
+
+TEST_F(Select, NativeStorageMetadataPagesAndCache) {
+  SKIP_WITH_TEMP_TABLES();
+  NativeMetadataTestMode mode(true, true);
+  const std::string plain{"metadata_default"}, pages{"metadata_pages"},
+      cache{"metadata_cache"};
+  const auto drop = [&] {
+    for (const auto& table : {plain, pages, cache}) {
+      run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
+    }
+  };
+  drop();
+  ScopeGuard cleanup = drop;
+  run_ddl_statement("CREATE TABLE " + plain + " (v INT) WITH (MAX_ROLLBACK_EPOCHS=0);");
+  run_ddl_statement("CREATE TABLE " + pages +
+                    " (v INT) WITH (STORAGE_METADATA='PAGES', MAX_ROLLBACK_EPOCHS=0);");
+  run_ddl_statement(
+      "CREATE TABLE " + cache +
+      " (v INT) WITH (STORAGE_METADATA='sidecar_cache', MAX_ROLLBACK_EPOCHS=2);");
+  auto& cat = QR::get()->getSession()->getCatalog();
+  for (const auto& table : {plain, pages, cache}) {
+    SCOPED_TRACE(table);
+    run_multiple_agg("INSERT INTO " + table + " VALUES (7),(17);",
+                     ExecutorDeviceType::CPU);
+    const bool cached = table == cache;
+    ASSERT_NO_FATAL_FAILURE(assertNativeMetadataLayout(
+        table, cached ? "SIDECAR_CACHE" : "PAGES", cached ? 2 : 0, {false}));
+    const auto id = cat.getMetadataForTable(table, false)->tableId;
+    const auto* fm =
+        cat.getDataMgr().getGlobalFileMgr()->findFileMgr(cat.getDatabaseId(), id);
+    ASSERT_NE(nullptr, fm);
+    EXPECT_EQ(
+        cached,
+        boost::filesystem::exists(fm->getFilePath("file_buffer_metadata_manifest_v1")));
+  }
+  File_Namespace::g_enable_file_mgr_manifests = false;
+  File_Namespace::g_enable_file_buffer_metadata_sidecar_only = false;
+  for (const auto& table : {plain, pages, cache}) {
+    reopenMetadataTestTable(table);
+    assertInt64RowsEqual(run_multiple_agg("SELECT v FROM " + table + " ORDER BY v;",
+                                          ExecutorDeviceType::CPU),
+                         {{7}, {17}});
+  }
+}
+
+TEST_F(Select, NativeStorageMetadataCurrentConvertsExistingChunks) {
+  SKIP_WITH_TEMP_TABLES();
+  NativeMetadataTestMode mode(false, true);
+  const std::string table{"metadata_current"};
+  const auto drop = [&] { run_ddl_statement("DROP TABLE IF EXISTS " + table + ";"); };
+  drop();
+  ScopeGuard cleanup = drop;
+  run_ddl_statement("CREATE TABLE " + table +
+                    " (v INT) WITH (FRAGMENT_SIZE=2, MAX_ROLLBACK_EPOCHS=0);");
+  run_multiple_agg("INSERT INTO " + table + " VALUES (7);", ExecutorDeviceType::CPU);
+  ASSERT_NO_FATAL_FAILURE(assertNativeMetadataLayout(table, "PAGES", 0, {false}));
+  auto& cat = QR::get()->getSession()->getCatalog();
+  const auto id = cat.getMetadataForTable(table, false)->tableId;
+  const auto epoch = [&] { return cat.getTableEpoch(cat.getDatabaseId(), id); };
+  const auto rewrite = [&] {
+    run_ddl_statement("OPTIMIZE TABLE " + table + " WITH (STORAGE_METADATA='CURRENT');");
+  };
+  const auto start = epoch();
+  run_ddl_statement("ALTER TABLE " + table + " SET (STORAGE_METADATA='SIDECAR_ONLY');");
+  EXPECT_EQ(start, epoch());
+  ASSERT_NO_FATAL_FAILURE(assertNativeMetadataLayout(table, "SIDECAR_ONLY", 0, {false}));
+  // The same checkpoint extends fragment 0 and creates fragment 1.
+  run_multiple_agg("INSERT INTO " + table + " VALUES (11),(17);",
+                   ExecutorDeviceType::CPU);
+  ASSERT_NO_FATAL_FAILURE(
+      assertNativeMetadataLayout(table, "SIDECAR_ONLY", 0, {false, true}));
+  rewrite();
+  ASSERT_NO_FATAL_FAILURE(
+      assertNativeMetadataLayout(table, "SIDECAR_ONLY", 0, {true, true}));
+
+  File_Namespace::g_enable_file_buffer_metadata_sidecar_only = false;
+  reopenMetadataTestTable(table);
+  const auto check_rows = [&] {
+    assertInt64RowsEqual(run_multiple_agg("SELECT v FROM " + table + " ORDER BY v;",
+                                          ExecutorDeviceType::CPU),
+                         {{7}, {11}, {17}});
+  };
+  ASSERT_NO_FATAL_FAILURE(check_rows());
+  const auto before_rejection = epoch();
+  ASSERT_NO_FATAL_FAILURE(assertStoragePolicyRejected(
+      [&] {
+        run_multiple_agg("INSERT INTO " + table + " VALUES (23);",
+                         ExecutorDeviceType::CPU);
+      },
+      "enable-file-buffer-metadata-sidecar-only"));
+  ASSERT_NO_FATAL_FAILURE(
+      assertStoragePolicyRejected(rewrite, "enable-file-buffer-metadata-sidecar-only"));
+  EXPECT_EQ(before_rejection, epoch());
+  run_ddl_statement("ALTER TABLE " + table + " SET (STORAGE_METADATA='PAGES');");
+  EXPECT_EQ(before_rejection, epoch());
+  cat.getDataMgr().checkpoint(cat.getDatabaseId(), id);
+  ASSERT_NO_FATAL_FAILURE(assertNativeMetadataLayout(table, "PAGES", 0, {true, true}));
+  const auto enable_retention = [&] {
+    run_ddl_statement("ALTER TABLE " + table + " SET (MAX_ROLLBACK_EPOCHS=1);");
+  };
+  const auto before_retention = epoch();
+  ASSERT_NO_FATAL_FAILURE(assertStoragePolicyRejected(
+      enable_retention, "sidecar-only metadata is stored or pending"));
+  EXPECT_EQ(before_retention, epoch());
+  rewrite();
+  enable_retention();
+  ASSERT_NO_FATAL_FAILURE(assertNativeMetadataLayout(table, "PAGES", 1, {false, false}));
+  QR::get()->clearCpuMemory();
+  ASSERT_NO_FATAL_FAILURE(check_rows());
+}
+
+TEST_F(Select, NativeStorageMetadataRejectsInvalidPolicies) {
+  SKIP_WITH_TEMP_TABLES();
+  NativeMetadataTestMode mode(false, false);
+  const std::string table{"metadata_invalid"};
+  const auto drop = [&] { run_ddl_statement("DROP TABLE IF EXISTS " + table + ";"); };
+  drop();
+  ScopeGuard cleanup = drop;
+  auto& cat = QR::get()->getSession()->getCatalog();
+  for (const auto& [policy, reason] : std::vector<std::pair<std::string, std::string>>{
+           {"SIDECAR_CACHE", "enable-file-mgr-manifests"},
+           {"SIDECAR_ONLY", "enable-file-buffer-metadata-sidecar-only"},
+           {"CURRENT", "Invalid STORAGE_METADATA"}}) {
+    SCOPED_TRACE(policy);
+    ASSERT_NO_FATAL_FAILURE(assertStoragePolicyRejected<std::exception>(
+        [&] {
+          run_ddl_statement("CREATE TABLE " + table +
+                            " (v INT) WITH (MAX_ROLLBACK_EPOCHS=0, STORAGE_METADATA='" +
+                            policy + "');");
+        },
+        reason));
+    ASSERT_EQ(nullptr, cat.getMetadataForTable(table, false));
+  }
+  run_ddl_statement("CREATE TABLE " + table + " (v INT) WITH (MAX_ROLLBACK_EPOCHS=2);");
+  run_multiple_agg("INSERT INTO " + table + " VALUES (31);", ExecutorDeviceType::CPU);
+  const auto id = cat.getMetadataForTable(table, false)->tableId;
+  const auto epoch = [&] { return cat.getTableEpoch(cat.getDatabaseId(), id); };
+  const auto before = epoch();
+  const auto reject = [&](const std::string& sql, const std::string& reason) {
+    ASSERT_NO_FATAL_FAILURE(
+        assertStoragePolicyRejected([&] { run_ddl_statement(sql); }, reason));
+    EXPECT_EQ(before, epoch());
+  };
+  File_Namespace::g_enable_file_buffer_metadata_sidecar_only = true;
+  reject("ALTER TABLE " + table + " SET (STORAGE_METADATA='SIDECAR_CACHE');",
+         "enable-file-mgr-manifests");
+  reject("ALTER TABLE " + table + " SET (STORAGE_METADATA='SIDECAR_ONLY');",
+         "zero rollback epochs");
+  reject("OPTIMIZE TABLE " + table + " WITH (STORAGE_METADATA='PAGES');",
+         "requires 'CURRENT'");
+  for (const std::string other : {"VACUUM='TRUE'", "STORAGE_COMPRESSION='CURRENT'"}) {
+    reject(
+        "OPTIMIZE TABLE " + table + " WITH (STORAGE_METADATA='CURRENT', " + other + ");",
+        "only option in OPTIMIZE TABLE");
+  }
+  ASSERT_NO_FATAL_FAILURE(assertNativeMetadataLayout(table, "PAGES", 2, {false}));
+  assertInt64RowsEqual(
+      run_multiple_agg("SELECT v FROM " + table + ";", ExecutorDeviceType::CPU), {{31}});
+}
+
+TEST_F(Select, NativeStorageCompressionFollowsTablePolicy) {
+  SKIP_WITH_TEMP_TABLES();
+  NativeCompressionTestMode mode;
+  const std::string plain{"policy_plain"}, opted{"policy_opted"};
+  const auto drop = [&] {
+    for (const auto& table : {plain, opted}) {
+      run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
+    }
+  };
+  drop();
+  ScopeGuard cleanup = drop;
+  run_ddl_statement("CREATE TABLE " + plain + " (v BIGINT) WITH (FRAGMENT_SIZE=64);");
+  run_ddl_statement("CREATE TABLE " + opted +
+                    " (v BIGINT) WITH (FRAGMENT_SIZE=64, STORAGE_COMPRESSION=TRUE);");
+  // TRUE is resolved once. Changing the default must affect neither of these tables.
+  File_Namespace::g_native_storage_compression_codec = "lz4";
+  for (const auto& table : {plain, opted}) {
+    insertCompressionTestFragment(table, 7);
+  }
+  ASSERT_NO_FATAL_FAILURE(
+      assertNativeCompressionTable(plain, "none", {false}, {{7, 64}}));
+  ASSERT_NO_FATAL_FAILURE(
+      assertNativeCompressionTable(opted, "snappy", {true}, {{7, 64}}));
+  auto& cat = QR::get()->getSession()->getCatalog();
+  const auto id = cat.getMetadataForTable(opted, false)->tableId;
+  const auto epoch = [&] { return cat.getTableEpoch(cat.getDatabaseId(), id); };
+  const auto before = epoch();
+  ASSERT_NO_FATAL_FAILURE(assertStoragePolicyRejected(
+      [&] {
+        run_ddl_statement("OPTIMIZE TABLE " + opted +
+                          " WITH (STORAGE_COMPRESSION='LZ4');");
+      },
+      "ALTER TABLE"));
+  EXPECT_EQ(before, epoch());
+  ASSERT_NO_FATAL_FAILURE(
+      assertNativeCompressionTable(opted, "snappy", {true}, {{7, 64}}));
+
+  run_ddl_statement("ALTER TABLE " + opted + " SET (STORAGE_COMPRESSION='NONE');");
+  ASSERT_NO_FATAL_FAILURE(assertNativeCompressionTable(opted, "none", {true}, {{7, 64}}));
+  for (const auto& table : {plain, opted}) {
+    insertCompressionTestFragment(table, 11);
+  }
+  const std::vector<std::vector<int64_t>> rows{{7, 64}, {11, 64}};
+  ASSERT_NO_FATAL_FAILURE(
+      assertNativeCompressionTable(plain, "none", {false, false}, rows));
+  ASSERT_NO_FATAL_FAILURE(
+      assertNativeCompressionTable(opted, "none", {true, false}, rows));
+  run_ddl_statement("OPTIMIZE TABLE " + opted + " WITH (STORAGE_COMPRESSION='CURRENT');");
+  ASSERT_NO_FATAL_FAILURE(
+      assertNativeCompressionTable(opted, "none", {false, false}, rows));
+  File_Namespace::g_native_storage_compression_codec = "snappy";
+  run_ddl_statement("ALTER TABLE " + opted + " SET (STORAGE_COMPRESSION=TRUE);");
+  File_Namespace::g_native_storage_compression_codec = "lz4";
+  ASSERT_NO_FATAL_FAILURE(
+      assertNativeCompressionTable(opted, "snappy", {false, false}, rows));
+  run_ddl_statement("OPTIMIZE TABLE " + opted + " WITH (STORAGE_COMPRESSION='CURRENT');");
+  ASSERT_NO_FATAL_FAILURE(
+      assertNativeCompressionTable(opted, "snappy", {true, true}, rows));
+  ASSERT_NO_FATAL_FAILURE(
+      assertNativeCompressionTable(plain, "none", {false, false}, rows));
+}
+
+TEST_F(Select, NativeStorageCompressionDisabledWritesPreserveTable) {
+  SKIP_WITH_TEMP_TABLES();
+  NativeCompressionTestMode mode;
+  const std::string table{"policy_disabled"}, rejected{"policy_disabled_create"};
+  const auto drop = [&] {
+    run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
+    run_ddl_statement("DROP TABLE IF EXISTS " + rejected + ";");
+  };
+  drop();
+  ScopeGuard cleanup = drop;
+  run_ddl_statement("CREATE TABLE " + table +
+                    " (v BIGINT) WITH (FRAGMENT_SIZE=64, STORAGE_COMPRESSION='SNAPPY');");
+  insertCompressionTestFragment(table, 7);
+  File_Namespace::g_enable_native_storage_compression = false;
+  auto& cat = QR::get()->getSession()->getCatalog();
+  const auto id = cat.getMetadataForTable(table, false)->tableId;
+  const auto epoch = [&] { return cat.getTableEpoch(cat.getDatabaseId(), id); };
+  const auto before = epoch();
+  ASSERT_NO_FATAL_FAILURE(
+      assertNativeCompressionTable(table, "snappy", {true}, {{7, 64}}));
+  const std::string gate{"enable-native-storage-compression"};
+  for (const auto& dml : {"INSERT INTO " + table + " VALUES (13);",
+                          "UPDATE " + table + " SET v=19 WHERE v=7;",
+                          "DELETE FROM " + table + " WHERE v=7;"}) {
+    SCOPED_TRACE(dml);
+    ASSERT_NO_FATAL_FAILURE(assertStoragePolicyRejected(
+        [&] { run_multiple_agg(dml, ExecutorDeviceType::CPU); }, gate));
+    EXPECT_EQ(before, epoch());
+  }
+  for (const std::string rewrite : {"CURRENT",
+                                    "REWRITE",
+                                    "NONE",
+                                    "TRUE",
+                                    "SNAPPY",
+                                    "LZ4",
+                                    "ADAPTIVE",
+                                    "GDEFLATE",
+                                    "BITCOMP-SPARSE",
+                                    "BITCOMP-DEFAULT"}) {
+    SCOPED_TRACE(rewrite);
+    ASSERT_NO_FATAL_FAILURE(assertStoragePolicyRejected(
+        [&] {
+          run_ddl_statement("OPTIMIZE TABLE " + table + " WITH (STORAGE_COMPRESSION='" +
+                            rewrite + "');");
+        },
+        gate));
+    EXPECT_EQ(before, epoch());
+  }
+  ASSERT_NO_FATAL_FAILURE(assertStoragePolicyRejected(
+      [&] {
+        run_ddl_statement("CREATE TABLE " + rejected +
+                          " (v BIGINT) WITH (STORAGE_COMPRESSION='SNAPPY');");
+      },
+      gate));
+  EXPECT_EQ(nullptr, cat.getMetadataForTable(rejected, false));
+  ASSERT_NO_FATAL_FAILURE(assertStoragePolicyRejected(
+      [&] {
+        run_ddl_statement("ALTER TABLE " + table + " SET (STORAGE_COMPRESSION='LZ4');");
+      },
+      gate));
+  EXPECT_EQ(before, epoch());
+  ASSERT_NO_FATAL_FAILURE(
+      assertNativeCompressionTable(table, "snappy", {true}, {{7, 64}}));
+  run_ddl_statement("ALTER TABLE " + table + " SET (STORAGE_COMPRESSION='NONE');");
+  insertCompressionTestFragment(table, 11);
+  ASSERT_NO_FATAL_FAILURE(
+      assertNativeCompressionTable(table, "none", {true, false}, {{7, 64}, {11, 64}}));
+  EXPECT_FALSE(File_Namespace::g_enable_native_storage_compression);
+}
+
 TEST_F(Select, NativeStorageRewriteRetainsValuesAndPublishedEpoch) {
   SKIP_WITH_TEMP_TABLES();
   const auto saved_enabled = File_Namespace::g_enable_native_storage_compression;
@@ -17917,11 +18346,12 @@ TEST_F(Select, NativeStorageRewriteRetainsValuesAndPublishedEpoch) {
   const auto id = td->tableId;
   const auto col = cat.getMetadataForColumn(id, "v");
   ASSERT_NE(nullptr, col);
+  const auto column_id = col->columnId;
   const auto check = [&](const bool compressed) {
     for (int fragment = 0; fragment < 2; ++fragment) {
       const auto buffer = dynamic_cast<File_Namespace::FileBuffer*>(
           cat.getDataMgr().getPersistentStorageMgr()->getBufferIfNativeStorage(
-              {db_id, id, col->columnId, fragment}, 0));
+              {db_id, id, column_id, fragment}, 0));
       ASSERT_NE(nullptr, buffer);
       EXPECT_EQ(compressed, buffer->isSnappyStorageCompressed());
       EXPECT_EQ(compressed, buffer->isStorageCompressed());
@@ -17931,22 +18361,25 @@ TEST_F(Select, NativeStorageRewriteRetainsValuesAndPublishedEpoch) {
                          {{128, 1152}});
   };
   ASSERT_NO_FATAL_FAILURE(check(false));
+  File_Namespace::g_enable_native_storage_compression = true;
+  run_ddl_statement("ALTER TABLE " + table + " SET (STORAGE_COMPRESSION='SNAPPY');");
   const auto baseline = cat.getTableEpoch(db_id, id);
   cat.removeFragmenterForTable(id);
-  ASSERT_FALSE(td->fragmenter);
-  const ChunkKey key{db_id, id, col->columnId, 0};
+  ASSERT_FALSE(cat.getMetadataForTable(table, false)->fragmenter);
+  const ChunkKey key{db_id, id, column_id, 0};
   auto& data_mgr = cat.getDataMgr();
   const auto cpu_level = Data_Namespace::MemoryLevel::CPU_LEVEL;
   auto* decoded = data_mgr.getChunkBuffer(key, cpu_level);
   ASSERT_NE(nullptr, decoded);
   decoded->unPin();
-  File_Namespace::g_enable_native_storage_compression = true;
   run_ddl_statement("OPTIMIZE TABLE " + table + " WITH (STORAGE_COMPRESSION='SNAPPY');");
-  EXPECT_FALSE(td->fragmenter);
+  EXPECT_FALSE(cat.getMetadataForTable(table, false)->fragmenter);
   EXPECT_TRUE(data_mgr.isBufferOnDevice(key, cpu_level, 0));
   const auto snappy_epoch = cat.getTableEpoch(db_id, id);
   ASSERT_EQ(baseline + 1, snappy_epoch);
   ASSERT_NO_FATAL_FAILURE(check(true));
+  run_ddl_statement("ALTER TABLE " + table + " SET (STORAGE_COMPRESSION='NONE');");
+  const auto before_plain_rewrite = cat.getTableEpoch(db_id, id);
   {
     const auto saved_limit = data_mgr.getMaxNumRows();
     const auto saved_lock = g_enable_data_mgr_global_lock;
@@ -17962,7 +18395,7 @@ TEST_F(Select, NativeStorageRewriteRetainsValuesAndPublishedEpoch) {
     g_enable_data_mgr_global_lock = true;
     run_ddl_statement("OPTIMIZE TABLE " + table + " WITH (STORAGE_COMPRESSION='NONE');");
   }
-  ASSERT_EQ(snappy_epoch + 1, cat.getTableEpoch(db_id, id));
+  ASSERT_EQ(before_plain_rewrite + 1, cat.getTableEpoch(db_id, id));
   ASSERT_NO_FATAL_FAILURE(check(false));
   // Reopen a retained, successfully published version (no fault injection).
   cat.setTableEpochs(db_id, {{id, snappy_epoch}});
@@ -17972,6 +18405,9 @@ TEST_F(Select, NativeStorageRewriteRetainsValuesAndPublishedEpoch) {
 
 TEST_F(Select, NativeStorageRewriteRejectsUnsupportedTablesBeforeMutation) {
   SKIP_WITH_TEMP_TABLES();
+  auto& enabled = File_Namespace::g_enable_native_storage_compression;
+  ScopeGuard restore = [&enabled, saved = enabled] { enabled = saved; };
+  enabled = true;
   const std::string sharded{"rewrite_rejected_shards"};
   const std::string temp{"rewrite_rejected_temp"};
   const auto drop_tables = [&] {
@@ -17980,13 +18416,41 @@ TEST_F(Select, NativeStorageRewriteRejectsUnsupportedTablesBeforeMutation) {
   };
   drop_tables();
   ScopeGuard drop = drop_tables;
+  auto& cat = QR::get()->getSession()->getCatalog();
+  ASSERT_NO_FATAL_FAILURE(assertStoragePolicyRejected(
+      [&] {
+        run_ddl_statement("CREATE TABLE " + sharded +
+                          " (k INT NOT NULL, SHARD KEY(k)) WITH "
+                          "(SHARD_COUNT=2, STORAGE_COMPRESSION='SNAPPY');");
+      },
+      "unsharded persistent native"));
+  ASSERT_NO_FATAL_FAILURE(assertStoragePolicyRejected(
+      [&] {
+        run_ddl_statement("CREATE TEMPORARY TABLE " + temp +
+                          " (k INT) WITH (STORAGE_COMPRESSION='SNAPPY');");
+      },
+      "unsharded persistent native"));
+  ASSERT_NO_FATAL_FAILURE(assertStoragePolicyRejected(
+      [&] {
+        run_ddl_statement("CREATE TABLE " + sharded +
+                          " (k INT NOT NULL, SHARD KEY(k)) WITH "
+                          "(SHARD_COUNT=2, STORAGE_METADATA='PAGES');");
+      },
+      "unsharded persistent native"));
+  ASSERT_NO_FATAL_FAILURE(assertStoragePolicyRejected(
+      [&] {
+        run_ddl_statement("CREATE TEMPORARY TABLE " + temp +
+                          " (k INT) WITH (STORAGE_METADATA='PAGES');");
+      },
+      "unsharded persistent native"));
+  ASSERT_EQ(nullptr, cat.getMetadataForTable(sharded, false));
+  ASSERT_EQ(nullptr, cat.getMetadataForTable(temp, false));
   run_ddl_statement("CREATE TABLE " + sharded +
                     " (k INT NOT NULL, SHARD KEY(k)) WITH (SHARD_COUNT=2);");
   run_ddl_statement("CREATE TEMPORARY TABLE " + temp + " (k INT);");
   run_multiple_agg("INSERT INTO " + sharded + " VALUES (1),(2),(3),(4);",
                    ExecutorDeviceType::CPU);
   run_multiple_agg("INSERT INTO " + temp + " VALUES (17);", ExecutorDeviceType::CPU);
-  auto& cat = QR::get()->getSession()->getCatalog();
   const auto td = cat.getMetadataForTable(sharded);
   ASSERT_NE(nullptr, td);
   const auto epochs = [&] {
@@ -18007,8 +18471,14 @@ TEST_F(Select, NativeStorageRewriteRejectsUnsupportedTablesBeforeMutation) {
     }
   };
   for (const auto& name : {sharded, temp}) {
+    reject("ALTER TABLE " + name + " SET (STORAGE_COMPRESSION='SNAPPY');",
+           "unsharded persistent native");
     reject("OPTIMIZE TABLE " + name + " WITH (STORAGE_COMPRESSION='NONE');",
-           "unsharded persistent native table");
+           "unsharded persistent native");
+    reject("ALTER TABLE " + name + " SET (STORAGE_METADATA='PAGES');",
+           "unsharded persistent native");
+    reject("OPTIMIZE TABLE " + name + " WITH (STORAGE_METADATA='CURRENT');",
+           "unsharded persistent native");
   }
   reject(
       "OPTIMIZE TABLE " + sharded + " WITH (VACUUM='TRUE', STORAGE_COMPRESSION='NONE');",
@@ -18023,13 +18493,12 @@ TEST_F(Select, NativeStorageRewriteRejectsUnsupportedTablesBeforeMutation) {
       v<int64_t>(run_simple_agg("SELECT k FROM " + temp + ";", ExecutorDeviceType::CPU)));
 }
 
-#ifdef HAVE_NVCOMP_GDEFLATE
+#ifdef HAVE_NVCOMP_GDEFLATE_CPU
 TEST_F(Select, NativeGdeflateRewriteChecksRetentionOnEmptyTable) {
   SKIP_WITH_TEMP_TABLES();
   const std::string table{"rewrite_empty_retained"};
   run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
-  run_ddl_statement("CREATE TABLE " + table + " (v INT) WITH (MAX_ROLLBACK_EPOCHS=1);");
-  ScopeGuard drop = [&] { run_ddl_statement("DROP TABLE " + table + ";"); };
+  ScopeGuard drop = [&] { run_ddl_statement("DROP TABLE IF EXISTS " + table + ";"); };
   using namespace File_Namespace;
   ScopeGuard restore = [enabled = g_enable_native_storage_compression,
                         sidecar = g_enable_file_buffer_metadata_sidecar_only,
@@ -18041,21 +18510,159 @@ TEST_F(Select, NativeGdeflateRewriteChecksRetentionOnEmptyTable) {
   g_enable_native_storage_compression = g_enable_file_buffer_metadata_sidecar_only = true;
   g_native_storage_compression_codec = "gdeflate";
   auto& cat = QR::get()->getSession()->getCatalog();
+  for (const std::string mode : {"GDEFLATE", "TRUE"}) {
+    ASSERT_NO_FATAL_FAILURE(assertStoragePolicyRejected(
+        [&] {
+          run_ddl_statement(
+              "CREATE TABLE " + table + " (v INT) WITH (STORAGE_COMPRESSION='" + mode +
+              "', STORAGE_METADATA='SIDECAR_ONLY', MAX_ROLLBACK_EPOCHS=1);");
+        },
+        "zero rollback epochs"));
+    ASSERT_EQ(nullptr, cat.getMetadataForTable(table, false));
+  }
+  run_ddl_statement("CREATE TABLE " + table + " (v INT) WITH (MAX_ROLLBACK_EPOCHS=1);");
   const auto td = cat.getMetadataForTable(table, false);
   ASSERT_NE(nullptr, td);
   const auto epoch = [&] { return cat.getTableEpoch(cat.getDatabaseId(), td->tableId); };
   const auto original_epoch = epoch();
-  for (const std::string mode : {"GDEFLATE", "CURRENT", "TRUE"}) {
-    try {
-      run_ddl_statement("OPTIMIZE TABLE " + table + " WITH (STORAGE_COMPRESSION='" +
-                        mode + "');");
-      FAIL() << mode;
-    } catch (const std::runtime_error& e) {
-      EXPECT_NE(std::string::npos, std::string(e.what()).find("zero rollback epochs"))
-          << e.what();
-    }
+  for (const std::string mode : {"GDEFLATE", "TRUE"}) {
+    ASSERT_NO_FATAL_FAILURE(assertStoragePolicyRejected(
+        [&] {
+          run_ddl_statement("ALTER TABLE " + table + " SET (STORAGE_COMPRESSION='" +
+                            mode + "');");
+        },
+        "zero rollback epochs"));
     EXPECT_EQ(original_epoch, epoch());
   }
+  ASSERT_NO_FATAL_FAILURE(assertStoragePolicyRejected(
+      [&] {
+        run_ddl_statement("OPTIMIZE TABLE " + table +
+                          " WITH (STORAGE_COMPRESSION='GDEFLATE');");
+      },
+      "ALTER TABLE"));
+  EXPECT_EQ(original_epoch, epoch());
+  run_ddl_statement("ALTER TABLE " + table + " SET (MAX_ROLLBACK_EPOCHS=0);");
+  run_ddl_statement("ALTER TABLE " + table + " SET (STORAGE_METADATA='SIDECAR_ONLY');");
+  run_ddl_statement("ALTER TABLE " + table + " SET (STORAGE_COMPRESSION='GDEFLATE');");
+  run_ddl_statement("OPTIMIZE TABLE " + table + " WITH (STORAGE_COMPRESSION='CURRENT');");
+  ASSERT_NO_FATAL_FAILURE(assertStoragePolicyRejected(
+      [&] {
+        run_ddl_statement("ALTER TABLE " + table + " SET (MAX_ROLLBACK_EPOCHS=1);");
+      },
+      "zero rollback epochs"));
+  EXPECT_EQ(0, cat.getMetadataForTable(table, false)->maxRollbackEpochs);
+}
+
+TEST_F(Select, NativeGdeflatePayloadBlocksRetentionUntilCurrentRewrite) {
+  SKIP_WITH_TEMP_TABLES();
+  using namespace File_Namespace;
+  NativeCompressionTestMode mode;
+  ScopeGuard restore = [sidecar = g_enable_file_buffer_metadata_sidecar_only,
+                        frame_size = g_native_storage_compression_frame_size,
+                        level = g_native_storage_compression_gdeflate_level] {
+    g_enable_file_buffer_metadata_sidecar_only = sidecar;
+    g_native_storage_compression_frame_size = frame_size;
+    g_native_storage_compression_gdeflate_level = level;
+  };
+  g_enable_file_buffer_metadata_sidecar_only = true;
+  g_native_storage_compression_frame_size = 64 * 1024;
+  g_native_storage_compression_gdeflate_level = 1;
+  const std::string table{"retained_gdeflate_payload"};
+  const auto drop = [&] { run_ddl_statement("DROP TABLE IF EXISTS " + table + ";"); };
+  drop();
+  ScopeGuard cleanup = drop;
+  run_ddl_statement("CREATE TABLE " + table +
+                    " (v BIGINT) WITH (FRAGMENT_SIZE=1024, MAX_ROLLBACK_EPOCHS=0, "
+                    "STORAGE_METADATA='PAGES');");
+  const std::vector<std::string> rows(1024, "(7)");
+  run_multiple_agg("INSERT INTO " + table + " VALUES " + boost::join(rows, ",") + ";",
+                   ExecutorDeviceType::CPU);
+
+  auto& cat = QR::get()->getSession()->getCatalog();
+  const auto td = cat.getMetadataForTable(table, false);
+  ASSERT_NE(nullptr, td);
+  const auto table_id = td->tableId;
+  const auto db_id = cat.getDatabaseId();
+  const auto cd = cat.getMetadataForColumn(table_id, "v");
+  ASSERT_NE(nullptr, cd);
+  const ChunkKey key{db_id, table_id, cd->columnId, 0};
+  auto& dm = cat.getDataMgr();
+  const auto verify = [&](const std::string& policy, int retention, bool gdeflate) {
+    const auto current = cat.getMetadataForTable(table, false);
+    ASSERT_NE(nullptr, current);
+    EXPECT_EQ(policy, current->storageCompression);
+    EXPECT_EQ(retention, current->maxRollbackEpochs);
+    auto& sqlite = cat.getSqliteConnector();
+    sqlite.query_with_text_params(
+        "SELECT storage_compression, max_rollback_epochs FROM mapd_tables WHERE "
+        "tableid=?",
+        std::vector<std::string>{std::to_string(table_id)});
+    ASSERT_EQ(1u, sqlite.getNumRows());
+    EXPECT_EQ(policy, sqlite.getData<std::string>(0, 0));
+    EXPECT_EQ(retention, sqlite.getData<int>(0, 1));
+    const auto buffer = dynamic_cast<FileBuffer*>(
+        dm.getPersistentStorageMgr()->getBufferIfNativeStorage(key, 0));
+    ASSERT_NE(nullptr, buffer);
+    EXPECT_EQ(1024 * sizeof(int64_t), buffer->size());
+    EXPECT_EQ(gdeflate, buffer->isStorageCompressed());
+    EXPECT_EQ(gdeflate, buffer->isGdeflateStorageCompressed());
+    QR::get()->clearCpuMemory();
+    assertInt64RowsEqual(
+        run_multiple_agg("SELECT v, COUNT(*) FROM " + table + " GROUP BY v;",
+                         ExecutorDeviceType::CPU),
+        {{7, 1024}});
+  };
+  const auto metadata_current = [&] {
+    run_ddl_statement("OPTIMIZE TABLE " + table + " WITH (STORAGE_METADATA='CURRENT');");
+  };
+  const auto compression_current = [&] {
+    run_ddl_statement("OPTIMIZE TABLE " + table +
+                      " WITH (STORAGE_COMPRESSION='CURRENT');");
+  };
+  run_ddl_statement("ALTER TABLE " + table + " SET (STORAGE_METADATA='SIDECAR_ONLY');");
+  ASSERT_NO_FATAL_FAILURE(assertNativeMetadataLayout(table, "SIDECAR_ONLY", 0, {false}));
+  run_ddl_statement("ALTER TABLE " + table + " SET (STORAGE_COMPRESSION='GDEFLATE');");
+  const auto before_conversion = cat.getTableEpoch(db_id, table_id);
+  ASSERT_NO_FATAL_FAILURE(
+      assertStoragePolicyRejected(compression_current, "STORAGE_METADATA='CURRENT'"));
+  EXPECT_EQ(before_conversion, cat.getTableEpoch(db_id, table_id));
+  ASSERT_NO_FATAL_FAILURE(verify("gdeflate", 0, false));
+  run_ddl_statement("ALTER TABLE " + table + " SET (STORAGE_COMPRESSION='NONE');");
+  metadata_current();
+  ASSERT_NO_FATAL_FAILURE(assertNativeMetadataLayout(table, "SIDECAR_ONLY", 0, {true}));
+  run_ddl_statement("ALTER TABLE " + table + " SET (STORAGE_COMPRESSION='GDEFLATE');");
+  ASSERT_NO_FATAL_FAILURE(verify("gdeflate", 0, false));
+  compression_current();
+  ASSERT_NO_FATAL_FAILURE(verify("gdeflate", 0, true));
+  run_ddl_statement("ALTER TABLE " + table + " SET (STORAGE_COMPRESSION='NONE');");
+  run_ddl_statement("ALTER TABLE " + table + " SET (STORAGE_METADATA='PAGES');");
+  ASSERT_NO_FATAL_FAILURE(assertNativeMetadataLayout(table, "PAGES", 0, {true}));
+  ASSERT_NO_FATAL_FAILURE(verify("none", 0, true));
+  const auto epoch = cat.getTableEpoch(db_id, table_id);
+  const auto fm = dm.getGlobalFileMgr()->findFileMgr(db_id, table_id);
+  ASSERT_NE(nullptr, fm);
+  const auto enable_retention = [&] {
+    run_ddl_statement("ALTER TABLE " + table + " SET (MAX_ROLLBACK_EPOCHS=1);");
+  };
+  ASSERT_NO_FATAL_FAILURE(
+      assertStoragePolicyRejected(enable_retention, "stored or pending GDeflate"));
+  ASSERT_NO_FATAL_FAILURE(
+      assertStoragePolicyRejected(metadata_current, "stored or pending GDeflate"));
+  EXPECT_EQ(epoch, cat.getTableEpoch(db_id, table_id));
+  EXPECT_EQ(fm, dm.getGlobalFileMgr()->findFileMgr(db_id, table_id));
+  ASSERT_NO_FATAL_FAILURE(verify("none", 0, true));
+
+  run_ddl_statement("ALTER TABLE " + table + " SET (STORAGE_METADATA='SIDECAR_ONLY');");
+  compression_current();
+  ASSERT_NO_FATAL_FAILURE(verify("none", 0, false));
+  run_ddl_statement("ALTER TABLE " + table + " SET (STORAGE_METADATA='PAGES');");
+  ASSERT_NO_FATAL_FAILURE(assertNativeMetadataLayout(table, "PAGES", 0, {true}));
+  ASSERT_NO_FATAL_FAILURE(assertStoragePolicyRejected(
+      enable_retention, "sidecar-only metadata is stored or pending"));
+  metadata_current();
+  enable_retention();
+  ASSERT_NO_FATAL_FAILURE(assertNativeMetadataLayout(table, "PAGES", 1, {false}));
+  ASSERT_NO_FATAL_FAILURE(verify("none", 1, false));
 }
 #endif
 
@@ -18124,7 +18731,7 @@ TEST_F(Select, CompressedNativeGpuInputReleasesDecodeWorkspace) {
   constexpr size_t fragment_size = 1024;
   run_ddl_statement("CREATE TABLE " + table_name +
                     " (filter_col INTEGER, payload BIGINT) WITH (FRAGMENT_SIZE=" +
-                    std::to_string(fragment_size) + ");");
+                    std::to_string(fragment_size) + ", STORAGE_COMPRESSION='SNAPPY');");
 
   auto& catalog = QR::get()->getSession()->getCatalog();
   const auto table = catalog.getMetadataForTable(table_name);
@@ -18162,6 +18769,7 @@ TEST_F(Select, CompressedNativeGpuInputReleasesDecodeWorkspace) {
   ASSERT_NE(source_buffer, nullptr);
   ASSERT_TRUE(source_buffer->isSnappyStorageCompressed());
 
+  run_ddl_statement("ALTER TABLE " + table_name + " SET (STORAGE_COMPRESSION='NONE');");
   run_ddl_statement("OPTIMIZE TABLE " + table_name +
                     " WITH (STORAGE_COMPRESSION='NONE');");
   source_buffer = native_payload_buffer();
@@ -18173,6 +18781,7 @@ TEST_F(Select, CompressedNativeGpuInputReleasesDecodeWorkspace) {
                                  " WITH (STORAGE_COMPRESSION='TRUE');"),
                std::runtime_error);
   File_Namespace::g_enable_native_storage_compression = true;
+  run_ddl_statement("ALTER TABLE " + table_name + " SET (STORAGE_COMPRESSION='SNAPPY');");
   run_ddl_statement("OPTIMIZE TABLE " + table_name +
                     " WITH (STORAGE_COMPRESSION='TRUE');");
   source_buffer = native_payload_buffer();
@@ -18304,7 +18913,8 @@ TEST_F(Select, CompressedNativeBitcompCodecsDecodeOnCpuAndDirectlyToGpuInput) {
   run_ddl_statement("CREATE TABLE " + table_name +
                     " (filter_col INTEGER, payload BIGINT) WITH (FRAGMENT_SIZE=" +
                     std::to_string(fragment_size) +
-                    ", MAX_ROLLBACK_EPOCHS=0, STORAGE_METADATA='SIDECAR_ONLY');");
+                    ", MAX_ROLLBACK_EPOCHS=0, STORAGE_METADATA='SIDECAR_ONLY', "
+                    "STORAGE_COMPRESSION='BITCOMP-SPARSE');");
 
   auto& catalog = QR::get()->getSession()->getCatalog();
   const auto table = catalog.getMetadataForTable(table_name);
@@ -18350,11 +18960,14 @@ TEST_F(Select, CompressedNativeBitcompCodecsDecodeOnCpuAndDirectlyToGpuInput) {
   ASSERT_EQ(source_buffer->storageCompressionFrameSize(), size_t(1024 * 1024));
   ASSERT_EQ(source_buffer->numMetadataPages(), size_t(0));
 
+  run_ddl_statement("ALTER TABLE " + table_name + " SET (STORAGE_COMPRESSION='NONE');");
   run_ddl_statement("OPTIMIZE TABLE " + table_name +
                     " WITH (STORAGE_COMPRESSION='NONE');");
   source_buffer = native_payload_buffer();
   ASSERT_NE(source_buffer, nullptr);
   ASSERT_FALSE(source_buffer->isStorageCompressed());
+  run_ddl_statement("ALTER TABLE " + table_name +
+                    " SET (STORAGE_COMPRESSION='BITCOMP-SPARSE');");
   run_ddl_statement("OPTIMIZE TABLE " + table_name +
                     " WITH (STORAGE_COMPRESSION='BITCOMP-SPARSE');");
   source_buffer = native_payload_buffer();
@@ -18388,6 +19001,8 @@ TEST_F(Select, CompressedNativeBitcompCodecsDecodeOnCpuAndDirectlyToGpuInput) {
                                  " WITH (STORAGE_COMPRESSION='ADAPTIVE');"),
                std::runtime_error);
   File_Namespace::g_enable_native_storage_compression = true;
+  run_ddl_statement("ALTER TABLE " + table_name +
+                    " SET (STORAGE_COMPRESSION='BITCOMP-DEFAULT');");
   run_ddl_statement("OPTIMIZE TABLE " + table_name +
                     " WITH (STORAGE_COMPRESSION='BITCOMP-DEFAULT');");
   source_buffer = native_payload_buffer();
@@ -18412,6 +19027,8 @@ TEST_F(Select, CompressedNativeBitcompCodecsDecodeOnCpuAndDirectlyToGpuInput) {
   EXPECT_FALSE(data_mgr.isBufferOnDevice(payload_key, MemoryLevel::CPU_LEVEL, 0));
 
   File_Namespace::g_enable_native_storage_compression = true;
+  run_ddl_statement("ALTER TABLE " + table_name +
+                    " SET (STORAGE_COMPRESSION='ADAPTIVE');");
   run_ddl_statement("OPTIMIZE TABLE " + table_name +
                     " WITH (STORAGE_COMPRESSION='ADAPTIVE');");
   source_buffer = native_payload_buffer();
@@ -18443,10 +19060,11 @@ TEST_F(Select, CompressedNativeBitcompCodecsDecodeOnCpuAndDirectlyToGpuInput) {
   constexpr size_t repeated_block_size = 1024;
   File_Namespace::g_enable_native_storage_compression = true;
   File_Namespace::g_native_storage_compression_codec = "adaptive";
-  run_ddl_statement("CREATE TABLE " + mixed_table_name +
-                    " (v INTEGER) WITH (FRAGMENT_SIZE=" +
-                    std::to_string(mixed_fragment_size) +
-                    ", MAX_ROLLBACK_EPOCHS=0, STORAGE_METADATA='SIDECAR_ONLY');");
+  run_ddl_statement(
+      "CREATE TABLE " + mixed_table_name +
+      " (v INTEGER) WITH (FRAGMENT_SIZE=" + std::to_string(mixed_fragment_size) +
+      ", MAX_ROLLBACK_EPOCHS=0, STORAGE_METADATA='SIDECAR_ONLY', "
+      "STORAGE_COMPRESSION='ADAPTIVE');");
 
   const auto mixed_table = catalog.getMetadataForTable(mixed_table_name);
   ASSERT_NE(mixed_table, nullptr);
@@ -18579,7 +19197,8 @@ TEST_F(Select, CompressedNativeGdeflateDecodesDirectlyToGpuInput) {
   run_ddl_statement("CREATE TABLE " + table_name +
                     " (filter_col INTEGER, payload BIGINT) WITH (FRAGMENT_SIZE=" +
                     std::to_string(fragment_size) +
-                    ", MAX_ROLLBACK_EPOCHS=0, STORAGE_METADATA='SIDECAR_ONLY');");
+                    ", MAX_ROLLBACK_EPOCHS=0, STORAGE_METADATA='SIDECAR_ONLY', "
+                    "STORAGE_COMPRESSION='GDEFLATE');");
 
   auto& catalog = QR::get()->getSession()->getCatalog();
   const auto table = catalog.getMetadataForTable(table_name);
@@ -18619,11 +19238,14 @@ TEST_F(Select, CompressedNativeGdeflateDecodesDirectlyToGpuInput) {
   ASSERT_EQ(source_buffer->numMetadataPages(), size_t(0));
   ASSERT_FALSE(data_mgr.isBufferOnDevice(payload_key, MemoryLevel::CPU_LEVEL, 0));
 
+  run_ddl_statement("ALTER TABLE " + table_name + " SET (STORAGE_COMPRESSION='NONE');");
   run_ddl_statement("OPTIMIZE TABLE " + table_name +
                     " WITH (STORAGE_COMPRESSION='NONE');");
   source_buffer = native_payload_buffer();
   ASSERT_NE(source_buffer, nullptr);
   ASSERT_FALSE(source_buffer->isStorageCompressed());
+  run_ddl_statement("ALTER TABLE " + table_name +
+                    " SET (STORAGE_COMPRESSION='GDEFLATE');");
   run_ddl_statement("OPTIMIZE TABLE " + table_name +
                     " WITH (STORAGE_COMPRESSION='GDEFLATE');");
   source_buffer = native_payload_buffer();
@@ -21696,275 +22318,6 @@ TEST_F(Select, UnsupportedSortOfIntermediateResult) {
     (c(R"(SELECT ENCODE_TEXT(real_str) FROM test ORDER BY x, ENCODE_TEXT(real_str);)",
        R"(SELECT real_str FROM test ORDER BY x, real_str;)",
        dt));
-  }
-}
-
-namespace {
-struct NativeMetadataTestMode {
-  const bool saved_manifest = File_Namespace::g_enable_file_mgr_manifests;
-  const bool saved_only = File_Namespace::g_enable_file_buffer_metadata_sidecar_only;
-  const bool saved_cache = g_use_query_resultset_cache;
-
-  NativeMetadataTestMode(bool manifest, bool only) {
-    File_Namespace::g_enable_file_mgr_manifests = manifest;
-    File_Namespace::g_enable_file_buffer_metadata_sidecar_only = only;
-    g_use_query_resultset_cache = false;
-  }
-  ~NativeMetadataTestMode() {
-    File_Namespace::g_enable_file_mgr_manifests = saved_manifest;
-    File_Namespace::g_enable_file_buffer_metadata_sidecar_only = saved_only;
-    g_use_query_resultset_cache = saved_cache;
-  }
-};
-
-void reopenMetadataTestTable(const std::string& table) {
-  auto& cat = QR::get()->getSession()->getCatalog();
-  const auto id = cat.getMetadataForTable(table, false)->tableId;
-  auto lock = lockmgr::TableDataLockMgr::getWriteLockForTable({cat.getDatabaseId(), id});
-  cat.invalidateCachesForTable(id);
-}
-
-void assertNativeMetadataLayout(const std::string& table,
-                                const std::string& policy,
-                                int retention,
-                                const std::vector<bool>& expect_sidecar_only) {
-  SCOPED_TRACE(table + ": " + policy);
-  auto& cat = QR::get()->getSession()->getCatalog();
-  const auto td = cat.getMetadataForTable(table, false);
-  ASSERT_NE(nullptr, td);
-  EXPECT_EQ(policy, File_Namespace::table_metadata_policy_name(td->storageMetadata));
-  EXPECT_EQ(retention, td->maxRollbackEpochs);
-  auto& sqlite = cat.getSqliteConnector();
-  sqlite.query_with_text_params(
-      "SELECT storage_metadata, max_rollback_epochs FROM mapd_tables WHERE tableid=?",
-      std::vector<std::string>{std::to_string(td->tableId)});
-  ASSERT_EQ(1u, sqlite.getNumRows());
-  EXPECT_EQ(policy, sqlite.getData<std::string>(0, 0));
-  EXPECT_EQ(retention, sqlite.getData<int>(0, 1));
-  const auto col = cat.getMetadataForColumn(td->tableId, "v");
-  ASSERT_NE(nullptr, col);
-  auto& dm = cat.getDataMgr();
-  ChunkMetadataVector chunks;
-  dm.getChunkMetadataVecForKeyPrefix(chunks,
-                                     {cat.getDatabaseId(), td->tableId, col->columnId});
-  ASSERT_EQ(expect_sidecar_only.size(), chunks.size());
-  for (const auto& [key, metadata] : chunks) {
-    ASSERT_EQ(4u, key.size());
-    const auto fragment = key.back();
-    SCOPED_TRACE(fragment);
-    ASSERT_GE(fragment, 0);
-    ASSERT_LT(static_cast<size_t>(fragment), expect_sidecar_only.size());
-    ASSERT_GT(metadata->numElements, 0u);
-    const auto buffer = dynamic_cast<File_Namespace::FileBuffer*>(
-        dm.getPersistentStorageMgr()->getBufferIfNativeStorage(key, 0));
-    ASSERT_NE(nullptr, buffer);
-    EXPECT_EQ(expect_sidecar_only[fragment], buffer->numMetadataPages() == 0);
-  }
-}
-
-void assertMetadataValues(const std::string& table,
-                          const std::vector<int64_t>& expected) {
-  const auto result = run_multiple_agg("SELECT v FROM " + table + " ORDER BY v;",
-                                       ExecutorDeviceType::CPU);
-  for (const auto value : expected) {
-    const auto row = result->getNextRow(true, true);
-    ASSERT_EQ(1u, row.size());
-    EXPECT_EQ(value, v<int64_t>(row.front()));
-  }
-  EXPECT_TRUE(result->getNextRow(true, true).empty());
-}
-
-template <typename Error = std::runtime_error, typename F>
-void assertMetadataPolicyRejected(F&& statement, const std::string& reason) {
-  try {
-    statement();
-    FAIL() << "Expected rejection: " << reason;
-  } catch (const Error& e) {
-    ASSERT_NE(std::string::npos, std::string(e.what()).find(reason)) << e.what();
-  }
-}
-}  // namespace
-
-TEST_F(Select, NativeStorageMetadataPagesAndCache) {
-  SKIP_WITH_TEMP_TABLES();
-  NativeMetadataTestMode mode(true, true);
-  const std::string plain{"metadata_default"}, pages{"metadata_pages"},
-      cache{"metadata_cache"};
-  const auto drop = [&] {
-    for (const auto& table : {plain, pages, cache}) {
-      run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
-    }
-  };
-  drop();
-  ScopeGuard cleanup = drop;
-  run_ddl_statement("CREATE TABLE " + plain + " (v INT) WITH (MAX_ROLLBACK_EPOCHS=0);");
-  run_ddl_statement("CREATE TABLE " + pages +
-                    " (v INT) WITH (STORAGE_METADATA='PAGES', MAX_ROLLBACK_EPOCHS=0);");
-  run_ddl_statement(
-      "CREATE TABLE " + cache +
-      " (v INT) WITH (STORAGE_METADATA='sidecar_cache', MAX_ROLLBACK_EPOCHS=2);");
-  auto& cat = QR::get()->getSession()->getCatalog();
-  for (const auto& table : {plain, pages, cache}) {
-    SCOPED_TRACE(table);
-    run_multiple_agg("INSERT INTO " + table + " VALUES (7),(17);",
-                     ExecutorDeviceType::CPU);
-    const bool cached = table == cache;
-    ASSERT_NO_FATAL_FAILURE(assertNativeMetadataLayout(
-        table, cached ? "SIDECAR_CACHE" : "PAGES", cached ? 2 : 0, {false}));
-    const auto id = cat.getMetadataForTable(table, false)->tableId;
-    const auto* fm =
-        cat.getDataMgr().getGlobalFileMgr()->findFileMgr(cat.getDatabaseId(), id);
-    ASSERT_NE(nullptr, fm);
-    EXPECT_EQ(
-        cached,
-        boost::filesystem::exists(fm->getFilePath("file_buffer_metadata_manifest_v1")));
-  }
-  File_Namespace::g_enable_file_mgr_manifests = false;
-  File_Namespace::g_enable_file_buffer_metadata_sidecar_only = false;
-  for (const auto& table : {plain, pages, cache}) {
-    reopenMetadataTestTable(table);
-    assertMetadataValues(table, {7, 17});
-  }
-}
-
-TEST_F(Select, NativeStorageMetadataCurrentConvertsExistingChunks) {
-  SKIP_WITH_TEMP_TABLES();
-  NativeMetadataTestMode mode(false, true);
-  const std::string table{"metadata_current"};
-  const auto drop = [&] { run_ddl_statement("DROP TABLE IF EXISTS " + table + ";"); };
-  drop();
-  ScopeGuard cleanup = drop;
-  run_ddl_statement("CREATE TABLE " + table +
-                    " (v INT) WITH (FRAGMENT_SIZE=2, MAX_ROLLBACK_EPOCHS=0);");
-  run_multiple_agg("INSERT INTO " + table + " VALUES (7);", ExecutorDeviceType::CPU);
-  ASSERT_NO_FATAL_FAILURE(assertNativeMetadataLayout(table, "PAGES", 0, {false}));
-  auto& cat = QR::get()->getSession()->getCatalog();
-  const auto id = cat.getMetadataForTable(table, false)->tableId;
-  const auto epoch = [&] { return cat.getTableEpoch(cat.getDatabaseId(), id); };
-  const auto rewrite = [&] {
-    run_ddl_statement("OPTIMIZE TABLE " + table + " WITH (STORAGE_METADATA='CURRENT');");
-  };
-  const auto start = epoch();
-  run_ddl_statement("ALTER TABLE " + table + " SET (STORAGE_METADATA='SIDECAR_ONLY');");
-  EXPECT_EQ(start, epoch());
-  ASSERT_NO_FATAL_FAILURE(assertNativeMetadataLayout(table, "SIDECAR_ONLY", 0, {false}));
-  // The same checkpoint extends fragment 0 and creates fragment 1.
-  run_multiple_agg("INSERT INTO " + table + " VALUES (11),(17);",
-                   ExecutorDeviceType::CPU);
-  ASSERT_NO_FATAL_FAILURE(
-      assertNativeMetadataLayout(table, "SIDECAR_ONLY", 0, {false, true}));
-  rewrite();
-  ASSERT_NO_FATAL_FAILURE(
-      assertNativeMetadataLayout(table, "SIDECAR_ONLY", 0, {true, true}));
-
-  File_Namespace::g_enable_file_buffer_metadata_sidecar_only = false;
-  reopenMetadataTestTable(table);
-  const auto check_rows = [&] { assertMetadataValues(table, {7, 11, 17}); };
-  ASSERT_NO_FATAL_FAILURE(check_rows());
-  const auto before_rejection = epoch();
-  ASSERT_NO_FATAL_FAILURE(assertMetadataPolicyRejected(
-      [&] {
-        run_multiple_agg("INSERT INTO " + table + " VALUES (23);",
-                         ExecutorDeviceType::CPU);
-      },
-      "enable-file-buffer-metadata-sidecar-only"));
-  ASSERT_NO_FATAL_FAILURE(
-      assertMetadataPolicyRejected(rewrite, "enable-file-buffer-metadata-sidecar-only"));
-  EXPECT_EQ(before_rejection, epoch());
-  run_ddl_statement("ALTER TABLE " + table + " SET (STORAGE_METADATA='PAGES');");
-  EXPECT_EQ(before_rejection, epoch());
-  cat.getDataMgr().checkpoint(cat.getDatabaseId(), id);
-  ASSERT_NO_FATAL_FAILURE(assertNativeMetadataLayout(table, "PAGES", 0, {true, true}));
-  const auto enable_retention = [&] {
-    run_ddl_statement("ALTER TABLE " + table + " SET (MAX_ROLLBACK_EPOCHS=1);");
-  };
-  const auto before_retention = epoch();
-  ASSERT_NO_FATAL_FAILURE(assertMetadataPolicyRejected(
-      enable_retention, "sidecar-only metadata is stored or pending"));
-  EXPECT_EQ(before_retention, epoch());
-  rewrite();
-  enable_retention();
-  ASSERT_NO_FATAL_FAILURE(assertNativeMetadataLayout(table, "PAGES", 1, {false, false}));
-  QR::get()->clearCpuMemory();
-  ASSERT_NO_FATAL_FAILURE(check_rows());
-}
-
-TEST_F(Select, NativeStorageMetadataRejectsInvalidPolicies) {
-  SKIP_WITH_TEMP_TABLES();
-  NativeMetadataTestMode mode(false, false);
-  const std::string table{"metadata_invalid"};
-  const auto drop = [&] { run_ddl_statement("DROP TABLE IF EXISTS " + table + ";"); };
-  drop();
-  ScopeGuard cleanup = drop;
-  auto& cat = QR::get()->getSession()->getCatalog();
-  for (const auto& [policy, reason] : std::vector<std::pair<std::string, std::string>>{
-           {"SIDECAR_CACHE", "enable-file-mgr-manifests"},
-           {"SIDECAR_ONLY", "enable-file-buffer-metadata-sidecar-only"},
-           {"CURRENT", "Invalid STORAGE_METADATA"}}) {
-    SCOPED_TRACE(policy);
-    ASSERT_NO_FATAL_FAILURE(assertMetadataPolicyRejected<std::exception>(
-        [&] {
-          run_ddl_statement("CREATE TABLE " + table +
-                            " (v INT) WITH (MAX_ROLLBACK_EPOCHS=0, STORAGE_METADATA='" +
-                            policy + "');");
-        },
-        reason));
-    ASSERT_EQ(nullptr, cat.getMetadataForTable(table, false));
-  }
-  run_ddl_statement("CREATE TABLE " + table + " (v INT) WITH (MAX_ROLLBACK_EPOCHS=2);");
-  run_multiple_agg("INSERT INTO " + table + " VALUES (31);", ExecutorDeviceType::CPU);
-  const auto id = cat.getMetadataForTable(table, false)->tableId;
-  const auto epoch = [&] { return cat.getTableEpoch(cat.getDatabaseId(), id); };
-  const auto before = epoch();
-  const auto reject = [&](const std::string& sql, const std::string& reason) {
-    ASSERT_NO_FATAL_FAILURE(
-        assertMetadataPolicyRejected([&] { run_ddl_statement(sql); }, reason));
-    EXPECT_EQ(before, epoch());
-  };
-  File_Namespace::g_enable_file_buffer_metadata_sidecar_only = true;
-  reject("ALTER TABLE " + table + " SET (STORAGE_METADATA='SIDECAR_CACHE');",
-         "enable-file-mgr-manifests");
-  reject("ALTER TABLE " + table + " SET (STORAGE_METADATA='SIDECAR_ONLY');",
-         "zero rollback epochs");
-  reject("OPTIMIZE TABLE " + table + " WITH (STORAGE_METADATA='PAGES');",
-         "requires 'CURRENT'");
-  reject("OPTIMIZE TABLE " + table + " WITH (STORAGE_METADATA='CURRENT', VACUUM='TRUE');",
-         "only option in OPTIMIZE TABLE");
-  ASSERT_NO_FATAL_FAILURE(assertNativeMetadataLayout(table, "PAGES", 2, {false}));
-  assertMetadataValues(table, {31});
-}
-
-TEST_F(Select, NativeStorageMetadataRejectsUnsupportedTables) {
-  SKIP_WITH_TEMP_TABLES();
-  NativeMetadataTestMode mode(true, true);
-  const std::string sharded{"metadata_rejected_shards"}, temp{"metadata_rejected_temp"};
-  const auto drop = [&] {
-    for (const auto& table : {sharded, temp}) {
-      run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
-    }
-  };
-  drop();
-  ScopeGuard cleanup = drop;
-  const auto reject = [&](const std::string& sql) {
-    assertMetadataPolicyRejected([&] { run_ddl_statement(sql); },
-                                 "unsharded persistent native");
-  };
-  const auto create_shards =
-      "CREATE TABLE " + sharded + " (v INT NOT NULL, SHARD KEY(v)) WITH (SHARD_COUNT=2";
-  const auto create_temp = "CREATE TEMPORARY TABLE " + temp + " (v INT)";
-  ASSERT_NO_FATAL_FAILURE(reject(create_shards + ", STORAGE_METADATA='PAGES');"));
-  ASSERT_NO_FATAL_FAILURE(reject(create_temp + " WITH (STORAGE_METADATA='PAGES');"));
-  run_ddl_statement(create_shards + ");");
-  run_ddl_statement(create_temp + ";");
-  for (const auto& table : {sharded, temp}) {
-    SCOPED_TRACE(table);
-    run_multiple_agg("INSERT INTO " + table + " VALUES (1),(2);",
-                     ExecutorDeviceType::CPU);
-    ASSERT_NO_FATAL_FAILURE(
-        reject("ALTER TABLE " + table + " SET (STORAGE_METADATA='PAGES');"));
-    ASSERT_NO_FATAL_FAILURE(
-        reject("OPTIMIZE TABLE " + table + " WITH (STORAGE_METADATA='CURRENT');"));
-    ASSERT_NO_FATAL_FAILURE(assertMetadataValues(table, {1, 2}));
   }
 }
 

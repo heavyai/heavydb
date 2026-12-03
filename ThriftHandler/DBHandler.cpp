@@ -3588,7 +3588,7 @@ DBHandler::LoadTableLocks DBHandler::prepare_loader_generic(
   const auto td = (*td_with_lock)();
   CHECK(td);
 
-  check_table_load_privileges(session_info, *td);
+  check_table_load_allowed(session_info, *td);
 
   auto insert_data_lock = std::make_unique<lockmgr::WriteLock>(
       lockmgr::InsertDataLockMgr::getWriteLockForTable(cat, table_name));
@@ -5485,7 +5485,7 @@ void DBHandler::import_table(const TSessionId& session_id_or_json,
             cat, table_name);
     const auto td = td_with_lock();
     CHECK(td);
-    check_table_load_privileges(*session_ptr, *td);
+    check_table_load_allowed(*session_ptr, *td);
 
     std::string copy_from_source;
     import_export::CopyParams copy_params = thrift_to_copyparams(cp);
@@ -6000,7 +6000,7 @@ void DBHandler::importGeoTableSingle(const TSessionId& session_id,
     }
 
     try {
-      check_table_load_privileges(*session_ptr, *td);
+      check_table_load_allowed(*session_ptr, *td);
     } catch (const std::exception& e) {
       // capture the error and abort this layer
       caught_exception_messages.emplace_back(e.what());
@@ -6341,7 +6341,7 @@ std::shared_ptr<Catalog_Namespace::SessionInfo> DBHandler::get_session_ptr(
   return ptr;
 }
 
-void DBHandler::check_table_load_privileges(
+void DBHandler::check_table_load_allowed(
     const Catalog_Namespace::SessionInfo& session_info,
     const TableDescriptor& table) {
   auto user_metadata = session_info.get_currentUser();
@@ -6357,7 +6357,7 @@ void DBHandler::check_table_load_privileges(
                        " has no insert privileges for table " + table.tableName + ".");
   }
   try {
-    table.checkStorageMetadataWriteAllowed();
+    table.checkStorageCompressionWriteAllowed();
   } catch (const std::runtime_error& e) {
     THROW_DB_EXCEPTION(e.what());
   }
