@@ -146,6 +146,13 @@ list(APPEND SANITY_TEST_PROGRAMS BumpAllocatorTest)
 
 ##########
 
+add_executable(CardinalityEstimatorTest CardinalityEstimatorTest.cpp)
+target_link_libraries(CardinalityEstimatorTest ${EXECUTE_TEST_LIBS})
+add_test(CardinalityEstimatorTest CardinalityEstimatorTest ${TEST_ARGS})
+list(APPEND SANITY_TEST_PROGRAMS CardinalityEstimatorTest)
+
+##########
+
 add_executable(CachedHashTableTest CachedHashTableTest.cpp)
 target_link_libraries(CachedHashTableTest ${EXECUTE_TEST_LIBS})
 add_test(CachedHashTableTest CachedHashTableTest ${TEST_ARGS})
