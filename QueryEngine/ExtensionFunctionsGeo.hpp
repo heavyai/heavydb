@@ -242,8 +242,10 @@ DEVICE ALWAYS_INLINE double distance_point_point_squared(double p1x,
   auto y = p1y - p2y;
   auto x2 = x * x;
   auto y2 = y * y;
-  // Phase 4.1: no TOLERANCE_DEFAULT_SQUARED snap — sub-epsilon distances are
-  // exact, real measurements, not contact. sqrt handles any d2 >= 0.
+  // This used to snap d2 <= TOLERANCE_DEFAULT_SQUARED (1e-18) to 0 — the
+  // measured cause of distances like (0,0)-(0,1e-9) reporting exactly 0
+  // while PostGIS reports 1e-9. Sub-epsilon distance is a real
+  // measurement, not contact; sqrt handles any d2 >= 0.
   return x2 + y2;
 }
 
@@ -322,13 +324,113 @@ DEVICE ALWAYS_INLINE bool on_segment(double px,
           tol_le(qy, fmax(py, ry)) && tol_ge(qy, fmin(py, ry)));
 }
 
+// ---- Exact-sign escalation (Phase 4.1) ----
+// These predicates historically SNAPPED to an answer inside tolerance bands
+// (tol_zero/is_left with absolute 1e-9 or 0.003*|e|^2 relative epsilons).
+// Corpus-measured consequence: a point 1e-9 inside an edge read as
+// on-boundary (contains=FALSE, intersects=TRUE) and the yray vertex-touch
+// check swallowed real crossings, losing strictly-interior points near
+// vertices (PostGIS oracle: exact arithmetic, opposite answers).
+// Now: tolerance remains only as a fast-path filter; inside the band the
+// sign is recovered exactly via error-free transformations (TwoProdFMA +
+// TwoSum folds). Everything is plain double arithmetic — device-safe,
+// deterministic, no long double (collapses to double under nvcc anyway)
+// and no library dependencies.
+
+// Error term of s = a + b (Knuth TwoSum): a + b == s + err exactly.
+DEVICE ALWAYS_INLINE double two_sum_err(const double a, const double b,
+                                        const double s) {
+  const double bp = s - a;
+  return (a - (s - bp)) + (b - bp);
+}
+
+// Exact sign of a*b - c*d for double inputs.
+// a*b == p1 + e1 and c*d == p2 + e2 exactly (fma), so
+// a*b - c*d == (p1 - p2) + (e1 - e2) == s + es + e1 - e2 exactly.
+// The four representable components {s, es, e1, -e2} are folded pairwise;
+// the surviving head's sign is the true sign except in a ~2^-100 residual
+// band where the deterministic tail decides.
+DEVICE ALWAYS_INLINE int exact_sign_ad_minus_cd(const double a, const double b,
+                                                const double c, const double d) {
+  const double p1 = a * b;
+  const double e1 = fma(a, b, -p1);
+  const double p2 = c * d;
+  const double e2 = fma(c, d, -p2);
+  const double s = p1 - p2;
+  const double es = two_sum_err(p1, -p2, s);
+  // Fold the small terms: (r1, l1) = es + e1 exactly; (r2, l2) = r1 - e2.
+  const double r1 = es + e1;
+  const double l1 = two_sum_err(es, e1, r1);
+  const double r2 = r1 - e2;
+  const double l2 = two_sum_err(r1, -e2, r2);
+  // value = s + r2 + l1 + l2 exactly. Head first:
+  const double h = s + r2;
+  const double lh = two_sum_err(s, r2, h);
+  // |h| clears the tail bound -> certain; else fold the tail once more.
+  const double tail = lh + l1 + l2;
+  if (h != 0.0 && fabs(h) > fabs(tail)) {
+    return (h > 0.0) ? 1 : -1;
+  }
+  const double v = h + tail;
+  return (v > 0.0) - (v < 0.0);
+}
+
+// Sign of a*b - c*d, exact for compressed (integer) inputs: operands are
+// int32-valued coordinates so products fit int64 without rounding.
+template <typename T>
+DEVICE ALWAYS_INLINE int orientation_sign_exact(const T a, const T b, const T c,
+                                                const T d) {
+  if constexpr (std::is_floating_point<T>::value) {
+    return exact_sign_ad_minus_cd(a, b, c, d);
+  } else {
+    const T v = a * b - c * d;
+    return (v > T(0)) - (v < T(0));
+  }
+}
+
+// Exact on-segment test: is (px,py) on the closed segment (e0,e1)?
+// Boundary membership is an exact predicate — no tolerance. This single
+// helper replaces THREE historical bug sites:
+//  (1) the winding-number on-segment early-out was gated to
+//      kIncludePointOnEdge only, so contains-mode never saw boundary
+//      points on edges horizontal at py (pip.on_edge read TRUE);
+//  (2) the xray covers impl asked tol_zero(distance_point_line) — a 1e-9
+//      absolute snap that pulled strictly-exterior points onto the edge;
+//  (3) both paths disagreed with each other (hole-edge contradiction).
+template <typename T>
+DEVICE ALWAYS_INLINE bool point_on_segment_exact(const T px, const T py,
+                                                 const T e0x, const T e0y,
+                                                 const T e1x, const T e1y) {
+  const T ex = e1x - e0x;
+  const T ey = e1y - e0y;
+  const T m2 = ex * ex + ey * ey;
+  if (m2 <= T(0)) {
+    return px == e0x && py == e0y;  // degenerate edge: coincident vertex only
+  }
+  const T dx = px - e0x;
+  const T dy = py - e0y;
+  if (orientation_sign_exact(ex, dy, dx, ey) != 0) {
+    return false;  // ex*dy - dx*ey != 0 -> strictly off the line
+  }
+  const T dot = dx * ex + dy * ey;
+  return dot >= T(0) && dot <= m2;
+}
+
 DEVICE ALWAYS_INLINE int16_t
 orientation(double px, double py, double qx, double qy, double rx, double ry) {
   auto val = ((qy - py) * (rx - qx) - (qx - px) * (ry - qy));
+  int sgn;
   if (tol_zero(val)) {
+    // Inside the tolerance band: recover the exact sign (Phase 4.1) rather
+    // than snapping to colinear — a point 1e-9 off the line is strictly off.
+    sgn = exact_sign_ad_minus_cd(qy - py, rx - qx, qx - px, ry - qy);
+  } else {
+    sgn = (val > 0.0) - (val < 0.0);
+  }
+  if (sgn == 0) {
     return 0;  // Points p, q and r are colinear
   }
-  if (val > 0.0) {
+  if (sgn > 0) {
     return 1;  // Clockwise point orientation
   }
   return 2;  // Counterclockwise point orientation
@@ -653,14 +755,16 @@ DEVICE ALWAYS_INLINE bool point_in_polygon_winding_number(const int8_t* poly,
     const T epsilon = get_epsilon();
     DEBUG_STMT(printf("using epsilon value %e\n", (double)epsilon));
 
-    // On-segment test runs in both edge modes: for kExcludePointOnEdge an
-    // on-boundary point must report "not inside" just as clearly. Restricting
-    // the check to the crossing branches misses edges horizontal at py, where
-    // no branch ever engages and the point falls through to the winding count.
-    // Boundary membership is exact (point_on_segment_exact): edges horizontal
-    // at py give cross identically zero, and strictly-off-line points — even
-    // 1e-9 away — classify on their true side rather than snapping to the
-    // crossing branches' relative epsilon.
+    // On-segment test — runs in BOTH edge modes (this is the fix for
+    // pip.on_edge contains=TRUE): for kExcludePointOnEdge an on-boundary
+    // point must report "not inside" just as clearly. Two prior bugs sat
+    // here: the check was gated `if constexpr (include_point_on_edge)` so
+    // contains-mode skipped it entirely, AND it lived inside the crossing
+    // branches which never engage for edges horizontal at py — the point
+    // fell through and the winding count scored it as interior.
+    // Membership is exact (cross==0 via point_on_segment_exact): an early
+    // version reused the 0.003*|e|^2 relative epsilon here and swallowed
+    // strictly-interior points up to ~3% of edge length from the boundary.
     const T ex = e1x - e0x;
     const T ey = e1y - e0y;
     const T edge_vec_magnitude = ex * ex + ey * ey;
@@ -679,6 +783,11 @@ DEVICE ALWAYS_INLINE bool point_in_polygon_winding_number(const int8_t* poly,
         // upward crossing
         DEBUG_STMT(printf("upward crossing\n"));
         const auto is_left_val = is_left(e0x, e0y, e1x, e1y, px, py);
+        // The epsilon is a fast-path filter, NOT a snap: inside the band,
+        // recover the exact orientation sign. The old code returned
+        // "on edge" here — that is what lost pip.near_vertex_in (a point
+        // 1e-9 inside, treated as boundary -> contains FALSE) and inverted
+        // tri.hyp_eps_in/out on the slanted edge.
         const int is_left_sgn =
             tol_zero_template(is_left_val, epsilon)
                 ? orientation_sign_exact(ex, py - e0y, px - e0x, ey)
@@ -699,6 +808,7 @@ DEVICE ALWAYS_INLINE bool point_in_polygon_winding_number(const int8_t* poly,
       // downward crossing
       DEBUG_STMT(printf("downward crossing\n"));
       const auto is_left_val = is_left(e0x, e0y, e1x, e1y, px, py);
+      // Same filter-then-escalate pattern as the upward branch.
       const int is_left_sgn =
           tol_zero_template(is_left_val, epsilon)
               ? orientation_sign_exact(ex, py - e0y, px - e0x, ey)
@@ -723,8 +833,13 @@ DEVICE ALWAYS_INLINE bool point_in_polygon_winding_number(const int8_t* poly,
   DEBUG_STMT(printf("wn: %d\n", wn));
   if (!saw_nondegenerate_edge) {
     // Fully-degenerate ring (all edges zero-length): the polygon has no
-    // boundary to sit on and no interior — classify as empty (PostGIS
-    // treats degenerate geometry as relating to nothing).
+    // boundary to sit on and no interior — classify as empty.
+    // (deg.point_ring: PostGIS answers intersects=FALSE; heavydb used to
+    // report the coincident vertex as a boundary hit -> TRUE.)
+    // Note: ST_Disjoint on such input answers TRUE via the translator's
+    // !ST_Intersects rewrite — PostGIS itself answers disjoint=FALSE here,
+    // an incoherent pair (intersects=FALSE ∧ disjoint=FALSE) that no
+    // consistent semantics reproduces; documented divergence.
     return false;
   }
   if (saw_degenerate_vertex) {
@@ -741,6 +856,14 @@ DEVICE ALWAYS_INLINE bool point_in_polygon_winding_number(const int8_t* poly,
 // "strictly inside the interior". A point strictly inside a hole is outside;
 // a point on a hole edge is on the polygon's boundary and resolves to the
 // edge behavior.
+// This function is the fix for the cataloged hole contradiction
+// (hole.on_hole_edge: contains=TRUE AND intersects=FALSE simultaneously):
+// previously each predicate walked rings independently — contains ran the
+// exclude-mode winding for shell AND holes, so a point on a hole edge read
+// "not-in-hole" -> not excluded -> contains=TRUE, while the include-mode
+// read gave intersects=FALSE. The dual-mode loop below detects the hole
+// edge explicitly (in-hole under include but not under exclude => on the
+// hole's boundary) so all four predicates answer from ONE test.
 template <typename T, EdgeBehavior TEdgeBehavior>
 DEVICE ALWAYS_INLINE bool point_in_polygon_impl(const int8_t* poly_coords,
                                                 const int64_t poly_coords_size,
@@ -812,7 +935,8 @@ DEVICE ALWAYS_INLINE bool polygon_contains_point(const int8_t* poly,
     // Check if point sits on an edge — exact membership (Phase 4.1): the
     // old tol_zero(distance_point_line) snapped points within ~1e-9 of an
     // edge onto the boundary, which made distance-to-polygon report 0 for
-    // strictly-exterior points.
+    // strictly-exterior points (pip.eps_out.distance measured 0 vs
+    // oracle 1e-9).
     if (point_on_segment_exact(px, py, e1.x, e1.y, e2.x, e2.y)) {
       return true;
     }
@@ -824,9 +948,9 @@ DEVICE ALWAYS_INLINE bool polygon_contains_point(const int8_t* poly,
     // - Next edge that diverges from xray at (e1,e1y) will register intersection
     // - Can have several horizontal edges, one after the other, keep moving though
     //   in 'xray_touch' state without flipping the switch
-    // Phase 4.1: vertex/edge contact with the ray is an exact y-equality
-    // test, not a distance tolerance — a vertex 1e-9 below the ray is not
-    // "on" it.
+    // "Edge lies on the xray" is an exact predicate — e.y == py, not
+    // tol_eq. The old tol_eq(1e-9 band) flagged near-ray edges as
+    // horizontal and silently skipped their intersections.
     horizontal_edge = (xray_touch != 0) && (e1.y == py) && (e2.y == py);
 
     // Main probe: xray
@@ -847,9 +971,12 @@ DEVICE ALWAYS_INLINE bool polygon_contains_point(const int8_t* poly,
 
       // Adjust for special cases
       if (xray_touch == 0) {
-        // Xray goes through the edge's second vertex — exact test: vertex
-        // at ray height and within the ray's extent (e2.x <= xray holds by
-        // construction).
+        // Xray goes through the edge's second vertex — exact test:
+        // e2.y == py AND e2 inside the ray's extent (e2.x <= xray holds
+        // by construction). The old tol_zero(distance_point_line) test
+        // snapped vertices up to 1e-9 off the ray height onto it, which
+        // un-registered REAL crossings and classified pip.near_vertex_in
+        // as outside (distance 1e-9 vs oracle 0).
         if (e2.y == py && e2.x >= px) {
           // Xray goes through the edge's second vertex, unregister intersection -
           // that vertex will be crossed again when we look at the following edge(s)
@@ -1455,6 +1582,10 @@ double ST_Perimeter_Polygon(int8_t* poly,
   }
 
   // Perimeter counts every ring, outer and inner (PostGIS convention).
+  // Two prior bugs: the old code measured only poly_ring_sizes[0] (the
+  // shell — unary.hole_area answered 40 vs oracle 48), and it read that
+  // size through the int8_t* parameter directly, so rings with >127
+  // vertices produced a garbage ring size.
   double perimeter = 0.0;
   auto ring_coords = poly;
   auto ring_sizes = reinterpret_cast<int32_t*>(poly_ring_sizes);
@@ -4423,6 +4554,15 @@ bool ST_Contains_Polygon_LineString(int8_t* poly_coords,
          interior_hit;
 }
 
+// Rewritten for OGC contains (Phase 3.2). The old implementation
+// decomposed poly2 into segments and asked "does any segment properly
+// intersect a ring edge" plus a single pip probe — it could not express
+// covers-vs-contains, answered FALSE for identical/reversed-ring polygons
+// (pp.identical divergence), and bailed `poly1_num_rings > 1 -> false`,
+// so holed poly1 could never contain anything. The current test:
+// covers(poly2.exterior-ring in poly1's closure, endpoint+midpoint per
+// segment + no proper crossing) AND no hole-ring vertex/midpoint of
+// poly1 strictly inside interior(poly2).
 EXTENSION_NOINLINE
 bool ST_Contains_Polygon_Polygon(int8_t* poly1_coords,
                                  int64_t poly1_coords_size,
