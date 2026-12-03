@@ -21311,12 +21311,9 @@ TEST_F(Select, Joins_Negative_ShardKey) {
 }
 
 TEST_F(Select, Joins_One_Shard_Is_Empty) {
-  if (skip_tests(ExecutorDeviceType::GPU)) {
-    return;
-  }
-  size_t num_shards = choose_shard_count();
-  if (num_shards == 1) {
-    return;
+  const auto num_shards = choose_shard_count();
+  if (skip_tests(ExecutorDeviceType::GPU) || num_shards < 2) {
+    GTEST_SKIP() << "An empty shard requires at least two visible GPUs";
   }
   auto drop_tbls = [] {
     run_ddl_statement("DROP TABLE IF EXISTS SJ1;");
@@ -21329,6 +21326,7 @@ TEST_F(Select, Joins_One_Shard_Is_Empty) {
         << " (v INT, SHARD KEY(v)) WITH (SHARD_COUNT=" << num_shards << ");";
     run_ddl_statement(oss.str());
   }
+  RecordProperty("shard_count", std::to_string(num_shards));
   for (auto v : {2, 10}) {
     std::ostringstream oss;
     oss << "INSERT INTO SJ1 VALUES(" << v << ");";
@@ -21341,7 +21339,6 @@ TEST_F(Select, Joins_One_Shard_Is_Empty) {
   }
   ScopeGuard reset = [drop_tbls] { drop_tbls(); };
   for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
-    SKIP_NO_GPU();
     EXPECT_EQ(v<int64_t>(run_simple_agg(
                   "SELECT COUNT(1) FROM SJ1 R, SJ2 S WHERE R.v = S.v;", dt)),
               int64_t(2));

@@ -47,6 +47,7 @@ MULTI_GPU_CTEST_NAMES = (
 )
 
 MULTI_GPU_EXECUTE_TESTS = (
+    "Select.Joins_One_Shard_Is_Empty",
     "Select.PerDeviceCardinality",
     "Select.PerDeviceCardinalityShardedTable",
     "Select.SortWithCPUQueryHint",
