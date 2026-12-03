@@ -29,6 +29,24 @@ ArrayLoadCodegen CodeGenerator::codegenGeoArrayLoadAndNullcheck(llvm::Value* byt
   const bool is_nullable = !ti.get_notnull();
   CHECK(ti.get_type() == kPOINT);  // TODO: lift this
 
+  if (ti.usesFlatBuffer()) {
+    // Flatbuffer-encoded point (e.g. table function output): slot 0 coords
+    auto fb_arr_buf = cgen_state->emitExternalCall(
+        "flatbuffer_geo_buff",
+        llvm::Type::getInt8PtrTy(cgen_state->context_),
+        {key.first, key.second, cgen_state->llInt(int64_t(0))});
+    llvm::Value* fb_is_null{nullptr};
+    if (is_nullable) {
+      fb_is_null = cgen_state->emitExternalCall(
+          "flatbuffer_geo_is_null",
+          llvm::Type::getInt1Ty(cgen_state->context_),
+          {key.first, key.second});
+    }
+    ArrayLoadCodegen arr_load{fb_arr_buf, nullptr, fb_is_null};
+    cgen_state->array_load_cache_.insert(std::make_pair(key, arr_load));
+    return arr_load;
+  }
+
   auto pt_arr_buf =
       cgen_state->emitExternalCall("array_buff",
                                    llvm::Type::getInt8PtrTy(cgen_state->context_),
@@ -48,6 +66,15 @@ std::vector<llvm::Value*> CodeGenerator::codegenGeoColumnVar(
     const Analyzer::GeoColumnVar* geo_col_var,
     const bool fetch_columns,
     const CompilationOptions& co) {
+  const auto& ti = geo_col_var->get_type_info();
+  if (ti.usesFlatBuffer()) {
+    // flatbuffer-backed geo operand (e.g. table function output): the whole
+    // geometry lives in a single column stream — emit it directly rather
+    // than generating physical column vars which don't exist for this column
+    const auto col_var = Analyzer::ColumnVar(
+        ti, geo_col_var->getColumnKey(), geo_col_var->get_rte_idx());
+    return codegen(&col_var, fetch_columns, co);
+  }
   auto generate_column_lvs = [this, geo_col_var, &co](const int column_id) {
     auto column_key = geo_col_var->getColumnKey();
     column_key.column_id = column_id;
@@ -62,7 +89,6 @@ std::vector<llvm::Value*> CodeGenerator::codegenGeoColumnVar(
     return lv_vec;
   };
 
-  const auto& ti = geo_col_var->get_type_info();
   switch (ti.get_type()) {
     case kPOINT:
     case kLINESTRING:
@@ -162,14 +188,6 @@ std::vector<llvm::Value*> CodeGenerator::codegenGeoOperator(
   for (size_t i = 0; i < op_codegen->size(); i++) {
     const auto operand = op_codegen->getOperand(i);
     auto intermediate_lvs = codegen(operand, /*fetch_columns=*/true, co);
-    if (operand->get_type_info().is_geometry() &&
-        operand->get_type_info().usesFlatBuffer()) {
-      throw std::runtime_error(
-          "Geo function operands backed by flatbuffer columns (e.g. table "
-          "function geo outputs) are not supported. Materialize the geometry "
-          "with CREATE TABLE AS or INSERT SELECT, then apply the geo function "
-          "to the stored column.");
-    }
     load_lvs.insert(load_lvs.end(), intermediate_lvs.begin(), intermediate_lvs.end());
     pos_lvs.push_back(posArg(operand));
   }
@@ -525,11 +543,33 @@ std::vector<llvm::Value*> CodeGenerator::codegenGeoArgs(
     }
     if (arg_ti.is_geometry()) {
       if (arg_ti.usesFlatBuffer()) {
-        throw std::runtime_error(
-            "Geo function operands backed by flatbuffer columns (e.g. table "
-            "function geo outputs) are not supported. Materialize the geometry "
-            "with CREATE TABLE AS or INSERT SELECT, then apply the geo function "
-            "to the stored column.");
+        // Flatbuffer-encoded geo operand: emit (ptr, size) pairs per component
+        // slot, matching the shape produced for physical array columns below
+        CHECK_EQ(arg_lvs.size(), size_t(1));
+        const auto fb_lv = arg_lvs.front();
+        const auto pos_lv = posArg(arg);
+        const auto num_slots = arg_ti.get_physical_coord_cols();
+        for (int64_t i = 0; i < num_slots; i++) {
+          auto ptr_lv = cgen_state_->emitExternalCall(
+              "flatbuffer_geo_buff",
+              llvm::Type::getInt8PtrTy(cgen_state_->context_),
+              {fb_lv, pos_lv, cgen_state_->llInt(i)});
+          if (i > 0) {
+            ptr_lv = cgen_state_->ir_builder_.CreatePointerCast(
+                ptr_lv, llvm::Type::getInt32PtrTy(cgen_state_->context_));
+          }
+          argument_list.emplace_back(ptr_lv);
+          const auto len_lv = cgen_state_->emitExternalCall(
+              "flatbuffer_geo_size",
+              get_int_type(32, cgen_state_->context_),
+              {fb_lv,
+               pos_lv,
+               cgen_state_->llInt(i),
+               cgen_state_->llInt(log2_bytes(i == 0 ? 1 : 4))});
+          argument_list.emplace_back(cgen_state_->ir_builder_.CreateZExt(
+              len_lv, get_int_type(64, cgen_state_->context_)));
+        }
+        continue;
       }
       argument_list.insert(argument_list.end(), arg_lvs.begin(), arg_lvs.end());
       continue;

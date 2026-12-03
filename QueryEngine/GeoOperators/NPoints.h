@@ -28,6 +28,11 @@ class NPoints : public Codegen {
     CHECK(geo_ti_.is_geometry());
     is_nullable_ = !geo_ti_.get_notnull();
     if (auto col_var = dynamic_cast<const Analyzer::ColumnVar*>(operand)) {
+      if (col_var->get_type_info().usesFlatBuffer()) {
+        // flatbuffer-backed operand: the coords component is decoded from
+        // slot 0 of the single flatbuffer lv, no physical column rewrite
+        return operand;
+      }
       // create a new operand which is just the coords and codegen it
       auto column_key = col_var->getColumnKey();
       column_key.column_id = column_key.column_id + 1;  // + 1 for coords
@@ -59,6 +64,22 @@ class NPoints : public Codegen {
       std::string fn_name("array_size");
       bool is_nullable = isNullable();
       if (auto col_var = dynamic_cast<const Analyzer::ColumnVar*>(getOperand(0))) {
+        if (col_var->get_type_info().usesFlatBuffer()) {
+          // coords component lives at slot 0 of the flatbuffer
+          const auto fb_lv = arg_lvs.front();
+          std::vector<llvm::Value*> fb_sz_args{
+              fb_lv, pos_lvs.front(), cgen_state->llInt(int64_t(0)), cgen_state->llInt(0)};
+          if (is_nullable) {
+            fn_name = "flatbuffer_geo_size_nullable";
+            fb_sz_args.push_back(cgen_state->inlineIntNull(getTypeInfo()));
+          } else {
+            fn_name = "flatbuffer_geo_size";
+          }
+          coords_arr_sz_lv = cgen_state->emitExternalCall(
+              fn_name, get_int_type(32, cgen_state->context_), fb_sz_args);
+          return std::make_tuple(std::vector<llvm::Value*>{coords_arr_sz_lv},
+                                 coords_arr_sz_lv);
+        }
         auto column_key = col_var->getColumnKey();
         column_key.column_id = column_key.column_id - 1;
         const auto type_cd = get_column_descriptor(column_key);
