@@ -48,6 +48,12 @@ class NumGeometries : public Codegen {
     }
     is_nullable_ = !geo_ti.get_notnull();
 
+    if (geo_ti.usesFlatBuffer()) {
+      // flatbuffer-backed operand: the counted component is decoded from a
+      // slot of the single flatbuffer lv, no physical column rewrite
+      return operand;
+    }
+
     auto const geo_type = geo_ti.get_type();
     int column_offset{};
     switch (geo_type) {
@@ -147,6 +153,57 @@ class NumGeometries : public Codegen {
     if (!isNullable() && !is_multi_geo) {
       auto* const one = cgen_state->llInt(1);
       return {{one}, one};
+    }
+
+    if (oper_ti.usesFlatBuffer()) {
+      const auto fb_lv = arg_lvs.front();
+      llvm::Value* total_num_geometries_lv{nullptr};
+      if (is_multi_geo) {
+        // counted component: slot 2 (poly_rings) for MULTIPOLYGON, slot 1
+        // (linestring_sizes) for MULTILINESTRING, slot 0 (coords) for
+        // MULTIPOINT
+        int64_t slot{0};
+        uint32_t elem_log_sz_value{0};
+        switch (oper_ti.get_type()) {
+          case kMULTIPOLYGON:
+            slot = 2;
+            elem_log_sz_value = 2;  // int32 counts
+            break;
+          case kMULTILINESTRING:
+            slot = 1;
+            elem_log_sz_value = 2;
+            break;
+          case kMULTIPOINT:
+            slot = 0;
+            // number of points (two coords): byte length >> 3 (compressed
+            // int32 pairs) or >> 4 (double pairs)
+            elem_log_sz_value =
+                oper_ti.get_compression() == kENCODING_GEOINT ? 3 : 4;
+            break;
+          default:
+            UNREACHABLE();
+        }
+        std::vector<llvm::Value*> fb_sz_args{fb_lv,
+                                             pos_lvs.front(),
+                                             cgen_state->llInt(slot),
+                                             cgen_state->llInt(elem_log_sz_value)};
+        std::string fn_name("flatbuffer_geo_size");
+        if (isNullable()) {
+          fn_name += "_nullable";
+          fb_sz_args.push_back(cgen_state->inlineIntNull(getTypeInfo()));
+        }
+        total_num_geometries_lv = cgen_state->emitExternalCall(
+            fn_name, get_int_type(32, cgen_state->context_), fb_sz_args);
+      } else {
+        // non-MULTI but nullable geo: 1 or NULL via the flatbuffer null check
+        const auto is_null_lv = cgen_state->emitExternalCall(
+            "flatbuffer_geo_is_null",
+            llvm::Type::getInt1Ty(cgen_state->context_),
+            {fb_lv, pos_lvs.front()});
+        total_num_geometries_lv = cgen_state->ir_builder_.CreateSelect(
+            is_null_lv, cgen_state->inlineIntNull(getTypeInfo()), cgen_state->llInt(1));
+      }
+      return {{total_num_geometries_lv}, total_num_geometries_lv};
     }
 
     // will be a function call, the first two arguments
