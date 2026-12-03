@@ -2678,6 +2678,26 @@ TEST(GeoSpatial, Math) {
   }
 }
 
+TEST(GeoSpatial, GeogFromTextDefaultSridIsGeodetic) {
+  // Geography is geodetic by definition (PostGIS semantics): an omitted SRID
+  // must dispatch identically to an explicit 4326 instead of silently falling
+  // through to planar-degree math.
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    const auto explicit_srid = v<double>(run_simple_agg(
+        "SELECT ST_Distance(ST_GeogFromText('POINT(0 0)', 4326),"
+        " ST_GeogFromText('POINT(1 0)', 4326));",
+        dt));
+    const auto omitted_srid = v<double>(run_simple_agg(
+        "SELECT ST_Distance(ST_GeogFromText('POINT(0 0)'),"
+        " ST_GeogFromText('POINT(1 0)'));",
+        dt));
+    ASSERT_DOUBLE_EQ(explicit_srid, omitted_srid);
+    // ~111.2km at the equator in geodesic meters, not ~1.0 in planar degrees
+    ASSERT_NEAR(omitted_srid, 111195.0, 1000.0);
+  }
+}
+
 TEST(GeoSpatial, Projections) {
   for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
     SKIP_NO_GPU();

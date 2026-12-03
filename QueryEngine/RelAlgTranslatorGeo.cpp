@@ -451,6 +451,14 @@ std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoFunct
                                     std::to_string(srid));
           }
         }
+        // Geography is geodetic by definition (PostGIS semantics): an omitted
+        // SRID means 4326, not planar. Without this, the geodesic dispatch
+        // (which keys on output_srid == 4326) silently falls through to
+        // planar-degree math for default-SRID literals while the identical
+        // query with an explicit 4326 goes geodesic — a silent unit flip.
+        if (srid == 0 && rex_function->getName() == "ST_GeogFromText"sv) {
+          srid = 4326;
+        }
         arg_ti.set_input_srid(srid);  // Input SRID
         // leave the output srid unset in case a transform was above us
 
@@ -497,6 +505,11 @@ std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoFunct
           throw QueryNotSupported(rex_function->getName() + ": unsupported SRID " +
                                   std::to_string(srid));
         }
+      }
+      // Geography is geodetic by definition (PostGIS semantics): omitted SRID
+      // means 4326, not planar — same silent-unit-flip fix as the expressions path.
+      if (srid == 0 && rex_function->getName() == "ST_GeogFromText"sv) {
+        srid = 4326;
       }
       arg_ti.set_input_srid(srid);   // Input SRID
       arg_ti.set_output_srid(srid);  // Output SRID is the same - no transform
