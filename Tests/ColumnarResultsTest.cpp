@@ -391,6 +391,41 @@ TEST(ResultSetColumnCache, CreatesEachEntryOnceAcrossConcurrentReaders) {
   }));
 }
 
+TEST(ColumnarResults, GroupConversionPreservesInputCursor) {
+  const SQLTypeInfo type{kBIGINT, false};
+  const std::vector<TargetInfo> targets{{true, kSUM, type, type, true, false}};
+  auto owner = std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(), 0);
+  for (const bool baseline : {false, true}) {
+    for (const bool columnar : {false, true}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "baseline=" << baseline << ", columnar=" << columnar);
+      auto desc = baseline ? baseline_hash_two_col_desc(targets, 8)
+                           : perfect_hash_one_col_desc(targets, 8, 0, 3);
+      desc.setOutputColumnar(columnar);
+      ResultSet rows(targets, ExecutorDeviceType::CPU, desc, owner, 0, 0);
+      auto storage = rows.allocateStorage();
+      EvenNumberGenerator generator;
+      fill_storage_buffer(storage->getUnderlyingBuffer(), targets, desc, generator, 2);
+
+      // A cold rowCount() on these four bins would rewind this cursor.
+      const auto first = rows.getNextRow(false, false);
+      ASSERT_EQ(size_t(1), first.size());
+      ColumnarResultsTester converted(owner, rows, 1, {type});
+      ASSERT_TRUE(converted.isDirectColumnarConversionPossible());
+      ASSERT_EQ(size_t(2), converted.size());
+      std::vector<int64_t> values{converted.getEntryAt<int64_t>(0, 0),
+                                  converted.getEntryAt<int64_t>(1, 0)};
+      EXPECT_EQ(values.front(), v<int64_t>(first.front()));
+      const auto next = rows.getNextRow(false, false);
+      ASSERT_EQ(size_t(1), next.size());
+      EXPECT_EQ(values.back(), v<int64_t>(next.front()));
+      EXPECT_TRUE(rows.getNextRow(false, false).empty());
+      std::sort(values.begin(), values.end());
+      EXPECT_EQ((std::vector<int64_t>{0, 2}), values);
+    }
+  }
+}
+
 // Projections:
 // TODO(Saman): add tests for Projections
 
