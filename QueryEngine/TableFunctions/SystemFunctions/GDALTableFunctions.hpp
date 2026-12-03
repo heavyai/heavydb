@@ -135,16 +135,16 @@ int32_t tf_raster_contour_impl(TableFunctionManager& mgr,
   int contour_val_field_index{-1};
   if (is_polygons) {
     OGRFieldDefn contour_min_field_defn("contour_min", OFTReal);
-    vector_layer->CreateField(&contour_min_field_defn);
+    CHECK_EQ(vector_layer->CreateField(&contour_min_field_defn), OGRERR_NONE);
     contour_min_field_index = vector_layer->FindFieldIndex("contour_min", TRUE);
     CHECK_GE(contour_min_field_index, 0);
     OGRFieldDefn contour_max_field_defn("contour_max", OFTReal);
-    vector_layer->CreateField(&contour_max_field_defn);
+    CHECK_EQ(vector_layer->CreateField(&contour_max_field_defn), OGRERR_NONE);
     contour_max_field_index = vector_layer->FindFieldIndex("contour_max", TRUE);
     CHECK_GE(contour_max_field_index, 0);
   } else {
     OGRFieldDefn contour_val_field_defn("contour_val", OFTReal);
-    vector_layer->CreateField(&contour_val_field_defn);
+    CHECK_EQ(vector_layer->CreateField(&contour_val_field_defn), OGRERR_NONE);
     contour_val_field_index = vector_layer->FindFieldIndex("contour_val", TRUE);
     CHECK_GE(contour_val_field_index, 0);
   }
