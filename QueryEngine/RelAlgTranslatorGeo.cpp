@@ -409,7 +409,10 @@ std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoFunct
     if (!column || !column->get_type_info().is_geometry()) {
       throw QueryNotSupported("Geo function is expecting a geo column argument");
     }
-    if (use_geo_expressions) {
+    if (use_geo_expressions || column->get_type_info().usesFlatBuffer()) {
+      // Flatbuffer-encoded geo columns (e.g. table function outputs) have no
+      // physical sub-columns to expand; a GeoColumnVar keeps them as a single
+      // operand which codegen decodes slot-wise.
       arg_ti = column->get_type_info();
       return {makeExpr<Analyzer::GeoColumnVar>(column, with_bounds)};
     }

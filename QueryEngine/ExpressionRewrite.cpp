@@ -1348,7 +1348,25 @@ BoundingBoxIntersectJoinTranslationInfo convert_bbox_intersect_join(
         const auto func_name = func_oper->getName();
         if (BoundingBoxIntersectJoinSupportedFunction::is_bbox_intersect_supported_func(
                 func_name)) {
-          try_to_rewrite_expr_to_bbox_intersect = true;
+          // The rewrite branches below index into the FunctionOper's argument
+          // list assuming the physically-expanded layout (geo column followed
+          // by its bounds array column). Self-contained geo operands —
+          // flatbuffer-encoded columns (e.g. geo-typed table function outputs)
+          // and computed geo expressions — occupy a single argument slot, so
+          // those positional assumptions do not hold. Skip the rewrite for
+          // them; the original qual still evaluates correctly.
+          bool has_self_contained_geo_arg = false;
+          for (size_t i = 0; i < func_oper->getArity(); ++i) {
+            const auto arg = func_oper->getArg(i);
+            const auto& arg_ti = arg->get_type_info();
+            if (arg_ti.usesFlatBuffer() ||
+                (arg_ti.is_geometry() &&
+                 dynamic_cast<const Analyzer::GeoExpr*>(arg))) {
+              has_self_contained_geo_arg = true;
+              break;
+            }
+          }
+          try_to_rewrite_expr_to_bbox_intersect = !has_self_contained_geo_arg;
           rewrite_type = BoundingBoxIntersectJoinRewriteType::BBOX_INTERSECT_JOIN;
         }
       }
@@ -1358,7 +1376,17 @@ BoundingBoxIntersectJoinTranslationInfo convert_bbox_intersect_join(
             dynamic_cast<const Analyzer::GeoOperator*>(bin_oper->get_left_operand());
         auto rhs = dynamic_cast<const Analyzer::Constant*>(bin_oper->get_right_operand());
         if (g_enable_distance_rangejoin && lhs && rhs) {
-          try_to_rewrite_expr_to_bbox_intersect = true;
+          // Same restriction as the BBOX_INTERSECT_JOIN branch: range-join
+          // hash tables decode point operands via their physical coord
+          // columns, which do not exist for flatbuffer-encoded operands.
+          bool has_flatbuffer_operand = false;
+          for (const auto& operand : {lhs->getOperand(0), lhs->getOperand(1)}) {
+            if (operand->get_type_info().usesFlatBuffer()) {
+              has_flatbuffer_operand = true;
+              break;
+            }
+          }
+          try_to_rewrite_expr_to_bbox_intersect = !has_flatbuffer_operand;
           rewrite_type = BoundingBoxIntersectJoinRewriteType::RANGE_JOIN;
         }
       }

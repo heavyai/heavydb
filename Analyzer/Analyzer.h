@@ -3207,7 +3207,11 @@ class GeoUOper : public Expr {
            const SQLTypeInfo& ti,
            const SQLTypeInfo& ti0,
            const std::vector<std::shared_ptr<Analyzer::Expr>>& args)
-      : Expr(ti), op_(op), ti0_(ti0), args0_(args){};
+      : Expr(ti), op_(op), ti0_(ti0), args0_(args) {
+    // Computed geo results are never FlatBuffer storage; strip any flag
+    // inherited from a FlatBuffer-encoded operand's type info.
+    type_info.setUsesFlatBuffer(false);
+  };
 
   std::shared_ptr<Analyzer::Expr> deep_copy() const override;
 
@@ -3236,7 +3240,11 @@ class GeoBinOper : public Expr {
              const SQLTypeInfo& ti1,
              const std::vector<std::shared_ptr<Analyzer::Expr>>& args0,
              const std::vector<std::shared_ptr<Analyzer::Expr>>& args1)
-      : Expr(ti), op_(op), ti0_(ti0), ti1_(ti1), args0_(args0), args1_(args1){};
+      : Expr(ti), op_(op), ti0_(ti0), ti1_(ti1), args0_(args0), args1_(args1) {
+    // Computed geo results are never FlatBuffer storage; strip any flag
+    // inherited from a FlatBuffer-encoded operand's type info.
+    type_info.setUsesFlatBuffer(false);
+  };
 
   std::shared_ptr<Analyzer::Expr> deep_copy() const override;
 
@@ -3266,7 +3274,11 @@ class GeoH3Oper : public Expr {
   GeoH3Oper(const std::string_view func_name,
             const SQLTypeInfo& ti,
             const std::vector<std::shared_ptr<Analyzer::Expr>>& args)
-      : Expr(ti), func_name_{func_name}, args0_(args){};
+      : Expr(ti), func_name_{func_name}, args0_(args) {
+    // Computed geo results are never FlatBuffer storage; strip any flag
+    // inherited from a FlatBuffer-encoded operand's type info.
+    type_info.setUsesFlatBuffer(false);
+  };
 
   std::shared_ptr<Analyzer::Expr> deep_copy() const override;
 
@@ -3395,7 +3407,16 @@ class Query {
 
 class GeoExpr : public Expr {
  public:
-  GeoExpr(const SQLTypeInfo& ti) : Expr(ti) {}
+  GeoExpr(const SQLTypeInfo& ti) : Expr(ti) {
+    // A geo expression's value is always computed (decoded coordinate
+    // pointers or freshly materialized buffers) — never FlatBuffer storage.
+    // Result type infos are commonly copied from operand type infos, which
+    // can carry the FlatBuffer storage flag when the operand is a
+    // flatbuffer-encoded column (e.g. a table function output). Strip it so
+    // codegen, output-layout selection, and ext-function arg marshaling
+    // treat the result as an ordinary geometry value.
+    type_info.setUsesFlatBuffer(false);
+  }
 
   // geo expressions might hide child expressions (e.g. constructors). Centralize logic
   // for pulling out child expressions for simplicity in visitors.
@@ -3420,6 +3441,8 @@ class GeoColumnVar : public ColumnVar {
                   column_var->getColumnKey(),
                   column_var->get_rte_idx())
       , with_bounds_(with_bounds) {}
+
+  bool withBounds() const { return with_bounds_; }
 
  protected:
   bool with_bounds_;
