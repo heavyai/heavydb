@@ -12,6 +12,18 @@ verbose = false
 # aggregates, change public result wire types, or retry a query after overflow.
 enable-scalable-decimal-ops = false
 
+# Permit per-table compression on persistent unsharded native tables only.
+# Enabling the writer does not opt in any table. For example:
+# CREATE TABLE t (i INT) WITH (STORAGE_COMPRESSION='SNAPPY');
+# ALTER TABLE t SET (STORAGE_COMPRESSION='NONE');     -- policy only
+# OPTIMIZE TABLE t WITH (STORAGE_COMPRESSION='CURRENT');  -- requires writer
+# With it disabled, compressed chunks remain readable, but ordinary SQL writes
+# to a table whose policy is not NONE fail.
+enable-native-storage-compression = false
+# Used when CREATE/ALTER explicitly requests STORAGE_COMPRESSION='TRUE'.
+# Tables created without a policy default to NONE, not this codec.
+native-storage-compression-codec = "snappy"
+
 [web]
 port = 6273
 frontend = "frontend"
