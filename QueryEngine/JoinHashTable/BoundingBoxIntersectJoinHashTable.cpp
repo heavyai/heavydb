@@ -1501,20 +1501,32 @@ llvm::Value* BoundingBoxIntersectJoinHashTable::codegenKey(const CompilationOpti
 
     if (const auto outer_geo_col = dynamic_cast<const Analyzer::ColumnVar*>(outer_geo)) {
       const auto outer_geo_col_lvs = code_generator.codegen(outer_geo_col, true, co);
-      CHECK_EQ(outer_geo_col_lvs.size(), size_t(1));
       auto column_key = outer_geo_col->getColumnKey();
-      column_key.column_id = column_key.column_id + 1;
-      const auto coords_cd = Catalog_Namespace::get_metadata_for_column(column_key);
-      CHECK(coords_cd);
+      if (column_key.table_id < 0) {
+        // temp-table geo column: flatbuffer codegen resolves the colvar to
+        // (ptr,size) per-row values — use the ptr directly, no array_buff.
+        if (outer_geo_col_lvs.size() != size_t(1)) {
+          arr_ptr = code_generator.castArrayPointer(outer_geo_col_lvs.front(),
+                                                    SQLTypeInfo(kTINYINT));
+        } else {
+          throw QueryNotSupported(
+              "Geospatial columns not yet supported in this temporary table context.");
+        }
+      } else {
+        CHECK_EQ(outer_geo_col_lvs.size(), size_t(1));
+        column_key.column_id = column_key.column_id + 1;
+        const auto coords_cd = Catalog_Namespace::get_metadata_for_column(column_key);
+        CHECK(coords_cd);
 
-      const auto array_ptr = executor_->cgen_state_->emitExternalCall(
-          "array_buff",
-          llvm::Type::getInt8PtrTy(executor_->cgen_state_->context_),
-          {outer_geo_col_lvs.front(), code_generator.posArg(outer_geo_col)});
-      CHECK(coords_cd->columnType.get_elem_type().get_type() == kTINYINT)
-          << "Bounding box intersection only supports TINYINT coordinates columns.";
-      arr_ptr = code_generator.castArrayPointer(array_ptr,
-                                                coords_cd->columnType.get_elem_type());
+        const auto array_ptr = executor_->cgen_state_->emitExternalCall(
+            "array_buff",
+            llvm::Type::getInt8PtrTy(executor_->cgen_state_->context_),
+            {outer_geo_col_lvs.front(), code_generator.posArg(outer_geo_col)});
+        CHECK(coords_cd->columnType.get_elem_type().get_type() == kTINYINT)
+            << "Bounding box intersection only supports TINYINT coordinates columns.";
+        arr_ptr = code_generator.castArrayPointer(array_ptr,
+                                                  coords_cd->columnType.get_elem_type());
+      }
     } else if (const auto outer_geo_function_operator =
                    dynamic_cast<const Analyzer::GeoOperator*>(outer_geo)) {
       // Process points dynamically constructed by geo function operators

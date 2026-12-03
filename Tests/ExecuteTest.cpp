@@ -1970,6 +1970,7 @@ TEST_F(Select, GeoIntermediateResults) {
     }
     // Two-row discriminator: exactly the (0,0)-vertex pair intersects;
     // far-away rows must not produce pairs (no degenerate all-pairs join).
+    try { run_ddl_statement("DROP TABLE geo_insert2"); } catch (...) {}
     run_ddl_statement(
         "CREATE TABLE geo_insert2 (pt1 POINT, py1 POLYGON)");
     run_ddl_statement(
@@ -1991,6 +1992,26 @@ TEST_F(Select, GeoIntermediateResults) {
           "ON ST_Intersects(t1.g, t2.pt1)",
           dt);
       EXPECT_EQ(int64_t(1), v<int64_t>(rows));
+    }
+    {
+      // ST_DWithin — exercises the range-join rewrite (ST_Distance <= d).
+      const auto rows = run_simple_agg(
+          "SELECT COUNT(*) FROM (SELECT pt1 AS p FROM geo_insert2 LIMIT 10) t1 "
+          "JOIN geo_insert2 t2 ON ST_DWithin(t1.p, t2.pt1, 5.0)",
+          dt);
+      EXPECT_EQ(int64_t(2), v<int64_t>(rows));
+    }
+    {
+      // Temp point on rte 1 — the inner/build side of the range join.
+      // Either the hash build throws HashJoinFail (clean loop fallback)
+      // or the coords fetch must read flatbuffer items; both are
+      // correctness-preserving. Must not crash or silently miscount.
+      const auto rows = run_simple_agg(
+          "SELECT COUNT(*) FROM geo_insert2 t2 "
+          "JOIN (SELECT pt1 AS p FROM geo_insert2 LIMIT 10) t1 "
+          "ON ST_DWithin(t1.p, t2.pt1, 5.0)",
+          dt);
+      EXPECT_EQ(int64_t(2), v<int64_t>(rows));
     }
     run_ddl_statement("DROP TABLE geo_insert2");
     run_ddl_statement("DROP TABLE geo_insert");
