@@ -200,9 +200,9 @@ bool can_use_direct_columnar_conversion(const ResultSet& rows,
     return false;
   }
   const auto query_type = rows.getQueryDescriptionType();
-  const bool dense_result = rows.rowCount() == rows.entryCount();
+  const auto is_dense = [&rows] { return rows.rowCount() == rows.entryCount(); };
   if (query_type == QueryDescriptionType::TableFunction) {
-    if (!dense_result) {
+    if (!is_dense()) {
       return false;
     }
     if (std::any_of(target_types.begin(), target_types.end(), [](const auto& ti) {
@@ -233,7 +233,7 @@ bool can_use_direct_columnar_conversion(const ResultSet& rows,
       }
     }
   }
-  if (raw_columnar_copy_query && !dense_result) {
+  if (raw_columnar_copy_query && !is_dense()) {
     return false;
   }
   if (raw_columnar_copy_query &&
@@ -467,10 +467,10 @@ ColumnarResults::ColumnarResults(std::shared_ptr<RowSetMemoryOwner> row_set_mem_
   auto timer = DEBUG_TIMER(__func__);
   column_buffers_.resize(num_columns);
   executor_ = Executor::getExecutor(executor_id);
-  VLOG(1) << "Columnarize resultset, # rows: " << num_rows_
-          << " (rowCount: " << rows.rowCount() << ", entryCount: " << rows.entryCount()
-          << "), direct columnarization? " << ::toString(direct_columnar_conversion_)
-          << ", parallel conversion? " << ::toString(parallel_conversion_);
+  VLOG(1) << "Columnarize resultset, row capacity: " << num_rows_
+          << ", entryCount: " << rows.entryCount() << ", direct columnarization? "
+          << ::toString(direct_columnar_conversion_) << ", parallel conversion? "
+          << ::toString(parallel_conversion_);
   CHECK(executor_);
   CHECK_EQ(padded_target_sizes_.size(), target_types.size());
   CHECK(selected_column_indices.empty() || !selected_column_idx_);
