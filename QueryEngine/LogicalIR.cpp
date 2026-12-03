@@ -12,6 +12,26 @@
 
 namespace {
 
+bool is_geo_constructor_output(const Analyzer::Expr* expr) {
+  if (dynamic_cast<const Analyzer::GeoBinOper*>(expr) ||
+      dynamic_cast<const Analyzer::GeoH3Oper*>(expr)) {
+    return true;
+  }
+  const auto geo_uoper = dynamic_cast<const Analyzer::GeoUOper*>(expr);
+  if (!geo_uoper) {
+    return false;
+  }
+  if (geo_uoper->getOp() != Geospatial::GeoBase::GeoOp::kPROJECTION) {
+    return true;
+  }
+  // A projection is normally a pass-through over physical-column chunk
+  // iterators, whose nullness must be checked normally. When it wraps another
+  // constructor, however, it instead passes through that constructor's
+  // temporary output buffers.
+  const auto& args = geo_uoper->getArgs0();
+  return !args.empty() && is_geo_constructor_output(args.front().get());
+}
+
 bool contains_unsafe_division(const Analyzer::Expr* expr) {
   auto is_div = [](const Analyzer::Expr* e) -> bool {
     auto bin_oper = dynamic_cast<const Analyzer::BinOper*>(e);
@@ -388,7 +408,17 @@ llvm::Value* CodeGenerator::codegenIsNull(const Analyzer::UOper* uoper,
   if (ti.get_type() == kPOINT && dynamic_cast<Analyzer::GeoOperator const*>(operand)) {
     char const* const fname = spatial_type::Codegen::pointIsNullFunctionName(ti);
     return cgen_state_->emitCall(fname, {operand_lv});
-  } else if (ti.is_array() || ti.is_geometry()) {
+  }
+  // Constructor outputs do not have a per-row null representation: constructor
+  // failure raises GEOS_OR_H3 for the whole query, and null inputs materialize
+  // as empty-ish geometry rather than propagating. Their leading llvm value is
+  // a malloc'd coords buffer pointer, not a chunk iterator, so the
+  // array_is_null path below would reinterpret coordinate bytes as a ChunkIter
+  // and dereference wild pointers (SIGSEGV).
+  if (ti.is_geometry() && is_geo_constructor_output(operand)) {
+    return llvm::ConstantInt::get(get_int_type(1, cgen_state_->context_), 0);
+  }
+  if (ti.is_array() || ti.is_geometry()) {
     // POINT [un]compressed coord check requires custom checker and chunk iterator
     // Non-POINT NULL geographies will have a normally encoded null coord array
     auto fname =

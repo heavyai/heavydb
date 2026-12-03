@@ -1862,6 +1862,70 @@ INSTANTIATE_TEST_SUITE_P(GeospatialNullTests,
                          GeoSpatialNullTablesFixture,
                          ::testing::Values(true, false));
 
+TEST(GeoSpatial, IsNullComputedGeometry) {
+  constexpr char const* table_name{"geo_isnull_computed_test"};
+  run_ddl_statement(std::string("DROP TABLE IF EXISTS ") + table_name + ";");
+  ScopeGuard drop_table = [table_name] {
+    run_ddl_statement(std::string("DROP TABLE IF EXISTS ") + table_name + ";");
+  };
+  run_ddl_statement(std::string("CREATE TABLE ") + table_name +
+                    " (id INT, poly POLYGON);");
+  const auto cpu = ExecutorDeviceType::CPU;
+  QR::get()->runSQL(std::string("INSERT INTO ") + table_name +
+                        " VALUES (1, 'POLYGON((0 0,10 0,10 10,0 10,0 0))');",
+                    cpu);
+  QR::get()->runSQL(std::string("INSERT INTO ") + table_name + " VALUES (2, NULL);",
+                    cpu);
+
+  // Constructor outputs are not represented as nullable values. The null check
+  // must evaluate to false without treating the temporary coordinate buffer as
+  // a column chunk iterator.
+  ASSERT_EQ(
+      static_cast<int64_t>(0),
+      v<int64_t>(run_simple_agg(std::string("SELECT ST_Buffer(poly, 1.0) IS NULL FROM ") +
+                                    table_name + " WHERE id = 1;",
+                                cpu,
+                                false)));
+  ASSERT_EQ(
+      static_cast<int64_t>(1),
+      v<int64_t>(run_simple_agg(
+          std::string("SELECT ST_Buffer(poly, 1.0) IS NOT NULL FROM ") + table_name +
+              " WHERE id = 1;",
+          cpu,
+          false)));
+  ASSERT_EQ(static_cast<int64_t>(0),
+            v<int64_t>(run_simple_agg(std::string("SELECT COUNT(*) FROM ") + table_name +
+                                          " WHERE ST_Buffer(poly, 1.0) IS NULL;",
+                                      cpu)));
+
+  ASSERT_EQ(
+      static_cast<int64_t>(0),
+      v<int64_t>(run_simple_agg(
+          "SELECT H3_CellToBoundary_POLYGON(CAST(644605580338790528 "
+          "AS BIGINT)) IS NULL;",
+          cpu,
+          false)));
+
+  // Physical-column null detection is independent and must remain intact. In
+  // particular, pass-through geo projections must not be mistaken for
+  // constructor outputs.
+  ASSERT_EQ(static_cast<int64_t>(1),
+            v<int64_t>(run_simple_agg(std::string("SELECT poly IS NULL FROM ") +
+                                          table_name + " WHERE id = 2;",
+                                      cpu,
+                                      false)));
+  ASSERT_EQ(static_cast<int64_t>(1),
+            v<int64_t>(run_simple_agg(std::string("SELECT ST_SetSRID(poly, 4326) IS NULL FROM ") +
+                                          table_name + " WHERE id = 2;",
+                                      cpu,
+                                      false)));
+  ASSERT_EQ(static_cast<int64_t>(0),
+            v<int64_t>(run_simple_agg(std::string("SELECT ST_SetSRID(poly, 4326) IS NULL FROM ") +
+                                          table_name + " WHERE id = 1;",
+                                      cpu,
+                                      false)));
+}
+
 TEST(GeoSpatial, Math) {
   for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
     SKIP_NO_GPU();
