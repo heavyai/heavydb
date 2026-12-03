@@ -9,6 +9,28 @@
 
 #include "QueryEngine/WKB.h"
 
+// NULL geometry input test shared by toWkb and the Geos_Wkb* entry points.
+// A valid EMPTY geometry carries a non-null coords pointer, so this does not
+// conflate the two.
+bool is_null_geo_input(int32_t type,
+                       const int8_t* coords,
+                       int64_t coords_size,
+                       int32_t ic) {
+  if (!coords) {
+    return true;
+  }
+  if (static_cast<SQLTypes>(type) == kPOINT) {
+    if (ic == COMPRESSION_GEOINT32) {
+      return coords_size >= static_cast<int64_t>(2 * sizeof(int32_t)) &&
+             Geospatial::is_null_point_longitude_geoint32(
+                 *reinterpret_cast<const int32_t*>(coords));
+    }
+    return coords_size >= static_cast<int64_t>(2 * sizeof(double)) &&
+           *reinterpret_cast<const double*>(coords) == NULL_ARRAY_DOUBLE;
+  }
+  return false;
+}
+
 extern "C" RUNTIME_EXPORT NEVER_INLINE uint8_t* toWkb(
     size_t* wkb_size,
     int type,  // internal geometry type
@@ -23,6 +45,11 @@ extern "C" RUNTIME_EXPORT NEVER_INLINE uint8_t* toWkb(
     int32_t srid_out,    // output srid
     int32_t* best_planar_srid_ptr) {
   *wkb_size = 0u;
+  // NULL geometry input signals the caller to mark the result row NULL
+  // instead of materializing a garbage degenerate geometry.
+  if (is_null_geo_input(type, coords, coords_size, ic)) {
+    return nullptr;
+  }
   // decompressed double coords
   auto cv = Geospatial::decompress_coords<double, int32_t>(ic, coords, coords_size);
   auto execute_transform = (srid_in > 0 && srid_out > 0 && srid_in != srid_out);
