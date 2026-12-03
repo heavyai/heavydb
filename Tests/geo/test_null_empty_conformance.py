@@ -233,13 +233,10 @@ def main():
     ):
         probe(name, sql, expect)
 
-    # ---- documented tolerance: sub-epsilon distances snap to 0 ----
-    # TOLERANCE_DEFAULT = 1e-9 (uncompressed), 1e-7 (GEOINT32), plus a
-    # 0.003*edge_len^2 relative epsilon in the winding predicate. Ruled a
-    # known gap; exact-predicate escalation is Phase 4.1 work.
-    probe("epsilon-distance-snapped",
+    # ---- Phase 4.1: sub-epsilon distances are exact (no snap-to-0) ----
+    probe("epsilon-distance-exact",
           "SELECT ST_Distance('POINT(0 0)','POINT(0 0.000000001)');",
-          "0", contains=False)
+          "1e-09", contains=False)
 
     # ---- Phase 3.2c: near-boundary interior/exterior (post-epsilon-fix) ----
     # The unconditional on-segment check uses an EXACT cross==0 test, so
@@ -266,6 +263,29 @@ def main():
         ("on-edge-intersects-exact",
          "SELECT ST_Intersects('POLYGON((0 0,10 0,10 10,0 10,0 0))',"
          "'POINT(5 0)');", "true"),
+        # point 1e-9 INSIDE a slanted edge is interior (exact-sign
+        # escalation, not the 3%-of-edge crossing-branch snap)
+        ("tri-hyp-eps-in-contains",
+         "SELECT ST_Contains('POLYGON((0 0,10 0,5 10,0 0))',"
+         "'POINT(2.5 4.999999999)');", "true"),
+        # point 1e-9 OUTSIDE a slanted edge: not on boundary
+        ("tri-hyp-eps-out-intersects",
+         "SELECT ST_Intersects('POLYGON((0 0,10 0,5 10,0 0))',"
+         "'POINT(2.5 5.000000001)');", "false"),
+        ("tri-hyp-eps-out-disjoint",
+         "SELECT ST_Disjoint('POLYGON((0 0,10 0,5 10,0 0))',"
+         "'POINT(2.5 5.000000001)');", "true"),
+        # interior point adjacent to a vertex is still interior
+        ("near-vertex-in-contains",
+         "SELECT ST_Contains('POLYGON((0 0,10 0,10 10,0 10,0 0))',"
+         "'POINT(1e-9 1e-9)');", "true"),
+        # fully-degenerate ring classifies as empty (PostGIS parity)
+        ("deg-ring-intersects",
+         "SELECT ST_Intersects('POLYGON((0 0,0 0,0 0,0 0))','POINT(0 0)');",
+         "false"),
+        ("deg-ring-contains",
+         "SELECT ST_Contains('POLYGON((0 0,0 0,0 0,0 0))','POINT(0 0)');",
+         "false"),
     ):
         probe(name, sql, expect)
 
