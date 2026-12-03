@@ -1405,7 +1405,8 @@ class Executor {
       const Fragmenter_Namespace::FragmentInfo& frag_info,
       const std::list<std::shared_ptr<Analyzer::Expr>>& simple_quals,
       const std::vector<uint64_t>& frag_offsets,
-      const size_t frag_idx);
+      const size_t frag_idx,
+      const std::vector<GeoBBoxWindow>& geo_bbox_windows);
 
   std::pair<bool, int64_t> skipFragmentInnerJoins(
       const InputDescriptor& table_desc,

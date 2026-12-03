@@ -1522,6 +1522,11 @@ void CommandLineOptions::fillDeveloperOptions() {
                          ->default_value(g_enable_geo_ops_on_uncompressed_coords)
                          ->implicit_value(true),
                      "Enable faster geo operations on uncompressed coords");
+  desc.add_options()("enable-geo-bbox-fragment-pruning",
+                     po::value<bool>(&g_enable_geo_bbox_fragment_pruning)
+                         ->default_value(g_enable_geo_bbox_fragment_pruning)
+                         ->implicit_value(true),
+                     "Enable conservative fragment pruning from geospatial bbox overlap predicates");
   desc.add_options()(
       "jit-debug-ir",
       po::value<bool>(&jit_debug)->default_value(jit_debug)->implicit_value(true),

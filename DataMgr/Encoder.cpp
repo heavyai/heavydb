@@ -219,12 +219,20 @@ Encoder::Encoder(Data_Namespace::AbstractBuffer* buffer)
 
 ChunkMetadata Encoder::getMetadata() const {
   CHECK(buffer_);
-  return ChunkMetadata(
+  ChunkMetadata metadata(
       buffer_->getSqlType(), buffer_->size(), num_elems_, getChunkStats(), raster_tile_);
+  metadata.positionalMin = positional_min_values_;
+  metadata.positionalMax = positional_max_values_;
+  metadata.positionalStatsValid = positional_stats_valid_;
+  return metadata;
 }
 
 ChunkMetadata Encoder::getMetadata(const SQLTypeInfo& ti) {
-  return ChunkMetadata(ti, 0, 0, synthesizeChunkStats(ti), raster_tile_);
+  ChunkMetadata metadata(ti, 0, 0, synthesizeChunkStats(ti), raster_tile_);
+  metadata.positionalMin = positional_min_values_;
+  metadata.positionalMax = positional_max_values_;
+  metadata.positionalStatsValid = positional_stats_valid_;
+  return metadata;
 }
 
 void Encoder::readMetadata(FILE* f, int32_t version) {
@@ -241,6 +249,43 @@ void Encoder::readMetadata(FILE* f, int32_t version) {
     CHECK_EQ(fread(reinterpret_cast<int8_t*>(&x), sizeof(x), 1, f), 1U);
     CHECK_EQ(fread(reinterpret_cast<int8_t*>(&y), sizeof(y), 1, f), 1U);
   }
+  positional_min_values_.clear();
+  positional_max_values_.clear();
+  positional_stats_valid_ = true;
+  if (version >= MetadataVersion::kGeoPositional) {
+    uint32_t num_positions{0};
+    CHECK_EQ(fread(reinterpret_cast<int8_t*>(&num_positions), sizeof(num_positions), 1, f),
+             1U);
+    positional_min_values_.resize(num_positions);
+    positional_max_values_.resize(num_positions);
+    if (num_positions > 0) {
+      CHECK_EQ(fread(reinterpret_cast<int8_t*>(positional_min_values_.data()),
+                     sizeof(double),
+                     num_positions,
+                     f),
+               static_cast<size_t>(num_positions));
+      CHECK_EQ(fread(reinterpret_cast<int8_t*>(positional_max_values_.data()),
+                     sizeof(double),
+                     num_positions,
+                     f),
+               static_cast<size_t>(num_positions));
+    }
+    uint8_t positional_stats_valid{1};
+    CHECK_EQ(fread(reinterpret_cast<int8_t*>(&positional_stats_valid),
+                   sizeof(positional_stats_valid),
+                   1,
+                   f),
+             1U);
+    positional_stats_valid_ = positional_stats_valid != 0;
+    if (!positional_stats_valid_) {
+      positional_min_values_.clear();
+      positional_max_values_.clear();
+    }
+  } else if (num_elems_ > 0) {
+    // Positional stats did not exist when this chunk was written. Do not allow future
+    // appends to build partial stats covering only the newly appended rows.
+    positional_stats_valid_ = false;
+  }
 }
 
 void Encoder::writeMetadata(FILE* f) {
@@ -254,11 +299,45 @@ void Encoder::writeMetadata(FILE* f) {
   CHECK_EQ(fwrite(reinterpret_cast<const int8_t*>(&file_id), sizeof(file_id), 1, f), 1U);
   CHECK_EQ(fwrite(reinterpret_cast<const int8_t*>(&x), sizeof(x), 1, f), 1U);
   CHECK_EQ(fwrite(reinterpret_cast<const int8_t*>(&y), sizeof(y), 1, f), 1U);
+  CHECK_EQ(positional_min_values_.size(), positional_max_values_.size());
+  // The positional block is only present when there are stats to persist, which
+  // is also the condition under which FileBuffer bumps the stamped metadata
+  // version to kGeoPositional. Chunks written at lower versions therefore carry
+  // no trailing bytes that a version-gated reader could misinterpret.
+  if (positional_min_values_.empty()) {
+    return;
+  }
+  const uint32_t num_positions =
+      positional_stats_valid_ ? static_cast<uint32_t>(positional_min_values_.size()) : 0U;
+  CHECK_EQ(
+      fwrite(reinterpret_cast<const int8_t*>(&num_positions), sizeof(num_positions), 1, f),
+      1U);
+  if (num_positions > 0) {
+    CHECK_EQ(fwrite(reinterpret_cast<const int8_t*>(positional_min_values_.data()),
+                    sizeof(double),
+                    num_positions,
+                    f),
+             static_cast<size_t>(num_positions));
+    CHECK_EQ(fwrite(reinterpret_cast<const int8_t*>(positional_max_values_.data()),
+                    sizeof(double),
+                    num_positions,
+                    f),
+             static_cast<size_t>(num_positions));
+  }
+  const uint8_t positional_stats_valid = positional_stats_valid_ ? 1U : 0U;
+  CHECK_EQ(fwrite(reinterpret_cast<const int8_t*>(&positional_stats_valid),
+                  sizeof(positional_stats_valid),
+                  1,
+                  f),
+           1U);
 }
 
 void Encoder::copyMetadata(const Encoder* copy_from_encoder) {
   num_elems_ = copy_from_encoder->getNumElems();
   raster_tile_ = copy_from_encoder->getRasterTileInfo();
+  positional_min_values_ = copy_from_encoder->getPositionalMinStats();
+  positional_max_values_ = copy_from_encoder->getPositionalMaxStats();
+  positional_stats_valid_ = copy_from_encoder->getPositionalStatsValid();
   copyChunkStats(copy_from_encoder);
 }
 
@@ -266,4 +345,38 @@ void Encoder::setMetadata(const ChunkMetadata& meta) {
   setNumElems(meta.numElements);
   setRasterTileInfo(meta.rasterTile);
   setChunkStats(meta.chunkStats);
+  positional_min_values_ = meta.positionalMin;
+  positional_max_values_ = meta.positionalMax;
+  positional_stats_valid_ = meta.positionalStatsValid;
+}
+
+void Encoder::updatePositionalStats(const size_t position, const double value) {
+  constexpr size_t max_positional_stats_positions = 8;
+  if (!positional_stats_valid_ || position >= max_positional_stats_positions) {
+    return;
+  }
+  if (!std::isfinite(value)) {
+    invalidatePositionalStats();
+    return;
+  }
+  if (positional_min_values_.size() <= position) {
+    positional_min_values_.resize(position + 1,
+                                  std::numeric_limits<double>::infinity());
+    positional_max_values_.resize(position + 1,
+                                  -std::numeric_limits<double>::infinity());
+  }
+  positional_min_values_[position] = std::min(positional_min_values_[position], value);
+  positional_max_values_[position] = std::max(positional_max_values_[position], value);
+}
+
+void Encoder::resetPositionalStats() {
+  positional_min_values_.clear();
+  positional_max_values_.clear();
+  positional_stats_valid_ = true;
+}
+
+void Encoder::invalidatePositionalStats() {
+  positional_min_values_.clear();
+  positional_max_values_.clear();
+  positional_stats_valid_ = false;
 }
