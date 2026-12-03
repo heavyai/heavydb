@@ -151,6 +151,7 @@ class GlobalFileMgr : public AbstractBufferMgr {  // implements
   enum class OpenFor { Access, Create, Put };
   FileMgr* getFileMgr(int32_t db_id, int32_t tb_id, OpenFor purpose);
   FileMgr* findFileMgrUnlocked(const int32_t db_id, const int32_t tb_id);
+  void applyTableStorageCompressionUnlocked(const TablePair& key, FileMgr& fm);
   void deleteFileMgr(const int32_t db_id, const int32_t tb_id);
 
  public:
@@ -161,6 +162,7 @@ class GlobalFileMgr : public AbstractBufferMgr {  // implements
   void setFileMgrParams(const int32_t db_id,
                         const int32_t tb_id,
                         const FileMgrParams& file_mgr_params);
+  void setTableStorageCompression(int db_id, int table_id, const std::string& codec);
   void setTableMetadataPolicy(int db_id, int table_id, TableMetadataPolicy policy);
   // Single native table; caller holds the maintenance locks and supplied retention
   // through prepareTableStorageRewrite. Includes the layout checkpoint.
@@ -212,6 +214,7 @@ class GlobalFileMgr : public AbstractBufferMgr {  // implements
                     /// db_version
 
   std::map<TablePair, std::shared_ptr<FileMgr>> ownedFileMgrs_;
+  std::map<TablePair, std::shared_ptr<const std::string>> table_storage_codecs_;
   TableMetadataPolicy metadataPolicyUnlocked(const TablePair& key) const;
   std::map<TablePair, TableMetadataPolicy> table_metadata_policies_;
   std::map<TablePair, int32_t> max_rollback_epochs_per_table_;

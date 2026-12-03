@@ -618,8 +618,8 @@ class DBHandler : public HeavyIf {
                     std::shared_ptr<Catalog_Namespace::Catalog> cat,
                     query_state::StdLog& stdlog);
   void disconnect_impl(Catalog_Namespace::SessionInfoPtr& session_ptr);
-  void check_table_load_privileges(const Catalog_Namespace::SessionInfo& session_info,
-                                   const TableDescriptor& table);
+  void check_table_load_allowed(const Catalog_Namespace::SessionInfo& session_info,
+                                const TableDescriptor& table);
   void get_tables_impl(std::vector<std::string>& table_names,
                        const Catalog_Namespace::SessionInfo&,
                        const GetTablesType get_tables_type,
