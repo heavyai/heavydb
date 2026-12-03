@@ -6,12 +6,12 @@ results, and reductions on GPUs, including plans that previously fell back to CP
 reached memory and hash-table limits. Each feature section describes where an option
 can help, the conditions it needs, and ways to compare its behavior with the existing path.
 
-In the historical 8xH200 reference evaluation, all 22 TPC-H SF=1000 queries matched their
+In a historical private 8xH200 evaluation, all 22 TPC-H SF=1000 queries matched their
 references with both CPU retry paths disabled.
 A 20-repetition query-major run averaged 4.925 seconds of start-to-next-start query
-intervals and 4.631 seconds of HeavyDB execution time per 22-query sequence. The same
-source tree completed an SSB SF=1000 query-major sequence in 1.003 seconds of HeavyDB
-execution time on average. These are engineering measurements, not official TPC-H or SSB
+intervals and 4.631 seconds of HeavyDB execution time per 22-query sequence. A separate
+query-major SSB SF=1000 run averaged 1.003 seconds of HeavyDB execution time per
+13-query sequence. These are engineering measurements, not official TPC-H or SSB
 results. Additional storage and hydration options can reduce bytes read, first-use
 hydration cost, and lukewarm restart time.
 
@@ -20,10 +20,10 @@ continues; if that validation remains successful, the broadly applicable planner
 execution, and hydration paths are candidates to become defaults, while persistent-format
 and topology-sensitive options may remain explicit.
 
-Option names, defaults, and selection conditions reflect a source review of revision
-`bae68469dab9bc34eca3ac448637dda2a25311e6` on 2026-10-15, with the native compression
-instructions updated for per-table policy. Runtime measurements are recorded separately
-with the revisions and configurations used for those runs. The
+Option names, defaults, and selection conditions reflect a source review of
+[revision `bae68469d`](https://github.com/heavyai/heavydb/commit/bae68469dab9bc34eca3ac448637dda2a25311e6)
+on 2026-10-15, with the native compression instructions updated for per-table policy.
+That review revision is not a benchmark build identifier. The
 [test coverage section](#existing-automated-coverage-and-its-limits) describes the cases
 covered and useful next steps for evaluating other workloads and combinations.
 
@@ -231,9 +231,35 @@ local-only `arrow-shared-memory` lets the client attach to server-owned Arrow IP
 Reference validation should happen after the timed stream so Python startup and DuckDB
 comparison do not inflate query intervals.
 
+### Measuring Arrow wire delivery
+
+For wide dictionary-encoded results, distinguish collecting dictionary IDs from
+building the Arrow dictionaries. With `--enable-result-reduction-pipeline=false`,
+the [shared ID collector](../QueryEngine/ResultSet.cpp) visits one selected column at a
+time. Enabling the pipeline permits it to collect multiple columns in the same scan.
+The [Arrow converter](../QueryEngine/ArrowResultSetConverter.cpp) calls that helper
+before initializing the builders. With more than 10,000 logical result rows and at
+least two sparse dictionary columns it can build those dictionaries concurrently,
+even with the pipeline off.
+
+The row converter has a different rule. For a non-truncated result with more than
+10,000 physical entries, it caps the number of row workers at the smaller of the CPU
+thread count and `ceil(entries / 16384)`. A dense projection can use the direct column
+converter for eligible columns; dictionary columns can still require row conversion.
+These are implementation choices, not server flags or recommended batch sizes.
+
+For a before/after example, see the [Arrow wire benchmark](../Tests/ArrowIpcBenchmark/README.md).
+It times `sql_execute_df` through receipt of the wire payload, then validates the
+decoded values outside the timer. This measures the whole request, not just the
+converter or either scheduling rule in isolation.
+
 ### Reference benchmark profiles
 
-These measurements are historical. They predate per-table compression policy; the
+These measurements came from private research builds. The archive IDs below identify
+the associated source changes; neither run receipt records the HeavyDB build revision.
+No exact public revision has been verified for either run. The links point to
+comparable implementations, not the builds that produced the timings.
+Both runs predate per-table compression policy; the
 recorded server flags do not recreate the reference data's physical layout. For a new
 comparison, use the [table setup below](#stage-3-native-compression-on-a-disposable-or-backed-up-table).
 
@@ -242,7 +268,7 @@ comparison, use the [table setup below](#stage-3-native-compression-on-a-disposa
 | Item | Reference value |
 |---|---|
 | Hardware | 8 NVIDIA H200 GPUs with 139 GB per GPU |
-| Source revision | `5df877f662e7ecb0e8ab34cf03c740920dc08160` (`Reduce Arrow query-stream result overhead`) |
+| Source provenance | Private archive ID: `5df877f662e7ecb0e8ab34cf03c740920dc08160`. Compare [shared-memory result delivery](../SQLFrontend/QueryStreamDriver.cpp) ([at the review revision](https://github.com/heavyai/heavydb/blob/bae68469dab9bc34eca3ac448637dda2a25311e6/SQLFrontend/QueryStreamDriver.cpp#L908-L921)). |
 | Dataset and storage | TPC-H SF=1000 in HeavyDB native tables; the recorded inventory contains mixed legacy-compressed and uncompressed chunks, with FileMgr v2 physical metadata pages retained |
 | Table fragment setting | `FRAGMENT_SIZE=16000000` |
 | Execution policy | Strict GPU execution with query-step and whole-query CPU retry disabled |
@@ -264,7 +290,7 @@ TPC-H metric, and report the prescribed rounded intervals.
 | Item | Reference value |
 |---|---|
 | Hardware | 8 NVIDIA H200 GPUs with 139 GB per GPU |
-| Source revision | Integer-sum tree represented by `d6eb3f9501de700c19e28acee01b3ce62445798e`, subsequently included in `5df877f66` |
+| Source provenance | Private archive ID: `d6eb3f9501de700c19e28acee01b3ce62445798e`. Compare [shared-memory eligibility for non-grouped SUM](../QueryEngine/GpuSharedMemoryUtils.h) ([at the review revision](https://github.com/heavyai/heavydb/blob/bae68469dab9bc34eca3ac448637dda2a25311e6/QueryEngine/GpuSharedMemoryUtils.h#L25-L32)). |
 | Dataset and storage | SSB SF=1000 in HeavyDB native tables with validated PK/FK metadata |
 | Execution policy | Strict GPU execution with query-step and whole-query CPU retry disabled |
 | Client, schedule, and metric | Persistent native Thrift client; query-major; HeavyDB `execution_ms` |
