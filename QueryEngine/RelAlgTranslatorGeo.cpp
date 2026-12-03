@@ -53,19 +53,55 @@ std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoColum
     // (see RelAlgTranslator::translateInput)
     table_id = -source->getId();
 
-    if (with_bounds) {
-      throw QueryNotSupported(
-          "Geospatial columns not yet supported in intermediate results.");
-    }
-
     CHECK(!in_metainfo.empty());
     CHECK_GE(rte_idx, 0);
     column_id = rex_input->getIndex();
     CHECK_LT(static_cast<size_t>(column_id), in_metainfo.size());
     ti = in_metainfo[column_id].get_type_info();
-    if (expand_geo_col && ti.is_geometry()) {
-      throw QueryNotSupported(
-          "Geospatial columns not yet supported in this temporary table context.");
+    if (ti.is_geometry()) {
+      // Temp-table geo columns are materialized as a single FlatBuffer
+      // varlen column by ColumnarResults. Bounds do not exist in this
+      // layout: codegen emits a null bounds pair which the geo
+      // implementations tolerate (they skip the bbox short-circuit).
+      ti.setUsesFlatBuffer(true);
+      auto column = std::make_shared<Analyzer::ColumnVar>(
+          ti, shared::ColumnKey{db_id, table_id, column_id}, rte_idx);
+      const auto part_ti = [&](const SQLTypes elem) {
+        return SQLTypeInfo(kARRAY, 0, 0, false, kENCODING_NONE, 0, elem);
+      };
+      const int coord_cols = ti.get_physical_coord_cols();
+      const auto bounds_arg = [&]() {
+        return std::make_shared<Analyzer::GeoFlatBufferArrayVar>(
+            part_ti(kDOUBLE),
+            column.get(),
+            Analyzer::GeoFlatBufferArrayVar::kBoundsPartIndex,
+            coord_cols);
+      };
+      if (expand_geo_col) {
+        // Emit one array-typed expr per encoding part (coords, sizes arrays,
+        // bounds) so the arguments bind to geo extension functions exactly
+        // like the physical encoding parts do; codegen resolves each part
+        // through the FlatBuffer item layout.
+        args.push_back(std::make_shared<Analyzer::GeoFlatBufferArrayVar>(
+            part_ti(kTINYINT), column.get(), 0, coord_cols));
+        for (int i = 1; i < coord_cols; i++) {
+          args.push_back(std::make_shared<Analyzer::GeoFlatBufferArrayVar>(
+              part_ti(kINT), column.get(), i, coord_cols));
+        }
+      } else {
+        // A single GeoColumnVar over the flatbuffer column; codegen expands
+        // it into the per-row (ptr,size) part values that geo operators
+        // expect.
+        args.push_back(
+            makeExpr<Analyzer::GeoColumnVar>(column.get(), with_bounds));
+      }
+      if (with_bounds && ti.has_bounds()) {
+        // Same argument shape as physical columns (which append a separate
+        // DOUBLE[] bounds argument); codegen supplies the null bounds pair
+        // the FlatBuffer layout lacks.
+        args.push_back(bounds_arg());
+      }
+      return args;
     }
   }
 

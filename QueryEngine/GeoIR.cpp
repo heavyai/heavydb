@@ -63,6 +63,57 @@ std::vector<llvm::Value*> CodeGenerator::codegenGeoColumnVar(
   };
 
   const auto& ti = geo_col_var->get_type_info();
+  if (geo_col_var->getColumnKey().table_id < 0) {
+    // Temp-table (intermediate) geo column: the column buffer is a single
+    // FlatBuffer blob. Expand each row into the same (ptr,size) sequence a
+    // physical column expansion produces: coords plus one sizes array per
+    // grouping level (ring_sizes / linestring_sizes / poly_rings). FlatBuffer
+    // geo has no bounds column, so a requested bounds pair is emitted as
+    // (nullptr, 0) which geo implementations treat as "no bounds info".
+    const Analyzer::ColumnVar fb_col_var(
+        ti, geo_col_var->getColumnKey(), geo_col_var->get_rte_idx());
+    auto* col_buf =
+        colByteStream(&fb_col_var, fetch_columns, co.hoist_literals);
+    auto* pos = posArg(geo_col_var);
+    const int64_t log2_elem_bytes =
+        ti.get_compression() == kENCODING_GEOINT ? 2 : 3;
+    const int coord_cols = ti.get_physical_coord_cols();
+    auto* const i64_type = get_int_type(64, cgen_state_->context_);
+    std::vector<llvm::Value*> geo_lvs;
+    geo_lvs.emplace_back(cgen_state_->emitExternalCall(
+        "flatbuffer_geo_coords",
+        llvm::Type::getInt8PtrTy(cgen_state_->context_),
+        {col_buf, pos}));
+    // the helpers return int32 (matching array_size); the geo function
+    // argument convention expects int64 sizes
+    geo_lvs.emplace_back(cgen_state_->ir_builder_.CreateZExt(
+        cgen_state_->emitExternalCall(
+            "flatbuffer_geo_coords_size",
+            get_int_type(32, cgen_state_->context_),
+            {col_buf, pos, cgen_state_->llInt(log2_elem_bytes)}),
+        i64_type));
+    for (int i = 1; i < coord_cols; i++) {
+      // Physical part i maps to sizes buffer (coord_cols - i - 1):
+      // ring_sizes is innermost, poly_rings outermost.
+      const int32_t sizes_level = coord_cols - i - 1;
+      geo_lvs.emplace_back(cgen_state_->emitExternalCall(
+          "flatbuffer_geo_sizes",
+          llvm::Type::getInt32PtrTy(cgen_state_->context_),
+          {col_buf, pos, cgen_state_->llInt(sizes_level)}));
+      geo_lvs.emplace_back(cgen_state_->ir_builder_.CreateZExt(
+          cgen_state_->emitExternalCall(
+              "flatbuffer_geo_sizes_count",
+              get_int_type(32, cgen_state_->context_),
+              {col_buf, pos, cgen_state_->llInt(sizes_level)}),
+          i64_type));
+    }
+    if (geo_col_var->withBounds()) {
+      geo_lvs.emplace_back(llvm::ConstantPointerNull::get(
+          llvm::Type::getDoublePtrTy(cgen_state_->context_)));
+      geo_lvs.emplace_back(cgen_state_->llInt(static_cast<int64_t>(0)));
+    }
+    return geo_lvs;
+  }
   switch (ti.get_type()) {
     case kPOINT:
     case kLINESTRING:
@@ -154,6 +205,22 @@ std::vector<llvm::Value*> CodeGenerator::codegenGeoOperator(
 
   auto op_codegen = spatial_type::Codegen::init(geo_operator);
   CHECK(op_codegen);
+  // Operators which synthesize operands against physical encoding-part
+  // columns (get_column_descriptor on column_id offsets) or load raw column
+  // byte streams cannot consume intermediate (temp-table) results yet.
+  static const std::unordered_set<std::string_view>
+      geo_ops_unsupported_on_intermediate = {"ST_NPoints",
+                                             "ST_NRings",
+                                             "ST_NumGeometries",
+                                             "ST_Transform"};
+  for (size_t i = 0; i < geo_operator->size(); i++) {
+    const auto operand = geo_operator->getOperand(i);
+    if (spatial_type::is_intermediate_geo_column(operand) &&
+        geo_ops_unsupported_on_intermediate.count(geo_operator->getName())) {
+      throw QueryNotSupported(geo_operator->getName() +
+                              " is not yet supported on intermediate results.");
+    }
+  }
   // we fetch all physical columns, so we sync the logical geo column w/ it
   mark_logical_column_to_fetch(geo_operator, plan_state_);
 
