@@ -77,28 +77,33 @@ size_t RelAlgExecutor::getNDVEstimation(const WorkUnit& work_unit,
     }
     return estimator_result->getNDVEstimator();
   } catch (const QueryExecutionError& e) {
-    if (e.hasErrorCode(ErrorCode::OUT_OF_TIME)) {
-      throw std::runtime_error("Cardinality estimation query ran out of time");
-    }
-    if (e.hasErrorCode(ErrorCode::INTERRUPTED)) {
-      throw std::runtime_error("Cardinality estimation query has been interrupted");
-    }
-    if (g_enable_gpu_oom_retry_policy && e.hasErrorCode(ErrorCode::OUT_OF_GPU_MEM)) {
-      LOG(WARNING) << "Cardinality estimation query ran out of GPU memory; falling "
-                      "back to approximate group-by buffer sizing.";
-      return 0;
-    }
-    if (g_enable_gpu_oom_retry_policy &&
-        e.hasErrorCode(ErrorCode::OVERFLOW_OR_UNDERFLOW)) {
-      LOG(WARNING) << "Cardinality estimation query overflowed; falling back to "
-                      "approximate group-by buffer sizing.";
-      return 0;
-    }
-    throw std::runtime_error("Failed to run the cardinality estimation query: " +
-                             getErrorMessageFromCode(e.getErrorCode()));
+    return handle_ndv_estimation_error(e, g_enable_gpu_oom_retry_policy);
   }
-  UNREACHABLE();
-  return 0;
+}
+
+size_t handle_ndv_estimation_error(const QueryExecutionError& e,
+                                   const bool enhanced_retry) {
+  if (e.hasErrorCode(ErrorCode::OUT_OF_TIME)) {
+    throw std::runtime_error("Cardinality estimation query ran out of time");
+  }
+  if (e.hasErrorCode(ErrorCode::INTERRUPTED)) {
+    throw std::runtime_error("Cardinality estimation query has been interrupted");
+  }
+  if (e.hasErrorCode(ErrorCode::OUT_OF_GPU_MEM)) {
+    if (!enhanced_retry) {
+      throw QueryMustRunOnCpu(e.what());
+    }
+    LOG(WARNING) << "Cardinality estimation query ran out of GPU memory; falling "
+                    "back to approximate group-by buffer sizing.";
+    return 0;
+  }
+  if (enhanced_retry && e.hasErrorCode(ErrorCode::OVERFLOW_OR_UNDERFLOW)) {
+    LOG(WARNING) << "Cardinality estimation query overflowed; falling back to "
+                    "approximate group-by buffer sizing.";
+    return 0;
+  }
+  throw std::runtime_error("Failed to run the cardinality estimation query: " +
+                           RelAlgExecutor::getErrorMessageFromCode(e.getErrorCode()));
 }
 
 RelAlgExecutionUnit RelAlgExecutionUnit::createNdvExecutionUnit(

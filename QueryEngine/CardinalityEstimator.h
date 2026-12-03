@@ -17,6 +17,11 @@
 #include "../Analyzer/Analyzer.h"
 #include "Logger/Logger.h"
 
+class QueryExecutionError;
+
+// Return zero to use approximate group-buffer sizing, or throw the estimator error.
+size_t handle_ndv_estimation_error(const QueryExecutionError& error, bool enhanced_retry);
+
 class CardinalityEstimationRequired : public std::runtime_error {
  public:
   CardinalityEstimationRequired(const int64_t range)
