@@ -6297,19 +6297,28 @@ TEST_F(RasterImporterTest, PNGProjectionTest) {
   ASSERT_NO_THROW(runProjectionTest(kPNG, TY::kNone, TR::kNone, 100, 100, 100.0, 100.0));
 }
 
+TEST_F(RasterImporterTest, GeoTIFFFileTransformAnchorsCellCenters) {
+  // GDAL geotransforms are corner-anchored: point columns land on cell
+  // centers. USGS_1m_x30y441 geotransform [309552, 1, 0, 4410006, 0, -1], so
+  // pixel (100,100) -> (309552 + 100.5, 4410006 - 100.5) in file space.
+  ASSERT_NO_THROW(runProjectionTest(
+      kGeoTIFF, TY::kDouble, TR::kFile, 100, 100, 309652.5, 4409905.5));
+}
+
 TEST_F(RasterImporterTest, GeoTIFFProjectionTest) {
+  // world-space (4326) coords at the cell center of pixel (100,100)
   ASSERT_NO_THROW(runProjectionTest(kGeoTIFF,
                                     TY::kDouble,
                                     TR::kWorld,
                                     100,
                                     100,
-                                    -83.223951477975234,
-                                    39.817841877096328));
+                                    -83.2239454951447,
+                                    39.817837487400354));
 }
 
 TEST_F(RasterImporterTest, S1BProjectionTest) {
   ASSERT_NO_THROW(runProjectionTest(
-      kS1B, TY::kDouble, TR::kWorld, 100, 100, 45.009807508249182, 62.641101973988086));
+      kS1B, TY::kDouble, TR::kWorld, 100, 100, 45.0096897674053, 62.6410677587445));
 }
 
 TEST_F(RasterImporterTest, PNGValueTest) {
