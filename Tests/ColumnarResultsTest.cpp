@@ -16,6 +16,9 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
+#include <list>
+
 extern bool g_is_test_env;
 
 class ColumnarResultsTester : public ColumnarResults {
@@ -836,7 +839,7 @@ TEST(PerfectHashRowWise, ParallelConversionPreservesLogicalRowOrder) {
   const int8_t suggested_agg_width = 8;
   std::vector<TargetInfo> target_infos = generate_custom_agg_target_infos(
       key_column_widths, {kSUM}, {kBIGINT}, {kBIGINT});
-  const size_t entry_count = 8192;
+  const size_t entry_count = 20000;
   auto query_mem_desc =
       perfect_hash_one_col_desc(target_infos, suggested_agg_width, 0, entry_count);
   const auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
