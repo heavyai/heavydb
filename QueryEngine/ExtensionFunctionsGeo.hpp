@@ -242,11 +242,9 @@ DEVICE ALWAYS_INLINE double distance_point_point_squared(double p1x,
   auto y = p1y - p2y;
   auto x2 = x * x;
   auto y2 = y * y;
-  auto d2 = x2 + y2;
-  if (tol_zero(d2, TOLERANCE_DEFAULT_SQUARED)) {
-    return 0.0;
-  }
-  return d2;
+  // Phase 4.1: no TOLERANCE_DEFAULT_SQUARED snap — sub-epsilon distances are
+  // exact, real measurements, not contact. sqrt handles any d2 >= 0.
+  return x2 + y2;
 }
 
 // Cartesian distance between points
@@ -628,6 +626,8 @@ DEVICE ALWAYS_INLINE bool point_in_polygon_winding_number(const int8_t* poly,
 
   int64_t e1_index;
   T e1x, e1y;
+  bool saw_nondegenerate_edge = false;
+  bool saw_degenerate_vertex = false;
 
   for (int64_t edge = 1; edge <= num_edges; edge++) {
     DEBUG_STMT(printf("Edge %ld\n", edge));
@@ -657,41 +657,39 @@ DEVICE ALWAYS_INLINE bool point_in_polygon_winding_number(const int8_t* poly,
     // on-boundary point must report "not inside" just as clearly. Restricting
     // the check to the crossing branches misses edges horizontal at py, where
     // no branch ever engages and the point falls through to the winding count.
-    // The test is exact (cross == 0): on a horizontal edge on-boundary means
-    // py == e0y, which makes cross identically zero. Near-boundary snapping is
-    // left to the crossing branches' epsilon, which is the established
-    // tolerance doctrine — applying the relative epsilon here would also snap
-    // strictly-interior points within ~3% of the edge length to the boundary.
+    // Boundary membership is exact (point_on_segment_exact): edges horizontal
+    // at py give cross identically zero, and strictly-off-line points — even
+    // 1e-9 away — classify on their true side rather than snapping to the
+    // crossing branches' relative epsilon.
     const T ex = e1x - e0x;
     const T ey = e1y - e0y;
     const T edge_vec_magnitude = ex * ex + ey * ey;
-    const T cross = ex * (py - e0y) - ey * (px - e0x);
-    const T dot = (px - e0x) * ex + (py - e0y) * ey;
-    if (edge_vec_magnitude <= T(0)) {
-      // Zero-length edge (repeated vertex): on the edge iff coincident.
-      if (px == e0x && py == e0y) {
+    if (point_on_segment_exact(px, py, e0x, e0y, e1x, e1y)) {
+      if (edge_vec_magnitude > T(0)) {
         return include_point_on_edge;
       }
-    } else if (cross == T(0) && dot >= T(0) && dot <= edge_vec_magnitude) {
-      DEBUG_STMT(printf("point is on edge: %e, dot %e in [0, %e]\n",
-                        (double)cross,
-                        (double)dot,
-                        (double)edge_vec_magnitude));
-      return include_point_on_edge;
+      // Zero-length edge (repeated vertex): record, decide after the loop —
+      // a fully-degenerate ring resolves as empty.
+      saw_degenerate_vertex = true;
     }
+    saw_nondegenerate_edge |= (edge_vec_magnitude > T(0));
 
     if (e0y <= py) {
       if (e1y > py) {
         // upward crossing
         DEBUG_STMT(printf("upward crossing\n"));
         const auto is_left_val = is_left(e0x, e0y, e1x, e1y, px, py);
-        DEBUG_STMT(printf("Left val %f and tol zero left val %d\n",
+        const int is_left_sgn =
+            tol_zero_template(is_left_val, epsilon)
+                ? orientation_sign_exact(ex, py - e0y, px - e0x, ey)
+                : (is_left_val > T(0) ? 1 : (is_left_val < T(0) ? -1 : 0));
+        DEBUG_STMT(printf("Left val %f sgn %d\n",
                           (double)is_left_val,
-                          tol_zero_template(is_left_val, epsilon)));
-        if (UNLIKELY(tol_zero_template(is_left_val, epsilon))) {
-          // p is on the edge
+                          is_left_sgn));
+        if (UNLIKELY(is_left_sgn == 0)) {
+          // p is exactly on the edge
           return include_point_on_edge;
-        } else if (is_left_val > T(0)) {  // p left of edge
+        } else if (is_left_sgn > 0) {  // p left of edge
           // valid up intersection
           DEBUG_STMT(printf("++wn\n"));
           ++wn;
@@ -701,13 +699,17 @@ DEVICE ALWAYS_INLINE bool point_in_polygon_winding_number(const int8_t* poly,
       // downward crossing
       DEBUG_STMT(printf("downward crossing\n"));
       const auto is_left_val = is_left(e0x, e0y, e1x, e1y, px, py);
-      DEBUG_STMT(printf("Left val %f and tol zero left val %d\n",
+      const int is_left_sgn =
+          tol_zero_template(is_left_val, epsilon)
+              ? orientation_sign_exact(ex, py - e0y, px - e0x, ey)
+              : (is_left_val > T(0) ? 1 : (is_left_val < T(0) ? -1 : 0));
+      DEBUG_STMT(printf("Left val %f sgn %d\n",
                         (double)is_left_val,
-                        tol_zero_template(is_left_val, epsilon)));
-      if (UNLIKELY(tol_zero_template(is_left_val, epsilon))) {
-        // p is on the edge
+                        is_left_sgn));
+      if (UNLIKELY(is_left_sgn == 0)) {
+        // p is exactly on the edge
         return include_point_on_edge;
-      } else if (is_left_val < T(0)) {  // p right of edge
+      } else if (is_left_sgn < 0) {  // p right of edge
         // valid down intersection
         DEBUG_STMT(printf("--wn\n"));
         --wn;
@@ -719,6 +721,17 @@ DEVICE ALWAYS_INLINE bool point_in_polygon_winding_number(const int8_t* poly,
     e0y = e1y;
   }
   DEBUG_STMT(printf("wn: %d\n", wn));
+  if (!saw_nondegenerate_edge) {
+    // Fully-degenerate ring (all edges zero-length): the polygon has no
+    // boundary to sit on and no interior — classify as empty (PostGIS
+    // treats degenerate geometry as relating to nothing).
+    return false;
+  }
+  if (saw_degenerate_vertex) {
+    // Point coincides with a repeated-vertex on an otherwise real ring —
+    // that vertex is boundary, resolve by edge behavior.
+    return include_point_on_edge;
+  }
   // wn == 0 --> P is outside the polygon
   return !(wn == 0);
 }
@@ -796,8 +809,11 @@ DEVICE ALWAYS_INLINE bool polygon_contains_point(const int8_t* poly,
   for (int64_t i = 0; i < poly_num_coords; i += 2) {
     Point2D e2 = get_point(poly, i, ic1, isr1, osr);
 
-    // Check if point sits on an edge.
-    if (tol_zero(distance_point_line(px, py, e1.x, e1.y, e2.x, e2.y))) {
+    // Check if point sits on an edge — exact membership (Phase 4.1): the
+    // old tol_zero(distance_point_line) snapped points within ~1e-9 of an
+    // edge onto the boundary, which made distance-to-polygon report 0 for
+    // strictly-exterior points.
+    if (point_on_segment_exact(px, py, e1.x, e1.y, e2.x, e2.y)) {
       return true;
     }
 
@@ -808,7 +824,10 @@ DEVICE ALWAYS_INLINE bool polygon_contains_point(const int8_t* poly,
     // - Next edge that diverges from xray at (e1,e1y) will register intersection
     // - Can have several horizontal edges, one after the other, keep moving though
     //   in 'xray_touch' state without flipping the switch
-    horizontal_edge = (xray_touch != 0) && tol_eq(py, e1.y) && tol_eq(py, e2.y);
+    // Phase 4.1: vertex/edge contact with the ray is an exact y-equality
+    // test, not a distance tolerance — a vertex 1e-9 below the ray is not
+    // "on" it.
+    horizontal_edge = (xray_touch != 0) && (e1.y == py) && (e2.y == py);
 
     // Main probe: xray
     // Overshoot the xray to detect an intersection if there is one.
@@ -828,7 +847,10 @@ DEVICE ALWAYS_INLINE bool polygon_contains_point(const int8_t* poly,
 
       // Adjust for special cases
       if (xray_touch == 0) {
-        if (tol_zero(distance_point_line(e2.x, e2.y, px, py, xray + 1.0, py))) {
+        // Xray goes through the edge's second vertex — exact test: vertex
+        // at ray height and within the ray's extent (e2.x <= xray holds by
+        // construction).
+        if (e2.y == py && e2.x >= px) {
           // Xray goes through the edge's second vertex, unregister intersection -
           // that vertex will be crossed again when we look at the following edge(s)
           result = !result;
