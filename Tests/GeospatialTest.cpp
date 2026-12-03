@@ -1642,6 +1642,47 @@ INSTANTIATE_TEST_SUITE_P(GeoSpatialTablesTests,
                          GeoSpatialTestTablesFixture,
                          ::testing::Values(true, false));
 
+TEST(GeoUpdateDelete, GeoLiteralPredicates) {
+  constexpr char const* table_name{"geo_update_delete_literal_test"};
+  run_ddl_statement(std::string("DROP TABLE IF EXISTS ") + table_name + ";");
+  ScopeGuard drop_table = [table_name] {
+    run_ddl_statement(std::string("DROP TABLE IF EXISTS ") + table_name + ";");
+  };
+  run_ddl_statement(std::string("CREATE TABLE ") + table_name +
+                    " (id INT, poly POLYGON, marker INT);");
+
+  const auto cpu = ExecutorDeviceType::CPU;
+  QR::get()->runSQL(std::string("INSERT INTO ") + table_name +
+                        " VALUES (1, 'POLYGON((0 0,2 0,2 2,0 2,0 0))', 0);",
+                    cpu);
+  QR::get()->runSQL(std::string("INSERT INTO ") + table_name +
+                        " VALUES (2, 'POLYGON((10 10,12 10,12 12,10 12,10 10))', 0);",
+                    cpu);
+
+  const std::string literal_window{
+      "ST_GeomFromText('POLYGON((1 1,3 1,3 3,1 3,1 1))')"};
+  const std::string predicate{"ST_Intersects(poly, " + literal_window + ")"};
+
+  QR::get()->runSQL(std::string("UPDATE ") + table_name + " SET marker = 1 WHERE " +
+                        predicate + ";",
+                    cpu);
+  ASSERT_EQ(static_cast<int64_t>(1),
+            v<int64_t>(run_simple_agg(std::string("SELECT COUNT(*) FROM ") + table_name +
+                                          " WHERE marker = 1;",
+                                      cpu)));
+
+  QR::get()->runSQL(std::string("DELETE FROM ") + table_name + " WHERE " + predicate +
+                        ";",
+                    cpu);
+  ASSERT_EQ(static_cast<int64_t>(1),
+            v<int64_t>(run_simple_agg(std::string("SELECT COUNT(*) FROM ") + table_name +
+                                          ";",
+                                      cpu)));
+  ASSERT_EQ(static_cast<int64_t>(2),
+            v<int64_t>(run_simple_agg(std::string("SELECT id FROM ") + table_name + ";",
+                                      cpu)));
+}
+
 class GeoSpatialNullTablesFixture : public ::testing::TestWithParam<bool> {
  protected:
   void SetUp() override {
