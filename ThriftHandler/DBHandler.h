@@ -844,7 +844,13 @@ class DBHandler : public HeavyIf {
   struct LoadTableLocks {
     std::unique_ptr<lockmgr::AbstractLockContainer<const TableDescriptor*>>
         schema_read_lock;
-    std::unique_ptr<lockmgr::WriteLock> insert_data_lock;
+    lockmgr::WriteLockBase insert_data_lock;
+
+    void load(
+        import_export::Loader& loader,
+        const std::vector<std::unique_ptr<import_export::TypedImportBuffer>>& buffers,
+        size_t num_rows,
+        const Catalog_Namespace::SessionInfo& session);
   };
 
   LoadTableLocks prepare_loader_generic(

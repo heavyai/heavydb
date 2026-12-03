@@ -3560,9 +3560,7 @@ void DBHandler::load_table_binary(const TSessionId& session_id_or_json,
                        desc_id_to_column_id,
                        rows_completed,
                        table_name);
-    if (!loader->load(import_buffers, rows.size(), session_ptr.get())) {
-      THROW_DB_EXCEPTION(loader->getErrorMessage());
-    }
+    load_table_locks.load(*loader, import_buffers, rows.size(), *session_ptr);
   } catch (const std::exception& e) {
     THROW_DB_EXCEPTION(std::string(e.what()));
   }
@@ -3584,14 +3582,20 @@ DBHandler::LoadTableLocks DBHandler::prepare_loader_generic(
   auto td_with_lock =
       std::make_unique<lockmgr::TableSchemaLockContainer<lockmgr::ReadLock>>(
           lockmgr::TableSchemaLockContainer<lockmgr::ReadLock>::acquireTableDescriptor(
-              cat, table_name, true));
+              cat, table_name, /*populate_fragmenter=*/false));
   const auto td = (*td_with_lock)();
   CHECK(td);
 
   check_table_load_allowed(session_info, *td);
 
-  auto insert_data_lock = std::make_unique<lockmgr::WriteLock>(
-      lockmgr::InsertDataLockMgr::getWriteLockForTable(cat, table_name));
+  const ChunkKey table_key{cat.getDatabaseId(), td->tableId};
+  lockmgr::WriteLockBase insert_lock(
+      *lockmgr::InsertDataLockMgr::instance().getTableMutex(table_key), std::defer_lock);
+  if (g_multi_instance) {
+    // A peer write can cause lock acquisition to reload dictionaries. Do that before
+    // Loader saves dictionary pointers, and keep them valid through the insert.
+    insert_lock.lock();
+  }
 
   loader->reset(new import_export::Loader(cat, td));
 
@@ -3618,8 +3622,27 @@ DBHandler::LoadTableLocks DBHandler::prepare_loader_generic(
   }
 
   *import_buffers = import_export::setup_column_loaders(td, loader->get());
-  return {std::move(td_with_lock), std::move(insert_data_lock)};
+  return {std::move(td_with_lock), std::move(insert_lock)};
 }
+
+void DBHandler::LoadTableLocks::load(
+    import_export::Loader& loader,
+    const std::vector<std::unique_ptr<import_export::TypedImportBuffer>>& buffers,
+    size_t num_rows,
+    const Catalog_Namespace::SessionInfo& session) {
+  if (!insert_data_lock.owns_lock()) {
+    insert_data_lock.lock();
+  }
+  // A preceding writer can reset the fragmenter on rollback. Populate it only
+  // after acquiring the insert lock, with the original descriptor still pinned.
+  const auto* td = (*schema_read_lock)();
+  const auto* target = loader.getCatalog().getMetadataForTable(td->tableId, true);
+  CHECK_EQ(target, td);
+  if (!loader.load(buffers, num_rows, &session)) {
+    THROW_DB_EXCEPTION(loader.getErrorMessage());
+  }
+}
+
 namespace {
 
 size_t get_column_size(const TColumn& column) {
@@ -3726,9 +3749,7 @@ void DBHandler::load_table_binary_columnar(const TSessionId& session_id_or_json,
                      desc_id_to_column_id,
                      num_rows,
                      table_name);
-  if (!loader->load(import_buffers, num_rows, session_ptr.get())) {
-    THROW_DB_EXCEPTION(loader->getErrorMessage());
-  }
+  load_table_locks.load(*loader, import_buffers, num_rows, *session_ptr);
 }
 
 using RecordBatchVector = std::vector<std::shared_ptr<arrow::RecordBatch>>;
@@ -3877,9 +3898,7 @@ void DBHandler::load_table_binary_arrow(const TSessionId& session_id_or_json,
                      desc_id_to_column_id,
                      num_rows,
                      table_name);
-  if (!loader->load(import_buffers, num_rows, session_ptr.get())) {
-    THROW_DB_EXCEPTION(loader->getErrorMessage());
-  }
+  load_table_locks.load(*loader, import_buffers, num_rows, *session_ptr);
 }
 
 void DBHandler::load_table(const TSessionId& session_id_or_json,
@@ -4001,9 +4020,7 @@ void DBHandler::load_table(const TSessionId& session_id_or_json,
                        desc_id_to_column_id,
                        rows_completed,
                        table_name);
-    if (!loader->load(import_buffers, rows_completed, session_ptr.get())) {
-      THROW_DB_EXCEPTION(loader->getErrorMessage());
-    }
+    load_table_locks.load(*loader, import_buffers, rows_completed, *session_ptr);
 
   } catch (const std::exception& e) {
     THROW_DB_EXCEPTION(std::string(e.what()));
