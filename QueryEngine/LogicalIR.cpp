@@ -52,6 +52,20 @@ bool should_defer_eval(const std::shared_ptr<Analyzer::Expr> expr) {
   if (std::dynamic_pointer_cast<Analyzer::FunctionOper>(expr)) {
     return true;
   }
+  // Geo predicate kernels (ST_*) are the heaviest row-level evaluation in the
+  // system. Defer them even when wrapped in a comparison or NOT — e.g.
+  // ST_DWithin lowers to ST_Distance(...) <= d and ST_Disjoint to
+  // NOT ST_Intersects(...) — so cheap injected bbox prefilter quals evaluate
+  // before the exact kernel runs.
+  auto is_geo_func = [](const Analyzer::Expr* e) -> bool {
+    const auto fop = dynamic_cast<const Analyzer::FunctionOper*>(e);
+    return fop && fop->getName().rfind("ST_", 0) == 0;
+  };
+  std::list<const Analyzer::Expr*> geo_list;
+  expr->find_expr(is_geo_func, geo_list);
+  if (!geo_list.empty()) {
+    return true;
+  }
   if (!std::dynamic_pointer_cast<Analyzer::BinOper>(expr)) {
     return false;
   }

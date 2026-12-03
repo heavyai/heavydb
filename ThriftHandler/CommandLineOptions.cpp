@@ -1527,6 +1527,12 @@ void CommandLineOptions::fillDeveloperOptions() {
                          ->default_value(g_enable_geo_bbox_fragment_pruning)
                          ->implicit_value(true),
                      "Enable conservative fragment pruning from geospatial bbox overlap predicates");
+  desc.add_options()("enable-geo-row-prefilter",
+                     po::value<bool>(&g_enable_geo_row_prefilter)
+                         ->default_value(g_enable_geo_row_prefilter)
+                         ->implicit_value(true),
+                     "Enable injected row-level bbox range quals ahead of deferred "
+                     "geospatial predicate kernels");
   desc.add_options()(
       "jit-debug-ir",
       po::value<bool>(&jit_debug)->default_value(jit_debug)->implicit_value(true),
