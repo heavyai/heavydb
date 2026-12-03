@@ -45,22 +45,38 @@ class PointN : public Codegen {
                               const std::vector<llvm::Value*>& arg_lvs,
                               const std::vector<llvm::Value*>& pos_lvs) {
     llvm::Value* geo_size_lv{nullptr};
-    if (arg_lvs.size() == 2) {
+    if (geo_ti.usesFlatBuffer() || arg_lvs.size() == 2) {
       const bool is_nullable = !geo_ti.get_notnull();
-      std::string size_fn_name = "array_size";
-      if (is_nullable) {
-        size_fn_name += "_nullable";
+      if (geo_ti.usesFlatBuffer()) {
+        // flatbuffer operand: single lv is the blob base — decode slot 0
+        // (coords) byte size, matching array_size(shift=0) semantics
+        std::vector<llvm::Value*> sz_args{arg_lvs.front(),
+                                        pos_lvs.front(),
+                                        cgen_state->llInt(int64_t(0)),
+                                        cgen_state->llInt(int32_t(0))};
+        if (is_nullable) {
+          sz_args.push_back(cgen_state->llInt(
+              static_cast<int32_t>(inline_int_null_value<int32_t>())));
+        }
+        geo_size_lv = cgen_state->emitExternalCall(
+            is_nullable ? "flatbuffer_geo_size_nullable" : "flatbuffer_geo_size",
+            get_int_type(32, cgen_state->context_),
+            sz_args);
+      } else {
+        std::string size_fn_name = "array_size";
+        if (is_nullable) {
+          size_fn_name += "_nullable";
+        }
+        uint32_t elem_sz = 1;  // TINYINT coords array
+        std::vector<llvm::Value*> array_sz_args{
+            arg_lvs.front(), pos_lvs.front(), cgen_state->llInt(log2_bytes(elem_sz))};
+        if (is_nullable) {
+          array_sz_args.push_back(
+              cgen_state->llInt(static_cast<int32_t>(inline_int_null_value<int32_t>())));
+        }
+        geo_size_lv = cgen_state->emitExternalCall(
+            size_fn_name, get_int_type(32, cgen_state->context_), array_sz_args);
       }
-
-      uint32_t elem_sz = 1;  // TINYINT coords array
-      std::vector<llvm::Value*> array_sz_args{
-          arg_lvs.front(), pos_lvs.front(), cgen_state->llInt(log2_bytes(elem_sz))};
-      if (is_nullable) {
-        array_sz_args.push_back(
-            cgen_state->llInt(static_cast<int32_t>(inline_int_null_value<int32_t>())));
-      }
-      geo_size_lv = cgen_state->emitExternalCall(
-          size_fn_name, get_int_type(32, cgen_state->context_), array_sz_args);
     } else {
       // Computed-geometry operands carry an i64 byte size; array_size on
       // the column path returns i32. Normalize to i32 so the downstream
@@ -122,16 +138,21 @@ class PointN : public Codegen {
         builder.CreateMul(raw_index_lv, cgen_state->llInt(static_cast<int32_t>(2)));
     llvm::Value* is_null_lv =
         codegenIndexOutOfBoundCheck(cgen_state, raw_index_lv, geo_size_lv);
-    if (arg_lvs.size() == 2) {
-      // col byte stream from column on disk
+    if (geo_ti.usesFlatBuffer() || arg_lvs.size() == 2) {
+      // col byte stream from column on disk, or flatbuffer operand blob
+      const char* buff_fn = geo_ti.usesFlatBuffer() ? "flatbuffer_geo_buff" : "array_buff";
+      std::vector<llvm::Value*> buff_args{arg_lvs.front(), pos_lvs.front()};
+      if (geo_ti.usesFlatBuffer()) {
+        buff_args.push_back(cgen_state->llInt(int64_t(0)));
+      }
       array_operand_lvs.push_back(
-          cgen_state->emitExternalCall("array_buff",
+          cgen_state->emitExternalCall(buff_fn,
                                        llvm::Type::getInt8PtrTy(cgen_state->context_),
-                                       {arg_lvs.front(), pos_lvs.front()}));
+                                       buff_args));
       array_operand_lvs.push_back(geo_size_lv);
-      // convert the index to a byte index
-      raw_index_lv =
-          builder.CreateMul(raw_index_lv, cgen_state->llInt(static_cast<int32_t>(8)));
+      // NOTE: keep the index in coordinate-element units (doubles / int32s)
+      // — codegen() GEPs the typed element pointer, so a byte index here
+      // would overshoot the point address by sizeof(elem).
       const auto input_is_null_lv = builder.CreateICmp(
           llvm::ICmpInst::ICMP_EQ,
           geo_size_lv,

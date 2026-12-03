@@ -542,7 +542,10 @@ std::vector<llvm::Value*> CodeGenerator::codegenGeoArgs(
       continue;
     }
     if (arg_ti.is_geometry()) {
-      if (arg_ti.usesFlatBuffer()) {
+      if (arg_ti.usesFlatBuffer() && dynamic_cast<const Analyzer::ColumnVar*>(arg)) {
+        // (Restricted to real column operands: geo expressions derived from a
+        // flatbuffer-backed column may carry the flag on their type info but
+        // are not blob-backed.)
         // Flatbuffer-encoded geo operand: emit (ptr, size) pairs per component
         // slot, matching the shape produced for physical array columns below
         CHECK_EQ(arg_lvs.size(), size_t(1));
@@ -568,6 +571,16 @@ std::vector<llvm::Value*> CodeGenerator::codegenGeoArgs(
                cgen_state_->llInt(log2_bytes(i == 0 ? 1 : 4))});
           argument_list.emplace_back(cgen_state_->ir_builder_.CreateZExt(
               len_lv, get_int_type(64, cgen_state_->context_)));
+        }
+        // Bounds callers (e.g. Geos_ predicate kernels requesting with_bounds)
+        // get a null bounds pair: the impls guard on `if (bounds)` and fall
+        // back to a coordinate scan.
+        const auto geo_col_var = dynamic_cast<const Analyzer::GeoColumnVar*>(arg);
+        if (geo_col_var && geo_col_var->withBounds() && arg_ti.has_bounds()) {
+          argument_list.emplace_back(llvm::ConstantPointerNull::get(
+              llvm::Type::getDoublePtrTy(cgen_state_->context_)));
+          argument_list.emplace_back(
+              cgen_state_->llInt(static_cast<int64_t>(0)));
         }
         continue;
       }

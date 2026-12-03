@@ -262,7 +262,8 @@ static int match_arguments(const SQLTypeInfo& arg_type,
                            const bool is_arg_literal,
                            int sig_pos,
                            const std::vector<ExtArgumentType>& sig_types,
-                           int& penalty_score) {
+                           int& penalty_score,
+                           const Analyzer::Expr* arg_expr = nullptr) {
   /*
     Returns non-negative integer `offset` if `arg_type` and
     `sig_types[sig_pos:sig_pos + offset]` match.
@@ -290,6 +291,33 @@ static int match_arguments(const SQLTypeInfo& arg_type,
     return -1;
   }
   auto sig_type = sig_types[sig_pos];
+
+  // A flatbuffer-encoded geo operand (e.g. a geo-typed table function output
+  // column) carries its entire physical-column expansion inside a single
+  // Analyzer argument — there is no separate bounds argument the way physical
+  // geo columns produce one. When the bound signature expects the operand's
+  // bounds column (a PDouble, Int64 pair) right after its component arrays,
+  // let the flatbuffer operand absorb that pair too. Codegen emits a NULL
+  // bounds pointer, which the runtime impls handle by guarding on
+  // `if (bounds)` and falling back to a coordinate scan. The small extra
+  // penalty keeps explicitly-registered `__nobounds` variants preferable
+  // when both are present.
+  // The flag check is restricted to real column operands: the flatbuffer bit
+  // is a storage property of the column — constructed geo expressions derived
+  // from such a column may inherit the flag on their type info but are NOT
+  // blob-backed, and they codegen through the geo-expression path instead.
+  const auto flatbuffer_bounds_pair_offset = [&](int offset) -> int {
+    if (arg_type.usesFlatBuffer() && arg_type.has_bounds() && arg_expr &&
+        dynamic_cast<const Analyzer::ColumnVar*>(arg_expr) &&
+        sig_pos + offset + 1 < max_pos &&
+        sig_types[sig_pos + offset] == ExtArgumentType::PDouble &&
+        sig_types[sig_pos + offset + 1] == ExtArgumentType::Int64) {
+      penalty_score += 1;
+      return 2;
+    }
+    return 0;
+  };
+
   switch (arg_type.get_type()) {
     case kBOOLEAN:
     case kTINYINT:
@@ -309,7 +337,7 @@ static int match_arguments(const SQLTypeInfo& arg_type,
            sig_type == ExtArgumentType::PFloat || sig_type == ExtArgumentType::PDouble) &&
           sig_pos < max_pos && sig_types[sig_pos + 1] == ExtArgumentType::Int64) {
         penalty_score += 1000;
-        return 2;
+        return 2 + flatbuffer_bounds_pair_offset(2);
       } else if ((sig_type == ExtArgumentType::GeoPoint &&
                   arg_type.get_type() == kPOINT) ||
                  (sig_type == ExtArgumentType::GeoMultiPoint &&
@@ -326,10 +354,21 @@ static int match_arguments(const SQLTypeInfo& arg_type,
           sig_types[sig_pos + 2] == ExtArgumentType::PInt8 &&
           sig_types[sig_pos + 3] == ExtArgumentType::Int64) {
         penalty_score += 1000;
-        return 4;
+        return 4 + flatbuffer_bounds_pair_offset(4);
       } else if (sig_type == ExtArgumentType::GeoMultiLineString) {
         penalty_score += 1000;
         return 1;
+      } else if (sig_type == ExtArgumentType::PInt8 &&
+                 sig_pos + 1 < max_pos &&
+                 sig_types[sig_pos + 1] == ExtArgumentType::Int64 &&
+                 (sig_pos + 2 >= max_pos ||
+                  is_ext_arg_type_scalar(sig_types[sig_pos + 2]))) {
+        // Coords-only accessor signature (e.g. ST_XMin: coords pair plus
+        // scalar params). Self-contained geo operands — flatbuffer-encoded
+        // columns and computed geo expressions — have no separately bound
+        // component args, so they consume just the coordinate pair.
+        penalty_score += 1001;
+        return 2;
       }
       break;
     case kARRAY:
@@ -364,10 +403,18 @@ static int match_arguments(const SQLTypeInfo& arg_type,
           sig_types[sig_pos + 2] == ExtArgumentType::PInt32 &&
           sig_types[sig_pos + 3] == ExtArgumentType::Int64) {
         penalty_score += 1000;
-        return 4;
+        return 4 + flatbuffer_bounds_pair_offset(4);
       } else if (sig_type == ExtArgumentType::GeoPolygon) {
         penalty_score += 1000;
         return 1;
+      } else if (sig_type == ExtArgumentType::PInt8 &&
+                 sig_pos + 1 < max_pos &&
+                 sig_types[sig_pos + 1] == ExtArgumentType::Int64 &&
+                 (sig_pos + 2 >= max_pos ||
+                  is_ext_arg_type_scalar(sig_types[sig_pos + 2]))) {
+        // Coords-only accessor signature — see kMULTILINESTRING above.
+        penalty_score += 1001;
+        return 2;
       }
       break;
     case kMULTIPOLYGON:
@@ -378,10 +425,18 @@ static int match_arguments(const SQLTypeInfo& arg_type,
           sig_types[sig_pos + 4] == ExtArgumentType::PInt32 &&
           sig_types[sig_pos + 5] == ExtArgumentType::Int64) {
         penalty_score += 1000;
-        return 6;
+        return 6 + flatbuffer_bounds_pair_offset(6);
       } else if (sig_type == ExtArgumentType::GeoMultiPolygon) {
         penalty_score += 1000;
         return 1;
+      } else if (sig_type == ExtArgumentType::PInt8 &&
+                 sig_pos + 1 < max_pos &&
+                 sig_types[sig_pos + 1] == ExtArgumentType::Int64 &&
+                 (sig_pos + 2 >= max_pos ||
+                  is_ext_arg_type_scalar(sig_types[sig_pos + 2]))) {
+        // Coords-only accessor signature — see kMULTILINESTRING above.
+        penalty_score += 1001;
+        return 2;
       }
       break;
     case kNULLT:  // NULL maps to a pointer and size argument
@@ -685,7 +740,8 @@ std::tuple<T, std::vector<SQLTypeInfo>> bind_function(
                                      args_are_constants[original_input_idx],
                                      pos,
                                      ext_func_args,
-                                     penalty_score);
+                                     penalty_score,
+                                     func_args[i].get());
         if (offset < 0) {
           pos = -1;
           break;
@@ -712,7 +768,8 @@ std::tuple<T, std::vector<SQLTypeInfo>> bind_function(
                                      args_are_constants[original_input_idx],
                                      pos,
                                      ext_func_args,
-                                     penalty_score);
+                                     penalty_score,
+                                     func_args[i].get());
 
         if (offset > 0) {
           type_infos_variants.back().push_back(ti);
