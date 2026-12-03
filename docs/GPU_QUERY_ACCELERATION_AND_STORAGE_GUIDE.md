@@ -361,6 +361,11 @@ Examples in this guide use command-line form, such as
 enable-result-reduction-pipeline = true
 ```
 
+The startup INFO log reports the effective values of `enable-result-reduction-pipeline`,
+`enable-bitmap-hashjoin`, `enable-ranked-bitmap-hashjoin`, `enable-deferred-lazy-fetch`,
+and `enable-gpu-input-cpu-buffer-bypass` on the `Query acceleration:` line. These are
+server settings; an enabled setting does not mean a particular query used that path.
+
 With the opt-in boolean feature flags at their defaults:
 
 - Experimental Calcite rewrites are off.
@@ -1022,10 +1027,6 @@ The reducer partitions work across devices and streams. One-GPU runs and small f
 use another reducer, so a comparison of this path needs eligible multi-GPU input. The
 reference performance profile left it false; a separate comparison can establish whether
 it offers a repeatable benefit for your workload.
-
-`--enable-gpu-result-reduction-pipeline` is a deprecated alias for
-`--enable-result-reduction-pipeline`. Prefer the current name and configure just one
-spelling to keep the effective setting clear.
 
 ## Fragment-size tuning with GPU-retained intermediates
 
@@ -1771,7 +1772,6 @@ listed in the relevant row below.
 | Option | Default | Effect and disable behavior |
 |---|---:|---|
 | `--enable-result-reduction-pipeline` | `false` | Parent switch for eligible retained device ResultSets, asynchronous reduction, and associated GPU/CPU materialization paths. Does not turn on the other options; partitioned reduction and temporary peer reads need additional switches. |
-| `--enable-gpu-result-reduction-pipeline` | `false` | Deprecated alias of the preceding option. Prefer the current name and configure just one spelling. |
 | `--enable-filtered-count-cache` | `false` | Reuse exact preflight counts for direct projections of a single native disk table filtered by integer column-to-literal comparisons. Other filters and sources count fresh when a preflight is needed. Independent of both the result pipeline and `--use-estimator-result-cache`. |
 | `--enable-gpu-oom-retry-policy` | `false` | By default a GPU query that runs out of memory requires CPU retry permission before attempting recovery. Enable to let an eligible multi-fragment query retry on GPU one fragment at a time and return that result. This option does not authorize CPU fallback. |
 | `--enable-partitioned-baseline-gpu-reduction` | `false` | Additional reducer within the enabled result pipeline. Requires compatible rowwise baseline-hash inputs from multiple GPUs and the approximately 256 MiB entry-storage threshold; see the exact eligibility discussion above. False retains other reducers. |
@@ -1863,7 +1863,7 @@ from the target host's capacity and workload needs.
 | `--hashtable-cache-total-bytes` | `4294967296` (4 GiB) | Budget applied to each hash-table cache type, with per-device accounting, when hash-table caching is enabled. Not one combined server-memory cap. Use a positive budget; zero is not a documented cache-disable procedure. |
 | `--max-cacheable-hashtable-size-bytes` | `2147483648` (2 GiB) | Largest individual hash table eligible for caching, also subject to the cache budget. Does not increase the maximum hash table that execution can build. |
 | `--executor-max-available-resource-use-ratio` | `0.8` | Maximum fraction of currently available resources the enabled executor resource manager can grant a query; must be greater than 0 and at most 1. Allocation and layout limits still apply. |
-| `--watchdog-max-projected-rows-per-device` | `128000000` | Projected-row capacity guard when the watchdog is enabled; query hints can override the threshold. Raising it permits larger projections, which also need sufficient memory. |
+| `--watchdog-max-projected-rows-per-device` | `128000000` | Projected-row capacity guard when the watchdog is enabled; query hints can override the threshold. Raising it permits larger projections and requires sufficient memory. Earlier builds ignored an explicit startup value; a low configured limit can now reject a projection that previously ran. Omitting the option leaves the default unchanged. |
 | `--num-reader-threads` | `0` | General FileMgr reader count. Zero, or a value above hardware concurrency, selects hardware concurrency. Separate from bypass-reader fanout and GPU prefetch workers. |
 
 ## Stored-data and rollback matrix

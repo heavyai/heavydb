@@ -220,7 +220,7 @@ list(APPEND SANITY_TEST_PROGRAMS ColumnarResultsTest)
 ##########
 
 add_executable(CommandLineTest CommandLineTest.cpp)
-target_link_libraries(CommandLineTest gtest Logger Shared ${Boost_LIBRARIES})
+target_link_libraries(CommandLineTest ${THRIFT_HANDLER_TEST_LIBRARIES})
 add_test(CommandLineTest CommandLineTest ${TEST_ARGS})
 list(APPEND SANITY_TEST_PROGRAMS CommandLineTest)
 
