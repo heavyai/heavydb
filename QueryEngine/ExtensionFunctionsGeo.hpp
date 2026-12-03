@@ -653,17 +653,31 @@ DEVICE ALWAYS_INLINE bool point_in_polygon_winding_number(const int8_t* poly,
     const T epsilon = get_epsilon();
     DEBUG_STMT(printf("using epsilon value %e\n", (double)epsilon));
 
-    if constexpr (include_point_on_edge) {
-      const T xp = (px - e1x) * (e0y - e1y) - (py - e1y) * (e0x - e1x);
-      const T pt_vec_magnitude = (px - e0x) * (px - e0x) + (py - e0y) * (py - e0y);
-      const T edge_vec_magnitude = (e1x - e0x) * (e1x - e0x) + (e1y - e0y) * (e1y - e0y);
-      if (tol_zero_template(xp, epsilon) && (pt_vec_magnitude <= edge_vec_magnitude)) {
-        DEBUG_STMT(printf("point is on edge: %e && %e <= %e\n",
-                          (double)xp,
-                          (double)pt_vec_magnitude,
-                          (double)edge_vec_magnitude));
+    // On-segment test runs in both edge modes: for kExcludePointOnEdge an
+    // on-boundary point must report "not inside" just as clearly. Restricting
+    // the check to the crossing branches misses edges horizontal at py, where
+    // no branch ever engages and the point falls through to the winding count.
+    // The test is exact (cross == 0): on a horizontal edge on-boundary means
+    // py == e0y, which makes cross identically zero. Near-boundary snapping is
+    // left to the crossing branches' epsilon, which is the established
+    // tolerance doctrine — applying the relative epsilon here would also snap
+    // strictly-interior points within ~3% of the edge length to the boundary.
+    const T ex = e1x - e0x;
+    const T ey = e1y - e0y;
+    const T edge_vec_magnitude = ex * ex + ey * ey;
+    const T cross = ex * (py - e0y) - ey * (px - e0x);
+    const T dot = (px - e0x) * ex + (py - e0y) * ey;
+    if (edge_vec_magnitude <= T(0)) {
+      // Zero-length edge (repeated vertex): on the edge iff coincident.
+      if (px == e0x && py == e0y) {
         return include_point_on_edge;
       }
+    } else if (cross == T(0) && dot >= T(0) && dot <= edge_vec_magnitude) {
+      DEBUG_STMT(printf("point is on edge: %e, dot %e in [0, %e]\n",
+                        (double)cross,
+                        (double)dot,
+                        (double)edge_vec_magnitude));
+      return include_point_on_edge;
     }
 
     if (e0y <= py) {
@@ -707,6 +721,49 @@ DEVICE ALWAYS_INLINE bool point_in_polygon_winding_number(const int8_t* poly,
   DEBUG_STMT(printf("wn: %d\n", wn));
   // wn == 0 --> P is outside the polygon
   return !(wn == 0);
+}
+
+// Hole-aware point-in-polygon test. kIncludePointOnEdge answers "in interior
+// or on boundary" (the polygon's closure); kExcludePointOnEdge answers
+// "strictly inside the interior". A point strictly inside a hole is outside;
+// a point on a hole edge is on the polygon's boundary and resolves to the
+// edge behavior.
+template <typename T, EdgeBehavior TEdgeBehavior>
+DEVICE ALWAYS_INLINE bool point_in_polygon_impl(const int8_t* poly_coords,
+                                                const int64_t poly_coords_size,
+                                                const int32_t* poly_ring_sizes,
+                                                const int64_t poly_num_rings,
+                                                const T px,
+                                                const T py,
+                                                const int32_t ic1,
+                                                const int32_t isr1,
+                                                const int32_t osr) {
+  const auto poly_num_coords = poly_coords_size / compression_unit_size(ic1);
+  auto exterior_ring_num_coords =
+      poly_num_rings > 0 ? poly_ring_sizes[0] * 2 : poly_num_coords;
+
+  auto poly = poly_coords;
+  if (!point_in_polygon_winding_number<T, TEdgeBehavior>(
+          poly, exterior_ring_num_coords, px, py, ic1, isr1, osr)) {
+    return false;
+  }
+  // Inside the exterior ring — check that no hole's interior has the point.
+  poly += exterior_ring_num_coords * compression_unit_size(ic1);
+  for (auto r = 1; r < poly_num_rings; r++) {
+    const int64_t interior_ring_num_coords = poly_ring_sizes[r] * 2;
+    if (point_in_polygon_winding_number<T, EdgeBehavior::kIncludePointOnEdge>(
+            poly, interior_ring_num_coords, px, py, ic1, isr1, osr)) {
+      if (point_in_polygon_winding_number<T, EdgeBehavior::kExcludePointOnEdge>(
+              poly, interior_ring_num_coords, px, py, ic1, isr1, osr)) {
+        // Strictly inside a hole: outside the polygon.
+        return false;
+      }
+      // On a hole edge: on the polygon's boundary — resolve per edge behavior.
+      return TEdgeBehavior == EdgeBehavior::kIncludePointOnEdge;
+    }
+    poly += interior_ring_num_coords * compression_unit_size(ic1);
+  }
+  return true;
 }
 
 // Checks if a simple polygon (no holes) contains a point.
@@ -833,33 +890,150 @@ DEVICE ALWAYS_INLINE bool polygon_contains_point(const int8_t* poly,
   return result;
 }
 
-// Returns true if simple polygon (no holes) contains a linestring
-DEVICE
-bool polygon_contains_linestring(int8_t* poly,
-                                 int32_t poly_num_coords,
-                                 int8_t* l,
-                                 int64_t lnum_coords,
-                                 int32_t ic1,
-                                 int32_t isr1,
-                                 int32_t ic2,
-                                 int32_t isr2,
-                                 int32_t osr) {
-  // Check that the first point is in the polygon
-  Point2D l1 = get_point(l, 0, ic2, isr2, osr);
-  if (!polygon_contains_point(poly, poly_num_coords, l1.x, l1.y, ic1, isr1, osr)) {
-    return false;
-  }
+// True iff segment l1->l2 crosses segment e1->e2 transversally (a "proper"
+// crossing). Endpoint touches and collinear overlaps do not count: a curve
+// hugging the polygon boundary does not escape it.
+DEVICE ALWAYS_INLINE bool line_properly_crosses_line(const double l1x,
+                                                     const double l1y,
+                                                     const double l2x,
+                                                     const double l2y,
+                                                     const double e1x,
+                                                     const double e1y,
+                                                     const double e2x,
+                                                     const double e2y) {
+  const auto o1 = orientation(l1x, l1y, l2x, l2y, e1x, e1y);
+  const auto o2 = orientation(l1x, l1y, l2x, l2y, e2x, e2y);
+  const auto o3 = orientation(e1x, e1y, e2x, e2y, l1x, l1y);
+  const auto o4 = orientation(e1x, e1y, e2x, e2y, l2x, l2y);
+  return o1 != 0 && o2 != 0 && o3 != 0 && o4 != 0 && o1 != o2 && o3 != o4;
+}
 
-  // Go through line segments and check if there are no intersections with poly edges,
-  // i.e. linestring doesn't escape
-  for (int32_t i = 2; i < lnum_coords; i += 2) {
+// True iff segment l1->l2 properly crosses any edge of any polygon ring.
+DEVICE ALWAYS_INLINE bool polygon_rings_properly_crossed_by_line(
+    const int8_t* poly_coords,
+    const int64_t poly_num_coords,
+    const int32_t* poly_ring_sizes,
+    const int64_t poly_num_rings,
+    const double l1x,
+    const double l1y,
+    const double l2x,
+    const double l2y,
+    const int32_t ic1,
+    const int32_t isr1,
+    const int32_t osr) {
+  auto ring = poly_coords;
+  const int64_t num_rings = poly_num_rings > 0 ? poly_num_rings : 1;
+  for (auto r = 0; r < num_rings; r++) {
+    const int64_t ring_num_coords =
+        poly_num_rings > 0 ? poly_ring_sizes[r] * 2 : poly_num_coords;
+    Point2D e1 = get_point(ring, ring_num_coords - 2, ic1, isr1, osr);
+    for (int64_t i = 0; i < ring_num_coords; i += 2) {
+      Point2D e2 = get_point(ring, i, ic1, isr1, osr);
+      if (line_properly_crosses_line(
+              l1x, l1y, l2x, l2y, e1.x, e1.y, e2.x, e2.y)) {
+        return true;
+      }
+      e1 = e2;
+    }
+    ring += ring_num_coords * compression_unit_size(ic1);
+  }
+  return false;
+}
+
+// The curve lies in the polygon's closure: every vertex is inside or on the
+// boundary (holes-aware), and no segment properly crosses a ring edge.
+// interior_hit reports whether the curve also reaches the strict interior —
+// OGC Contains requires it for curves, which can lie entirely on the boundary
+// (a polygon's own ring as the curve needs no such check: its interior is
+// then automatically enclosed).
+DEVICE
+bool polygon_covers_linestring(const int8_t* poly_coords,
+                               const int64_t poly_coords_size,
+                               const int32_t* poly_ring_sizes,
+                               const int64_t poly_num_rings,
+                               int8_t* l,
+                               const int64_t lnum_coords,
+                               const int32_t ic1,
+                               const int32_t isr1,
+                               const int32_t ic2,
+                               const int32_t isr2,
+                               const int32_t osr,
+                               bool* interior_hit) {
+  const auto poly_num_coords = poly_coords_size / compression_unit_size(ic1);
+  bool hit = false;
+  Point2D l1 = get_point(l, 0, ic2, isr2, osr);
+  for (int64_t i = 0; i < lnum_coords; i += 2) {
     Point2D l2 = get_point(l, i, ic2, isr2, osr);
-    if (ring_intersects_line(
-            poly, poly_num_coords, l1.x, l1.y, l2.x, l2.y, ic1, isr1, osr)) {
+    if (!point_in_polygon_impl<double, EdgeBehavior::kIncludePointOnEdge>(
+            poly_coords,
+            poly_coords_size,
+            poly_ring_sizes,
+            poly_num_rings,
+            l2.x,
+            l2.y,
+            ic1,
+            isr1,
+            osr)) {
       return false;
+    }
+    if (!hit && point_in_polygon_impl<double, EdgeBehavior::kExcludePointOnEdge>(
+                    poly_coords,
+                    poly_coords_size,
+                    poly_ring_sizes,
+                    poly_num_rings,
+                    l2.x,
+                    l2.y,
+                    ic1,
+                    isr1,
+                    osr)) {
+      hit = true;
+    }
+    if (i > 0) {
+      if (polygon_rings_properly_crossed_by_line(poly_coords,
+                                                 poly_num_coords,
+                                                 poly_ring_sizes,
+                                                 poly_num_rings,
+                                                 l1.x,
+                                                 l1.y,
+                                                 l2.x,
+                                                 l2.y,
+                                                 ic1,
+                                                 isr1,
+                                                 osr)) {
+        return false;
+      }
+      // Midpoint must be in closure too — guards escapes through a ring
+      // vertex, which transversal-crossing tests cannot see.
+      const double mx = (l1.x + l2.x) / 2.0;
+      const double my = (l1.y + l2.y) / 2.0;
+      if (!point_in_polygon_impl<double, EdgeBehavior::kIncludePointOnEdge>(
+              poly_coords,
+              poly_coords_size,
+              poly_ring_sizes,
+              poly_num_rings,
+              mx,
+              my,
+              ic1,
+              isr1,
+              osr)) {
+        return false;
+      }
+      if (!hit && point_in_polygon_impl<double, EdgeBehavior::kExcludePointOnEdge>(
+                      poly_coords,
+                      poly_coords_size,
+                      poly_ring_sizes,
+                      poly_num_rings,
+                      mx,
+                      my,
+                      ic1,
+                      isr1,
+                      osr)) {
+        hit = true;
+      }
     }
     l1 = l2;
   }
+  *interior_hit = hit;
   return true;
 }
 
@@ -1258,10 +1432,17 @@ double ST_Perimeter_Polygon(int8_t* poly,
     return 0.0;
   }
 
-  auto exterior_ring_num_coords = poly_ring_sizes[0] * 2;
-  auto exterior_ring_coords_size = exterior_ring_num_coords * compression_unit_size(ic);
-
-  return length_linestring(poly, exterior_ring_coords_size, ic, isr, osr, false, true);
+  // Perimeter counts every ring, outer and inner (PostGIS convention).
+  double perimeter = 0.0;
+  auto ring_coords = poly;
+  auto ring_sizes = reinterpret_cast<int32_t*>(poly_ring_sizes);
+  for (auto r = 0; r < poly_num_rings; r++) {
+    auto ring_coords_size = ring_sizes[r] * 2 * compression_unit_size(ic);
+    perimeter +=
+        length_linestring(ring_coords, ring_coords_size, ic, isr, osr, false, true);
+    ring_coords += ring_coords_size;
+  }
+  return perimeter;
 }
 
 EXTENSION_NOINLINE
@@ -1277,10 +1458,15 @@ double ST_Perimeter_Polygon_Geodesic(int8_t* poly,
   }
 
   auto poly_ring_sizes = reinterpret_cast<int32_t*>(poly_ring_sizes_in);
-  auto exterior_ring_num_coords = poly_ring_sizes[0] * 2;
-  auto exterior_ring_coords_size = exterior_ring_num_coords * compression_unit_size(ic);
 
-  return length_linestring(poly, exterior_ring_coords_size, ic, isr, osr, true, true);
+  double perimeter = 0.0;
+  auto ring_coords = poly;
+  for (auto r = 0; r < poly_num_rings; r++) {
+    auto ring_coords_size = poly_ring_sizes[r] * 2 * compression_unit_size(ic);
+    perimeter += length_linestring(ring_coords, ring_coords_size, ic, isr, osr, true, true);
+    ring_coords += ring_coords_size;
+  }
+  return perimeter;
 }
 
 DEVICE ALWAYS_INLINE double perimeter_multipolygon(int8_t* mpoly_coords,
@@ -1317,11 +1503,14 @@ DEVICE ALWAYS_INLINE double perimeter_multipolygon(int8_t* mpoly_coords,
     auto poly_coords_size = poly_num_coords * compression_unit_size(ic);
     next_poly_coords += poly_coords_size;
 
-    auto exterior_ring_num_coords = poly_ring_sizes[0] * 2;
-    auto exterior_ring_coords_size = exterior_ring_num_coords * compression_unit_size(ic);
-
-    perimeter += length_linestring(
-        poly_coords, exterior_ring_coords_size, ic, isr, osr, geodesic, true);
+    // Count every ring of the polygon, outer and inner.
+    auto ring_coords = poly_coords;
+    for (int32_t r = 0; r < poly_num_rings; r++) {
+      auto ring_coords_size = poly_ring_sizes[r] * 2 * compression_unit_size(ic);
+      perimeter +=
+          length_linestring(ring_coords, ring_coords_size, ic, isr, osr, geodesic, true);
+      ring_coords += ring_coords_size;
+    }
   }
 
   return perimeter;
@@ -4103,27 +4292,15 @@ DEVICE ALWAYS_INLINE bool Contains_Polygon_Point_Impl(const int8_t* poly_coords,
   const T py = get_y_coord();
   DEBUG_STMT(printf("pt: %f, %f\n", (double)px, (double)py));
 
-  const auto poly_num_coords = poly_coords_size / compression_unit_size(ic1);
-  auto exterior_ring_num_coords =
-      poly_num_rings > 0 ? poly_ring_sizes[0] * 2 : poly_num_coords;
-
-  auto poly = poly_coords;
-  if (point_in_polygon_winding_number<T, TEdgeBehavior>(
-          poly, exterior_ring_num_coords, px, py, ic1, isr1, osr)) {
-    // Inside exterior ring
-    poly += exterior_ring_num_coords * compression_unit_size(ic1);
-    // Check that none of the polygon's holes contain that point
-    for (int64_t r = 1; r < poly_num_rings; r++) {
-      const int64_t interior_ring_num_coords = poly_ring_sizes[r] * 2;
-      if (point_in_polygon_winding_number<T, TEdgeBehavior>(
-              poly, interior_ring_num_coords, px, py, ic1, isr1, osr)) {
-        return false;
-      }
-      poly += interior_ring_num_coords * compression_unit_size(ic1);
-    }
-    return true;
-  }
-  return false;
+  return point_in_polygon_impl<T, TEdgeBehavior>(poly_coords,
+                                                 poly_coords_size,
+                                                 poly_ring_sizes,
+                                                 poly_num_rings,
+                                                 px,
+                                                 py,
+                                                 ic1,
+                                                 isr1,
+                                                 osr);
 }
 
 EXTENSION_NOINLINE bool ST_Contains_Polygon_Point(const int8_t* poly_coords,
@@ -4200,10 +4377,6 @@ bool ST_Contains_Polygon_LineString(int8_t* poly_coords,
                                     int32_t ic2,
                                     int32_t isr2,
                                     int32_t osr) {
-  if (poly_num_rings > 1) {
-    return false;  // TODO: support polygons with interior rings
-  }
-
   // Bail out if poly bounding box doesn't contain linestring bounding box
   if (poly_bounds && lbounds) {
     if (!box_contains_box(poly_bounds, poly_bounds_size, lbounds, lbounds_size)) {
@@ -4211,11 +4384,21 @@ bool ST_Contains_Polygon_LineString(int8_t* poly_coords,
     }
   }
 
-  const auto poly_num_coords = poly_coords_size / compression_unit_size(ic1);
   const auto lnum_coords = lsize / compression_unit_size(ic2);
-
-  return polygon_contains_linestring(
-      poly_coords, poly_num_coords, l, lnum_coords, ic1, isr1, ic2, isr2, osr);
+  bool interior_hit = false;
+  return polygon_covers_linestring(poly_coords,
+                                   poly_coords_size,
+                                   poly_ring_sizes,
+                                   poly_num_rings,
+                                   l,
+                                   lnum_coords,
+                                   ic1,
+                                   isr1,
+                                   ic2,
+                                   isr2,
+                                   osr,
+                                   &interior_hit) &&
+         interior_hit;
 }
 
 EXTENSION_NOINLINE
@@ -4236,12 +4419,6 @@ bool ST_Contains_Polygon_Polygon(int8_t* poly1_coords,
                                  int32_t ic2,
                                  int32_t isr2,
                                  int32_t osr) {
-  // TODO: needs to be extended, cover more cases
-  // Right now only checking if simple poly1 (no holes) contains poly2's exterior shape
-  if (poly1_num_rings > 1) {
-    return false;  // TODO: support polygons with interior rings
-  }
-
   if (poly1_bounds && poly2_bounds) {
     if (!box_contains_box(
             poly1_bounds, poly1_bounds_size, poly2_bounds, poly2_bounds_size)) {
@@ -4249,26 +4426,67 @@ bool ST_Contains_Polygon_Polygon(int8_t* poly1_coords,
     }
   }
 
-  int64_t poly2_exterior_ring_coords_size = poly2_coords_size;
-  if (poly2_num_rings > 0) {
-    poly2_exterior_ring_coords_size =
-        2 * poly2_ring_sizes[0] * compression_unit_size(ic2);
+  // poly2's exterior ring must lie in poly1's closure. For a valid polygon
+  // operand this implies interior containment — no strict-interior hit is
+  // required (an identical or boundary-sharing polygon is contained).
+  const int64_t poly2_exterior_ring_num_coords =
+      poly2_num_rings > 0 ? 2 * poly2_ring_sizes[0]
+                          : poly2_coords_size / compression_unit_size(ic2);
+  bool interior_hit = false;
+  if (!polygon_covers_linestring(poly1_coords,
+                                 poly1_coords_size,
+                                 poly1_ring_sizes,
+                                 poly1_num_rings,
+                                 poly2_coords,
+                                 poly2_exterior_ring_num_coords,
+                                 ic1,
+                                 isr1,
+                                 ic2,
+                                 isr2,
+                                 osr,
+                                 &interior_hit)) {
+    return false;
   }
-  return ST_Contains_Polygon_LineString(poly1_coords,
-                                        poly1_coords_size,
-                                        poly1_ring_sizes,
-                                        poly1_num_rings,
-                                        poly1_bounds,
-                                        poly1_bounds_size,
-                                        poly2_coords,
-                                        poly2_exterior_ring_coords_size,
-                                        poly2_bounds,
-                                        poly2_bounds_size,
-                                        ic1,
-                                        isr1,
-                                        ic2,
-                                        isr2,
-                                        osr);
+
+  // interior(poly2) must not cover any hole of poly1: a hole-ring vertex or
+  // edge midpoint strictly inside interior(poly2) puts exterior(poly1)
+  // points inside interior(poly2).
+  if (poly1_num_rings > 1) {
+    auto hole_ring =
+        poly1_coords + poly1_ring_sizes[0] * 2 * compression_unit_size(ic1);
+    for (int64_t r = 1; r < poly1_num_rings; r++) {
+      const int64_t hole_num_coords = poly1_ring_sizes[r] * 2;
+      Point2D h1 = get_point(hole_ring, hole_num_coords - 2, ic1, isr1, osr);
+      for (int64_t i = 0; i < hole_num_coords; i += 2) {
+        Point2D h2 = get_point(hole_ring, i, ic1, isr1, osr);
+        if (point_in_polygon_impl<double, EdgeBehavior::kExcludePointOnEdge>(
+                poly2_coords,
+                poly2_coords_size,
+                poly2_ring_sizes,
+                poly2_num_rings,
+                h2.x,
+                h2.y,
+                ic2,
+                isr2,
+                osr) ||
+            point_in_polygon_impl<double, EdgeBehavior::kExcludePointOnEdge>(
+                poly2_coords,
+                poly2_coords_size,
+                poly2_ring_sizes,
+                poly2_num_rings,
+                (h1.x + h2.x) / 2.0,
+                (h1.y + h2.y) / 2.0,
+                ic2,
+                isr2,
+                osr)) {
+          return false;
+        }
+        h1 = h2;
+      }
+      hole_ring += hole_num_coords * compression_unit_size(ic1);
+    }
+  }
+  return true;
 }
 
 //
