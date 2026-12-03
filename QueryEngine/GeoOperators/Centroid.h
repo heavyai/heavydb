@@ -39,7 +39,8 @@ class Centroid : public Codegen {
 
     std::vector<llvm::Value*> operand_lvs;
     // iterate over column inputs
-    if (dynamic_cast<const Analyzer::ColumnVar*>(operand)) {
+    if (dynamic_cast<const Analyzer::ColumnVar*>(operand) &&
+        !is_intermediate_geo_column(operand)) {
       for (size_t i = 0; i < arg_lvs.size(); i++) {
         auto lv = arg_lvs[i];
         auto array_buff_lv =

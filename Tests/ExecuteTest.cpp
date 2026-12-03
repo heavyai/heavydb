@@ -1353,6 +1353,7 @@ TEST(Insert, GeoInsertPromote) {
   GeoInsertTest(true);
 }
 
+
 TEST(KeyForString, KeyForString) {
   for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
     SKIP_NO_GPU();
@@ -1829,12 +1830,125 @@ class Select : public TestHelpers::TbbPrivateServerKiller {
       FAIL() << "An exception should have been thrown for this query: " << query_str;
     } catch (const std::runtime_error& e) {
       const std::string error_message{e.what()};
+
+
       EXPECT_TRUE(error_message.find(expected_error) != std::string::npos)
           << "Could not find expected error: " << expected_error
           << " in error message: " << error_message;
     }
   }
 };
+
+TEST_F(Select, GeoIntermediateResults) {
+  // Geo columns that flow through an intermediate (temporary table) result
+  // are materialized as a single FlatBuffer column. Geo functions and
+  // predicates must produce identical answers over intermediate and physical
+  // columns ("one quantity, one engine").
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    run_ddl_statement("DROP TABLE IF EXISTS geo_insert");
+    EXPECT_NO_THROW(run_ddl_statement(create_stmt));
+    EXPECT_NO_THROW(
+        run_multiple_agg(boost::algorithm::trim_copy(insert_stmt), dt));
+
+    // A LIMIT'd subquery materializes as a temporary table; the outer query
+    // reads the geo column through the FlatBuffer intermediate path.
+    const std::string subq_fmt =
+        "SELECT %s(g) FROM (SELECT %s AS g FROM geo_insert LIMIT 10) t";
+    const std::string direct_fmt = "SELECT %s(%s) FROM geo_insert";
+    auto compare = [&](const std::string& fn, const std::string& col) {
+      char q[512];
+      snprintf(q, sizeof(q), subq_fmt.c_str(), fn.c_str(), col.c_str());
+      const auto temp_rows = run_multiple_agg(q, dt);
+      snprintf(q, sizeof(q), direct_fmt.c_str(), fn.c_str(), col.c_str());
+      const auto direct_rows = run_multiple_agg(q, dt);
+      const auto temp_row = temp_rows->getNextRow(false, false);
+      const auto direct_row = direct_rows->getNextRow(false, false);
+      ASSERT_EQ(temp_row.size(), direct_row.size());
+      ASSERT_EQ(temp_row.size(), size_t(1));
+      const auto temp_val = boost::get<ScalarTargetValue>(&temp_row[0]);
+      const auto direct_val = boost::get<ScalarTargetValue>(&direct_row[0]);
+      EXPECT_EQ(*temp_val, *direct_val) << fn << "(" << col << ")";
+    };
+
+    // one value-returning function per geo encoding shape
+    compare("ST_Area", "py1");        // POLYGON: coords + ring_sizes
+    compare("ST_Area", "py2");        // MULTIPOLYGON: + poly_rings
+    compare("ST_Length", "ls1");      // LINESTRING: coords only
+    compare("ST_Length", "ls2");      // MULTILINESTRING: + linestring_sizes
+    compare("ST_X", "pt1");           // POINT (GeoPoint format, size-checked op)
+    compare("ST_Y", "pt1");           // POINT (GeoPoint format, size-checked op)
+    // MULTIPOINT (coords-only nested flatbuffer): 2-arg distance vs literal
+    {
+      const auto temp_v = v<double>(run_simple_agg(
+          "SELECT ST_Distance(g, ST_GeomFromText('POINT(0 0)')) FROM "
+          "(SELECT pt2 AS g FROM geo_insert LIMIT 10) t",
+          dt));
+      const auto direct_v = v<double>(run_simple_agg(
+          "SELECT ST_Distance(pt2, ST_GeomFromText('POINT(0 0)')) FROM "
+          "geo_insert",
+          dt));
+      EXPECT_DOUBLE_EQ(temp_v, direct_v);
+    }
+    // Part-rewrite ops that need catalog column lookups are rejected cleanly
+    // on intermediate results.
+    EXPECT_ANY_THROW(
+        run_simple_agg(
+            "SELECT ST_NPoints(g) FROM (SELECT pt1 AS g FROM geo_insert LIMIT 10) t",
+            dt));
+    // POINT (GeoPoint flatbuffer format): 2-arg distance vs literal
+    {
+      const auto temp_v = v<double>(run_simple_agg(
+          "SELECT ST_Distance(g, ST_GeomFromText('POINT(3 4)')) FROM "
+          "(SELECT pt1 AS g FROM geo_insert LIMIT 10) t",
+          dt));
+      const auto direct_v = v<double>(run_simple_agg(
+          "SELECT ST_Distance(pt1, ST_GeomFromText('POINT(3 4)')) FROM "
+          "geo_insert",
+          dt));
+      EXPECT_DOUBLE_EQ(temp_v, direct_v);
+    }
+    // Computed geometry through an intermediate: the inner projection
+    // materializes a constructor result, which must still resolve through
+    // the FlatBuffer column.
+    {
+      const auto temp_v = v<double>(run_simple_agg(
+          "SELECT ST_Area(g) FROM (SELECT ST_GeomFromText('POLYGON((0 0,1 "
+          "0,1 1,0 1,0 0))') AS g FROM geo_insert LIMIT 10) t",
+          dt));
+      const auto direct_v = v<double>(run_simple_agg(
+          "SELECT ST_Area(ST_GeomFromText('POLYGON((0 0,1 0,1 1,0 1,0 0))')) "
+          "FROM geo_insert",
+          dt));
+      EXPECT_DOUBLE_EQ(temp_v, direct_v);
+    }
+
+    // Predicate over two intermediate geo columns: bounds do not exist in
+    // the FlatBuffer layout, so codegen emits a null bounds pair and the
+    // implementation skips its bbox short-circuit.
+    {
+      const auto temp_v = v<int64_t>(run_simple_agg(
+          "SELECT COUNT(*) FROM (SELECT py1 AS g, pt1 AS p FROM geo_insert "
+          "LIMIT 10) t WHERE ST_Contains(g, p)",
+          dt));
+      const auto direct_v = v<int64_t>(run_simple_agg(
+          "SELECT COUNT(*) FROM geo_insert WHERE ST_Contains(py1, pt1)",
+          dt));
+      EXPECT_EQ(temp_v, direct_v);
+    }
+    {
+      const auto temp_v = v<int64_t>(run_simple_agg(
+          "SELECT COUNT(*) FROM (SELECT ls1 AS g, pt1 AS p FROM geo_insert "
+          "LIMIT 10) t WHERE ST_Intersects(g, p)",
+          dt));
+      const auto direct_v = v<int64_t>(run_simple_agg(
+          "SELECT COUNT(*) FROM geo_insert WHERE ST_Intersects(ls1, pt1)",
+          dt));
+      EXPECT_EQ(temp_v, direct_v);
+    }
+    run_ddl_statement("DROP TABLE geo_insert");
+  }
+}
 
 TEST_F(Select, NullWithAndOr) {
   for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {

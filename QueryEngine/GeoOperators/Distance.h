@@ -45,7 +45,8 @@ class Distance : public Codegen {
 
       // iterate over column inputs
       bool is_coords_lv{true};
-      if (dynamic_cast<const Analyzer::ColumnVar*>(operand)) {
+      if (dynamic_cast<const Analyzer::ColumnVar*>(operand) &&
+        !is_intermediate_geo_column(operand)) {
         for (size_t j = 0; j < num_physical_coord_lvs; j++) {
           CHECK_LT(arg_lvs_index, arg_lvs.size());
           auto lv = arg_lvs[arg_lvs_index++];

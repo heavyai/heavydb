@@ -59,6 +59,16 @@ class Codegen {
   bool is_nullable_{true};
 };
 
+// Temp-table (intermediate) geo columns are materialized as a single
+// FlatBuffer varlen column; codegen emits already row-resolved (ptr,size)
+// part values for them, so the physical-column array load path does not
+// apply.
+inline bool is_intermediate_geo_column(const Analyzer::Expr* operand) {
+  const auto col_var = dynamic_cast<const Analyzer::ColumnVar*>(operand);
+  return col_var != nullptr && col_var->get_type_info().is_geometry() &&
+         col_var->getColumnKey().table_id < 0;
+}
+
 std::string suffix(SQLTypes type);
 
 }  // namespace spatial_type

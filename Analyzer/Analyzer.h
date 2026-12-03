@@ -3408,8 +3408,43 @@ class GeoColumnVar : public ColumnVar {
                   column_var->get_rte_idx())
       , with_bounds_(with_bounds) {}
 
+  bool withBounds() const { return with_bounds_; }
+
  protected:
   bool with_bounds_;
+};
+
+/**
+ * One FlatBuffer-materialized encoding part of a temp-table geo column
+ * (coords, ring_sizes/linestring_sizes/poly_rings, or bounds). Carries an
+ * array type so it binds to extension-function array arguments the same way
+ * the physical encoding parts do, while codegen resolves it through the
+ * FlatBuffer item layout instead of array_buff/array_size.
+ */
+class GeoFlatBufferArrayVar : public ColumnVar {
+ public:
+  // part_idx: 0 = coords, i > 0 = the i-th sizes array part (matching the
+  // physical encoding-part layout), -1 = bounds
+  static constexpr int32_t kBoundsPartIndex = -1;
+  GeoFlatBufferArrayVar(const SQLTypeInfo& ti,
+                        const Analyzer::ColumnVar* column_var,
+                        const int32_t part_idx,
+                        const int32_t coord_cols)
+      : ColumnVar(ti, column_var->getColumnKey(), column_var->get_rte_idx())
+      , part_idx_(part_idx)
+      , coord_cols_(coord_cols) {}
+
+  int32_t partIndex() const { return part_idx_; }
+  int32_t coordCols() const { return coord_cols_; }
+
+  std::shared_ptr<Analyzer::Expr> deep_copy() const final {
+    return std::make_shared<GeoFlatBufferArrayVar>(
+        type_info, this, part_idx_, coord_cols_);
+  }
+
+ private:
+  int32_t part_idx_;
+  int32_t coord_cols_;
 };
 
 class GeoConstant : public GeoExpr {
