@@ -9750,6 +9750,38 @@ void import_left_join_varlen_proj_test() {
   }
 }
 
+TEST_F(Select, GroupByNoneEncodedString) {
+  // GROUP BY over a none-encoded string key routes through a transient
+  // dictionary. The analyzer's implicit-cast guard must not reject the
+  // translation.
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    run_ddl_statement("DROP TABLE IF EXISTS groupby_none_text;");
+    run_ddl_statement(
+        "CREATE TABLE groupby_none_text (t TEXT ENCODING NONE, x INT);");
+    run_multiple_agg("INSERT INTO groupby_none_text VALUES ('a', 1);", dt);
+    run_multiple_agg("INSERT INTO groupby_none_text VALUES ('b', 2);", dt);
+    run_multiple_agg("INSERT INTO groupby_none_text VALUES ('a', 3);", dt);
+
+    const auto rows = run_multiple_agg(
+        "SELECT t, COUNT(*) AS n FROM groupby_none_text GROUP BY t ORDER BY t;",
+        dt);
+    ASSERT_EQ(rows->rowCount(), size_t(2));
+
+    const auto row0 = rows->getNextRow(true, true);
+    ASSERT_FALSE(row0.empty());
+    ASSERT_EQ("a", boost::get<std::string>(v<NullableString>(row0[0])));
+    ASSERT_EQ(v<int64_t>(row0[1]), int64_t(2));
+
+    const auto row1 = rows->getNextRow(true, true);
+    ASSERT_FALSE(row1.empty());
+    ASSERT_EQ("b", boost::get<std::string>(v<NullableString>(row1[0])));
+    ASSERT_EQ(v<int64_t>(row1[1]), int64_t(1));
+
+    run_ddl_statement("DROP TABLE groupby_none_text;");
+  }
+}
+
 void import_hash_join_test() {
   const std::string drop_old_test{"DROP TABLE IF EXISTS hash_join_test;"};
   run_ddl_statement(drop_old_test);
