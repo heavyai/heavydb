@@ -4519,6 +4519,28 @@ TEST_F(GeoSpatialH3Test, H3_CellToBoundary_POLYGON_column) {
       kTolerance);
 }
 
+TEST_F(GeoSpatialH3Test, H3_CellToPoint_invalid_cell_rejected) {
+  // Invalid cells must fail cleanly (GEOS_OR_H3 error), not crash or emit
+  // garbage. Column input: literal args can be constant-folded.
+  run_ddl_statement(
+      "INSERT INTO h3_tests VALUES (0.0, 0.0, 'POINT(0 0)', -1, 'x', 'x');");
+  EXPECT_THROW(
+      run_simple_agg("SELECT ST_X(H3_CellToPoint(cell)) FROM h3_tests"
+                     " WHERE cell = -1;",
+                     ExecutorDeviceType::CPU),
+      std::exception);
+}
+
+TEST_F(GeoSpatialH3Test, H3_CellToBoundary_POLYGON_invalid_cell_rejected) {
+  run_ddl_statement(
+      "INSERT INTO h3_tests VALUES (0.0, 0.0, 'POINT(0 0)', -1, 'x', 'x');");
+  EXPECT_THROW(
+      run_simple_agg("SELECT ST_XMax(H3_CellToBoundary_POLYGON(cell))"
+                     " FROM h3_tests WHERE cell = -1;",
+                     ExecutorDeviceType::CPU),
+      std::exception);
+}
+
 TEST_F(GeoSpatialH3Test, H3_CellToBoundary_POLYGON_nested) {
   compare_geo_target(
       run_simple_agg("SELECT H3_CellToBoundary_POLYGON(H3_LonLatToCell(lon, lat, 15)) "
