@@ -1871,7 +1871,7 @@ void SysCatalog::dropDatabase(const DBMetadata& db) {
           DBObject(table->tableName, TableDBObjectType), cat.get());
     }
     const auto dashboards = cat->getAllDashboardsMetadata();
-    for (const auto dashboard : dashboards) {
+    for (const auto& dashboard : dashboards) {
       revokeDBObjectPrivilegesFromAll_unsafe(
           DBObject(dashboard->dashboardId, DashboardDBObjectType), cat.get());
     }

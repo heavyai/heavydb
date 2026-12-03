@@ -2229,7 +2229,7 @@ void Catalog::deleteMetadataForDashboards(const std::vector<int32_t> dashboard_i
   }
 }
 
-const DashboardDescriptor* Catalog::getMetadataForDashboard(
+std::shared_ptr<const DashboardDescriptor> Catalog::getMetadataForDashboard(
     const string& userId,
     const string& dashName) const {
   cat_read_lock read_lock(this);
@@ -2238,10 +2238,11 @@ const DashboardDescriptor* Catalog::getMetadataForDashboard(
   if (viewDescIt == dashboardDescriptorMap_.end()) {  // check to make sure view exists
     return nullptr;
   }
-  return viewDescIt->second.get();  // returns pointer to view descriptor
+  return viewDescIt->second;  // shares ownership of the view descriptor
 }
 
-const DashboardDescriptor* Catalog::getMetadataForDashboard(const int32_t id) const {
+std::shared_ptr<const DashboardDescriptor> Catalog::getMetadataForDashboard(
+    const int32_t id) const {
   cat_read_lock read_lock(this);
   std::string userId;
   std::string name;
@@ -2393,11 +2394,12 @@ std::vector<TableDescriptor> Catalog::getAllTableMetadataCopy() const {
   return tables;
 }
 
-list<const DashboardDescriptor*> Catalog::getAllDashboardsMetadata() const {
+list<std::shared_ptr<const DashboardDescriptor>> Catalog::getAllDashboardsMetadata()
+    const {
   cat_read_lock read_lock(this);
-  list<const DashboardDescriptor*> dashboards;
-  for (auto dashboard_entry : dashboardDescriptorMap_) {
-    dashboards.push_back(dashboard_entry.second.get());
+  list<std::shared_ptr<const DashboardDescriptor>> dashboards;
+  for (const auto& dashboard_entry : dashboardDescriptorMap_) {
+    dashboards.push_back(dashboard_entry.second);
   }
   return dashboards;
 }
@@ -7562,9 +7564,12 @@ void Catalog::reassignOwners(const std::set<std::string>& old_owners,
           std::string new_key{std::to_string(new_owner_id) + ":" +
                               dashboard->dashboardName};
           CHECK(dashboardDescriptorMap_.find(new_key) == dashboardDescriptorMap_.end());
-          new_owner_dashboard_map[new_key] = dashboard;
-          dashboard->userId = new_owner_id;
-          dashboard->user = new_owner;
+          // Readers may hold the existing descriptor without the catalog lock, so
+          // publish a new descriptor for the new owner instead of mutating it.
+          auto reassigned = std::make_shared<DashboardDescriptor>(*dashboard);
+          reassigned->userId = new_owner_id;
+          reassigned->user = new_owner;
+          new_owner_dashboard_map[new_key] = std::move(reassigned);
           it = dashboardDescriptorMap_.erase(it);
         } else {
           it++;
@@ -7681,12 +7686,14 @@ void Catalog::restoreOldOwnersInMemory(
                                                db_object.getName());
         CHECK(it != dashboardDescriptorMap_.end());
         CHECK(it->second);
-        it->second->userId = old_owner_id;
         auto user_name_it = old_owners_user_name_by_id.find(old_owner_id);
         CHECK(user_name_it != old_owners_user_name_by_id.end());
-        it->second->user = user_name_it->second;
+        // Publish a new descriptor rather than mutating the one readers may hold.
+        auto restored = std::make_shared<DashboardDescriptor>(*it->second);
+        restored->userId = old_owner_id;
+        restored->user = user_name_it->second;
         dashboardDescriptorMap_[std::to_string(old_owner_id) + ":" +
-                                db_object.getName()] = it->second;
+                                db_object.getName()] = std::move(restored);
         dashboardDescriptorMap_.erase(it);
       } else if (object_type == DBObjectType::ServerDBObjectType) {
         auto it = foreignServerMapById_.find(object_id);
