@@ -29,25 +29,36 @@ class StartEndPoint : public Codegen {
     CHECK_EQ(pos_lvs.size(), size());
     // TODO: add null handling
     if (arg_lvs.size() == size_t(1)) {
-      // col byte stream from column on disk
+      // col byte stream from column on disk, or flatbuffer operand blob
       auto operand = getOperand(0);
       CHECK(operand);
       const auto& geo_ti = operand->get_type_info();
       CHECK(geo_ti.get_type() == kLINESTRING);
 
+      const bool uses_flatbuffer = geo_ti.usesFlatBuffer();
       std::vector<llvm::Value*> array_operand_lvs;
-      array_operand_lvs.push_back(
-          cgen_state->emitExternalCall("array_buff",
-                                       llvm::Type::getInt8PtrTy(cgen_state->context_),
-                                       {arg_lvs.front(), pos_lvs.front()}));
+      std::vector<llvm::Value*> buff_args{arg_lvs.front(), pos_lvs.front()};
+      if (uses_flatbuffer) {
+        buff_args.push_back(cgen_state->llInt(int64_t(0)));
+      }
+      array_operand_lvs.push_back(cgen_state->emitExternalCall(
+          uses_flatbuffer ? "flatbuffer_geo_buff" : "array_buff",
+          llvm::Type::getInt8PtrTy(cgen_state->context_),
+          buff_args));
       const bool is_nullable = !geo_ti.get_notnull();
-      std::string size_fn_name = "array_size";
+      std::string size_fn_name = uses_flatbuffer ? "flatbuffer_geo_size" : "array_size";
       if (is_nullable) {
         size_fn_name += "_nullable";
       }
       uint32_t elem_sz = 1;  // TINYINT coords array
-      std::vector<llvm::Value*> array_sz_args{
-          arg_lvs.front(), pos_lvs.front(), cgen_state->llInt(log2_bytes(elem_sz))};
+      std::vector<llvm::Value*> array_sz_args{arg_lvs.front(), pos_lvs.front()};
+      if (uses_flatbuffer) {
+        // (buf, pos, slot, elem_log_sz[, null_val])
+        array_sz_args.push_back(cgen_state->llInt(int64_t(0)));
+        array_sz_args.push_back(cgen_state->llInt(int32_t(0)));
+      } else {
+        array_sz_args.push_back(cgen_state->llInt(log2_bytes(elem_sz)));
+      }
       if (is_nullable) {
         array_sz_args.push_back(
             cgen_state->llInt(static_cast<int32_t>(inline_int_null_value<int32_t>())));
