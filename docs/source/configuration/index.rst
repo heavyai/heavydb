@@ -63,6 +63,20 @@ The ``[web]`` block is consumed by ``heavy_web_server``, not ``heavydb``. Many t
 flags appear only under ``--dev-options``; see ``CommandLineOptions.cpp`` for the full
 surface area rather than duplicating it here.
 
+Calcite Process Lifetime
+------------------------
+
+HeavyDB starts a Calcite JVM for query planning. Give each concurrently running
+server its own ``--calcite-port``, including in tests: if Calcite already answers on
+that port at startup, HeavyDB asks it to shut down and waits until it stops
+answering before starting a replacement.
+
+On normal shutdown HeavyDB asks Calcite to exit. On POSIX it also tracks the
+child PID so it can reap the JVM as soon as it exits, or signal that specific
+child if it does not stop. On Linux, the child also requests a termination
+signal if its parent dies unexpectedly. This helps keep a leftover planner
+from holding the port across server restarts; it is not specific to test lanes.
+
 Feature and Subsystem Flags
 ---------------------------
 
