@@ -283,6 +283,7 @@ class FixedLengthArrayNoneEncoder : public Encoder {
 
   bool setChunkStats(const ChunkStats& stats) override {
     auto elem_type = buffer_->getSqlType().get_elem_type();
+    invalidatePositionalStats();
     if (initialized && DatumEqual(elem_min, stats.min, elem_type) &&
         DatumEqual(elem_max, stats.max, elem_type) && has_nulls == stats.has_nulls) {
       return false;
@@ -296,6 +297,7 @@ class FixedLengthArrayNoneEncoder : public Encoder {
   void resetChunkStats() override {
     has_nulls = false;
     initialized = false;
+    resetPositionalStats();
   }
 
   Datum elem_min;
@@ -314,7 +316,62 @@ class FixedLengthArrayNoneEncoder : public Encoder {
     return is_null_ignore_not_null(buffer_->getSqlType(), array);
   }
 
+
+  void update_positional_elem_stats(const ArrayDatum& array) {
+    if (array.is_null || !array.pointer) {
+      return;
+    }
+    const auto& array_ti = buffer_->getSqlType();
+    const auto subtype = array_ti.get_subtype();
+    if (subtype == kDOUBLE) {
+      const size_t count = array.length / sizeof(double);
+      for (size_t i = 0; i < count; ++i) {
+        double value{0.0};
+        std::memcpy(&value, array.pointer + i * sizeof(double), sizeof(double));
+        if (value == NULL_DOUBLE || value == NULL_ARRAY_DOUBLE) {
+          continue;
+        }
+        updatePositionalStats(i, value);
+      }
+      return;
+    }
+    if (subtype == kFLOAT) {
+      const size_t count = array.length / sizeof(float);
+      for (size_t i = 0; i < count; ++i) {
+        float value{0.0f};
+        std::memcpy(&value, array.pointer + i * sizeof(float), sizeof(float));
+        if (value == NULL_FLOAT || value == NULL_ARRAY_FLOAT) {
+          continue;
+        }
+        updatePositionalStats(i, static_cast<double>(value));
+      }
+      return;
+    }
+    if (subtype == kTINYINT && array.length == 2 * sizeof(double)) {
+      for (size_t i = 0; i < 2; ++i) {
+        double value{0.0};
+        std::memcpy(&value, array.pointer + i * sizeof(double), sizeof(double));
+        if (value == NULL_DOUBLE || value == NULL_ARRAY_DOUBLE) {
+          continue;
+        }
+        updatePositionalStats(i, value);
+      }
+      return;
+    }
+    if (subtype == kTINYINT && array.length == 2 * sizeof(int32_t)) {
+      for (size_t i = 0; i < 2; ++i) {
+        int32_t value{0};
+        std::memcpy(&value, array.pointer + i * sizeof(int32_t), sizeof(int32_t));
+        if (value == std::numeric_limits<int32_t>::min()) {
+          continue;
+        }
+        updatePositionalStats(i, static_cast<double>(value));
+      }
+    }
+  }
+
   void update_elem_stats(const ArrayDatum& array) {
+    update_positional_elem_stats(array);
     if (array.is_null) {
       has_nulls = true;
     }
