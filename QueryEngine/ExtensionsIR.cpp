@@ -676,6 +676,27 @@ llvm::Value* CodeGenerator::codegenFunctionOperNullArg(
       continue;
     }
     if (arg_ti.is_buffer() || arg_ti.is_geometry()) {
+      if (arg_ti.is_array()) {
+        if (auto* lv_ty =
+                llvm::dyn_cast<llvm::PointerType>(orig_arg_lvs[j]->getType());
+            lv_ty && lv_ty->getPointerElementType()->isStructTy()) {
+          // Array produced by a runtime UDF: a materialized
+          // {elem*, i64 size, i8 is_null} struct rather than a deferred
+          // ChunkIter, which array_is_null cannot consume.
+          auto* struct_ty =
+              llvm::cast<llvm::StructType>(lv_ty->getPointerElementType());
+          CHECK_GE(struct_ty->getNumElements(), 3u);
+          auto is_null_lv = cgen_state_->ir_builder_.CreateICmpNE(
+              cgen_state_->ir_builder_.CreateLoad(
+                  get_int_type(8, cgen_state_->context_),
+                  cgen_state_->ir_builder_.CreateStructGEP(
+                      struct_ty, orig_arg_lvs[j], 2)),
+              cgen_state_->llInt(int8_t(0)));
+          one_arg_null =
+              cgen_state_->ir_builder_.CreateOr(one_arg_null, is_null_lv);
+          continue;
+        }
+      }
       // POINT [un]compressed coord check requires custom checker and chunk iterator
       // Non-POINT NULL geographies will have a normally encoded null coord array
       auto fname =
@@ -1414,21 +1435,52 @@ std::vector<llvm::Value*> CodeGenerator::codegenFunctionOperCastArgs(
     } else if (arg_ti.is_array()) {
       bool const_arr = (const_arr_size.count(orig_arg_lvs[k]) > 0);
       const auto elem_ti = arg_ti.get_elem_type();
-      // TODO: switch to fast fixlen variants
-      const auto ptr_lv = (const_arr)
-                              ? orig_arg_lvs[k]
-                              : cgen_state_->emitExternalCall(
-                                    "array_buff",
-                                    llvm::Type::getInt8PtrTy(cgen_state_->context_),
-                                    {orig_arg_lvs[k], posArg(arg)});
-      const auto len_lv =
-          (const_arr) ? const_arr_size.at(orig_arg_lvs[k])
-                      : cgen_state_->emitExternalCall(
-                            "array_size",
-                            get_int_type(32, cgen_state_->context_),
-                            {orig_arg_lvs[k],
-                             posArg(arg),
-                             cgen_state_->llInt(log2_bytes(elem_ti.get_logical_size()))});
+      llvm::Value* arr_is_null_lv{nullptr};
+      llvm::Value* ptr_lv{nullptr};
+      llvm::Value* len_lv{nullptr};
+      auto* arg_ptr_ty =
+          llvm::dyn_cast<llvm::PointerType>(orig_arg_lvs[k]->getType());
+      if (!const_arr && arg_ptr_ty &&
+          arg_ptr_ty->getPointerElementType()->isStructTy()) {
+        // Array produced by a runtime UDF: a materialized
+        // {elem*, i64 size, i8 is_null} struct rather than a deferred
+        // ChunkIter. Read the fields directly; array_buff/array_size/
+        // array_is_null cannot consume this pointer.
+        auto* struct_ty =
+            llvm::cast<llvm::StructType>(arg_ptr_ty->getPointerElementType());
+        CHECK_GE(struct_ty->getNumElements(), 3u);
+        auto& builder = cgen_state_->ir_builder_;
+        ptr_lv = builder.CreateLoad(
+            struct_ty->getElementType(0),
+            builder.CreateStructGEP(struct_ty, orig_arg_lvs[k], 0));
+        len_lv = builder.CreateTrunc(
+            builder.CreateLoad(
+                get_int_type(64, cgen_state_->context_),
+                builder.CreateStructGEP(struct_ty, orig_arg_lvs[k], 1)),
+            get_int_type(32, cgen_state_->context_));
+        arr_is_null_lv = builder.CreateICmpNE(
+            builder.CreateLoad(
+                get_int_type(8, cgen_state_->context_),
+                builder.CreateStructGEP(struct_ty, orig_arg_lvs[k], 2)),
+            cgen_state_->llInt(int8_t(0)));
+      } else {
+        // TODO: switch to fast fixlen variants
+        ptr_lv = (const_arr)
+                     ? orig_arg_lvs[k]
+                     : cgen_state_->emitExternalCall(
+                           "array_buff",
+                           llvm::Type::getInt8PtrTy(cgen_state_->context_),
+                           {orig_arg_lvs[k], posArg(arg)});
+        len_lv = (const_arr)
+                     ? const_arr_size.at(orig_arg_lvs[k])
+                     : cgen_state_->emitExternalCall(
+                           "array_size",
+                           get_int_type(32, cgen_state_->context_),
+                           {orig_arg_lvs[k],
+                            posArg(arg),
+                            cgen_state_->llInt(
+                                log2_bytes(elem_ti.get_logical_size()))});
+      }
 
       if (is_ext_arg_type_pointer(ext_func_arg)) {
         args.push_back(castArrayPointer(ptr_lv, elem_ti));
@@ -1440,19 +1492,21 @@ std::vector<llvm::Value*> CodeGenerator::codegenFunctionOperCastArgs(
         auto& builder = cgen_state_->ir_builder_;
         auto array_size_arg =
             builder.CreateZExt(len_lv, get_int_type(64, cgen_state_->context_));
-        llvm::Value* array_null_arg = nullptr;
-        if (auto gep = llvm::dyn_cast<llvm::GetElementPtrInst>(ptr_lv)) {
+        llvm::Value* array_null_arg = arr_is_null_lv;
+        if (!array_null_arg) {
+          if (auto gep = llvm::dyn_cast<llvm::GetElementPtrInst>(ptr_lv)) {
           CHECK(gep->getSourceElementType()->isArrayTy());
           // gep has the form
           // %17 = getelementptr [9 x i32], [9 x i32]* %7, i32 0
           // and was created by passing a const array to the UDF function:
           // select array_append({11, 22, 33}, 4);
           array_null_arg = ll_bool(false, cgen_state_->context_);
-        } else {
-          array_null_arg =
-              cgen_state_->emitExternalCall("array_is_null",
-                                            get_int_type(1, cgen_state_->context_),
-                                            {orig_arg_lvs[k], posArg(arg)});
+          } else {
+            array_null_arg = cgen_state_->emitExternalCall(
+                "array_is_null",
+                get_int_type(1, cgen_state_->context_),
+                {orig_arg_lvs[k], posArg(arg)});
+          }
         }
         codegenBufferArgs(ext_func_sig->getName(),
                           ij + dj,
