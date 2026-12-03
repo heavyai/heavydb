@@ -825,6 +825,66 @@ TEST(BaselineHashColumnar, TwoCol_32_32_MixedAggs_w_avg) {
   }
 }
 
+// Regression test: parallel columnar conversion must preserve logical row
+// order. Sorted result sets carry a permutation, and downstream operators
+// consume columnarized copies of them; output positions assigned in
+// thread-completion order (racy atomic fetch_add) destroyed that order
+// whenever parallel conversion engaged. Output row i must equal input
+// logical row i, exactly.
+TEST(PerfectHashRowWise, ParallelConversionPreservesLogicalRowOrder) {
+  std::vector<int8_t> key_column_widths{8};
+  const int8_t suggested_agg_width = 8;
+  std::vector<TargetInfo> target_infos = generate_custom_agg_target_infos(
+      key_column_widths, {kSUM}, {kBIGINT}, {kBIGINT});
+  const size_t entry_count = 8192;
+  auto query_mem_desc =
+      perfect_hash_one_col_desc(target_infos, suggested_agg_width, 0, entry_count);
+  const auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+
+  for (auto step_size : {1, 3}) {
+    auto row_set_mem_owner =
+        std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(), 0);
+    ResultSet result_set(
+        target_infos, ExecutorDeviceType::CPU, query_mem_desc, row_set_mem_owner, 0, 0);
+    const auto storage = result_set.allocateStorage();
+    // Strictly decreasing values along buffer order, so the ascending sort
+    // below produces a non-trivial permutation.
+    ReverseOddOrEvenNumberGenerator generator(4 * entry_count);
+    fill_storage_buffer(storage->getUnderlyingBuffer(),
+                        target_infos,
+                        query_mem_desc,
+                        generator,
+                        step_size);
+
+    std::list<Analyzer::OrderEntry> order_entries;
+    order_entries.emplace_back(1, false, false);
+    result_set.sort(order_entries, 0, ExecutorDeviceType::CPU, executor.get(), true);
+    ASSERT_FALSE(result_set.isPermutationBufferEmpty());
+
+    std::vector<SQLTypeInfo> col_types;
+    for (size_t i = 0; i < result_set.colCount(); ++i) {
+      col_types.push_back(get_logical_type_info(result_set.getColType(i)));
+    }
+    // Force the parallel conversion path regardless of row count.
+    ColumnarResultsTester columnar_results(
+        row_set_mem_owner, result_set, col_types.size(), col_types, true);
+
+    const size_t num_rows = result_set.rowCount();
+    ASSERT_GT(num_rows, size_t(0));
+    int64_t prev = std::numeric_limits<int64_t>::min();
+    for (size_t i = 0; i < num_rows; ++i) {
+      const auto row = result_set.getRowAtNoTranslations(i);
+      ASSERT_FALSE(row.empty());
+      const auto expected = v<int64_t>(row[0]);
+      const auto actual =
+          static_cast<int64_t>(columnar_results.getEntryAt<int64_t>(i, 0));
+      ASSERT_EQ(expected, actual) << "row order mismatch at output row " << i;
+      ASSERT_GE(actual, prev) << "output not in sorted order at row " << i;
+      prev = actual;
+    }
+  }
+}
+
 int main(int argc, char** argv) {
   g_is_test_env = true;
 
