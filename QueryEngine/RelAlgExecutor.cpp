@@ -1875,6 +1875,31 @@ std::shared_ptr<Analyzer::Expr> set_transient_dict(
   return expr->add_cast(transient_dict_ti);
 }
 
+// Encode a none-encoded string group key with a transient dictionary,
+// bypassing the analyzer implicit-cast guard. That guard exists for
+// genuinely ambiguous implicit casts; for group keys the translation is
+// intended and required. Emits exactly the expression shape explicit
+// ENCODE_TEXT produces (see RelAlgTranslator), so no new executor paths
+// are exercised. Literals need no runtime translation and are left to
+// the legacy add_cast path, which handles them without throwing.
+std::shared_ptr<Analyzer::Expr> encode_group_key_transient_dict(
+    const std::shared_ptr<Analyzer::Expr> expr) {
+  const auto& ti = expr->get_type_info();
+  if (!ti.is_string() || ti.get_compression() != kENCODING_NONE) {
+    return expr;
+  }
+  if (expr->get_num_column_vars(true) == 0UL) {
+    return set_transient_dict(expr);
+  }
+  auto transient_dict_ti = ti;
+  transient_dict_ti.set_compression(kENCODING_DICT);
+  transient_dict_ti.set_comp_param(TRANSIENT_DICT_ID);
+  transient_dict_ti.setStringDictKey(shared::StringDictKey::kTransientDictKey);
+  transient_dict_ti.set_fixed_size();
+  return makeExpr<Analyzer::UOper>(
+      transient_dict_ti, expr->get_contains_agg(), kCAST, expr);
+}
+
 void set_transient_dict_maybe(
     std::vector<std::shared_ptr<Analyzer::Expr>>& scalar_sources,
     const std::shared_ptr<Analyzer::Expr>& expr) {
@@ -1969,7 +1994,7 @@ std::list<std::shared_ptr<Analyzer::Expr>> translate_groupby_exprs(
   }
   std::list<std::shared_ptr<Analyzer::Expr>> groupby_exprs;
   for (size_t group_idx = 0; group_idx < compound->getGroupByCount(); ++group_idx) {
-    groupby_exprs.push_back(set_transient_dict(scalar_sources[group_idx]));
+    groupby_exprs.push_back(encode_group_key_transient_dict(scalar_sources[group_idx]));
   }
   return groupby_exprs;
 }
@@ -1979,7 +2004,7 @@ std::list<std::shared_ptr<Analyzer::Expr>> translate_groupby_exprs(
     const std::vector<std::shared_ptr<Analyzer::Expr>>& scalar_sources) {
   std::list<std::shared_ptr<Analyzer::Expr>> groupby_exprs;
   for (size_t group_idx = 0; group_idx < aggregate->getGroupByCount(); ++group_idx) {
-    groupby_exprs.push_back(set_transient_dict(scalar_sources[group_idx]));
+    groupby_exprs.push_back(encode_group_key_transient_dict(scalar_sources[group_idx]));
   }
   return groupby_exprs;
 }
