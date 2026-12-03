@@ -3833,6 +3833,38 @@ INSTANTIATE_TEST_SUITE_P(
           param_info.param.second.get_type_name(), invalid_char_regex, "_");
     });
 
+TEST_F(Itas, UpdateDeleteGeoLiteralPredicate) {
+  // UPDATE/DELETE compile with hoist_literals=false. Geo-literal predicate
+  // constants previously had no non-hoisted codegen path and hit
+  // CHECK(false) in ConstantIR, killing the server.
+  sql("DROP TABLE IF EXISTS update_geo_lit;");
+  sql("CREATE TABLE update_geo_lit (id int, p point);");
+  sql("INSERT INTO update_geo_lit VALUES (1, 'POINT (0 0)');");
+  sql("INSERT INTO update_geo_lit VALUES (2, 'POINT (10 10)');");
+  sql("INSERT INTO update_geo_lit VALUES (3, 'POINT (20 20)');");
+
+  const std::string lit =
+      "ST_GeomFromText('POLYGON ((-1 -1, 5 -1, 5 5, -1 5, -1 -1))', 0)";
+
+  // Sanity: the predicate identifies exactly the row at (0, 0).
+  sqlAndCompareResult(
+      "SELECT COUNT(*) FROM update_geo_lit WHERE ST_Intersects(p, " + lit + ");",
+      {{i(1)}});
+
+  // UPDATE with a geo-literal filter affects exactly the matching row.
+  sql("UPDATE update_geo_lit SET id = id + 100 WHERE ST_Intersects(p, " + lit + ");");
+  sqlAndCompareResult("SELECT COUNT(*) FROM update_geo_lit WHERE id = 101;", {{i(1)}});
+  sqlAndCompareResult("SELECT COUNT(*) FROM update_geo_lit WHERE id < 100;", {{i(2)}});
+
+  // DELETE with a geo-literal filter removes exactly the matching row.
+  sql("DELETE FROM update_geo_lit WHERE ST_Intersects(p, " + lit + ");");
+  sqlAndCompareResult("SELECT COUNT(*) FROM update_geo_lit;", {{i(2)}});
+  sqlAndCompareResult("SELECT COUNT(*) FROM update_geo_lit WHERE id IN (2, 3);",
+                      {{i(2)}});
+
+  sql("DROP TABLE update_geo_lit;");
+}
+
 int main(int argc, char* argv[]) {
   TestHelpers::init_logger_stderr_only(argc, argv);
   testing::InitGoogleTest(&argc, argv);
