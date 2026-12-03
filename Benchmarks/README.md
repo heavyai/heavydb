@@ -31,6 +31,7 @@ Same thing without the wrapper: `Benchmarks/run_benchmark.py run tpch --data <di
 | `--cpu-only` / `--gpu` | default: GPU if `nvidia-smi` works; `--cpu-only` starts the server in CPU mode (with docker the GPUs stay visible: the CUDA image needs the driver's libcuda even then) |
 | `--server-arg X` | extra `heavydb` flag, repeatable (e.g. `--server-arg=--enable-watchdog=false`) |
 | `--output DIR --label L` | results JSON + CSV go to DIR (default `results/`), named `<benchmark>-<label>-<dataset>-<time>[-j<jobid>_<task>].json`; an existing report is never overwritten (`-2`, `-3`, ... is appended) |
+| `--query-timeout SECONDS` | fail a query that runs longer than this and skip the rest (default: no limit) |
 | `--expected DIR` | verify each query's result against reference Parquet files (see below) |
 | `--client heavysql\|thrift` | how SQL is sent: `heavysql` run inside the runtime (default), or `thrift` (pyheavydb over the server port, which the runtime publishes on localhost; `pip install -r requirements-thrift.txt`). Timings are the server's own either way; row digests and verification results agree, but not the timing noise |
 | `--dry-run` | print the docker/enroot/heavysql commands only |
@@ -109,10 +110,16 @@ uses it for its scale-dependent threshold (`0.0001 / SF`). Write a literal dolla
 (`q01.parquet`, `q1.parquet` or `01.parquet`; one file per query, made for the same dataset and
 scale factor, e.g. by DuckDB or Presto). The comparison is velox-testing's
 (`harness/result_comparison.py`, copied unchanged): float columns use rel 1e-5 / abs 1e-8,
-columns heavysql prints as fixed-point decimals use half a unit of their last digit (Decimal
+columns that are decimal in the reference use half a unit of the last printed digit (Decimal
 reference columns are compared as floats too: heavysql prints DECIMAL through a double, so values
-wider than ~15 significant digits cannot match exactly), other columns must be equal; rows are compared in a canonical order, after checking that `ORDER BY` was
-respected, and ties at a `LIMIT` cutoff are compared by their `ORDER BY` values only.
+wider than ~15 significant digits cannot match exactly), other columns must be equal; rows are
+compared in a canonical order, after checking that `ORDER BY` was respected, and ties at a `LIMIT`
+cutoff are compared by their `ORDER BY` values only.
+
+This is a tolerance check, not an exact one: a value passes if `|a-b| <= abs_tol + 1e-5 *
+max(|a|,|b|)`, and for large values the relative term dominates the half-unit term (a sum of
+about 5e12 can be off by about 5e7 and still pass). Use it to catch wrong results (missing or
+extra rows, wrong groups, values that are clearly off), not to prove exactness.
 It needs `pip install -r requirements-verify.txt` (on Slurm, activate it with `--pre-command`).
 
 ```bash
@@ -126,6 +133,11 @@ the two cannot be told apart. A query whose check is known to fail is listed wit
 `[verify_xfail]` in `benchmark.toml`: a failure then shows as `expected-failure` (a pass is still
 a pass). For TPC-H these are Q4 (correlated `EXISTS` returns wrong, varying counts) and Q8
 (decimal division truncates instead of rounding, on decimal data).
+
+## Tests
+
+`python3 -m unittest discover -s Benchmarks/tests` runs the harness unit tests (no server needed;
+the Parquet and verification tests need `requirements-verify.txt` and are skipped without it).
 
 ## Slurm (enroot)
 
@@ -149,7 +161,9 @@ Each `--data` becomes one array task = one node run: the job creates an enroot c
 starts HeavyDB in it with the dataset bind-mounted at `/data`, runs the same harness, and
 writes results to `--output-dir`. `--dry-run` prints the sbatch script
 (`slurm/run_benchmark.sbatch` is the template); `--pre-command` adds shell lines
-(e.g. `module load enroot`). Arguments after `--` go to `run_benchmark.py run`.
+(e.g. `module load enroot`). Arguments after `--` go to `run_benchmark.py run`. Jobs request the
+whole node (`--exclusive`) so timings are not disturbed by other jobs; `--no-exclusive` turns that off.
+Add `-- --query-timeout 600` so a hung query cannot hold the allocation until `--time` runs out.
 
 ## Notes
 

@@ -5,9 +5,14 @@
 
 The comparison itself is velox-testing's (result_comparison.py: tolerances, ORDER BY and
 LIMIT tie handling, canonical sorting). This module adapts heavysql's text output to it:
-the rows are typed after the reference columns, and decimal columns, which heavysql prints
-with their scale, get the same half-unit-in-the-last-place tolerance velox-testing uses for
-engines that report decimal(p,s) types.
+the rows are typed after the reference columns, and columns that are decimal in the
+reference, which heavysql prints with their scale, get the same half-unit-in-the-last-place
+tolerance velox-testing uses for engines that report decimal(p,s) types.
+
+This is a tolerance check, not an exact one: velox-testing's rule accepts a value if
+|a-b| <= abs_tol + 1e-5 * max(|a|,|b|), and for large values the relative term dominates the
+half-unit term (a sum of 5e12 may be off by about 5e7 and still pass). A pass means "equal
+within 1e-5 relative", also for decimal columns.
 
 Needs pandas, numpy, pyarrow and sqlglot (see requirements-verify.txt); import this module
 only when verification was asked for.
@@ -53,6 +58,14 @@ def _fixed_scale(cells):
     return scales.pop() if len(scales) == 1 else None
 
 
+def decimal_columns(expected):
+    """Indices of the columns that hold Decimal values (checked on the reference as read,
+    before decimals_to_float)."""
+    return {i for i in range(expected.shape[1])
+            if isinstance(next((v for v in expected.iloc[:, i] if v is not None), None),
+                          decimal.Decimal)}
+
+
 def decimals_to_float(expected):
     """Decimal reference columns (what DuckDB writes for decimal data) as float64, so they are
     compared like float columns: heavysql prints DECIMAL through a double, so the last digits
@@ -65,9 +78,12 @@ def decimals_to_float(expected):
     return expected
 
 
-def frame_from_rows(rows, expected):
+def frame_from_rows(rows, expected, decimals=()):
     """DataFrame of heavysql's text rows, columns typed after `expected`; also returns the
-    per-column type names used for the decimal tolerance (None where not a decimal)."""
+    per-column type names used for the decimal tolerance. `decimals` are the indices of the
+    columns that were decimal in the reference: only those get the decimal tolerance (with the
+    scale heavysql printed), so a double column that prints with a fixed number of digits does
+    not. The type is None for the other columns."""
     ncols = expected.shape[1]
     for r in rows[:1]:
         if len(r) != ncols:
@@ -79,7 +95,7 @@ def frame_from_rows(rows, expected):
         series = pd.Series(cells, dtype=object)
         scale = None
         if pd.api.types.is_float_dtype(e):
-            scale = _fixed_scale(cells)
+            scale = _fixed_scale(cells) if i in decimals else None
             series = pd.to_numeric(series)
         elif pd.api.types.is_numeric_dtype(e) and not pd.api.types.is_bool_dtype(e):
             series = pd.to_numeric(series)
@@ -115,11 +131,12 @@ class Verifier:
             return {"status": FAILED, "message": "no reference file for %s in %s" % (query, self.dir)}
         try:
             raw = pd.read_parquet(path)
+            decimals = decimal_columns(raw)
             expected = decimals_to_float(raw)
             if expected.empty and all(t is object for t in expected.dtypes):
                 return {"status": NOT_VALIDATED,
                         "message": "reference file is empty (no schema): %s" % path.name}
-            actual, types = frame_from_rows(rows, expected)
+            actual, types = frame_from_rows(rows, expected, decimals)
             # velox's float-precision exception: only for a float reference that has rows (on
             # decimal data q15 is exact, so an empty result is a wrong answer)
             if (query.lower() in XFAIL_IF_EMPTY and actual.empty and not expected.empty

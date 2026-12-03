@@ -60,6 +60,9 @@ def parse_args(argv):
     r.add_argument("--queries", help="comma-separated query names (default: all enabled)")
     r.add_argument("--iterations", type=_positive_int)
     r.add_argument("--warmup", type=_non_negative_int)
+    r.add_argument("--query-timeout", type=_positive_int, metavar="SECONDS",
+                   help="fail a query that runs longer than this (each execution; default: no limit) "
+                   "and skip the remaining ones")
     r.add_argument("--expected", metavar="DIR",
                    help="verify results against reference Parquet files DIR/q01.parquet, ... "
                    "(needs pandas, pyarrow, sqlglot: see requirements-verify.txt)")
@@ -203,7 +206,8 @@ def _run(a, bench, data, work, queries_arg):
             for s in bench.setup_sql:
                 client.execute(s)
             print("running queries:")
-            runner.run_queries(bench, client, queries, iters, warm, out=results, verifier=verifier)
+            runner.run_queries(bench, client, queries, iters, warm, out=results, verifier=verifier,
+                               timeout=a.query_timeout)
             lost = next((r for r in results if r["status"] == "skipped"), None)
             if lost:  # the server is gone: no teardown, and the report must not say "complete"
                 outcome = "aborted: server became unavailable before %s" % lost["query"]

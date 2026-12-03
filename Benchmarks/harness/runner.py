@@ -16,11 +16,14 @@ def summarize(values):
             "mean": statistics.fmean(values), "max": max(values)}
 
 
-def run_queries(bench, client, queries, iterations, warmup, log=print, out=None, verifier=None):
+def run_queries(bench, client, queries, iterations, warmup, log=print, out=None, verifier=None,
+                timeout=None):
     """Run the queries; results are appended to `out` (if given) so they survive an exception.
 
     With a verifier, the rows of the last timed iteration are checked against the reference
-    and the outcome is recorded as rec["verification"].
+    and the outcome is recorded as rec["verification"]. timeout (seconds) limits each execution;
+    a query that exceeds it is an error and the rest are skipped (the server may still be busy
+    with it, so later timings would be wrong).
     """
     out = [] if out is None else out
     for i, (name, sql) in enumerate(queries):
@@ -29,12 +32,12 @@ def run_queries(bench, client, queries, iterations, warmup, log=print, out=None,
         try:
             first = None
             for _ in range(warmup):
-                r = client.execute(sql)
+                r = client.execute(sql, timeout=timeout)
                 first = first or r
             execs, totals = [], []
             digest = rows = None
             for it in range(iterations):
-                r = client.execute(sql, rows=bool(verifier) and it == iterations - 1)
+                r = client.execute(sql, timeout=timeout, rows=bool(verifier) and it == iterations - 1)
                 execs.append(r.exec_ms)
                 totals.append(r.total_ms)
                 digest, rows = r.digest, r.rows
@@ -55,7 +58,12 @@ def run_queries(bench, client, queries, iterations, warmup, log=print, out=None,
                 client.runtime.check_alive()
             except RuntimeError as dead:
                 gone = str(dead).splitlines()[0]
-        except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+        except subprocess.TimeoutExpired:
+            msg = "timed out after %s s" % timeout
+            rec.update(status="error", error=msg)
+            log("  %-8s FAILED: %s" % (name, msg))
+            gone = "query %s %s" % (name, msg)
+        except (RuntimeError, OSError) as e:
             rec.update(status="error", error=str(e)[:500])
             log("  %-8s FAILED (server unavailable): %s" % (name, str(e).splitlines()[-1][:120]))
             gone = str(e).splitlines()[0]

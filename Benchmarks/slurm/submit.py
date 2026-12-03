@@ -48,6 +48,9 @@ def main(argv=None):
     p.add_argument("--cpus-per-task", type=int)
     p.add_argument("--mem", help="e.g. 0 for all node memory")
     p.add_argument("--nodelist")
+    p.add_argument("--no-exclusive", action="store_true",
+                   help="do not request the whole node (default is --exclusive, so timings are not "
+                   "disturbed by other jobs and the server ports cannot collide)")
     p.add_argument("--job-name")
     p.add_argument("--pre-command", action="append", default=[],
                    help="shell line run before the benchmark (module load, env setup); repeatable")
@@ -74,6 +77,8 @@ def main(argv=None):
          "#SBATCH --time=%s" % directive_value("time", a.time),
          "#SBATCH --output=%s/slurm-%%A_%%a.out" % directive_value("output-dir", out_dir),
          "#SBATCH --array=0-%d" % (len(a.data) - 1)]
+    if not a.no_exclusive:
+        d.append("#SBATCH --exclusive")
     for flag, val in [("partition", a.partition), ("account", a.account), ("gres", a.gres),
                       ("cpus-per-task", a.cpus_per_task), ("mem", a.mem), ("nodelist", a.nodelist)]:
         if val is not None:

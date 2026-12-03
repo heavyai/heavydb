@@ -189,8 +189,8 @@ def server_shell_script(bin_dir, storage_dir, heavydb_args):
     """Shell snippet run inside the container to init storage and exec heavydb."""
     q = shlex.quote
     return (
-        'export LD_LIBRARY_PATH="%s/../lib:${LD_LIBRARY_PATH:-}"; '
+        'export LD_LIBRARY_PATH=%s:"${LD_LIBRARY_PATH:-}"; '
         "mkdir -p %s && %s/initheavy -f %s >/dev/null && exec %s/heavydb %s"
-        % (bin_dir, q(storage_dir), bin_dir, q(storage_dir), bin_dir,
+        % (q(bin_dir + "/../lib"), q(storage_dir), q(bin_dir), q(storage_dir), q(bin_dir),
            " ".join(q(a) for a in heavydb_args))
     )

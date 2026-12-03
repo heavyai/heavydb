@@ -36,11 +36,17 @@ def _format_column(col, desc):
         vals = ["true" if v else "false" for v in d.int_col]
     elif t == TDatumType.DECIMAL:  # the server sends DECIMAL as a double
         vals = ["%.*f" % (scale, v) for v in d.real_col]
-    elif t in (TDatumType.FLOAT, TDatumType.DOUBLE):
-        vals = ["%.16g" % v for v in d.real_col]  # heavysql prints 16 significant digits
+    elif t == TDatumType.FLOAT:
+        vals = ["%.7g" % v for v in d.real_col]  # heavysql prints a FLOAT with 7 significant digits
+    elif t == TDatumType.DOUBLE:
+        vals = ["%.16g" % v for v in d.real_col]  # and a DOUBLE with 16
     elif t == TDatumType.STR:
         vals = list(d.str_col)
     elif t in (TDatumType.DATE, TDatumType.TIMESTAMP, TDatumType.TIME):
+        if t == TDatumType.TIMESTAMP and desc.col_type.precision:
+            raise SqlError("result column %s is TIMESTAMP(%d): sub-second precision is not "
+                           "supported by --client thrift (use heavysql)"
+                           % (desc.col_name, desc.col_type.precision))
         fmt = {TDatumType.DATE: "%Y-%m-%d", TDatumType.TIMESTAMP: "%Y-%m-%d %H:%M:%S",
                TDatumType.TIME: "%H:%M:%S"}[t]
         vals = [(_EPOCH + datetime.timedelta(seconds=v)).strftime(fmt) for v in d.int_col]
@@ -80,21 +86,29 @@ class ThriftClient:
     def execute(self, sql, timeout=None, rows=False):
         """Run SQL and return the Result of the last statement (see HeavySqlClient.execute).
 
-        timeout is accepted for compatibility and ignored: the Thrift client has no per-call timeout.
+        timeout (seconds) becomes the socket timeout of the connection for this call; on expiry
+        the call fails like a lost connection (RuntimeError), since the server's answer is lost.
         With rows=True the last statement's rows are in Result.table (strings, None for NULL).
         """
         stmts = split_statements(sql)
         if not stmts:
             raise SqlError("empty SQL statement")
         for stmt in stmts[:-1]:
-            self._execute_one(stmt)
-        return self._execute_one(stmts[-1], rows)
+            self._execute_one(stmt, timeout)
+        return self._execute_one(stmts[-1], timeout, rows)
 
-    def _execute_one(self, sql, rows=False):
+    def _set_timeout(self, con, timeout):
+        """Socket timeout (None = none) under the buffered transport the heavyai package builds."""
+        sock = getattr(con._client._iprot.trans, "_TBufferedTransport__trans", None)
+        if hasattr(sock, "setTimeout"):
+            sock.setTimeout(None if timeout is None else timeout * 1000)
+
+    def _execute_one(self, sql, timeout=None, rows=False):
         if self.runtime.dry_run:
             print("DRY-RUN: thrift <<< %s" % sql.replace("\n", " ")[:120])
             return Result()
         con = self._connection()
+        self._set_timeout(con, timeout)
         t0 = time.perf_counter()
         try:
             q = con._client.sql_execute(con._session, sql, True, None, -1, -1)

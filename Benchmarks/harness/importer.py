@@ -16,6 +16,11 @@ from pathlib import Path
 from .parquet_schema import read_column_types, read_num_rows
 
 
+def sql_str(text):
+    """Text for inside a single-quoted SQL literal."""
+    return str(text).replace("'", "''")
+
+
 def path_filter_regex(glob):
     """Glob (e.g. '*.parquet') -> regex for HeavyDB's regex_path_filter option, so stray
     non-data files in a table directory (logs, .jsonl, _SUCCESS) are ignored. The regex is
@@ -170,9 +175,9 @@ def import_dataset(bench, client, runtime, data_root, mode="native", log=print, 
         ddl_native, adjusted = schemas[t.name.lower()], []
         if adapt_types:  # take column types from the data itself
             ddl_native, adjusted = adapt_ddl_to_files(ddl_native, files[0])
-        t0 = time.perf_counter()
         for _ in range(64):
             client.execute("DROP TABLE IF EXISTS %s;" % t.name)
+            t0 = time.perf_counter()  # only the attempt that succeeds counts as the import time
             try:
                 rows = _load(client, runtime, t, src, files, ddl_native, mode)
                 break
@@ -204,7 +209,7 @@ def _load(client, runtime, t, src, files, ddl_native, mode):
     if mode == "foreign":
         ddl = re.sub(r"^CREATE\s+TABLE", "CREATE FOREIGN TABLE", ddl_native, flags=re.I)
         ddl = ddl.rstrip().rstrip(";")
-        opts = "file_path='%s'" % runtime.server_path(src)
+        opts = "file_path='%s'" % sql_str(runtime.server_path(src))
         if src.is_dir():
             opts += ", regex_path_filter='%s'" % path_filter_regex(t.glob)
         ddl += " SERVER default_local_parquet WITH (%s);" % opts
@@ -257,7 +262,7 @@ def _copy(client, runtime, table, src, files):
     """COPY the table's parquet data; return the number of rows loaded."""
     opts = "WITH (source_type='parquet_file'%s)" % (
         ", regex_path_filter='%s'" % path_filter_regex(table.glob) if src.is_dir() else "")
-    whole = "COPY %s FROM '%s' %s;" % (table.name, runtime.server_path(src), opts)
+    whole = "COPY %s FROM '%s' %s;" % (table.name, sql_str(runtime.server_path(src)), opts)
     if src.is_file():
         return _copy_checked(client, table.name, whole)
     try:  # whole directory in one COPY
@@ -271,4 +276,4 @@ def _copy(client, runtime, table, src, files):
         client.execute("TRUNCATE TABLE %s;" % table.name)
         return sum(_copy_checked(client, table.name,
                                  "COPY %s FROM '%s' WITH (source_type='parquet_file');"
-                                 % (table.name, runtime.server_path(f))) for f in files)
+                                 % (table.name, sql_str(runtime.server_path(f)))) for f in files)
