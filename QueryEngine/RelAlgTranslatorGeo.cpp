@@ -1610,54 +1610,85 @@ std::vector<GeoBBoxWindow> RelAlgTranslator::extractGeoBBoxWindows(
               << ", stats column id: " << stats_column_id << ", extent: [" << ext[0]
               << ", " << ext[1] << ", " << ext[2] << ", " << ext[3] << "]";
       windows.push_back(window);
-      if (prefilter_quals && g_enable_geo_row_prefilter && is_point &&
-          col_ti.get_compression() == kENCODING_NONE) {
-        // Row-level bbox prefilter cascade: cheap scalar array-index range
-        // comparisons over the point coords physical column, injected as
-        // additional conjunctive quals. Geo predicate kernels compile to
-        // FunctionOper and are deferred behind primary quals at codegen, so
+      if (prefilter_quals && g_enable_geo_row_prefilter) {
+        // Row-level bbox prefilter cascade: cheap scalar comparisons injected
+        // as additional conjunctive quals. Geo predicate kernels (GeoBinOper /
+        // ST_* FunctionOper) are deferred behind primary quals at codegen, so
         // the exact test only runs for rows passing these comparisons.
         // Correctness: the comparisons are a necessary condition for the
         // exact predicate — intersection/containment/within-distance imply
-        // the point lies inside the literal's bbox (already padded for
-        // literal compression and expanded for DWithin in ext[]). False
-        // positives only cost the exact test they would have run anyway;
-        // false negatives are impossible by construction.
-        const auto coords_cd = catalog.getMetadataForColumn(table_id, stats_column_id);
-        if (coords_cd && coords_cd->columnType.get_type() == kARRAY &&
-            coords_cd->columnType.get_elem_type().get_type() == kDOUBLE) {
-          const auto rte_idx = it_rte->second;
-          const auto& coords_ti = coords_cd->columnType;
-          auto make_array_at = [&](const int64_t one_based_idx) {
-            auto coords_var = makeExpr<Analyzer::ColumnVar>(
-                coords_ti,
-                shared::ColumnKey{catalog.getDatabaseId(), table_id, coords_cd->columnId},
-                rte_idx);
-            Datum idx_datum;
-            idx_datum.intval = one_based_idx;
-            auto idx_const = makeExpr<Analyzer::Constant>(kINT, false, idx_datum);
-            return makeExpr<Analyzer::BinOper>(coords_ti.get_elem_type(),
-                                               false,
-                                               kARRAY_AT,
-                                               kONE,
-                                               coords_var,
-                                               idx_const);
+        // overlap with the literal's bbox (already padded for literal
+        // compression and expanded for DWithin in ext[]). False positives
+        // only cost the exact test they would have run anyway; false
+        // negatives are impossible by construction.
+        const auto rte_idx = it_rte->second;
+        auto make_dbl_cmp = [&](const SQLOps op,
+                                std::shared_ptr<Analyzer::Expr> lhs,
+                                const double v) {
+          Datum d;
+          d.doubleval = v;
+          auto c = makeExpr<Analyzer::Constant>(kDOUBLE, false, d);
+          return makeExpr<Analyzer::BinOper>(kBOOLEAN, op, kONE, lhs, c);
+        };
+        if (is_point) {
+          // POINT coords are a raw byte blob (compressed or not), so scalar
+          // decode goes through ST_X/ST_Y GeoOperators — cheap per-row
+          // coordinate decode vs the full predicate kernel. GeoOperator is
+          // not a deferred expr class, so these run as primary quals.
+          auto pt_var = makeExpr<Analyzer::GeoColumnVar>(
+              col_ti,
+              shared::ColumnKey{catalog.getDatabaseId(), table_id, cd->columnId},
+              rte_idx,
+              /*with_bounds=*/false);
+          auto st_op = [&](const char* fname) {
+            return makeExpr<Analyzer::GeoOperator>(
+                SQLTypeInfo(kDOUBLE, false),
+                fname,
+                std::vector<std::shared_ptr<Analyzer::Expr>>{pt_var});
           };
-          auto make_cmp = [&](const SQLOps op,
-                              std::shared_ptr<Analyzer::Expr> lhs,
-                              const double v) {
-            Datum d;
-            d.doubleval = v;
-            auto c = makeExpr<Analyzer::Constant>(kDOUBLE, false, d);
-            return makeExpr<Analyzer::BinOper>(kBOOLEAN, op, kONE, lhs, c);
-          };
-          // coords array layout is stride-2 [x, y] per point, 1-based indexing
-          prefilter_quals->push_back(make_cmp(kGE, make_array_at(1), ext[0]));
-          prefilter_quals->push_back(make_cmp(kLE, make_array_at(1), ext[2]));
-          prefilter_quals->push_back(make_cmp(kGE, make_array_at(2), ext[1]));
-          prefilter_quals->push_back(make_cmp(kLE, make_array_at(2), ext[3]));
-          VLOG(1) << "Geo row prefilter injected 4 bbox range quals for table id: "
-                  << table_id << ", coords column id: " << coords_cd->columnId;
+          // A point inside the literal's bbox is necessary for any supported
+          // predicate (intersects/contains/within/dwithin).
+          prefilter_quals->push_back(make_dbl_cmp(kGE, st_op("ST_X"), ext[0]));
+          prefilter_quals->push_back(make_dbl_cmp(kLE, st_op("ST_X"), ext[2]));
+          prefilter_quals->push_back(make_dbl_cmp(kGE, st_op("ST_Y"), ext[1]));
+          prefilter_quals->push_back(make_dbl_cmp(kLE, st_op("ST_Y"), ext[3]));
+          VLOG(1) << "Geo row prefilter injected 4 ST_X/ST_Y range quals for table id: "
+                  << table_id << ", column id: " << cd->columnId;
+        } else {
+          // Non-point geometries carry a DOUBLE[4] bounds physical column
+          // ([xmin, ymin, xmax, ymax], 1-based array indexing).
+          const auto bounds_cd =
+              catalog.getMetadataForColumn(table_id, stats_column_id);
+          if (bounds_cd && bounds_cd->columnType.get_type() == kARRAY &&
+              bounds_cd->columnType.get_elem_type().get_type() == kDOUBLE) {
+            const auto& bounds_ti = bounds_cd->columnType;
+            auto make_bounds_at = [&](const int64_t one_based_idx) {
+              auto bounds_var = makeExpr<Analyzer::ColumnVar>(
+                  bounds_ti,
+                  shared::ColumnKey{catalog.getDatabaseId(),
+                                    table_id,
+                                    bounds_cd->columnId},
+                  rte_idx);
+              Datum idx_datum;
+              idx_datum.intval = one_based_idx;
+              auto idx_const = makeExpr<Analyzer::Constant>(kINT, false, idx_datum);
+              return makeExpr<Analyzer::BinOper>(bounds_ti.get_elem_type(),
+                                                 false,
+                                                 kARRAY_AT,
+                                                 kONE,
+                                                 bounds_var,
+                                                 idx_const);
+            };
+            // Row bounds must overlap the literal bbox for the exact
+            // predicate to hold: xmin <= lit_xmax, xmax >= lit_xmin,
+            // ymin <= lit_ymax, ymax >= lit_ymin.
+            prefilter_quals->push_back(make_dbl_cmp(kLE, make_bounds_at(1), ext[2]));
+            prefilter_quals->push_back(make_dbl_cmp(kGE, make_bounds_at(3), ext[0]));
+            prefilter_quals->push_back(make_dbl_cmp(kLE, make_bounds_at(2), ext[3]));
+            prefilter_quals->push_back(make_dbl_cmp(kGE, make_bounds_at(4), ext[1]));
+            VLOG(1) << "Geo row prefilter injected 4 bounds-overlap quals for table id: "
+                    << table_id << ", bounds column id: " << bounds_cd->columnId;
+          }
         }
       }
       break;
