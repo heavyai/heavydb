@@ -14,6 +14,7 @@
 #include "CodeGenerator.h"
 #include "Execute.h"
 #include "GroupByAndAggregate.h"
+#include "ScalarExprVisitor.h"
 #include "Logger/Logger.h"
 #include "OutputBufferInitialization.h"
 
@@ -628,6 +629,32 @@ void TargetExprCodegen::codegenAggregate(
   }
 }
 
+namespace {
+
+// Detects UNNEST anywhere in a target expression tree. The only supported
+// UNNEST execution shape is as a GROUP BY key, where the projected expression
+// is rewritten to a plain column reference before reaching target codegen —
+// so any residual kUNNEST at this point is an unsupported shape that would
+// otherwise reach codegenUnnest, corrupt the IR (array pointer in place of a
+// scalar), and abort the server inside LLVM.
+class ContainsUnnestVisitor : public ScalarExprVisitor<bool> {
+ public:
+  bool visitUOper(const Analyzer::UOper* uoper) const override {
+    if (uoper->get_optype() == kUNNEST) {
+      return true;
+    }
+    return ScalarExprVisitor<bool>::visitUOper(uoper);
+  }
+
+  bool aggregateResult(const bool& aggregate, const bool& next_result) const override {
+    return aggregate || next_result;
+  }
+
+  bool defaultResult() const override { return false; }
+};
+
+}  // namespace
+
 void TargetExprCodegenBuilder::operator()(const Analyzer::Expr* target_expr,
                                           const Executor* executor,
                                           QueryMemoryDescriptor& query_mem_desc,
@@ -639,9 +666,9 @@ void TargetExprCodegenBuilder::operator()(const Analyzer::Expr* target_expr,
     ++target_index_counter;
     return;
   }
-  if (dynamic_cast<const Analyzer::UOper*>(target_expr) &&
-      static_cast<const Analyzer::UOper*>(target_expr)->get_optype() == kUNNEST) {
-    throw std::runtime_error("UNNEST not supported in the projection list yet.");
+  if (ContainsUnnestVisitor{}.visit(target_expr)) {
+    throw std::runtime_error(
+        "UNNEST is only supported as a GROUP BY key expression.");
   }
   if ((executor->plan_state_->isLazyFetchColumn(target_expr) || !is_group_by) &&
       (static_cast<size_t>(query_mem_desc.getPaddedSlotWidthBytes(slot_index_counter)) <
