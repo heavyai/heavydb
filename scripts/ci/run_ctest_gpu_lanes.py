@@ -18,7 +18,6 @@ import dataclasses
 import datetime as dt
 import json
 import os
-import queue
 import re
 import shutil
 import signal
@@ -67,6 +66,7 @@ class TestDefinition:
     command: tuple[str, ...]
     working_directory: Path
     cost: float
+    resource_locks: frozenset[str] = frozenset()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -189,6 +189,7 @@ def discover_tests(
                 command=tuple(test["command"]),
                 working_directory=working_directory,
                 cost=costs.get(test["name"], 0.0),
+                resource_locks=frozenset(properties.get("RESOURCE_LOCK", ())),
             )
         )
     return tests
@@ -404,9 +405,12 @@ def rewrite_command(
         elif task.use_lane_layout and argument.startswith("BUILD_DIR="):
             command[index] = f"BUILD_DIR={lane.root}"
 
-    if any(argument.startswith("BINARY=Tests/ArrowIpcIntegrationTest") for argument in command):
+    arrow_binary = "BINARY=Tests/ArrowIpcIntegrationTest"
+    if arrow_binary in command:
         output_path = results_directory / output_name
-        command.insert(-1, f"RESULTS_FILE=test-results/{output_name}")
+        command.insert(
+            command.index(arrow_binary), f"RESULTS_FILE=test-results/{output_name}"
+        )
 
     return command, output_path
 
@@ -517,20 +521,25 @@ def run_parallel_tasks(
     environment: dict[str, str],
     timeout: float,
 ) -> list[TaskResult]:
-    task_queue: queue.Queue[Task] = queue.Queue()
-    for task in tasks:
-        task_queue.put(task)
-
+    pending = list(tasks)
+    held: set[str] = set()
+    ready = threading.Condition()
     results: list[TaskResult] = []
-    results_lock = threading.Lock()
     output_lock = threading.Lock()
 
+    def take_task() -> Task | None:
+        with ready:
+            # Reserve all names together and skip blocked tasks in queue order.
+            while pending:
+                for index, task in enumerate(pending):
+                    if held.isdisjoint(task.test.resource_locks):
+                        held.update(task.test.resource_locks)
+                        return pending.pop(index)
+                ready.wait()
+            return None
+
     def worker(lane: Lane) -> None:
-        while True:
-            try:
-                task = task_queue.get_nowait()
-            except queue.Empty:
-                return
+        while (task := take_task()) is not None:
             started = time.monotonic()
             try:
                 result = run_task(
@@ -560,8 +569,10 @@ def run_parallel_tasks(
                     )
                     print(tail(log_path), flush=True)
             finally:
-                task_queue.task_done()
-            with results_lock:
+                with ready:
+                    held.difference_update(task.test.resource_locks)
+                    ready.notify_all()
+            with ready:
                 results.append(result)
 
     threads = [threading.Thread(target=worker, args=(lane,)) for lane in lanes]

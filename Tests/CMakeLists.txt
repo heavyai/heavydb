@@ -989,13 +989,21 @@ list(APPEND SANITY_TEST_PROGRAMS FinalizedDecimalArrowTest)
 
 add_executable(ArrowIpcIntegrationTest ArrowIpcIntegrationTest.cpp)
 target_link_libraries(ArrowIpcIntegrationTest gtest absl::str_format ThriftClient mapd_thrift Logger Shared ${Arrow_LIBRARIES} ${CUDA_LIBRARIES} ${URIPARSER_LIBRARY})
-add_test(
-  NAME ArrowIpcIntegrationTest
-  COMMAND ${CMAKE_COMMAND} -E env
-          BUILD_DIR=${CMAKE_BINARY_DIR}
-          DATA=Tests/tmp
-          BINARY=Tests/ArrowIpcIntegrationTest
-          ${CMAKE_SOURCE_DIR}/scripts/ci/run_server.sh)
+set(_arrow_ipc_server
+    ${CMAKE_COMMAND} -E env
+    BUILD_DIR=${CMAKE_BINARY_DIR}
+    DATA=Tests/tmp
+    BINARY=Tests/ArrowIpcIntegrationTest
+    ${CMAKE_SOURCE_DIR}/scripts/ci/run_server.sh)
+add_test(NAME ArrowIpcIntegrationTest COMMAND ${_arrow_ipc_server})
+add_test(NAME ArrowIpcIntegrationTestAccelerationFlags
+         COMMAND ${_arrow_ipc_server}
+                 --enable-result-reduction-pipeline=true
+                 --enable-deferred-lazy-fetch=true
+                 --enable-partitioned-baseline-gpu-reduction=true)
+# Both clients start a server on the same ports and use the same test catalog.
+set_tests_properties(ArrowIpcIntegrationTest ArrowIpcIntegrationTestAccelerationFlags
+                     PROPERTIES RESOURCE_LOCK heavydb_server)
 
 ##########
 
