@@ -1556,11 +1556,6 @@ void CommandLineOptions::fillDeveloperOptions() {
           ->default_value(g_enable_partitioned_baseline_gpu_reduction)
           ->implicit_value(true),
       "Enable experimental partitioned GPU reduction for baseline hash result sets.");
-  desc.add_options()("enable-gpu-result-reduction-pipeline",
-                     po::value<bool>(&g_enable_result_reduction_pipeline)
-                         ->default_value(g_enable_result_reduction_pipeline)
-                         ->implicit_value(true),
-                     "Deprecated alias for --enable-result-reduction-pipeline.");
   desc.add_options()(
       "cpu-sub-task-size",
       po::value<size_t>(&g_cpu_sub_task_size)->default_value(g_cpu_sub_task_size),
@@ -2587,6 +2582,13 @@ void CommandLineOptions::validate() {
             << g_enable_temporary_resultset_payload_peer_access;
   LOG(INFO) << "Partitioned baseline GPU result reduction is set to "
             << g_enable_partitioned_baseline_gpu_reduction;
+  LOG(INFO) << "Query acceleration: " << std::boolalpha
+            << "enable-result-reduction-pipeline=" << g_enable_result_reduction_pipeline
+            << " enable-bitmap-hashjoin=" << g_enable_bitmap_hashjoin
+            << " enable-ranked-bitmap-hashjoin=" << g_enable_ranked_bitmap_hashjoin
+            << " enable-deferred-lazy-fetch=" << g_enable_deferred_lazy_fetch
+            << " enable-gpu-input-cpu-buffer-bypass="
+            << g_enable_gpu_input_cpu_buffer_bypass;
 
   LOG(INFO) << "Export timestamps in ISO format set to "
             << g_export_timestamps_in_iso_format;
