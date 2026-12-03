@@ -968,7 +968,10 @@ endif()  # Partition 4
 
 find_library(URIPARSER_LIBRARY uriparser REQUIRED)
 add_executable(FinalizedDecimalArrowTest FinalizedDecimalArrowTest.cpp)
-target_link_libraries(FinalizedDecimalArrowTest gtest ${Arrow_LIBRARIES} ${URIPARSER_LIBRARY})
+target_link_libraries(FinalizedDecimalArrowTest gtest ${Arrow_LIBRARIES} ${URIPARSER_LIBRARY} ${ZLIB_LIBRARIES})
+if(ZSTD_LIBRARY)
+  target_link_libraries(FinalizedDecimalArrowTest ${ZSTD_LIBRARY})
+endif()
 add_test(FinalizedDecimalArrowTest FinalizedDecimalArrowTest)
 list(APPEND SANITY_TEST_PROGRAMS FinalizedDecimalArrowTest)
 
