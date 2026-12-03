@@ -96,6 +96,125 @@ point_coord_array_size_nullable(int8_t* chunk_iter_,
   return ad.is_null ? null_val : ad.length >> elem_log_sz;
 }
 
+// Decode component `slot` of a flatbuffer-encoded geo row (e.g. a geo-typed
+// table function output column). Slot 0 is the coords component; slots >= 1
+// are the int32 meta arrays in physical-column order (ring_sizes /
+// linestring_sizes, then poly_rings). NestedArray storage packs all meta
+// levels into one sizes buffer where `sizes_offsets[si * ndims + k]` locates
+// level k (k = ndims - slot for slot >= 1). POINT uses the fixed-size
+// GeoPoint format whose rows are NULL-detected by sentinel comparison.
+// Returns false for NULL rows and out-of-range/invalid slots.
+DEVICE inline bool flatbuffer_geo_decode_slot(int8_t* buf,
+                                              const int64_t pos,
+                                              const int64_t slot,
+                                              int8_t*& ptr,
+                                              int64_t& byte_length) {
+  FlatBufferManager m{buf};
+  if (m.isNestedArray()) {
+    const int64_t ndims = static_cast<int64_t>(m.getNDims());
+    if (pos < 0 || pos >= m.itemsCount() || slot < 0 || slot > ndims - 1) {
+      return false;
+    }
+    const auto storage_index = m.get_storage_index(pos);
+    if (storage_index < 0) {
+      return false;
+    }
+    const auto* values_offsets = m.get_values_offsets();
+    const auto values_offset = values_offsets[storage_index];
+    if (values_offset < 0) {
+      return false;  // SQL NULL
+    }
+    if (slot == 0) {
+      const auto next_values_offset = values_offsets[storage_index + 1];
+      const int64_t nof_values = next_values_offset < 0
+                                     ? -(next_values_offset + 1) - values_offset
+                                     : next_values_offset - values_offset;
+      const auto value_size = m.getValueSize();
+      ptr = m.get_values_buffer() + values_offset * value_size;
+      byte_length = nof_values * static_cast<int64_t>(value_size);
+      return true;
+    }
+    const auto level = ndims - slot;  // in [1, ndims - 1]
+    const auto* sizes_offsets = m.get_sizes_offsets();
+    const auto start = sizes_offsets[storage_index * ndims + level];
+    const auto end = sizes_offsets[storage_index * ndims + level + 1];
+    ptr = reinterpret_cast<int8_t*>(m.get_sizes_buffer() + start);
+    byte_length =
+        (end - start) * static_cast<int64_t>(sizeof(FlatBufferManager::sizes_t));
+    return true;
+  }
+  if (m.format() == GeoPointFormatId) {
+    if (slot != 0 || pos < 0 || pos >= m.itemsCount()) {
+      return false;
+    }
+    bool is_null{false};
+    if (m.isNull(pos, is_null) != FlatBufferManager::Status::Success || is_null) {
+      return false;
+    }
+    const auto item_size = m.dtypeSize();
+    ptr = m.get_values() + pos * item_size;
+    byte_length = item_size;
+    return true;
+  }
+  return false;
+}
+
+extern "C" DEVICE RUNTIME_EXPORT int8_t* flatbuffer_geo_buff(int8_t* buf,
+                                                             const uint64_t row_pos,
+                                                             const int64_t slot) {
+  if (!buf) {
+    return nullptr;
+  }
+  int8_t* ptr{nullptr};
+  int64_t byte_length{0};
+  if (!flatbuffer_geo_decode_slot(buf, row_pos, slot, ptr, byte_length)) {
+    return nullptr;
+  }
+  return ptr;
+}
+
+extern "C" DEVICE RUNTIME_EXPORT int32_t flatbuffer_geo_size(int8_t* buf,
+                                                             const uint64_t row_pos,
+                                                             const int64_t slot,
+                                                             const uint32_t elem_log_sz) {
+  if (!buf) {
+    return 0;
+  }
+  int8_t* ptr{nullptr};
+  int64_t byte_length{0};
+  if (!flatbuffer_geo_decode_slot(buf, row_pos, slot, ptr, byte_length)) {
+    return 0;
+  }
+  return byte_length >> elem_log_sz;
+}
+
+extern "C" DEVICE RUNTIME_EXPORT int32_t
+flatbuffer_geo_size_nullable(int8_t* buf,
+                             const uint64_t row_pos,
+                             const int64_t slot,
+                             const uint32_t elem_log_sz,
+                             const int32_t null_val) {
+  if (!buf) {
+    return null_val;
+  }
+  int8_t* ptr{nullptr};
+  int64_t byte_length{0};
+  if (!flatbuffer_geo_decode_slot(buf, row_pos, slot, ptr, byte_length)) {
+    return null_val;
+  }
+  return byte_length >> elem_log_sz;
+}
+
+extern "C" DEVICE RUNTIME_EXPORT bool flatbuffer_geo_is_null(int8_t* buf,
+                                                             const uint64_t row_pos) {
+  if (!buf) {
+    return true;
+  }
+  int8_t* ptr{nullptr};
+  int64_t byte_length{0};
+  return !flatbuffer_geo_decode_slot(buf, row_pos, 0, ptr, byte_length);
+}
+
 namespace dot_product {
 
 // Define structs to provide a uniform API to access the array data:
