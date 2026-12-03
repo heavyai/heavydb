@@ -727,6 +727,35 @@ TEST_F(FilePathWhitelistTest, AllowTilde) {
       "File or directory \"~/test_path\" does not exist.");
 }
 
+// GDAL VSI paths (e.g. /vsicurl/, /vsis3/, /vsimem/) have no local filesystem
+// meaning: whitelisted /vsi roots are stored verbatim (canonical() and
+// exists() would fail on them) and import paths match by direct prefix.
+TEST(FilePathWhitelistVsi, VsiRootAcceptedAndPrefixMatched) {
+  ddl_utils::FilePathWhitelist::clear();
+  ddl_utils::FilePathWhitelist::initialize("/tmp", R"(["/vsicurl","/vsis3"])", "");
+  EXPECT_NO_THROW(ddl_utils::validate_allowed_file_path(
+      "/vsicurl/example.com/rasters/a.tif", ddl_utils::DataTransferType::IMPORT));
+  ddl_utils::FilePathWhitelist::clear();
+}
+
+TEST(FilePathWhitelistVsi, NonWhitelistedVsiPathRejected) {
+  ddl_utils::FilePathWhitelist::clear();
+  ddl_utils::FilePathWhitelist::initialize("/tmp", R"(["/vsicurl"])", "");
+  EXPECT_THROW(ddl_utils::validate_allowed_file_path(
+                   "/vsimem/evil.tif", ddl_utils::DataTransferType::IMPORT),
+               std::runtime_error);
+  ddl_utils::FilePathWhitelist::clear();
+}
+
+TEST(FilePathWhitelistVsi, NoWhitelistConfigVsiPathRejected) {
+  ddl_utils::FilePathWhitelist::clear();
+  ddl_utils::FilePathWhitelist::initialize("/tmp", "", "");
+  EXPECT_THROW(ddl_utils::validate_allowed_file_path(
+                   "/vsicurl/example.com/a.tif", ddl_utils::DataTransferType::IMPORT),
+               std::runtime_error);
+  ddl_utils::FilePathWhitelist::clear();
+}
+
 int main(int argc, char** argv) {
   g_enable_fsi = true;
   TestHelpers::init_logger_stderr_only(argc, argv);
