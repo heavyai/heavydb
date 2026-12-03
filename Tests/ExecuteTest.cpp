@@ -1946,6 +1946,53 @@ TEST_F(Select, GeoIntermediateResults) {
           dt));
       EXPECT_EQ(temp_v, direct_v);
     }
+
+    // M2: joins over temp geo. Join output columns are themselves
+    // intermediate results, so geo projected through an equi-join is
+    // consumable; geo join predicates evaluate via the (residual) loop-join
+    // path — the bbox hash build currently throws HashJoinFail on temp geo
+    // and falls back cleanly, same as unsupported physical shapes.
+    {
+      const auto rows = run_simple_agg(
+          "SELECT COUNT(*) FROM (SELECT py1 AS g, 1 AS k FROM geo_insert LIMIT 10) t1 "
+          "JOIN (SELECT 1 AS k FROM geo_insert) t2 ON t1.k = t2.k "
+          "WHERE ST_Area(t1.g) > 0",
+          dt);
+      EXPECT_EQ(int64_t(1), v<int64_t>(rows));
+    }
+    {
+      // ST_Intersects: pt1=(0,0) is a vertex of py1 — boundary touch counts.
+      const auto rows = run_simple_agg(
+          "SELECT COUNT(*) FROM (SELECT py1 AS g FROM geo_insert LIMIT 10) t1 "
+          "JOIN geo_insert t2 ON ST_Intersects(t1.g, t2.pt1)",
+          dt);
+      EXPECT_EQ(int64_t(1), v<int64_t>(rows));
+    }
+    // Two-row discriminator: exactly the (0,0)-vertex pair intersects;
+    // far-away rows must not produce pairs (no degenerate all-pairs join).
+    run_ddl_statement(
+        "CREATE TABLE geo_insert2 (pt1 POINT, py1 POLYGON)");
+    run_ddl_statement(
+        "INSERT INTO geo_insert2 VALUES ('POINT(0 0)', 'POLYGON((0 0,1 0,1 1,0 1,0 0))')");
+    run_ddl_statement(
+        "INSERT INTO geo_insert2 VALUES ('POINT(100 100)', 'POLYGON((50 50,60 50,60 60,50 60,50 50))')");
+    {
+      const auto rows = run_simple_agg(
+          "SELECT COUNT(*) FROM (SELECT py1 AS g FROM geo_insert2 LIMIT 10) t1 "
+          "JOIN geo_insert2 t2 ON ST_Intersects(t1.g, t2.pt1)",
+          dt);
+      EXPECT_EQ(int64_t(1), v<int64_t>(rows));
+    }
+    {
+      // Temp poly on rte 1 — exercises the bbox-hash attempt + fallback.
+      const auto rows = run_simple_agg(
+          "SELECT COUNT(*) FROM geo_insert2 t2 "
+          "JOIN (SELECT py1 AS g FROM geo_insert2 LIMIT 10) t1 "
+          "ON ST_Intersects(t1.g, t2.pt1)",
+          dt);
+      EXPECT_EQ(int64_t(1), v<int64_t>(rows));
+    }
+    run_ddl_statement("DROP TABLE geo_insert2");
     run_ddl_statement("DROP TABLE geo_insert");
   }
 }
