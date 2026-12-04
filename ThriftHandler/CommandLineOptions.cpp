@@ -1268,8 +1268,8 @@ void CommandLineOptions::fillDeveloperOptions() {
       "not a default for tables without an opt-in. Choices: none, snappy, lz4, "
       "bitcomp-sparse (bitcomp), bitcomp-default, adaptive (auto), gdeflate. "
       "Optional codecs require matching build support. GDeflate writes require "
-      "sidecar-only mode and zero rollback epochs; convert existing GDeflate chunks "
-      "before raising table rollback retention.");
+      "SIDECAR_ONLY metadata and zero rollback epochs. Convert GDeflate chunks "
+      "before enabling rollback retention.");
   desc.add_options()(
       "native-storage-compression-frame-size",
       po::value<size_t>(&File_Namespace::g_native_storage_compression_frame_size)

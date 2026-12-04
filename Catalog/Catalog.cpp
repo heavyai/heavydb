@@ -100,6 +100,18 @@ extern bool g_enable_system_tables;
 // under unit testing.
 bool g_serialize_temp_tables{false};
 
+namespace {
+void require_gdeflate_metadata(TableMetadataPolicy policy, int32_t max_rollback_epochs) {
+  if (max_rollback_epochs != 0) {
+    throw std::runtime_error("Native GDeflate storage requires zero rollback epochs.");
+  }
+  if (policy != TableMetadataPolicy::SidecarOnly) {
+    throw std::runtime_error(
+        "Native GDeflate storage requires STORAGE_METADATA='SIDECAR_ONLY'.");
+  }
+}
+}  // namespace
+
 void TableDescriptor::checkStorageCompressionWriteAllowed() const {
   if (!File_Namespace::g_enable_native_storage_compression &&
       storageCompression != "none") {
@@ -138,6 +150,9 @@ void TableDescriptor::validateStorageMetadataPolicy(
   if (g_multi_instance && policy != TableMetadataPolicy::Pages) {
     throw std::runtime_error(
         "Sidecar metadata policies are not supported in multi-instance mode.");
+  }
+  if (storageCompression == "gdeflate") {
+    require_gdeflate_metadata(policy, maxRollbackEpochs);
   }
   switch (policy) {
     case TableMetadataPolicy::Pages:
@@ -383,13 +398,11 @@ void Catalog::updateTableDescriptorSchema() {
     if (std::find(cols.begin(), cols.end(), "storage_metadata") == cols.end()) {
       sqliteConnector_.query(
           "ALTER TABLE mapd_tables ADD storage_metadata TEXT NOT NULL DEFAULT 'PAGES'");
-      // A catalog from a published upper release may already declare GDeflate.
-      // Preserve its required layout once, without introducing a codec column here.
-      if (std::find(cols.begin(), cols.end(), "storage_compression") != cols.end()) {
-        sqliteConnector_.query(
-            "UPDATE mapd_tables SET storage_metadata = 'SIDECAR_ONLY' "
-            "WHERE storage_compression = 'gdeflate' COLLATE NOCASE");
-      }
+      // GDeflate is the only prior declared codec that requires sidecar-only metadata.
+      // Existing physical sidecars on other tables do not opt in their future chunks.
+      sqliteConnector_.query(
+          "UPDATE mapd_tables SET storage_metadata = 'SIDECAR_ONLY' "
+          "WHERE storage_compression = 'gdeflate' COLLATE NOCASE");
     }
     if (std::find(cols.begin(), cols.end(), std::string("max_rollback_epochs")) ==
         cols.end()) {
@@ -3279,11 +3292,9 @@ void Catalog::createTable(
     }
     td.storageCompression =
         File_Namespace::table_storage_compression_config(td.storageCompression).codec;
-    if (td.storageCompression == "gdeflate" && td.maxRollbackEpochs != 0) {
-      throw std::runtime_error("Native GDeflate storage requires zero rollback epochs.");
-    }
   }
-  if (td.storageMetadata != TableMetadataPolicy::Pages) {
+  if (td.storageMetadata != TableMetadataPolicy::Pages ||
+      td.storageCompression == "gdeflate") {
     td.validateStorageMetadataPolicy(td.storageMetadata);
   }
   list<ColumnDescriptor> cds = cols;
@@ -4320,8 +4331,9 @@ void Catalog::setStorageCompression(int32_t table_id, const std::string& codec) 
         "STORAGE_COMPRESSION requires an unsharded persistent native user table.");
   }
   auto policy = File_Namespace::table_storage_compression_config(codec).codec;
-  if (policy == "gdeflate" && td->maxRollbackEpochs != 0) {
-    throw std::runtime_error("Native GDeflate storage requires zero rollback epochs.");
+  if (policy == "gdeflate") {
+    require_gdeflate_metadata(td->storageMetadata, td->maxRollbackEpochs);
+    td->validateStorageMetadataPolicy(td->storageMetadata);
   }
   if (policy == td->storageCompression) {
     return;
@@ -4913,9 +4925,9 @@ File_Namespace::StorageRewriteStats Catalog::rewriteTableStorage(
     throw std::runtime_error(
         "STORAGE_COMPRESSION requires an unsharded persistent native table.");
   }
-  if (config.enabled && boost::iequals(config.codec, "gdeflate") &&
-      td->maxRollbackEpochs != 0) {
-    throw std::runtime_error("Native GDeflate storage requires zero rollback epochs.");
+  if (config.enabled && boost::iequals(config.codec, "gdeflate")) {
+    require_gdeflate_metadata(td->storageMetadata, td->maxRollbackEpochs);
+    td->validateStorageMetadataPolicy(td->storageMetadata);
   }
   const auto db_id = getDatabaseId();
   const ChunkKey prefix{db_id, table_id};

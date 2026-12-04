@@ -451,7 +451,7 @@ enabled feature still needs an eligible query, data layout, build, and device.
 | Native CPU-buffer bypass | Independent of prefetch and the result pipeline. Requires its own switch, a positive staging-buffer setting, native storage, and an eligible CPU-cache miss. |
 | Compressed input overlap and peer exchange | Require the native bypass path, eligible compressed batches, and matching nvCOMP support. The scan/join configuration below enables GPU prefetch and batched prefetch to supply those batches. The two compressed-input switches are independent of each other. |
 | Host mapping and selected-dense payload fetch | Independent of the result pipeline and input-prefetch switches. Both target narrow aggregate shapes. Host mapping takes precedence when both are true; test them separately. |
-| Native compression and metadata sidecars | Compressed writes require the writer switch and an explicit table codec. GDeflate payloads require sidecar-only chunk metadata and zero rollback epochs. Neither server switch selects a table. |
+| Native compression and metadata sidecars | Compressed writes require the writer switch and an explicit table codec. GDeflate also requires `STORAGE_METADATA='SIDECAR_ONLY'`, the sidecar writer switch and zero rollback epochs. Neither server switch selects a table. |
 | Advisory manifests | Use `STORAGE_METADATA='SIDECAR_CACHE'` with the manifest switch. Required manifests for existing sidecar-only data remain readable with both switches off. |
 | Lazy dictionary recovery and parallel dictionary sorting | Independent of the result pipeline and of each other. Each controls a different dictionary operation. |
 | Jump buffers, peer-copy transport, cubin cache, split JIT | Independently configured. Background jump-buffer allocation requires lazy allocation and nonzero jump-buffer size. Cubin caching requires a nonempty path; split JIT does not require the cubin cache. |
@@ -1303,8 +1303,8 @@ properties. Readers use the encoding and framing recorded for each chunk.
   bitstream. LZ4 therefore uses CPU decompression and transfers the decompressed input
   to the GPU; it does not provide compressed H2D transport here.
 - **GDeflate** uses nvCOMP's CPU codec for writes and supports GPU hydration. It requires
-  nvCOMP CPU codec support, sidecar-only metadata and zero rollback epochs.
-  Compression levels range from 0 through 12; the default level
+  nvCOMP CPU codec support, the sidecar-only creation switch enabled, and a table with
+  `STORAGE_METADATA='SIDECAR_ONLY'` and `MAX_ROLLBACK_EPOCHS=0`. Compression levels range from 0 through 12; the default level
   `1` favors load throughput.
 - **Bitcomp-sparse** and **Bitcomp-default** use type-aware nvCOMP Bitcomp storage when
   that API is available in the CUDA build. `bitcomp` is an alias for `bitcomp-sparse`.
