@@ -691,6 +691,12 @@ void CommandLineOptions::fillOptions() {
                          ->implicit_value(true),
                      "Use legacy importer for delimited sources.");
 #ifdef ENABLE_IMPORT_PARQUET
+  desc.add_options()(
+      "enable-parquet-import-scheduling",
+      po::value<bool>(&g_enable_parquet_import_scheduling)
+          ->default_value(false)
+          ->implicit_value(true),
+      "Schedule explicit Parquet COPY threads across fragments and columns.");
   desc.add_options()("enable-legacy-parquet-import",
                      po::value<bool>(&g_enable_legacy_parquet_import)
                          ->default_value(g_enable_legacy_parquet_import)
@@ -867,6 +873,19 @@ void CommandLineOptions::fillOptions() {
   desc.add_options()("master-port",
                      po::value<int>(&system_parameters.master_port),
                      "Port number master node is listening on when running read-only HA");
+  desc.add_options()(
+      "enable-fast-string-op-translation",
+      po::value<bool>(&g_enable_fast_string_op_translation)
+          ->default_value(false)
+          ->implicit_value(true),
+      "Use deduplicated string-operation translation and tight output ID ranges.");
+#ifdef __linux__
+  desc.add_options()("enable-stringdict-mremap-growth",
+                     po::value<bool>(&g_enable_stringdict_mremap_growth)
+                         ->default_value(false)
+                         ->implicit_value(true),
+                     "Grow persistent string dictionary mappings with mremap.");
+#endif
   desc.add_options()(
       "stringdict-parallelizm",
       po::value<bool>(&g_enable_stringdict_parallel)
