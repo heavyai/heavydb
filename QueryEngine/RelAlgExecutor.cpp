@@ -2937,9 +2937,6 @@ ExecutionResult RelAlgExecutor::executeUnion(const RelLogicalUnion* logical_unio
   }
   // Will throw a std::runtime_error if types don't match.
   logical_union->setOutputMetainfo(logical_union->getCompatibleMetainfoTypes());
-  if (boost::algorithm::any_of(logical_union->getOutputMetainfo(), isGeometry)) {
-    throw std::runtime_error("UNION does not support subqueries with geo-columns.");
-  }
   auto work_unit = createUnionWorkUnit(logical_union, SortInfo(), eo);
   return executeWorkUnit(work_unit,
                          logical_union->getOutputMetainfo(),
@@ -5183,10 +5180,15 @@ std::vector<std::shared_ptr<Analyzer::Expr>> target_exprs_for_union(
   std::vector<std::shared_ptr<Analyzer::Expr>> target_exprs;
   target_exprs.reserve(tmis.size());
   for (size_t i = 0; i < tmis.size(); ++i) {
+    auto ti = tmis[i].get_type_info();
+    if (ti.is_geometry()) {
+      // Temp-table geo columns are materialized as a single FlatBuffer
+      // varlen column; declare that layout so target codegen consumes the
+      // blob rather than expecting physical encoding-part slots.
+      ti.setUsesFlatBuffer(true);
+    }
     target_exprs.push_back(std::make_shared<Analyzer::ColumnVar>(
-        tmis[i].get_type_info(),
-        shared::ColumnKey{db_id, negative_node_id, int32_t(i)},
-        0));
+        ti, shared::ColumnKey{db_id, negative_node_id, int32_t(i)}, 0));
   }
   return target_exprs;
 }

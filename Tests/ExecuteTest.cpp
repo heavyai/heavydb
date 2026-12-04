@@ -1949,9 +1949,9 @@ TEST_F(Select, GeoIntermediateResults) {
 
     // M2: joins over temp geo. Join output columns are themselves
     // intermediate results, so geo projected through an equi-join is
-    // consumable; geo join predicates evaluate via the (residual) loop-join
-    // path — the bbox hash build currently throws HashJoinFail on temp geo
-    // and falls back cleanly, same as unsupported physical shapes.
+    // consumable; geo join predicates attempt the bbox/range hash paths
+    // (temp-geo bounds are synthesized from flatbuffer coords at build
+    // time) with the residual predicate as the verdict.
     {
       const auto rows = run_simple_agg(
           "SELECT COUNT(*) FROM (SELECT py1 AS g, 1 AS k FROM geo_insert LIMIT 10) t1 "
@@ -1992,6 +1992,24 @@ TEST_F(Select, GeoIntermediateResults) {
           "ON ST_Intersects(t1.g, t2.pt1)",
           dt);
       EXPECT_EQ(int64_t(1), v<int64_t>(rows));
+    }
+    // UNION ALL over temp geo: union output is itself an intermediate,
+    // and each branch's flatbuffer column must carry the same layout so
+    // downstream geo codegen sees one compatible part contract.
+    {
+      const auto temp_v = v<int64_t>(run_simple_agg(
+          "SELECT COUNT(*) FROM (SELECT py1 AS g FROM geo_insert UNION ALL "
+          "SELECT py1 AS g FROM geo_insert) t WHERE ST_Area(g) > 0",
+          dt));
+      EXPECT_EQ(int64_t(2), temp_v);
+    }
+    {
+      const auto temp_v = v<int64_t>(run_simple_agg(
+          "SELECT COUNT(*) FROM (SELECT py1 AS g, pt1 AS p FROM geo_insert "
+          "UNION ALL SELECT py1 AS g, pt1 AS p FROM geo_insert) t "
+          "WHERE ST_Intersects(g, p)",
+          dt));
+      EXPECT_EQ(int64_t(2), temp_v);
     }
     {
       // ST_DWithin — exercises the range-join rewrite (ST_Distance <= d).
