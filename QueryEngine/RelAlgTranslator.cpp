@@ -2178,6 +2178,7 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateFunction(
   if (func_resolve(rex_function->getName(),
                    "ST_Distance"sv,
                    "ST_MaxDistance"sv,
+                   "ST_Azimuth"sv,
                    "ST_Intersects"sv,
                    "ST_Disjoint"sv,
                    "ST_Contains"sv,
