@@ -1079,7 +1079,17 @@ std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoFunct
           std::vector<std::shared_ptr<Analyzer::Expr>>{geoargs.front()},
           legacy_transform_srid > 0 ? std::make_optional<int>(legacy_transform_srid)
                                     : std::nullopt)};
-    } else if (func_resolve(rex_function->getName(), "ST_ConvexHull"sv)) {
+    } else if (func_resolve(rex_function->getName(),
+                            "ST_ConvexHull"sv,
+                            "ST_Boundary"sv,
+                            "ST_PointOnSurface"sv,
+                            "ST_Envelope"sv,
+                            "ST_ExteriorRing"sv,
+                            "ST_MakeValid"sv,
+                            "ST_UnaryUnion"sv,
+                            "ST_LineMerge"sv,
+                            "ST_Polygonize"sv,
+                            "ST_Reverse"sv)) {
       CHECK_EQ(size_t(1), rex_function->size());
       // What geo type will the constructor return? Could be anything.
       return {translateUnaryGeoConstructor(rex_function, arg_ti, with_bounds)};
@@ -1244,7 +1254,8 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateGeoProjection(
                                       "ST_Polygonize"sv,
                                       "ST_LineInterpolatePoint"sv,
                                       "ST_GeometryN"sv,
-                                      "ST_CollectionExtract"sv)) {
+                                      "ST_CollectionExtract"sv,
+                                      "ST_Reverse"sv)) {
       // Allow projection of gdal-transformed geos outputs
       allow_gdal_transform = true;
     }
@@ -1565,6 +1576,8 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateUnaryGeoConstructor(
     op = Geospatial::GeoBase::GeoOp::kPOLYGONIZE;
   } else if (rex_function->getName() == "ST_CollectionExtract"sv) {
     op = Geospatial::GeoBase::GeoOp::kCOLLECTIONEXTRACT;
+  } else if (rex_function->getName() == "ST_Reverse"sv) {
+    op = Geospatial::GeoBase::GeoOp::kREVERSE;
   }
 
   Analyzer::ExpressionPtrVector geoargs0{};
@@ -1579,7 +1592,8 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateUnaryGeoConstructor(
                    "ST_UnaryUnion"sv,
                    "ST_LineMerge"sv,
                    "ST_Polygonize"sv,
-                   "ST_CollectionExtract"sv)) {
+                   "ST_CollectionExtract"sv,
+                   "ST_Reverse"sv)) {
     // First arg: geometry
     geoargs0 = translateGeoFunctionArg(rex_function->getOperand(0),
                                        arg0_ti,
@@ -1596,6 +1610,18 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateUnaryGeoConstructor(
   // Build the typeinfo of the constructed geometry
   SQLTypeInfo arg_ti = arg0_ti;
   arg_ti.set_type(kMULTIPOLYGON);
+  if (rex_function->getName() == "ST_ExteriorRing"sv) {
+    arg_ti.set_type(kLINESTRING);
+  } else if (rex_function->getName() == "ST_LineMerge"sv &&
+             IS_GEO_LINE(arg0_ti.get_type())) {
+    // LineMerge preserves the line family: LINESTRING->LINESTRING; a
+    // LINESTRING result under a MULTILINESTRING declaration is the
+    // degenerate multi-of-1 the static-type system already accommodates.
+    arg_ti.set_type(arg0_ti.get_type());
+  } else if (rex_function->getName() == "ST_Reverse"sv) {
+    // Reverse preserves the input type exactly (vertex order only).
+    arg_ti.set_type(arg0_ti.get_type());
+  }
   arg_ti.set_subtype(kGEOMETRY);
   arg_ti.set_compression(kENCODING_NONE);  // Constructed geometries are not compressed
   arg_ti.set_comp_param(0);
@@ -1848,8 +1874,11 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateBinaryGeoFunction(
   if (rex_function->size() >= 2 &&
       (is_empty_geo_literal(rex_function->getOperand(0)) ||
        is_empty_geo_literal(rex_function->getOperand(1)))) {
-    if (func_resolve(
-            function_name, "ST_Distance"sv, "ST_MaxDistance"sv, "ST_Azimuth"sv)) {
+    if (func_resolve(function_name,
+                     "ST_Distance"sv,
+                     "ST_MaxDistance"sv,
+                     "ST_Azimuth"sv,
+                     "ST_LineLocatePoint"sv)) {
       return makeExpr<Analyzer::Constant>(kDOUBLE, /*is_null=*/true);
     }
     Datum d;
@@ -2011,6 +2040,56 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateBinaryGeoFunction(
                            makeExpr<Analyzer::Constant>(kDOUBLE, /*is_null=*/true));
     return makeExpr<Analyzer::CaseExpr>(
         dbl_ti, /*has_agg=*/false, when_list, normalized);
+  }
+
+  if (function_name == "ST_LineLocatePoint"sv) {
+    // PostGIS contract: LINESTRING x POINT -> fraction of the line's
+    // length [0,1] where the point's nearest on-line location lies.
+    // Rides the geo x geo -> scalar Geos_Wkb_Wkb_Scalar entry
+    // (GEOSProjectNormalized); NULL input rows write NULL_DOUBLE.
+    CHECK_EQ(size_t(2), rex_function->size());
+    SQLTypeInfo arg0_ti;
+    SQLTypeInfo arg1_ti;
+    auto geoargs0 = translateGeoFunctionArg(rex_function->getOperand(0),
+                                            arg0_ti,
+                                            /*with_bounds=*/false,
+                                            /*expand_geo_col=*/true,
+                                            /*is_projection=*/true,
+                                            /*use_geo_expressions=*/false);
+    auto geoargs1 = translateGeoFunctionArg(rex_function->getOperand(1),
+                                            arg1_ti,
+                                            /*with_bounds=*/false,
+                                            /*expand_geo_col=*/true,
+                                            /*is_projection=*/true,
+                                            /*use_geo_expressions=*/false);
+    if (arg0_ti.get_type() == kNULLT || arg1_ti.get_type() == kNULLT) {
+      // PostGIS: NULL operand -> NULL, not a type error.
+      return makeExpr<Analyzer::Constant>(kDOUBLE, /*is_null=*/true);
+    }
+    if (arg0_ti.get_type() != kLINESTRING || arg1_ti.get_type() != kPOINT) {
+      throw QueryNotSupported(rex_function->getName() +
+                              " is only valid for LINESTRING and POINT inputs");
+    }
+    if ((arg0_ti.get_subtype() == kGEOGRAPHY) !=
+        (arg1_ti.get_subtype() == kGEOGRAPHY)) {
+      throw QueryNotSupported(rex_function->getName() +
+                              " accepts either two GEOGRAPHY or two GEOMETRY arguments");
+    }
+    if (arg0_ti.get_subtype() == kGEOGRAPHY) {
+      throw QueryNotSupported(
+          "ST_LineLocatePoint over GEOGRAPHY is not yet supported");
+    }
+    if ((arg0_ti.get_output_srid() > 0 || arg1_ti.get_output_srid() > 0) &&
+        arg0_ti.get_output_srid() != arg1_ti.get_output_srid()) {
+      throw QueryNotSupported(rex_function->getName() + " cannot accept different SRIDs");
+    }
+    return makeExpr<Analyzer::GeoBinOper>(
+        Geospatial::GeoBase::GeoOp::kLINELOCATEPOINT,
+        SQLTypeInfo(kDOUBLE, /*not_null=*/false),
+        arg0_ti,
+        arg1_ti,
+        geoargs0,
+        geoargs1);
   }
 
   bool swap_args = false;
