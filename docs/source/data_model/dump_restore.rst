@@ -41,6 +41,21 @@ Restore does not reshard or refragment data. In particular, the archived and
 restored table definitions must have the same shard count, and their column
 types and encodings must be compatible.
 
+Do not use a table archive to move data that still depends on sidecar-only
+metadata, including GDeflate chunks, to a new table or database ID. The
+required sidecar records refer to the original chunk IDs; RESTORE does not
+remap them. This applies even if the table's current policy is ``PAGES``.
+
+For migration, use a binary that can read the source at its original IDs:
+export the rows with ``COPY (SELECT * FROM source_table) TO 'rows.csv'``,
+create the destination with the desired schema, and import with ``COPY FROM``
+using matching format and NULL options. Verify the rows before retiring the
+source. For same-ID rollback, use a verified, consistent backup of the catalog
+and data together, including dictionaries, sidecars and their matching epoch,
+with a compatible binary. Recreating the table under the same name is not
+equivalent; an older binary that cannot read the format needs a compatible
+pre-change backup or a verified conversion first.
+
 File Format
 ===========
 

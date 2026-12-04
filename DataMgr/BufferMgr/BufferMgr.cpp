@@ -14,9 +14,11 @@
 #include <limits>
 
 #include "DataMgr/BufferMgr/Buffer.h"
+#include "DataMgr/FileMgr/FileBuffer.h"
 #include "DataMgr/ForeignStorage/ForeignStorageException.h"
 #include "Logger/Logger.h"
 #include "Shared/measure.h"
+#include "Shared/scope.h"
 
 using namespace std;
 
@@ -38,6 +40,7 @@ inline size_t convert_num_bytes_to_num_pages(size_t num_bytes, size_t page_size)
   CHECK_EQ(num_bytes % page_size, size_t(0));
   return num_bytes / page_size;
 }
+
 }  // namespace
 
 /// Allocates memSize bytes for the buffer pool and initializes the free memory map.
@@ -127,7 +130,7 @@ AbstractBuffer* BufferMgr::createBufferUnlocked(const ChunkKey& chunk_key,
   // so can't be evicted)
   try {
     allocateBuffer(buffer_seg_it, actual_chunk_page_size, initial_size);
-  } catch (const OutOfMemory&) {
+  } catch (...) {
     auto buffer_it = getChunkSegment(chunk_key);
     CHECK(buffer_it.has_value());
     deleteBufferUnlocked(chunk_key);
@@ -327,7 +330,7 @@ BufferList::iterator BufferMgr::findFreeBuffer(size_t num_bytes) {
     } catch (std::runtime_error& error) {  // failed to allocate slab
       LOG(INFO) << "ALLOCATION Attempted slab of " << allocated_num_pages << " pages ("
                 << (allocated_num_pages * page_size_) << "B) failed "
-                << getStringMgrType() << ":" << device_id_;
+                << getStringMgrType() << ":" << device_id_ << ": " << error.what();
       // check if there is any point halving currentMaxSlabSize and trying again
       // if the request wont fit in half available then let try once at full size
       // if we have already tries at full size and failed then break as
@@ -809,7 +812,12 @@ AbstractBuffer* BufferMgr::getBuffer(const ChunkKey& key, const size_t num_bytes
                  "Buffer size: "
               << buffer_size << ", num bytes to fetch: " << num_bytes
               << ", chunk key: " << key_to_string(key);
-      parent_mgr_->fetchBuffer(key, buffer, num_bytes);
+      try {
+        fetchFromParent(key, buffer, num_bytes);
+      } catch (...) {
+        buffer->unPin();
+        throw;
+      }
     }
     return buffer;
   } else {  // If wasn't in pool then we need to fetch it
@@ -822,8 +830,11 @@ AbstractBuffer* BufferMgr::getBuffer(const ChunkKey& key, const size_t num_bytes
               << ": Fetching buffer from parent manager. Reason: cache miss. Num bytes "
                  "to fetch: "
               << num_bytes << ", chunk key: " << key_to_string(key);
-      parent_mgr_->fetchBuffer(
+      fetchFromParent(
           key, buffer, num_bytes);  // this should put buffer in a BufferSegment
+    } catch (const File_Namespace::FileBufferIntegrityError&) {
+      deleteBufferUnlocked(key);
+      throw;
     } catch (const foreign_storage::ForeignStorageException& error) {
       deleteBufferUnlocked(key);  // buffer failed to load, ensure it is cleaned up
       LOG(WARNING) << "Get chunk - Could not load chunk " << key_to_string(key)
@@ -835,6 +846,96 @@ AbstractBuffer* BufferMgr::getBuffer(const ChunkKey& key, const size_t num_bytes
     }
     return buffer;
   }
+}
+
+std::vector<AbstractBuffer*> BufferMgr::getBuffers(
+    const std::vector<Data_Namespace::BufferFetchRequest>& requests) {
+  if (requests.empty()) {
+    return {};
+  }
+
+  struct AggregatedRequest {
+    size_t num_bytes{0};
+    std::vector<size_t> request_indices;
+    bool created{false};
+  };
+
+  std::map<ChunkKey, AggregatedRequest> aggregated_requests;
+  for (size_t request_idx = 0; request_idx < requests.size(); ++request_idx) {
+    auto& request = aggregated_requests[requests[request_idx].key];
+    request.num_bytes = std::max(request.num_bytes, requests[request_idx].num_bytes);
+    request.request_indices.push_back(request_idx);
+  }
+
+  std::vector<std::unique_lock<std::mutex>> chunk_locks;
+  chunk_locks.reserve(aggregated_requests.size());
+  std::shared_lock<std::shared_mutex> clear_slabs_global_lock(clear_slabs_global_mutex_);
+  for (const auto& [key, unused] : aggregated_requests) {
+    chunk_locks.emplace_back(getChunkMutex(key));
+  }
+
+  std::vector<AbstractBuffer*> buffers(requests.size(), nullptr);
+  std::vector<Data_Namespace::BufferFetchRequest> fetch_requests;
+  std::vector<AbstractBuffer*> fetch_dest_buffers;
+  try {
+    {
+      // Reserve may evict unpinned buffers, so pin every hit before creating misses.
+      std::shared_lock<std::shared_mutex> slab_lock(slab_mutex_);
+      for (const auto& [key, request] : aggregated_requests) {
+        auto segment = getChunkSegment(key);
+        if (!segment) {
+          continue;
+        }
+        auto* buffer = segment.value()->getBuffer();
+        CHECK(buffer);
+        for (const auto idx : request.request_indices) {
+          buffer->pin();
+          buffers[idx] = buffer;
+        }
+        segment.value()->setLastTouched(incrementEpoch());
+        if (buffer->size() < request.num_bytes) {
+          fetch_requests.push_back({key, request.num_bytes});
+          fetch_dest_buffers.push_back(buffer);
+        }
+      }
+    }
+
+    for (auto& [key, request] : aggregated_requests) {
+      const auto first = request.request_indices.front();
+      if (buffers[first]) {
+        continue;
+      }
+      auto* buffer = createBufferUnlocked(key, page_size_, request.num_bytes);
+      request.created = true;
+      for (const auto idx : request.request_indices) {
+        if (idx != first) {
+          buffer->pin();
+        }
+        buffers[idx] = buffer;
+      }
+      fetch_requests.push_back({key, request.num_bytes});
+      fetch_dest_buffers.push_back(buffer);
+    }
+
+    if (!fetch_requests.empty()) {
+      fetchBatchFromParent(fetch_requests, fetch_dest_buffers);
+    }
+  } catch (...) {
+    for (const auto& [key, request] : aggregated_requests) {
+      if (request.created) {
+        deleteBufferUnlocked(key);
+      } else {
+        for (const auto idx : request.request_indices) {
+          if (buffers[idx]) {
+            buffers[idx]->unPin();
+          }
+        }
+      }
+    }
+    throw;
+  }
+
+  return buffers;
 }
 
 void BufferMgr::fetchBuffer(const ChunkKey& key,
@@ -858,7 +959,10 @@ void BufferMgr::fetchBuffer(const ChunkKey& key,
               << ": Fetching buffer from parent manager. Reason: cache miss. Num bytes "
                  "to fetch: "
               << num_bytes << ", chunk key: " << key_to_string(key);
-      parent_mgr_->fetchBuffer(key, buffer, num_bytes);
+      fetchFromParent(key, buffer, num_bytes);
+    } catch (const File_Namespace::FileBufferIntegrityError&) {
+      deleteBufferUnlocked(key);
+      throw;
     } catch (const foreign_storage::ForeignStorageException& error) {
       deleteBufferUnlocked(key);  // buffer failed to load, ensure it is cleaned up
       LOG(WARNING) << "Could not fetch parent chunk " << key_to_string(key)
@@ -881,8 +985,12 @@ void BufferMgr::fetchBuffer(const ChunkKey& key,
                    "size. Buffer size: "
                 << buffer_size << ", num bytes to fetch: " << num_bytes
                 << ", chunk key: " << key_to_string(key);
-        parent_mgr_->fetchBuffer(key, buffer, num_bytes);
+        fetchFromParent(key, buffer, num_bytes);
+      } catch (const File_Namespace::FileBufferIntegrityError&) {
+        buffer->unPin();
+        throw;
       } catch (const foreign_storage::ForeignStorageException& error) {
+        buffer->unPin();
         LOG(WARNING) << "Could not fetch parent chunk " << key_to_string(key)
                      << " from foreign storage. Error was " << error.what();
         throw;
@@ -892,8 +1000,8 @@ void BufferMgr::fetchBuffer(const ChunkKey& key,
       }
     }
   }
+  ScopeGuard release_pin = [buffer] { buffer->unPin(); };
   buffer->copyTo(dest_buffer, num_bytes);
-  buffer->unPin();
 }
 
 AbstractBuffer* BufferMgr::putBuffer(const ChunkKey& key,
@@ -1095,6 +1203,11 @@ MemoryInfo BufferMgr::getMemoryInfo() const {
       memory_data.num_pages = segment.num_pages;
       memory_data.touch = segment.getLastTouched();
       memory_data.mem_status = segment.mem_status;
+      memory_data.pin_count = 0;
+      if (segment.mem_status == USED) {
+        auto buffer = segment.getBuffer();
+        memory_data.pin_count = buffer ? buffer->getPinCount() : 0;
+      }
       memory_data.chunk_key.insert(memory_data.chunk_key.end(),
                                    segment.chunk_key.begin(),
                                    segment.chunk_key.end());

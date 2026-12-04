@@ -52,7 +52,8 @@ class GlobalFileMgr : public AbstractBufferMgr {  // implements
   AbstractBuffer* createBuffer(const ChunkKey& key,
                                size_t pageSize = 0,
                                const size_t numBytes = 0) override {
-    return getFileMgr(key)->createBuffer(key, pageSize, numBytes);
+    return getFileMgr(key[0], key[1], OpenFor::Create)
+        ->createBuffer(key, pageSize, numBytes);
   }
 
   bool isBufferOnDevice(const ChunkKey& key) override {
@@ -74,6 +75,10 @@ class GlobalFileMgr : public AbstractBufferMgr {  // implements
   AbstractBuffer* getBuffer(const ChunkKey& key, const size_t numBytes = 0) override {
     return getFileMgr(key)->getBuffer(key, numBytes);
   }
+  AbstractBuffer* getBufferIfNativeStorage(const ChunkKey& key,
+                                           const size_t numBytes = 0) override {
+    return getBuffer(key, numBytes);
+  }
 
   void fetchBuffer(const ChunkKey& key,
                    AbstractBuffer* destBuffer,
@@ -90,7 +95,7 @@ class GlobalFileMgr : public AbstractBufferMgr {  // implements
   AbstractBuffer* putBuffer(const ChunkKey& key,
                             AbstractBuffer* d,
                             const size_t numBytes = 0) override {
-    return getFileMgr(key)->putBuffer(key, d, numBytes);
+    return getFileMgr(key[0], key[1], OpenFor::Put)->putBuffer(key, d, numBytes);
   }
 
   // Buffer API
@@ -133,10 +138,18 @@ class GlobalFileMgr : public AbstractBufferMgr {  // implements
   size_t getNumChunks() override;
 
   void compactDataFiles(const int32_t db_id, const int32_t tb_id);
+  void prepareTableStorageRewrite(const int32_t db_id,
+                                  const int32_t table_id,
+                                  const int32_t max_rollback_epochs);
+  StorageRewriteStats rewriteStoragePayloadsWithPrefix(
+      const ChunkKey& key_prefix,
+      const NativeStorageCompressionConfig& compression_config);
 
   static constexpr int32_t db_version_{2};
 
  private:
+  enum class OpenFor { Access, Create, Put };
+  FileMgr* getFileMgr(int32_t db_id, int32_t tb_id, OpenFor purpose);
   FileMgr* findFileMgrUnlocked(const int32_t db_id, const int32_t tb_id);
   void deleteFileMgr(const int32_t db_id, const int32_t tb_id);
 
@@ -148,6 +161,14 @@ class GlobalFileMgr : public AbstractBufferMgr {  // implements
   void setFileMgrParams(const int32_t db_id,
                         const int32_t tb_id,
                         const FileMgrParams& file_mgr_params);
+  void setTableMetadataPolicy(int db_id, int table_id, TableMetadataPolicy policy);
+  // Single native table; caller holds the maintenance locks and supplied retention
+  // through prepareTableStorageRewrite. Includes the layout checkpoint.
+  void rewriteTableMetadata(int db_id, int table_id);
+  // The caller holds the table schema write lock and is leaving zero retention.
+  void validateTableStorageForRollback(int db_id,
+                                       int table_id,
+                                       int32_t current_max_rollback_epochs);
   FileMgr* getFileMgr(const int32_t db_id, const int32_t tb_id);
   FileMgr* getFileMgr(const ChunkKey& key) { return getFileMgr(key[0], key[1]); }
 
@@ -171,9 +192,8 @@ class GlobalFileMgr : public AbstractBufferMgr {  // implements
 
   // For testing purposes only
   void setFileMgr(const int db_id, const int table_id, std::shared_ptr<FileMgr> file_mgr);
-  void closeFileMgr(const int32_t db_id,
-                    const int32_t tb_id);  // A locked public wrapper for deleteFileMgr,
-                                           // for now for unit testing
+  // Drop the live image without checkpointing. Next access reopens the table.
+  void closeFileMgr(const int32_t db_id, const int32_t tb_id);
 
  private:
   bool existsDiffBetweenFileMgrParamsAndFileMgr(
@@ -192,6 +212,8 @@ class GlobalFileMgr : public AbstractBufferMgr {  // implements
                     /// db_version
 
   std::map<TablePair, std::shared_ptr<FileMgr>> ownedFileMgrs_;
+  TableMetadataPolicy metadataPolicyUnlocked(const TablePair& key) const;
+  std::map<TablePair, TableMetadataPolicy> table_metadata_policies_;
   std::map<TablePair, int32_t> max_rollback_epochs_per_table_;
   std::map<TablePair, StorageStats> lazy_initialized_stats_;
 

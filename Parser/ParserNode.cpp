@@ -37,6 +37,7 @@
 #include "Catalog/SharedDictionaryValidator.h"
 #include "Catalog/TableConstraints.h"
 #include "DataMgr/FileMgr/FileBuffer.h"
+#include "DataMgr/FileMgr/TableMetadataPolicy.h"
 #include "Fragmenter/InsertOrderFragmenter.h"
 #include "Fragmenter/SortedOrderFragmenter.h"
 #include "Fragmenter/TargetValueConvertersFactories.h"
@@ -61,6 +62,7 @@
 #include "Shared/QuotedIdentifierUtil.h"
 #include "Shared/StringTransform.h"
 #include "Shared/SysDefinitions.h"
+#include "Shared/heavyai_locks.h"
 #include "Shared/measure.h"
 #include "Shared/shard_key.h"
 #include "TableArchiver/TableArchiver.h"
@@ -2757,6 +2759,9 @@ void InsertValuesStmt::execute(const Catalog_Namespace::SessionInfo& session,
                                        *table_)) {
     throw std::runtime_error("User has no insert privileges on " + *table_ + ".");
   }
+  const auto td = td_with_lock();
+  CHECK(td);
+  td->checkStorageMetadataWriteAllowed();
   Analyzer::Query query;
   analyze(catalog, query);
 
@@ -2767,8 +2772,6 @@ void InsertValuesStmt::execute(const Catalog_Namespace::SessionInfo& session,
   // NOTE(max): we do the same checks as below just a few calls earlier in analyze().
   // Do we keep those intentionally to make sure nothing changed in between w/o
   // catalog locks or is it just a duplicate work?
-  auto td = td_with_lock();
-  CHECK(td);
   if (td->isView) {
     throw std::runtime_error("Singleton inserts on views is not supported.");
   }
@@ -3026,6 +3029,30 @@ static const std::map<const std::string, const TableDefFuncPtr> tableDefFuncMap 
     {"storage_type"s, get_storage_type},
     {"max_rollback_epochs", get_max_rollback_epochs_def}};
 
+template <typename ApplyOption>
+void apply_create_table_options(
+    TableDescriptor& td,
+    const std::list<std::unique_ptr<NameValueAssign>>& options,
+    ApplyOption apply_option) {
+  const NameValueAssign* metadata = nullptr;
+  for (const auto& option : options) {
+    if (boost::iequals(*option->get_name(), "STORAGE_METADATA")) {
+      if (metadata) {
+        throw std::runtime_error("STORAGE_METADATA may be specified only once.");
+      }
+      metadata = option.get();
+    } else {
+      apply_option(option);
+    }
+  }
+  // Retention, storage type and sharding options may follow the policy in WITH.
+  if (metadata) {
+    td.storageMetadata =
+        File_Namespace::parse_table_metadata_policy(*validate_and_get_str(metadata));
+    td.validateStorageMetadataPolicy(td.storageMetadata);
+  }
+}
+
 void get_table_definitions(TableDescriptor& td,
                            const std::unique_ptr<NameValueAssign>& p,
                            const std::list<ColumnDescriptor>& columns) {
@@ -3035,7 +3062,8 @@ void get_table_definitions(TableDescriptor& td,
         "Invalid CREATE TABLE option " + *p->get_name() +
         ". Should be FRAGMENT_SIZE, MAX_CHUNK_SIZE, PAGE_SIZE, MAX_ROLLBACK_EPOCHS, "
         "MAX_ROWS, "
-        "PARTITIONS, SHARD_COUNT, VACUUM, SORT_COLUMN, STORAGE_TYPE.");
+        "PARTITIONS, SHARD_COUNT, VACUUM, SORT_COLUMN, STORAGE_TYPE or "
+        "STORAGE_METADATA.");
   }
   return it->second(td, p.get(), columns);
 }
@@ -3049,7 +3077,7 @@ void get_table_definitions_for_ctas(TableDescriptor& td,
         "Invalid CREATE TABLE AS option " + *p->get_name() +
         ". Should be FRAGMENT_SIZE, MAX_CHUNK_SIZE, PAGE_SIZE, MAX_ROLLBACK_EPOCHS, "
         "MAX_ROWS, "
-        "PARTITIONS, SHARD_COUNT, VACUUM, SORT_COLUMN, STORAGE_TYPE,  "
+        "PARTITIONS, SHARD_COUNT, VACUUM, SORT_COLUMN, STORAGE_TYPE, STORAGE_METADATA, "
         "USE_SHARED_DICTIONARIES or FORCE_GEO_COMPRESSION.");
   }
   return it->second(td, p.get(), columns);
@@ -3401,11 +3429,9 @@ void CreateTableStmt::executeDryRun(
   } else {
     td.persistenceLevel = Data_Namespace::MemoryLevel::DISK_LEVEL;
   }
-  if (!storage_options_.empty()) {
-    for (auto& p : storage_options_) {
-      get_table_definitions(td, p, columns);
-    }
-  }
+  apply_create_table_options(td, storage_options_, [&](const auto& p) {
+    get_table_definitions(td, p, columns);
+  });
   if (td.shardedColumnId && !td.nShards) {
     throw std::runtime_error("SHARD_COUNT needs to be specified with SHARD_KEY.");
   }
@@ -4114,6 +4140,9 @@ void InsertIntoTableAsSelectStmt::populateData(QueryStateProxy query_state_proxy
                                                bool for_CTAS) {
   auto const session = query_state_proxy->getConstSessionInfo();
   auto& catalog = session->getCatalog();
+  if (!td) {
+    throw std::runtime_error("Table " + table_name_ + " does not exist.");
+  }
   foreign_storage::validate_non_foreign_table_write(td);
   bool populate_table = false;
 
@@ -4146,9 +4175,6 @@ void InsertIntoTableAsSelectStmt::populateData(QueryStateProxy query_state_proxy
 
   if (validate_table) {
     // check access privileges
-    if (!td) {
-      throw std::runtime_error("Table " + table_name_ + " does not exist.");
-    }
     if (td->isView) {
       throw std::runtime_error("Insert to views is not supported yet.");
     }
@@ -4158,6 +4184,8 @@ void InsertIntoTableAsSelectStmt::populateData(QueryStateProxy query_state_proxy
                                           table_name_)) {
       throw std::runtime_error("User has no insert privileges on " + table_name_ + ".");
     }
+    td->checkStorageMetadataWriteAllowed();
+    Executor::clearExternalCaches(true, td, catalog.getCurrentDB().dbId);
 
     // only validate the select query so we get the target types
     // correctly, but do not populate the result set
@@ -4690,7 +4718,7 @@ void InsertIntoTableAsSelectStmt::execute(const Catalog_Namespace::SessionInfo& 
 
   const auto execute_read_lock = legacylockmgr::getExecuteReadLock();
 
-  if (catalog.getMetadataForTable(table_name_) == nullptr) {
+  if (catalog.getMetadataForTable(table_name_, false) == nullptr) {
     throw std::runtime_error("ITAS failed: table " + table_name_ + " does not exist.");
   }
 
@@ -4698,13 +4726,7 @@ void InsertIntoTableAsSelectStmt::execute(const Catalog_Namespace::SessionInfo& 
       catalog.name(), select_query_, query_state->createQueryStateProxy(), table_name_);
   const TableDescriptor* td = catalog.getMetadataForTable(table_name_);
 
-  Executor::clearExternalCaches(true, td, catalog.getCurrentDB().dbId);
-
-  try {
-    populateData(query_state->createQueryStateProxy(), td, true, false);
-  } catch (...) {
-    throw;
-  }
+  populateData(query_state->createQueryStateProxy(), td, true, false);
 }
 
 CreateTableAsSelectStmt::CreateTableAsSelectStmt(const rapidjson::Value& payload)
@@ -4801,32 +4823,25 @@ void CreateTableAsSelectStmt::execute(const Catalog_Namespace::SessionInfo& sess
     std::optional<bool> force_use_of_shared_dictionaries;
     bool force_geo_compression = true;
 
-    if (!storage_options_.empty()) {
-      for (auto& p : storage_options_) {
-        if (boost::to_lower_copy<std::string>(*p->get_name()) ==
-            "use_shared_dictionaries") {
-          const StringLiteral* literal =
-              dynamic_cast<const StringLiteral*>(p->get_value());
-          if (nullptr == literal) {
-            throw std::runtime_error(
-                "USE_SHARED_DICTIONARIES must be a string parameter");
-          }
-          std::string val = boost::to_lower_copy<std::string>(*literal->get_stringval());
-          force_use_of_shared_dictionaries = (val == "true" || val == "1" || val == "t");
-        } else if (boost::to_lower_copy<std::string>(*p->get_name()) ==
-                   "force_geo_compression") {
-          const StringLiteral* literal =
-              dynamic_cast<const StringLiteral*>(p->get_value());
-          if (nullptr == literal) {
-            throw std::runtime_error("FORCE_GEO_COMPRESSION must be a string parameter");
-          }
-          std::string val = boost::to_lower_copy<std::string>(*literal->get_stringval());
-          force_geo_compression = val == "true" || val == "1" || val == "t";
-        } else {
-          get_table_definitions_for_ctas(td, p, column_descriptors_for_create);
+    apply_create_table_options(td, storage_options_, [&](const auto& p) {
+      if (boost::iequals(*p->get_name(), "use_shared_dictionaries")) {
+        const StringLiteral* literal = dynamic_cast<const StringLiteral*>(p->get_value());
+        if (nullptr == literal) {
+          throw std::runtime_error("USE_SHARED_DICTIONARIES must be a string parameter");
         }
+        std::string val = boost::to_lower_copy<std::string>(*literal->get_stringval());
+        force_use_of_shared_dictionaries = (val == "true" || val == "1" || val == "t");
+      } else if (boost::iequals(*p->get_name(), "force_geo_compression")) {
+        const StringLiteral* literal = dynamic_cast<const StringLiteral*>(p->get_value());
+        if (nullptr == literal) {
+          throw std::runtime_error("FORCE_GEO_COMPRESSION must be a string parameter");
+        }
+        std::string val = boost::to_lower_copy<std::string>(*literal->get_stringval());
+        force_geo_compression = val == "true" || val == "1" || val == "t";
+      } else {
+        get_table_definitions_for_ctas(td, p, column_descriptors_for_create);
       }
-    }
+    });
 
     std::vector<SharedDictionaryDef> sharedDictionaryRefs;
 
@@ -4899,6 +4914,17 @@ void CreateTableAsSelectStmt::execute(const Catalog_Namespace::SessionInfo& sess
   auto locks = acquire_query_table_locks(
       catalog.name(), select_query_, query_state->createQueryStateProxy(), table_name_);
   const TableDescriptor* td = catalog.getMetadataForTable(table_name_);
+  if (!td) {
+    throw std::runtime_error("Table " + table_name_ + " does not exist.");
+  }
+  if (!create_table &&
+      !session.checkDBAccessPrivileges(DBObjectType::TableDBObjectType,
+                                       AccessPrivileges::INSERT_INTO_TABLE,
+                                       table_name_)) {
+    throw std::runtime_error("User has no insert privileges on " + table_name_ + ".");
+  }
+  // Refusing population must not invoke the CTAS cleanup for a pre-existing table.
+  td->checkStorageMetadataWriteAllowed();
   try {
     populateData(query_state->createQueryStateProxy(), td, false, true);
   } catch (...) {
@@ -5046,12 +5072,17 @@ void OptimizeTableStmt::execute(const Catalog_Namespace::SessionInfo& session,
     throw std::runtime_error("OPTIMIZE TABLE invalid in read only mode.");
   }
   auto& catalog = session.getCatalog();
+  const auto metadata_option =
+      std::find_if(options_.begin(), options_.end(), [](const auto& e) {
+        return boost::iequals(*e->get_name(), "STORAGE_METADATA");
+      });
+  const bool rewrite_storage_metadata = metadata_option != options_.end();
 
   const auto execute_read_lock = legacylockmgr::getExecuteReadLock();
 
   const auto td_with_lock =
       lockmgr::TableSchemaLockContainer<lockmgr::WriteLock>::acquireTableDescriptor(
-          catalog, *table_);
+          catalog, *table_, /*populate_fragmenter=*/!rewrite_storage_metadata);
   const auto td = td_with_lock();
 
   if (!td || !user_can_access_table(session, td, AccessPrivileges::DELETE_FROM_TABLE)) {
@@ -5062,11 +5093,30 @@ void OptimizeTableStmt::execute(const Catalog_Namespace::SessionInfo& session,
     throw std::runtime_error("OPTIMIZE TABLE command is not supported on views.");
   }
 
-  // invalidate cached item
-  Executor::clearExternalCaches(true, td, catalog.getDatabaseId());
-
   auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID).get();
   const TableOptimizer optimizer(td, executor, catalog);
+  if (rewrite_storage_metadata) {
+    if (options_.size() != 1) {
+      throw std::runtime_error(
+          "Run STORAGE_METADATA as the only option in OPTIMIZE TABLE.");
+    }
+    if (!boost::iequals(*validate_and_get_str(metadata_option->get()), "CURRENT")) {
+      throw std::runtime_error(
+          "OPTIMIZE TABLE STORAGE_METADATA requires 'CURRENT'. "
+          "Use ALTER TABLE SET (STORAGE_METADATA=...) to change the policy.");
+    }
+    if (g_multi_instance) {
+      throw std::runtime_error(
+          "OPTIMIZE TABLE STORAGE_METADATA is not supported in multi-instance mode.");
+    }
+    td->validateStorageMetadataPolicy(td->storageMetadata);
+    optimizer.rewriteStorageMetadata();
+    return;
+  }
+
+  // Vacuum and recomputation can also checkpoint a SIDECAR_ONLY table.
+  td->checkStorageMetadataWriteAllowed();
+  Executor::clearExternalCaches(true, td, catalog.getDatabaseId());
   if (shouldVacuumDeletedRows()) {
     optimizer.vacuumDeletedRows();
   }
@@ -5460,6 +5510,8 @@ void AddColumnStmt::check_executable(const Catalog_Namespace::SessionInfo& sessi
 
   check_alter_table_privilege(session, td);
 
+  // ADD COLUMN backfills existing rows and can populate a new dictionary.
+  td->checkStorageMetadataWriteAllowed();
   if (0 == coldefs_.size()) {
     coldefs_.push_back(std::move(coldef_));
   }
@@ -5646,6 +5698,9 @@ void DropColumnStmt::execute(const Catalog_Namespace::SessionInfo& session,
 
   check_alter_table_privilege(session, td);
 
+  // Dropping stored columns removes chunks and checkpoints the remaining table.
+  td->checkStorageMetadataWriteAllowed();
+
   // A rejected column must not leave earlier columns' policies or privileges changed.
   for (const auto& column : columns_) {
     const auto cd = catalog.getMetadataForColumn(td->tableId, *column);
@@ -5749,6 +5804,13 @@ void AlterTableParamStmt::execute(const Catalog_Namespace::SessionInfo& session,
   if (!td) {
     throw std::runtime_error("Table " + *table_ + " does not exist.");
   }
+  if (boost::iequals(*param_->get_name(), "STORAGE_METADATA")) {
+    check_alter_table_privilege(session, td);
+    const auto policy =
+        File_Namespace::parse_table_metadata_policy(*validate_and_get_str(param_.get()));
+    catalog.setStorageMetadata(td->tableId, policy);
+    return;
+  }
   if (td->isView) {
     throw std::runtime_error("Setting parameters for a view is not supported.");
   }
@@ -5757,9 +5819,6 @@ void AlterTableParamStmt::execute(const Catalog_Namespace::SessionInfo& session,
         "Setting parameters for a temporary table is not yet supported.");
   }
   check_alter_table_privilege(session, td);
-
-  // invalidate cached item
-  Executor::clearExternalCaches(true, td, catalog.getDatabaseId());
 
   std::string param_name(*param_->get_name());
   boost::algorithm::to_lower(param_name);
@@ -5773,6 +5832,10 @@ void AlterTableParamStmt::execute(const Catalog_Namespace::SessionInfo& session,
   const auto param_it = param_map.find(param_name);
   if (param_it == param_map.end()) {
     throw std::runtime_error(param_name + " is not a settable table parameter.");
+  }
+  // The catalog invalidates after checking retained metadata for MAX_ROLLBACK_EPOCHS.
+  if (param_it->second != MaxRollbackEpochs) {
+    Executor::clearExternalCaches(true, td, catalog.getDatabaseId());
   }
   switch (param_it->second) {
     case MaxRollbackEpochs: {
@@ -5882,6 +5945,7 @@ void CopyTableStmt::execute(
                                session.get_currentUser().userLoggable() +
                                " has no insert privileges for table " + *table_ + ".");
     }
+    td->checkStorageMetadataWriteAllowed();
 
     // invalidate cached item
     Executor::clearExternalCaches(true, td, catalog.getCurrentDB().dbId);

@@ -3231,6 +3231,7 @@ void Loader::dropColumns(const std::vector<int>& columnIds) {
 }
 
 void Loader::init() {
+  table_desc_->checkStorageMetadataWriteAllowed();
   insert_data_.databaseId = catalog_.getCurrentDB().dbId;
   insert_data_.tableId = table_desc_->tableId;
   for (auto cd : column_descs_) {

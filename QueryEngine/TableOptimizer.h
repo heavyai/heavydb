@@ -54,6 +54,8 @@ class TableOptimizer {
    */
   void vacuumDeletedRows() const;
 
+  void rewriteStorageMetadata() const;
+
   /**
    * Vacuums fragments with a deleted rows percentage that exceeds the configured minimum
    * vacuum selectivity threshold.
