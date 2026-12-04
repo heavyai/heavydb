@@ -33,7 +33,8 @@ extern "C" RUNTIME_EXPORT bool Geos_Wkb_Wkb(int op,
                                             int64_t* result_meta1_size,
                                             int32_t** result_meta2,
                                             int64_t* result_meta2_size,
-                                            int32_t result_srid_out);
+                                            int32_t result_srid_out,
+                                            int32_t declared_type);
 
 extern "C" RUNTIME_EXPORT bool Geos_Wkb_Wkb_Predicate(int op,
                                                       int arg1_type,
@@ -77,7 +78,8 @@ extern "C" RUNTIME_EXPORT bool Geos_Wkb_double(int op,
                                                int64_t* result_meta1_size,
                                                int32_t** result_meta2,
                                                int64_t* result_meta2_size,
-                                               int32_t result_srid_out);
+                                               int32_t result_srid_out,
+                                               int32_t declared_type);
 
 extern "C" RUNTIME_EXPORT bool Geos_Wkb(int op,
                                         int arg_type,
