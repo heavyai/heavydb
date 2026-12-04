@@ -655,26 +655,50 @@ CREATE TABLE bench_plain (id BIGINT, amount BIGINT);
 CREATE TABLE bench_snappy (id BIGINT, amount BIGINT) WITH (STORAGE_COMPRESSION='SNAPPY');
 ```
 
-Alternatively, for an existing eligible table, take a snapshot and measure the
-baseline before changing its policy. The first command changes only metadata; the
-second applies that policy to existing payloads:
+For an existing test table with uncompressed payloads and `PAGES` metadata,
+take a snapshot and record row counts, representative query results, disk
+usage, and cold and warm query times. Select Snappy for new chunks and
+rewrite existing payloads:
 
 ```sql
 ALTER TABLE test_table SET (STORAGE_COMPRESSION='SNAPPY');
 OPTIMIZE TABLE test_table WITH (STORAGE_COMPRESSION='CURRENT');
 ```
 
-Verify row counts and query results, and measure disk bytes and cold/lukewarm execution
-before and after. Do not report a sharded, temporary or foreign table as compressed by
-this procedure. Hot execution is a regression check, not the expected source of savings.
-To measure compressed H2D transport, also use the eligible native bypass configuration
-and matching nvCOMP GPU decoder. A compression writer setting alone can still yield CPU
-decompression followed by uncompressed H2D transfer.
+Reopen the table and repeat the baseline checks. Use warm query times to
+check for regressions. Snappy writes and CPU reads use the Snappy library.
+With either `PAGES` or `SIDECAR_CACHE`, eligible reads through the native
+GPU bypass path can transfer compressed data and decode it with nvCOMP.
 
-Keep Snappy as the first compatibility profile. GDeflate requires nvCOMP CPU codec
-support, sidecar-only metadata, and zero rollback epochs; Bitcomp and adaptive modes also
-require matching nvCOMP support. Those codecs are separate storage-format experiments,
-not drop-in additions to the conservative Snappy rollout.
+#### Measuring the advisory metadata cache with Snappy
+
+Use a single-instance server with `--enable-file-mgr-manifests=true`. With
+the table still using Snappy and `PAGES`, measure the time to reopen it and
+the cost of a checkpoint. Then enable the cache for the same table:
+
+```sql
+ALTER TABLE test_table SET (STORAGE_METADATA='SIDECAR_CACHE');
+OPTIMIZE TABLE test_table WITH (STORAGE_METADATA='CURRENT');
+```
+
+`SIDECAR_CACHE` retains physical metadata pages and leaves the rollback
+retention setting unchanged. Reopen the table, repeat the measurements, and
+verify the query results. To stop using the cache while retaining Snappy:
+
+```sql
+ALTER TABLE test_table SET (STORAGE_METADATA='PAGES');
+```
+
+To restore the original uncompressed payloads as well, keep the compression
+writer enabled until the rewrite completes:
+
+```sql
+ALTER TABLE test_table SET (STORAGE_COMPRESSION='NONE');
+OPTIMIZE TABLE test_table WITH (STORAGE_COMPRESSION='CURRENT');
+```
+
+Reopen and verify the original row counts and query results. For tables
+using GDeflate, see [GDeflate conversion and recovery](#gdeflate-conversion-and-recovery).
 
 ### Stage 4: trusted key metadata, only after data validation
 
@@ -1335,7 +1359,21 @@ even after increasing the effective frame size within its codec limit, the write
 retain an uncompressed payload. The GDeflate level setting affects only GDeflate writes;
 it is not a general compression-quality setting for the other codecs.
 
-For an isolated GDeflate experiment, the server settings are:
+### GDeflate conversion and recovery
+
+GDeflate requires sidecar-only metadata for each compressed chunk. Convert
+existing chunks' metadata before compressing their payloads. A v3 table can
+still contain older chunks with paged metadata.
+
+Use a populated, disposable, unsharded native table on a single-instance
+server with the nvCOMP CPU codec. This example starts with `PAGES`,
+compression `NONE`, and `MAX_ROLLBACK_EPOCHS=3`. Verify a backup, save the
+output of `SHOW CREATE TABLE test_table;`, and record the original retention
+setting. Reducing retention to zero can permanently discard rollback history.
+
+Record the row count, the result of a representative query, table reopen time,
+disk usage, and query time. Use the same workload and cache conditions for
+each measurement. Start the server with these settings:
 
 ```text
 --enable-native-storage-compression=true
@@ -1345,22 +1383,47 @@ For an isolated GDeflate experiment, the server settings are:
 --enable-file-buffer-metadata-sidecar-only=true
 ```
 
-On a backed-up, populated, unsharded native test table, then run:
+#### Convert the metadata
 
 ```sql
 ALTER TABLE test_table SET MAX_ROLLBACK_EPOCHS = 0;
 ALTER TABLE test_table SET (STORAGE_METADATA='SIDECAR_ONLY');
 OPTIMIZE TABLE test_table WITH (STORAGE_METADATA='CURRENT');
+```
+
+Reopen and repeat the baseline checks. Use these results as the uncompressed
+baseline for GDeflate: the next stage keeps both metadata layout and
+retention fixed.
+
+#### Compress the payloads
+
+```sql
 ALTER TABLE test_table SET (STORAGE_COMPRESSION='GDEFLATE');
 OPTIMIZE TABLE test_table WITH (STORAGE_COMPRESSION='CURRENT');
 ```
 
-Reopen and validate it. This changes both payload encoding and metadata storage; use the
-[sidecar conversion procedure](#converting-a-sidecar-only-table-back) to reverse them in
-the required order. For Bitcomp or adaptive experiments, set the table policy to
-`bitcomp-sparse`, `bitcomp-default`, or `adaptive`, then rewrite with `CURRENT`.
-Keep the sidecar switch false unless sidecar conversion is itself part of that experiment.
-Those codecs require the matching Bitcomp build support but not GDeflate's table setting.
+Reopen and repeat the same checks. In both stages, `ALTER TABLE` sets the
+policy for new chunks; `OPTIMIZE` with `CURRENT` applies that table setting
+to existing chunks.
+
+#### Restore the original layout
+
+Keep both writers enabled. Rewrite the payloads to `NONE` before restoring
+metadata pages. After both rewrites succeed, restore the original retention
+setting (3 in this example):
+
+```sql
+ALTER TABLE test_table SET (STORAGE_COMPRESSION='NONE');
+OPTIMIZE TABLE test_table WITH (STORAGE_COMPRESSION='CURRENT');
+ALTER TABLE test_table SET (STORAGE_METADATA='PAGES');
+OPTIMIZE TABLE test_table WITH (STORAGE_METADATA='CURRENT');
+ALTER TABLE test_table SET MAX_ROLLBACK_EPOCHS = 3;
+```
+
+On the test server, disable the writer switches, restart, and verify the
+original query results. A compatible server can read either layout with the
+writers disabled. Before switching to an older binary, follow the
+[downgrade checks](#converting-a-sidecar-only-table-back).
 
 ### Write and update cost
 
@@ -1528,7 +1591,8 @@ OPTIMIZE TABLE t WITH (STORAGE_METADATA='CURRENT');
 ALTER TABLE t SET MAX_ROLLBACK_EPOCHS = 1;
 ```
 
-Restoring pages on an uncompressed table does not require the payload rewrite above.
+Use the table's original retention setting in place of 1. An uncompressed
+table does not need a payload rewrite before restoring pages.
 The conversion checks that each chunk's metadata fits in a physical metadata page.
 If a compressed chunk's frame index is too large, rewrite its payload to `NONE`
 before attempting to restore physical metadata. On v3, logical vacuum does not
