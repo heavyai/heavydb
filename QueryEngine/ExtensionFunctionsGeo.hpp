@@ -5469,6 +5469,180 @@ bool ST_cIntersects_Polygon_Point(int8_t* poly,
       osr);
 }
 
+// ---------------------------------------------------------------------------
+// Covering-classified polygon/point predicates (Phase 4.2 step-4).
+//
+// The translator appends a plan-time S2 covering of a polygon LITERAL to these
+// variants: two sorted BIGINT cell-id arrays + the covering level. Each row's
+// point maps to exactly one level-L cell, so classification is a pair of
+// binary searches:
+//   inside_ids hit  -> point lies strictly inside an interior cell -> TRUE
+//                      (contains/intersects both), no refine needed
+//   maybe_ids hit   -> boundary cell -> fall through to the exact refine
+//   neither         -> cell absent from the covering -> disjoint -> FALSE
+//
+// The builder only marks a cell "inside" when it has zero boundary contact,
+// so verdicts are exact — the three classes are airtight, not a heuristic.
+DEVICE ALWAYS_INLINE int32_t s2_covering_find(const int64_t cell,
+                                              const int64_t* ids,
+                                              const int64_t nids) {
+  int64_t lo = 0, hi = nids - 1;
+  while (lo <= hi) {
+    const int64_t mid = (lo + hi) >> 1;
+    const int64_t v = ids[mid];
+    if (v == cell) {
+      return 1;
+    }
+    if (v < cell) {
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return 0;
+}
+
+// 1 = inside an interior cell, -1 = outside the covering, 0 = boundary cell.
+DEVICE ALWAYS_INLINE int32_t s2_covering_classify_point(
+    const int8_t* p,
+    const int32_t ic2,
+    const int32_t isr2,
+    const int32_t osr,
+    const int8_t* cover_inside,
+    const int64_t cover_inside_size,
+    const int8_t* cover_maybe,
+    const int64_t cover_maybe_size,
+    const int32_t cover_level) {
+  // Coverings are only built for geographic (4326) literals; bail to refine
+  // on anything else or on a degenerate covering.
+  if (cover_level < 0 || osr != 4326) {
+    return 0;
+  }
+  // The id arrays arrive as TINYINT byte constants — literal-array codegen
+  // has no BIGINT subtype — reinterpreted here exactly like compressed
+  // coord literals are read through get_coord. Byte-count sizes; an empty
+  // array constant may carry a null pointer — treat it as size 0.
+  const int64_t* const inside_ids = reinterpret_cast<const int64_t*>(cover_inside);
+  const int64_t* const maybe_ids = reinterpret_cast<const int64_t*>(cover_maybe);
+  const int64_t ni = cover_inside ? (cover_inside_size >> 3) : int64_t(0);
+  const int64_t nm = cover_maybe ? (cover_maybe_size >> 3) : int64_t(0);
+  if (ni == 0 && nm == 0) {
+    return 0;
+  }
+  const Point2D pt = get_point(p, 0, ic2, isr2, osr);
+  const int64_t cell = S2_LonLatToCell(pt.x, pt.y, cover_level);
+  if (cell == inline_null_value<int64_t>()) {
+    return 0;
+  }
+  if (s2_covering_find(cell, inside_ids, ni)) {
+    return 1;
+  }
+  if (s2_covering_find(cell, maybe_ids, nm)) {
+    return 0;
+  }
+  return -1;
+}
+
+EXTENSION_NOINLINE
+bool ST_CVR_Contains_Polygon_Point(int8_t* poly,
+                                   int64_t polysize,
+                                   int32_t* poly_ring_sizes,
+                                   int64_t poly_num_rings,
+                                   double* poly_bounds,
+                                   int64_t poly_bounds_size,
+                                   int8_t* p,
+                                   int64_t psize,
+                                   int32_t ic1,
+                                   int32_t isr1,
+                                   int32_t ic2,
+                                   int32_t isr2,
+                                   int32_t osr,
+                                   int8_t* cover_inside,
+                                   int64_t cover_inside_size,
+                                   int8_t* cover_maybe,
+                                   int64_t cover_maybe_size,
+                                   int32_t cover_level) {
+  const int32_t cls = s2_covering_classify_point(p,
+                                                 ic2,
+                                                 isr2,
+                                                 osr,
+                                                 cover_inside,
+                                                 cover_inside_size,
+                                                 cover_maybe,
+                                                 cover_maybe_size,
+                                                 cover_level);
+  if (cls > 0) {
+    return true;
+  }
+  if (cls < 0) {
+    return false;
+  }
+  return Contains_Polygon_Point_Impl<double, EdgeBehavior::kExcludePointOnEdge>(
+      poly,
+      polysize,
+      poly_ring_sizes,
+      poly_num_rings,
+      poly_bounds,
+      poly_bounds_size,
+      p,
+      psize,
+      ic1,
+      isr1,
+      ic2,
+      isr2,
+      osr);
+}
+
+EXTENSION_NOINLINE
+bool ST_CVR_Intersects_Polygon_Point(int8_t* poly,
+                                     int64_t polysize,
+                                     int32_t* poly_ring_sizes,
+                                     int64_t poly_num_rings,
+                                     double* poly_bounds,
+                                     int64_t poly_bounds_size,
+                                     int8_t* p,
+                                     int64_t psize,
+                                     int32_t ic1,
+                                     int32_t isr1,
+                                     int32_t ic2,
+                                     int32_t isr2,
+                                     int32_t osr,
+                                     int8_t* cover_inside,
+                                     int64_t cover_inside_size,
+                                     int8_t* cover_maybe,
+                                     int64_t cover_maybe_size,
+                                     int32_t cover_level) {
+  const int32_t cls = s2_covering_classify_point(p,
+                                                 ic2,
+                                                 isr2,
+                                                 osr,
+                                                 cover_inside,
+                                                 cover_inside_size,
+                                                 cover_maybe,
+                                                 cover_maybe_size,
+                                                 cover_level);
+  if (cls > 0) {
+    return true;
+  }
+  if (cls < 0) {
+    return false;
+  }
+  return Contains_Polygon_Point_Impl<double, EdgeBehavior::kIncludePointOnEdge>(
+      poly,
+      polysize,
+      poly_ring_sizes,
+      poly_num_rings,
+      poly_bounds,
+      poly_bounds_size,
+      p,
+      psize,
+      ic1,
+      isr1,
+      ic2,
+      isr2,
+      osr);
+}
+
 EXTENSION_INLINE
 bool ST_Intersects_Polygon_LineString(int8_t* poly,
                                       int64_t polysize,

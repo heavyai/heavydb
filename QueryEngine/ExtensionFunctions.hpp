@@ -1137,6 +1137,10 @@ EXTENSION_NOINLINE bool is_point_size_in_merc_view(const double lon,
 
 #include "ExtensionFunctionsArray.hpp"
 #include "ExtensionFunctionsArrayTesting.hpp"
+// S2 before Geo: the covering kernels in ExtensionFunctionsGeo.hpp call
+// s2_detail:: helpers (cell id for the point-under-test) that this header
+// defines. It is self-contained, so the reorder is free.
+#include "ExtensionFunctionsS2.hpp"
 #include "ExtensionFunctionsGeo.hpp"
 #include "ExtensionFunctionsH3.hpp"
 #include "ExtensionFunctionsTesting.hpp"

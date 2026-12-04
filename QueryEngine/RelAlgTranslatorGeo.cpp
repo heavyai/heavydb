@@ -12,6 +12,7 @@
 #include "QueryEngine/ExpressionRewrite.h"
 #include "QueryEngine/GeoOperators/Transform.h"
 #include "QueryEngine/RelAlgTranslator.h"
+#include "QueryEngine/S2Covering.h"
 
 extern bool g_enable_geo_ops_on_uncompressed_coords;
 
@@ -2437,6 +2438,67 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateBinaryGeoFunction(
                             " currently doesn't support this argument combination");
   }
 
+  // Plan-time S2 covering for polygon-literal x point predicates (Phase 4.2
+  // step-4): rasterize the literal into inside/maybe cell-id sets at one S2
+  // level and dispatch to the ST_CVR_* kernel variants, which map each row's
+  // point to its level-L cell and binary-search the two sorted arrays before
+  // deciding whether the exact refine must run. A cell is only "inside" with
+  // zero boundary contact, so verdicts are identical to the uncovered path.
+  heavydb::S2Covering s2_covering;
+  bool use_covering = false;
+  if (func_resolve(function_name, "ST_Contains"sv, "ST_Intersects"sv)) {
+    // After the Within swap above, arg0 is the container slot. For symmetric
+    // Intersects a literal at arg1 is normalized to arg0 below. Restricted to
+    // GEOMETRY at 4326 — the covering grid is a lon/lat tessellation and the
+    // geography subtype has no cartesian predicate to refine through anyway.
+    int lit_pos = -1;
+    for (int i = 0; i < 2; ++i) {
+      const auto& ti = (i == 0) ? arg0_ti : arg1_ti;
+      if (ti.get_type() == kPOLYGON && ti.get_subtype() != kGEOGRAPHY &&
+          ti.get_output_srid() == 4326 &&
+          ti.get_input_srid() == ti.get_output_srid() &&
+          extract_geo_literal_wkt(
+              rex_function->getOperand(swap_args ? 1 - i : i))) {
+        lit_pos = i;
+        break;
+      }
+    }
+    const int pt_pos = 1 - lit_pos;
+    const auto& pt_ti = (pt_pos == 0) ? arg0_ti : arg1_ti;
+    if (lit_pos >= 0 && pt_ti.get_type() == kPOINT &&
+        (lit_pos == 0 || function_name == "ST_Intersects"sv)) {
+      const auto wkt = extract_geo_literal_wkt(
+          rex_function->getOperand(swap_args ? 1 - lit_pos : lit_pos));
+      CHECK(wkt);
+      if (lit_pos == 1) {
+        // Intersects is symmetric — move the literal into the arg0 slot the
+        // covering kernels expect (mirrors the compressed-coords swap below).
+        std::swap(geoargs0, geoargs1);
+        std::swap(arg0_ti, arg1_ti);
+        geoargs.clear();
+        geoargs.insert(geoargs.end(), geoargs0.begin(), geoargs0.end());
+        geoargs.insert(geoargs.end(), geoargs1.begin(), geoargs1.end());
+      }
+      std::vector<double> coords;
+      std::vector<double> bounds;
+      std::vector<int> ring_sizes;
+      std::vector<int> poly_rings;
+      SQLTypeInfo cov_ti;
+      cov_ti.set_output_srid(arg0_ti.get_output_srid());
+      if (Geospatial::GeoTypesFactory::getGeoColumns(
+              *wkt,
+              cov_ti,
+              coords,
+              bounds,
+              ring_sizes,
+              poly_rings,
+              /*validate_with_geos_if_available=*/false)) {
+        use_covering = heavydb::s2_covering_build(
+            coords, ring_sizes, /*max_cells=*/512, s2_covering);
+      }
+    }
+  }
+
   auto can_use_compressed_coords = [](const SQLTypeInfo& i0_ti,
                                       const Analyzer::ExpressionPtrVector& i0_operands,
                                       const SQLTypeInfo& i1_ti,
@@ -2453,13 +2515,15 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateBinaryGeoFunction(
             i0_ti.get_compression() == i1_ti.get_compression() &&
             i1_ti.get_input_srid() == i1_ti.get_output_srid());
   };
-  if (g_enable_geo_ops_on_uncompressed_coords && function_name == "ST_Contains"sv) {
+  if (!use_covering && g_enable_geo_ops_on_uncompressed_coords &&
+      function_name == "ST_Contains"sv) {
     if (can_use_compressed_coords(arg0_ti, geoargs0, arg1_ti, geoargs1)) {
       // Switch to Contains implementation working directly on uncompressed coords
       function_name = "ST_cContains";
     }
   }
-  if (g_enable_geo_ops_on_uncompressed_coords && function_name == "ST_Intersects"sv) {
+  if (!use_covering && g_enable_geo_ops_on_uncompressed_coords &&
+      function_name == "ST_Intersects"sv) {
     if (can_use_compressed_coords(arg0_ti, geoargs0, arg1_ti, geoargs1)) {
       // Switch to Intersects implementation working directly on uncompressed coords
       function_name = "ST_cIntersects";
@@ -2477,6 +2541,12 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateBinaryGeoFunction(
 
   std::string specialized_geofunc{function_name + suffix(arg0_ti.get_type()) +
                                   suffix(arg1_ti.get_type())};
+  if (use_covering) {
+    // "ST_Contains" -> "ST_CVR_Contains_Polygon_Point" — fixed shape because
+    // the covering path always normalizes to literal POLYGON arg0 x POINT arg1.
+    specialized_geofunc =
+        "ST_CVR_"s + function_name.substr(3) + "_Polygon_Point"s;
+  }
 
   if (arg0_ti.get_subtype() == kGEOGRAPHY && arg0_ti.get_output_srid() == 4326) {
     // Need to call geodesic runtime functions
@@ -2525,6 +2595,33 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateBinaryGeoFunction(
   Datum output_srid;
   output_srid.intval = arg0_ti.get_output_srid();
   geoargs.push_back(makeExpr<Analyzer::Constant>(kINT, false, output_srid));
+
+  if (use_covering) {
+    // Trailing ST_CVR_* args: sorted cell-id arrays (inside, maybe) packed
+    // as TINYINT bytes + the covering level. These ride the same
+    // array-constant codegen path as the literal's coord/ring arrays.
+    for (const auto* ids : {&s2_covering.inside_ids, &s2_covering.maybe_ids}) {
+      // Literal-array codegen supports no BIGINT subtype — pack each 64-bit
+      // cell id as 8 TINYINT bytes (little-endian, the same byte-level
+      // convention compressed-coord literals use); the kernel reinterprets.
+      std::list<std::shared_ptr<Analyzer::Expr>> id_exprs;
+      for (const auto id : *ids) {
+        const auto* bytes = reinterpret_cast<const uint8_t*>(&id);
+        for (size_t b = 0; b < sizeof(int64_t); ++b) {
+          Datum d;
+          d.tinyintval = static_cast<int8_t>(bytes[b]);
+          id_exprs.push_back(makeExpr<Analyzer::Constant>(kTINYINT, false, d));
+        }
+      }
+      SQLTypeInfo arr_ti = SQLTypeInfo(kARRAY, true);
+      arr_ti.set_subtype(kTINYINT);
+      arr_ti.set_size(ids->size() * sizeof(int64_t));
+      geoargs.push_back(makeExpr<Analyzer::Constant>(arr_ti, false, id_exprs));
+    }
+    Datum lvl;
+    lvl.intval = s2_covering.level;
+    geoargs.push_back(makeExpr<Analyzer::Constant>(kINT, false, lvl));
+  }
 
   // Some geo distance functions will be injected with a short-circuit threshold.
   // Threshold value would come from Geo comparison operations or from other outer
