@@ -25,6 +25,22 @@ std::vector<llvm::Value*> CodeGenerator::codegen(const Analyzer::Constant* const
   const auto& type_info = constant->get_type_info();
   const auto type =
       type_info.is_decimal() ? decimal_to_int_type(type_info) : type_info.get_type();
+  if (type_info.is_array()) {
+    // Non-hoisted array constants (e.g. folded geo literals in UPDATE targets,
+    // where literal hoisting is disabled) go through the ArrayExpr path.
+    // Elements are already-encoded values; strip GEOINT so codegenArrayExpr
+    // doesn't try to recompress them as double coords.
+    auto arr_ti = type_info;
+    if (arr_ti.get_compression() == kENCODING_GEOINT) {
+      arr_ti.set_compression(kENCODING_NONE);
+    }
+    Analyzer::ArrayExpr array_expr(
+        arr_ti,
+        Analyzer::ExpressionPtrVector(constant->get_value_list().begin(),
+                                      constant->get_value_list().end()),
+        constant->get_is_null());
+    return codegenArrayExpr(&array_expr, co);
+  }
   switch (type) {
     case kBOOLEAN:
       return {llvm::ConstantInt::get(get_int_type(8, cgen_state_->context_),
