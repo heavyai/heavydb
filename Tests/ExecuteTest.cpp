@@ -2031,6 +2031,46 @@ TEST_F(Select, GeoIntermediateResults) {
           dt);
       EXPECT_EQ(int64_t(2), v<int64_t>(rows));
     }
+    // M3/M4: computed geometry (ctor results) through join probe and
+    // build sides. The inner projection materializes a constructor
+    // result as a temp flatbuffer column; the join paths must resolve
+    // it identically to passthrough columns.
+    {
+      // ctor poly on rte 0 probe side.
+      const auto rows = run_simple_agg(
+          "SELECT COUNT(*) FROM (SELECT ST_GeomFromText('POLYGON((0 0,1 "
+          "0,1 1,0 1,0 0))') AS g FROM geo_insert2) t1 "
+          "JOIN geo_insert2 t2 ON ST_Intersects(t1.g, t2.pt1)",
+          dt);
+      EXPECT_EQ(int64_t(2), v<int64_t>(rows));
+    }
+    {
+      // ctor poly on rte 1 build side: bbox hash consumes synthesized
+      // bounds decoded from the constructor-result flatbuffer.
+      const auto rows = run_simple_agg(
+          "SELECT COUNT(*) FROM geo_insert2 t2 "
+          "JOIN (SELECT ST_GeomFromText('POLYGON((0 0,1 0,1 1,0 1,0 0))') AS g "
+          "FROM geo_insert2) t1 ON ST_Intersects(t1.g, t2.pt1)",
+          dt);
+      EXPECT_EQ(int64_t(2), v<int64_t>(rows));
+    }
+    {
+      // ctor point probe side of a range join.
+      const auto rows = run_simple_agg(
+          "SELECT COUNT(*) FROM (SELECT ST_GeomFromText('POINT(0 0)') AS p "
+          "FROM geo_insert2) t1 "
+          "JOIN geo_insert2 t2 ON ST_DWithin(t1.p, t2.pt1, 5.0)",
+          dt);
+      EXPECT_EQ(int64_t(2), v<int64_t>(rows));
+    }
+    // M5: GROUP BY geo is uniformly unsupported upstream (physical and
+    // temp columns throw the same "Group by geometry not supported").
+    EXPECT_ANY_THROW(run_simple_agg(
+        "SELECT COUNT(*) FROM (SELECT COUNT(*) AS n FROM (SELECT pt1 AS g "
+        "FROM geo_insert2) t GROUP BY g) u",
+        dt));
+    EXPECT_ANY_THROW(run_simple_agg(
+        "SELECT COUNT(*) FROM geo_insert2 GROUP BY pt1", dt));
     run_ddl_statement("DROP TABLE geo_insert2");
     run_ddl_statement("DROP TABLE geo_insert");
   }
