@@ -280,6 +280,20 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
     addOperator(new ST_Buffer());
     addOperator(new ST_ConcaveHull());
     addOperator(new ST_ConvexHull());
+    addOperator(new GeoUnaryConstructorFunction("ST_MakeValid"));
+    addOperator(new GeoUnaryConstructorFunction("ST_UnaryUnion"));
+    addOperator(new GeoUnaryConstructorFunction("ST_LineMerge"));
+    addOperator(new GeoUnaryConstructorFunction("ST_Polygonize"));
+    addOperator(new GeoUnaryConstructorFunction("ST_Force2D"));
+    addOperator(new GeoUnaryConstructorFunction("ST_Multi"));
+    addOperator(new GeoBinaryConstructorFunction("ST_LineInterpolatePoint",
+            true));
+    addOperator(new GeoBinaryConstructorFunction("ST_GeometryN", true));
+    // ST_CollectionExtract overloads: 1-arg defaults to polygon extract,
+    // 2-arg takes the explicit member-type scalar.
+    addOperator(new GeoUnaryConstructorFunction("ST_CollectionExtract"));
+    addOperator(new GeoBinaryConstructorFunction("ST_CollectionExtract",
+            true));
     addOperator(new ST_Intersection());
     addOperator(new ST_Union());
     addOperator(new ST_Difference());
