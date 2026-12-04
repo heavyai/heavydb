@@ -2228,6 +2228,8 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateFunction(
                    "ST_MakeLine"sv,
                    "ST_Centroid"sv,
                    "ST_SetSRID"sv,
+                   "ST_Force2D"sv,
+                   "ST_Multi"sv,
                    "ST_Point"sv,  // TODO: where should this and below live?
                    "ST_PointN"sv,
                    "ST_StartPoint"sv,
