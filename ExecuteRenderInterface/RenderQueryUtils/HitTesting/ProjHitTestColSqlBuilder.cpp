@@ -324,7 +324,16 @@ std::string ProjHitTestColSqlBuilder::visitFunctionOper(
                                    "ST_Union"sv,
                                    "ST_Buffer"sv,
                                    "ST_IsEmpty"sv,
-                                   "ST_IsValid"sv)) {
+                                   "ST_IsValid"sv,
+                                   "ST_MakeValid"sv,
+                                   "ST_UnaryUnion"sv,
+                                   "ST_LineMerge"sv,
+                                   "ST_Polygonize"sv,
+                                   "ST_LineInterpolatePoint"sv,
+                                   "ST_GeometryN"sv,
+                                   "ST_CollectionExtract"sv,
+                                   "ST_Force2D"sv,
+                                   "ST_Multi"sv)) {
       // Throw an error for a handful of known translated geo functions. These can be
       // found in RelAlgTranslator::translateFunction
       THROW_VISITOR_ERROR(expr,
