@@ -20309,6 +20309,20 @@ TEST(Update, GeoColumns) {
     EXPECT_EQ(int64_t(2), v<int64_t>(run_simple_agg(
                               "SELECT COUNT(*) FROM geo_upd WHERE ST_X(pt) = 3", dt)));
 
+    // U3 (temp source): scalar subqueries returning geo materialize as
+    // GeoTargetValue/WKT and are rebuilt into a GeoConstant -- covers both
+    // a physical-column subquery and one routed through an intermediate.
+    run_multiple_agg(
+        "UPDATE geo_upd SET pt = (SELECT pt2 FROM geo_upd WHERE i = 2) "
+        "WHERE i = 1", dt);
+    EXPECT_DOUBLE_EQ(
+        7.0, v<double>(run_simple_agg("SELECT ST_X(pt) FROM geo_upd WHERE i = 1", dt)));
+    run_multiple_agg(
+        "UPDATE geo_upd SET pt = (SELECT g FROM (SELECT pt2 AS g FROM "
+        "geo_upd WHERE i = 2) s) WHERE i = 1", dt);
+    EXPECT_DOUBLE_EQ(
+        7.0, v<double>(run_simple_agg("SELECT ST_X(pt) FROM geo_upd WHERE i = 1", dt)));
+
     run_ddl_statement("drop table if exists geo_upd;");
   }
 }
