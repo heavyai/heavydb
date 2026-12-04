@@ -30,6 +30,7 @@
 #include "DataMgr/FileMgr/CachingFileMgr.h"
 #include "DataMgr/FileMgr/FileMgr.h"
 #include "DataMgr/FileMgr/GlobalFileMgr.h"
+#include "DataMgr/FileMgr/TableMetadataPolicy.h"
 #include "DataMgrTestHelpers.h"
 #include "Shared/File.h"
 #include "Shared/file_delete.h"
@@ -929,6 +930,8 @@ class AbstractFileMgrTest : public testing::Test {
 
 class FileMgrTest : public AbstractFileMgrTest {
  protected:
+  using MetadataPolicy = fn::TableMetadataPolicy;
+
   void SetUp() override {
     initializeGlobalFileMgr();
     initializeChunk(1);
@@ -940,6 +943,10 @@ class FileMgrTest : public AbstractFileMgrTest {
   }
 
   fn::FileMgr* getFileMgr() { return global_file_mgr_->getFileMgr(db_id, tb_id); }
+
+  void setMetadataPolicy(MetadataPolicy policy) {
+    global_file_mgr_->setTableMetadataPolicy(db_id, tb_id, policy);
+  }
 
   void initializeChunk(int32_t value) {
     auto file_mgr = getFileMgr();
@@ -1096,6 +1103,7 @@ TEST_F(FileBufferLayoutTest, SidecarMustListFilesContainingCommittedPages) {
     global_file_mgr_ =
         std::make_unique<fn::GlobalFileMgr>(0, path.string(), 2, 4096, 4096);
     setMaxRollbackEpochs(0);
+    setMetadataPolicy(MetadataPolicy::SidecarOnly);
     auto* mgr = getFileMgr();
     auto* buffer = mgr->createBuffer(key);
     buffer->initEncoder(SQLTypeInfo{kINT});
@@ -1136,6 +1144,7 @@ TEST_P(FileBufferModelTest, CheckpointSpansAndSnapshotMatchModel) {
   if (sidecar) {
     setMaxRollbackEpochs(0);
   }
+  setMetadataPolicy(sidecar ? MetadataPolicy::SidecarOnly : MetadataPolicy::Pages);
   const ChunkKey key{db_id, tb_id, 77, 0};
   auto* buffer = getFileMgr()->createBuffer(key);
   buffer->initEncoder(SQLTypeInfo{kINT});
@@ -1718,8 +1727,134 @@ TEST_F(FileMgrTest, file_mgr_manifests_are_opt_in) {
   EXPECT_EQ(value, std::vector<int32_t>({1}));
 }
 
+TEST_F(FileMgrTest, MetadataCapabilitiesLeaveOrdinaryTablesOnPages) {
+  FileMgrManifestsGuard manifests{true};
+  FileBufferMetadataSidecarOnlyGuard sidecars{true};
+  setMaxRollbackEpochs(0);
+  // No catalog policy registered for this table: the default is PAGES even when
+  // both optional writers are available and the table retains no rollback history.
+  const ChunkKey key{db_id, tb_id, 2, 0};
+  TestHelpers::TestBuffer source{SQLTypeInfo{kINT}};
+  std::vector<int32_t> values{5, -8, 12};
+  append_data(&source, values);
+  // Opt a different table in on the same manager so a process-wide layout leak
+  // cannot pass just because no table has requested sidecars yet.
+  fn::FileMgrParams params;
+  params.max_rollback_epochs = 0;
+  global_file_mgr_->setTableMetadataPolicy(
+      db_id, empty_tb_id, MetadataPolicy::SidecarOnly);
+  global_file_mgr_->setFileMgrParams(db_id, empty_tb_id, params);
+  auto* other = global_file_mgr_->getFileMgr(empty_key);
+  TestHelpers::TestBuffer other_source{SQLTypeInfo{kINT}};
+  std::vector<int32_t> other_values{17, 31};
+  append_data(&other_source, other_values);
+  other->putBuffer(empty_key, &other_source);
+  other->checkpoint();
+  global_file_mgr_->closeFileMgr(db_id, empty_tb_id);
+  other = global_file_mgr_->getFileMgr(empty_key);
+  auto* opted_in = other->getBuffer(empty_key);
+  ASSERT_EQ(opted_in->numMetadataPages(), size_t{0});
+  compare_buffers_and_metadata(&other_source, opted_in);
+  auto* fm = getFileMgr();
+  fm->putBuffer(key, &source);
+  fm->checkpoint();
+  global_file_mgr_->closeFileMgr(db_id, tb_id);
+  fm = getFileMgr();
+  EXPECT_EQ(readFileMgrVersion(), fn::FileMgr::DEFAULT_FILE_MGR_VERSION);
+  EXPECT_FALSE(fs::exists(fm->getFilePath(kPageHeaderManifestFilename).string()));
+  EXPECT_FALSE(fs::exists(fm->getFilePath(kFileBufferMetadataManifestFilename).string()));
+  auto* buffer = fm->getBuffer(key);
+  ASSERT_GT(buffer->numMetadataPages(), size_t{0});
+  compare_buffers_and_metadata(&source, buffer);
+}
+
+TEST_F(FileMgrTest, MetadataCacheReopensFromPagesWithoutOptionalFiles) {
+  FileMgrManifestsGuard manifests{true};
+  FileBufferMetadataSidecarOnlyGuard sidecars{true};
+  const ChunkKey key{db_id, tb_id, 2, 0};
+  TestHelpers::TestBuffer source{SQLTypeInfo{kINT}};
+  std::vector<int32_t> values{-9, 4, 28};
+  append_data(&source, values);
+  global_file_mgr_->closeFileMgr(db_id, tb_id);
+  setMetadataPolicy(MetadataPolicy::SidecarCache);
+  setMaxRollbackEpochs(0);
+  auto* fm = getFileMgr();
+  fm->putBuffer(key, &source);
+  fm->checkpoint();
+  global_file_mgr_->closeFileMgr(db_id, tb_id);
+  fm = getFileMgr();
+  ASSERT_EQ(readFileMgrVersion(), fn::FileMgr::DEFAULT_FILE_MGR_VERSION);
+  ASSERT_GT(fm->getBuffer(key)->numMetadataPages(), size_t{0});
+  const auto headers = fm->getFilePath(kPageHeaderManifestFilename).string();
+  const auto metadata = fm->getFilePath(kFileBufferMetadataManifestFilename).string();
+  global_file_mgr_->closeFileMgr(db_id, tb_id);
+  // Both files are disposable. No required metadata or physical pages are modified.
+  ASSERT_TRUE(fs::remove(headers));
+  ASSERT_TRUE(fs::remove(metadata));
+  for (bool enabled : {false, true}) {
+    SCOPED_TRACE(enabled);
+    FileMgrManifestsGuard cache_writer{enabled};
+    fm = getFileMgr();
+    auto* buffer = fm->getBuffer(key);
+    ASSERT_GT(buffer->numMetadataPages(), size_t{0});
+    compare_buffers_and_metadata(&source, buffer);
+    EXPECT_EQ(enabled, fs::exists(headers));
+    global_file_mgr_->closeFileMgr(db_id, tb_id);
+  }
+}
+
+TEST_F(FileMgrTest, DurableSidecarReusesOptionalPageHeadersOnlyWhenRequested) {
+  FileMgrManifestsGuard manifests{true};
+  FileBufferMetadataSidecarOnlyGuard sidecars{true};
+  setMaxRollbackEpochs(0);
+  setMetadataPolicy(MetadataPolicy::SidecarOnly);
+  const auto headers = getFileMgr()->getFilePath(kPageHeaderManifestFilename).string();
+  const auto metadata =
+      getFileMgr()->getFilePath(kFileBufferMetadataManifestFilename).string();
+  global_file_mgr_->closeFileMgr(db_id, tb_id);
+  auto* fm = getFileMgr();
+  ASSERT_EQ(readFileMgrVersion(), fn::FileMgr::DEFAULT_FILE_MGR_VERSION);
+  ASSERT_FALSE(fs::exists(headers));  // ONLY registered, but storage is still v2.
+
+  const ChunkKey key{db_id, tb_id, 2, 0};
+  TestHelpers::TestBuffer expected{SQLTypeInfo{kINT}};
+  std::vector<int32_t> values{12, -6, 19};
+  append_data(&expected, values);
+  fm->putBuffer(key, &expected);
+  fm->checkpoint();
+  ASSERT_TRUE(fs::exists(metadata));
+  ASSERT_FALSE(fs::exists(headers));
+  const auto reopen = [&] {
+    global_file_mgr_->closeFileMgr(db_id, tb_id);
+    auto* buffer = getFileMgr()->getBuffer(key);
+    ASSERT_EQ(readFileMgrVersion(), fn::FileMgr::SIDECAR_METADATA_FILE_MGR_VERSION);
+    ASSERT_EQ(buffer->numMetadataPages(), size_t{0});
+    compare_buffers_and_metadata(&expected, buffer);
+  };
+
+  {
+    FileMgrManifestsGuard disabled{false};
+    ASSERT_NO_FATAL_FAILURE(reopen());
+    EXPECT_FALSE(fs::exists(headers));
+  }
+  setMetadataPolicy(MetadataPolicy::Pages);
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  EXPECT_FALSE(fs::exists(headers));
+
+  setMetadataPolicy(MetadataPolicy::SidecarOnly);
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_GT(fs::file_size(headers), size_t{0});
+  // Pin the valid inode outside the table directory. A scan in this writable
+  // configuration replaces the cache file; a hit leaves this link equivalent.
+  const auto cached_headers = fs::path(kTestDataDir) / "saved_header_cache";
+  fs::create_hard_link(headers, cached_headers);
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  EXPECT_TRUE(fs::equivalent(headers, cached_headers));
+}
+
 TEST_F(FileMgrTest, file_buffer_metadata_manifest_falls_back_to_metadata_pages) {
   FileMgrManifestsGuard manifests_guard{true};
+  setMetadataPolicy(MetadataPolicy::SidecarCache);
   NativeStorageCompressionGuard compression_guard{true, "lz4", 1024};
   const ChunkKey compressed_key{db_id, tb_id, 48, 0};
   constexpr size_t element_count = 4096;
@@ -1755,6 +1890,7 @@ TEST_F(FileMgrTest, file_buffer_metadata_manifest_falls_back_to_metadata_pages) 
 
 TEST_F(FileMgrTest, page_header_manifest_rejects_same_timestamp_file_change) {
   FileMgrManifestsGuard manifests_guard{true};
+  setMetadataPolicy(MetadataPolicy::SidecarCache);
   auto file_mgr = getFileMgr();
   global_file_mgr_->closeFileMgr(db_id, tb_id);
 
@@ -1827,6 +1963,7 @@ TEST_F(FileMgrTest, page_header_manifest_rejects_same_timestamp_file_change) {
 
 TEST_F(FileMgrTest, file_buffer_metadata_manifest_reopens_without_metadata_page_read) {
   FileMgrManifestsGuard manifests_guard{true};
+  setMetadataPolicy(MetadataPolicy::SidecarCache);
   NativeStorageCompressionGuard compression_guard{true, "lz4", 1024};
   const ChunkKey compressed_key{db_id, tb_id, 49, 0};
   constexpr size_t element_count = 4096;
@@ -1868,6 +2005,7 @@ TEST_F(FileMgrTest, file_buffer_metadata_sidecar_only_reopens_without_metadata_p
   setMaxRollbackEpochs(0);
   NativeStorageCompressionGuard compression_guard{true, "lz4", 1024};
   FileBufferMetadataSidecarOnlyGuard sidecar_only_guard{true};
+  setMetadataPolicy(MetadataPolicy::SidecarOnly);
   const ChunkKey compressed_key{db_id, tb_id, 50, 0};
   constexpr size_t element_count = 4096;
 
@@ -1906,6 +2044,8 @@ TEST_F(FileMgrTest, file_buffer_metadata_sidecar_reopens_large_compression_metad
   setMaxRollbackEpochs(0);
   NativeStorageCompressionGuard compression_guard{true, "lz4", 64};
   FileBufferMetadataSidecarOnlyGuard sidecar_only_guard{true};
+  setMetadataPolicy(MetadataPolicy::SidecarOnly);
+  global_file_mgr_->rewriteTableMetadata(db_id, tb_id);
   const ChunkKey compressed_key{db_id, tb_id, 76, 0};
 
   TestHelpers::TestBuffer source_buffer{SQLTypeInfo{kINT}};
@@ -1930,14 +2070,37 @@ TEST_F(FileMgrTest, file_buffer_metadata_sidecar_reopens_large_compression_metad
   ASSERT_EQ(file_buffer->storageCompressionFrameSize(), size_t(64));
   ASSERT_EQ(file_buffer->numMetadataPages(), size_t(0));
   compare_buffers_and_metadata(&source_buffer, file_buffer);
+
+  // The default chunk fits in one page, but the compressed chunk does not.
+  // A refused downgrade must leave both committed representations readable.
+  ASSERT_EQ(file_mgr->getBuffer(default_key)->numMetadataPages(), size_t{0});
+  setMetadataPolicy(MetadataPolicy::Pages);
+  const auto epoch = file_mgr->lastCheckpointedEpoch();
+  run_and_catch([&] { global_file_mgr_->rewriteTableMetadata(db_id, tb_id); },
+                "does not fit in the physical metadata page");
+  EXPECT_EQ(file_mgr->lastCheckpointedEpoch(), epoch);
+  EXPECT_EQ(file_mgr->getBuffer(default_key)->numMetadataPages(), size_t{0});
+  global_file_mgr_->closeFileMgr(db_id, tb_id);
+  file_mgr = getFileMgr();
+  EXPECT_EQ(file_mgr->lastCheckpointedEpoch(), epoch);
+  EXPECT_EQ(readFileMgrVersion(), fn::FileMgr::SIDECAR_METADATA_FILE_MGR_VERSION);
+  auto* small = file_mgr->getBuffer(default_key);
+  ASSERT_EQ(small->numMetadataPages(), size_t{0});
+  int32_t value{};
+  small->read(reinterpret_cast<int8_t*>(&value), sizeof(value));
+  EXPECT_EQ(1, value);
+  file_buffer = file_mgr->getBuffer(compressed_key);
+  ASSERT_EQ(file_buffer->numMetadataPages(), size_t{0});
+  compare_buffers_and_metadata(&source_buffer, file_buffer);
 }
 
 TEST_F(FileMgrTest, file_buffer_metadata_sidecar_rejects_oversized_payload) {
   setMaxRollbackEpochs(0);
   FileBufferMetadataSidecarOnlyGuard sidecar_only_guard{true};
+  setMetadataPolicy(MetadataPolicy::SidecarOnly);
 
   auto file_mgr = getFileMgr();
-  file_mgr->checkpoint();
+  global_file_mgr_->rewriteTableMetadata(db_id, tb_id);
   auto file_buffer = file_mgr->getBuffer(default_key, sizeof(int32_t));
   ASSERT_EQ(file_buffer->numMetadataPages(), size_t(0));
   const auto manifest_path =
@@ -1968,17 +2131,26 @@ TEST_F(FileMgrTest, file_buffer_metadata_sidecar_rejects_oversized_payload) {
 
 TEST_F(FileMgrTest, file_buffer_metadata_sidecar_version_downgrades_after_restore) {
   setMaxRollbackEpochs(0);
+  FileMgrManifestsGuard manifests_guard{false};
   FileBufferMetadataSidecarOnlyGuard sidecar_only_guard{true};
+  setMetadataPolicy(MetadataPolicy::SidecarOnly);
 
   auto file_mgr = getFileMgr();
-  file_mgr->checkpoint();
+  global_file_mgr_->rewriteTableMetadata(db_id, tb_id);
   auto file_buffer = file_mgr->getBuffer(default_key, sizeof(int32_t));
   ASSERT_EQ(file_buffer->numMetadataPages(), size_t(0));
   ASSERT_EQ(readFileMgrVersion(), fn::FileMgr::SIDECAR_METADATA_FILE_MGR_VERSION);
 
+  setMetadataPolicy(MetadataPolicy::Pages);
+  {
+    FileBufferMetadataSidecarOnlyGuard disabled{false};
+    EXPECT_THROW(global_file_mgr_->validateTableStorageForRollback(db_id, tb_id, 0),
+                 std::runtime_error);
+    global_file_mgr_->rewriteTableMetadata(db_id, tb_id);
+    EXPECT_NO_THROW(global_file_mgr_->validateTableStorageForRollback(db_id, tb_id, 0));
+  }
   setMaxRollbackEpochs(1);
   file_mgr = getFileMgr();
-  file_mgr->checkpoint();
   file_buffer = file_mgr->getBuffer(default_key, sizeof(int32_t));
   ASSERT_GT(file_buffer->numMetadataPages(), size_t(0));
   ASSERT_EQ(readFileMgrVersion(), fn::FileMgr::DEFAULT_FILE_MGR_VERSION);
@@ -1988,14 +2160,18 @@ TEST_F(FileMgrTest, file_buffer_metadata_sidecar_version_downgrades_after_restor
   file_buffer = file_mgr->getBuffer(default_key, sizeof(int32_t));
   ASSERT_GT(file_buffer->numMetadataPages(), size_t(0));
   ASSERT_EQ(readFileMgrVersion(), fn::FileMgr::DEFAULT_FILE_MGR_VERSION);
+  int32_t value{};
+  file_buffer->read(reinterpret_cast<int8_t*>(&value), sizeof(value));
+  EXPECT_EQ(value, 1);
 }
 
 TEST_F(FileMgrTest, file_buffer_metadata_sidecar_checksum_rejects_corruption) {
   setMaxRollbackEpochs(0);
   FileBufferMetadataSidecarOnlyGuard sidecar_only_guard{true};
+  setMetadataPolicy(MetadataPolicy::SidecarOnly);
 
   auto file_mgr = getFileMgr();
-  file_mgr->checkpoint();
+  global_file_mgr_->rewriteTableMetadata(db_id, tb_id);
   auto file_buffer = file_mgr->getBuffer(default_key, sizeof(int32_t));
   ASSERT_EQ(file_buffer->numMetadataPages(), size_t(0));
   const auto manifest_path =
@@ -2020,9 +2196,10 @@ TEST_F(FileMgrTest, file_buffer_metadata_sidecar_checksum_rejects_corruption) {
 TEST_F(FileMgrTest, file_buffer_metadata_sidecar_reopens_version_one_manifest) {
   setMaxRollbackEpochs(0);
   FileBufferMetadataSidecarOnlyGuard sidecar_only_guard{true};
+  setMetadataPolicy(MetadataPolicy::SidecarOnly);
 
   auto file_mgr = getFileMgr();
-  file_mgr->checkpoint();
+  global_file_mgr_->rewriteTableMetadata(db_id, tb_id);
   auto file_buffer = file_mgr->getBuffer(default_key, sizeof(int32_t));
   ASSERT_EQ(file_buffer->numMetadataPages(), size_t(0));
   const auto manifest_path =
@@ -2052,9 +2229,10 @@ TEST_F(FileMgrTest, file_buffer_metadata_sidecar_reopens_version_one_manifest) {
 TEST_F(FileMgrTest, file_buffer_metadata_sidecar_requires_sidecar_file_mgr_version) {
   setMaxRollbackEpochs(0);
   FileBufferMetadataSidecarOnlyGuard sidecar_only_guard{true};
+  setMetadataPolicy(MetadataPolicy::SidecarOnly);
 
   auto file_mgr = getFileMgr();
-  file_mgr->checkpoint();
+  global_file_mgr_->rewriteTableMetadata(db_id, tb_id);
   auto file_buffer = file_mgr->getBuffer(default_key, sizeof(int32_t));
   ASSERT_EQ(file_buffer->numMetadataPages(), size_t(0));
   ASSERT_EQ(readFileMgrVersion(), fn::FileMgr::SIDECAR_METADATA_FILE_MGR_VERSION);
@@ -2094,45 +2272,55 @@ TEST_F(FileMgrTest, file_buffer_metadata_sidecar_requires_sidecar_file_mgr_versi
   }
 
   FileMgrManifestsGuard manifests_guard{true};
+  setMetadataPolicy(MetadataPolicy::SidecarCache);
   run_and_catch([&] { getFileMgr(); },
                 "sidecar-only metadata record requires the sidecar FileMgr version");
 }
 
-TEST_F(FileMgrTest, file_buffer_metadata_sidecar_only_checkpoint_converts_clean_chunk) {
+TEST_F(FileMgrTest, MetadataOnlyRequiresExplicitConversionOfExistingChunks) {
   setMaxRollbackEpochs(0);
+  FileBufferMetadataSidecarOnlyGuard sidecars{true};
+  FileMgrManifestsGuard manifests{false};
   const ChunkKey key{db_id, tb_id, 51, 0};
-  constexpr size_t element_count = 4096;
-
+  const ChunkKey new_key{db_id, tb_id, 51, 1};
   TestHelpers::TestBuffer source_buffer{SQLTypeInfo{kINT}};
-  std::vector<int32_t> data(element_count, 53);
+  std::vector<int32_t> data{53, 4};
   append_data(&source_buffer, data);
-
   auto file_mgr = getFileMgr();
-  fn::FileBuffer* file_buffer{nullptr};
-  {
-    FileBufferMetadataSidecarOnlyGuard sidecar_only_guard{false};
-    file_buffer = file_mgr->putBuffer(key, &source_buffer);
-    file_mgr->checkpoint();
-    ASSERT_GT(file_buffer->numMetadataPages(), size_t(0));
-  }
+  auto* old = file_mgr->putBuffer(key, &source_buffer);
+  file_mgr->checkpoint();
+  ASSERT_GT(old->numMetadataPages(), size_t{0});
 
-  {
-    FileBufferMetadataSidecarOnlyGuard sidecar_only_guard{true};
-    ASSERT_FALSE(file_buffer->isDirty());
-    file_mgr->checkpoint();
-    ASSERT_EQ(file_buffer->numMetadataPages(), size_t(0));
+  setMetadataPolicy(MetadataPolicy::SidecarOnly);
+  std::vector<int32_t> tail{-3, 91};
+  append_data(old, tail);
+  append_data(&source_buffer, tail);
+  TestHelpers::TestBuffer new_source{SQLTypeInfo{kINT}};
+  std::vector<int32_t> new_data{7, -11};
+  append_data(&new_source, new_data);
+  file_mgr->putBuffer(new_key, &new_source);
+  file_mgr->checkpoint();
+  global_file_mgr_->closeFileMgr(db_id, tb_id);
+  file_mgr = getFileMgr();
+  old = file_mgr->getBuffer(key);
+  auto* added = file_mgr->getBuffer(new_key);
+  ASSERT_GT(file_mgr->getBuffer(default_key)->numMetadataPages(), size_t{0});
+  ASSERT_GT(old->numMetadataPages(), size_t{0});
+  ASSERT_EQ(added->numMetadataPages(), size_t{0});
+  ASSERT_EQ(readFileMgrVersion(), fn::FileMgr::SIDECAR_METADATA_FILE_MGR_VERSION);
+  compare_buffers_and_metadata(&source_buffer, old);
+  compare_buffers_and_metadata(&new_source, added);
 
-    const auto manifest_path =
-        fs::path(file_mgr->getFilePath(kFileBufferMetadataManifestFilename).string());
-    ASSERT_TRUE(fs::exists(manifest_path));
-
-    global_file_mgr_->closeFileMgr(db_id, tb_id);
-
-    file_mgr = getFileMgr();
-    file_buffer = file_mgr->getBuffer(key, source_buffer.size());
-    ASSERT_EQ(file_buffer->numMetadataPages(), size_t(0));
-    compare_buffers_and_metadata(&source_buffer, file_buffer);
-  }
+  global_file_mgr_->rewriteTableMetadata(db_id, tb_id);
+  global_file_mgr_->closeFileMgr(db_id, tb_id);
+  file_mgr = getFileMgr();
+  old = file_mgr->getBuffer(key);
+  added = file_mgr->getBuffer(new_key);
+  EXPECT_EQ(file_mgr->getBuffer(default_key)->numMetadataPages(), size_t{0});
+  EXPECT_EQ(old->numMetadataPages(), size_t{0});
+  EXPECT_EQ(added->numMetadataPages(), size_t{0});
+  compare_buffers_and_metadata(&source_buffer, old);
+  compare_buffers_and_metadata(&new_source, added);
 }
 
 TEST_F(FileMgrTest, file_buffer_metadata_sidecar_only_survives_flag_disable) {
@@ -2147,6 +2335,7 @@ TEST_F(FileMgrTest, file_buffer_metadata_sidecar_only_survives_flag_disable) {
 
   {
     FileBufferMetadataSidecarOnlyGuard sidecar_only_guard{true};
+    setMetadataPolicy(MetadataPolicy::SidecarOnly);
     auto file_mgr = getFileMgr();
     auto file_buffer = file_mgr->putBuffer(key, &source_buffer);
     file_mgr->checkpoint();
@@ -2156,11 +2345,21 @@ TEST_F(FileMgrTest, file_buffer_metadata_sidecar_only_survives_flag_disable) {
 
   {
     FileBufferMetadataSidecarOnlyGuard sidecar_only_guard{false};
+    // Simulate opening v3 storage before Catalog has supplied a policy to a new GFM.
+    global_file_mgr_ = std::make_unique<fn::GlobalFileMgr>(0, kTestDataDir, 0);
     auto file_mgr = getFileMgr();
+    ASSERT_EQ(readFileMgrVersion(), fn::FileMgr::SIDECAR_METADATA_FILE_MGR_VERSION);
+    ASSERT_GT(file_mgr->getBuffer(default_key)->numMetadataPages(), size_t{0});
     auto file_buffer = file_mgr->getBuffer(key, source_buffer.size());
     ASSERT_EQ(file_buffer->numMetadataPages(), size_t(0));
     compare_buffers_and_metadata(&source_buffer, file_buffer);
 
+    setMaxRollbackEpochs(0);
+    file_mgr = getFileMgr();
+    setMetadataPolicy(MetadataPolicy::SidecarOnly);
+    EXPECT_THROW(file_mgr->createBuffer(new_key), std::runtime_error);
+    EXPECT_FALSE(file_mgr->isBufferOnDevice(new_key));
+    setMetadataPolicy(MetadataPolicy::Pages);
     TestHelpers::TestBuffer new_source{SQLTypeInfo{kINT}};
     append_data(&new_source, data);
     file_mgr->putBuffer(new_key, &new_source);
@@ -2180,6 +2379,7 @@ TEST_F(FileMgrTest, file_buffer_metadata_sidecar_only_survives_flag_disable) {
 TEST_F(FileMgrTest, file_buffer_metadata_sidecar_only_recovers_pending_manifest) {
   setMaxRollbackEpochs(0);
   FileBufferMetadataSidecarOnlyGuard sidecar_only_guard{true};
+  setMetadataPolicy(MetadataPolicy::SidecarOnly);
   const ChunkKey key{db_id, tb_id, 56, 0};
 
   TestHelpers::TestBuffer source_buffer{SQLTypeInfo{kINT}};
@@ -2247,6 +2447,7 @@ TEST_F(FileMgrTest, native_storage_compression_sidecar_preserves_requested_frame
   setMaxRollbackEpochs(0);
   NativeStorageCompressionGuard compression_guard{true, "lz4", 64};
   FileBufferMetadataSidecarOnlyGuard sidecar_only_guard{true};
+  setMetadataPolicy(MetadataPolicy::SidecarOnly);
   const ChunkKey compressed_key{db_id, tb_id, 76, 0};
   constexpr size_t element_count = 65536;
 
@@ -2265,18 +2466,34 @@ TEST_F(FileMgrTest, native_storage_compression_sidecar_preserves_requested_frame
 
 #ifdef HAVE_NVCOMP_GDEFLATE
 TEST_F(FileMgrTest, native_storage_gdeflate_requires_sidecar_only_metadata) {
+  setMaxRollbackEpochs(0);
   NativeStorageCompressionGuard compression_guard{true, "gdeflate", 64 * 1024};
   FileBufferMetadataSidecarOnlyGuard sidecar_only_guard{false};
 
   EXPECT_THROW(fn::validate_native_storage_compression_config(
                    fn::configured_native_storage_compression()),
                std::invalid_argument);
+
+  FileMgrManifestsGuard manifests{true};
+  fn::g_enable_file_buffer_metadata_sidecar_only = true;
+  const ChunkKey key{db_id, tb_id, 78, 0};
+  auto* fm = getFileMgr();
+  const auto epoch = fm->lastCheckpointedEpoch();
+  for (auto policy : {MetadataPolicy::Pages, MetadataPolicy::SidecarCache}) {
+    setMetadataPolicy(policy);
+    TestHelpers::TestBuffer source{std::vector<int32_t>(4096, 43)};
+    run_and_catch([&] { fm->putBuffer(key, &source); },
+                  "require STORAGE_METADATA='SIDECAR_ONLY'");
+    EXPECT_FALSE(fm->isBufferOnDevice(key));
+    EXPECT_EQ(epoch, fm->lastCheckpointedEpoch());
+  }
 }
 
 TEST_F(FileMgrTest, native_storage_gdeflate_rejects_rollback_tables) {
   setMaxRollbackEpochs(1);
   NativeStorageCompressionGuard compression_guard{true, "gdeflate", 64 * 1024};
   FileBufferMetadataSidecarOnlyGuard sidecar_only_guard{true};
+  setMetadataPolicy(MetadataPolicy::SidecarOnly);
   const ChunkKey compressed_key{db_id, tb_id, 78, 0};
   TestHelpers::TestBuffer source_buffer{SQLTypeInfo{kINT}};
   std::vector<int32_t> data(4096, 43);
@@ -2304,6 +2521,7 @@ TEST_F(FileMgrTest, native_storage_gdeflate_sidecar_checkpoint_reopens) {
   constexpr size_t frame_size = 64 * 1024;
   NativeStorageCompressionGuard compression_guard{true, "gdeflate", frame_size, 1};
   FileBufferMetadataSidecarOnlyGuard sidecar_only_guard{true};
+  setMetadataPolicy(MetadataPolicy::SidecarOnly);
   const ChunkKey compressed_key{db_id, tb_id, 77, 0};
 
   TestHelpers::TestBuffer source_buffer{SQLTypeInfo{kINT}};
@@ -2354,6 +2572,48 @@ TEST_F(FileMgrTest, native_storage_gdeflate_sidecar_checkpoint_reopens) {
     file_buffer->read(reinterpret_cast<int8_t*>(recovered.data()), source_buffer.size());
     EXPECT_EQ(recovered, data);
   }
+}
+
+TEST_F(FileMgrTest, StoredGdeflateRequiresPayloadRewriteBeforeMetadataDowngrade) {
+  setMaxRollbackEpochs(0);
+  FileBufferMetadataSidecarOnlyGuard sidecars{true};
+  NativeStorageCompressionGuard compression{true, "gdeflate", 64 * 1024, 1};
+  setMetadataPolicy(MetadataPolicy::SidecarOnly);
+  const ChunkKey key{db_id, tb_id, 77, 0};
+  TestHelpers::TestBuffer source{std::vector<int32_t>(32768, 37)};
+  auto* fm = getFileMgr();
+  ASSERT_TRUE(fm->putBuffer(key, &source)->isGdeflateStorageCompressed());
+  fm->checkpoint();
+  setMetadataPolicy(MetadataPolicy::Pages);
+  global_file_mgr_->closeFileMgr(db_id, tb_id);
+  fm = getFileMgr();
+  const auto epoch = fm->lastCheckpointedEpoch();
+  auto* buf = fm->getBuffer(key);
+  ASSERT_TRUE(buf->isGdeflateStorageCompressed());
+  ASSERT_EQ(size_t{0}, buf->numMetadataPages());
+  run_and_catch([&] { global_file_mgr_->rewriteTableMetadata(db_id, tb_id); },
+                "stored or pending GDeflate");
+  const auto validate_retention = [&] {
+    global_file_mgr_->validateTableStorageForRollback(db_id, tb_id, 0);
+  };
+  run_and_catch(validate_retention, "stored or pending GDeflate");
+  EXPECT_EQ(epoch, fm->lastCheckpointedEpoch());
+  compare_buffers_and_metadata(&source, buf);
+
+  const fn::NativeStorageCompressionConfig none{false, "none", 0};
+  ASSERT_EQ(size_t{1}, fm->rewriteStoragePayloadsWithPrefix(key, none).chunks_rewritten);
+  fm->checkpoint();
+  ASSERT_FALSE(buf->isStorageCompressed());
+  ASSERT_EQ(size_t{0}, buf->numMetadataPages());
+  run_and_catch(validate_retention, "sidecar-only metadata is stored or pending");
+  global_file_mgr_->rewriteTableMetadata(db_id, tb_id);
+  ASSERT_NO_THROW(validate_retention());
+  setMaxRollbackEpochs(1);
+  global_file_mgr_->closeFileMgr(db_id, tb_id);
+  buf = getFileMgr()->getBuffer(key);
+  EXPECT_FALSE(buf->isStorageCompressed());
+  ASSERT_GT(buf->numMetadataPages(), size_t{0});
+  compare_buffers_and_metadata(&source, buf);
 }
 #endif
 
@@ -2488,6 +2748,7 @@ TEST_F(FileMgrTest, native_storage_bitcomp_codecs_checkpoint_reopen) {
   setMaxRollbackEpochs(0);
   constexpr size_t frame_size = 64 * 1024;
   FileBufferMetadataSidecarOnlyGuard sidecar_only_guard{true};
+  setMetadataPolicy(MetadataPolicy::SidecarOnly);
   int column_id = 79;
   for (const std::string codec : {"bitcomp-sparse", "bitcomp-default"}) {
     SCOPED_TRACE(codec);
@@ -2536,6 +2797,7 @@ TEST_F(FileMgrTest, native_storage_adaptive_codec_selects_smallest_representatio
   NativeStorageCompressionGuard compression_guard{true, "adaptive", frame_size};
   FileBufferMetadataSidecarOnlyGuard sidecar_only_guard{true};
   setMaxRollbackEpochs(0);
+  setMetadataPolicy(MetadataPolicy::SidecarOnly);
 
   TestHelpers::TestBuffer source_buffer{SQLTypeInfo{kINT}};
   std::vector<int32_t> data(512 * 1024);
@@ -3334,6 +3596,51 @@ TEST_F(DataCompactionTest, DataFileCompaction) {
 
   // Verify buffer data and metadata are still set as expected
   assertBufferValueAndMetadata(3, 1);
+}
+
+TEST_F(DataCompactionTest, DurableSidecarSkipsFilePacking) {
+  FileBufferMetadataSidecarOnlyGuard sidecars{true};
+  setMaxRollbackEpochs(0);
+  setMetadataPolicy(MetadataPolicy::SidecarOnly);
+  writeValue(createBuffer(1), 37);
+  auto* fm = getFileMgr();
+  ASSERT_EQ(readFileMgrVersion(), fn::FileMgr::SIDECAR_METADATA_FILE_MGR_VERSION);
+  ASSERT_EQ(fm->getBuffer(default_key)->numMetadataPages(), size_t{0});
+  // A policy-only change does not remove the manifest's dependency on these files.
+  setMetadataPolicy(MetadataPolicy::Pages);
+  const fs::path dir = fm->getFileMgrBasePath();
+  const auto inventory = [&] {
+    std::set<std::string> names;
+    for (const auto& entry : fs::directory_iterator(dir)) {
+      names.emplace(entry.path().filename().string());
+    }
+    return names;
+  };
+  const auto before = inventory();
+  for (const auto status : {fn::FileMgr::COPY_PAGES_STATUS,
+                            fn::FileMgr::UPDATE_PAGE_VISIBILITY_STATUS,
+                            fn::FileMgr::DELETE_EMPTY_FILES_STATUS}) {
+    ASSERT_EQ(before.count(status), size_t{0});
+  }
+  const auto manifest = dir / kFileBufferMetadataManifestFilename;
+  const auto contents = read_file_bytes(manifest);
+  ASSERT_FALSE(contents.empty());
+  const auto epoch = fm->lastCheckpointedEpoch();
+  const std::weak_ptr<fn::FileMgr> original =
+      global_file_mgr_->getSharedFileMgr(db_id, tb_id);
+
+  ASSERT_FALSE(fm->compactFiles());
+  compactDataFiles();
+  ASSERT_FALSE(original.expired());
+  ASSERT_EQ(fm, global_file_mgr_->getSharedFileMgr(db_id, tb_id).get());
+  EXPECT_EQ(epoch, fm->lastCheckpointedEpoch());
+  EXPECT_EQ(before, inventory());
+  EXPECT_EQ(contents, read_file_bytes(manifest));
+  deleteFileMgr();
+  EXPECT_EQ(epoch, getFileMgr()->lastCheckpointedEpoch());
+  EXPECT_EQ(readFileMgrVersion(), fn::FileMgr::SIDECAR_METADATA_FILE_MGR_VERSION);
+  EXPECT_EQ(getFileMgr()->getBuffer(default_key)->numMetadataPages(), size_t{0});
+  assertBufferValueAndMetadata(37, 1);
 }
 
 TEST_F(DataCompactionTest, MetadataFileCompaction) {

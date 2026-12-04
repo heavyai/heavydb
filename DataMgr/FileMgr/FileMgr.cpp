@@ -31,6 +31,7 @@
 #include <utility>
 #include <vector>
 
+#include <boost/algorithm/string/predicate.hpp>
 #include <boost/filesystem.hpp>
 #include <boost/lexical_cast.hpp>
 #include <boost/system/error_code.hpp>
@@ -51,17 +52,43 @@ namespace File_Namespace {
 
 bool g_enable_file_mgr_manifests{false};
 
+const char* table_metadata_policy_name(TableMetadataPolicy policy) {
+  switch (policy) {
+    case TableMetadataPolicy::Pages:
+      return "PAGES";
+    case TableMetadataPolicy::SidecarCache:
+      return "SIDECAR_CACHE";
+    case TableMetadataPolicy::SidecarOnly:
+      return "SIDECAR_ONLY";
+  }
+  throw std::invalid_argument("Unknown table metadata policy");
+}
+
+TableMetadataPolicy parse_table_metadata_policy(const std::string& name) {
+  for (auto policy : {TableMetadataPolicy::Pages,
+                      TableMetadataPolicy::SidecarCache,
+                      TableMetadataPolicy::SidecarOnly}) {
+    if (boost::iequals(name, table_metadata_policy_name(policy))) {
+      return policy;
+    }
+  }
+  throw std::invalid_argument("Invalid STORAGE_METADATA '" + name +
+                              "': expected PAGES, SIDECAR_CACHE or SIDECAR_ONLY.");
+}
+
 FileMgr::FileMgr(const int32_t device_id,
                  GlobalFileMgr* gfm,
                  const TablePair file_mgr_key,
                  const int32_t max_rollback_epochs,
                  const size_t num_reader_threads,
-                 const int32_t epoch)
+                 const int32_t epoch,
+                 const TableMetadataPolicy metadata_policy)
     : AbstractBufferMgr(device_id)
     , maxRollbackEpochs_(max_rollback_epochs)
     , nextFileId_(0)
     , gfm_(gfm)
     , fileMgrKey_(file_mgr_key)
+    , table_metadata_policy_(metadata_policy)
     , page_size_(gfm->getPageSize())
     , metadata_page_size_(gfm->getMetadataPageSize()) {
   init(num_reader_threads, epoch);
@@ -79,12 +106,7 @@ FileMgr::FileMgr(const int32_t device_id,
     , fileMgrKey_(file_mgr_key)
     , page_size_(gfm->getPageSize())
     , metadata_page_size_(gfm->getMetadataPageSize()) {
-  // TODO(Misiu): Standardize prefix and delim.
-  const std::string fileMgrDirPrefix("table");
-  const std::string fileMgrDirDelim("_");
-  fileMgrBasePath_ = (gfm_->getBasePath() + fileMgrDirPrefix + fileMgrDirDelim +
-                      std::to_string(fileMgrKey_.first) +                     // db_id
-                      fileMgrDirDelim + std::to_string(fileMgrKey_.second));  // tb_id
+  fileMgrBasePath_ = tableDirectory(*gfm_, fileMgrKey_);
   epochFile_ = nullptr;
   files_.clear();
   if (run_core_init) {
@@ -137,13 +159,14 @@ FileMgr::~FileMgr() {
   }
 }
 
+std::string FileMgr::tableDirectory(const GlobalFileMgr& gfm, const TablePair& key) {
+  return gfm.getBasePath() + "table_" + std::to_string(key.first) + "_" +
+         std::to_string(key.second);
+}
+
 bool FileMgr::coreInit() {
   heavyai::unique_lock<heavyai::shared_mutex> write_lock(files_rw_mutex_);
-  const std::string fileMgrDirPrefix("table");
-  const std::string FileMgrDirDelim("_");
-  fileMgrBasePath_ = (gfm_->getBasePath() + fileMgrDirPrefix + FileMgrDirDelim +
-                      std::to_string(fileMgrKey_.first) +                     // db_id
-                      FileMgrDirDelim + std::to_string(fileMgrKey_.second));  // tb_id
+  fileMgrBasePath_ = tableDirectory(*gfm_, fileMgrKey_);
   boost::filesystem::path path(fileMgrBasePath_);
   if (boost::filesystem::exists(path)) {
     if (!boost::filesystem::is_directory(path)) {
@@ -531,8 +554,8 @@ OpenFilesResult FileMgr::openFiles() {
 
   // A version-3 table may depend on the sidecar even after writes are disabled.
   const bool use_manifests =
-      hasFileMgrKey() && (g_enable_file_mgr_manifests ||
-                          fileMgrVersion_ == SIDECAR_METADATA_FILE_MGR_VERSION);
+      hasFileMgrKey() && (fileMgrVersion_ == SIDECAR_METADATA_FILE_MGR_VERSION ||
+                          advisoryManifestEnabled(AdvisoryManifest::PageHeaders));
   if (!use_manifests) {
     boost::filesystem::directory_iterator end;
     for (boost::filesystem::directory_iterator it(fileMgrBasePath_); it != end; ++it) {
@@ -801,9 +824,20 @@ std::vector<FileMetadata> FileMgr::getSortedDataFileMetadata(
   return data_files;
 }
 
+bool FileMgr::advisoryManifestEnabled(AdvisoryManifest kind) const {
+  if (!g_enable_file_mgr_manifests || g_multi_instance || !hasFileMgrKey()) {
+    return false;
+  }
+  const auto policy = table_metadata_policy_.load();
+  return policy == TableMetadataPolicy::SidecarCache ||
+         (kind == AdvisoryManifest::PageHeaders &&
+          policy == TableMetadataPolicy::SidecarOnly &&
+          fileMgrVersion_ == SIDECAR_METADATA_FILE_MGR_VERSION);
+}
+
 bool FileMgr::loadPageHeaderManifest(const std::vector<FileMetadata>& data_files,
                                      OpenFilesResult& result) {
-  if (!g_enable_file_mgr_manifests || !hasFileMgrKey() ||
+  if (!advisoryManifestEnabled(AdvisoryManifest::PageHeaders) ||
       !result.compaction_status_file_name.empty()) {
     return false;
   }
@@ -934,8 +968,8 @@ bool FileMgr::loadPageHeaderManifest(const std::vector<FileMetadata>& data_files
 
 void FileMgr::writePageHeaderManifest(const std::vector<FileMetadata>& data_files,
                                       const OpenFilesResult& result) const {
-  if (!g_enable_file_mgr_manifests || !hasFileMgrKey() || g_read_only ||
-      g_multi_instance || !result.compaction_status_file_name.empty()) {
+  if (!advisoryManifestEnabled(AdvisoryManifest::PageHeaders) || g_read_only ||
+      !result.compaction_status_file_name.empty()) {
     return;
   }
 
@@ -1000,8 +1034,8 @@ void FileMgr::writePageHeaderManifest(const std::vector<FileMetadata>& data_file
 bool FileMgr::loadFileBufferMetadataManifest(const std::vector<FileMetadata>& data_files,
                                              OpenFilesResult& result) {
   if (!hasFileMgrKey() ||
-      (!g_enable_file_mgr_manifests &&
-       fileMgrVersion_ != SIDECAR_METADATA_FILE_MGR_VERSION) ||
+      (fileMgrVersion_ != SIDECAR_METADATA_FILE_MGR_VERSION &&
+       !advisoryManifestEnabled(AdvisoryManifest::FileBufferMetadata)) ||
       !result.compaction_status_file_name.empty() || result.header_infos.empty()) {
     return false;
   }
@@ -1022,7 +1056,11 @@ bool FileMgr::loadFileBufferMetadataManifest(const std::vector<FileMetadata>& da
 
   if (loadFileBufferMetadataManifestAtPath(
           data_files, pending_manifest_path, result, rejections)) {
-    publishPendingFileBufferMetadataManifest();
+    if (!g_read_only && !g_multi_instance) {
+      must_publish_committed_metadata_ =
+          !publishPendingFileBufferMetadataManifest() &&
+          fileMgrVersion_ == SIDECAR_METADATA_FILE_MGR_VERSION;
+    }
     return true;
   }
   // A rejected optional manifest can still be recovered from physical metadata pages.
@@ -1195,6 +1233,7 @@ bool FileMgr::loadFileBufferMetadataManifestAtPath(
 
 bool FileMgr::writeFileBufferMetadataManifest(const std::vector<FileMetadata>& data_files,
                                               const int32_t manifest_epoch,
+                                              const int32_t layout_version,
                                               const std::string& manifest_path) const {
   if (!hasFileMgrKey() || g_read_only || g_multi_instance || data_files.empty()) {
     return false;
@@ -1212,7 +1251,7 @@ bool FileMgr::writeFileBufferMetadataManifest(const std::vector<FileMetadata>& d
   write_pod(manifest_file, FILE_BUFFER_METADATA_MANIFEST_MAGIC);
   write_pod(manifest_file, FILE_BUFFER_METADATA_MANIFEST_VERSION);
   write_pod(manifest_file, kDbVersion);
-  write_pod(manifest_file, fileMgrVersion_);
+  write_pod(manifest_file, layout_version);
   write_pod(manifest_file, manifest_epoch);
   write_pod(manifest_file, epochFloor());
   // This is the durable metadata-sidecar format, not a disposable cache. Preserve its
@@ -1290,7 +1329,8 @@ bool FileMgr::writeFileBufferMetadataManifest(const std::vector<FileMetadata>& d
   return true;
 }
 
-bool FileMgr::writePendingFileBufferMetadataManifest(const int32_t manifest_epoch) const {
+bool FileMgr::writePendingFileBufferMetadataManifest(const int32_t manifest_epoch,
+                                                     const int32_t layout_version) const {
   std::string compaction_status_file_name;
   const auto data_files = getSortedDataFileMetadata(compaction_status_file_name);
   if (!compaction_status_file_name.empty()) {
@@ -1299,18 +1339,22 @@ bool FileMgr::writePendingFileBufferMetadataManifest(const int32_t manifest_epoc
   return writeFileBufferMetadataManifest(
       data_files,
       manifest_epoch,
+      layout_version,
       getFilePath(FILE_BUFFER_METADATA_PENDING_MANIFEST_FILENAME).string());
 }
 
-void FileMgr::publishPendingFileBufferMetadataManifest() const {
+bool FileMgr::publishPendingFileBufferMetadataManifest() const {
   if (g_read_only || g_multi_instance) {
-    return;
+    return false;
   }
 
   const auto pending_manifest_path =
       getFilePath(FILE_BUFFER_METADATA_PENDING_MANIFEST_FILENAME);
   if (!boost::filesystem::exists(pending_manifest_path)) {
-    return;
+    // A prior rename may have succeeded but the directory sync failed.
+    return boost::filesystem::exists(
+               getFilePath(FILE_BUFFER_METADATA_MANIFEST_FILENAME)) &&
+           sync_directory(fileMgrBasePath_);
   }
 
   const auto manifest_path = getFilePath(FILE_BUFFER_METADATA_MANIFEST_FILENAME);
@@ -1319,12 +1363,14 @@ void FileMgr::publishPendingFileBufferMetadataManifest() const {
   if (ec) {
     LOG(WARNING) << "Could not publish pending FileBuffer metadata manifest '"
                  << pending_manifest_path << "': " << ec.message();
-    return;
+    return false;
   }
   if (!sync_directory(fileMgrBasePath_)) {
     LOG(WARNING) << "Could not sync FileBuffer metadata manifest directory: "
                  << fileMgrBasePath_;
+    return false;
   }
+  return true;
 }
 
 bool FileMgr::hasSidecarOnlyFileBufferMetadata() const {
@@ -1337,7 +1383,24 @@ bool FileMgr::hasSidecarOnlyFileBufferMetadata() const {
 bool FileMgr::willUseSidecarOnlyFileBufferMetadata() const {
   heavyai::shared_lock<heavyai::shared_mutex> chunk_index_read_lock(chunkIndexMutex_);
   return std::any_of(chunkIndex_.begin(), chunkIndex_.end(), [](const auto& entry) {
-    return entry.second->shouldWriteMetadataSidecarOnly();
+    return entry.second->canWriteMetadataSidecarOnly();
+  });
+}
+
+bool FileMgr::hasGdeflateStorageForRollback() const {
+  if (!may_have_gdeflate_.load()) {
+    return false;
+  }
+  // A dirty replacement or deletion may already have hidden the durable codec.
+  if (checkpoint_has_gdeflate_.load()) {
+    return true;
+  }
+  heavyai::shared_lock<heavyai::shared_mutex> lock(chunkIndexMutex_);
+  return std::any_of(chunkIndex_.begin(), chunkIndex_.end(), [](const auto& entry) {
+    const auto& buf = *entry.second;
+    return buf.isGdeflateStorageCompressed() ||
+           (buf.pendingStorageCompressionConfig_ &&
+            buf.pendingStorageCompressionConfig_->codec == "gdeflate");
   });
 }
 
@@ -1657,20 +1720,120 @@ std::string FileMgr::describeSelf() const {
 }
 
 void FileMgr::checkpoint() {
-  VLOG(2) << "Checkpointing " << describeSelf() << " epoch: " << epoch();
-  if (g_enable_file_buffer_metadata_sidecar_only &&
-      fileMgrVersion_ != SIDECAR_METADATA_FILE_MGR_VERSION &&
-      willUseSidecarOnlyFileBufferMetadata()) {
-    setFileMgrVersion(SIDECAR_METADATA_FILE_MGR_VERSION);
+  checkpointMetadata(std::nullopt);
+}
+
+void FileMgr::checkMetadataWritable() const {
+  if ((g_read_only || g_multi_instance) &&
+      (fileMgrVersion_ == SIDECAR_METADATA_FILE_MGR_VERSION ||
+       table_metadata_policy_.load() == TableMetadataPolicy::SidecarOnly)) {
+    throw std::runtime_error(
+        "Sidecar-only metadata writes require writable single-instance mode.");
   }
+}
+
+void FileMgr::validateNewMetadata(TableMetadataPolicy policy, int32_t retention) {
+  if (policy == TableMetadataPolicy::SidecarOnly) {
+    if (g_read_only || g_multi_instance || retention != 0 ||
+        !g_enable_file_buffer_metadata_sidecar_only) {
+      throw std::runtime_error(
+          "SIDECAR_ONLY requires writable single-instance mode, MAX_ROLLBACK_EPOCHS=0 "
+          "and --enable-file-buffer-metadata-sidecar-only=true for new chunks.");
+    }
+  }
+}
+
+void FileMgr::preflightMetadataRewrite(TableMetadataPolicy target) const {
+  if (g_read_only || g_multi_instance || !hasFileMgrKey()) {
+    throw std::runtime_error(
+        "Storage metadata rewrite requires writable single-instance native storage.");
+  }
+  validateNewMetadata(target, maxRollbackEpochs());
+  if (target == TableMetadataPolicy::SidecarCache &&
+      !advisoryManifestEnabled(AdvisoryManifest::FileBufferMetadata)) {
+    throw std::runtime_error(
+        "SIDECAR_CACHE rewrite requires --enable-file-mgr-manifests=true.");
+  }
+  const bool only = target == TableMetadataPolicy::SidecarOnly;
+  if (!only && hasGdeflateStorageForRollback()) {
+    throw std::runtime_error(
+        "Cannot use physical metadata pages with stored or pending GDeflate. Rewrite "
+        "the payload without compression or export and reimport the table first.");
+  }
+  {
+    heavyai::shared_lock<heavyai::shared_mutex> lock(mutex_free_page_);
+    if (!free_pages_.empty()) {
+      throw std::runtime_error(
+          "Checkpoint pending page changes before rewriting table metadata.");
+    }
+  }
+  heavyai::shared_lock<heavyai::shared_mutex> lock(chunkIndexMutex_);
+  for (const auto& [key, buf] : chunkIndex_) {
+    if (buf->isDirty() || buf->pendingStorageCompressionConfig_ ||
+        buf->initial_sidecar_metadata_ ||
+        (!buf->usesMetadataSidecarOnly() && !buf->numMetadataPages())) {
+      throw std::runtime_error(
+          "Checkpoint pending chunk changes before rewriting table metadata.");
+    }
+    if (only && buf->hasDataPages()) {
+      if (buf->serializeMetadataPayload().size() > MAX_SIDECAR_METADATA_PAYLOAD_SIZE) {
+        throw std::runtime_error("Stored metadata exceeds the sidecar record limit for " +
+                                 show_chunk(key));
+      }
+    } else {
+      const auto header = buf->reservedHeaderSize_;
+      if (header > buf->metadataPageSize_ ||
+          buf->serializeMetadataPayload().size() > buf->metadataPageSize_ - header) {
+        throw std::runtime_error(
+            "Stored metadata does not fit in the physical metadata page for " +
+            show_chunk(key) +
+            ". Rewrite the payload without compression or export and reimport the "
+            "table before converting its metadata to pages.");
+      }
+    }
+  }
+}
+
+void FileMgr::checkpointMetadata(std::optional<TableMetadataPolicy> target) {
+  std::lock_guard<std::mutex> lock(checkpoint_mutex_);
+  checkMetadataWritable();
+  if (target) {
+    preflightMetadataRewrite(*target);
+  }
+  try {
+    checkpointMetadataImpl(target);
+  } catch (const std::exception& e) {
+    if (target) {
+      throw TableMetadataRewriteError(e.what());
+    }
+    throw;
+  }
+}
+
+void FileMgr::checkpointMetadataImpl(std::optional<TableMetadataPolicy> target) {
+  VLOG(2) << "Checkpointing " << describeSelf() << " epoch: " << epoch();
+  // Never replace a pending manifest that is still the only durable record of
+  // the preceding committed epoch.
+  if (must_publish_committed_metadata_) {
+    if (!publishPendingFileBufferMetadataManifest()) {
+      throw std::runtime_error(
+          "Cannot publish committed sidecar metadata before checkpoint.");
+    }
+    must_publish_committed_metadata_ = false;
+  }
+  const bool writes_gdeflate = writeDirtyBuffers(target);
   const bool sidecar_table = fileMgrVersion_ == SIDECAR_METADATA_FILE_MGR_VERSION;
-  writeDirtyBuffers(sidecar_table);
+  if (writes_gdeflate) {
+    checkpoint_has_gdeflate_.store(true);
+  }
   rollOffOldData(epoch(), false /* shouldCheckpoint */);
   syncFilesToDisk();
   const bool needs_sidecar = sidecar_table && hasSidecarOnlyFileBufferMetadata();
   const bool metadata_manifest_prepared =
-      (needs_sidecar || g_enable_file_mgr_manifests) &&
-      writePendingFileBufferMetadataManifest(epoch());
+      (needs_sidecar || advisoryManifestEnabled(AdvisoryManifest::FileBufferMetadata)) &&
+      writePendingFileBufferMetadataManifest(
+          epoch(),
+          needs_sidecar ? SIDECAR_METADATA_FILE_MGR_VERSION : DEFAULT_FILE_MGR_VERSION);
   if (needs_sidecar && !metadata_manifest_prepared) {
     throw std::runtime_error(
         "Could not durably prepare sidecar-only FileBuffer metadata for checkpoint");
@@ -1678,11 +1841,20 @@ void FileMgr::checkpoint() {
   writeAndSyncEpochToDisk();
   incrementEpoch();
   if (metadata_manifest_prepared) {
-    publishPendingFileBufferMetadataManifest();
+    must_publish_committed_metadata_ = needs_sidecar;
+    if (publishPendingFileBufferMetadataManifest()) {
+      must_publish_committed_metadata_ = false;
+    } else if (needs_sidecar) {
+      throw std::runtime_error("Committed sidecar metadata is pending publication.");
+    }
   }
   freePages();
   if (sidecar_table && !needs_sidecar) {
     setFileMgrVersion(DEFAULT_FILE_MGR_VERSION);
+  }
+  // Clear the old image's restriction only after the replacement checkpoint succeeds.
+  if (!writes_gdeflate) {
+    checkpoint_has_gdeflate_.store(false);
   }
 }
 
@@ -1695,16 +1867,32 @@ FileBuffer* FileMgr::createBuffer(const ChunkKey& key,
   return createBufferUnlocked(key, page_size, num_bytes);
 }
 
-// Assumes checks for pre-existing key have already occured.
+bool FileMgr::scopedGdeflateWritesEnabled() {
+  return g_enable_native_storage_compression &&
+         boost::iequals(g_native_storage_compression_codec, "gdeflate");
+}
+
+void FileMgr::validateNewChunkMetadata(TableMetadataPolicy policy, int32_t retention) {
+  if (policy != TableMetadataPolicy::SidecarOnly && scopedGdeflateWritesEnabled()) {
+    throw std::runtime_error(
+        "New GDeflate chunks require STORAGE_METADATA='SIDECAR_ONLY'.");
+  }
+  validateNewMetadata(policy, retention);
+}
+
+// Assumes checks for a pre-existing key have already occurred.
 FileBuffer* FileMgr::createBufferUnlocked(const ChunkKey& key,
                                           const size_t page_size,
                                           const size_t num_bytes) {
-  size_t actual_page_size = page_size;
-  if (actual_page_size == 0) {
-    actual_page_size = page_size_;
-  }
-  chunkIndex_[key] = allocateBuffer(actual_page_size, key, num_bytes);
-  return (chunkIndex_[key]);
+  checkMetadataWritable();
+  const auto policy = table_metadata_policy_.load();
+  validateNewChunkMetadata(policy, maxRollbackEpochs());
+  // Reject an unavailable table writer before publishing the key or reserving pages.
+  std::unique_ptr<FileBuffer> buf(
+      allocateBuffer(page_size ? page_size : page_size_, key, num_bytes));
+  buf->initial_sidecar_metadata_ = policy == TableMetadataPolicy::SidecarOnly;
+  CHECK(chunkIndex_.emplace(key, buf.get()).second);
+  return buf.release();
 }
 
 FileBuffer* FileMgr::createBufferFromHeaders(
@@ -1715,8 +1903,14 @@ FileBuffer* FileMgr::createBufferFromHeaders(
   heavyai::unique_lock<heavyai::shared_mutex> chunkIndexWriteLock(chunkIndexMutex_);
   CHECK(chunkIndex_.find(key) == chunkIndex_.end())
       << "Chunk already exists for key: " << show_chunk(key);
-  chunkIndex_[key] = allocateBuffer(key, headerStartIt, headerEndIt, metadataPayload);
-  return (chunkIndex_[key]);
+  std::unique_ptr<FileBuffer> buf(
+      allocateBuffer(key, headerStartIt, headerEndIt, metadataPayload));
+  CHECK(chunkIndex_.emplace(key, buf.get()).second);
+  if (buf->isGdeflateStorageCompressed()) {
+    may_have_gdeflate_.store(true);
+    checkpoint_has_gdeflate_.store(true);
+  }
+  return buf.release();
 }
 
 bool FileMgr::isBufferOnDevice(const ChunkKey& key) {
@@ -1726,6 +1920,9 @@ bool FileMgr::isBufferOnDevice(const ChunkKey& key) {
 
 void FileMgr::deleteBuffer(const ChunkKey& key, const bool purge) {
   heavyai::unique_lock<heavyai::shared_mutex> chunkIndexWriteLock(chunkIndexMutex_);
+  if (purge) {
+    checkMetadataWritable();
+  }
   auto chunk_it = chunkIndex_.find(key);
   CHECK(chunk_it != chunkIndex_.end()) << "Chunk does not exist: " << show_chunk(key);
   deleteBufferUnlocked(chunk_it, purge);
@@ -1743,6 +1940,9 @@ ChunkKeyToChunkMap::iterator FileMgr::deleteBufferUnlocked(
 
 void FileMgr::deleteBuffersWithPrefix(const ChunkKey& keyPrefix, const bool purge) {
   heavyai::unique_lock<heavyai::shared_mutex> chunkIndexWriteLock(chunkIndexMutex_);
+  if (purge) {
+    checkMetadataWritable();
+  }
   auto chunkIt = chunkIndex_.lower_bound(keyPrefix);
   if (chunkIt == chunkIndex_.end()) {
     return;  // should we throw?
@@ -1791,6 +1991,7 @@ FileBuffer* FileMgr::putBuffer(const ChunkKey& key,
                                AbstractBuffer* srcBuffer,
                                const size_t numBytes) {
   auto chunk = getOrCreateBuffer(key);
+  chunk->checkMetadataWriteAllowed();
   const size_t oldChunkSize = chunk->size();
   const bool oldChunkDirty = chunk->isDirty();
   const bool oldChunkAppended = chunk->isAppended();
@@ -2061,6 +2262,7 @@ void FileMgr::getChunkMetadataVecForKeyPrefix(ChunkMetadataVector& chunkMetadata
 StorageRewriteStats FileMgr::rewriteStoragePayloadsWithPrefix(
     const ChunkKey& keyPrefix,
     const NativeStorageCompressionConfig& compression_config) {
+  checkMetadataWritable();
   validate_native_storage_compression_config(compression_config);
   auto has_prefix = [](const ChunkKey& key, const ChunkKey& prefix) {
     return key.size() >= prefix.size() &&
@@ -2070,6 +2272,22 @@ StorageRewriteStats FileMgr::rewriteStoragePayloadsWithPrefix(
   StorageRewriteStats total;
   heavyai::unique_lock<heavyai::shared_mutex> chunk_index_write_lock(chunkIndexMutex_);
   auto chunk_it = chunkIndex_.lower_bound(keyPrefix);
+  if (compression_config.enabled &&
+      boost::iequals(compression_config.codec, "gdeflate")) {
+    if (table_metadata_policy_.load() != TableMetadataPolicy::SidecarOnly ||
+        maxRollbackEpochs() != 0) {
+      throw std::runtime_error(
+          "GDeflate requires STORAGE_METADATA='SIDECAR_ONLY' and zero rollback epochs.");
+    }
+    for (auto it = chunk_it; it != chunkIndex_.end() && has_prefix(it->first, keyPrefix);
+         ++it) {
+      if (it->second->hasDataPages() && !it->second->usesMetadataSidecarOnly()) {
+        throw std::runtime_error(
+            "GDeflate requires sidecar-only metadata for existing data chunks. Run "
+            "OPTIMIZE TABLE with STORAGE_METADATA='CURRENT' before rewriting payloads.");
+      }
+    }
+  }
   while (chunk_it != chunkIndex_.end() && has_prefix(chunk_it->first, keyPrefix)) {
     const auto& [key, buf] = *chunk_it;
     if (buf->hasDataPages()) {
@@ -2316,13 +2534,20 @@ void FileMgr::resumeFileCompaction(const std::string& status_file_name) {
  * phase. Delete all empty files (files containing only free pages).
  * Delete status file.
  */
-void FileMgr::compactFiles() {
+bool FileMgr::compactFiles() {
   heavyai::unique_lock<heavyai::shared_mutex> write_lock(files_rw_mutex_);
 
+  if (fileMgrVersion_ == SIDECAR_METADATA_FILE_MGR_VERSION) {
+    LOG(WARNING) << "Skipped physical file compaction for " << describeSelf()
+                 << ": the durable metadata sidecar refers to the current files. "
+                    "No files were packed. Convert metadata to physical pages before "
+                    "requesting file compaction.";
+    return false;
+  }
   readOnlyCheck("run file compaction");
 
   if (files_.empty()) {
-    return;
+    return true;
   }
 
   auto copy_pages_status_file_path = getFilePath(COPY_PAGES_STATUS);
@@ -2348,6 +2573,7 @@ void FileMgr::compactFiles() {
   renameCompactionStatusFile(UPDATE_PAGE_VISIBILITY_STATUS, DELETE_EMPTY_FILES_STATUS);
 
   deleteEmptyFiles();
+  return true;
 }
 
 /**
@@ -2724,20 +2950,31 @@ FileBuffer* FileMgr::getOrCreateBuffer(const ChunkKey& key) {
   return buf;
 }
 
-void FileMgr::writeDirtyBuffers(const bool check_sidecar_layout) {
+bool FileMgr::writeDirtyBuffers(std::optional<TableMetadataPolicy> target) {
   heavyai::unique_lock<heavyai::shared_mutex> chunk_index_write_lock(chunkIndexMutex_);
+  const bool check_gdeflate = may_have_gdeflate_.load();
+  bool writes_gdeflate = false;
   for (auto [key, buf] : chunkIndex_) {
     if (buf->pendingStorageCompressionConfig_) {
       buf->finalizePendingStorageCompression(epoch());
     }
-    const bool should_change_metadata_layout =
-        check_sidecar_layout &&
-        buf->shouldWriteMetadataSidecarOnly() != buf->usesMetadataSidecarOnly();
-    if (buf->isDirty() || should_change_metadata_layout) {
-      buf->writeMetadata(epoch());
-      buf->clearDirtyBits();
+    if (buf->isDirty() || target) {
+      const bool sidecar =
+          target ? (*target == TableMetadataPolicy::SidecarOnly && buf->hasDataPages())
+                 : buf->shouldWriteMetadataSidecarOnly();
+      if (buf->isDirty() || sidecar != buf->usesMetadataSidecarOnly()) {
+        if (sidecar && fileMgrVersion_ != SIDECAR_METADATA_FILE_MGR_VERSION) {
+          setFileMgrVersion(SIDECAR_METADATA_FILE_MGR_VERSION);
+        }
+        buf->writeMetadata(epoch(), sidecar);
+        buf->clearDirtyBits();
+      }
+    }
+    if (check_gdeflate && !writes_gdeflate && buf->isGdeflateStorageCompressed()) {
+      writes_gdeflate = true;
     }
   }
+  return writes_gdeflate;
 }
 
 size_t FileMgr::getNumChunks() {

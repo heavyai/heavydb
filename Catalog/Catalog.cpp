@@ -75,6 +75,7 @@
 #include "SharedDictionaryValidator.h"
 
 using Chunk_NS::Chunk;
+using File_Namespace::TableMetadataPolicy;
 using Fragmenter_Namespace::InsertOrderFragmenter;
 using Fragmenter_Namespace::RasterFragmenter;
 using Fragmenter_Namespace::SortedOrderFragmenter;
@@ -97,6 +98,55 @@ extern bool g_enable_system_tables;
 // Serialize temp tables to a json file in the Catalogs directory for Calcite parsing
 // under unit testing.
 bool g_serialize_temp_tables{false};
+
+void TableDescriptor::checkStorageMetadataWriteAllowed() const {
+  if (storageMetadata == TableMetadataPolicy::SidecarOnly &&
+      (g_multi_instance || !File_Namespace::g_enable_file_buffer_metadata_sidecar_only)) {
+    throw std::runtime_error(
+        "Writing to table " + tableName +
+        " with STORAGE_METADATA='SIDECAR_ONLY' requires "
+        "--enable-file-buffer-metadata-sidecar-only in single-instance mode.");
+  }
+}
+
+bool TableDescriptor::supportsStorageMetadata() const {
+  return persistenceLevel == Data_Namespace::MemoryLevel::DISK_LEVEL && !isView &&
+         !is_system_table && !is_in_memory_system_table && storageType.empty() &&
+         !nShards && shard < 0 && !shardedColumnId &&
+         !boost::iequals(partitions, "SHARDED");
+}
+
+void TableDescriptor::validateStorageMetadataPolicy(
+    const TableMetadataPolicy policy) const {
+  if (!supportsStorageMetadata()) {
+    throw std::runtime_error(
+        "STORAGE_METADATA requires an unsharded persistent native user table.");
+  }
+  if (g_multi_instance && policy != TableMetadataPolicy::Pages) {
+    throw std::runtime_error(
+        "Sidecar metadata policies are not supported in multi-instance mode.");
+  }
+  switch (policy) {
+    case TableMetadataPolicy::Pages:
+      return;
+    case TableMetadataPolicy::SidecarCache:
+      if (!File_Namespace::g_enable_file_mgr_manifests) {
+        throw std::runtime_error(
+            "SIDECAR_CACHE metadata requires --enable-file-mgr-manifests.");
+      }
+      return;
+    case TableMetadataPolicy::SidecarOnly:
+      if (maxRollbackEpochs != 0) {
+        throw std::runtime_error("SIDECAR_ONLY metadata requires zero rollback epochs.");
+      }
+      if (!File_Namespace::g_enable_file_buffer_metadata_sidecar_only) {
+        throw std::runtime_error(
+            "SIDECAR_ONLY metadata requires --enable-file-buffer-metadata-sidecar-only.");
+      }
+      return;
+  }
+  throw std::runtime_error("Unknown STORAGE_METADATA policy.");
+}
 
 namespace Catalog_Namespace {
 
@@ -312,6 +362,17 @@ void Catalog::updateTableDescriptorSchema() {
     if (std::find(cols.begin(), cols.end(), std::string("storage_type")) == cols.end()) {
       string queryString("ALTER TABLE mapd_tables ADD storage_type TEXT DEFAULT ''");
       sqliteConnector_.query(queryString);
+    }
+    if (std::find(cols.begin(), cols.end(), "storage_metadata") == cols.end()) {
+      sqliteConnector_.query(
+          "ALTER TABLE mapd_tables ADD storage_metadata TEXT NOT NULL DEFAULT 'PAGES'");
+      // A catalog from a published upper release may already declare GDeflate.
+      // Preserve its required layout once, without introducing a codec column here.
+      if (std::find(cols.begin(), cols.end(), "storage_compression") != cols.end()) {
+        sqliteConnector_.query(
+            "UPDATE mapd_tables SET storage_metadata = 'SIDECAR_ONLY' "
+            "WHERE storage_compression = 'gdeflate' COLLATE NOCASE");
+      }
     }
     if (std::find(cols.begin(), cols.end(), std::string("max_rollback_epochs")) ==
         cols.end()) {
@@ -1150,6 +1211,9 @@ void Catalog::reloadTableMetadataUnlocked(int table_id) {
     td = createTableFromDiskUnlocked(table_id);
   } catch (const NoTableFoundException& e) {
     // No entry found for table on disk.  Another node may have deleted it.
+    if (original_td && original_td->supportsStorageMetadata()) {
+      clearTableStorageMetadata(table_id);
+    }
     return;
   }
 
@@ -1163,6 +1227,11 @@ void Catalog::reloadTableMetadataUnlocked(int table_id) {
   auto cds = sqliteGetColumnsForTableUnlocked(table_id);
 
   // Store the descriptors into the cache.
+  if (original_td && original_td->supportsStorageMetadata() &&
+      !td->supportsStorageMetadata()) {
+    clearTableStorageMetadata(table_id);
+  }
+  publishTableStorageMetadata(*td);
   if (original_td) {
     td->mutex_ = original_td->mutex_;  // TODO(sy): Unnecessary?
     delete original_td;
@@ -1357,6 +1426,8 @@ void populate_table_descriptor(TableDescriptor* td,
   if (!sqlite_connector.isNull(r, 20)) {
     td->comment = sqlite_connector.getData<std::string>(r, 20);
   }
+  td->storageMetadata = File_Namespace::parse_table_metadata_policy(
+      sqlite_connector.getData<std::string>(r, 21));
 
   td->hasDeletedCol = false;
 }
@@ -1369,7 +1440,8 @@ std::unique_ptr<TableDescriptor> Catalog::getTableFromStorage(const int table_id
       "max_rows, partitions, shard_column_id, shard, num_shards, "
       "(SELECT m.key_metainfo FROM mapd_table_key_metadata m WHERE "
       "m.tableid=mapd_tables.tableid), userid, "
-      "sort_column_id, storage_type, max_rollback_epochs, is_system_table, comment "
+      "sort_column_id, storage_type, max_rollback_epochs, is_system_table, comment, "
+      "storage_metadata "
       "FROM mapd_tables WHERE tableid = ?");
 
   sqliteConnector_.query_with_text_param(table_query, std::to_string(table_id));
@@ -1393,17 +1465,20 @@ void Catalog::buildTablesMapUnlocked() {
       "max_rows, partitions, shard_column_id, shard, num_shards, "
       "(SELECT m.key_metainfo FROM mapd_table_key_metadata m WHERE "
       "m.tableid=mapd_tables.tableid), userid, "
-      "sort_column_id, storage_type, max_rollback_epochs, is_system_table, comment "
+      "sort_column_id, storage_type, max_rollback_epochs, is_system_table, comment, "
+      "storage_metadata "
       "from mapd_tables");
   sqliteConnector_.query(tableQuery);
   auto numRows = sqliteConnector_.getNumRows();
   for (size_t r = 0; r < numRows; ++r) {
-    TableDescriptor* td;
+    std::unique_ptr<TableDescriptor> td;
     initialize_table_descriptor(td, r, sqliteConnector_, currentDB_.dbName);
-    populate_table_descriptor(td, r, sqliteConnector_);
+    populate_table_descriptor(td.get(), r, sqliteConnector_);
+    publishTableStorageMetadata(*td);
 
-    tableDescriptorMap_[to_upper(td->tableName)] = td;
-    tableDescriptorMapById_[td->tableId] = td;
+    tableDescriptorMap_[to_upper(td->tableName)] = td.get();
+    tableDescriptorMapById_[td->tableId] = td.get();
+    td.release();
   }
 }
 
@@ -1751,6 +1826,9 @@ void Catalog::removeTableFromMap(const string& tableName,
 
   TableDescriptor* td = tableDescIt->second;
 
+  if (td->storageMetadata != TableMetadataPolicy::Pages) {
+    clearTableStorageMetadata(tableId);
+  }
   if (td->hasDeletedCol) {
     const auto ret = deletedColumnPerTable_.erase(td);
     CHECK_EQ(ret, size_t(1));
@@ -3176,6 +3254,9 @@ void Catalog::createTable(
     const std::vector<Parser::SharedDictionaryDef>& shared_dict_defs,
     bool isLogicalTable) {
   cat_write_lock write_lock(this);
+  if (td.storageMetadata != TableMetadataPolicy::Pages) {
+    td.validateStorageMetadataPolicy(td.storageMetadata);
+  }
   list<ColumnDescriptor> cds = cols;
   list<DictDescriptor> dds;
   std::set<std::string> toplevel_column_names;
@@ -3231,26 +3312,28 @@ void Catalog::createTable(
   if (td.persistenceLevel == Data_Namespace::MemoryLevel::DISK_LEVEL) {
     try {
       sqliteConnector_.query_with_text_params(
-          R"(INSERT INTO mapd_tables (name, userid, ncolumns, isview, fragments, frag_type, max_frag_rows, max_chunk_size, frag_page_size, max_rows, partitions, shard_column_id, shard, num_shards, sort_column_id, storage_type, max_rollback_epochs, is_system_table, key_metainfo) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?))",
-          std::vector<std::string>{td.tableName,
-                                   std::to_string(td.userId),
-                                   std::to_string(td.nColumns),
-                                   std::to_string(td.isView),
-                                   "",
-                                   std::to_string(td.fragType),
-                                   std::to_string(td.maxFragRows),
-                                   std::to_string(td.maxChunkSize),
-                                   std::to_string(td.fragPageSize),
-                                   std::to_string(td.maxRows),
-                                   td.partitions,
-                                   std::to_string(td.shardedColumnId),
-                                   std::to_string(td.shard),
-                                   std::to_string(td.nShards),
-                                   std::to_string(td.sortedColumnId),
-                                   td.storageType,
-                                   std::to_string(td.maxRollbackEpochs),
-                                   std::to_string(td.is_system_table),
-                                   keys.directives});
+          R"(INSERT INTO mapd_tables (name, userid, ncolumns, isview, fragments, frag_type, max_frag_rows, max_chunk_size, frag_page_size, max_rows, partitions, shard_column_id, shard, num_shards, sort_column_id, storage_type, storage_metadata, max_rollback_epochs, is_system_table, key_metainfo) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?))",
+          std::vector<std::string>{
+              td.tableName,
+              std::to_string(td.userId),
+              std::to_string(td.nColumns),
+              std::to_string(td.isView),
+              "",
+              std::to_string(td.fragType),
+              std::to_string(td.maxFragRows),
+              std::to_string(td.maxChunkSize),
+              std::to_string(td.fragPageSize),
+              std::to_string(td.maxRows),
+              td.partitions,
+              std::to_string(td.shardedColumnId),
+              std::to_string(td.shard),
+              std::to_string(td.nShards),
+              std::to_string(td.sortedColumnId),
+              td.storageType,
+              File_Namespace::table_metadata_policy_name(td.storageMetadata),
+              std::to_string(td.maxRollbackEpochs),
+              std::to_string(td.is_system_table),
+              keys.directives});
 
       // now get the auto generated tableid
       sqliteConnector_.query_with_text_param(
@@ -3388,6 +3471,7 @@ void Catalog::createTable(
              "delete or clear cache before continuing";
     }
 
+    publishTableStorageMetadata(td);
     addTableToMap(&td, cds, dds);
     if (isLogicalTable) {
       insertConstraintRecords(td, keys.constraints);
@@ -3396,7 +3480,12 @@ void Catalog::createTable(
   } catch (std::exception& e) {
     end_transaction_or_abort(
         sqliteConnector_, "ROLLBACK TRANSACTION", "CREATE TABLE " + td.tableName);
-    removeTableFromMap(td.tableName, td.tableId, true);
+    if (getMutableMetadataForTableUnlocked(td.tableId)) {
+      removeTableFromMap(td.tableName, td.tableId, true);
+    } else if (td.storageMetadata != TableMetadataPolicy::Pages) {
+      // Registration precedes publication of the in-memory descriptor.
+      clearTableStorageMetadata(td.tableId);
+    }
     throw;
   }
   // Catalog access is serialized by the catalog locks, so a transaction can only fail to
@@ -4119,6 +4208,23 @@ void Catalog::alterTableMetadata(const TableDescriptor* td,
   sqliteConnector_.query("END TRANSACTION");
 }
 
+void Catalog::validateStorageForRollback(const TableDescriptor* td) const {
+  if (td->storageMetadata == TableMetadataPolicy::SidecarOnly) {
+    throw std::runtime_error("SIDECAR_ONLY metadata requires zero rollback epochs.");
+  }
+  if (td->isView || !td->storageType.empty() ||
+      td->persistenceLevel != Data_Namespace::MemoryLevel::DISK_LEVEL) {
+    return;
+  }
+  // ALTER changes future writes only. Existing chunks can still depend on sidecars.
+  for (const auto* physical : getPhysicalTablesDescriptors(td, false)) {
+    if (physical->maxRollbackEpochs == 0) {
+      dataMgr_->getGlobalFileMgr()->validateTableStorageForRollback(
+          currentDB_.dbId, physical->tableId, physical->maxRollbackEpochs);
+    }
+  }
+}
+
 void Catalog::setMaxRollbackEpochs(const int32_t table_id,
                                    const int32_t max_rollback_epochs) {
   // Must be called from AlterTableParamStmt or other method that takes executor and
@@ -4137,11 +4243,54 @@ void Catalog::setMaxRollbackEpochs(const int32_t table_id,
               << " to existing value, skipping operation";
     return;
   }
+  if (max_rollback_epochs != 0) {
+    validateStorageForRollback(td);
+  }
+  Executor::clearExternalCaches(true, td, getDatabaseId());
   File_Namespace::FileMgrParams file_mgr_params;
   file_mgr_params.epoch = -1;  // Use existing epoch
   file_mgr_params.max_rollback_epochs = max_rollback_epochs;
   setTableFileMgrParams(table_id, file_mgr_params);
   alterTableMetadata(td, table_update_params);
+}
+
+void Catalog::clearTableStorageMetadata(int32_t table_id) const {
+  dataMgr_->getGlobalFileMgr()->setTableMetadataPolicy(
+      currentDB_.dbId, table_id, TableMetadataPolicy::Pages);
+}
+
+void Catalog::publishTableStorageMetadata(const TableDescriptor& td) const {
+  // Metadata-only catalog migrations have no storage manager. Read-only servers
+  // register the persisted policy without requiring the writer to be enabled.
+  if (dataMgr_ && td.supportsStorageMetadata()) {
+    dataMgr_->getGlobalFileMgr()->setTableMetadataPolicy(
+        currentDB_.dbId, td.tableId, td.storageMetadata);
+  }
+}
+
+void Catalog::setStorageMetadata(int32_t table_id, TableMetadataPolicy policy) {
+  // The caller holds the table schema write lock throughout publication.
+  cat_write_lock write_lock(this);
+  cat_sqlite_lock sqlite_lock(this);
+  auto* td = getMutableMetadataForTableUnlocked(table_id);
+  if (!td) {
+    throw std::runtime_error("Table not found: " + std::to_string(table_id));
+  }
+  td->validateStorageMetadataPolicy(policy);
+  if (policy == td->storageMetadata) {
+    return;
+  }
+  auto* gfm = dataMgr_->getGlobalFileMgr();
+  gfm->setTableMetadataPolicy(currentDB_.dbId, table_id, policy);
+  try {
+    sqliteConnector_.query_with_text_params(
+        "UPDATE mapd_tables SET storage_metadata = ? WHERE tableid = ?",
+        {File_Namespace::table_metadata_policy_name(policy), std::to_string(table_id)});
+  } catch (...) {
+    gfm->setTableMetadataPolicy(currentDB_.dbId, table_id, td->storageMetadata);
+    throw;
+  }
+  td->storageMetadata = policy;
 }
 
 void Catalog::setMaxRows(const int32_t table_id, const int64_t max_rows) {
@@ -4164,16 +4313,16 @@ void Catalog::setMaxRows(const int32_t table_id, const int64_t max_rows) {
 
 // For testing purposes only
 void Catalog::setUncappedTableEpoch(const std::string& table_name) {
-  cat_write_lock write_lock(this);
-  auto td_entry = tableDescriptorMap_.find(to_upper(table_name));
-  CHECK(td_entry != tableDescriptorMap_.end());
-  auto td = td_entry->second;
-
+  const auto locked_td =
+      lockmgr::TableSchemaLockContainer<lockmgr::WriteLock>::acquireTableDescriptor(
+          *this, table_name, false);
+  const auto* td = locked_td();
+  CHECK(td);
+  validateStorageForRollback(td);
   Executor::clearExternalCaches(true, td, getDatabaseId());
 
   TableDescriptorUpdateParams table_update_params(td);
   table_update_params.max_rollback_epochs = -1;
-  write_lock.unlock();
 
   alterTableMetadata(td, table_update_params);
   File_Namespace::FileMgrParams file_mgr_params;
@@ -4533,6 +4682,33 @@ void Catalog::truncateTable(const TableDescriptor* td) {
   }
 }
 
+void Catalog::rewriteTableStorageMetadata(int32_t table_id) const {
+  // The caller holds the table schema write lock, as for a payload rewrite.
+  cat_read_lock lock(this);
+  auto* td = getMutableMetadataForTableUnlocked(table_id);
+  CHECK(td);
+  lock.unlock();
+  if (g_multi_instance) {
+    throw std::runtime_error(
+        "Storage metadata maintenance is not supported in multi-instance mode.");
+  }
+  td->validateStorageMetadataPolicy(td->storageMetadata);
+  const auto db_id = getDatabaseId();
+  auto* file_mgr = dataMgr_->getGlobalFileMgr();
+  file_mgr->prepareTableStorageRewrite(db_id, table_id, td->maxRollbackEpochs);
+  Executor::clearExternalCaches(true, td, db_id);
+  std::lock_guard<std::mutex> table_lock(*td->mutex_);
+  try {
+    file_mgr->rewriteTableMetadata(db_id, table_id);
+  } catch (const File_Namespace::TableMetadataRewriteError&) {
+    // Only a failure after physical conversion started requires reopening at
+    // the published epoch. A preflight rejection preserves the live manager.
+    td->fragmenter.reset();
+    file_mgr->closeFileMgr(db_id, table_id);
+    throw;
+  }
+}
+
 void Catalog::doTruncateTable(const TableDescriptor* td) {
   // must destroy fragmenter before deleteChunks is called.
   removeFragmenterForTable(td->tableId);
@@ -4544,6 +4720,9 @@ void Catalog::doTruncateTable(const TableDescriptor* td) {
   dataMgr_->deleteChunksWithPrefix(chunkKeyPrefix, MemoryLevel::GPU_LEVEL);
 
   dataMgr_->removeTableRelatedDS(currentDB_.dbId, tableId);
+
+  // Truncate destroys the old physical store, not the table's future-write policy.
+  publishTableStorageMetadata(*td);
 
   cat_write_lock write_lock(this);
   // clean up any dictionaries
@@ -6320,6 +6499,10 @@ void Catalog::eraseTablePhysicalData(const TableDescriptor* td) {
   if (!td->isView) {
     INJECT_TIMER(Remove_Table);
     dataMgr_->removeTableRelatedDS(currentDB_.dbId, tableId);
+    if (td->storageMetadata != TableMetadataPolicy::Pages) {
+      // A failed DROP must preserve the policy until the descriptor is retired.
+      publishTableStorageMetadata(*td);
+    }
   }
 }
 
@@ -6500,60 +6683,10 @@ std::list<ColumnDescriptor*> Catalog::sqliteGetColumnsForTableUnlocked(int32_t t
 }
 
 TableDescriptor* Catalog::createTableFromDiskUnlocked(int32_t table_id) {
-  std::string query(
-      "SELECT tableid, name, ncolumns, isview, fragments, frag_type, max_frag_rows, "
-      "max_chunk_size, frag_page_size, max_rows, partitions, shard_column_id, shard, "
-      "num_shards, "
-      "(SELECT m.key_metainfo FROM mapd_table_key_metadata m WHERE "
-      "m.tableid=mapd_tables.tableid), userid, sort_column_id, storage_type, "
-      "max_rollback_epochs, is_system_table from mapd_tables WHERE tableid = " +
-      std::to_string(table_id));
-  sqliteConnector_.query(query);
-  auto numRows = sqliteConnector_.getNumRows();
-  if (!numRows) {
+  auto td = getTableFromStorage(table_id);
+  if (!td) {
     throw NoTableFoundException(table_id);
   }
-
-  const auto& storage_type = sqliteConnector_.getData<string>(0, 17);
-  if (!storage_type.empty() && storage_type != StorageType::FOREIGN_TABLE) {
-    const auto& table_name = sqliteConnector_.getData<string>(0, 1);
-    LOG(FATAL) << "Unable to read Catalog metadata: storage type is currently not a "
-                  "supported table option (table "
-               << table_name << " [" << table_id << "] in database " << currentDB_.dbName
-               << ").";
-  }
-
-  // TODO(Misiu): Get rid of manual memory allocation and use smart pointers for
-  // TableDecriptorMap_.  Currently we use a smartpointer to cleanup if we catch
-  // exceptions during initialization and then release ownership into the existing system.
-  std::unique_ptr<TableDescriptor> td;
-  td = (storage_type == StorageType::FOREIGN_TABLE)
-           ? std::make_unique<foreign_storage::ForeignTable>()
-           : std::make_unique<TableDescriptor>();
-
-  td->tableId = sqliteConnector_.getData<int>(0, 0);
-  td->tableName = sqliteConnector_.getData<string>(0, 1);
-  td->nColumns = sqliteConnector_.getData<int>(0, 2);
-  td->isView = sqliteConnector_.getData<bool>(0, 3);
-  td->fragments = sqliteConnector_.getData<string>(0, 4);
-  td->fragType = static_cast<Fragmenter_Namespace::FragmenterType>(
-      sqliteConnector_.getData<int>(0, 5));
-  td->maxFragRows = sqliteConnector_.getData<int>(0, 6);
-  td->maxChunkSize = sqliteConnector_.getData<int64_t>(0, 7);
-  td->fragPageSize = sqliteConnector_.getData<int>(0, 8);
-  td->maxRows = sqliteConnector_.getData<int64_t>(0, 9);
-  td->partitions = sqliteConnector_.getData<string>(0, 10);
-  td->shardedColumnId = sqliteConnector_.getData<int>(0, 11);
-  td->shard = sqliteConnector_.getData<int>(0, 12);
-  td->nShards = sqliteConnector_.getData<int>(0, 13);
-  td->keyMetainfo = sqliteConnector_.getData<string>(0, 14);
-  td->userId = sqliteConnector_.getData<int>(0, 15);
-  td->sortedColumnId =
-      sqliteConnector_.isNull(0, 16) ? 0 : sqliteConnector_.getData<int>(0, 16);
-  td->storageType = storage_type;
-  td->maxRollbackEpochs = sqliteConnector_.getData<int>(0, 18);
-  td->is_system_table = sqliteConnector_.getData<bool>(0, 19);
-  td->hasDeletedCol = false;
 
   if (td->isView) {
     updateViewUnlocked(*td);
@@ -6769,6 +6902,11 @@ std::string Catalog::dumpSchema(const TableDescriptor* td) const {
   with_options.push_back("MAX_CHUNK_SIZE=" + std::to_string(td->maxChunkSize));
   with_options.push_back("PAGE_SIZE=" + std::to_string(td->fragPageSize));
   with_options.push_back("MAX_ROWS=" + std::to_string(td->maxRows));
+  if (td->storageMetadata != TableMetadataPolicy::Pages) {
+    with_options.push_back(
+        std::string{"STORAGE_METADATA='"} +
+        File_Namespace::table_metadata_policy_name(td->storageMetadata) + "'");
+  }
   with_options.emplace_back(td->hasDeletedCol ? "VACUUM='DELAYED'"
                                               : "VACUUM='IMMEDIATE'");
   if (!td->partitions.empty()) {
@@ -6985,6 +7123,12 @@ std::string Catalog::dumpCreateTableUnlocked(const TableDescriptor* td,
   }
   if (!foreign_table && (dump_defaults || td->maxRows != DEFAULT_MAX_ROWS)) {
     with_options.push_back("MAX_ROWS=" + std::to_string(td->maxRows));
+  }
+  if (td->supportsStorageMetadata() &&
+      (dump_defaults || td->storageMetadata != TableMetadataPolicy::Pages)) {
+    with_options.push_back(
+        std::string{"STORAGE_METADATA='"} +
+        File_Namespace::table_metadata_policy_name(td->storageMetadata) + "'");
   }
   if ((dump_defaults || td->maxRollbackEpochs != DEFAULT_MAX_ROLLBACK_EPOCHS) &&
       td->maxRollbackEpochs != -1) {

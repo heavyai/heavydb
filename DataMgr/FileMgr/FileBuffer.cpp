@@ -146,6 +146,7 @@ FileBuffer::~FileBuffer() {
 }
 
 void FileBuffer::reserve(const size_t numBytes) {
+  checkMetadataWriteAllowed();
   if (isStorageCompressed()) {
     // Compressed payloads are replaced atomically after recompression. Reserving by
     // logical size would allocate unrelated raw pages and corrupt the physical layout
@@ -1702,7 +1703,10 @@ void FileBuffer::writeMetadataBasePayload(FILE* f, const int32_t metadata_versio
 void FileBuffer::writeMetadataPayload(FILE* f) const {
   const auto payload_start = ftell(f);
   CHECK_GE(payload_start, 0);
-  CHECK_LE(reservedHeaderSize_, metadataPageSize_);
+  if (reservedHeaderSize_ > metadataPageSize_) {
+    throw std::runtime_error("Invalid metadata page geometry for " +
+                             show_chunk(chunkKey_));
+  }
   const auto payload_capacity = canWriteMetadataSidecarOnly()
                                     ? FileMgr::MAX_SIDECAR_METADATA_PAYLOAD_SIZE
                                     : metadataPageSize_ - reservedHeaderSize_;
@@ -1718,12 +1722,13 @@ void FileBuffer::writeMetadataPayload(FILE* f) const {
     const auto current_pos = ftell(f);
     CHECK_GE(current_pos, payload_start);
     const auto bytes_used = static_cast<size_t>(current_pos - payload_start);
-    CHECK_LE(bytes_used, payload_capacity)
-        << "Native storage compression metadata header exceeds payload capacity";
-    const auto bytes_left = payload_capacity - bytes_used;
-    CHECK_LE(native_storage_compression_metadata_size(compressedFrameSizes_.size()),
-             bytes_left)
-        << "Native storage compression metadata exceeds payload capacity";
+    if (bytes_used > payload_capacity ||
+        native_storage_compression_metadata_size(compressedFrameSizes_.size()) >
+            payload_capacity - bytes_used) {
+      throw std::runtime_error(
+          "Native storage compression metadata exceeds payload capacity for " +
+          show_chunk(chunkKey_));
+    }
 
     write_pod(f, kNativeStorageCompressionMagic);
     const bool checksummed = !bitcompFrameChecksums_.empty();
@@ -1746,8 +1751,10 @@ void FileBuffer::writeMetadataPayload(FILE* f) const {
   }
   const auto payload_end = ftell(f);
   CHECK_GE(payload_end, payload_start);
-  CHECK_LE(static_cast<size_t>(payload_end - payload_start), payload_capacity)
-      << "FileBuffer metadata exceeds payload capacity";
+  if (static_cast<size_t>(payload_end - payload_start) > payload_capacity) {
+    throw std::runtime_error("FileBuffer metadata exceeds payload capacity for " +
+                             show_chunk(chunkKey_));
+  }
 }
 
 std::vector<int8_t> FileBuffer::serializeMetadataPayload() const {
@@ -1767,19 +1774,25 @@ std::vector<int8_t> FileBuffer::serializeMetadataPayload() const {
 }
 
 void FileBuffer::writeMetadata(const int32_t epoch) {
-  if (shouldWriteMetadataSidecarOnly()) {
+  writeMetadata(epoch, shouldWriteMetadataSidecarOnly());
+}
+
+void FileBuffer::writeMetadata(const int32_t epoch, bool sidecar_only) {
+  if (sidecar_only) {
     freeMetadataPages();
     metadataSidecarOnly_ = true;
+    initial_sidecar_metadata_ = false;
     return;
   }
 
   // Right now stats page is size_ (in bytes), bufferType, encodingType,
   // encodingDataType, numElements
-  Page page = fm_->requestFreePage(metadataPageSize_, true);
-  writeHeader(page, -1, epoch, true);
-  auto payload = serializeMetadataPayload();
-  CHECK_LE(reservedHeaderSize_, metadataPageSize_);
+  if (reservedHeaderSize_ > metadataPageSize_) {
+    throw std::runtime_error("Invalid metadata page geometry for " +
+                             show_chunk(chunkKey_));
+  }
   const auto payload_capacity = metadataPageSize_ - reservedHeaderSize_;
+  auto payload = serializeMetadataPayload();
   if (!isStorageCompressed()) {
     // kRaster readers ignore page padding. Clearing its first word prevents a reused
     // metadata page from retaining the magic of the legacy experimental layout, where
@@ -1792,8 +1805,12 @@ void FileBuffer::writeMetadata(const int32_t epoch) {
       payload.insert(payload.end(), marker, marker + sizeof(empty_compression_marker));
     }
   }
-  CHECK_LE(payload.size(), payload_capacity)
-      << "FileBuffer metadata payload does not fit in metadata page";
+  if (payload.size() > payload_capacity) {
+    throw std::runtime_error("FileBuffer metadata does not fit in physical page for " +
+                             show_chunk(chunkKey_));
+  }
+  Page page = fm_->requestFreePage(metadataPageSize_, true);
+  writeHeader(page, -1, epoch, true);
   auto* file_info = fm_->getFileInfoForFileId(page.fileId);
   CHECK(file_info);
   const auto payload_offset = checked_size_add(
@@ -1805,23 +1822,20 @@ void FileBuffer::writeMetadata(const int32_t epoch) {
            payload.size());
   metadataPages_.push(page, epoch);
   metadataSidecarOnly_ = false;
+  initial_sidecar_metadata_ = false;
 }
 
 bool FileBuffer::canWriteMetadataSidecarOnly() const {
-  if (!fm_->hasFileMgrKey()) {
-    return false;
-  }
+  // Bind at creation or recover from the actual record; ALTER does not migrate data.
+  return metadataSidecarOnly_ || initial_sidecar_metadata_;
+}
 
-  // Metadata pages carry rollback-versioned metadata. The sidecar-only path is
-  // current-version metadata, so keep physical metadata pages for rollback tables.
-  if (fm_->maxRollbackEpochs() != 0) {
-    return false;
+void FileBuffer::checkMetadataWriteAllowed() const {
+  fm_->checkMetadataWritable();
+  if (initial_sidecar_metadata_) {
+    FileMgr::validateNewMetadata(TableMetadataPolicy::SidecarOnly,
+                                 fm_->maxRollbackEpochs());
   }
-
-  // Once a chunk has been written sidecar-only, disabling the creation flag must not
-  // discard the only durable copy of its metadata. A rewrite that enables rollback
-  // above deliberately converts it back to a physical metadata page.
-  return metadataSidecarOnly_ || g_enable_file_buffer_metadata_sidecar_only;
 }
 
 bool FileBuffer::shouldWriteMetadataSidecarOnly() const {
@@ -1849,11 +1863,19 @@ bool FileBuffer::shouldWriteCompressedPayload(
   validate_compression_options(
       compression_config,
       metadataSidecarOnly_ || g_enable_file_buffer_metadata_sidecar_only);
-  if (codec == kNativeStorageCompressionGdeflate && !canWriteMetadataSidecarOnly()) {
-    throw std::runtime_error(
-        "Native GDeflate storage requires sidecar-only metadata and zero rollback "
-        "epochs for " +
-        fm_->describeSelf());
+  if (codec == kNativeStorageCompressionGdeflate) {
+    const bool retaining_codec = isGdeflateStorageCompressed() ||
+                                 (pendingStorageCompressionConfig_ &&
+                                  pendingStorageCompressionConfig_->codec == "gdeflate");
+    if (!canWriteMetadataSidecarOnly() || fm_->maxRollbackEpochs() != 0 ||
+        (!retaining_codec &&
+         (fm_->table_metadata_policy_.load() != TableMetadataPolicy::SidecarOnly ||
+          !g_enable_file_buffer_metadata_sidecar_only))) {
+      throw std::runtime_error(
+          "Native GDeflate storage requires sidecar-only metadata and zero rollback "
+          "epochs; enable SIDECAR_ONLY before writing new GDeflate payloads for " +
+          fm_->describeSelf());
+    }
   }
   return true;
 }
@@ -2202,6 +2224,9 @@ bool FileBuffer::writeCompressedPayload(
   replacePhysicalPages(compressed.data(), compressed.size(), epoch);
   bitcompFrameChecksums_ = std::move(checksums);
   size_ = numBytes;
+  if (codec == kNativeStorageCompressionGdeflate) {
+    fm_->may_have_gdeflate_.store(true);
+  }
   storageCompressionCodec_ = codec;
   storageCompressionFrameSize_ = frame_size;
   compressedSize_ = compressed.size();
@@ -2282,22 +2307,23 @@ void FileBuffer::append(int8_t* src,
                         const MemoryLevel srcBufferType,
                         const int32_t deviceId) {
   CHECK(srcBufferType == CPU_LEVEL) << "Unsupported Buffer type";
+  checkMetadataWriteAllowed();
   if (numBytes > std::numeric_limits<size_t>::max() - size_) {
     throw std::overflow_error("FileBuffer append size overflow");
   }
-  setAppended();
-
   auto epoch = getFileMgrEpoch();
-  if (isStorageCompressed()) {
-    appendToCompressedPayload(src, numBytes, epoch);
-    return;
-  }
-  if (g_enable_native_storage_compression && size_ == 0) {
+  if (g_enable_native_storage_compression && size_ == 0 && !isStorageCompressed()) {
     const auto compression_config = configured_native_storage_compression();
     if (shouldWriteCompressedPayload(numBytes, compression_config)) {
       replacePhysicalPayload(src, numBytes, epoch, compression_config);
+      setAppended();
       return;
     }
+  }
+  setAppended();
+  if (isStorageCompressed()) {
+    appendToCompressedPayload(src, numBytes, epoch);
+    return;
   }
 
   size_t startPage = size_ / pageDataSize_;
@@ -2357,12 +2383,22 @@ void FileBuffer::write(int8_t* src,
                        const MemoryLevel srcBufferType,
                        const int32_t deviceId) {
   CHECK(srcBufferType == CPU_LEVEL) << "Unsupported Buffer type";
+  checkMetadataWriteAllowed();
   if (numBytes > std::numeric_limits<size_t>::max() - offset) {
     throw std::overflow_error("FileBuffer write range overflow");
   }
   const size_t write_end = offset + numBytes;
 
   auto epoch = getFileMgrEpoch();
+  if (g_enable_native_storage_compression && offset == 0 && size_ == 0 &&
+      !isStorageCompressed()) {
+    const auto compression_config = configured_native_storage_compression();
+    if (shouldWriteCompressedPayload(numBytes, compression_config)) {
+      replacePhysicalPayload(src, numBytes, epoch, compression_config);
+      setAppended();
+      return;
+    }
+  }
 
   bool tempIsAppended = false;
   setDirty();
@@ -2378,13 +2414,6 @@ void FileBuffer::write(int8_t* src,
   if (isStorageCompressed()) {
     writeToCompressedPayload(src, numBytes, offset, epoch);
     return;
-  }
-  if (g_enable_native_storage_compression && offset == 0 && size_ == 0) {
-    const auto compression_config = configured_native_storage_compression();
-    if (shouldWriteCompressedPayload(numBytes, compression_config)) {
-      replacePhysicalPayload(src, numBytes, epoch, compression_config);
-      return;
-    }
   }
 
   if (tempIsAppended) {

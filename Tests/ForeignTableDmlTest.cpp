@@ -13017,6 +13017,24 @@ TEST_F(TableInteractionTest, SharedDictionaryDisabled) {
           ".  Foreign table dictionaries cannot currently be shared.");
 }
 
+TEST_F(TableInteractionTest, NativeStorageMetadataRejectsForeignTable) {
+  const std::string columns{"(t TEXT, i INTEGER, d DOUBLE)"};
+  executeLambdaAndAssertPartialException(
+      [&] {
+        sql(getCreateForeignTableQuery(
+            columns, {{"STORAGE_METADATA", "PAGES"}}, "example_2", "csv"));
+      },
+      "STORAGE_METADATA");
+  sql(getCreateForeignTableQuery(columns, "example_2", "csv"));
+  for (const auto& statement :
+       {"ALTER TABLE " + default_table_name + " SET (STORAGE_METADATA='PAGES');",
+        "OPTIMIZE TABLE " + default_table_name + " WITH (STORAGE_METADATA='CURRENT');"}) {
+    executeLambdaAndAssertPartialException([&] { sql(statement); },
+                                           "unsharded persistent native");
+  }
+  queryAndAssertExample2Result();
+}
+
 class AlterOdbcClearCacheTest : public RefreshTests {
  protected:
   void SetUp() override {

@@ -241,6 +241,7 @@ class FileBuffer : public AbstractBuffer {
                    const int32_t epoch,
                    const bool writeMetadata = false);
   void writeMetadata(const int32_t epoch);
+  void writeMetadata(int32_t epoch, bool sidecar_only);
   void readMetadata(const Page& page);
   void writeMetadataBasePayload(FILE* f, int32_t metadata_version) const;
   void writeMetadataPayload(FILE* f) const;
@@ -290,6 +291,7 @@ class FileBuffer : public AbstractBuffer {
                               const int32_t epoch,
                               const NativeStorageCompressionConfig& compression_config);
   NativeStorageCompressionConfig currentStorageCompressionConfig() const;
+  void checkMetadataWriteAllowed() const;
 
   void freePage(const Page& page, const bool isRolloff);
   void freePagesBeforeEpochForMultiPage(MultiPage& multiPage,
@@ -319,6 +321,7 @@ class FileBuffer : public AbstractBuffer {
   void verifyBitcompFrame(size_t frame_idx, const int8_t* bytes) const;
   std::optional<NativeStorageCompressionConfig> pendingStorageCompressionConfig_;
   bool metadataSidecarOnly_{false};
+  bool initial_sidecar_metadata_{false};
 };
 
 }  // namespace File_Namespace

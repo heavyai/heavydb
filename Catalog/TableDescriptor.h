@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <string>
 
+#include "DataMgr/FileMgr/TableMetadataPolicy.h"
 #include "DataMgr/MemoryLevel.h"
 #include "Fragmenter/AbstractFragmenter.h"
 #include "Shared/sqldefs.h"
@@ -61,6 +62,8 @@ struct TableDescriptor {
   // RexInput node
   std::vector<int> columnIdBySpi_;  // spi = 1,2,3,...
   std::string storageType;          // foreign/local storage
+  File_Namespace::TableMetadataPolicy storageMetadata{
+      File_Namespace::TableMetadataPolicy::Pages};
 
   int32_t maxRollbackEpochs;
   bool is_system_table;
@@ -87,6 +90,10 @@ struct TableDescriptor {
   virtual ~TableDescriptor() = default;
 
   inline bool isForeignTable() const { return storageType == StorageType::FOREIGN_TABLE; }
+
+  bool supportsStorageMetadata() const;
+  void validateStorageMetadataPolicy(File_Namespace::TableMetadataPolicy policy) const;
+  void checkStorageMetadataWriteAllowed() const;
 
   inline bool isTemporaryTable() const {
     return persistenceLevel == Data_Namespace::MemoryLevel::CPU_LEVEL;

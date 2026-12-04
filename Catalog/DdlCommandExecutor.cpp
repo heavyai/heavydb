@@ -3250,6 +3250,7 @@ void AlterTableAlterColumnCommand::alterColumn() {
   }
 
   Parser::check_alter_table_privilege(*session_ptr_, td);
+  td->checkStorageMetadataWriteAllowed();
 
   for (const auto& coldef : columns) {
     const auto& column_name = *coldef.get_column_name();
@@ -3435,35 +3436,36 @@ ExecutionResult AlterTableCommand::execute(bool read_only_mode) {
     CHECK(ddl_payload.HasMember("options"));
     const auto& options = ddl_payload["options"];
     if (options.IsObject()) {
+      if (options.MemberCount() > 1) {
+        throw std::runtime_error("ALTER TABLE can set only one table option at a time.");
+      }
       for (auto itr = options.MemberBegin(); itr != options.MemberEnd(); ++itr) {
-        std::string* option_name = new std::string(json_str(itr->name));
-        Parser::Literal* literal_value;
-        if (itr->value.IsString()) {
-          std::string literal_string = json_str(itr->value);
-
-          // iff this string can be converted to INT
-          //   ... do so because it is necessary for AlterTableParamStmt
-          std::size_t sz;
-          int iVal = std::stoi(literal_string, &sz);
-          if (sz == literal_string.size()) {
-            literal_value = new Parser::IntLiteral(iVal);
-          } else {
-            literal_value = new Parser::StringLiteral(&literal_string);
+        const auto option_name = json_str(itr->name);
+        const auto is_policy = boost::iequals(option_name, "STORAGE_METADATA");
+        std::unique_ptr<Parser::Literal> literal_value;
+        if (is_policy && itr->value.IsString()) {
+          const auto value = json_str(itr->value);
+          literal_value = std::make_unique<Parser::StringLiteral>(new std::string(value));
+        } else if (itr->value.IsString()) {
+          const auto value = json_str(itr->value);
+          size_t consumed;
+          const int number = std::stoi(value, &consumed);
+          if (consumed != value.size()) {
+            throw std::runtime_error("Expected integer value for " + option_name);
           }
+          literal_value = std::make_unique<Parser::IntLiteral>(number);
         } else if (itr->value.IsInt() || itr->value.IsInt64()) {
-          literal_value = new Parser::IntLiteral(json_i64(itr->value));
+          literal_value = std::make_unique<Parser::IntLiteral>(json_i64(itr->value));
         } else if (itr->value.IsNull()) {
-          literal_value = new Parser::NullLiteral();
+          literal_value = std::make_unique<Parser::NullLiteral>();
         } else {
-          throw std::runtime_error("Unable to handle literal for " + *option_name);
+          throw std::runtime_error("Unable to handle literal for " + option_name);
         }
-        CHECK(literal_value);
 
-        Parser::NameValueAssign* nv =
-            new Parser::NameValueAssign(option_name, literal_value);
-        std::unique_ptr<Parser::DDLStmt>(
-            new Parser::AlterTableParamStmt(new std::string(tableName), nv))
-            ->execute(*session_ptr_, read_only_mode);
+        auto* nv = new Parser::NameValueAssign(new std::string(option_name),
+                                               literal_value.release());
+        Parser::AlterTableParamStmt(new std::string(tableName), nv)
+            .execute(*session_ptr_, read_only_mode);
         return {};
       }
     } else {

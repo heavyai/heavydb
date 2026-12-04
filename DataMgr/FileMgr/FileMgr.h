@@ -13,6 +13,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <future>
 #include <iostream>
 #include <map>
@@ -26,6 +27,7 @@
 #include "DataMgr/FileMgr/FileBuffer.h"
 #include "DataMgr/FileMgr/FileInfo.h"
 #include "DataMgr/FileMgr/Page.h"
+#include "DataMgr/FileMgr/TableMetadataPolicy.h"
 #include "Fragmenter/FragmentDefaultValues.h"
 #include "Shared/heavyai_shared_mutex.h"
 
@@ -158,6 +160,7 @@ struct PageMapping {
  */
 class FileMgr : public AbstractBufferMgr {  // implements
   friend class GlobalFileMgr;
+  friend class FileBuffer;
 
  public:
   /// Constructor
@@ -166,7 +169,8 @@ class FileMgr : public AbstractBufferMgr {  // implements
           const TablePair file_mgr_key,
           const int32_t max_rollback_epochs = -1,
           const size_t num_reader_threads = 0,
-          const int32_t epoch = -1);
+          const int32_t epoch = -1,
+          TableMetadataPolicy metadata_policy = TableMetadataPolicy::Pages);
 
   // used only to initialize enough to drop or to get basic metadata
   FileMgr(const int32_t device_id,
@@ -312,7 +316,7 @@ class FileMgr : public AbstractBufferMgr {  // implements
   /**
    * @brief Returns value max_rollback_epochs
    */
-  inline int32_t maxRollbackEpochs() { return maxRollbackEpochs_; }
+  inline int32_t maxRollbackEpochs() const { return maxRollbackEpochs_; }
 
   /**
    * @brief Returns number of threads defined by parameter num-reader-threads
@@ -354,7 +358,8 @@ class FileMgr : public AbstractBufferMgr {  // implements
   void renameCompactionStatusFile(const char* const from_status,
                                   const char* const to_status);
 
-  void compactFiles();
+  // False if packing was skipped and the caller should retain the current manager.
+  bool compactFiles();
 
   /**
    * @brief deletes or recovers a page based on last checkpointed epoch.
@@ -483,9 +488,11 @@ class FileMgr : public AbstractBufferMgr {  // implements
                                             std::string& rejections);
   bool writeFileBufferMetadataManifest(const std::vector<FileMetadata>& data_files,
                                        const int32_t manifest_epoch,
+                                       const int32_t layout_version,
                                        const std::string& manifest_path) const;
-  bool writePendingFileBufferMetadataManifest(const int32_t manifest_epoch) const;
-  void publishPendingFileBufferMetadataManifest() const;
+  bool writePendingFileBufferMetadataManifest(int32_t manifest_epoch,
+                                              int32_t layout_version) const;
+  bool publishPendingFileBufferMetadataManifest() const;
   bool hasSidecarOnlyFileBufferMetadata() const;
   bool willUseSidecarOnlyFileBufferMetadata() const;
   void setFileMgrVersion(const int32_t version);
@@ -546,6 +553,11 @@ class FileMgr : public AbstractBufferMgr {  // implements
                                         const size_t numBytes = 0) const;
 
  private:
+  static std::string tableDirectory(const GlobalFileMgr& gfm, const TablePair& key);
+  static void validateNewMetadata(TableMetadataPolicy policy, int32_t retention);
+  static bool scopedGdeflateWritesEnabled();
+  static void validateNewChunkMetadata(TableMetadataPolicy policy, int32_t retention);
+  void checkMetadataWritable() const;
   void init(const size_t num_reader_threads, const int32_t epochOverride);
   void init(const std::string& dataPathToConvertFrom, const int32_t epochOverride);
 
@@ -562,7 +574,13 @@ class FileMgr : public AbstractBufferMgr {  // implements
    */
   bool coreInit();
   inline int32_t epoch() const { return static_cast<int32_t>(epoch_.ceiling()); }
-  void writeDirtyBuffers(bool check_sidecar_layout);
+  void checkpointMetadata(std::optional<TableMetadataPolicy> target);
+  void checkpointMetadataImpl(std::optional<TableMetadataPolicy> target);
+  void preflightMetadataRewrite(TableMetadataPolicy target) const;
+  enum class AdvisoryManifest { PageHeaders, FileBufferMetadata };
+  bool advisoryManifestEnabled(AdvisoryManifest kind) const;
+  bool writeDirtyBuffers(std::optional<TableMetadataPolicy> target);
+  bool hasGdeflateStorageForRollback() const;
 
   void setDataAndMetadataFileStats(StorageStats& storage_stats) const;
   uint32_t getFragmentCount() const;
@@ -572,6 +590,13 @@ class FileMgr : public AbstractBufferMgr {  // implements
 
   GlobalFileMgr* gfm_;  /// Global FileMgr
   TablePair fileMgrKey_;
+  // Atomically published by GlobalFileMgr; no callback into its registry on chunk I/O.
+  std::atomic<TableMetadataPolicy> table_metadata_policy_{TableMetadataPolicy::Pages};
+  std::mutex checkpoint_mutex_;
+  bool must_publish_committed_metadata_{false};
+  // Unrelated tables need no per-chunk codec scan when checking retention.
+  std::atomic<bool> may_have_gdeflate_{false};
+  std::atomic<bool> checkpoint_has_gdeflate_{false};
 
   Epoch epoch_;
   bool epochIsCheckpointed_ = true;
