@@ -321,6 +321,105 @@ extern "C" RUNTIME_EXPORT bool Geos_Wkb_Wkb_Predicate(
 #endif
 }
 
+// geo x geo -> scalar (double) ops. Null inputs write the engine's
+// NULL_DOUBLE sentinel and return success — same contract as the
+// predicate entry's NULL_BOOLEAN.
+extern "C" RUNTIME_EXPORT bool Geos_Wkb_Wkb_Scalar(
+    int op,
+    int arg1_type,
+    int8_t* arg1_coords,
+    int64_t arg1_coords_size,
+    int32_t* arg1_meta1,
+    int64_t arg1_meta1_size,
+    int32_t* arg1_meta2,
+    int64_t arg1_meta2_size,
+    int32_t arg1_ic,
+    int32_t arg1_srid_in,
+    int32_t arg1_srid_out,
+    int arg2_type,
+    int8_t* arg2_coords,
+    int64_t arg2_coords_size,
+    int32_t* arg2_meta1,
+    int64_t arg2_meta1_size,
+    int32_t* arg2_meta2,
+    int64_t arg2_meta2_size,
+    int32_t arg2_ic,
+    int32_t arg2_srid_in,
+    int32_t arg2_srid_out,
+    double* result) {
+#ifndef __CUDACC__
+  if (is_null_geo_input(
+          arg1_type, arg1_coords, arg1_coords_size, arg1_ic) ||
+      is_null_geo_input(
+          arg2_type, arg2_coords, arg2_coords_size, arg2_ic)) {
+    *result = NULL_DOUBLE;
+    return true;
+  }
+  size_t wkb1_size{};
+  WkbUniquePtr wkb1_ptr(toWkb(&wkb1_size,
+                              arg1_type,
+                              arg1_coords,
+                              arg1_coords_size,
+                              arg1_meta1,
+                              arg1_meta1_size,
+                              arg1_meta2,
+                              arg1_meta2_size,
+                              arg1_ic,
+                              arg1_srid_in,
+                              arg1_srid_out,
+                              nullptr));
+  if (!wkb1_ptr) {
+    return false;
+  }
+  size_t wkb2_size{};
+  WkbUniquePtr wkb2_ptr(toWkb(&wkb2_size,
+                              arg2_type,
+                              arg2_coords,
+                              arg2_coords_size,
+                              arg2_meta1,
+                              arg2_meta1_size,
+                              arg2_meta2,
+                              arg2_meta2_size,
+                              arg2_ic,
+                              arg2_srid_in,
+                              arg2_srid_out,
+                              nullptr));
+  if (!wkb2_ptr) {
+    return false;
+  }
+  auto status = false;
+  auto context = create_context();
+  if (!context) {
+    return status;
+  }
+  auto* g1 = GEOSGeomFromWKB_buf_r(context, wkb1_ptr.get(), wkb1_size);
+  if (g1) {
+    auto* g2 = GEOSGeomFromWKB_buf_r(context, wkb2_ptr.get(), wkb2_size);
+    if (g2) {
+      if (static_cast<GeoBase::GeoOp>(op) == GeoBase::GeoOp::kLINELOCATEPOINT) {
+        // PostGIS: fraction [0,1] of line length where the point's nearest
+        // on-line location lies. GEOSProjectNormalized is exactly that.
+        // Strict type contract matches PostGIS: LINESTRING x POINT only.
+        if (GEOSGeomTypeId_r(context, g1) == GEOS_LINESTRING &&
+            GEOSGeomTypeId_r(context, g2) == GEOS_POINT) {
+          const auto fraction = GEOSProjectNormalized_r(context, g1, g2);
+          if (fraction >= 0.0 && fraction <= 1.0) {
+            *result = fraction;
+            status = true;
+          }
+        }
+      }
+      GEOSGeom_destroy_r(context, g2);
+    }
+    GEOSGeom_destroy_r(context, g1);
+  }
+  destroy_context(context);
+  return status;
+#else
+  return false;
+#endif
+}
+
 namespace {
 
 // Affine/snap coordinate transforms ride GEOSGeom_transformXY (GEOS 3.11+).
@@ -474,6 +573,7 @@ bool op_bypasses_postprocess(const int op) {
     case GeoBase::GeoOp::kPOLYGONIZE:
     case GeoBase::GeoOp::kGEOMETRYN:
     case GeoBase::GeoOp::kCOLLECTIONEXTRACT:
+    case GeoBase::GeoOp::kREVERSE:
       return true;
     default:
       return false;
@@ -665,6 +765,8 @@ extern "C" RUNTIME_EXPORT bool Geos_Wkb_double(
       const GEOSGeometry* linework[] = {g1};
       g = coerce_to_declared_type(
           context, GEOSPolygonize_r(context, linework, 1), kMULTIPOLYGON);
+    } else if (static_cast<GeoBase::GeoOp>(op) == GeoBase::GeoOp::kREVERSE) {
+      g = GEOSReverse_r(context, g1);
     } else if (static_cast<GeoBase::GeoOp>(op) ==
                GeoBase::GeoOp::kLINEINTERPOLATEPOINT) {
       // PostGIS fraction semantics == GEOS normalized distance
