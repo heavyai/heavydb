@@ -3418,6 +3418,66 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
     }
   }
 
+  // Generic unary geo->geo constructor delegated to the Geos_Wkb runtime
+  // path (ST_MakeValid, ST_UnaryUnion, ST_LineMerge, ST_Polygonize).
+  static class GeoUnaryConstructorFunction extends SqlFunction {
+    GeoUnaryConstructorFunction(String name) {
+      super(name,
+              SqlKind.OTHER_FUNCTION,
+              null,
+              null,
+              OperandTypes.family(signature()),
+              SqlFunctionCategory.SYSTEM);
+    }
+
+    @Override
+    public RelDataType inferReturnType(SqlOperatorBinding opBinding) {
+      assert opBinding.getOperandCount() == 1;
+      final RelDataTypeFactory typeFactory = opBinding.getTypeFactory();
+      return typeFactory.createSqlType(SqlTypeName.GEOMETRY);
+    }
+
+    private static java.util.List<SqlTypeFamily> signature() {
+      java.util.List<SqlTypeFamily> sig = new java.util.ArrayList<SqlTypeFamily>();
+      sig.add(SqlTypeFamily.ANY);
+      return sig;
+    }
+  }
+
+  // Generic binary geo->geo constructor: (geo, geo) when numericTrailingArg
+  // is false (ST_Snap), (geo, numeric) when true (ST_LineInterpolatePoint).
+  static class GeoBinaryConstructorFunction extends SqlFunction {
+    GeoBinaryConstructorFunction(String name, boolean numericTrailingArg) {
+      super(name,
+              SqlKind.OTHER_FUNCTION,
+              null,
+              null,
+              OperandTypes.family(numericTrailingArg ? sigGeoNum() : sigGeoGeo()),
+              SqlFunctionCategory.SYSTEM);
+    }
+
+    @Override
+    public RelDataType inferReturnType(SqlOperatorBinding opBinding) {
+      assert opBinding.getOperandCount() == 2;
+      final RelDataTypeFactory typeFactory = opBinding.getTypeFactory();
+      return typeFactory.createSqlType(SqlTypeName.GEOMETRY);
+    }
+
+    private static java.util.List<SqlTypeFamily> sigGeoGeo() {
+      java.util.List<SqlTypeFamily> sig = new java.util.ArrayList<SqlTypeFamily>();
+      sig.add(SqlTypeFamily.ANY);
+      sig.add(SqlTypeFamily.ANY);
+      return sig;
+    }
+
+    private static java.util.List<SqlTypeFamily> sigGeoNum() {
+      java.util.List<SqlTypeFamily> sig = new java.util.ArrayList<SqlTypeFamily>();
+      sig.add(SqlTypeFamily.ANY);
+      sig.add(SqlTypeFamily.NUMERIC);
+      return sig;
+    }
+  }
+
   static class ST_ConvexHull extends SqlFunction {
     ST_ConvexHull() {
       super("ST_ConvexHull",
