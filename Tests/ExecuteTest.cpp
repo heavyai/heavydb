@@ -20228,6 +20228,91 @@ TEST(Update, MultiColumnInteger) {
   }
 }
 
+TEST(Update, GeoColumns) {
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+
+    run_ddl_statement("drop table if exists geo_upd;");
+    run_ddl_statement(
+        "CREATE TABLE geo_upd (i INT, pt POINT, pt2 POINT, ls LINESTRING, "
+        "mpt MULTIPOINT, mls MULTILINESTRING, py POLYGON, mpy MULTIPOLYGON) "
+        "WITH (fragment_size = 1, vacuum = 'delayed');");
+    run_ddl_statement(
+        "INSERT INTO geo_upd VALUES (1, 'POINT(0 0)', 'POINT(5 5)', "
+        "'LINESTRING(0 0,1 1)', 'MULTIPOINT(0 0,2 2)', "
+        "'MULTILINESTRING((0 0,1 1),(2 2,3 3))', "
+        "'POLYGON((0 0,1 0,1 1,0 1,0 0))', "
+        "'MULTIPOLYGON(((0 0,1 0,1 1,0 1,0 0)),((2 2,3 2,3 3,2 3,2 2)))');");
+    run_ddl_statement(
+        "INSERT INTO geo_upd VALUES (2, 'POINT(10 10)', 'POINT(7 7)', "
+        "'LINESTRING(10 10,11 11)', 'MULTIPOINT(10 10,12 12)', "
+        "'MULTILINESTRING((10 10,11 11),(12 12,13 13))', "
+        "'POLYGON((10 10,11 10,11 11,10 11,10 10))', "
+        "'MULTIPOLYGON(((10 10,11 10,11 11,10 11,10 10)),"
+        "((12 12,13 12,13 13,12 13,12 12)))');");
+
+    // U1: literal SET per geo type; bounds parts recomputed (ST_XMax reads
+    // the physical bounds column directly = U2 bounds-consistency check).
+    run_multiple_agg(
+        "UPDATE geo_upd SET ls = ST_GeomFromText('LINESTRING(0 0,4 4)') "
+        "WHERE i = 1", dt);
+    EXPECT_DOUBLE_EQ(
+        4.0, v<double>(run_simple_agg("SELECT ST_XMax(ls) FROM geo_upd WHERE i = 1", dt)));
+    run_multiple_agg(
+        "UPDATE geo_upd SET py = ST_GeomFromText('POLYGON((10 10,20 10,20 "
+        "20,10 20,10 10))') WHERE i = 1", dt);
+    EXPECT_DOUBLE_EQ(
+        20.0, v<double>(run_simple_agg("SELECT ST_XMax(py) FROM geo_upd WHERE i = 1", dt)));
+    EXPECT_DOUBLE_EQ(
+        100.0, v<double>(run_simple_agg("SELECT ST_Area(py) FROM geo_upd WHERE i = 1", dt)));
+    run_multiple_agg(
+        "UPDATE geo_upd SET mpt = ST_GeomFromText('MULTIPOINT(0 0,9 9)') "
+        "WHERE i = 1", dt);
+    EXPECT_DOUBLE_EQ(
+        9.0, v<double>(run_simple_agg("SELECT ST_XMax(mpt) FROM geo_upd WHERE i = 1", dt)));
+    run_multiple_agg(
+        "UPDATE geo_upd SET mls = ST_GeomFromText('MULTILINESTRING((0 0,5 "
+        "5),(6 6,8 8))') WHERE i = 1", dt);
+    EXPECT_DOUBLE_EQ(
+        8.0, v<double>(run_simple_agg("SELECT ST_XMax(mls) FROM geo_upd WHERE i = 1", dt)));
+    run_multiple_agg(
+        "UPDATE geo_upd SET mpy = ST_GeomFromText('MULTIPOLYGON(((0 0,1 0,1 "
+        "1,0 1,0 0)),((30 30,31 30,31 31,30 31,30 30)))') WHERE i = 1", dt);
+    EXPECT_DOUBLE_EQ(
+        31.0, v<double>(run_simple_agg("SELECT ST_XMax(mpy) FROM geo_upd WHERE i = 1", dt)));
+
+    // U3: non-literal SET sources -- sibling geo column and computed geo.
+    run_multiple_agg("UPDATE geo_upd SET pt = pt2 WHERE i = 1", dt);
+    EXPECT_DOUBLE_EQ(
+        5.0, v<double>(run_simple_agg("SELECT ST_X(pt) FROM geo_upd WHERE i = 1", dt)));
+    run_multiple_agg(
+        "UPDATE geo_upd SET pt = ST_SetSRID(pt2, 4326) WHERE i = 2", dt);
+    EXPECT_DOUBLE_EQ(
+        7.0, v<double>(run_simple_agg("SELECT ST_X(pt) FROM geo_upd WHERE i = 2", dt)));
+
+    // U4: multi-column SET, unfiltered update (all fragments;
+    // fragment_size=1 puts each row in its own fragment). NULL geo
+    // assignment is unbindable upstream -- NULL literals are untyped and
+    // ST_GeomFromText rejects typed nulls -- documented boundary, not an
+    // update-path gap.
+    EXPECT_ANY_THROW(
+        run_multiple_agg("UPDATE geo_upd SET pt = CAST(NULL AS POINT) WHERE i = 2", dt));
+    run_multiple_agg(
+        "UPDATE geo_upd SET pt = ST_GeomFromText('POINT(8 8)'), "
+        "ls = ST_GeomFromText('LINESTRING(0 0,7 7)') WHERE i = 1", dt);
+    EXPECT_DOUBLE_EQ(
+        8.0, v<double>(run_simple_agg("SELECT ST_X(pt) FROM geo_upd WHERE i = 1", dt)));
+    EXPECT_DOUBLE_EQ(
+        7.0, v<double>(run_simple_agg("SELECT ST_XMax(ls) FROM geo_upd WHERE i = 1", dt)));
+    run_multiple_agg(
+        "UPDATE geo_upd SET pt = ST_GeomFromText('POINT(3 3)')", dt);
+    EXPECT_EQ(int64_t(2), v<int64_t>(run_simple_agg(
+                              "SELECT COUNT(*) FROM geo_upd WHERE ST_X(pt) = 3", dt)));
+
+    run_ddl_statement("drop table if exists geo_upd;");
+  }
+}
+
 TEST(Update, TimestampUpdate) {
   for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
     SKIP_NO_GPU();
