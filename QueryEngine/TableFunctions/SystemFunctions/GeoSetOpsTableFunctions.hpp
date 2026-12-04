@@ -235,6 +235,7 @@ TEMPLATE_NOINLINE int32_t tf_geo_makeline_ordered__cpu_template(
   UDTF: tf_geo_dump__cpu_template(TableFunctionManager,
   Cursor<Column<T> geoms>) ->
   Column<GeoPoint> pts, Column<GeoLineString> lns, Column<GeoPolygon> polys,
+  Column<int32_t> n,
   T=[GeoPoint, GeoMultiPoint, GeoLineString, GeoMultiLineString,
      GeoPolygon, GeoMultiPolygon]
 
@@ -242,8 +243,11 @@ TEMPLATE_NOINLINE int32_t tf_geo_makeline_ordered__cpu_template(
   member. Each row fills exactly the column matching its member type
   (points -> pts, linestrings -> lns, polygons -> polys); the other two are
   NULL. Simple (non-multi) inputs pass through as a single row.
+  n is the 1-based member ordinal within its source geometry — the flat
+  equivalent of PostGIS's geometry_dump path[] (no nested collections in
+  this type system, so path is always a single int); singles get n=1.
 
-    SELECT polys FROM TABLE(tf_geo_dump(cursor(SELECT geom FROM t)))
+    SELECT polys, n FROM TABLE(tf_geo_dump(cursor(SELECT geom FROM t)))
     WHERE polys IS NOT NULL;
 */
 // clang-format on
@@ -253,14 +257,17 @@ TEMPLATE_NOINLINE int32_t tf_geo_dump__cpu_template(TableFunctionManager& mgr,
                                                   const Column<T>& geoms,
                                                   Column<GeoPoint>& pt_out,
                                                   Column<GeoLineString>& ln_out,
-                                                  Column<GeoPolygon>& py_out) {
+                                                  Column<GeoPolygon>& py_out,
+                                                  Column<int32_t>& n_out) {
   // Accumulate members (single pass) then emit — item-value sizing needs
   // totals before set_output_row_size.
   std::vector<Geo::Point2D> pts;
   std::vector<std::vector<double>> lns;
   std::vector<std::vector<std::vector<double>>> pys;
-  // per output row: which column it fills (0=pt,1=ln,2=py) + member index
+  // per output row: which column it fills (0=pt,1=ln,2=py) + global member
+  // slot + 1-based member ordinal within its source geometry
   std::vector<std::pair<int, size_t>> row_map;
+  std::vector<int32_t> row_n;
 
   for (int64_t i = 0; i < geoms.size(); ++i) {
     if (geoms.isNull(i)) {
@@ -273,17 +280,20 @@ TEMPLATE_NOINLINE int32_t tf_geo_dump__cpu_template(TableFunctionManager& mgr,
       return mgr.ERROR_MESSAGE(std::string("tf_geo_dump: member extraction failed: ") +
                                e.what());
     }
-    for (const auto& p : members.pts) {
+    for (size_t m = 0; m < members.pts.size(); ++m) {
       row_map.emplace_back(0, pts.size());
-      pts.push_back(p);
+      row_n.push_back(static_cast<int32_t>(m + 1));
+      pts.push_back(members.pts[m]);
     }
-    for (const auto& l : members.lns) {
+    for (size_t m = 0; m < members.lns.size(); ++m) {
       row_map.emplace_back(1, lns.size());
-      lns.push_back(l);
+      row_n.push_back(static_cast<int32_t>(m + 1));
+      lns.push_back(members.lns[m]);
     }
-    for (const auto& p : members.pys) {
+    for (size_t m = 0; m < members.pys.size(); ++m) {
       row_map.emplace_back(2, pys.size());
-      pys.push_back(p);
+      row_n.push_back(static_cast<int32_t>(m + 1));
+      pys.push_back(members.pys[m]);
     }
   }
 
@@ -312,6 +322,7 @@ TEMPLATE_NOINLINE int32_t tf_geo_dump__cpu_template(TableFunctionManager& mgr,
 
   for (size_t r = 0; r < row_map.size(); ++r) {
     const auto& [col, idx] = row_map[r];
+    n_out[static_cast<unsigned int>(r)] = row_n[r];
     if (col == 0) {
       pt_out.setItem(static_cast<int64_t>(r), pts[idx]);
       ln_out.setNull(static_cast<int64_t>(r));
