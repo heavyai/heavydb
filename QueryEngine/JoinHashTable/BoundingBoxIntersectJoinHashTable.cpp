@@ -5,6 +5,12 @@
 
 #include "QueryEngine/JoinHashTable/BoundingBoxIntersectJoinHashTable.h"
 
+#include "Analyzer/Analyzer.h"
+#include "Geospatial/CompressionRuntime.h"
+#include "QueryEngine/Utils/FlatBuffer.h"
+#include "Shared/checked_alloc.h"
+#include <cfloat>
+
 #include "QueryEngine/CodeGenerator.h"
 #include "QueryEngine/DataRecycler/DataRecycler.h"
 #include "QueryEngine/Execute.h"
@@ -936,6 +942,112 @@ size_t BoundingBoxIntersectJoinHashTable::calculateHashTableSize(
   return hash_table_size;
 }
 
+// For a bounds GeoFlatBufferArrayVar over a temp-table geo column, the
+// fetched JoinColumn contains the flatbuffer blob — not a bounds array.
+// Materialize a synthetic DOUBLE[4] bounds column (one row per flatbuffer
+// item) so the hash build consumes real bounds exactly like a physical
+// bounds column. O(total coords), paid only when a spatial join runs.
+namespace {
+JoinColumn synthesize_bounds_join_column(
+    const JoinColumn& flatbuffer_column,
+    const shared::ColumnKey& column_key,
+    const Executor* executor,
+    std::vector<std::shared_ptr<void>>& malloc_owner) {
+  const auto geo_ti = get_column_type(column_key.column_id,
+                                      column_key.table_id,
+                                      nullptr,
+                                      executor->getTemporaryTables());
+  const bool geoint = geo_ti.get_compression() == kENCODING_GEOINT;
+  const size_t elem_bytes = geoint ? sizeof(int32_t) : sizeof(double);
+
+  auto* chunk_array = reinterpret_cast<JoinChunk*>(
+      malloc_owner
+          .emplace_back(checked_malloc(sizeof(JoinChunk) *
+                                       flatbuffer_column.num_chunks),
+                        free)
+          .get());
+  const auto* src_chunks =
+      reinterpret_cast<const JoinChunk*>(flatbuffer_column.col_chunks_buff);
+  for (size_t c = 0; c < flatbuffer_column.num_chunks; ++c) {
+    const auto& src = src_chunks[c];
+    auto* bounds = reinterpret_cast<double*>(malloc_owner
+                                                 .emplace_back(checked_malloc(src.num_elems * 4 * sizeof(double)),
+                                                               free)
+                                                 .get());
+    FlatBufferManager m{const_cast<int8_t*>(src.col_buff)};
+    for (size_t i = 0; i < src.num_elems; ++i) {
+      double* row = bounds + i * 4;
+      row[0] = row[1] = row[2] = row[3] = 0.0;
+      if (m.format() == FlatBufferFormat::GeoPointFormatId) {
+        // Fixed-size items; not reached by current poly-inner rewrites but
+        // decoded so a point-inner shape cannot silently mis-bucket.
+        const auto* values = m.get_values();
+        const int64_t item_size = m.valueByteSize();
+        if (values == nullptr || item_size <= 0) {
+          continue;
+        }
+        const auto* pt = values + static_cast<int64_t>(i) * item_size;
+        if (m.containsNullValue(pt)) {
+          continue;
+        }
+        double x, y;
+        if (geoint) {
+          const auto* coords = reinterpret_cast<const int32_t*>(pt);
+          x = Geospatial::decompress_longitude_coord_geoint32(coords[0]);
+          y = Geospatial::decompress_latitude_coord_geoint32(coords[1]);
+        } else {
+          const auto* coords = reinterpret_cast<const double*>(pt);
+          x = coords[0];
+          y = coords[1];
+        }
+        row[0] = row[2] = x;
+        row[1] = row[3] = y;
+        continue;
+      }
+      FlatBufferManager::NestedArrayItem<3> item;
+      if (m.getItem<3>(static_cast<int64_t>(i), item) !=
+              FlatBufferManager::Status::Success ||
+          item.is_null || item.values == nullptr) {
+        continue;
+      }
+      const int64_t ncoords =
+          (static_cast<int64_t>(item.nof_values) * m.getValueSize()) /
+          static_cast<int64_t>(elem_bytes);
+      double xmin = DBL_MAX, ymin = DBL_MAX, xmax = -DBL_MAX, ymax = -DBL_MAX;
+      for (int64_t k = 0; k + 1 < ncoords; k += 2) {
+        double x, y;
+        if (geoint) {
+          const auto* coords = reinterpret_cast<const int32_t*>(item.values);
+          x = Geospatial::decompress_longitude_coord_geoint32(coords[k]);
+          y = Geospatial::decompress_latitude_coord_geoint32(coords[k + 1]);
+        } else {
+          const auto* coords = reinterpret_cast<const double*>(item.values);
+          x = coords[k];
+          y = coords[k + 1];
+        }
+        xmin = std::min(xmin, x);
+        ymin = std::min(ymin, y);
+        xmax = std::max(xmax, x);
+        ymax = std::max(ymax, y);
+      }
+      if (xmin <= xmax) {
+        row[0] = xmin;
+        row[1] = ymin;
+        row[2] = xmax;
+        row[3] = ymax;
+      }
+    }
+    chunk_array[c] =
+        JoinChunk{reinterpret_cast<const int8_t*>(bounds), src.num_elems};
+  }
+  return JoinColumn{reinterpret_cast<const int8_t*>(chunk_array),
+                    sizeof(JoinChunk) * flatbuffer_column.num_chunks,
+                    flatbuffer_column.num_chunks,
+                    flatbuffer_column.num_elems,
+                    4 * sizeof(double)};
+}
+}  // namespace
+
 ColumnsForDevice BoundingBoxIntersectJoinHashTable::fetchColumnsForDevice(
     const std::vector<Fragmenter_Namespace::FragmentInfo>& fragments,
     const int device_id,
@@ -961,6 +1073,20 @@ ColumnsForDevice BoundingBoxIntersectJoinHashTable::fetchColumnsForDevice(
                                               malloc_owner,
                                               executor_,
                                               &column_cache_));
+    if (const auto* fb_var =
+            dynamic_cast<const Analyzer::GeoFlatBufferArrayVar*>(inner_col);
+        fb_var && fb_var->partIndex() ==
+                      Analyzer::GeoFlatBufferArrayVar::kBoundsPartIndex) {
+      if (effective_memory_level == Data_Namespace::MemoryLevel::GPU_LEVEL) {
+        // Bounds synthesis is host-only for now; fall back to a loop join
+        // on GPU rather than consuming a flatbuffer blob as bounds.
+        throw HashJoinFail(
+            "Bounding box intersection over intermediate geospatial results "
+            "is not yet supported on GPU");
+      }
+      join_columns.back() = synthesize_bounds_join_column(
+          join_columns.back(), inner_col->getColumnKey(), executor_, malloc_owner);
+    }
     const auto& ti = inner_col->get_type_info();
     join_column_types.emplace_back(JoinColumnTypeInfo{static_cast<size_t>(ti.get_size()),
                                                       0,
