@@ -19365,6 +19365,12 @@ TEST_F(Select, NativeGdeflateRewriteChecksRetentionOnEmptyTable) {
       "ALTER TABLE"));
   EXPECT_EQ(original_epoch, epoch());
   run_ddl_statement("ALTER TABLE " + table + " SET (MAX_ROLLBACK_EPOCHS=0);");
+  ASSERT_NO_FATAL_FAILURE(assertStoragePolicyRejected(
+      [&] {
+        run_ddl_statement("ALTER TABLE " + table +
+                          " SET (STORAGE_COMPRESSION='GDEFLATE');");
+      },
+      "requires STORAGE_METADATA='SIDECAR_ONLY'"));
   run_ddl_statement("ALTER TABLE " + table + " SET (STORAGE_METADATA='SIDECAR_ONLY');");
   run_ddl_statement("ALTER TABLE " + table + " SET (STORAGE_COMPRESSION='GDEFLATE');");
   run_ddl_statement("OPTIMIZE TABLE " + table + " WITH (STORAGE_COMPRESSION='CURRENT');");
@@ -19457,6 +19463,11 @@ TEST_F(Select, NativeGdeflatePayloadBlocksRetentionUntilCurrentRewrite) {
   ASSERT_NO_FATAL_FAILURE(verify("gdeflate", 0, false));
   compression_current();
   ASSERT_NO_FATAL_FAILURE(verify("gdeflate", 0, true));
+  ASSERT_NO_FATAL_FAILURE(assertStoragePolicyRejected(
+      [&] {
+        run_ddl_statement("ALTER TABLE " + table + " SET (STORAGE_METADATA='PAGES');");
+      },
+      "requires STORAGE_METADATA='SIDECAR_ONLY'"));
   run_ddl_statement("ALTER TABLE " + table + " SET (STORAGE_COMPRESSION='NONE');");
   run_ddl_statement("ALTER TABLE " + table + " SET (STORAGE_METADATA='PAGES');");
   ASSERT_NO_FATAL_FAILURE(assertNativeMetadataLayout(table, "PAGES", 0, {true}));
