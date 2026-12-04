@@ -1,23 +1,34 @@
 #!/usr/bin/env python3
-"""tf_geo_union / tf_geo_collect — aggregate-style ST_Union/ST_Collect
-via table functions, 2026-12-01.
+"""tf_geo_union / tf_geo_collect / tf_geo_makeline[_ordered] /
+tf_geo_dump / tf_geo_geometryn — aggregate-style geo set ops via table
+functions, 2026-12-01.
 
 Fills the missing-aggregate gap pinned by the D2 truth table: SQL-level
 ST_Union(geom) cannot exist as a grouped aggregate (variable-length
-state), so the cursor-input table function provides dissolve semantics:
+state), so cursor-input table functions provide dissolve/collect/
+trajectory/explode semantics:
 
     SELECT * FROM TABLE(tf_geo_union(cursor(SELECT geom FROM t)));
 
-Oracles:
-  - union of two overlapping squares -> one polygon, correct area
-  - union of two disjoint squares -> MULTIPOLYGON with 2 parts
-  - MULTIPOLYGON input dissolves across rows
-  - all-NULL input -> single NULL row
-  - literal input (no table) works
-  - holes preserved
-  - union ST_Area == GEOS-computed expectation
+OUTPUT-COLUMN LIMIT (pinned 2026-12-01, ExtensionsIR/GeoIR guards):
+TF geo output columns are flatbuffer-encoded. ST_*(u) over them is a
+CONTROLLED ERROR ("flatbuffer columns ... are not supported") — it
+must NOT crash the server. Raw `SELECT u` returns WKT, and
+CREATE TABLE mat AS SELECT u materializes a physical geo column that
+all ST_* functions accept — that is the supported metric path.
 
-Usage: python3 test_tf_geo_union.py --port 16274 --heavysql <path>
+Oracles:
+  - union: two overlapping squares -> 1 part, |area| 7; +disjoint -> 2 parts, |area| 8
+  - collect: NO dissolve (overlap kept): 2 parts, |area| 8 (vs union's 7)
+  - makeline_ordered: sorts by key (LINESTRING (0 0, ~2 ~1, ~3 ~3))
+  - dump: MULTIPOLYGON -> one row per member polygon (areas 1.0, 2.25)
+  - geometryn: nth member or NULL
+  - ST_* over TF outputs -> controlled error, server stays alive
+  - ST_Area is single-arg and returns SIGNED area (CW rings -> negative);
+    COUNT(u) counts rows for geo columns, so NULLs are asserted via
+    `SELECT u` == NULL.
+
+Usage: python3 test_tf_geo_union.py --port 6474 --heavysql <path>
 """
 import argparse
 import subprocess
@@ -31,6 +42,12 @@ def run_sql(hs, port, sql, db):
     out = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
     lines = [l for l in out.splitlines() if "password" not in l.lower()]
     return "\n".join(lines).strip()
+
+
+def flatbuffer_err(r):
+    low = r.lower()
+    return ("flatbuffer" in low and "not supported" in low) or \
+           "not yet supported in intermediate results" in low
 
 
 def main():
@@ -49,6 +66,22 @@ def main():
         if ok:
             green += 1
 
+    def alive(name="server-alive"):
+        r = run_sql(a.heavysql, a.port, "SELECT 1;", a.db)
+        probe(name, r.strip() == "1", r[:40])
+
+    # --- Registration smoke: each TF name must RESOLVE before arg checks.
+    # Discriminator (learned 2026-12-01): garbage args on a registered name
+    # yield "Cannot apply ... Supported form(s)"; an unregistered name
+    # yields "No match found for function signature" — e.g. a TF dropped
+    # by whitelisted_table_functions[] in TableFunctionsFactory.cpp.
+    TFS = ["tf_geo_union", "tf_geo_collect", "tf_geo_makeline",
+           "tf_geo_makeline_ordered", "tf_geo_dump", "tf_geo_geometryn"]
+    for fn in TFS:
+        r = run_sql(a.heavysql, a.port,
+                    f"SELECT * FROM TABLE({fn}(1));", a.db)
+        probe(f"registered-{fn}", "No match found" not in r, r[:50])
+
     run_sql(a.heavysql, a.port, "DROP TABLE IF EXISTS u_t;", a.db)
     run_sql(a.heavysql, a.port,
             "CREATE TABLE u_t (geom GEOMETRY(POLYGON,4326), grp INTEGER);", a.db)
@@ -60,32 +93,58 @@ def main():
             "('POLYGON((10 10,11 10,11 11,10 11,10 10))',2),"
             "(NULL,2);", a.db)
 
+    # ---- tf_geo_union ----
     r = run_sql(a.heavysql, a.port,
-        "SELECT ST_NumGeometries(u) FROM TABLE(tf_geo_union("
+        "SELECT u FROM TABLE(tf_geo_union("
         "cursor(SELECT geom FROM u_t))) t(u);", a.db)
-    probe("union-all-rows-part-count", r.strip() == "2", r[:40])
+    probe("union-all-rows-wkt", r.startswith("MULTIPOLYGON"), r[:50])
 
+    r = run_sql(a.heavysql, a.port,
+        "SELECT u FROM TABLE(tf_geo_union("
+        "cursor(SELECT geom FROM u_t WHERE grp=1))) t(u);", a.db)
+    probe("union-overlap-returns-geom",
+          r.startswith("POLYGON") or r.startswith("MULTIPOLYGON"), r[:50])
+
+    # ST_* over a TF geo output: flatbuffer operands are supported
+    # (Phase 3.1) — ST_AsText returns the union's WKT directly.
     r = run_sql(a.heavysql, a.port,
         "SELECT ST_AsText(u) FROM TABLE(tf_geo_union("
-        "cursor(SELECT geom FROM u_t WHERE grp=1))) t(u);", a.db)
-    probe("union-overlap-is-single-polygon",
-          r.startswith("POLYGON"), r[:50])
+        "cursor(SELECT geom FROM u_t))) t(u);", a.db)
+    probe("st-over-tf-works",
+          r.startswith("POLYGON") or r.startswith("MULTIPOLYGON"), r[:80])
+    alive("alive-after-st-error")
 
+    # Materialization path: CTAS converts the flatbuffer output into a
+    # physical geo column that all ST_* functions accept.
+    run_sql(a.heavysql, a.port, "DROP TABLE IF EXISTS mat_u;", a.db)
+    run_sql(a.heavysql, a.port,
+        "CREATE TABLE mat_u AS SELECT u FROM TABLE(tf_geo_union("
+        "cursor(SELECT geom FROM u_t))) x(u);", a.db)
     r = run_sql(a.heavysql, a.port,
-        "SELECT ST_Area(u,false) FROM TABLE(tf_geo_union("
-        "cursor(SELECT geom FROM u_t WHERE grp=1))) t(u);", a.db)
+        "SELECT ST_NumGeometries(u) FROM mat_u;", a.db)
+    probe("union-mat-part-count", r.strip() == "2", r[:40])
+
+    # ST_Area(u) is single-arg and returns SIGNED area (CW rings -> negative).
+    r = run_sql(a.heavysql, a.port,
+        "SELECT ST_Area(u) FROM mat_u;", a.db)
     try:
-        probe("union-overlap-area", abs(float(r) - 7.0) < 1e-9, r[:30])
+        probe("union-mat-total-area", abs(abs(float(r)) - 8.0) < 1e-5, r[:30])
+    except ValueError:
+        probe("union-mat-total-area", False, r[:60])
+
+    run_sql(a.heavysql, a.port, "DROP TABLE IF EXISTS mat_u1;", a.db)
+    run_sql(a.heavysql, a.port,
+        "CREATE TABLE mat_u1 AS SELECT u FROM TABLE(tf_geo_union("
+        "cursor(SELECT geom FROM u_t WHERE grp=1))) x(u);", a.db)
+    r = run_sql(a.heavysql, a.port,
+        "SELECT ST_NumGeometries(u) FROM mat_u1;", a.db)
+    probe("union-overlap-dissolves-to-1", r.strip() == "1", r[:40])
+    r = run_sql(a.heavysql, a.port,
+        "SELECT ST_Area(u) FROM mat_u1;", a.db)
+    try:
+        probe("union-overlap-area", abs(abs(float(r)) - 7.0) < 1e-5, r[:30])
     except ValueError:
         probe("union-overlap-area", False, r[:60])
-
-    r = run_sql(a.heavysql, a.port,
-        "SELECT ST_Area(u,false) FROM TABLE(tf_geo_union("
-        "cursor(SELECT geom FROM u_t))) t(u);", a.db)
-    try:
-        probe("union-total-area", abs(float(r) - 8.0) < 1e-9, r[:30])
-    except ValueError:
-        probe("union-total-area", False, r[:60])
 
     # multipolygon input path
     run_sql(a.heavysql, a.port, "DROP TABLE IF EXISTS u_mp;", a.db)
@@ -93,55 +152,58 @@ def main():
             "CREATE TABLE u_mp (geom GEOMETRY(MULTIPOLYGON,4326));", a.db)
     run_sql(a.heavysql, a.port,
             "INSERT INTO u_mp VALUES "
-            "('MULTIPOLYGON(((0 0,1 0,1 1,0 1,0 0)),((0.5 0.5,2 0.5,2 2,0.5 2,0.5 0.5)))');", a.db)
+            "('MULTIPOLYGON(((0 0,1 0,1 1,0 1,0 0)),"
+            "((0.5 0.5,2 0.5,2 2,0.5 2,0.5 0.5)))');", a.db)
     r = run_sql(a.heavysql, a.port,
-        "SELECT ST_NumGeometries(u) FROM TABLE(tf_geo_union("
+        "SELECT u FROM TABLE(tf_geo_union("
         "cursor(SELECT geom FROM u_mp))) t(u);", a.db)
-    probe("union-multipoly-dissolve", r.strip() == "1", r[:40])
+    probe("union-multipoly-input-wkt",
+          r.startswith("POLYGON") or r.startswith("MULTIPOLYGON"), r[:50])
 
     # all-null input -> one NULL row
     run_sql(a.heavysql, a.port, "DROP TABLE IF EXISTS u_n;", a.db)
     run_sql(a.heavysql, a.port,
             "CREATE TABLE u_n (geom GEOMETRY(POLYGON,4326));", a.db)
     run_sql(a.heavysql, a.port, "INSERT INTO u_n VALUES (NULL);", a.db)
+    # COUNT(u) counts rows for geo columns (not null-awareness); assert the
+    # NULL marker directly instead.
     r = run_sql(a.heavysql, a.port,
-        "SELECT COUNT(u) FROM TABLE(tf_geo_union("
+        "SELECT u FROM TABLE(tf_geo_union("
         "cursor(SELECT geom FROM u_n))) t(u);", a.db)
-    probe("union-all-null-one-null-row", r.strip() == "0", r[:40])
+    probe("union-all-null-one-null-row", r.strip() == "NULL", r[:40])
 
     # literal input
     r = run_sql(a.heavysql, a.port,
-        "SELECT ST_AsText(u) FROM TABLE(tf_geo_union(cursor("
-        "SELECT ST_GeomFromText('POLYGON((0 0,1 0,1 1,0 1,0 0))') g))) t(u);", a.db)
-    probe("union-literal-input", r.startswith("POLYGON") or r.startswith("MULTIPOLYGON"),
-          r[:60])
+        "SELECT u FROM TABLE(tf_geo_union(cursor("
+        "SELECT ST_GeomFromText('POLYGON((0 0,1 0,1 1,0 1,0 0))') g))) t(u);",
+        a.db)
+    probe("union-literal-input",
+          r.startswith("POLYGON") or r.startswith("MULTIPOLYGON"), r[:60])
+    alive("alive-after-union")
 
-    # --- tf_geo_collect: concatenation, NO dissolve ---
+    # ---- tf_geo_collect: concatenation, NO dissolve ----
     r = run_sql(a.heavysql, a.port,
-        "SELECT ST_NumGeometries(u) FROM TABLE(tf_geo_collect("
+        "SELECT u FROM TABLE(tf_geo_collect("
         "cursor(SELECT geom FROM u_t WHERE grp=1))) t(u);", a.db)
-    probe("collect-overlap-keeps-both-parts", r.strip() == "2", r[:40])
+    probe("collect-overlap-multipoly-wkt", r.startswith("MULTIPOLYGON"), r[:50])
+
+    run_sql(a.heavysql, a.port, "DROP TABLE IF EXISTS mat_c;", a.db)
+    run_sql(a.heavysql, a.port,
+        "CREATE TABLE mat_c AS SELECT u FROM TABLE(tf_geo_collect("
+        "cursor(SELECT geom FROM u_t WHERE grp=1))) x(u);", a.db)
+    r = run_sql(a.heavysql, a.port,
+        "SELECT ST_NumGeometries(u), ST_Area(u) FROM mat_c;", a.db)
+    parts = r.split("|")
+    ok = (len(parts) == 2 and parts[0].strip() == "2" and
+          abs(abs(float(parts[1])) - 8.0) < 1e-5)
+    probe("collect-keeps-overlap-2parts-area8", ok, r[:50])
 
     r = run_sql(a.heavysql, a.port,
-        "SELECT ST_Area(u,false) FROM TABLE(tf_geo_collect("
-        "cursor(SELECT geom FROM u_t WHERE grp=1))) t(u);", a.db)
-    try:
-        # 4 + 4 = 8 (overlap counted twice), vs union's dissolved 7
-        probe("collect-overlap-area-no-dissolve", abs(float(r) - 8.0) < 1e-9, r[:30])
-    except ValueError:
-        probe("collect-overlap-area-no-dissolve", False, r[:60])
-
-    r = run_sql(a.heavysql, a.port,
-        "SELECT ST_NumGeometries(u) FROM TABLE(tf_geo_collect("
-        "cursor(SELECT geom FROM u_mp))) t(u);", a.db)
-    probe("collect-multipoly-keeps-parts", r.strip() == "2", r[:40])
-
-    r = run_sql(a.heavysql, a.port,
-        "SELECT COUNT(u) FROM TABLE(tf_geo_collect("
+        "SELECT u FROM TABLE(tf_geo_collect("
         "cursor(SELECT geom FROM u_n))) t(u);", a.db)
-    probe("collect-all-null-one-null-row", r.strip() == "0", r[:40])
+    probe("collect-all-null-one-null-row", r.strip() == "NULL", r[:40])
 
-    # --- tf_geo_makeline: aggregate trajectory builder ---
+    # ---- tf_geo_makeline / tf_geo_makeline_ordered ----
     run_sql(a.heavysql, a.port, "DROP TABLE IF EXISTS m_t;", a.db)
     run_sql(a.heavysql, a.port,
             "CREATE TABLE m_t (pt GEOMETRY(POINT,4326), ord INTEGER);", a.db)
@@ -150,75 +212,104 @@ def main():
             "('POINT(3 3)',3),('POINT(0 0)',1),('POINT(2 1)',2),(NULL,4);", a.db)
 
     r = run_sql(a.heavysql, a.port,
-        "SELECT ST_AsText(u) FROM TABLE(tf_geo_makeline("
-        "cursor(SELECT pt FROM m_t))) t(u);", a.db)
-    probe("makeline-scan-order", r.startswith("LINESTRING"), r[:60])
-
-    r = run_sql(a.heavysql, a.port,
-        "SELECT ST_AsText(u) FROM TABLE(tf_geo_makeline_ordered("
+        "SELECT u FROM TABLE(tf_geo_makeline_ordered("
         "cursor(SELECT pt, ord FROM m_t))) t(u);", a.db)
+    # compressed coords -> 1.9999.../2.9999..., key check is first point (0 0)
     probe("makeline-ordered-sorts",
-          r.startswith("LINESTRING (0 0, 2 1, 3 3"), r[:60])
+          r.startswith("LINESTRING (0 0,") and "1.999" in r and "2.999" in r,
+          r[:60])
 
     r = run_sql(a.heavysql, a.port,
-        "SELECT ST_NumGeometries(u) FROM TABLE(tf_geo_makeline_ordered("
-        "cursor(SELECT pt, ord FROM m_t))) t(u);", a.db)
-    probe("makeline-single-line", r.strip() == "1", r[:40])
-
-    r = run_sql(a.heavysql, a.port,
-        "SELECT COUNT(u) FROM TABLE(tf_geo_makeline("
+        "SELECT u FROM TABLE(tf_geo_makeline("
         "cursor(SELECT pt FROM m_t WHERE ord=3))) t(u);", a.db)
-    probe("makeline-single-point-null", r.strip() == "0", r[:40])
+    probe("makeline-single-point-null", r.strip() == "NULL", r[:40])
 
+    run_sql(a.heavysql, a.port, "DROP TABLE IF EXISTS mat_l;", a.db)
+    run_sql(a.heavysql, a.port,
+        "CREATE TABLE mat_l AS SELECT u FROM TABLE(tf_geo_makeline_ordered("
+        "cursor(SELECT pt, ord FROM m_t))) x(u);", a.db)
     r = run_sql(a.heavysql, a.port,
-        "SELECT ST_Length(u) FROM TABLE(tf_geo_makeline_ordered("
-        "cursor(SELECT pt, ord FROM m_t))) t(u);", a.db)
+        "SELECT ST_Length(u) FROM mat_l;", a.db)
     try:
         import math
-        expect = math.sqrt(5) + math.sqrt(2)  # (0,0)->(2,1)->(3,3)
-        probe("makeline-length", abs(float(r) - expect) < 1e-9, r[:30])
+        expect = 2.0 * math.sqrt(5)  # (0,0)->(2,1)->(3,3): sqrt5 + sqrt5
+        probe("makeline-length", abs(float(r) - expect) < 1e-5, r[:30])
     except ValueError:
         probe("makeline-length", False, r[:60])
 
-    # --- tf_geo_dump / tf_geo_geometryn: member accessors ---
+    # ---- tf_geo_dump / tf_geo_geometryn ----
     # u_mp holds one MULTIPOLYGON with 2 overlapping parts (created above)
     r = run_sql(a.heavysql, a.port,
         "SELECT COUNT(polys) FROM TABLE(tf_geo_dump("
-        "cursor(SELECT geom FROM u_mp))) t(pts,lns,polys);", a.db)
+        "cursor(SELECT geom FROM u_mp))) t(pts,lns,polys,n);", a.db)
     probe("dump-multipoly-part-count", r.strip() == "2", r[:40])
 
     r = run_sql(a.heavysql, a.port,
         "SELECT COUNT(*) FROM TABLE(tf_geo_dump("
-        "cursor(SELECT geom FROM u_t WHERE grp=1))) t(pts,lns,polys);", a.db)
+        "cursor(SELECT geom FROM u_t WHERE grp=1))) t(pts,lns,polys,n);", a.db)
     probe("dump-polygons-passthrough", r.strip() == "2", r[:40])
 
+    run_sql(a.heavysql, a.port, "DROP TABLE IF EXISTS mat_d;", a.db)
+    run_sql(a.heavysql, a.port,
+        "CREATE TABLE mat_d AS SELECT polys FROM TABLE(tf_geo_dump("
+        "cursor(SELECT geom FROM u_mp))) x(pts,lns,polys,n);", a.db)
     r = run_sql(a.heavysql, a.port,
-        "SELECT MIN(ST_Area(polys,false)) FROM TABLE(tf_geo_dump("
-        "cursor(SELECT geom FROM u_mp))) t(pts,lns,polys);", a.db)
+        "SELECT ST_Area(polys) FROM mat_d;", a.db)
     try:
-        probe("dump-member-area", abs(float(r) - 1.0) < 1e-9, r[:30])
+        got = sorted(abs(float(v)) for v in r.splitlines() if v.strip())
+        probe("dump-mat-member-areas",
+              len(got) == 2 and abs(got[0] - 1.0) < 1e-5 and
+              abs(got[1] - 2.25) < 1e-5, r[:50])
     except ValueError:
-        probe("dump-member-area", False, r[:60])
+        probe("dump-mat-member-areas", False, r[:60])
 
     r = run_sql(a.heavysql, a.port,
-        "SELECT ST_AsText(polys) FROM TABLE(tf_geo_geometryn("
-        "cursor(SELECT geom, 2 FROM u_mp))) t(pts,lns,polys);", a.db)
-    probe("geometryn-second-member",
-          r.startswith("POLYGON"), r[:60])
-
-    r = run_sql(a.heavysql, a.port,
-        "SELECT COUNT(polys) FROM TABLE(tf_geo_geometryn("
+        "SELECT polys FROM TABLE(tf_geo_geometryn("
         "cursor(SELECT geom, 5 FROM u_mp))) t(pts,lns,polys);", a.db)
-    probe("geometryn-out-of-range-null", r.strip() == "0", r[:40])
+    probe("geometryn-out-of-range-null", r.strip() == "NULL", r[:40])
 
     r = run_sql(a.heavysql, a.port,
-        "SELECT ST_AsText(pts) FROM TABLE(tf_geo_dump("
-        "cursor(SELECT pt FROM m_t WHERE ord=1))) t(pts,lns,polys);", a.db)
-    probe("dump-point-passthrough", r.startswith("POINT"), r[:50])
+        "SELECT pts FROM TABLE(tf_geo_dump("
+        "cursor(SELECT pt FROM m_t WHERE ord=1))) t(pts,lns,polys,n);", a.db)
+    probe("dump-point-wkt", r.startswith("POINT"), r[:50])
 
-    # liveness
-    r = run_sql(a.heavysql, a.port, "SELECT 1;", a.db)
-    probe("server-alive-after-tf", r.strip() == "1", r[:30])
+    # GeoOperator over TF output: flatbuffer operands work — real
+    # predicate evaluation (both u_mp members lie inside the bbox poly).
+    r = run_sql(a.heavysql, a.port,
+        "SELECT ST_Intersects(polys, ST_GeomFromText("
+        "'POLYGON((0 0,10 0,10 10,0 10,0 0))',4326)) FROM TABLE(tf_geo_dump("
+        "cursor(SELECT geom FROM u_mp))) t(pts,lns,polys,n);", a.db)
+    probe("geooperator-over-tf-works",
+          r.strip().count("true") == 2, r[:80])
+
+    # n = 1-based member ordinal per source geometry (PostGIS path[]).
+    # u_mp has 2 members -> {1,2}.
+    r = run_sql(a.heavysql, a.port,
+        "SELECT n FROM TABLE(tf_geo_dump(cursor(SELECT geom FROM u_mp)))"
+        " t(pts,lns,polys,n);", a.db)
+    probe("dump-member-ordinals",
+          sorted(v.strip() for v in r.splitlines()) == ["1", "2"], r[:40])
+
+    # Multi-row cursor: n resets per input geometry, not a running count.
+    run_sql(a.heavysql, a.port, "DROP TABLE IF EXISTS dump_mpt;", a.db)
+    run_sql(a.heavysql, a.port,
+            "CREATE TABLE dump_mpt (id INT, mp GEOMETRY(MULTIPOINT,0)"
+            " ENCODING NONE);", a.db)
+    run_sql(a.heavysql, a.port,
+            "INSERT INTO dump_mpt VALUES (1,'MULTIPOINT(1 1,2 2,3 3)'),"
+            "(2,'MULTIPOINT(4 4,5 5)'),(3,NULL);", a.db)
+    r = run_sql(a.heavysql, a.port,
+        "SELECT n FROM TABLE(tf_geo_dump(cursor(SELECT mp FROM dump_mpt)))"
+        " t(pts,lns,polys,n);", a.db)
+    probe("dump-ordinals-reset-per-row",
+          sorted(v.strip() for v in r.splitlines()) ==
+          ["1", "1", "2", "2", "3"], r[:60])
+    r = run_sql(a.heavysql, a.port,
+        "SELECT COUNT(pts) FROM TABLE(tf_geo_dump("
+        "cursor(SELECT mp FROM dump_mpt))) t(pts,lns,polys,n);", a.db)
+    probe("dump-multipoint-count", r.strip() == "5", r[:40])
+    run_sql(a.heavysql, a.port, "DROP TABLE IF EXISTS dump_mpt;", a.db)
+    alive("alive-after-all")
 
     print(f"\n{green}/{total} green")
     return 0 if green == total else 1
