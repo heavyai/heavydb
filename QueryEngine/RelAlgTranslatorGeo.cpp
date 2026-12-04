@@ -71,8 +71,13 @@ std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoColum
       };
       const int coord_cols = ti.get_physical_coord_cols();
       const auto bounds_arg = [&]() {
+        // Bounds are a fixed-size DOUBLE[4] in the physical encoding;
+        // declaring the same shape here lets the bbox-join rewrite
+        // recognize this expr as a bounds operand.
+        auto bounds_ti = part_ti(kDOUBLE);
+        bounds_ti.set_size(4 * sizeof(double));
         return std::make_shared<Analyzer::GeoFlatBufferArrayVar>(
-            part_ti(kDOUBLE),
+            bounds_ti,
             column.get(),
             Analyzer::GeoFlatBufferArrayVar::kBoundsPartIndex,
             coord_cols);
