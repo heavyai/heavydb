@@ -346,6 +346,57 @@ def main():
     ):
         probe(name, sql, expect)
 
+    # ---- Phase 4.2 step-4: S2 covering classification (ST_CVR_*) ----
+    # Polygon literal x point predicates dispatch to covering-classified
+    # kernels: point cell inside -> TRUE, boundary cell -> exact refine,
+    # absent -> FALSE. Verdicts must be identical to the uncovered path —
+    # these probes exercise all three classes plus the arg-swap normalizers.
+    # Points must declare 4326 explicitly — a bare 'POINT(..)' literal is
+    # srid 0 and fails the (pre-existing) srid-equality check upstream.
+    HP = ("ST_GeomFromText('POLYGON((0 0,8 0,8 8,0 8,0 0),"
+          "(3 3,5 3,5 5,3 5,3 3))', 4326)")
+    def pt(x, y):
+        return f"ST_GeomFromText('POINT({x} {y})', 4326)"
+    for name, sql, expect in (
+        ("cvr-contains-interior",
+         f"SELECT ST_Contains({HP}, {pt(1, 1)});", "true"),
+        ("cvr-contains-hole",
+         f"SELECT ST_Contains({HP}, {pt(4, 4)});", "false"),
+        ("cvr-intersects-vertex",
+         f"SELECT ST_Intersects({HP}, {pt(0, 0)});", "true"),
+        ("cvr-contains-edge",
+         f"SELECT ST_Contains({HP}, {pt(4, 0)});", "false"),
+        ("cvr-intersects-edge",
+         f"SELECT ST_Intersects({HP}, {pt(4, 0)});", "true"),
+        ("cvr-disjoint-far",
+         f"SELECT ST_Disjoint({HP}, {pt(20, 20)});", "true"),
+        # literal at arg1 (symmetric intersects -> normalized to arg0)
+        ("cvr-intersects-swapped",
+         f"SELECT ST_Intersects({pt(1, 1)}, {HP});", "true"),
+        # Within -> Contains rewrite keeps the covering (container is arg1)
+        ("cvr-within-swap",
+         f"SELECT ST_Within({pt(1, 1)}, {HP});", "true"),
+    ):
+        probe(name, sql, expect)
+    # Column x literal path: classify rows through the covering, incl. a
+    # compressed point column (kernel decompresses via get_point) and a
+    # NULL row (filtered, not classified).
+    run_sql(a.heavysql, a.port, "DROP TABLE IF EXISTS p32_cvr;", a.db)
+    run_sql(a.heavysql, a.port,
+            "CREATE TABLE p32_cvr (id INT, pt GEOMETRY(POINT,4326)"
+            " ENCODING COMPRESSED(32));", a.db)
+    run_sql(a.heavysql, a.port,
+            "INSERT INTO p32_cvr VALUES (1,'POINT(1 1)'),(2,'POINT(4 4)'),"
+            "(3,'POINT(0 0)'),(4,'POINT(20 20)'),(5,'POINT(4 0)'),(6,NULL);",
+            a.db)
+    probe("cvr-col-contains-count",
+          f"SELECT COUNT(*) FROM p32_cvr WHERE ST_Contains({HP}, pt);", "1")
+    probe("cvr-col-intersects-count",
+          f"SELECT COUNT(*) FROM p32_cvr WHERE ST_Intersects({HP}, pt);", "3")
+    probe("cvr-col-disjoint-count",
+          f"SELECT COUNT(*) FROM p32_cvr WHERE ST_Disjoint(pt, {HP});", "2")
+    run_sql(a.heavysql, a.port, "DROP TABLE IF EXISTS p32_cvr;", a.db)
+
     # WKT-constructor alias family (PostGIS/MySQL spellings): each registered
     # name must reach the identical literal path as ST_GeomFromText —
     # parse, srid overload, geog subtype, and predicate participation
