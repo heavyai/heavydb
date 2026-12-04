@@ -2063,6 +2063,11 @@ TEST_F(Select, GeoIntermediateResults) {
           dt);
       EXPECT_EQ(int64_t(2), v<int64_t>(rows));
     }
+    // UPDATE of a geo column is uniformly unsupported upstream —
+    // RelUpdate rejects is_geometry SET targets at plan time
+    // (RelAlgDag.h), for physical and temp columns identically.
+    EXPECT_ANY_THROW(run_multiple_agg(
+        "UPDATE geo_insert2 SET pt1 = 'POINT(7 7)' WHERE ST_X(pt1) = 0", dt));
     // M5: GROUP BY geo is uniformly unsupported upstream (physical and
     // temp columns throw the same "Group by geometry not supported").
     EXPECT_ANY_THROW(run_simple_agg(
