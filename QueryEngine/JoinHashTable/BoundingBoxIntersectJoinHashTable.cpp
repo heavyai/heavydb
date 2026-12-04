@@ -1046,6 +1046,34 @@ JoinColumn synthesize_bounds_join_column(
                     flatbuffer_column.num_elems,
                     4 * sizeof(double)};
 }
+
+// Upload a host-built JoinColumn to device memory: each chunk's row buffer
+// is copied first so its device pointer can be written into the JoinChunk
+// structs, then the JoinChunk array itself is uploaded — the same layout
+// fetchJoinColumn produces for a device-fetched column.
+void upload_join_column_to_device(JoinColumn& join_column,
+                                  DeviceAllocator* dev_buff_owner) {
+  CHECK(dev_buff_owner);
+  auto* chunks = reinterpret_cast<JoinChunk*>(
+      const_cast<int8_t*>(join_column.col_chunks_buff));
+  for (size_t c = 0; c < join_column.num_chunks; ++c) {
+    const size_t bytes = chunks[c].num_elems * join_column.elem_sz;
+    if (bytes == 0) {
+      continue;
+    }
+    auto* dev_buff = dev_buff_owner->alloc(bytes);
+    dev_buff_owner->copyToDevice(
+        dev_buff, chunks[c].col_buff, bytes, "Synthesized geo bounds column");
+    chunks[c].col_buff = dev_buff;
+  }
+  auto* device_chunk_array =
+      dev_buff_owner->alloc(join_column.col_chunks_buff_sz);
+  dev_buff_owner->copyToDevice(device_chunk_array,
+                               join_column.col_chunks_buff,
+                               join_column.col_chunks_buff_sz,
+                               "Join column");
+  join_column.col_chunks_buff = device_chunk_array;
+}
 }  // namespace
 
 ColumnsForDevice BoundingBoxIntersectJoinHashTable::fetchColumnsForDevice(
@@ -1064,28 +1092,32 @@ ColumnsForDevice BoundingBoxIntersectJoinHashTable::fetchColumnsForDevice(
     if (inner_cd && inner_cd->isVirtualCol) {
       throw FailedToJoinOnVirtualColumn();
     }
+    // A bounds GeoFlatBufferArrayVar over a temp geo column is fetched as
+    // the flatbuffer blob on host, synthesized into a real DOUBLE[4] bounds
+    // column, then uploaded — the device only ever sees bounds rows.
+    const auto* fb_bounds_var =
+        dynamic_cast<const Analyzer::GeoFlatBufferArrayVar*>(inner_col);
+    const bool synth_bounds =
+        fb_bounds_var && fb_bounds_var->partIndex() ==
+                             Analyzer::GeoFlatBufferArrayVar::kBoundsPartIndex;
     join_columns.emplace_back(fetchJoinColumn(inner_col,
                                               fragments,
-                                              effective_memory_level,
+                                              synth_bounds
+                                                  ? Data_Namespace::MemoryLevel::
+                                                        CPU_LEVEL
+                                                  : effective_memory_level,
                                               device_id,
                                               chunks_owner,
                                               dev_buff_owner,
                                               malloc_owner,
                                               executor_,
                                               &column_cache_));
-    if (const auto* fb_var =
-            dynamic_cast<const Analyzer::GeoFlatBufferArrayVar*>(inner_col);
-        fb_var && fb_var->partIndex() ==
-                      Analyzer::GeoFlatBufferArrayVar::kBoundsPartIndex) {
-      if (effective_memory_level == Data_Namespace::MemoryLevel::GPU_LEVEL) {
-        // Bounds synthesis is host-only for now; fall back to a loop join
-        // on GPU rather than consuming a flatbuffer blob as bounds.
-        throw HashJoinFail(
-            "Bounding box intersection over intermediate geospatial results "
-            "is not yet supported on GPU");
-      }
+    if (synth_bounds) {
       join_columns.back() = synthesize_bounds_join_column(
           join_columns.back(), inner_col->getColumnKey(), executor_, malloc_owner);
+      if (effective_memory_level == Data_Namespace::MemoryLevel::GPU_LEVEL) {
+        upload_join_column_to_device(join_columns.back(), dev_buff_owner);
+      }
     }
     const auto& ti = inner_col->get_type_info();
     join_column_types.emplace_back(JoinColumnTypeInfo{static_cast<size_t>(ti.get_size()),
