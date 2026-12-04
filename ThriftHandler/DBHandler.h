@@ -857,7 +857,8 @@ class DBHandler : public HeavyIf {
       const ColumnDescriptor* cd,
       size_t& col_idx,
       size_t num_rows,
-      const std::string& table_name);
+      const std::string& table_name,
+      const bool geo_is_binary_wkb = false);
 
   void fillMissingBuffers(
       const TSessionId& session,

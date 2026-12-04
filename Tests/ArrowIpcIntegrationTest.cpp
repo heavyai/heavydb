@@ -958,6 +958,595 @@ TEST_F(ArrowIpcBasic, EmptyResultSet) {
   }
 }
 
+namespace {
+
+// Serialize a 2D point to little-endian ISO WKB.
+std::string make_wkb_point(double x, double y) {
+  std::string wkb;
+  wkb.push_back('\x01');
+  const uint32_t type = 1;  // wkbPoint
+  wkb.append(reinterpret_cast<const char*>(&type), 4);
+  wkb.append(reinterpret_cast<const char*>(&x), 8);
+  wkb.append(reinterpret_cast<const char*>(&y), 8);
+  return wkb;
+}
+
+// Assert that every LinearRing in a little-endian WKB Polygon or
+// MultiPolygon is closed: storage may drop the duplicated closing
+// point, but WKB consumers require closed rings.
+void assert_wkb_rings_closed(const std::string& wkb) {
+  auto read_u32 = [&](size_t off) {
+    uint32_t v;
+    std::memcpy(&v, wkb.data() + off, 4);
+    return v;
+  };
+  auto check_ring = [&](size_t& o) {
+    const uint32_t n = read_u32(o);
+    o += 4;
+    ASSERT_GE(n, 4u) << "LinearRing with fewer than 4 points";
+    ASSERT_EQ(
+        0, std::memcmp(wkb.data() + o, wkb.data() + o + (n - 1) * 16, 16))
+        << "LinearRing is not closed";
+    o += static_cast<size_t>(n) * 16;
+  };
+  ASSERT_EQ(wkb[0], '\x01') << "expected little-endian WKB";
+  const uint32_t geom_type = read_u32(1);
+  size_t off = 5;
+  if (geom_type == 3) {  // wkbPolygon
+    const uint32_t num_rings = read_u32(off);
+    off += 4;
+    for (uint32_t r = 0; r < num_rings; ++r) {
+      check_ring(off);
+    }
+  } else if (geom_type == 6) {  // wkbMultiPolygon
+    const uint32_t num_polys = read_u32(off);
+    off += 4;
+    for (uint32_t p = 0; p < num_polys; ++p) {
+      ASSERT_EQ(wkb[off], '\x01');
+      ASSERT_EQ(read_u32(off + 1), 3u) << "expected wkbPolygon member";
+      off += 5;
+      const uint32_t num_rings = read_u32(off);
+      off += 4;
+      for (uint32_t r = 0; r < num_rings; ++r) {
+        check_ring(off);
+      }
+    }
+  } else {
+    FAIL() << "expected Polygon or MultiPolygon WKB, got type " << geom_type;
+  }
+  ASSERT_EQ(off, wkb.size());
+}
+
+void assert_geoarrow_wkb_field(const std::shared_ptr<arrow::Field>& field) {
+  ASSERT_EQ(field->type()->id(), arrow::Type::BINARY);
+  const auto& metadata = field->metadata();
+  ASSERT_TRUE(metadata != nullptr);
+  auto ext_name = metadata->Get("ARROW:extension:name");
+  ASSERT_TRUE(ext_name.ok());
+  ASSERT_EQ(ext_name.ValueOrDie(), "geoarrow.wkb");
+}
+
+}  // namespace
+
+TEST_F(ArrowIpcBasic, GeoWkb) {
+  run_ddl_statement("DROP TABLE IF EXISTS geo_wkb_test;");
+  run_ddl_statement(R"(
+    CREATE TABLE geo_wkb_test(
+        id INT,
+        pt GEOMETRY(POINT, 4326) ENCODING NONE,
+        mp GEOMETRY(MULTIPOLYGON, 4326) ENCODING NONE);
+  )");
+  run_ddl_statement(
+      "INSERT INTO geo_wkb_test VALUES "
+      "(1, 'POINT(1 2)', 'MULTIPOLYGON(((0 0,4 0,4 4,0 4,0 0)))');");
+  run_ddl_statement("INSERT INTO geo_wkb_test VALUES (2, NULL, NULL);");
+
+  auto data_frame = execute_arrow_ipc(
+      "SELECT id, pt, mp FROM geo_wkb_test ORDER BY id;",
+      ExecutorDeviceType::CPU,
+      0,
+      -1,
+      TArrowTransport::type::WIRE);
+  auto df =
+      ArrowOutput(data_frame, ExecutorDeviceType::CPU, TArrowTransport::type::WIRE);
+
+  ASSERT_EQ(df.schema->num_fields(), 3);
+  ASSERT_EQ(df.schema->field(0)->type()->id(), arrow::Type::INT32);
+
+  // Geo columns are binary WKB tagged with the geoarrow.wkb extension.
+  assert_geoarrow_wkb_field(df.schema->field(1));
+  assert_geoarrow_wkb_field(df.schema->field(2));
+
+  const auto& pt_col =
+      static_cast<const arrow::BinaryArray&>(*df.record_batch->column(1));
+  const auto& mp_col =
+      static_cast<const arrow::BinaryArray&>(*df.record_batch->column(2));
+
+  // ENCODING NONE stores doubles exactly, so the encoded bytes are
+  // comparable to a reference WKB serialization.
+  ASSERT_FALSE(pt_col.IsNull(0));
+  ASSERT_EQ(pt_col.GetString(0), make_wkb_point(1.0, 2.0));
+  ASSERT_TRUE(pt_col.IsNull(1));
+  ASSERT_TRUE(mp_col.IsNull(1));
+
+  // Rings must be closed even though storage may omit the closing point.
+  ASSERT_FALSE(mp_col.IsNull(0));
+  assert_wkb_rings_closed(mp_col.GetString(0));
+}
+
+TEST_F(ArrowIpcBasic, GeoWkbBinaryLoad) {
+  run_ddl_statement("DROP TABLE IF EXISTS geo_wkb_load;");
+  run_ddl_statement(R"(
+    CREATE TABLE geo_wkb_load(
+        id INT,
+        pt GEOMETRY(POINT, 4326) ENCODING NONE);
+  )");
+
+  // Build a batch with a binary column of raw WKB bytes.
+  arrow::Int32Builder id_builder;
+  ARROW_THROW_NOT_OK(id_builder.Append(10));
+  ARROW_THROW_NOT_OK(id_builder.Append(11));
+  std::shared_ptr<arrow::Array> id_arr;
+  ARROW_THROW_NOT_OK(id_builder.Finish(&id_arr));
+
+  const std::string wkb_point = make_wkb_point(7.5, 8.5);
+  arrow::BinaryBuilder pt_builder;
+  ARROW_THROW_NOT_OK(
+      pt_builder.Append(reinterpret_cast<const uint8_t*>(wkb_point.data()),
+                        wkb_point.size()));
+  ARROW_THROW_NOT_OK(pt_builder.AppendNull());  // empty entry -> SQL NULL
+  std::shared_ptr<arrow::Array> pt_arr;
+  ARROW_THROW_NOT_OK(pt_builder.Finish(&pt_arr));
+
+  auto schema =
+      arrow::schema({arrow::field("id", arrow::int32()),
+                     arrow::field("pt", arrow::binary(), /*nullable=*/true)});
+  auto batch = arrow::RecordBatch::Make(schema, 2, {id_arr, pt_arr});
+
+  std::shared_ptr<arrow::io::BufferOutputStream> sink;
+  ARROW_ASSIGN_OR_THROW(sink, arrow::io::BufferOutputStream::Create());
+  std::shared_ptr<arrow::ipc::RecordBatchWriter> writer;
+  ARROW_ASSIGN_OR_THROW(writer,
+                        arrow::ipc::MakeStreamWriter(sink.get(), schema));
+  ARROW_THROW_NOT_OK(writer->WriteRecordBatch(*batch));
+  ARROW_THROW_NOT_OK(writer->Close());
+  std::shared_ptr<arrow::Buffer> stream_buf;
+  ARROW_ASSIGN_OR_THROW(stream_buf, sink->Finish());
+
+  g_client->load_table_binary_arrow(
+      g_session_id,
+      "geo_wkb_load",
+      std::string(reinterpret_cast<const char*>(stream_buf->data()),
+                  stream_buf->size()),
+      false);
+
+  // The loaded geometry round-trips back through the WKB result path.
+  auto data_frame = execute_arrow_ipc("SELECT pt FROM geo_wkb_load ORDER BY id;",
+                                      ExecutorDeviceType::CPU,
+                                      0,
+                                      -1,
+                                      TArrowTransport::type::WIRE);
+  auto df =
+      ArrowOutput(data_frame, ExecutorDeviceType::CPU, TArrowTransport::type::WIRE);
+  assert_geoarrow_wkb_field(df.schema->field(0));
+  const auto& read_back =
+      static_cast<const arrow::BinaryArray&>(*df.record_batch->column(0));
+  ASSERT_EQ(read_back.length(), 2);
+  ASSERT_FALSE(read_back.IsNull(0));
+  ASSERT_EQ(read_back.GetString(0), wkb_point);
+  ASSERT_TRUE(read_back.IsNull(1));
+}
+
+namespace {
+
+// --- recursive WKB parser (little-endian, types 1-6) -----------------
+
+struct WkbGeom {
+  uint32_t type = 0;
+  std::vector<double> coords;  // leaf geoms: flat x,y pairs
+  std::vector<WkbGeom> parts;  // container geoms: rings or members
+};
+
+WkbGeom parse_wkb_geom(const std::string& wkb, size_t& off) {
+  auto read_u32 = [&]() {
+    uint32_t v;
+    std::memcpy(&v, wkb.data() + off, 4);
+    off += 4;
+    return v;
+  };
+  auto read_f64 = [&]() {
+    double v;
+    std::memcpy(&v, wkb.data() + off, 8);
+    off += 8;
+    return v;
+  };
+  EXPECT_EQ(wkb[off], '\x01') << "expected little-endian WKB";
+  off += 1;
+  WkbGeom g;
+  g.type = read_u32();
+  auto read_points = [&](WkbGeom& into, uint32_t n) {
+    for (uint32_t i = 0; i < n; ++i) {
+      into.coords.push_back(read_f64());
+      into.coords.push_back(read_f64());
+    }
+  };
+  switch (g.type) {
+    case 1:  // wkbPoint
+      read_points(g, 1);
+      break;
+    case 2: {  // wkbLineString
+      read_points(g, read_u32());
+      break;
+    }
+    case 3: {  // wkbPolygon: parts are rings (type 0 pseudo-members)
+      const uint32_t num_rings = read_u32();
+      for (uint32_t r = 0; r < num_rings; ++r) {
+        WkbGeom ring;
+        read_points(ring, read_u32());
+        g.parts.push_back(ring);
+      }
+      break;
+    }
+    case 4:  // wkbMultiPoint
+    case 5:  // wkbMultiLineString
+    case 6: {  // wkbMultiPolygon
+      const uint32_t n = read_u32();
+      for (uint32_t i = 0; i < n; ++i) {
+        g.parts.push_back(parse_wkb_geom(wkb, off));
+      }
+      break;
+    }
+    default:
+      ADD_FAILURE() << "unsupported WKB geometry type " << g.type;
+      break;
+  }
+  return g;
+}
+
+WkbGeom parse_wkb(const std::string& wkb) {
+  size_t off = 0;
+  auto g = parse_wkb_geom(wkb, off);
+  EXPECT_EQ(off, wkb.size()) << "trailing bytes after WKB geometry";
+  return g;
+}
+
+void assert_ring_closed(const WkbGeom& ring) {
+  ASSERT_GE(ring.coords.size(), 8u) << "LinearRing with fewer than 4 points";
+  const size_t n = ring.coords.size();
+  EXPECT_EQ(ring.coords[0], ring.coords[n - 2]);
+  EXPECT_EQ(ring.coords[1], ring.coords[n - 1]);
+}
+
+
+// Compare rings modulo orientation and starting vertex: storage may
+// normalize ring winding (e.g. interior rings are emitted reversed
+// relative to the input WKT/WKB), so vertex order is not significant.
+std::vector<double> canonical_ring(const std::vector<double>& coords) {
+  std::vector<std::pair<double, double>> pts;
+  for (size_t i = 0; i + 1 < coords.size(); i += 2) {
+    pts.emplace_back(coords[i], coords[i + 1]);
+  }
+  if (pts.size() >= 2 && pts.front() == pts.back()) {
+    pts.pop_back();  // drop the duplicated closing point
+  }
+  auto rotate_to_min = [](std::vector<std::pair<double, double>> p) {
+    std::rotate(p.begin(), std::min_element(p.begin(), p.end()), p.end());
+    return p;
+  };
+  auto flat = [](const std::vector<std::pair<double, double>>& p) {
+    std::vector<double> out;
+    for (const auto& q : p) {
+      out.push_back(q.first);
+      out.push_back(q.second);
+    }
+    return out;
+  };
+  const auto fwd = flat(rotate_to_min(pts));
+  std::reverse(pts.begin(), pts.end());
+  const auto rev = flat(rotate_to_min(pts));
+  return std::min(fwd, rev);
+}
+
+// A ring equals the expected (closed or unclosed) point sequence up to
+// storage winding/rotation normalization.
+void expect_ring_eq(const WkbGeom& ring,
+                    const std::vector<double>& expected) {
+  assert_ring_closed(ring);
+  EXPECT_EQ(canonical_ring(ring.coords), canonical_ring(expected));
+}
+
+// --- WKB writer helpers (little-endian, for the load direction) -------
+
+void wkb_u32(std::string& wkb, uint32_t v) {
+  wkb.append(reinterpret_cast<const char*>(&v), 4);
+}
+
+void wkb_f64(std::string& wkb, double v) {
+  wkb.append(reinterpret_cast<const char*>(&v), 8);
+}
+
+void wkb_header(std::string& wkb, uint32_t type) {
+  wkb.push_back('\x01');
+  wkb_u32(wkb, type);
+}
+
+std::string make_wkb_linestring(const std::vector<double>& coords) {
+  std::string wkb;
+  wkb_header(wkb, 2);
+  wkb_u32(wkb, static_cast<uint32_t>(coords.size() / 2));
+  for (double c : coords) {
+    wkb_f64(wkb, c);
+  }
+  return wkb;
+}
+
+std::string make_wkb_multipoint(
+    const std::vector<std::vector<double>>& points) {
+  std::string wkb;
+  wkb_header(wkb, 4);
+  wkb_u32(wkb, static_cast<uint32_t>(points.size()));
+  for (const auto& p : points) {
+    wkb += make_wkb_point(p[0], p[1]);
+  }
+  return wkb;
+}
+
+std::string make_wkb_multilinestring(
+    const std::vector<std::vector<double>>& lines) {
+  std::string wkb;
+  wkb_header(wkb, 5);
+  wkb_u32(wkb, static_cast<uint32_t>(lines.size()));
+  for (const auto& l : lines) {
+    wkb += make_wkb_linestring(l);
+  }
+  return wkb;
+}
+
+std::string make_wkb_polygon(
+    const std::vector<std::vector<double>>& rings) {
+  std::string wkb;
+  wkb_header(wkb, 3);
+  wkb_u32(wkb, static_cast<uint32_t>(rings.size()));
+  for (const auto& r : rings) {
+    wkb_u32(wkb, static_cast<uint32_t>(r.size() / 2));
+    for (double c : r) {
+      wkb_f64(wkb, c);
+    }
+  }
+  return wkb;
+}
+
+std::string make_wkb_multipolygon(
+    const std::vector<std::vector<std::vector<double>>>& polys) {
+  std::string wkb;
+  wkb_header(wkb, 6);
+  wkb_u32(wkb, static_cast<uint32_t>(polys.size()));
+  for (const auto& p : polys) {
+    wkb += make_wkb_polygon(p);
+  }
+  return wkb;
+}
+
+std::string make_geo_wkb_table_ddl(const std::string& table) {
+  return "CREATE TABLE " + table +
+         " (id INT,"
+         " pt GEOMETRY(POINT, 4326) ENCODING NONE,"
+         " mpt GEOMETRY(MULTIPOINT, 4326) ENCODING NONE,"
+         " ls GEOMETRY(LINESTRING, 4326) ENCODING NONE,"
+         " mls GEOMETRY(MULTILINESTRING, 4326) ENCODING NONE,"
+         " pg GEOMETRY(POLYGON, 4326) ENCODING NONE,"
+         " mp GEOMETRY(MULTIPOLYGON, 4326) ENCODING NONE);";
+}
+
+// Per-column structure assertions shared by the query-side and
+// load-side all-types tests. Columns 1..6 of the batch are the geo
+// columns in CREATE TABLE order; row 0 carries data, row 1 is NULL.
+void check_all_geo_columns(const arrow::RecordBatch& batch) {
+  auto col = [&](int i) {
+    return std::static_pointer_cast<arrow::BinaryArray>(batch.column(i));
+  };
+  for (int i = 1; i <= 6; ++i) {
+    ASSERT_TRUE(col(i)->IsNull(1)) << "column " << i << " row 1 not NULL";
+  }
+
+  // POINT
+  EXPECT_EQ(col(1)->GetString(0), make_wkb_point(1.0, 2.0));
+
+  // MULTIPOINT
+  {
+    const auto g = parse_wkb(col(2)->GetString(0));
+    ASSERT_EQ(g.type, 4u);
+    ASSERT_EQ(g.parts.size(), 2u);
+    EXPECT_EQ(g.parts[0].type, 1u);
+    EXPECT_EQ(g.parts[0].coords, std::vector<double>({1, 2}));
+    EXPECT_EQ(g.parts[1].coords, std::vector<double>({3, 4}));
+  }
+
+  // LINESTRING
+  {
+    const auto g = parse_wkb(col(3)->GetString(0));
+    ASSERT_EQ(g.type, 2u);
+    EXPECT_EQ(g.coords, std::vector<double>({0, 0, 1, 1, 2, 0}));
+  }
+
+  // MULTILINESTRING
+  {
+    const auto g = parse_wkb(col(4)->GetString(0));
+    ASSERT_EQ(g.type, 5u);
+    ASSERT_EQ(g.parts.size(), 2u);
+    EXPECT_EQ(g.parts[0].type, 2u);
+    EXPECT_EQ(g.parts[0].coords, std::vector<double>({0, 0, 1, 1}));
+    EXPECT_EQ(g.parts[1].coords, std::vector<double>({2, 2, 3, 3, 4, 4}));
+  }
+
+  // POLYGON with an interior ring — every ring closed
+  {
+    const auto g = parse_wkb(col(5)->GetString(0));
+    ASSERT_EQ(g.type, 3u);
+    ASSERT_EQ(g.parts.size(), 2u);
+    expect_ring_eq(g.parts[0], {0, 0, 10, 0, 10, 10, 0, 10, 0, 0});
+    expect_ring_eq(g.parts[1], {1, 1, 2, 1, 2, 2, 1, 1});
+  }
+
+  // MULTIPOLYGON — nested structure, every ring closed
+  {
+    const auto g = parse_wkb(col(6)->GetString(0));
+    ASSERT_EQ(g.type, 6u);
+    ASSERT_EQ(g.parts.size(), 2u);
+    ASSERT_EQ(g.parts[0].type, 3u);
+    ASSERT_EQ(g.parts[0].parts.size(), 1u);
+    expect_ring_eq(g.parts[0].parts[0], {0, 0, 4, 0, 4, 4, 0, 4, 0, 0});
+    ASSERT_EQ(g.parts[1].type, 3u);
+    ASSERT_EQ(g.parts[1].parts.size(), 1u);
+    expect_ring_eq(
+        g.parts[1].parts[0], {10, 10, 14, 10, 14, 14, 10, 10});
+  }
+}
+
+}  // namespace
+
+TEST_F(ArrowIpcBasic, GeoWkbAllTypes) {
+  run_ddl_statement("DROP TABLE IF EXISTS geo_wkb_all;");
+  run_ddl_statement(make_geo_wkb_table_ddl("geo_wkb_all"));
+  run_ddl_statement(
+      "INSERT INTO geo_wkb_all VALUES (1, "
+      "'POINT(1 2)', "
+      "'MULTIPOINT((1 2),(3 4))', "
+      "'LINESTRING(0 0,1 1,2 0)', "
+      "'MULTILINESTRING((0 0,1 1),(2 2,3 3,4 4))', "
+      "'POLYGON((0 0,10 0,10 10,0 10,0 0),(1 1,2 1,2 2,1 1))', "
+      "'MULTIPOLYGON(((0 0,4 0,4 4,0 4,0 0)),((10 10,14 10,14 14,10 10)))');");
+  run_ddl_statement(
+      "INSERT INTO geo_wkb_all VALUES (2, NULL, NULL, NULL, NULL, NULL, NULL);");
+
+  auto data_frame = execute_arrow_ipc("SELECT * FROM geo_wkb_all ORDER BY id;",
+                                      ExecutorDeviceType::CPU,
+                                      0,
+                                      -1,
+                                      TArrowTransport::type::WIRE);
+  auto df =
+      ArrowOutput(data_frame, ExecutorDeviceType::CPU, TArrowTransport::type::WIRE);
+
+  ASSERT_EQ(df.schema->num_fields(), 7);
+  ASSERT_EQ(df.schema->field(0)->type()->id(), arrow::Type::INT32);
+  for (int i = 1; i <= 6; ++i) {
+    assert_geoarrow_wkb_field(df.schema->field(i));
+  }
+  ASSERT_EQ(df.record_batch->num_rows(), 2);
+  check_all_geo_columns(*df.record_batch);
+}
+
+TEST_F(ArrowIpcBasic, GeoWkbGpu) {
+  const size_t device_id = 0;
+  if (g_cpu_only) {
+    LOG(ERROR) << "Test not valid in CPU mode.";
+    return;
+  }
+  run_ddl_statement("DROP TABLE IF EXISTS geo_wkb_all;");
+  run_ddl_statement(make_geo_wkb_table_ddl("geo_wkb_all"));
+  run_ddl_statement(
+      "INSERT INTO geo_wkb_all VALUES (1, "
+      "'POINT(1 2)', "
+      "'MULTIPOINT((1 2),(3 4))', "
+      "'LINESTRING(0 0,1 1,2 0)', "
+      "'MULTILINESTRING((0 0,1 1),(2 2,3 3,4 4))', "
+      "'POLYGON((0 0,10 0,10 10,0 10,0 0),(1 1,2 1,2 2,1 1))', "
+      "'MULTIPOLYGON(((0 0,4 0,4 4,0 4,0 0)),((10 10,14 10,14 14,10 10)))');");
+  run_ddl_statement(
+      "INSERT INTO geo_wkb_all VALUES (2, NULL, NULL, NULL, NULL, NULL, NULL);");
+
+  // Geo columns are forced lazy and decode on host through the row-fetch
+  // path even when the query result set is device-resident. WIRE transport
+  // is used so the test does not require a client-side CUDA context on
+  // shared-memory-constrained hosts.
+  auto data_frame = execute_arrow_ipc("SELECT * FROM geo_wkb_all ORDER BY id;",
+                                      ExecutorDeviceType::GPU,
+                                      device_id,
+                                      -1,
+                                      TArrowTransport::type::WIRE);
+  auto df =
+      ArrowOutput(data_frame, ExecutorDeviceType::CPU, TArrowTransport::type::WIRE);
+
+  ASSERT_EQ(df.schema->num_fields(), 7);
+  for (int i = 1; i <= 6; ++i) {
+    assert_geoarrow_wkb_field(df.schema->field(i));
+  }
+  ASSERT_EQ(df.record_batch->num_rows(), 2);
+  check_all_geo_columns(*df.record_batch);
+}
+
+TEST_F(ArrowIpcBasic, GeoWkbBinaryLoadAllTypes) {
+  run_ddl_statement("DROP TABLE IF EXISTS geo_wkb_load_all;");
+  run_ddl_statement(make_geo_wkb_table_ddl("geo_wkb_load_all"));
+
+  const std::vector<std::string> wkbs = {
+      make_wkb_point(1.0, 2.0),
+      make_wkb_multipoint({{1, 2}, {3, 4}}),
+      make_wkb_linestring({0, 0, 1, 1, 2, 0}),
+      make_wkb_multilinestring({{0, 0, 1, 1}, {2, 2, 3, 3, 4, 4}}),
+      make_wkb_polygon(
+          {{0, 0, 10, 0, 10, 10, 0, 10, 0, 0}, {1, 1, 2, 1, 2, 2, 1, 1}}),
+      make_wkb_multipolygon({{{0, 0, 4, 0, 4, 4, 0, 4, 0, 0}},
+                             {{10, 10, 14, 10, 14, 14, 10, 10}}}),
+  };
+
+  arrow::Int32Builder id_builder;
+  ARROW_THROW_NOT_OK(id_builder.Append(1));
+  ARROW_THROW_NOT_OK(id_builder.Append(2));
+  std::shared_ptr<arrow::Array> id_arr;
+  ARROW_THROW_NOT_OK(id_builder.Finish(&id_arr));
+
+  std::vector<std::shared_ptr<arrow::Field>> fields = {
+      arrow::field("id", arrow::int32())};
+  std::vector<std::shared_ptr<arrow::Array>> columns = {id_arr};
+  const char* names[] = {"pt", "mpt", "ls", "mls", "pg", "mp"};
+  for (int i = 0; i < 6; ++i) {
+    arrow::BinaryBuilder builder;
+    ARROW_THROW_NOT_OK(builder.Append(
+        reinterpret_cast<const uint8_t*>(wkbs[i].data()), wkbs[i].size()));
+    ARROW_THROW_NOT_OK(builder.AppendNull());  // row 1: SQL NULL
+    std::shared_ptr<arrow::Array> arr;
+    ARROW_THROW_NOT_OK(builder.Finish(&arr));
+    fields.push_back(
+        arrow::field(names[i], arrow::binary(), /*nullable=*/true));
+    columns.push_back(arr);
+  }
+  auto schema = arrow::schema(fields);
+  auto batch = arrow::RecordBatch::Make(schema, 2, columns);
+
+  std::shared_ptr<arrow::io::BufferOutputStream> sink;
+  ARROW_ASSIGN_OR_THROW(sink, arrow::io::BufferOutputStream::Create());
+  std::shared_ptr<arrow::ipc::RecordBatchWriter> writer;
+  ARROW_ASSIGN_OR_THROW(writer,
+                        arrow::ipc::MakeStreamWriter(sink.get(), schema));
+  ARROW_THROW_NOT_OK(writer->WriteRecordBatch(*batch));
+  ARROW_THROW_NOT_OK(writer->Close());
+  std::shared_ptr<arrow::Buffer> stream_buf;
+  ARROW_ASSIGN_OR_THROW(stream_buf, sink->Finish());
+
+  g_client->load_table_binary_arrow(
+      g_session_id,
+      "geo_wkb_load_all",
+      std::string(reinterpret_cast<const char*>(stream_buf->data()),
+                  stream_buf->size()),
+      false);
+
+  // The loaded geometries round-trip back through the WKB result path
+  // with the same structure asserted in GeoWkbAllTypes.
+  auto data_frame =
+      execute_arrow_ipc("SELECT * FROM geo_wkb_load_all ORDER BY id;",
+                        ExecutorDeviceType::CPU,
+                        0,
+                        -1,
+                        TArrowTransport::type::WIRE);
+  auto df =
+      ArrowOutput(data_frame, ExecutorDeviceType::CPU, TArrowTransport::type::WIRE);
+  for (int i = 1; i <= 6; ++i) {
+    assert_geoarrow_wkb_field(df.schema->field(i));
+  }
+  check_all_geo_columns(*df.record_batch);
+}
+
 int main(int argc, char* argv[]) {
   int err = 0;
   TestHelpers::init_logger_stderr_only(argc, argv);

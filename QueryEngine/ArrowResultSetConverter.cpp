@@ -25,6 +25,7 @@
 #include "arrow/ipc/api.h"
 
 #include "Shared/ArrowUtil.h"
+#include "Geospatial/Compression.h"
 
 #ifdef HAVE_CUDA
 #include <arrow/gpu/cuda_api.h>
@@ -395,6 +396,240 @@ void remap_string_values(const ArrowResultSetConverter::ColumnBuilder& column_bu
   }
 }
 
+// ISO WKB (little-endian) writer for geometry columns in Arrow results.
+// Emits WKB into a binary column so clients (GeoPandas et al.) get real
+// geometry rather than text.
+struct WkbWriter {
+  std::string out;
+
+  void u8(const uint8_t v) { out.push_back(static_cast<char>(v)); }
+
+  void u32(const uint32_t v) {
+    out.append(reinterpret_cast<const char*>(&v), sizeof(v));
+  }
+
+  void f64(const double v) {
+    out.append(reinterpret_cast<const char*>(&v), sizeof(v));
+  }
+
+  void header(const uint32_t wkb_type) {
+    u8(1);  // little-endian byte order flag
+    u32(wkb_type);
+  }
+};
+
+void wkb_points(WkbWriter& w,
+                const std::vector<double>& coords,
+                const size_t begin_pt,
+                const size_t num_pts) {
+  for (size_t p = 0; p < num_pts; ++p) {
+    w.f64(coords[(begin_pt + p) * 2]);
+    w.f64(coords[(begin_pt + p) * 2 + 1]);
+  }
+}
+
+void wkb_linestring_body(WkbWriter& w,
+                         const std::vector<double>& coords,
+                         const size_t begin_pt,
+                         const size_t num_pts) {
+  w.u32(static_cast<uint32_t>(num_pts));
+  wkb_points(w, coords, begin_pt, num_pts);
+}
+
+void wkb_polygon_body(WkbWriter& w,
+                      const std::vector<double>& coords,
+                      const std::vector<int32_t>& ring_sizes,
+                      const size_t begin_ring,
+                      const size_t num_rings,
+                      size_t& point_offset) {
+  w.u32(static_cast<uint32_t>(num_rings));
+  for (size_t r = 0; r < num_rings; ++r) {
+    const size_t ring_pts = static_cast<size_t>(ring_sizes[begin_ring + r]);
+    // Stored rings may omit the duplicated closing point; WKB requires
+    // closed rings, so emit the first point again when unclosed.
+    const bool closed = ring_pts > 0 &&
+                        coords[point_offset * 2] == coords[(point_offset + ring_pts - 1) * 2] &&
+                        coords[point_offset * 2 + 1] ==
+                            coords[(point_offset + ring_pts - 1) * 2 + 1];
+    w.u32(static_cast<uint32_t>(closed ? ring_pts : ring_pts + 1));
+    wkb_points(w, coords, point_offset, ring_pts);
+    if (!closed && ring_pts > 0) {
+      wkb_points(w, coords, point_offset, 1);
+    }
+    point_offset += ring_pts;
+  }
+}
+
+class GeoWkbSerializer : public boost::static_visitor<std::string> {
+ public:
+  std::string operator()(const GeoPointTargetValue& geo) const {
+    WkbWriter w;
+    w.header(1);
+    wkb_points(w, *geo.coords, 0, 1);
+    return w.out;
+  }
+
+  std::string operator()(const GeoMultiPointTargetValue& geo) const {
+    const auto& coords = *geo.coords;
+    WkbWriter w;
+    w.header(4);
+    w.u32(static_cast<uint32_t>(coords.size() / 2));
+    for (size_t p = 0; p < coords.size() / 2; ++p) {
+      w.header(1);
+      wkb_points(w, coords, p, 1);
+    }
+    return w.out;
+  }
+
+  std::string operator()(const GeoLineStringTargetValue& geo) const {
+    const auto& coords = *geo.coords;
+    WkbWriter w;
+    w.header(2);
+    wkb_linestring_body(w, coords, 0, coords.size() / 2);
+    return w.out;
+  }
+
+  std::string operator()(const GeoMultiLineStringTargetValue& geo) const {
+    const auto& coords = *geo.coords;
+    const auto& sizes = *geo.linestring_sizes;
+    WkbWriter w;
+    w.header(5);
+    w.u32(static_cast<uint32_t>(sizes.size()));
+    size_t point_offset = 0;
+    for (const auto size : sizes) {
+      w.header(2);
+      wkb_linestring_body(w, coords, point_offset, static_cast<size_t>(size));
+      point_offset += static_cast<size_t>(size);
+    }
+    return w.out;
+  }
+
+  std::string operator()(const GeoPolyTargetValue& geo) const {
+    const auto& ring_sizes = *geo.ring_sizes;
+    WkbWriter w;
+    w.header(3);
+    size_t point_offset = 0;
+    wkb_polygon_body(
+        w, *geo.coords, ring_sizes, 0, ring_sizes.size(), point_offset);
+    return w.out;
+  }
+
+  std::string operator()(const GeoMultiPolyTargetValue& geo) const {
+    const auto& coords = *geo.coords;
+    const auto& ring_sizes = *geo.ring_sizes;
+    const auto& poly_rings = *geo.poly_rings;
+    WkbWriter w;
+    w.header(6);
+    w.u32(static_cast<uint32_t>(poly_rings.size()));
+    size_t point_offset = 0;
+    size_t ring_offset = 0;
+    for (const auto rings_in_poly : poly_rings) {
+      w.header(3);
+      wkb_polygon_body(w,
+                       coords,
+                       ring_sizes,
+                       ring_offset,
+                       static_cast<size_t>(rings_in_poly),
+                       point_offset);
+      ring_offset += static_cast<size_t>(rings_in_poly);
+    }
+    return w.out;
+  }
+};
+
+// Encode a GeoTargetValue row entry as ISO WKB. is_null reports SQL NULL.
+std::string geo_target_value_to_wkb(const GeoTargetValue& geo, bool& is_null) {
+  is_null = !geo.has_value();
+  if (is_null) {
+    return {};
+  }
+  return boost::apply_visitor(GeoWkbSerializer(), *geo);
+}
+
+// Convert a GeoTargetValuePtr (host-accessible varlen datums from the GPU
+// fetch path or lazily fetched geo columns) into the decompressed
+// GeoTargetValue form so it encodes identically. Raw device pointers never
+// reach here: the GPU datum fetcher copies to host first.
+struct GeoPtrToTargetValue : boost::static_visitor<GeoTargetValue> {
+  const SQLTypeInfo& ti;
+  explicit GeoPtrToTargetValue(const SQLTypeInfo& ti_in) : ti(ti_in) {}
+
+  static bool null_datum(const std::shared_ptr<VarlenDatum>& d) {
+    return !d || d->is_null || !d->pointer || d->length == 0;
+  }
+
+  static std::vector<int32_t> unpack_sizes(
+      const std::shared_ptr<VarlenDatum>& d) {
+    std::vector<int32_t> out;
+    Geospatial::unpack_geo_vector(out, d->pointer, d->length);
+    return out;
+  }
+
+  std::vector<double> decompress(const std::shared_ptr<VarlenDatum>& d) const {
+    return *Geospatial::decompress_coords<double, SQLTypeInfo>(
+        ti, d->pointer, d->length);
+  }
+
+  GeoTargetValue operator()(const GeoPointTargetValuePtr& p) const {
+    if (null_datum(p.coords_data)) {
+      return GeoTargetValue(boost::optional<GeoPointTargetValue>{});
+    }
+    return GeoTargetValue(
+        boost::optional<GeoPointTargetValue>{decompress(p.coords_data)});
+  }
+
+  GeoTargetValue operator()(const GeoMultiPointTargetValuePtr& p) const {
+    if (null_datum(p.coords_data)) {
+      return GeoTargetValue(boost::optional<GeoMultiPointTargetValue>{});
+    }
+    return GeoTargetValue(
+        boost::optional<GeoMultiPointTargetValue>{decompress(p.coords_data)});
+  }
+
+  GeoTargetValue operator()(const GeoLineStringTargetValuePtr& p) const {
+    if (null_datum(p.coords_data)) {
+      return GeoTargetValue(boost::optional<GeoLineStringTargetValue>{});
+    }
+    return GeoTargetValue(
+        boost::optional<GeoLineStringTargetValue>{decompress(p.coords_data)});
+  }
+
+  GeoTargetValue operator()(const GeoMultiLineStringTargetValuePtr& p) const {
+    if (null_datum(p.coords_data) || null_datum(p.linestring_sizes_data)) {
+      return GeoTargetValue(boost::optional<GeoMultiLineStringTargetValue>{});
+    }
+    return GeoTargetValue(GeoMultiLineStringTargetValue{
+        decompress(p.coords_data), unpack_sizes(p.linestring_sizes_data)});
+  }
+
+  GeoTargetValue operator()(const GeoPolyTargetValuePtr& p) const {
+    if (null_datum(p.coords_data) || null_datum(p.ring_sizes_data)) {
+      return GeoTargetValue(boost::optional<GeoPolyTargetValue>{});
+    }
+    return GeoTargetValue(GeoPolyTargetValue{decompress(p.coords_data),
+                                             unpack_sizes(p.ring_sizes_data)});
+  }
+
+  GeoTargetValue operator()(const GeoMultiPolyTargetValuePtr& p) const {
+    if (null_datum(p.coords_data) || null_datum(p.ring_sizes_data) ||
+        null_datum(p.poly_rings_data)) {
+      return GeoTargetValue(boost::optional<GeoMultiPolyTargetValue>{});
+    }
+    return GeoTargetValue(GeoMultiPolyTargetValue{decompress(p.coords_data),
+                                                  unpack_sizes(p.ring_sizes_data),
+                                                  unpack_sizes(p.poly_rings_data)});
+  }
+};
+
+// Encode a GeoTargetValuePtr row entry as ISO WKB by first converting it
+// to the decompressed GeoTargetValue form.
+std::string geo_target_value_ptr_to_wkb(const GeoTargetValuePtr& geo,
+                                        const SQLTypeInfo& ti,
+                                        bool& is_null) {
+  const auto value = boost::apply_visitor(GeoPtrToTargetValue(ti), geo);
+  return geo_target_value_to_wkb(value, is_null);
+}
+
 }  // namespace
 
 namespace arrow {
@@ -686,6 +921,9 @@ ArrowResultSetConverter::getSerializedArrowOutput(
 
 std::shared_ptr<arrow::RecordBatch> ArrowResultSetConverter::convertToArrow() const {
   auto timer = DEBUG_TIMER(__func__);
+  // Emit geometry columns as decomposed GeoTargetValue so they can be
+  // encoded to WKB below (default is WKT text).
+  results_->setGeoReturnType(ResultSet::GeoReturnType::GeoTargetValue);
   const auto col_count = results_->colCount();
   std::vector<std::shared_ptr<arrow::Field>> fields;
   CHECK(col_names_.empty() || col_names_.size() == col_count);
@@ -892,6 +1130,42 @@ std::shared_ptr<arrow::RecordBatch> ArrowResultSetConverter::getArrowBatch(
               throw std::runtime_error(column.col_type.get_type_name() +
                                        " is not supported in Arrow result sets.");
           }
+        } else if (auto geo_value = boost::get<GeoTargetValue>(&row[j])) {
+          const auto& column = builders[j];
+          if (!value_seg[j]) {
+            value_seg[j] =
+                std::make_shared<ValueArray>(std::vector<std::string>());
+          }
+          bool is_null = false;
+          auto wkb = geo_target_value_to_wkb(*geo_value, is_null);
+          boost::get<std::vector<std::string>>(*value_seg[j])
+              .push_back(std::move(wkb));
+          if (!column.col_type.get_notnull()) {
+            if (!null_bitmap_seg[j]) {
+              null_bitmap_seg[j] = std::make_shared<std::vector<bool>>();
+              null_bitmap_seg[j]->reserve(local_entry_count);
+            }
+            null_bitmap_seg[j]->push_back(!is_null);
+          }
+        } else if (auto geo_ptr = boost::get<GeoTargetValuePtr>(&row[j])) {
+          const auto& column = builders[j];
+          if (!value_seg[j]) {
+            value_seg[j] =
+                std::make_shared<ValueArray>(std::vector<std::string>());
+          }
+          bool is_null = false;
+          auto wkb = geo_target_value_ptr_to_wkb(
+              *geo_ptr, column.col_type, is_null);
+          boost::get<std::vector<std::string>>(*value_seg[j])
+              .push_back(std::move(wkb));
+          if (!column.col_type.get_notnull()) {
+            if (!null_bitmap_seg[j]) {
+              null_bitmap_seg[j] =
+                  std::make_shared<std::vector<bool>>();
+              null_bitmap_seg[j]->reserve(local_entry_count);
+            }
+            null_bitmap_seg[j]->push_back(!is_null);
+          }
         }
       }
     }
@@ -964,6 +1238,12 @@ std::shared_ptr<arrow::RecordBatch> ArrowResultSetConverter::getArrowBatch(
         case kTIME:
         case kDATE:
         case kTIMESTAMP:
+        case kPOINT:
+        case kMULTIPOINT:
+        case kLINESTRING:
+        case kMULTILINESTRING:
+        case kPOLYGON:
+        case kMULTIPOLYGON:
           is_lazy = true;
           break;
         default:
@@ -1165,6 +1445,15 @@ std::shared_ptr<arrow::DataType> get_arrow_type(const SQLTypeInfo& sql_type,
       }
     case kINTERVAL_DAY_TIME:
     case kINTERVAL_YEAR_MONTH:
+    case kPOINT:
+    case kMULTIPOINT:
+    case kLINESTRING:
+    case kMULTILINESTRING:
+    case kPOLYGON:
+    case kMULTIPOLYGON:
+      // Geometry columns are emitted as ISO WKB in a binary column so
+      // clients receive real geometry, not text.
+      return arrow::binary();
     default:
       throw std::runtime_error(sql_type.get_type_name() +
                                " is not supported in Arrow result sets.");
@@ -1177,8 +1466,19 @@ std::shared_ptr<arrow::DataType> get_arrow_type(const SQLTypeInfo& sql_type,
 std::shared_ptr<arrow::Field> ArrowResultSetConverter::makeField(
     const std::string name,
     const SQLTypeInfo& target_type) const {
+  const auto arrow_type = get_arrow_type(target_type, device_type_);
+  if (IS_GEO(target_type.get_type())) {
+    // Tag the field as GeoArrow WKB so GeoPandas/geoarrow clients pick
+    // the geometry column up without name guessing.
+    return arrow::field(
+        name,
+        arrow_type,
+        !target_type.get_notnull(),
+        arrow::KeyValueMetadata::Make({"ARROW:extension:name"},
+                                      {"geoarrow.wkb"}));
+  }
   return arrow::field(
-      name, get_arrow_type(target_type, device_type_), !target_type.get_notnull());
+      name, arrow_type, !target_type.get_notnull());
 }
 
 void ArrowResultSet::deallocateArrowResultBuffer(
@@ -1485,6 +1785,26 @@ void appendToColumnBuilder<arrow::StringDictionary32Builder, int32_t>(
   }
 }
 
+template <>
+void appendToColumnBuilder<arrow::BinaryBuilder, std::string>(
+    ArrowResultSetConverter::ColumnBuilder& column_builder,
+    const ValueArray& values,
+    const std::shared_ptr<std::vector<bool>>& is_valid) {
+  const auto& vals = boost::get<std::vector<std::string>>(values);
+  auto typed_builder = dynamic_cast<arrow::BinaryBuilder*>(column_builder.builder.get());
+  CHECK(typed_builder);
+
+  for (size_t i = 0; i < vals.size(); i++) {
+    if (column_builder.field->nullable() && !(*is_valid)[i]) {
+      ARROW_THROW_NOT_OK(typed_builder->AppendNull());
+    } else {
+      ARROW_THROW_NOT_OK(typed_builder->Append(
+          reinterpret_cast<const uint8_t*>(vals[i].data()),
+          static_cast<int64_t>(vals[i].size())));
+    }
+  }
+}
+
 template <typename BUILDER_TYPE, typename VALUE_TYPE>
 void appendToListColumnBuilder(ArrowResultSetConverter::ColumnBuilder& column_builder,
                                const ValueArray& values,
@@ -1683,6 +2003,15 @@ void ArrowResultSetConverter::append(
     case kVARCHAR:
     case kTEXT:
       appendToColumnBuilder<arrow::StringBuilder, std::string>(
+          column_builder, values, is_valid);
+      break;
+    case kPOINT:
+    case kMULTIPOINT:
+    case kLINESTRING:
+    case kMULTILINESTRING:
+    case kPOLYGON:
+    case kMULTIPOLYGON:
+      appendToColumnBuilder<arrow::BinaryBuilder, std::string>(
           column_builder, values, is_valid);
       break;
     default:
