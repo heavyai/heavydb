@@ -342,6 +342,52 @@ std::optional<std::string> extract_geo_literal_wkt(const RexScalar* rex) {
   return lit->getVal<std::string>();
 }
 
+// String-level WKT single->multi rewrap for ST_Multi literal folding.
+// POINT(x y)->MULTIPOINT(x y) (flat member form OGR accepts);
+// LINESTRING(...)->MULTILINESTRING((...)); POLYGON->MULTIPOLYGON likewise.
+// Already-multi inputs pass through (PostGIS ST_Multi is idempotent).
+std::string wrap_wkt_to_multi(const std::string& wkt) {
+  const auto open = wkt.find('(');
+  const std::string head =
+      open == std::string::npos ? wkt : wkt.substr(0, open);
+  const std::string body = open == std::string::npos ? "" : wkt.substr(open);
+  // EMPTY forms: "POINT EMPTY" -> "MULTIPOINT EMPTY"
+  if (open == std::string::npos) {
+    const auto pos = wkt.find("EMPTY");
+    if (pos != std::string::npos) {
+      const auto type = wkt.substr(0, pos);
+      if (type.find("MULTI") != std::string::npos ||
+          type.find("GEOMETRYCOLLECTION") != std::string::npos) {
+        return wkt;
+      }
+      if (type.find("POINT") != std::string::npos) {
+        return "MULTIPOINT EMPTY";
+      }
+      if (type.find("LINESTRING") != std::string::npos) {
+        return "MULTILINESTRING EMPTY";
+      }
+      if (type.find("POLYGON") != std::string::npos) {
+        return "MULTIPOLYGON EMPTY";
+      }
+    }
+    throw QueryNotSupported("ST_Multi: unsupported literal '" + wkt + "'");
+  }
+  if (head.find("MULTI") != std::string::npos ||
+      head.find("GEOMETRYCOLLECTION") != std::string::npos) {
+    return wkt;
+  }
+  if (head.find("POINT") != std::string::npos) {
+    return "MULTIPOINT" + body;
+  }
+  if (head.find("LINESTRING") != std::string::npos) {
+    return "MULTILINESTRING(" + body + ")";
+  }
+  if (head.find("POLYGON") != std::string::npos) {
+    return "MULTIPOLYGON(" + body + ")";
+  }
+  throw QueryNotSupported("ST_Multi: unsupported literal '" + wkt + "'");
+}
+
 }  // namespace
 
 std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoFunctionArg(
@@ -782,6 +828,56 @@ std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoFunct
       }
       arg_ti.set_subtype(kGEOGRAPHY);
       return arg0;
+    } else if (rex_function->getName() == "ST_Force2D"sv) {
+      // heavydb geometry storage is 2D-only, so Force2D is an identity
+      // passthrough: translate the operand exactly as if bare.
+      CHECK_EQ(size_t(1), rex_function->size());
+      const auto rex_scalar0 =
+          dynamic_cast<const RexScalar*>(rex_function->getOperand(0));
+      if (!rex_scalar0) {
+        throw QueryNotSupported(rex_function->getName() +
+                                ": expects scalar as first argument");
+      }
+      return translateGeoFunctionArg(rex_scalar0,
+                                     arg_ti,
+                                     with_bounds,
+                                     expand_geo_col,
+                                     is_projection,
+                                     use_geo_expressions,
+                                     try_to_compress);
+    } else if (rex_function->getName() == "ST_Multi"sv) {
+      // Literal-fold only for now: physical layouts differ between the
+      // single and multi types (e.g. POINT has 1 phys col, MULTIPOINT 2),
+      // so column-level multi-ification needs real materialization.
+      CHECK_EQ(size_t(1), rex_function->size());
+      const auto wkt = extract_geo_literal_wkt(rex_function->getOperand(0));
+      if (!wkt) {
+        throw QueryNotSupported(
+            "ST_Multi on non-literal geometry args is not yet supported");
+      }
+      const auto inner_fn =
+          dynamic_cast<const RexFunctionOperator*>(rex_function->getOperand(0));
+      if (inner_fn && is_wkt_geog_ctor(inner_fn->getName())) {
+        throw QueryNotSupported(
+            "ST_Multi over a geography literal is not yet supported");
+      }
+      int32_t srid = 0;
+      if (inner_fn && inner_fn->size() == size_t(2)) {
+        const auto srid_lit =
+            dynamic_cast<const RexLiteral*>(inner_fn->getOperand(1));
+        if (srid_lit) {
+          const auto e = translateLiteral(srid_lit);
+          auto ce = std::dynamic_pointer_cast<Analyzer::Constant>(e);
+          if (ce && e->get_type_info().get_type() == kINT) {
+            srid = ce->get_constval().intval;
+          }
+        }
+      }
+      const auto multi_wkt = wrap_wkt_to_multi(*wkt);
+      arg_ti.set_input_srid(srid);
+      arg_ti.set_output_srid(srid);
+      RexLiteral rex_literal{multi_wkt, kTEXT, kNULLT, 0, 0, 0, 0};
+      return translateGeoLiteral(&rex_literal, arg_ti, with_bounds);
     } else if (func_resolve(rex_function->getName(), "ST_Point"sv, "ST_MakePoint"sv)) {
       CHECK_EQ(size_t(2), rex_function->size());
       arg_ti.set_type(kPOINT);
@@ -1230,7 +1326,9 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateGeoProjection(
         rex_function->getName() == "ST_GeomFromGeoJSON" ||
         rex_function->getName() == "ST_MakeEnvelope" ||
         rex_function->getName() == "ST_MakeLine" ||
-        rex_function->getName() == "ST_SetSRID");
+        rex_function->getName() == "ST_SetSRID" ||
+        rex_function->getName() == "ST_Force2D" ||
+        rex_function->getName() == "ST_Multi");
   auto geoargs = translateGeoFunctionArg(rex_function,
                                          ti,
                                          /*with_bounds=*/false,
