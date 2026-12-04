@@ -106,13 +106,13 @@ def main():
     probe("union-overlap-returns-geom",
           r.startswith("POLYGON") or r.startswith("MULTIPOLYGON"), r[:50])
 
-    # ST_* over a TF geo output: flatbuffer operands are rejected with a
-    # CONTROLLED ERROR (not a crash); the materialization path below is the
-    # supported way to run geo functions on TF outputs.
+    # ST_* over a TF geo output: flatbuffer operands are supported
+    # (Phase 3.1) — ST_AsText returns the union's WKT directly.
     r = run_sql(a.heavysql, a.port,
         "SELECT ST_AsText(u) FROM TABLE(tf_geo_union("
         "cursor(SELECT geom FROM u_t))) t(u);", a.db)
-    probe("st-over-tf-controlled-error", flatbuffer_err(r), r[:80])
+    probe("st-over-tf-works",
+          r.startswith("POLYGON") or r.startswith("MULTIPOLYGON"), r[:80])
     alive("alive-after-st-error")
 
     # Materialization path: CTAS converts the flatbuffer output into a
@@ -246,23 +246,15 @@ def main():
             "('POLYGON((1 1,3 1,3 3,1 3,1 1))',1),"
             "('POLYGON((10 10,11 10,11 11,10 11,10 10))',2),"
             "(NULL,2);", a.db)
-    run_sql(a.heavysql, a.port, "DROP TABLE IF EXISTS mat_e;", a.db)
-    run_sql(a.heavysql, a.port,
-        "CREATE TABLE mat_e (e GEOMETRY(POLYGON,4326) ENCODING NONE);", a.db)
-    run_sql(a.heavysql, a.port,
-        "INSERT INTO mat_e SELECT e FROM TABLE(tf_geo_extent("
-        "cursor(SELECT geom FROM e_t))) x(e);", a.db)
-    r = run_sql(a.heavysql, a.port, "SELECT ST_AsText(e) FROM mat_e;", a.db)
+    r = run_sql(a.heavysql, a.port,
+        "SELECT ST_AsText(e) FROM TABLE(tf_geo_extent("
+        "cursor(SELECT geom FROM e_t))) t(e);", a.db)
     probe("extent-poly-envelope-wkt",
           r.strip() == "POLYGON ((0 0,11 0,11 11,0 11,0 0))", r[:60])
     # filtered subset: group 1 only -> union of the two overlapping squares
-    run_sql(a.heavysql, a.port, "DROP TABLE IF EXISTS mat_e1;", a.db)
-    run_sql(a.heavysql, a.port,
-        "CREATE TABLE mat_e1 (e GEOMETRY(POLYGON,4326) ENCODING NONE);", a.db)
-    run_sql(a.heavysql, a.port,
-        "INSERT INTO mat_e1 SELECT e FROM TABLE(tf_geo_extent("
-        "cursor(SELECT geom FROM e_t WHERE grp=1))) x(e);", a.db)
-    r = run_sql(a.heavysql, a.port, "SELECT ST_AsText(e) FROM mat_e1;", a.db)
+    r = run_sql(a.heavysql, a.port,
+        "SELECT ST_AsText(e) FROM TABLE(tf_geo_extent("
+        "cursor(SELECT geom FROM e_t WHERE grp=1))) t(e);", a.db)
     probe("extent-filtered-grp1", r.strip() == "POLYGON ((0 0,3 0,3 3,0 3,0 0))",
           r[:60])
     r = run_sql(a.heavysql, a.port,
@@ -274,15 +266,14 @@ def main():
         "cursor(SELECT p FROM c_pts))) t(e);", a.db)
     probe("extent-points-bbox",
           r.strip() == "POLYGON ((0 0,5 0,5 5,0 5,0 0))", r[:60])
-    # downstream composability: predicates work on the materialized extent
-    # polygon (TF output srid inherits the input column's — 4326 here, so
-    # the literal must match or the srid check throws).
+    # downstream composability: predicates work on the extent polygon
+    # (TF output srid inherits the input column's — 4326 here, so the
+    # literal must match or the srid check throws).
     r = run_sql(a.heavysql, a.port,
-        "SELECT COUNT(*) FROM mat_e WHERE ST_Contains("
+        "SELECT COUNT(*) FROM TABLE(tf_geo_extent("
+        "cursor(SELECT geom FROM e_t))) t(e) WHERE ST_Contains("
         "e, ST_GeomFromText('POINT(1.5 1.5)',4326));", a.db)
     probe("extent-contains-point", r.strip() == "1", r[:40])
-    run_sql(a.heavysql, a.port, "DROP TABLE IF EXISTS mat_e;", a.db)
-    run_sql(a.heavysql, a.port, "DROP TABLE IF EXISTS mat_e1;", a.db)
     run_sql(a.heavysql, a.port, "DROP TABLE IF EXISTS e_t;", a.db)
 
     # ---- tf_geo_makeline / tf_geo_makeline_ordered ----
@@ -355,24 +346,14 @@ def main():
         "cursor(SELECT pt FROM m_t WHERE ord=1))) t(pts,lns,polys,n);", a.db)
     probe("dump-point-wkt", r.startswith("POINT"), r[:50])
 
-    # GeoOperator over TF output: direct use yields a controlled error;
-    # materialize first for real predicate evaluation (both u_mp members
-    # lie inside the bbox poly).
+    # GeoOperator over TF output: flatbuffer operands work — real
+    # predicate evaluation (both u_mp members lie inside the bbox poly).
     r = run_sql(a.heavysql, a.port,
         "SELECT ST_Intersects(polys, ST_GeomFromText("
         "'POLYGON((0 0,10 0,10 10,0 10,0 0))',4326)) FROM TABLE(tf_geo_dump("
         "cursor(SELECT geom FROM u_mp))) t(pts,lns,polys,n);", a.db)
-    probe("geooperator-over-tf-controlled-error", flatbuffer_err(r), r[:80])
-    run_sql(a.heavysql, a.port, "DROP TABLE IF EXISTS mat_d;", a.db)
-    run_sql(a.heavysql, a.port,
-        "CREATE TABLE mat_d AS SELECT polys FROM TABLE(tf_geo_dump("
-        "cursor(SELECT geom FROM u_mp))) t(pts,lns,polys,n);", a.db)
-    r = run_sql(a.heavysql, a.port,
-        "SELECT ST_Intersects(polys, ST_GeomFromText("
-        "'POLYGON((0 0,10 0,10 10,0 10,0 0))',4326)) FROM mat_d;", a.db)
-    probe("geooperator-over-mat-works",
+    probe("geooperator-over-tf-works",
           r.strip().count("true") == 2, r[:80])
-    run_sql(a.heavysql, a.port, "DROP TABLE IF EXISTS mat_d;", a.db)
 
     # n = 1-based member ordinal per source geometry (PostGIS path[]).
     # u_mp has 2 members -> {1,2}.
