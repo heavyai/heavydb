@@ -8,6 +8,7 @@
 #include "CalciteDeserializerUtils.h"
 #include "DateTimePlusRewrite.h"
 #include "DateTimeTranslator.h"
+#include "Geospatial/Types.h"
 #include "Descriptors/RelAlgExecutionDescriptor.h"
 #include "ExpressionRewrite.h"
 #include "ExtensionFunctionsBinding.h"
@@ -473,6 +474,53 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateScalarSubquery(
   CHECK_EQ(first_row.size(), size_t(1));
   Datum d{0};
   bool is_null_const{false};
+  if (ti.is_geometry()) {
+    // Geo scalar subquery results arrive either as a materialized
+    // GeoTargetValue (decoded coord/ring vectors) or as a ScalarTargetValue
+    // holding a WKT string. Both can be rebuilt into a GeoConstant.
+    std::unique_ptr<Geospatial::GeoBase> geo;
+    if (const auto geo_tv = boost::get<GeoTargetValue>(&first_row[0])) {
+      if (!*geo_tv) {
+        throw std::runtime_error(
+            "NULL geo scalar subquery results are not supported");
+      }
+      const auto& gv = **geo_tv;
+      if (const auto* v = boost::get<GeoPointTargetValue>(&gv)) {
+        geo = std::make_unique<Geospatial::GeoPoint>(*v->coords);
+      } else if (const auto* v = boost::get<GeoMultiPointTargetValue>(&gv)) {
+        geo = std::make_unique<Geospatial::GeoMultiPoint>(*v->coords);
+      } else if (const auto* v = boost::get<GeoLineStringTargetValue>(&gv)) {
+        geo = std::make_unique<Geospatial::GeoLineString>(*v->coords);
+      } else if (const auto* v = boost::get<GeoMultiLineStringTargetValue>(&gv)) {
+        geo = std::make_unique<Geospatial::GeoMultiLineString>(*v->coords,
+                                                             *v->linestring_sizes);
+      } else if (const auto* v = boost::get<GeoPolyTargetValue>(&gv)) {
+        geo = std::make_unique<Geospatial::GeoPolygon>(*v->coords, *v->ring_sizes);
+      } else if (const auto* v = boost::get<GeoMultiPolyTargetValue>(&gv)) {
+        geo = std::make_unique<Geospatial::GeoMultiPolygon>(
+            *v->coords, *v->ring_sizes, *v->poly_rings);
+      } else {
+        CHECK(false);
+      }
+    } else if (const auto scalar_geo_tv =
+                   boost::get<ScalarTargetValue>(&first_row[0])) {
+      const auto ns = boost::get<NullableString>(scalar_geo_tv);
+      const auto sptr = ns ? boost::get<std::string>(ns) : nullptr;
+      if (!sptr) {
+        throw std::runtime_error(
+            "NULL geo scalar subquery results are not supported");
+      }
+      const bool validate_with_geos_if_available = false;
+      geo = Geospatial::GeoTypesFactory::createGeoType(
+          *sptr, validate_with_geos_if_available);
+      CHECK(geo);
+    } else {
+      throw std::runtime_error(
+          "Unsupported subquery result data type. Only scalar values are currently "
+          "supported.");
+    }
+    return makeExpr<Analyzer::GeoConstant>(std::move(geo), ti);
+  }
   auto scalar_tv = boost::get<ScalarTargetValue>(&first_row[0]);
   if (!scalar_tv) {
     throw std::runtime_error(
