@@ -94,7 +94,9 @@ class GeoBase {
     kSNAP = 36,
     kLINEINTERPOLATEPOINT = 37,
     kGEOMETRYN = 38,
-    kCOLLECTIONEXTRACT = 39
+    kCOLLECTIONEXTRACT = 39,
+    kLINELOCATEPOINT = 40,
+    kREVERSE = 41
   };
   virtual GeoType getType() const = 0;
   const OGRGeometry* getOGRGeometry() const { return geom_; }
