@@ -144,7 +144,8 @@ extern "C" RUNTIME_EXPORT NEVER_INLINE bool fromWkb(const uint8_t* wkb_ptr,
                                                     int64_t* result_meta2_size,
                                                     int32_t result_srid_in,
                                                     int32_t result_srid_out,
-                                                    int32_t* best_planar_srid_ptr) {
+                                                    int32_t* best_planar_srid_ptr,
+                                                    int32_t declared_type) {
   Geospatial::WkbView wkb_view{wkb_ptr, wkb_size};
   auto result = Geospatial::GeoTypesFactory::createGeoType(wkb_view, false);
   if (!result->isEmpty()) {
@@ -169,26 +170,45 @@ extern "C" RUNTIME_EXPORT NEVER_INLINE bool fromWkb(const uint8_t* wkb_ptr,
   std::vector<double> bounds{};
 
   // Forcing MULTIPOLYGON result until we can handle any geo.
+  auto out_type = static_cast<int>(kMULTIPOLYGON);
   if (result->isEmpty()) {
-    // Generate a tiny polygon around POINT(0 0), make it a multipolygon
-    // MULTIPOLYGON (((0 0,0.00000012345 0.0,0.0 0.00000012345,0 0)))
-    // to simulate an empty result
-    coords = {0.0, 0.0, 0.00000012345, 0.0, 0.0, 0.00000012345};
-    ring_sizes.push_back(3);
-    poly_rings.push_back(1);
+    if (declared_type != static_cast<int>(kPOLYGON) &&
+        declared_type != static_cast<int>(kMULTIPOLYGON)) {
+      // Non-polygon declared output: emit honest empty columns of the
+      // declared family rather than the polygon stand-in.
+      out_type = declared_type;
+    } else {
+      // Generate a tiny polygon around POINT(0 0), make it a multipolygon
+      // MULTIPOLYGON (((0 0,0.00000012345 0.0,0.0 0.00000012345,0 0)))
+      // to simulate an empty result
+      coords = {0.0, 0.0, 0.00000012345, 0.0, 0.0, 0.00000012345};
+      ring_sizes.push_back(3);
+      poly_rings.push_back(1);
+    }
   } else if (auto result_point = dynamic_cast<Geospatial::GeoPoint*>(result.get())) {
     result_point->getColumns(coords);
-    // Generate a tiny polygon around the point, make it a multipolygon
-    coords.push_back(coords[0] + 0.0000001);
-    coords.push_back(coords[1]);
-    coords.push_back(coords[0]);
-    coords.push_back(coords[1] + 0.0000001);
-    ring_sizes.push_back(3);
-    poly_rings.push_back(ring_sizes.size());
+    if (declared_type == static_cast<int>(kPOINT)) {
+      // Honest POINT columns for point-declared outputs (member accessors
+      // like ST_GeometryN / ST_LineInterpolatePoint).
+      out_type = static_cast<int>(kPOINT);
+    } else {
+      // Polygon-family declared output: stand in with a tiny polygon
+      // around the point, as a multipolygon.
+      coords.push_back(coords[0] + 0.0000001);
+      coords.push_back(coords[1]);
+      coords.push_back(coords[0]);
+      coords.push_back(coords[1] + 0.0000001);
+      ring_sizes.push_back(3);
+      poly_rings.push_back(ring_sizes.size());
+    }
   } else if (auto result_poly = dynamic_cast<Geospatial::GeoPolygon*>(result.get())) {
     result_poly->getColumns(coords, ring_sizes, bounds);
-    // Convert to a 1-polygon multipolygon
-    poly_rings.push_back(ring_sizes.size());
+    if (declared_type == static_cast<int>(kPOLYGON)) {
+      out_type = static_cast<int>(kPOLYGON);
+    } else {
+      // Convert to a 1-polygon multipolygon
+      poly_rings.push_back(ring_sizes.size());
+    }
   } else if (auto result_mpoly =
                  dynamic_cast<Geospatial::GeoMultiPolygon*>(result.get())) {
     result_mpoly->getColumns(coords, ring_sizes, poly_rings, bounds);
@@ -199,7 +219,7 @@ extern "C" RUNTIME_EXPORT NEVER_INLINE bool fromWkb(const uint8_t* wkb_ptr,
   // TODO: consider using a single buffer to hold all components,
   // instead of allocating and registering each component buffer separately
 
-  *result_type = static_cast<int>(kMULTIPOLYGON);
+  *result_type = out_type;
 
   *result_coords = nullptr;
   int64_t size = coords.size() * sizeof(double);

@@ -2234,12 +2234,42 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateFunction(
                    "ST_Difference"sv,
                    "ST_Union"sv,
                    "ST_Buffer"sv,
-                   "ST_ConcaveHull"sv)) {
+                   "ST_ConcaveHull"sv,
+                   "ST_InteriorRingN"sv,
+                   "ST_Simplify"sv,
+                   "ST_SimplifyPreserveTopology"sv,
+                   "ST_Rotate"sv,
+                   "ST_SnapToGrid"sv,
+                   "ST_Expand"sv,
+                   "ST_LineInterpolatePoint"sv,
+                   "ST_GeometryN"sv)) {
     CHECK_EQ(rex_function->size(), size_t(2));
     SQLTypeInfo ti;
     return translateBinaryGeoConstructor(rex_function, ti, false);
   }
-  if (func_resolve(rex_function->getName(), "ST_IsEmpty"sv, "ST_IsValid"sv)) {
+  if (rex_function->getName() == "ST_CollectionExtract"sv) {
+    CHECK(size_t(1) == rex_function->size() || size_t(2) == rex_function->size());
+    SQLTypeInfo ti;
+    if (rex_function->size() == size_t(1)) {
+      return translateUnaryGeoConstructor(rex_function, ti, false);
+    }
+    return translateBinaryGeoConstructor(rex_function, ti, false);
+  }
+  if (func_resolve(rex_function->getName(), "ST_Translate"sv, "ST_Scale"sv)) {
+    CHECK_EQ(rex_function->size(), size_t(3));
+    SQLTypeInfo ti;
+    return translateBinaryGeoConstructor(rex_function, ti, false);
+  }
+  if (func_resolve(rex_function->getName(), "ST_Affine"sv)) {
+    CHECK_EQ(rex_function->size(), size_t(7));
+    SQLTypeInfo ti;
+    return translateBinaryGeoConstructor(rex_function, ti, false);
+  }
+  if (func_resolve(rex_function->getName(),
+                   "ST_IsEmpty"sv,
+                   "ST_IsValid"sv,
+                   "ST_IsSimple"sv,
+                   "ST_IsRing"sv)) {
     CHECK_EQ(rex_function->size(), size_t(1));
     SQLTypeInfo ti;
     return translateUnaryGeoPredicate(rex_function, ti, false);

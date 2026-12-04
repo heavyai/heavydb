@@ -35,4 +35,5 @@ extern "C" RUNTIME_EXPORT NEVER_INLINE bool fromWkb(const uint8_t* wkb_ptr,
                                                     int64_t* result_meta2_size,
                                                     int32_t result_srid_in,
                                                     int32_t result_srid_out,
-                                                    int32_t* best_planar_srid_ptr);
+                                                    int32_t* best_planar_srid_ptr,
+                                                    int32_t declared_type);
