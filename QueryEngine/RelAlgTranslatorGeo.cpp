@@ -1838,6 +1838,27 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateBinaryGeoFunction(
   auto function_name = rex_function->getName();
   auto return_type = rex_function->getType();
 
+  // EMPTY-literal fold (see is_empty_geo_literal): with an EMPTY operand,
+  // OGC/PostGIS fix the result regardless of the other argument — all
+  // positive predicates (contains/intersects/within/equals/dwithin/
+  // dfullwithin/approx_overlaps/touches-adjacent ops) are FALSE, disjoint
+  // is TRUE, and distances are NULL. Folding to a constant also covers the
+  // ST_Within→Contains, ST_Disjoint→!Intersects, and ST_Equals→Distance
+  // rewrites below, which preserve those outcomes.
+  if (rex_function->size() >= 2 &&
+      (is_empty_geo_literal(rex_function->getOperand(0)) ||
+       is_empty_geo_literal(rex_function->getOperand(1)))) {
+    if (func_resolve(
+            function_name, "ST_Distance"sv, "ST_MaxDistance"sv, "ST_Azimuth"sv)) {
+      return makeExpr<Analyzer::Constant>(kDOUBLE, /*is_null=*/true);
+    }
+    Datum d;
+    d.boolval = (function_name == "ST_Disjoint"sv);
+    return makeExpr<Analyzer::Constant>(SQLTypeInfo(kBOOLEAN, /*not_null=*/false),
+                                        /*is_null=*/false,
+                                        d);
+  }
+
   if (function_name == "ST_IntersectsBox"sv) {
     // Bounding box intersection is the only implementation supported for now, only
     // translate bounds
@@ -1896,6 +1917,100 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateBinaryGeoFunction(
         args,
         legacy_transform_srid > 0 ? std::make_optional<int>(legacy_transform_srid)
                                   : std::nullopt);
+  }
+
+  if (function_name == "ST_Azimuth"sv) {
+    // PostGIS contract: both inputs must be POINTs ("Argument must be POINT
+    // geometries"), NULL on coincident inputs, azimuth normalized to
+    // [0, 2*pi) clockwise from the +Y axis. Rewritten over the proven
+    // ST_X/ST_Y operand path:
+    //   az  = Atan2(x_b - x_a, y_b - y_a)
+    //   res = CASE WHEN x_a = x_b AND y_a = y_b THEN NULL
+    //         ELSE az - Floor(az / (2*pi)) * (2*pi) END
+    // NULL operand rows propagate as NULL through ST_X/ST_Y, matching
+    // PostGIS. GEOGRAPHY inputs are rejected: the spheroid azimuth is a
+    // different algorithm, not this planar formula.
+    CHECK_EQ(size_t(2), rex_function->size());
+    std::vector<std::shared_ptr<Analyzer::Expr>> pt_args;
+    std::vector<SQLTypeInfo> pt_tis;
+    for (size_t i = 0; i < 2; i++) {
+      SQLTypeInfo arg_ti;
+      auto exprs = translateGeoFunctionArg(rex_function->getOperand(i),
+                                           arg_ti,
+                                           /*with_bounds=*/false,
+                                           /*expand_geo_col=*/true,
+                                           /*is_projection=*/true,
+                                           /*use_geo_expressions=*/true);
+      if (exprs.size() != size_t(1) || !exprs.front() ||
+          exprs.front()->get_type_info().get_type() != kPOINT) {
+        if (exprs.size() == size_t(1) && exprs.front() &&
+            exprs.front()->get_type_info().get_type() == kNULLT) {
+          // PostGIS: ST_Azimuth(NULL, p) is NULL, not a type error.
+          return makeExpr<Analyzer::Constant>(kDOUBLE, /*is_null=*/true);
+        }
+        throw QueryNotSupported(rex_function->getName() +
+                                " is only valid for point inputs");
+      }
+      pt_args.push_back(exprs.front());
+      pt_tis.push_back(arg_ti);
+    }
+    if ((pt_tis[0].get_subtype() == kGEOGRAPHY) !=
+        (pt_tis[1].get_subtype() == kGEOGRAPHY)) {
+      throw QueryNotSupported(rex_function->getName() +
+                              " accepts either two GEOGRAPHY or two GEOMETRY arguments");
+    }
+    if (pt_tis[0].get_subtype() == kGEOGRAPHY) {
+      throw QueryNotSupported("ST_Azimuth over GEOGRAPHY is not yet supported");
+    }
+    if ((pt_tis[0].get_output_srid() > 0 || pt_tis[1].get_output_srid() > 0) &&
+        pt_tis[0].get_output_srid() != pt_tis[1].get_output_srid()) {
+      throw QueryNotSupported(rex_function->getName() + " cannot accept different SRIDs");
+    }
+    const SQLTypeInfo dbl_ti(kDOUBLE, /*not_null=*/false);
+    auto point_coord = [&](const size_t index, const std::string& coord_name) {
+      return makeExpr<Analyzer::GeoOperator>(
+          dbl_ti,
+          coord_name,
+          std::vector<std::shared_ptr<Analyzer::Expr>>{pt_args[index]});
+    };
+    const auto x_a = point_coord(0, "ST_X");
+    const auto y_a = point_coord(0, "ST_Y");
+    const auto x_b = point_coord(1, "ST_X");
+    const auto y_b = point_coord(1, "ST_Y");
+    const auto azimuth = makeExpr<Analyzer::FunctionOper>(
+        dbl_ti,
+        "Atan2",
+        std::vector<std::shared_ptr<Analyzer::Expr>>{
+            makeExpr<Analyzer::BinOper>(kDOUBLE, kMINUS, kONE, x_b, x_a),
+            makeExpr<Analyzer::BinOper>(kDOUBLE, kMINUS, kONE, y_b, y_a)});
+    Datum two_pi_d;
+    two_pi_d.doubleval = 6.2831853071795864769;
+    const auto two_pi =
+        makeExpr<Analyzer::Constant>(dbl_ti, /*is_null=*/false, two_pi_d);
+    const auto full_turns = makeExpr<Analyzer::FunctionOper>(
+        dbl_ti,
+        "Floor",
+        std::vector<std::shared_ptr<Analyzer::Expr>>{makeExpr<Analyzer::BinOper>(
+            kDOUBLE, kDIVIDE, kONE, azimuth, two_pi)});
+    const auto normalized = makeExpr<Analyzer::BinOper>(
+        kDOUBLE,
+        kMINUS,
+        kONE,
+        azimuth,
+        makeExpr<Analyzer::BinOper>(kDOUBLE, kMULTIPLY, kONE, full_turns, two_pi));
+    const auto coincident = makeExpr<Analyzer::BinOper>(
+        kBOOLEAN,
+        kAND,
+        kONE,
+        makeExpr<Analyzer::BinOper>(kBOOLEAN, kEQ, kONE, x_a, x_b),
+        makeExpr<Analyzer::BinOper>(kBOOLEAN, kEQ, kONE, y_a, y_b));
+    std::list<std::pair<std::shared_ptr<Analyzer::Expr>,
+                        std::shared_ptr<Analyzer::Expr>>>
+        when_list;
+    when_list.emplace_back(coincident,
+                           makeExpr<Analyzer::Constant>(kDOUBLE, /*is_null=*/true));
+    return makeExpr<Analyzer::CaseExpr>(
+        dbl_ti, /*has_agg=*/false, when_list, normalized);
   }
 
   bool swap_args = false;
