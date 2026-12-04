@@ -3102,7 +3102,7 @@ void apply_create_table_options(
     td.storageMetadata =
         File_Namespace::parse_table_metadata_policy(*validate_and_get_str(metadata));
   }
-  if (metadata) {
+  if (metadata || td.storageCompression == "gdeflate") {
     td.validateStorageMetadataPolicy(td.storageMetadata);
   }
 }
