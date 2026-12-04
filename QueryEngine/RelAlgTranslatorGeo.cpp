@@ -258,6 +258,90 @@ SQLTypes get_ti_from_geo(const Geospatial::GeoBase* geo) {
   }
 }
 
+// Returns true if `rex` is an EMPTY geometry literal operand, e.g.
+// ST_GeomFromText('POINT EMPTY') or ST_SetSRID(ST_GeomFromText('POINT EMPTY'),0).
+// EMPTY literals have no physical-column representation — getGeoColumns throws
+// on them — but PostGIS/OGC fix their predicate semantics independent of the
+// other operand (intersects/contains/within/equals FALSE, disjoint TRUE,
+// distances NULL), so callers fold them to constants at plan time instead of
+// leaking an unrepresentable value into codegen.
+bool is_empty_geo_literal(const RexScalar* rex) {
+  bool from_text = false;
+  const RexLiteral* lit = dynamic_cast<const RexLiteral*>(rex);
+  if (!lit) {
+    const auto fn = dynamic_cast<const RexFunctionOperator*>(rex);
+    if (!fn) {
+      return false;
+    }
+    if (func_resolve(fn->getName(), "ST_SetSRID"sv, "ST_Transform"sv) &&
+        fn->size() >= size_t(1)) {
+      return is_empty_geo_literal(fn->getOperand(0));
+    }
+    from_text = is_wkt_geo_ctor(fn->getName());
+    const bool from_wkb =
+        func_resolve(fn->getName(), "ST_GeomFromWKB"sv, "ST_GeomFromEWKB"sv);
+    if ((!from_text && !from_wkb) || fn->size() < size_t(1)) {
+      return false;
+    }
+    lit = dynamic_cast<const RexLiteral*>(fn->getOperand(0));
+  }
+  if (!lit || lit->getType() != kTEXT) {
+    return false;
+  }
+  const std::string wkt = lit->getVal<std::string>();
+  if (from_text || dynamic_cast<const RexLiteral*>(rex)) {
+    // Fast reject for the common case: EMPTY carries a case-insensitive
+    // "EMPTY" body marker. (WKB hex can't contain it, so FromWKB skips this.)
+    size_t end = wkt.size();
+    while (end > 0 && (wkt[end - 1] == ' ' || wkt[end - 1] == '\t')) {
+      --end;
+    }
+    if (end < size_t(5)) {
+      return false;
+    }
+    for (size_t k = 0; k < 5; ++k) {
+      if ((wkt[end - 5 + k] | 0x20) != "empty"[k]) {
+        return false;
+      }
+    }
+  }
+  try {
+    return Geospatial::GeoTypesFactory::createGeoType(
+               wkt, /*validate_with_geos_if_available=*/false)
+        ->isEmpty();
+  } catch (const std::exception&) {
+    // Unparseable literal — not empty; the normal path reports the error.
+    return false;
+  }
+}
+
+// Unwrap a geo literal operand to its WKT text. Handles the shapes a literal
+// takes at predicate sites: bare TEXT literal, ST_GeomFromText/ST_GeogFromText
+// wrapper, or either under ST_SetSRID. ST_Transform is deliberately excluded —
+// its stored WKT no longer matches the translated coordinates — as are the
+// WKB/GeoJSON wrappers (not WKT). Anything else (columns, computed exprs)
+// yields nullopt.
+std::optional<std::string> extract_geo_literal_wkt(const RexScalar* rex) {
+  const RexLiteral* lit = dynamic_cast<const RexLiteral*>(rex);
+  if (!lit) {
+    const auto fn = dynamic_cast<const RexFunctionOperator*>(rex);
+    if (!fn || fn->size() < size_t(1)) {
+      return std::nullopt;
+    }
+    if (fn->getName() == "ST_SetSRID"sv) {
+      return extract_geo_literal_wkt(fn->getOperand(0));
+    }
+    if (!is_wkt_geo_ctor(fn->getName())) {
+      return std::nullopt;
+    }
+    lit = dynamic_cast<const RexLiteral*>(fn->getOperand(0));
+  }
+  if (!lit || lit->getType() != kTEXT) {
+    return std::nullopt;
+  }
+  return lit->getVal<std::string>();
+}
+
 }  // namespace
 
 std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoFunctionArg(
@@ -419,8 +503,10 @@ std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoFunct
                                 ": unexpected input SRID, unable to transform");
       }
       return arg0;
-    } else if (func_resolve(
-                   rex_function->getName(), "ST_GeomFromText"sv, "ST_GeogFromText"sv)) {
+    } else if (is_wkt_geo_ctor(rex_function->getName()) ||
+               func_resolve(rex_function->getName(),
+                            "ST_GeomFromWKB"sv,
+                            "ST_GeomFromGeoJSON"sv)) {
       CHECK(rex_function->size() == size_t(1) || rex_function->size() == size_t(2));
       if (use_geo_expressions) {
         int32_t srid = 0;
@@ -451,10 +537,18 @@ std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoFunct
                                     std::to_string(srid));
           }
         }
+        // Geography is geodetic by definition (PostGIS semantics): an omitted
+        // SRID means 4326, not planar. Without this, the geodesic dispatch
+        // (which keys on output_srid == 4326) silently falls through to
+        // planar-degree math for default-SRID literals while the identical
+        // query with an explicit 4326 goes geodesic — a silent unit flip.
+        if (srid == 0 && is_wkt_geog_ctor(rex_function->getName())) {
+          srid = 4326;
+        }
         arg_ti.set_input_srid(srid);  // Input SRID
         // leave the output srid unset in case a transform was above us
 
-        if (rex_function->getName() == "ST_GeogFromText"sv) {
+        if (is_wkt_geog_ctor(rex_function->getName())) {
           arg_ti.set_subtype(kGEOGRAPHY);
         } else {
           arg_ti.set_subtype(kGEOMETRY);
@@ -498,6 +592,11 @@ std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoFunct
                                   std::to_string(srid));
         }
       }
+      // Geography is geodetic by definition (PostGIS semantics): omitted SRID
+      // means 4326, not planar — same silent-unit-flip fix as the expressions path.
+      if (srid == 0 && is_wkt_geog_ctor(rex_function->getName())) {
+        srid = 4326;
+      }
       arg_ti.set_input_srid(srid);   // Input SRID
       arg_ti.set_output_srid(srid);  // Output SRID is the same - no transform
 
@@ -508,8 +607,8 @@ std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoFunct
                                 " expects a string literal as first argument");
       }
       auto arg0 = translateGeoLiteral(rex_literal, arg_ti, with_bounds);
-      arg_ti.set_subtype((rex_function->getName() == "ST_GeogFromText"sv) ? kGEOGRAPHY
-                                                                          : kGEOMETRY);
+      arg_ti.set_subtype(is_wkt_geog_ctor(rex_function->getName()) ? kGEOGRAPHY
+                                                                   : kGEOMETRY);
       return arg0;
     } else if (rex_function->getName() == "ST_PointN"sv) {
       // uses geo expressions
@@ -880,11 +979,10 @@ std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoFunct
             }
             return std::make_pair(xy[0], xy[1]);
           }
-          if (func_resolve(fn->getName(),
-                           "ST_GeomFromText"sv,
-                           "ST_GeogFromText"sv,
-                           "ST_GeomFromWKB"sv,
-                           "ST_GeomFromGeoJSON"sv) &&
+          if ((is_wkt_geo_ctor(fn->getName()) ||
+               func_resolve(fn->getName(),
+                            "ST_GeomFromWKB"sv,
+                            "ST_GeomFromGeoJSON"sv)) &&
               fn->size() >= size_t(1)) {
             const auto lit = dynamic_cast<const RexLiteral*>(fn->getOperand(0));
             if (!lit || lit->getType() != kTEXT) {
@@ -1072,8 +1170,7 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateGeoProjection(
   // Constant arrays, not GeoExprs — they must take the GeoUOper literal path
   // below rather than the geo-expressions path.
   const bool use_geo_projections =
-      !(rex_function->getName() == "ST_GeomFromText" ||
-        rex_function->getName() == "ST_GeogFromText" ||
+      !(is_wkt_geo_ctor(rex_function->getName()) ||
         rex_function->getName() == "ST_GeomFromWKB" ||
         rex_function->getName() == "ST_GeomFromGeoJSON" ||
         rex_function->getName() == "ST_MakeEnvelope" ||

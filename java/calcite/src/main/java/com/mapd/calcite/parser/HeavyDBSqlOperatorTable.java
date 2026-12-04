@@ -238,6 +238,20 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
     addOperator(new ST_MaxDistance());
     addOperator(new ST_GeogFromText());
     addOperator(new ST_GeomFromText());
+    addOperator(new WKTGeoConstructorFunction("ST_GeometryFromText"));
+    addOperator(new WKTGeoConstructorFunction("ST_GeographyFromText"));
+    addOperator(new WKTGeoConstructorFunction("ST_PointFromText"));
+    addOperator(new WKTGeoConstructorFunction("ST_LineFromText"));
+    addOperator(new WKTGeoConstructorFunction("ST_LineStringFromText"));
+    addOperator(new WKTGeoConstructorFunction("ST_PolygonFromText"));
+    addOperator(new WKTGeoConstructorFunction("ST_MPointFromText"));
+    addOperator(new WKTGeoConstructorFunction("ST_MLineFromText"));
+    addOperator(new WKTGeoConstructorFunction("ST_MultiLineStringFromText"));
+    addOperator(new WKTGeoConstructorFunction("ST_MPolyFromText"));
+    addOperator(new WKTGeoConstructorFunction("ST_MultiPolygonFromText"));
+    addOperator(new WKTGeoConstructorFunction("ST_GeomCollFromText"));
+    addOperator(new WKTGeoConstructorFunction("ST_GeometryCollectionFromText"));
+    addOperator(new WKTGeoConstructorFunction("ST_WKTToSQL"));
     addOperator(new ST_GeomFromWKB());
     addOperator(new ST_GeomFromGeoJSON());
     addOperator(new ST_Transform());
@@ -2733,6 +2747,29 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
   static class ST_GeomFromText extends SqlFunction {
     ST_GeomFromText() {
       super("ST_GeomFromText",
+              SqlKind.OTHER_FUNCTION,
+              null,
+              null,
+              OperandTypes.or(OperandTypes.family(SqlTypeFamily.ANY),
+                      OperandTypes.family(SqlTypeFamily.ANY, SqlTypeFamily.INTEGER)),
+              SqlFunctionCategory.SYSTEM);
+    }
+
+    @Override
+    public RelDataType inferReturnType(SqlOperatorBinding opBinding) {
+      assert opBinding.getOperandCount() >= 1 && opBinding.getOperandCount() <= 2;
+      return geometryReturnType(opBinding);
+    }
+  }
+
+  // PostGIS WKT-constructor aliases: ST_GeometryFromText, the MySQL-style
+  // per-type ctors (ST_PointFromText et al.), and ST_WKTToSQL all share the
+  // ST_GeomFromText signature (wkt [, srid]) and geometry return type. The
+  // geog spelling (ST_GeographyFromText) takes the same registration; its
+  // GEOGRAPHY subtype is set downstream by name in the translator.
+  static class WKTGeoConstructorFunction extends SqlFunction {
+    WKTGeoConstructorFunction(String name) {
+      super(name,
               SqlKind.OTHER_FUNCTION,
               null,
               null,
