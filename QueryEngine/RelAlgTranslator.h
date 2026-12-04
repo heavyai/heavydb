@@ -265,4 +265,33 @@ inline auto func_resolve = [](auto funcname, auto&&... strlist) {
 
 using namespace std::literals;
 
+// Literal-producing WKT constructors: ST_GeomFromText plus the PostGIS alias
+// spellings (ST_GeometryFromText, the MySQL-style per-type ctors, ST_WKTToSQL).
+// All take (wkt [, srid]) and must dispatch identically to ST_GeomFromText.
+inline bool is_wkt_geom_ctor(const std::string_view name) {
+  return func_resolve(name,
+                      "ST_GeomFromText"sv,
+                      "ST_GeometryFromText"sv,
+                      "ST_PointFromText"sv,
+                      "ST_LineFromText"sv,
+                      "ST_LineStringFromText"sv,
+                      "ST_PolygonFromText"sv,
+                      "ST_MPointFromText"sv,
+                      "ST_MLineFromText"sv,
+                      "ST_MultiLineStringFromText"sv,
+                      "ST_MPolyFromText"sv,
+                      "ST_MultiPolygonFromText"sv,
+                      "ST_GeomCollFromText"sv,
+                      "ST_GeometryCollectionFromText"sv,
+                      "ST_WKTToSQL"sv);
+}
+
+inline bool is_wkt_geog_ctor(const std::string_view name) {
+  return func_resolve(name, "ST_GeogFromText"sv, "ST_GeographyFromText"sv);
+}
+
+inline bool is_wkt_geo_ctor(const std::string_view name) {
+  return is_wkt_geom_ctor(name) || is_wkt_geog_ctor(name);
+}
+
 #endif  // QUERYENGINE_RELALGTRANSLATOR_H

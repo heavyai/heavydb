@@ -2207,9 +2207,8 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateFunction(
     // Var args; currently no check.  Possible fix-me -- can array have 0 elements?
     return translateArrayFunction(rex_function);
   }
-  if (func_resolve(rex_function->getName(),
-                   "ST_GeomFromText"sv,
-                   "ST_GeogFromText"sv,
+  if (is_wkt_geo_ctor(rex_function->getName()) ||
+      func_resolve(rex_function->getName(),
                    "ST_GeomFromWKB"sv,
                    "ST_GeomFromGeoJSON"sv,
                    "ST_MakeEnvelope"sv,
