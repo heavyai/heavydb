@@ -104,6 +104,7 @@ set(query_engine_source_files
   RelAlgExecutor.cpp
   RelAlgTranslator.cpp
   RelAlgTranslatorGeo.cpp
+  S2Covering.cpp
   RelAlgOptimizer.cpp
   ResultSet.cpp
   ResultSetBuilder.cpp
