@@ -2843,9 +2843,6 @@ class RelModify : public RelAlgNode {
         if (column_desc->columnType.is_varlen()) {
           varlen_update_required = true;
         }
-        if (column_desc->columnType.is_geometry()) {
-          throw std::runtime_error("UPDATE of a geo column is unsupported.");
-        }
       }
     };
 

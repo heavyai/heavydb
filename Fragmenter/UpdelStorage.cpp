@@ -334,10 +334,10 @@ void InsertOrderFragmenter::updateColumns(
         // need to skip chunks, depending on geo type
         switch (targetDescriptor->columnType.get_type()) {
           case kMULTIPOLYGON:
-            indexOfChunk += 5;
+            indexOfChunk += 4;
             break;
           case kPOLYGON:
-            indexOfChunk += 4;
+            indexOfChunk += 3;
             break;
           case kMULTILINESTRING:
             indexOfChunk += 3;
@@ -450,6 +450,7 @@ void InsertOrderFragmenter::updateColumns(
   static boost_variant_accessor<ScalarTargetValue> SCALAR_TARGET_VALUE_ACCESSOR;
   static boost_variant_accessor<int64_t> OFFSET_VALUE__ACCESSOR;
 
+  CHECK(deletedChunk);
   updelRoll.addDirtyChunk(deletedChunk, fragment.fragmentId);
   bool* deletedChunkBuffer =
       reinterpret_cast<bool*>(deletedChunk->getBuffer()->getMemoryPtr());
