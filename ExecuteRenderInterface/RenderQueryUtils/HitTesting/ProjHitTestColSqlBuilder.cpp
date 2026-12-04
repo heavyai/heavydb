@@ -332,6 +332,7 @@ std::string ProjHitTestColSqlBuilder::visitFunctionOper(
                                    "ST_LineInterpolatePoint"sv,
                                    "ST_GeometryN"sv,
                                    "ST_CollectionExtract"sv,
+                                   "ST_Reverse"sv,
                                    "ST_Force2D"sv,
                                    "ST_Multi"sv)) {
       // Throw an error for a handful of known translated geo functions. These can be
