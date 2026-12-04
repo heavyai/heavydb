@@ -236,6 +236,7 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
     addOperator(new ST_DFullyWithin());
     addOperator(new ST_Distance());
     addOperator(new ST_MaxDistance());
+    addOperator(new ST_Azimuth());
     addOperator(new ST_GeogFromText());
     addOperator(new ST_GeomFromText());
     addOperator(new WKTGeoConstructorFunction("ST_GeometryFromText"));
@@ -2708,6 +2709,34 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
       st_distance_sig.add(SqlTypeFamily.ANY);
       st_distance_sig.add(SqlTypeFamily.ANY);
       return st_distance_sig;
+    }
+  }
+
+  static class ST_Azimuth extends SqlFunction {
+    ST_Azimuth() {
+      super("ST_Azimuth",
+              SqlKind.OTHER_FUNCTION,
+              null,
+              null,
+              OperandTypes.family(signature()),
+              SqlFunctionCategory.SYSTEM);
+    }
+
+    @Override
+    public RelDataType inferReturnType(SqlOperatorBinding opBinding) {
+      assert opBinding.getOperandCount() == 2;
+      final RelDataTypeFactory typeFactory = opBinding.getTypeFactory();
+      // Coincident points yield NULL even when both inputs are NOT NULL.
+      return typeFactory.createTypeWithNullability(
+              typeFactory.createSqlType(SqlTypeName.DOUBLE), true);
+    }
+
+    private static java.util.List<SqlTypeFamily> signature() {
+      java.util.List<SqlTypeFamily> st_azimuth_sig =
+              new java.util.ArrayList<SqlTypeFamily>();
+      st_azimuth_sig.add(SqlTypeFamily.ANY);
+      st_azimuth_sig.add(SqlTypeFamily.ANY);
+      return st_azimuth_sig;
     }
   }
 
