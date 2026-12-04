@@ -34,14 +34,22 @@ if pgrep -f "$INSTALL/bin" >/dev/null; then
   exit 1
 fi
 
-echo "===STAGE install==="
-NEW="${INSTALL}.new.$$"
-rm -rf "$NEW"; mkdir "$NEW"
-tar -xzf "$PKG" -C "$NEW" --strip-components=1 || { echo "tar failed" >&2; exit 1; }
-if [ -d "$INSTALL" ]; then
-  mv "$INSTALL" "${INSTALL}.old.$$"
+if [ -n "$PKG" ]; then
+  echo "===STAGE install==="
+  NEW="${INSTALL}.new.$$"
+  rm -rf "$NEW"; mkdir "$NEW"
+  tar -xzf "$PKG" -C "$NEW" --strip-components=1 || { echo "tar failed" >&2; exit 1; }
+  if [ -d "$INSTALL" ]; then
+    mv "$INSTALL" "${INSTALL}.old.$$"
+  fi
+  mv "$NEW" "$INSTALL"
+else
+  echo "===STAGE install-skip==="
+  [ -x "$INSTALL/bin/heavydb" ] || { echo "no install at $INSTALL and no pkg given" >&2; exit 1; }
 fi
-mv "$NEW" "$INSTALL"
+# A crashed server leaves heavydb_pid.lck behind; the liveness check above
+# already proved nothing from this install is running.
+rm -f "$DATA/heavydb_pid.lck"
 
 if [ ! -d "$DATA" ]; then
   echo "===STAGE initheavy==="
