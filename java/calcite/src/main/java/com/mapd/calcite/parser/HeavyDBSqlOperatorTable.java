@@ -237,6 +237,7 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
     addOperator(new ST_Distance());
     addOperator(new ST_MaxDistance());
     addOperator(new ST_Azimuth());
+    addOperator(new ST_LineLocatePoint());
     addOperator(new ST_GeogFromText());
     addOperator(new ST_GeomFromText());
     addOperator(new WKTGeoConstructorFunction("ST_GeometryFromText"));
@@ -285,6 +286,7 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
     addOperator(new GeoUnaryConstructorFunction("ST_UnaryUnion"));
     addOperator(new GeoUnaryConstructorFunction("ST_LineMerge"));
     addOperator(new GeoUnaryConstructorFunction("ST_Polygonize"));
+    addOperator(new GeoUnaryConstructorFunction("ST_Reverse"));
     addOperator(new GeoUnaryConstructorFunction("ST_Force2D"));
     addOperator(new GeoUnaryConstructorFunction("ST_Multi"));
     addOperator(new GeoBinaryConstructorFunction("ST_LineInterpolatePoint",
@@ -2737,6 +2739,35 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
       st_azimuth_sig.add(SqlTypeFamily.ANY);
       st_azimuth_sig.add(SqlTypeFamily.ANY);
       return st_azimuth_sig;
+    }
+  }
+
+  static class ST_LineLocatePoint extends SqlFunction {
+    ST_LineLocatePoint() {
+      super("ST_LineLocatePoint",
+              SqlKind.OTHER_FUNCTION,
+              null,
+              null,
+              OperandTypes.family(signature()),
+              SqlFunctionCategory.SYSTEM);
+    }
+
+    @Override
+    public RelDataType inferReturnType(SqlOperatorBinding opBinding) {
+      assert opBinding.getOperandCount() == 2;
+      final RelDataTypeFactory typeFactory = opBinding.getTypeFactory();
+      return typeFactory.createTypeWithNullability(
+              typeFactory.createSqlType(SqlTypeName.DOUBLE),
+              opBinding.getOperandType(0).isNullable()
+                      || opBinding.getOperandType(1).isNullable());
+    }
+
+    private static java.util.List<SqlTypeFamily> signature() {
+      java.util.List<SqlTypeFamily> st_llp_sig =
+              new java.util.ArrayList<SqlTypeFamily>();
+      st_llp_sig.add(SqlTypeFamily.ANY);
+      st_llp_sig.add(SqlTypeFamily.ANY);
+      return st_llp_sig;
     }
   }
 
