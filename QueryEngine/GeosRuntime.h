@@ -104,6 +104,24 @@ extern "C" RUNTIME_EXPORT bool Geos_Wkb_Wkb_Scalar(int op,
                                                    int32_t arg2_srid_out,
                                                    double* result);
 
+// Scalar-args -> geo ctor: currently kMAKEENVELOPE (xmin,ymin,xmax,ymax ->
+// polygon envelope). Hand-builds the ring WKB — no GEOS needed.
+extern "C" RUNTIME_EXPORT bool Geos_4d(int32_t op,
+                                       double arg1,
+                                       double arg2,
+                                       double arg3,
+                                       double arg4,
+                                       int32_t arg_srid_in,
+                                       int32_t* result_type,
+                                       int8_t** result_coords,
+                                       int64_t* result_coords_size,
+                                       int32_t** result_meta1,
+                                       int64_t* result_meta1_size,
+                                       int32_t** result_meta2,
+                                       int64_t* result_meta2_size,
+                                       int32_t result_srid_out,
+                                       int32_t declared_type);
+
 extern "C" RUNTIME_EXPORT bool Geos_Wkb(int op,
                                         int arg_type,
                                         int8_t* arg_coords,
