@@ -45,6 +45,9 @@ inline size_t get_slots_for_geo_target(const TargetInfo& target_info,
 
 inline size_t get_slots_for_target(const TargetInfo& target_info,
                                    const bool separate_varlen_storage) {
+  if (const auto width = wide_decimal_slot_count(target_info.wide_decimal_layout)) {
+    return width;
+  }
   if (target_info.is_agg) {
     if (target_info.agg_kind == kAVG || is_real_str_or_array(target_info)) {
       return 2;
@@ -67,6 +70,19 @@ inline size_t advance_slot(const size_t j,
     return j + get_slots_for_geo_target(target_info, separate_varlen_storage);
   }
   return j + get_slots_for_target(target_info, separate_varlen_storage);
+}
+
+inline size_t get_rowwise_agg_payload_width(const TargetInfo& target_info,
+                                            const size_t padded_slot_width,
+                                            const size_t target_slot_idx = 0) {
+  CHECK_GT(padded_slot_width, size_t(0));
+  const bool is_avg_count_slot =
+      target_info.agg_kind == kAVG && target_slot_idx == size_t(1);
+  if (takes_float_argument(target_info) && !is_avg_count_slot) {
+    CHECK_GE(padded_slot_width, sizeof(float));
+    return sizeof(float);
+  }
+  return padded_slot_width;
 }
 
 inline size_t slot_offset_rowwise(const size_t entry_idx,

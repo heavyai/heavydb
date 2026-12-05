@@ -379,6 +379,12 @@ std::shared_ptr<Analyzer::Expr> OperExpr::normalize(
     std::shared_ptr<Analyzer::Expr> left_expr,
     std::shared_ptr<Analyzer::Expr> right_expr,
     const Executor* executor) {
+  if (optype == kWIDE_DECIMAL_PRODUCT) {
+    if (qual != kONE) {
+      throw std::invalid_argument("An exact decimal product requires scalar operands");
+    }
+    return Analyzer::BinOper::make_wide_decimal_product(left_expr, right_expr);
+  }
   if (left_expr->get_type_info().is_date_in_days() ||
       right_expr->get_type_info().is_date_in_days()) {
     // Do not propogate encoding
@@ -2189,6 +2195,8 @@ std::string OperExpr::to_string() const {
     str = "UNNEST(" + left_->to_string() + ")";
   } else if (optype_ == kIN) {
     str = "(" + left_->to_string() + " IN " + right_->to_string() + ")";
+  } else if (optype_ == kWIDE_DECIMAL_PRODUCT) {
+    str = "(" + left_->to_string() + " * " + right_->to_string() + ")";
   } else {
     str = "(" + left_->to_string() + op_str[optype_] + right_->to_string() + ")";
   }
@@ -3966,6 +3974,7 @@ std::shared_ptr<ResultSet> getResultSet(QueryStateProxy query_state_proxy,
                          g_from_table_reordering,
                          false,
                          std::numeric_limits<size_t>::max(),
+                         0,
                          ExecutorType::Native,
                          outer_fragment_indices};
 
@@ -4528,7 +4537,16 @@ void InsertIntoTableAsSelectStmt::populateData(QueryStateProxy query_state_proxy
           value_converters.clear();
           int colNum = 0;
           for (const auto targetDescriptor : target_column_descriptors) {
-            auto sourceDataMetaInfo = res.targets_meta[colNum++];
+            const auto col_idx = colNum++;
+            const auto& target_infos = result_rows->getTargetInfos();
+            if (static_cast<size_t>(col_idx) < target_infos.size() &&
+                target_infos[col_idx].wide_decimal_layout != WideDecimalLayout::None &&
+                target_infos[col_idx].sql_type.is_decimal()) {
+              value_converters.push_back(factory.createForFinalizedDecimal(
+                  targetDescriptor, target_infos[col_idx].sql_type, num_rows_this_itr));
+              continue;
+            }
+            auto sourceDataMetaInfo = res.targets_meta[col_idx];
             ConverterCreateParameter param{
                 num_rows_this_itr,
                 sourceDataMetaInfo,

@@ -277,29 +277,13 @@ void propagate_query_hints_to_left_deep_join(
                        std::unordered_map<unsigned, RegisteredQueryHint>>& query_hints,
     const std::shared_ptr<RelLeftDeepInnerJoin>& left_deep_join,
     const std::shared_ptr<RelAlgNode>& left_deep_join_candidate) {
-  RegisteredQueryHint combined_hint;
-  bool has_hint = false;
-
-  auto merge_hint = [&combined_hint, &has_hint](const RegisteredQueryHint& hint) {
-    combined_hint = has_hint ? (combined_hint || hint) : hint;
-    has_hint = true;
-  };
-
-  if (auto hint = extract_query_hint(query_hints, left_deep_join_candidate.get())) {
-    merge_hint(*hint);
-  }
-  for (const auto& original_join : left_deep_join->getOriginalJoins()) {
-    if (auto hint = extract_query_hint(query_hints, original_join.get())) {
-      merge_hint(*hint);
+  // The absorbed filter loses its identity. Projects, compounds and original
+  // binary joins keep theirs, including each join's hash-table settings.
+  if (dynamic_cast<const RelFilter*>(left_deep_join_candidate.get())) {
+    if (auto hint = extract_query_hint(query_hints, left_deep_join_candidate.get())) {
+      query_hints[left_deep_join.get()].emplace(left_deep_join->getId(), *hint);
     }
   }
-
-  if (!has_hint) {
-    return;
-  }
-  std::unordered_map<unsigned, RegisteredQueryHint> hint_map;
-  hint_map.emplace(left_deep_join->getId(), combined_hint);
-  query_hints.emplace(left_deep_join.get(), std::move(hint_map));
 }
 
 void transfer_left_deep_join_query_hint(
@@ -1124,6 +1108,31 @@ void flatten_left_deep_join_simple_project_inputs_impl(
     changed = false;
     for (auto& node : nodes) {
       auto outer_join = std::dynamic_pointer_cast<RelLeftDeepInnerJoin>(node);
+      if (outer_join && !query_hints.empty()) {
+        const auto owns_hints = [&](const RelAlgNode* owner) {
+          if (query_hints.count(owner)) {
+            return true;
+          }
+          if (auto join = dynamic_cast<const RelLeftDeepInnerJoin*>(owner)) {
+            for (const auto& original : join->getOriginalJoins()) {
+              if (query_hints.count(original.get())) {
+                return true;
+              }
+            }
+          }
+          return false;
+        };
+        bool crosses_hinted_block = false;
+        for (auto input : outer_join->getInputs()) {
+          if (dynamic_cast<const RelProject*>(input) ||
+              dynamic_cast<const RelCompound*>(input)) {
+            crosses_hinted_block |= owns_hints(input) || owns_hints(input->getInput(0));
+          }
+        }
+        if (crosses_hinted_block) {
+          continue;
+        }
+      }
       auto flattened_join = flatten_leftmost_simple_project_input(nodes, outer_join);
       bool references_rebound{false};
       bool remap_aggregate_parents{false};

@@ -19,9 +19,20 @@ SQLTypeInfo get_agg_type(const SQLAgg agg_kind, const Analyzer::Expr* arg_expr) 
     case kCOUNT_IF:
       return SQLTypeInfo(g_bigint_count ? kBIGINT : kINT, false);
     case kMIN:
-    case kMAX:
+    case kMAX: {
+      if (Analyzer::BinOper::is_wide_decimal_aggregate_arg(arg_expr)) {
+        auto ti = arg_expr->get_type_info();
+        ti.set_notnull(false);
+        return ti;
+      }
       return arg_expr->get_type_info();
-    case kSUM:
+    }
+    case kSUM: {
+      if (Analyzer::BinOper::is_wide_decimal_aggregate_arg(arg_expr)) {
+        return SQLTypeInfo(kDECIMAL, 38, arg_expr->get_type_info().get_scale(), false);
+      }
+      [[fallthrough]];
+    }
     case kSUM_IF:
       return arg_expr->get_type_info().is_integer() ? SQLTypeInfo(kBIGINT, false)
                                                     : arg_expr->get_type_info();

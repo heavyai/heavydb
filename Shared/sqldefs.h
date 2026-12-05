@@ -44,6 +44,7 @@ enum SQLOps {
   kIN,
   kBBOX_INTERSECT,
   kENCODE_TEXT,
+  kWIDE_DECIMAL_PRODUCT,  // Internal exact operator; never a one-slot arithmetic value.
   kINVALID_OP
 };
 
@@ -385,6 +386,8 @@ inline std::string toString(const SQLOps& op) {
       return "BOUNDING_BOX_INTERSECT";
     case kENCODE_TEXT:
       return "ENCODE_TEXT";
+    case kWIDE_DECIMAL_PRODUCT:
+      return "WIDE_DECIMAL_PRODUCT";
     case kINVALID_OP:
       return "INVALID_OP";
   }

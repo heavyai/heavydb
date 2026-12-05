@@ -1326,6 +1326,15 @@ size_t StringDictionary::storageEntryCountUnlocked() const {
   return str_count_;
 }
 
+std::pair<char*, size_t> StringDictionary::getStringBytesIfPresent(
+    const int32_t string_id) const noexcept {
+  std::shared_lock<std::shared_mutex> lock(rw_mutex_);
+  if (string_id < 0 || static_cast<size_t>(string_id) >= str_count_) {
+    return {nullptr, 0};
+  }
+  return getStringBytesChecked(string_id);
+}
+
 size_t StringDictionary::storageEntryCount() const {
   return storageEntryCountUnlocked();
 }

@@ -7,11 +7,15 @@
 
 #include <boost/noncopyable.hpp>
 #include <deque>
+#include <exception>
+#include <functional>
 #include <list>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <tuple>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "Analyzer/Analyzer.h"
@@ -19,6 +23,7 @@
 #include "DataMgr/AbstractBuffer.h"
 #include "DataMgr/Allocators/ArenaAllocator.h"
 #include "DataMgr/Allocators/CpuMgrArenaAllocator.h"
+#include "DataMgr/Allocators/CudaAllocator.h"
 #include "DataMgr/Allocators/FastAllocator.h"
 #include "DataMgr/DataMgr.h"
 #include "Logger/Logger.h"
@@ -39,6 +44,7 @@ class Catalog;
 }
 
 class ResultSet;
+class HashJoin;
 
 /**
  * Handles allocations and outputs for all stages in a query, either explicitly or via a
@@ -206,6 +212,34 @@ class RowSetMemoryOwner final : public SimpleAllocator, boost::noncopyable {
 
   void clearNonOwnedGroupByBuffers() { non_owned_group_by_buffers_.clear(); }
 
+  std::shared_ptr<HashJoin> getCachedJoinHashTable(const std::string& cache_key) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    const auto it = cached_join_hash_tables_.find(cache_key);
+    if (it == cached_join_hash_tables_.end()) {
+      return nullptr;
+    }
+    return it->second;
+  }
+
+  void putCachedJoinHashTable(const std::string& cache_key,
+                              std::shared_ptr<HashJoin> hash_table) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    cached_join_hash_tables_[cache_key] = std::move(hash_table);
+  }
+
+  std::shared_ptr<const std::vector<int64_t>> getCachedStringLikeIds(
+      const std::string& cache_key) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    const auto it = cached_string_like_ids_.find(cache_key);
+    return it == cached_string_like_ids_.end() ? nullptr : it->second;
+  }
+
+  void putCachedStringLikeIds(const std::string& cache_key,
+                              std::shared_ptr<const std::vector<int64_t>> matching_ids) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    cached_string_like_ids_.emplace(cache_key, std::move(matching_ids));
+  }
+
   void addVarlenBuffer(void* varlen_buffer) {
     std::lock_guard<std::mutex> lock(state_mutex_);
     varlen_buffers_.emplace(varlen_buffer);
@@ -298,7 +332,7 @@ class RowSetMemoryOwner final : public SimpleAllocator, boost::noncopyable {
     const auto map_key = generate_translation_map_key(
         source_proxy->getDictionary()->getDictKey(), string_op_infos);
     auto it = str_proxy_numeric_translation_maps_owned_.lower_bound(map_key);
-    if (it->first != map_key) {
+    if (it == str_proxy_numeric_translation_maps_owned_.end() || it->first != map_key) {
       it = str_proxy_numeric_translation_maps_owned_.emplace_hint(
           it, map_key, source_proxy->buildNumericTranslationMap(string_op_infos));
     }
@@ -337,6 +371,23 @@ class RowSetMemoryOwner final : public SimpleAllocator, boost::noncopyable {
                .first;
     }
     return it->second.get();
+  }
+
+  Data_Namespace::AbstractBuffer* getOrAddStringProxyTranslationDeviceBuffer(
+      const int8_t* host_data,
+      const int device_id,
+      const size_t num_bytes,
+      const std::function<std::shared_ptr<Data_Namespace::AbstractBuffer>()>& upload) {
+    // Host translation maps are immutable and retained for this owner's lifetime.
+    const auto key =
+        std::make_tuple(reinterpret_cast<uintptr_t>(host_data), device_id, num_bytes);
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    auto it = str_proxy_translation_device_buffers_owned_.find(key);
+    if (it != str_proxy_translation_device_buffers_owned_.end()) {
+      return it->second.get();
+    }
+    return str_proxy_translation_device_buffers_owned_.emplace(key, upload())
+        .first->second.get();
   }
 
   StringDictionaryProxy* getStringDictProxy(const shared::StringDictKey& dict_key) const {
@@ -552,6 +603,9 @@ class RowSetMemoryOwner final : public SimpleAllocator, boost::noncopyable {
       str_proxy_union_translation_maps_owned_;
   std::map<std::string, StringDictionaryProxy::TranslationMap<Datum>>
       str_proxy_numeric_translation_maps_owned_;
+  std::map<std::tuple<uintptr_t, int, size_t>,
+           std::shared_ptr<Data_Namespace::AbstractBuffer>>
+      str_proxy_translation_device_buffers_owned_;
   std::shared_ptr<StringDictionaryProxy> lit_str_dict_proxy_;
   StringDictionaryGenerations string_dictionary_generations_;
 
@@ -574,6 +628,9 @@ class RowSetMemoryOwner final : public SimpleAllocator, boost::noncopyable {
       count_distinct_buffer_fast_allocators_;
   std::unordered_map<size_t, std::unique_ptr<std::vector<int32_t>>>
       source_sd_to_temp_sd_trans_map_;
+  std::unordered_map<std::string, std::shared_ptr<HashJoin>> cached_join_hash_tables_;
+  std::unordered_map<std::string, std::shared_ptr<const std::vector<int64_t>>>
+      cached_string_like_ids_;
 
   size_t executor_id_;
   int32_t next_temp_dict_id_;

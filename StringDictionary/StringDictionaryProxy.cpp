@@ -864,6 +864,26 @@ size_t StringDictionaryProxy::storageEntryCount() const {
   return num_storage_entries;
 }
 
+std::pair<const char*, size_t> StringDictionaryProxy::getStringBytesIfVisible(
+    const int32_t id) const noexcept {
+  if (id >= 0) {
+    if (generation_ >= 0 && id >= generation_) {
+      return {nullptr, 0};
+    }
+    return string_dict_->getStringBytesIfPresent(id);
+  }
+  if (id == inline_int_null_value<int32_t>() || id == StringDictionary::INVALID_STR_ID) {
+    return {nullptr, 0};
+  }
+  const auto index = transientIdToIndex(id);
+  std::shared_lock<std::shared_mutex> lock(rw_mutex_);
+  if (index >= transient_string_vec_.size()) {
+    return {nullptr, 0};
+  }
+  const auto* value = transient_string_vec_[index];
+  return {value->data(), value->size()};
+}
+
 size_t StringDictionaryProxy::transientEntryCountUnlocked() const {
   // CHECK_LE(num_storage_entries,
   // static_cast<size_t>(std::numeric_limits<int32_t>::max()));

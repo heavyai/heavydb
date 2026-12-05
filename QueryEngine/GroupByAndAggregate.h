@@ -40,6 +40,13 @@ struct ColRangeInfo {
   int64_t bucket;
   bool has_nulls;
   bool isEmpty() const;
+  size_t countDistinctGroupSlots(size_t num_keys,
+                                 size_t baseline_entries,
+                                 size_t shard_count) const;
+  bool exceedsGroupByWatchdogLimit(size_t num_keys,
+                                   size_t baseline_entries,
+                                   size_t baseline_limit,
+                                   size_t perfect_range_limit) const;
 };
 
 struct KeylessInfo {
@@ -54,7 +61,8 @@ class GroupByAndAggregate {
                       const RelAlgExecutionUnit& ra_exe_unit,
                       const std::vector<InputTableInfo>& query_infos,
                       std::shared_ptr<RowSetMemoryOwner> row_set_mem_owner,
-                      const std::optional<int64_t>& group_cardinality_estimation);
+                      const std::optional<int64_t>& group_cardinality_estimation,
+                      const bool with_watchdog);
 
   // returns true iff checking the error code after every row
   // is required -- slow path group by queries for now
@@ -128,6 +136,7 @@ class GroupByAndAggregate {
       const int32_t row_size_quad);
 
   ColRangeInfo getColRangeInfo();
+  bool canClaimSharedGroupKey(const QueryMemoryDescriptor&) const;
 
   size_t getBaselineThreshold(const RelAlgExecutionUnit&, ExecutorDeviceType);
 
@@ -168,7 +177,8 @@ class GroupByAndAggregate {
                             const Analyzer::Expr* target_expr,
                             std::vector<llvm::Value*>& agg_args,
                             const QueryMemoryDescriptor&,
-                            const ExecutorDeviceType);
+                            const ExecutorDeviceType,
+                            const bool skip_input_null);
 
   void codegenApproxQuantile(const size_t target_idx,
                              const Analyzer::Expr* target_expr,
@@ -185,7 +195,8 @@ class GroupByAndAggregate {
   llvm::Value* getAdditionalLiteral(const int32_t off);
 
   std::vector<llvm::Value*> codegenAggArg(const Analyzer::Expr* target_expr,
-                                          const CompilationOptions& co);
+                                          const CompilationOptions& co,
+                                          const bool force_fetch_column = false);
 
   llvm::Value* emitCall(const std::string& fname, const std::vector<llvm::Value*>& args);
 
@@ -199,6 +210,7 @@ class GroupByAndAggregate {
   const ExecutorDeviceType device_type_;
 
   const std::optional<int64_t> group_cardinality_estimation_;
+  const bool with_watchdog_;
 
   friend class Executor;
   friend class QueryMemoryDescriptor;

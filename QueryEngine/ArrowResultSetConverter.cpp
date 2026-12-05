@@ -4,6 +4,7 @@
  */
 
 #include "../Shared/DateConverters.h"
+#include "ArrowDecimalTarget.h"
 #include "ArrowResultSet.h"
 #include "Execute.h"
 #include "arrow/ipc/dictionary.h"
@@ -749,7 +750,14 @@ std::shared_ptr<arrow::RecordBatch> ArrowResultSetConverter::getArrowBatch(
           continue;
         }
 
-        if (auto scalar_value = boost::get<ScalarTargetValue>(&row[j])) {
+        if (const auto* exact = boost::get<result_set::FinalizedDecimalTarget>(&row[j])) {
+          using Decimals = std::vector<result_set::FinalizedDecimalTarget>;
+          if (!value_seg[j]) {
+            value_seg[j] = std::make_shared<ValueArray>(Decimals{});
+            boost::get<Decimals>(*value_seg[j]).reserve(local_entry_count);
+          }
+          boost::get<Decimals>(*value_seg[j]).push_back(*exact);
+        } else if (auto scalar_value = boost::get<ScalarTargetValue>(&row[j])) {
           // TODO(miyu): support more types other than scalar.
           CHECK(scalar_value);
           const auto& column = builders[j];
@@ -784,6 +792,7 @@ std::shared_ptr<arrow::RecordBatch> ArrowResultSetConverter::getArrowBatch(
               create_or_append_validity<int64_t>(
                   *scalar_value, column.col_type, null_bitmap_seg[j], local_entry_count);
               break;
+            case kNUMERIC:
             case kDECIMAL:
               create_or_append_value<int64_t, int64_t>(
                   *scalar_value, value_seg[j], local_entry_count);
@@ -939,7 +948,13 @@ std::shared_ptr<arrow::RecordBatch> ArrowResultSetConverter::getArrowBatch(
   const bool multithreaded = entry_count > 10000 && !results_->isTruncated();
   // Don't believe we ever output directly from a table function, but this
   // might be possible with a future query plan optimization
-  bool use_columnar_converter = results_->isDirectColumnarConversionPossible() &&
+  // The direct column converter expects one physical slot per logical target.
+  bool has_wide = false;
+  for (size_t col = 0; !has_wide && col < results_->getTargetInfos().size(); ++col) {
+    has_wide = results_->hasWideDecimalColumn(col);
+  }
+  bool use_columnar_converter = !has_wide &&
+                                results_->isDirectColumnarConversionPossible() &&
                                 (results_->getQueryMemDesc().getQueryDescriptionType() ==
                                      QueryDescriptionType::Projection ||
                                  results_->getQueryMemDesc().getQueryDescriptionType() ==
@@ -1396,13 +1411,21 @@ void appendToColumnBuilder<arrow::Decimal128Builder, int64_t>(
     ArrowResultSetConverter::ColumnBuilder& column_builder,
     const ValueArray& values,
     const std::shared_ptr<std::vector<bool>>& is_valid) {
-  std::vector<int64_t> vals = boost::get<std::vector<int64_t>>(values);
   auto typed_builder =
       dynamic_cast<arrow::Decimal128Builder*>(column_builder.builder.get());
   CHECK(typed_builder);
-  CHECK_EQ(is_valid->size(), vals.size());
+  if (const auto* exact =
+          boost::get<std::vector<result_set::FinalizedDecimalTarget>>(&values)) {
+    for (const auto& value : *exact) {
+      ARROW_THROW_NOT_OK(result_set::appendFinalizedDecimal(
+          *typed_builder, value, column_builder.field->nullable()));
+    }
+    return;
+  }
+  const auto& vals = boost::get<std::vector<int64_t>>(values);
   if (column_builder.field->nullable()) {
     CHECK(is_valid.get());
+    CHECK_EQ(is_valid->size(), vals.size());
     for (size_t i = 0; i < vals.size(); i++) {
       const auto v = vals[i];
       const auto valid = (*is_valid)[i];
@@ -1616,6 +1639,7 @@ void ArrowResultSetConverter::append(
       appendToColumnBuilder<arrow::Int64Builder, int64_t>(
           column_builder, values, is_valid);
       break;
+    case kNUMERIC:
     case kDECIMAL:
       appendToColumnBuilder<arrow::Decimal128Builder, int64_t>(
           column_builder, values, is_valid);

@@ -64,10 +64,16 @@
 
 struct ReductionCode;
 
+// Fragment: use the producing storage's fragment buffers (#924 convention).
+// StorageLocal: the target aliases projection key 0, which holds the raw scan
+// position. Global: a dedicated lazy slot holds the position plus fragment origin.
+enum class LazyRowId { Fragment, StorageLocal, Global };
+
 struct ColumnLazyFetchInfo {
   const bool is_lazily_fetched;
   const int local_col_id;
   const SQLTypeInfo type;
+  const LazyRowId row_id{LazyRowId::Global};
 };
 
 struct OneIntegerColumnRow {
@@ -78,7 +84,9 @@ struct OneIntegerColumnRow {
 struct VarlenOutputInfo {
   int64_t gpu_start_address;
   int8_t* cpu_buffer_ptr;
+  size_t buffer_size_bytes;
 
+  bool containsGpuAddress(const int64_t gpu_address, const size_t length) const;
   int8_t* computeCpuOffset(const int64_t gpu_offset_address) const;
 };
 
@@ -87,7 +95,8 @@ class ResultSetStorage {
   ResultSetStorage(const std::vector<TargetInfo>& targets,
                    const QueryMemoryDescriptor& query_mem_desc,
                    int8_t* buff,
-                   const bool buff_is_provided);
+                   const bool buff_is_provided,
+                   const std::vector<int64_t>* target_init_vals = nullptr);
 
  public:
   void reduce(const ResultSetStorage& that,
@@ -99,6 +108,8 @@ class ResultSetStorage {
       const std::vector<std::string>& serialized_varlen_buffer) const;
 
   int8_t* getUnderlyingBuffer() const;
+
+  const QueryMemoryDescriptor& getQueryMemDesc() const { return query_mem_desc_; }
 
   size_t getEntryCount() const { return query_mem_desc_.getEntryCount(); }
 
@@ -116,6 +127,9 @@ class ResultSetStorage {
 
   void updateEntryCount(const size_t new_entry_count) {
     query_mem_desc_.setEntryCount(new_entry_count);
+    if (query_mem_desc_.didOutputColumnar() && query_mem_desc_.hasKeylessHash()) {
+      initializeKeylessMarker();
+    }
   }
 
   void reduceOneApproxQuantileSlot(int8_t* this_ptr1,
@@ -226,6 +240,14 @@ class ResultSetStorage {
   int8_t* buff_;
   const bool buff_is_provided_;
   std::vector<int64_t> target_init_vals_;
+  struct KeylessMarker {
+    size_t offset{};
+    size_t stride{};
+    size_t width{};
+    int64_t init_val{};
+  } keyless_marker_;
+  void initializeKeylessMarker();
+  bool isEmptyKeylessEntry(size_t entry_idx, const int8_t* buff) const;
   // Provisional field used until count distinct buffers are flattened into the main
   // group by buffer as a single contiguous buffer.
   std::unordered_map<int64_t, int64_t> count_distinct_sets_mapping_;
@@ -255,7 +277,7 @@ size_t get_byteoff_of_slot(const size_t slot_idx,
                            const QueryMemoryDescriptor& query_mem_desc);
 
 GroupValueInfo get_group_value_reduction(int64_t* groups_buffer,
-                                         const uint32_t groups_buffer_entry_count,
+                                         const size_t groups_buffer_entry_count,
                                          const int64_t* key,
                                          const uint32_t key_count,
                                          const size_t key_width,
@@ -263,10 +285,11 @@ GroupValueInfo get_group_value_reduction(int64_t* groups_buffer,
                                          const int64_t* that_buff_i64,
                                          const size_t that_entry_idx,
                                          const size_t that_entry_count,
-                                         const uint32_t row_size_quad);
+                                         const size_t row_size_quad);
 
 std::vector<int64_t> initialize_target_values_for_storage(
-    const std::vector<TargetInfo>& targets);
+    const std::vector<TargetInfo>& targets,
+    const QueryMemoryDescriptor& descriptor);
 
 }  // namespace result_set
 

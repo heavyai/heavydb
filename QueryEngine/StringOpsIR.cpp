@@ -15,6 +15,10 @@
 
 #include <boost/locale/conversion.hpp>
 
+#include <sstream>
+
+bool g_enable_query_like_cache{false};
+
 extern "C" RUNTIME_EXPORT StringView string_decode(int8_t* chunk_iter_, int64_t pos) {
   auto chunk_iter = reinterpret_cast<ChunkIter*>(chunk_iter_);
   VarlenDatum vd;
@@ -27,13 +31,9 @@ extern "C" RUNTIME_EXPORT StringView string_decode(int8_t* chunk_iter_, int64_t 
 
 extern "C" RUNTIME_EXPORT StringView string_decompress(const int32_t string_id,
                                                        const int64_t string_dict_handle) {
-  if (string_id == NULL_INT) {
-    return {nullptr, 0};
-  }
   auto string_dict_proxy =
       reinterpret_cast<const StringDictionaryProxy*>(string_dict_handle);
-  auto string_bytes = string_dict_proxy->getStringBytes(string_id);
-  CHECK(string_bytes.first);
+  const auto string_bytes = string_dict_proxy->getStringBytesIfVisible(string_id);
   return {string_bytes.first, string_bytes.second};
 }
 
@@ -729,12 +729,31 @@ llvm::Value* CodeGenerator::codegenDictLike(
   CHECK_EQ(kENCODING_NONE, pattern_ti.get_compression());
   const auto& pattern_datum = pattern->get_constval();
   const auto& pattern_str = *pattern_datum.stringval;
-  auto work_timer = timer_start();
-  const auto matching_ids =
-      sdp->getLike<int64_t>(pattern_str, ilike, is_simple, escape_char);
-  auto const work_ms = timer_stop(work_timer);
-  VLOG(3) << "Processing like operator with the pattern " << pattern_str << " took "
-          << work_ms << " ms (# matching elems: " << matching_ids.size() << ")";
+  const auto lookup = [&] {
+    return sdp->getLikeShared<int64_t>(pattern_str, ilike, is_simple, escape_char);
+  };
+  const auto matching_ids = [&] {
+    const auto owner =
+        g_enable_query_like_cache ? executor()->getRowSetMemoryOwner() : nullptr;
+    if (!owner) {
+      return lookup();
+    }
+    // Pre-translation can append transient IDs without changing the stored generation.
+    std::ostringstream key;
+    key << "dict_like{dict:" << sdp->getDictKey()
+        << ",generation:" << sdp->getGeneration()
+        << ",transients:" << sdp->transientEntryCount() << ",ilike:" << ilike
+        << ",simple:" << is_simple
+        << ",escape:" << static_cast<int>(static_cast<unsigned char>(escape_char))
+        << ",pattern_size:" << pattern_str.size() << ",pattern:" << pattern_str << "}";
+    const auto cache_key = key.str();
+    if (auto ids = owner->getCachedStringLikeIds(cache_key)) {
+      return ids;
+    }
+    auto ids = lookup();
+    owner->putCachedStringLikeIds(cache_key, ids);
+    return ids;
+  }();
   const auto in_values = std::make_shared<Analyzer::InIntegerSet>(
       dict_like_arg, matching_ids, dict_like_arg_ti.get_notnull());
   return codegen(in_values.get(), co);

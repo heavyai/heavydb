@@ -8,22 +8,22 @@ import com.google.common.collect.ImmutableSet;
 import com.mapd.calcite.parser.HeavyDBParserOptions;
 import com.mapd.calcite.parser.HeavyDBSchema;
 import com.mapd.calcite.parser.ProjectProjectRemoveRule;
-import com.mapd.calcite.rel.rules.HeavyDBAggregateOuterJoinStrengthReductionRule;
 import com.mapd.calcite.rel.rules.FilterTableFunctionMultiInputTransposeRule;
-import com.mapd.calcite.rel.rules.HeavyDBFilteredUniqueKeysetJoinRule;
 import com.mapd.calcite.rel.rules.HeavyDBAggregateJoinPayloadDeferralRule;
 import com.mapd.calcite.rel.rules.HeavyDBAggregateJoinPayloadKeysetRule;
 import com.mapd.calcite.rel.rules.HeavyDBAggregateJoinReductionRule;
 import com.mapd.calcite.rel.rules.HeavyDBAggregateJoinWindowExtremaRule;
+import com.mapd.calcite.rel.rules.HeavyDBAggregateOuterJoinStrengthReductionRule;
 import com.mapd.calcite.rel.rules.HeavyDBConnectedJoinOptimizeRule;
+import com.mapd.calcite.rel.rules.HeavyDBDecimalProductDistinctRule;
 import com.mapd.calcite.rel.rules.HeavyDBDifferentValueAggregateJoinRule;
 import com.mapd.calcite.rel.rules.HeavyDBDistinctAggregateJoinPruneRule;
 import com.mapd.calcite.rel.rules.HeavyDBExistenceCountToGroupByRule;
 import com.mapd.calcite.rel.rules.HeavyDBFilterMultiJoinMergeRule;
-import com.mapd.calcite.rel.rules.HeavyDBProjectMergeRule;
-import com.mapd.calcite.rel.rules.HeavyDBJoinTreeKeysetReductionRule;
+import com.mapd.calcite.rel.rules.HeavyDBFilteredUniqueKeysetJoinRule;
 import com.mapd.calcite.rel.rules.HeavyDBJoinFilterSplitRule;
 import com.mapd.calcite.rel.rules.HeavyDBJoinToMultiJoinRule;
+import com.mapd.calcite.rel.rules.HeavyDBJoinTreeKeysetReductionRule;
 import com.mapd.calcite.rel.rules.HeavyDBKeyPreservingAggregateRule;
 import com.mapd.calcite.rel.rules.HeavyDBLargeFilteredTableJoinRule;
 import com.mapd.calcite.rel.rules.HeavyDBLeftJoinAntiSemiJoinRule;
@@ -31,10 +31,12 @@ import com.mapd.calcite.rel.rules.HeavyDBLeftJoinCountDistributionRule;
 import com.mapd.calcite.rel.rules.HeavyDBNotInToAntiJoinRule;
 import com.mapd.calcite.rel.rules.HeavyDBOuterJoinMultiJoinDecomposeRule;
 import com.mapd.calcite.rel.rules.HeavyDBPairedDifferentValueStatsRule;
+import com.mapd.calcite.rel.rules.HeavyDBProjectMergeRule;
 import com.mapd.calcite.rel.rules.HeavyDBRedundantSemiJoinPruneRule;
 import com.mapd.calcite.rel.rules.HeavyDBScalarExtremaJoinToTopNRule;
 import com.mapd.calcite.rel.rules.HeavyDBSingleCountDistinctToGroupByRule;
 
+import org.apache.calcite.DataContexts;
 import org.apache.calcite.config.CalciteConnectionConfig;
 import org.apache.calcite.config.CalciteConnectionConfigImpl;
 import org.apache.calcite.config.CalciteConnectionProperty;
@@ -42,29 +44,25 @@ import org.apache.calcite.jdbc.CalciteSchema;
 import org.apache.calcite.linq4j.function.Functions;
 import org.apache.calcite.plan.Context;
 import org.apache.calcite.plan.RelOptCluster;
-import org.apache.calcite.plan.RelOptTable;
-import org.apache.calcite.prepare.Prepare;
 import org.apache.calcite.plan.RelOptCostImpl;
 import org.apache.calcite.plan.RelOptRule;
+import org.apache.calcite.plan.RelOptTable;
 import org.apache.calcite.plan.hep.HepPlanner;
 import org.apache.calcite.plan.hep.HepProgram;
 import org.apache.calcite.plan.hep.HepProgramBuilder;
 import org.apache.calcite.plan.volcano.VolcanoPlanner;
+import org.apache.calcite.prepare.Prepare;
 import org.apache.calcite.rel.RelNode;
-import org.apache.calcite.rel.hint.Hintable;
-import org.apache.calcite.rel.hint.RelHint;
-import org.apache.calcite.rel.rules.MultiJoin;
 import org.apache.calcite.rel.RelRoot;
 import org.apache.calcite.rel.core.RelFactories;
 import org.apache.calcite.rel.externalize.HeavyDBRelJsonReader;
+import org.apache.calcite.rel.hint.Hintable;
+import org.apache.calcite.rel.hint.RelHint;
 import org.apache.calcite.rel.rules.*;
-import org.apache.calcite.DataContexts;
+import org.apache.calcite.rel.rules.MultiJoin;
 import org.apache.calcite.rex.HeavyDBRexBuilder;
 import org.apache.calcite.rex.HeavyDBRexExecutor;
 import org.apache.calcite.rex.RexBuilder;
-import org.apache.calcite.sql2rel.HeavyDBSqlToRelConverter;
-import org.apache.calcite.sql2rel.SqlRexConvertletTable;
-import org.apache.calcite.sql2rel.SqlToRelConverter;
 import org.apache.calcite.schema.SchemaPlus;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlNode;
@@ -73,6 +71,9 @@ import org.apache.calcite.sql.parser.SqlParseException;
 import org.apache.calcite.sql.validate.SqlConformanceEnum;
 import org.apache.calcite.sql.validate.SqlMoniker;
 import org.apache.calcite.sql.validate.SqlValidator;
+import org.apache.calcite.sql2rel.HeavyDBSqlToRelConverter;
+import org.apache.calcite.sql2rel.SqlRexConvertletTable;
+import org.apache.calcite.sql2rel.SqlToRelConverter;
 import org.apache.calcite.tools.FrameworkConfig;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -83,11 +84,11 @@ import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.IdentityHashMap;
-import java.util.Set;
-import java.util.function.Function;
 import java.util.List;
 import java.util.Properties;
+import java.util.Set;
 import java.util.concurrent.CancellationException;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 /**
@@ -96,6 +97,10 @@ import java.util.function.Supplier;
  * efforts. Implementation of {@link org.apache.calcite.tools.Planner}.
  */
 public class HeavyDBPlanner extends PlannerImpl {
+  public static final String SCALABLE_DECIMAL_OPS_PROPERTY =
+          "heavydb.enableScalableDecimalOps";
+  private static final boolean ENABLE_SCALABLE_DECIMAL_OPS =
+          Boolean.getBoolean(SCALABLE_DECIMAL_OPS_PROPERTY);
   FrameworkConfig config;
   private List<HeavyDBParserOptions.FilterPushDownInfo> filterPushDownInfo =
           new ArrayList<>();
@@ -376,6 +381,9 @@ public class HeavyDBPlanner extends PlannerImpl {
     HepProgramBuilder firstOptPhaseProgram = HepProgram.builder();
     if (enableExperimentalQueryRewrites) {
       firstOptPhaseProgram.addMatchLimit(MAX_EXPERIMENTAL_MATCHES);
+    }
+    if (ENABLE_SCALABLE_DECIMAL_OPS) {
+      firstOptPhaseProgram.addRuleInstance(HeavyDBDecimalProductDistinctRule.INSTANCE);
     }
     firstOptPhaseProgram.addRuleInstance(CoreRules.AGGREGATE_MERGE)
             .addRuleInstance(

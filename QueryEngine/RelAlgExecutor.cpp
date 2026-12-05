@@ -4,6 +4,7 @@
  */
 
 #include "QueryEngine/RelAlgExecutor.h"
+#include "Catalog/TableConstraints.h"
 #include "DataMgr/ForeignStorage/ForeignStorageException.h"
 #include "DataMgr/ForeignStorage/FsiChunkUtils.h"
 #include "Fragmenter/InsertDataLoader.h"
@@ -11,37 +12,47 @@
 #include "QueryEngine/CalciteDeserializerUtils.h"
 #include "QueryEngine/CardinalityEstimator.h"
 #include "QueryEngine/ColumnFetcher.h"
+#include "QueryEngine/CountDistinctRange.h"
 #include "QueryEngine/EquiJoinCondition.h"
 #include "QueryEngine/ErrorHandling.h"
 #include "QueryEngine/ExpressionRewrite.h"
 #include "QueryEngine/ExtensionFunctionsBinding.h"
 #include "QueryEngine/ExternalExecutor.h"
+#include "QueryEngine/FragmentDispatchPolicy.h"
 #include "QueryEngine/FromTableReordering.h"
+#include "QueryEngine/GpuOomRetryPolicy.h"
 #include "QueryEngine/QueryEngine.h"
 #include "QueryEngine/QueryPhysicalInputsCollector.h"
 #include "QueryEngine/QueryPlanDagExtractor.h"
 #include "QueryEngine/RangeTableIndexVisitor.h"
 #include "QueryEngine/RelAlgDag.h"
+#include "QueryEngine/RelAlgFilterInputs.h"
 #include "QueryEngine/RelAlgOptimizer.h"
 #include "QueryEngine/RelAlgTranslator.h"
 #include "QueryEngine/RelAlgVisitor.h"
+#include "QueryEngine/ResultCacheLayout.h"
 #include "QueryEngine/ResultSetBuilder.h"
 #include "QueryEngine/RexVisitor.h"
 #include "QueryEngine/TableOptimizer.h"
 #include "QueryEngine/Visitors/CommonVisitors.h"
 #include "QueryEngine/Visitors/RelAlgDagViewer.h"
+#include "QueryEngine/WideDecimalAvgPlan.h"
+#include "QueryEngine/WideDecimalProject.h"
 #include "QueryEngine/WindowContext.h"
+#include "Shared/ScalableDecimalOps.h"
 #include "Shared/TypedDataAccessors.h"
 #include "Shared/measure.h"
 #include "Shared/misc.h"
 #include "Shared/shard_key.h"
 
 #include <boost/algorithm/cxx11/any_of.hpp>
+#include <boost/algorithm/string/predicate.hpp>
 #include <boost/range/adaptor/reversed.hpp>
 
 #include <algorithm>
 #include <functional>
 #include <numeric>
+#include <sstream>
 
 bool g_enable_column_level_security{true};
 bool g_skip_intermediate_count{true};
@@ -57,10 +68,53 @@ extern bool g_enable_watchdog;
 extern size_t g_watchdog_none_encoded_string_translation_limit;
 extern size_t g_preflight_count_query_threshold;
 extern bool g_enable_bump_allocator;
+extern size_t g_max_memory_allocation_size;
 extern size_t g_default_max_groups_buffer_entry_guess;
 extern bool g_enable_system_tables;
+extern bool g_enable_result_reduction_pipeline;
+extern bool g_enable_ranked_bitmap_hashjoin;
+extern bool g_enable_deferred_lazy_fetch;
 
 namespace {
+
+RegisteredQueryHint get_query_hint_for_work_unit(const RelAlgDag* query_dag,
+                                                 const RelAlgNode* body);
+
+std::string outer_fragment_cache_context(const std::vector<size_t>& fragments) {
+  if (fragments.empty()) {
+    return {};
+  }
+  auto ids = fragments;
+  std::sort(ids.begin(), ids.end());
+  ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+  std::ostringstream context;
+  context << ",outer_fragments=";
+  for (const auto id : ids) {
+    context << id << ',';
+  }
+  return context.str();
+}
+
+std::string estimator_cache_context(const CompilationOptions& co,
+                                    const Executor* executor,
+                                    const std::vector<size_t>& outer_fragment_indices) {
+  CHECK(executor);
+  std::ostringstream context;
+  context << "device=" << ::toString(co.device_type)
+          << ",reduction_pipeline=" << g_enable_result_reduction_pipeline
+          << ",ndv_multiplier=" << std::hexfloat << g_ndv_groups_estimator_multiplier
+          << ",estimator_failure_cap=" << g_estimator_failure_max_groupby_size;
+  if (co.device_type == ExecutorDeviceType::GPU) {
+    context << ",slab=" << executor->maxGpuSlabSize() << ",devices=";
+    for (const auto device_id : executor->getAvailableDevicesToProcessQuery()) {
+      context << device_id << ',';
+    }
+  } else {
+    context << ",slab=" << executor->maxCpuSlabSize();
+  }
+  context << outer_fragment_cache_context(outer_fragment_indices);
+  return context.str();
+}
 
 bool node_is_aggregate(const RelAlgNode* ra) {
   const auto compound = dynamic_cast<const RelCompound*>(ra);
@@ -221,6 +275,110 @@ void prepare_for_system_table_execution(const RelAlgNode& ra_node,
 bool has_valid_query_plan_dag(const RelAlgNode* node) {
   return node->getQueryPlanDagHash() != EMPTY_HASHED_PLAN_DAG_KEY;
 }
+
+QueryPlanHash get_structural_query_step_cache_key(const RelAlgNode* node) {
+  CHECK(node);
+  auto hash_value = node->toHash();
+  boost::hash_combine(hash_value, "intra-query-structural-result");
+  return hash_value;
+}
+
+std::vector<QueryPlanHash> get_simple_project_expr_hashes(const RelProject* project) {
+  std::vector<QueryPlanHash> target_expr_hashes;
+  if (!project || !project->isSimple()) {
+    return target_expr_hashes;
+  }
+  target_expr_hashes.reserve(project->size());
+  for (size_t i = 0; i < project->size(); ++i) {
+    const auto rex_input = dynamic_cast<const RexInput*>(project->getProjectAt(i));
+    CHECK(rex_input);
+    target_expr_hashes.push_back(rex_input->toHash());
+  }
+  return target_expr_hashes;
+}
+
+std::vector<TargetMetaInfo> get_project_prefix_targets_meta(
+    const RelProject* project,
+    const std::vector<TargetMetaInfo>& cached_targets_meta) {
+  CHECK_LE(project->size(), cached_targets_meta.size());
+  std::vector<TargetMetaInfo> targets_meta;
+  targets_meta.reserve(project->size());
+  for (size_t i = 0; i < project->size(); ++i) {
+    const auto& cached_target_meta = cached_targets_meta[i];
+    targets_meta.emplace_back(project->getFieldName(i),
+                              cached_target_meta.get_type_info(),
+                              cached_target_meta.get_physical_type_info());
+  }
+  return targets_meta;
+}
+
+std::optional<QueryPlanHash> get_compound_projection_prefix_cache_key(
+    const RelCompound* compound) {
+  if (!compound || compound->isAggregate() || compound->isDeleteViaSelect() ||
+      compound->isUpdateViaSelect() || compound->inputCount() == 0) {
+    return std::nullopt;
+  }
+
+  auto hash_value = typeid(RelCompound).hash_code();
+  boost::hash_combine(hash_value, "projection-prefix");
+  if (compound->getFilterExpr()) {
+    boost::hash_combine(hash_value, "filter");
+    boost::hash_combine(hash_value, compound->getFilterExpr()->toHash());
+  } else {
+    boost::hash_combine(hash_value, "no-filter");
+  }
+  for (size_t input_idx = 0; input_idx < compound->inputCount(); ++input_idx) {
+    boost::hash_combine(hash_value, compound->getInput(input_idx)->toHash());
+  }
+  return hash_value;
+}
+
+std::optional<QueryPlanHash> get_compound_aggregate_prefix_cache_key(
+    const RelCompound* compound) {
+  if (!compound || !compound->isAggregate() || compound->getGroupByCount() == 0 ||
+      compound->inputCount() == 0) {
+    return std::nullopt;
+  }
+
+  auto hash_value = typeid(RelCompound).hash_code();
+  boost::hash_combine(hash_value, "aggregate-prefix");
+  boost::hash_combine(hash_value, compound->getGroupByCount());
+  if (compound->getFilterExpr()) {
+    boost::hash_combine(hash_value, compound->getFilterExpr()->toHash());
+  }
+  for (size_t group_idx = 0; group_idx < compound->getGroupByCount(); ++group_idx) {
+    boost::hash_combine(hash_value, compound->getScalarSource(group_idx)->toHash());
+  }
+  for (size_t input_idx = 0; input_idx < compound->inputCount(); ++input_idx) {
+    boost::hash_combine(hash_value, compound->getInput(input_idx)->toHash());
+  }
+  return hash_value;
+}
+
+std::vector<QueryPlanHash> get_compound_target_expr_hashes(const RelCompound* compound) {
+  std::vector<QueryPlanHash> target_expr_hashes;
+  target_expr_hashes.reserve(compound->size());
+  for (size_t i = 0; i < compound->size(); ++i) {
+    target_expr_hashes.push_back(compound->getTargetExpr(i)->toHash());
+  }
+  return target_expr_hashes;
+}
+
+std::vector<TargetMetaInfo> get_compound_prefix_targets_meta(
+    const RelCompound* compound,
+    const std::vector<TargetMetaInfo>& cached_targets_meta) {
+  CHECK_LE(compound->size(), cached_targets_meta.size());
+  std::vector<TargetMetaInfo> targets_meta;
+  targets_meta.reserve(compound->size());
+  for (size_t i = 0; i < compound->size(); ++i) {
+    const auto& cached_target_meta = cached_targets_meta[i];
+    targets_meta.emplace_back(compound->getFieldName(i),
+                              cached_target_meta.get_type_info(),
+                              cached_target_meta.get_physical_type_info());
+  }
+  return targets_meta;
+}
+
 }  // namespace
 
 void build_render_targets(RenderInfo& render_info,
@@ -488,6 +646,66 @@ bool RelAlgExecutor::canUseResultsetCache(const ExecutionOptions& eo) const {
          !query_for_partial_outer_frag;
 }
 
+void RelAlgExecutor::addTemporaryTable(const int node_id,
+                                       const ResultSetPtr& result,
+                                       const RelAlgNode* source_node) {
+  CHECK(result);
+  CHECK_LT(node_id, 0);
+  const auto inserted = temporary_tables_.emplace(node_id, result).second;
+  CHECK(inserted) << "Failed to add temporary table (node_id: " << node_id << ")";
+  if (source_node) {
+    const auto needs_join_source = [&] {
+      // Foreign dictionary ids need scan provenance. A stored slot type alone
+      // also cannot describe, for example, both sides of a logical coercion.
+      const auto& meta = source_node->getOutputMetainfo();
+      const bool same_owner =
+          result->getRowSetMemOwner() &&
+          result->getRowSetMemOwner() == executor_->getRowSetMemoryOwner();
+      for (size_t i = 0; i < result->colCount(); ++i) {
+        const auto stored = result->getColType(i);
+        if ((!same_owner && stored.is_dict_encoded_string()) ||
+            (i < meta.size() && (meta[i].get_type_info() != stored ||
+                                 meta[i].get_physical_type_info() != stored))) {
+          return true;
+        }
+      }
+      return false;
+    };
+    if (g_enable_result_reduction_pipeline || g_enable_ranked_bitmap_hashjoin ||
+        needs_join_source()) {
+      auto snapshot = source_node->deepCopy();
+      CHECK(snapshot);
+      snapshot->clearContextData();
+      CHECK(temporary_table_source_nodes_.emplace(node_id, std::move(snapshot)).second);
+    }
+    CHECK(temporary_table_source_info_
+              .emplace(node_id,
+                       TemporaryTableSourceInfo{source_node->toHash(),
+                                                source_node->getQueryPlanDagHash(),
+                                                get_physical_table_inputs(source_node)})
+              .second);
+  }
+  VLOG(1) << "Add temporary table (node_id: " << node_id << ")";
+}
+
+void RelAlgExecutor::eraseFromTemporaryTables(const int node_id) {
+  if (temporary_tables_.erase(node_id)) {
+    temporary_table_source_nodes_.erase(node_id);
+    temporary_table_source_info_.erase(node_id);
+    VLOG(1) << "Erase temporary table (node_id: " << node_id << ")";
+  }
+}
+
+void RelAlgExecutor::addTemporaryTableSourceNodes(
+    TableIdToNodeMap& table_id_to_node_map) const {
+  for (const auto& [node_id, source_node] : temporary_table_source_nodes_) {
+    if (source_node) {
+      table_id_to_node_map.insert_or_assign(shared::TableKey{0, -node_id},
+                                            source_node.get());
+    }
+  }
+}
+
 size_t RelAlgExecutor::getOuterFragmentCount(const CompilationOptions& co,
                                              const ExecutionOptions& eo) {
   if (eo.find_push_down_candidates) {
@@ -504,10 +722,9 @@ size_t RelAlgExecutor::getOuterFragmentCount(const CompilationOptions& co,
   const auto& ra = query_dag_->getRootNode();
 
   auto lock = executor_->acquireExecuteMutex();
-  ScopeGuard row_set_holder = [this] { cleanupPostExecution(); };
+  ScopeGuard finish_query = [this] { cleanupPostExecution(); };
   setupCaching(&ra);
 
-  ScopeGuard restore_metainfo_cache = [this] { executor_->clearMetaInfoCache(); };
   auto ed_seq = RaExecutionSequence(&ra, executor_, eo.just_validate);
 
   if (!getSubqueries().empty()) {
@@ -520,6 +737,8 @@ size_t RelAlgExecutor::getOuterFragmentCount(const CompilationOptions& co,
   }
 
   decltype(temporary_tables_)().swap(temporary_tables_);
+  temporary_table_source_nodes_.clear();
+  temporary_table_source_info_.clear();
   decltype(target_exprs_owned_)().swap(target_exprs_owned_);
   executor_->temporary_tables_ = &temporary_tables_;
 
@@ -696,15 +915,15 @@ ExecutionResult RelAlgExecutor::executeRelAlgQueryNoRetry(const CompilationOptio
   }
   int64_t queue_time_ms = timer_stop(clock_begin);
 
+  validate_wide_decimal_avg_plan(*query_dag_);
   prepare_for_system_table_execution(ra, co);
 
   // Notify foreign tables to load prior to caching
   prepare_foreign_table_for_execution(ra);
 
-  ScopeGuard row_set_holder = [this] { cleanupPostExecution(); };
+  ScopeGuard finish_query = [this] { cleanupPostExecution(); };
   setupCaching(&ra);
 
-  ScopeGuard restore_metainfo_cache = [this] { executor_->clearMetaInfoCache(); };
   auto ed_seq = RaExecutionSequence(&ra, executor_, eo.just_validate);
 
   if (just_explain_plan) {
@@ -782,6 +1001,7 @@ Executor* RelAlgExecutor::getExecutor() const {
 
 void RelAlgExecutor::cleanupPostExecution() {
   CHECK(executor_);
+  executor_->clearMetaInfoCache();
   executor_->row_set_mem_owner_ = nullptr;
 }
 
@@ -834,7 +1054,10 @@ class RexUsedInputsVisitor : public RexVisitor<std::unordered_set<const RexInput
         if (cd && cd->columnType.get_physical_cols() > 0) {
           CHECK(IS_GEO(cd->columnType.get_type()));
           std::unordered_set<const RexInput*> synthesized_physical_inputs;
-          for (auto i = 0; i < cd->columnType.get_physical_cols(); i++) {
+          for (auto i = 0; i < cd->columnType.get_physical_cols(); ++i) {
+            // RexInput indexes are zero-based SPIs. collect_used_input_desc converts
+            // them back to SPIs with +1, so hidden geo ordinal i + 1 is represented
+            // here by passing i to SPIMAP_GEO_PHYSICAL_INPUT.
             auto physical_input =
                 new RexInput(scan_ra, SPIMAP_GEO_PHYSICAL_INPUT(col_id, i));
             synthesized_physical_inputs_owned_.emplace_back(physical_input);
@@ -1029,6 +1252,11 @@ get_used_inputs(const RelAggregate* aggregate) {
     for (size_t i = 0; i < agg_expr->size(); ++i) {
       const auto operand_idx = agg_expr->getOperand(i);
       CHECK_GE(in_metainfo.size(), static_cast<size_t>(operand_idx));
+      if (g_enable_experimental_query_rewrites && i == 0 &&
+          agg_expr->getKind() == kCOUNT && !agg_expr->isDistinct() &&
+          in_metainfo[operand_idx].get_type_info().get_notnull()) {
+        continue;
+      }
       auto synthesized_used_input = new RexInput(source, operand_idx);
       used_inputs_owned.emplace_back(synthesized_used_input);
       used_inputs.insert(synthesized_used_input);
@@ -1061,10 +1289,13 @@ get_used_inputs(const RelTableFunction* table_func) {
   return std::make_pair(used_inputs, used_inputs_owned);
 }
 
+}  // namespace
+
 std::pair<std::unordered_set<const RexInput*>, std::vector<std::shared_ptr<RexInput>>>
-get_used_inputs(const RelFilter* filter) {
+collect_filter_inputs(const RelFilter* filter) {
   std::unordered_set<const RexInput*> used_inputs;
   std::vector<std::shared_ptr<RexInput>> used_inputs_owned;
+  RexUsedInputsVisitor visitor;
   const auto data_sink_node = get_data_sink(filter);
   for (size_t nest_level = 0; nest_level < data_sink_node->inputCount(); ++nest_level) {
     const auto source = data_sink_node->getInput(nest_level);
@@ -1074,7 +1305,8 @@ get_used_inputs(const RelFilter* filter) {
       for (size_t i = 0; i < scan_source->size(); ++i) {
         auto synthesized_used_input = new RexInput(scan_source, i);
         used_inputs_owned.emplace_back(synthesized_used_input);
-        used_inputs.insert(synthesized_used_input);
+        const auto source_inputs = visitor.visit(synthesized_used_input);
+        used_inputs.insert(source_inputs.begin(), source_inputs.end());
       }
     } else {
       const auto& partial_in_metadata = source->getOutputMetainfo();
@@ -1085,8 +1317,14 @@ get_used_inputs(const RelFilter* filter) {
       }
     }
   }
+  // get_inputs_meta consumes the logical inputs of every nest in order.
+  const auto& physical_inputs = visitor.get_inputs_owned();
+  used_inputs_owned.insert(
+      used_inputs_owned.end(), physical_inputs.begin(), physical_inputs.end());
   return std::make_pair(used_inputs, used_inputs_owned);
 }
+
+namespace {
 
 std::pair<std::unordered_set<const RexInput*>, std::vector<std::shared_ptr<RexInput>>>
 get_used_inputs(const RelLogicalUnion* logical_union) {
@@ -1116,7 +1354,7 @@ get_used_inputs(const RelAlgNode* node) {
   } else if (auto table_func = dynamic_cast<const RelTableFunction*>(node)) {
     return get_used_inputs(table_func);
   } else if (auto filter = dynamic_cast<const RelFilter*>(node)) {
-    return get_used_inputs(filter);
+    return collect_filter_inputs(filter);
   } else if (auto logical_union = dynamic_cast<const RelLogicalUnion*>(node)) {
     return get_used_inputs(logical_union);
   } else {
@@ -1303,10 +1541,72 @@ get_input_desc(const RA* ra_node,
       input_desc_pair.first, input_desc_pair.second, used_inputs_owned);
 }
 
-bool is_update_or_delete_or_window_query_step(const RelAlgNode* root) {
+bool is_gpu_window_function_kind_supported(const SqlWindowFunctionKind kind) {
+  if (!g_enable_result_reduction_pipeline) {
+    return false;
+  }
+  switch (kind) {
+    case SqlWindowFunctionKind::ROW_NUMBER:
+    case SqlWindowFunctionKind::RANK:
+    case SqlWindowFunctionKind::DENSE_RANK:
+    case SqlWindowFunctionKind::NTILE:
+    case SqlWindowFunctionKind::MIN:
+    case SqlWindowFunctionKind::MAX:
+      return true;
+    default:
+      return false;
+  }
+}
+
+struct RexWindowFunctionGpuSupport {
+  bool saw_window{false};
+  bool supported{true};
+};
+
+class RexWindowFunctionGpuSupportVisitor
+    : public RexVisitor<RexWindowFunctionGpuSupport> {
+ public:
+  RexWindowFunctionGpuSupport visitOperator(
+      const RexOperator* rex_operator) const override {
+    auto result = RexVisitor<RexWindowFunctionGpuSupport>::visitOperator(rex_operator);
+    const auto window_func = dynamic_cast<const RexWindowFunctionOperator*>(rex_operator);
+    if (!window_func) {
+      return result;
+    }
+    result.saw_window = true;
+    result.supported =
+        result.supported && is_gpu_window_function_kind_supported(window_func->getKind());
+    return result;
+  }
+
+ protected:
+  RexWindowFunctionGpuSupport aggregateResult(
+      const RexWindowFunctionGpuSupport& aggregate,
+      const RexWindowFunctionGpuSupport& next_result) const override {
+    return {aggregate.saw_window || next_result.saw_window,
+            aggregate.supported && next_result.supported};
+  }
+
+  RexWindowFunctionGpuSupport defaultResult() const override { return {}; }
+};
+
+bool project_has_gpu_supported_window_functions(const RelProject* project) {
+  if (!project || !project->hasWindowFunctionExpr()) {
+    return false;
+  }
+  const RexWindowFunctionGpuSupportVisitor visitor;
+  RexWindowFunctionGpuSupport support;
+  for (size_t i = 0; i < project->size(); ++i) {
+    const auto next = visitor.visit(project->getProjectAt(i));
+    support.saw_window = support.saw_window || next.saw_window;
+    support.supported = support.supported && next.supported;
+  }
+  return support.saw_window && support.supported;
+}
+
+bool is_update_or_delete_query_step(const RelAlgNode* root) {
   if (auto project = dynamic_cast<const RelProject*>(root)) {
-    if (project->isDeleteViaSelect() || project->isUpdateViaSelect() ||
-        project->hasWindowFunctionExpr()) {
+    if (project->isDeleteViaSelect() || project->isUpdateViaSelect()) {
       return true;
     }
   } else if (auto compound = dynamic_cast<const RelCompound*>(root)) {
@@ -1317,15 +1617,44 @@ bool is_update_or_delete_or_window_query_step(const RelAlgNode* root) {
   return false;
 }
 
+bool should_force_cpu_for_query_step(const RelAlgNode* root) {
+  if (is_update_or_delete_query_step(root)) {
+    return true;
+  }
+  const auto project = dynamic_cast<const RelProject*>(root);
+  return project && project->hasWindowFunctionExpr() &&
+         !project_has_gpu_supported_window_functions(project);
+}
+
+bool can_fuse_aggregate_input_project(const RelAggregate* aggregate,
+                                      const RelProject* project);
+
+const RelAlgNode* get_body_for_device_selection_metadata(const RelAlgNode* body) {
+  if (dynamic_cast<const RelSort*>(body)) {
+    // RelSort is handled without executing kernel, but device selection needs
+    // the metadata of the input that will actually be processed.
+    return body->getInput(0);
+  }
+  if (const auto aggregate = dynamic_cast<const RelAggregate*>(body)) {
+    const auto input_project = dynamic_cast<const RelProject*>(aggregate->getInput(0));
+    if (can_fuse_aggregate_input_project(aggregate, input_project)) {
+      return input_project;
+    }
+  }
+  return body;
+}
+
 }  // namespace
 
 QueryStepExecutionResult RelAlgExecutor::executeRelAlgQuerySingleStep(
     const RaExecutionSequence& seq,
     const size_t step_idx,
     const CompilationOptions& co,
-    const ExecutionOptions& eo,
+    const ExecutionOptions& eo_in,
     RenderInfo* render_info) {
   INJECT_TIMER(executeRelAlgQueryStep);
+  auto eo = eo_in;
+  eo.accepts_wide_decimal_result = false;
 
   auto exe_desc_ptr = seq.getDescriptor(step_idx);
   CHECK(exe_desc_ptr);
@@ -1335,17 +1664,12 @@ QueryStepExecutionResult RelAlgExecutor::executeRelAlgQuerySingleStep(
   std::list<std::shared_ptr<const InputColDescriptor>> input_col_descs;
   executor_->clearDevicesToUse();
   auto co_copied = co;
-  if (is_update_or_delete_or_window_query_step(body)) {
+  if (should_force_cpu_for_query_step(body)) {
     co_copied.device_type = ExecutorDeviceType::CPU;
   }
   if (!(dynamic_cast<const RelLogicalValues*>(body) ||
         dynamic_cast<const RelModify*>(body))) {
-    auto body_for_metadata_gen = body;
-    if (dynamic_cast<const RelSort*>(body)) {
-      // RelSort is handled without executing kernel
-      // but we need to process its input node
-      body_for_metadata_gen = body->getInput(0);
-    }
+    auto body_for_metadata_gen = get_body_for_device_selection_metadata(body);
     CHECK(body_for_metadata_gen);
     auto input_to_nest_level = get_input_nest_levels(body_for_metadata_gen, {});
     std::tie(input_descs, input_col_descs, std::ignore) =
@@ -1355,11 +1679,13 @@ QueryStepExecutionResult RelAlgExecutor::executeRelAlgQuerySingleStep(
         body, input_table_info, step_idx, co_copied.device_type);
   }
 #if HAVE_CUDA
-  if (co_copied.device_type == ExecutorDeviceType::GPU) {
+  const bool initialized_cuda_allocator =
+      co_copied.device_type == ExecutorDeviceType::GPU;
+  if (initialized_cuda_allocator) {
     executor_->initializeCudaAllocator();
   }
-  ScopeGuard resetCudaAllocator = [this, &co_copied]() {
-    if (co_copied.device_type == ExecutorDeviceType::GPU) {
+  ScopeGuard resetCudaAllocator = [this, initialized_cuda_allocator]() {
+    if (initialized_cuda_allocator) {
       executor_->clearCudaAllocator();
     }
   };
@@ -1386,15 +1712,19 @@ QueryStepExecutionResult RelAlgExecutor::executeRelAlgQuerySingleStep(
         CHECK_EQ(temp_seq.size(), size_t(1));
         ExecutionOptions eo_copy = eo;
         eo_copy.just_validate = eo.just_validate || sort->isEmptyResult();
-        // Use subseq to avoid clearing existing temporary tables
+        const auto merge = merge_type(source);
+        // A local Top-N is not a bound on the groups that win after reduction.
         return {executeRelAlgSubSeq(temp_seq,
                                     std::make_pair(0, 1),
                                     co_copied,
                                     eo_copy,
                                     skip_device_id_selection,
                                     nullptr,
-                                    0),
-                merge_type(source),
+                                    0,
+                                    merge == MergeType::Reduce
+                                        ? SortInfo()
+                                        : source_work_unit.exe_unit.sort_info),
+                merge,
                 source->getId(),
                 false};
       }
@@ -1445,6 +1775,13 @@ void RelAlgExecutor::prepareLeafExecution(
   executor_->row_set_mem_owner_->setDictionaryGenerations(string_dictionary_generations);
   executor_->table_generations_ = table_generations;
   executor_->agg_col_range_cache_ = agg_col_range;
+  intra_query_result_cache_.clear();
+  projection_result_cache_.clear();
+  compound_projection_result_cache_.clear();
+  aggregate_prefix_result_cache_.clear();
+  prefiltered_filter_result_cache_.clear();
+  column_cache_.clear();
+  result_set_column_cache_.clear();
 }
 
 ExecutionResult RelAlgExecutor::executeRelAlgSeq(const RaExecutionSequence& seq,
@@ -1457,7 +1794,17 @@ ExecutionResult RelAlgExecutor::executeRelAlgSeq(const RaExecutionSequence& seq,
   auto timer = DEBUG_TIMER(__func__);
   if (!with_existing_temp_tables) {
     decltype(temporary_tables_)().swap(temporary_tables_);
+    temporary_table_source_nodes_.clear();
+    temporary_table_source_info_.clear();
+    intra_query_result_cache_.clear();
+    projection_result_cache_.clear();
+    compound_projection_result_cache_.clear();
+    aggregate_prefix_result_cache_.clear();
+    prefiltered_filter_result_cache_.clear();
+    column_cache_.clear();
+    result_set_column_cache_.clear();
   }
+  ScopeGuard clear_result_set_column_cache = [this] { result_set_column_cache_.clear(); };
   decltype(target_exprs_owned_)().swap(target_exprs_owned_);
   decltype(left_deep_join_info_)().swap(left_deep_join_info_);
   executor_->temporary_tables_ = &temporary_tables_;
@@ -1514,7 +1861,8 @@ ExecutionResult RelAlgExecutor::executeRelAlgSeq(const RaExecutionSequence& seq,
                         eo_copied,
                         skip_device_id_selection,
                         (i == num_steps) ? render_info : nullptr,
-                        queue_time_ms);
+                        queue_time_ms,
+                        SortInfo());
     } catch (const QueryMustRunOnCpu&) {
       // Do not allow per-step retry unless the flag is enabled.
       CHECK(co.device_type == ExecutorDeviceType::GPU);
@@ -1535,7 +1883,8 @@ ExecutionResult RelAlgExecutor::executeRelAlgSeq(const RaExecutionSequence& seq,
                         eo_copied,
                         skip_device_id_selection_for_cpu_retry,
                         (i == num_steps) ? render_info : nullptr,
-                        queue_time_ms);
+                        queue_time_ms,
+                        SortInfo());
     } catch (const NativeExecutionError&) {
       if (!g_enable_interop) {
         throw;
@@ -1555,7 +1904,8 @@ ExecutionResult RelAlgExecutor::executeRelAlgSeq(const RaExecutionSequence& seq,
                         eo_extern,
                         skip_device_id_selection,
                         (i == num_steps) ? render_info : nullptr,
-                        queue_time_ms);
+                        queue_time_ms,
+                        SortInfo());
     }
   }
 
@@ -1569,12 +1919,16 @@ ExecutionResult RelAlgExecutor::executeRelAlgSubSeq(
     const ExecutionOptions& eo,
     const bool skip_device_id_selection,
     RenderInfo* render_info,
-    const int64_t queue_time_ms) {
+    const int64_t queue_time_ms,
+    const SortInfo& root_sort_info) {
   INJECT_TIMER(executeRelAlgSubSeq);
   executor_->temporary_tables_ = &temporary_tables_;
   decltype(left_deep_join_info_)().swap(left_deep_join_info_);
   time(&now_);
+  const SortInfo empty_sort_info;
   for (size_t i = interval.first; i < interval.second; i++) {
+    const SortInfo& step_sort_info =
+        i == interval.second - 1 ? root_sort_info : empty_sort_info;
     // only render on the last step
     try {
       executeRelAlgStep(seq,
@@ -1583,7 +1937,8 @@ ExecutionResult RelAlgExecutor::executeRelAlgSubSeq(
                         eo,
                         skip_device_id_selection,
                         (i == interval.second - 1) ? render_info : nullptr,
-                        queue_time_ms);
+                        queue_time_ms,
+                        step_sort_info);
     } catch (const QueryMustRunOnCpu&) {
       // Do not allow per-step retry unless the flag is enabled.
       CHECK(co.device_type == ExecutorDeviceType::GPU);
@@ -1602,7 +1957,8 @@ ExecutionResult RelAlgExecutor::executeRelAlgSubSeq(
                         eo,
                         skip_device_id_selection_for_cpu_retry,
                         (i == interval.second - 1) ? render_info : nullptr,
-                        queue_time_ms);
+                        queue_time_ms,
+                        step_sort_info);
     }
   }
 
@@ -1610,6 +1966,41 @@ ExecutionResult RelAlgExecutor::executeRelAlgSubSeq(
 }
 
 namespace {
+bool can_fuse_aggregate_input_project(const RelAggregate* aggregate,
+                                      const RelProject* project);
+std::optional<ResultSetEntryFilter> make_result_set_entry_filter(
+    const RelFilter* filter,
+    const RelAlgNode* source_node);
+std::optional<ResultSetEntryFilter> make_result_set_entry_filter_for_next_node(
+    const RelAlgNode* next_node,
+    const RelAlgNode* source_node);
+
+bool execution_unit_requires_materialized_temporary_result_columns(
+    const RelAlgExecutionUnit& ra_exe_unit,
+    const TemporaryTables& temporary_tables) {
+  for (const auto& input_desc : ra_exe_unit.input_descs) {
+    if (input_desc.getSourceType() != InputSourceType::RESULT) {
+      continue;
+    }
+    const auto input_table_id = input_desc.getTableKey().table_id;
+    const auto input_result_it = temporary_tables.find(input_table_id);
+    if (input_result_it == temporary_tables.end() || !input_result_it->second) {
+      continue;
+    }
+    const auto& input_result = input_result_it->second;
+    const auto& target_infos = input_result->getTargetInfos();
+    const auto all_targets_are_aggregates =
+        !target_infos.empty() &&
+        std::all_of(target_infos.begin(), target_infos.end(), [](const auto& target) {
+          return target.is_agg;
+        });
+    if (all_targets_are_aggregates) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void handle_query_hint(RegisteredQueryHint const& query_hints,
                        ExecutionOptions& eo,
                        CompilationOptions& co) {
@@ -1730,7 +2121,8 @@ void RelAlgExecutor::executeRelAlgStep(const RaExecutionSequence& seq,
                                        const ExecutionOptions& eo,
                                        bool skip_device_id_selection,
                                        RenderInfo* render_info,
-                                       const int64_t queue_time_ms) {
+                                       const int64_t queue_time_ms,
+                                       const SortInfo& root_sort_info) {
   INJECT_TIMER(executeRelAlgStep);
   auto timer = DEBUG_TIMER(__func__);
   auto exec_desc_ptr = seq.getDescriptor(step_idx);
@@ -1743,6 +2135,19 @@ void RelAlgExecutor::executeRelAlgStep(const RaExecutionSequence& seq,
   }
   ExecutionOptions eo_copied = eo;
   CompilationOptions co_copied = co;
+  eo_copied.accepts_wide_decimal_result = eo.accepts_wide_decimal_result && !render_info;
+  const bool materializes_for_later_step = step_idx + 1 < seq.size();
+  if (g_enable_result_reduction_pipeline && materializes_for_later_step &&
+      co_copied.device_type == ExecutorDeviceType::GPU && co_copied.allow_lazy_fetch &&
+      (g_enable_deferred_lazy_fetch || dynamic_cast<const RelCompound*>(body) ||
+       dynamic_cast<const RelProject*>(body))) {
+    co_copied.allow_lazy_fetch = false;
+  }
+  eo_copied.defer_gpu_result_cpu_materialization =
+      g_enable_result_reduction_pipeline && materializes_for_later_step &&
+      co_copied.device_type == ExecutorDeviceType::GPU &&
+      (dynamic_cast<const RelCompound*>(body) || dynamic_cast<const RelProject*>(body));
+  eo_copied.materializes_for_later_step = materializes_for_later_step;
   eo_copied.with_watchdog =
       eo.with_watchdog && (step_idx == 0 || dynamic_cast<const RelProject*>(body));
   eo_copied.outer_fragment_indices =
@@ -1750,7 +2155,8 @@ void RelAlgExecutor::executeRelAlgStep(const RaExecutionSequence& seq,
 
   auto target_node = body;
   auto query_plan_dag_hash = body->getQueryPlanDagHash();
-  if (auto sort_body = dynamic_cast<const RelSort*>(body)) {
+  const auto sort_body = dynamic_cast<const RelSort*>(body);
+  if (sort_body) {
     check_sort_node_source_constraint(sort_body);
     target_node = sort_body->getInput(0);
     query_plan_dag_hash = QueryPlanDagExtractor::applyLimitClauseToCacheKey(
@@ -1759,16 +2165,226 @@ void RelAlgExecutor::executeRelAlgStep(const RaExecutionSequence& seq,
     query_plan_dag_hash = QueryPlanDagExtractor::applyLimitClauseToCacheKey(
         target_node->getQueryPlanDagHash(), SortInfo());
   }
-  auto query_hints = getParsedQueryHint(target_node);
-  if (query_hints) {
-    handle_query_hint(*query_hints, eo_copied, co_copied);
+  auto query_hints = get_query_hint_for_work_unit(query_dag_.get(), target_node);
+  if (sort_body) {
+    const auto sort_hints = get_query_hint_for_work_unit(query_dag_.get(), sort_body);
+    if (sort_hints.isAnyQueryHintDelivered()) {
+      query_hints = query_hints.isAnyQueryHintDelivered() ? (query_hints || sort_hints)
+                                                          : sort_hints;
+    }
+  }
+  if (query_hints.isAnyQueryHintDelivered()) {
+    handle_query_hint(query_hints, eo_copied, co_copied);
   }
 
   setHasStepForUnion(seq.hasQueryStepForUnion());
+  const bool recycler_enabled = canUseResultsetCache(eo);
+  const bool local_reuse_enabled = g_enable_result_reduction_pipeline &&
+                                   !eo.just_explain && !eo.just_validate && !render_info;
+  const bool layout_reusable = !(recycler_enabled || local_reuse_enabled) ||
+                               !has_context_dependent_decimal_output(body);
+  const bool can_use_local_result_reuse = local_reuse_enabled && layout_reusable;
+  const bool can_use_intra_query_cache = can_use_local_result_reuse;
+  const auto can_reuse_shape = [&](const ExecutionResult& result) {
+    // A subsequence can return early and a no-op aggregate forwards its input.
+    // Trimming targets_meta does not trim the physical result they publish.
+    return result.getDataPtr() && result.getDataPtr()->colCount() == body->size();
+  };
+  std::vector<QueryPlanHash> intra_query_cache_keys;
+  if (can_use_intra_query_cache) {
+    if (has_valid_query_plan_dag(body)) {
+      intra_query_cache_keys.push_back(query_plan_dag_hash);
+    }
+    const auto structural_cache_key = get_structural_query_step_cache_key(body);
+    if (structural_cache_key != query_plan_dag_hash) {
+      intra_query_cache_keys.push_back(structural_cache_key);
+    }
+  }
+  if (can_use_intra_query_cache) {
+    for (const auto cache_key : intra_query_cache_keys) {
+      const auto cached_result_it = intra_query_result_cache_.find(cache_key);
+      if (cached_result_it != intra_query_result_cache_.end() &&
+          can_reuse_shape(cached_result_it->second)) {
+        body->setOutputMetainfo(cached_result_it->second.getTargetsMeta());
+        exec_desc.setResult(cached_result_it->second);
+        addTemporaryTable(-body->getId(), exec_desc.getResult().getDataPtr(), body);
+        return;
+      }
+    }
+  }
+  const auto remember_query_step_result = [&]() {
+    if (can_use_intra_query_cache && exec_desc.getResult().getDataPtr()) {
+      for (const auto cache_key : intra_query_cache_keys) {
+        intra_query_result_cache_.emplace(cache_key, exec_desc.getResult());
+      }
+    }
+  };
+  if (dynamic_cast<const RelFilter*>(body)) {
+    const auto prefiltered_it = prefiltered_filter_result_cache_.find(body->getId());
+    if (prefiltered_it != prefiltered_filter_result_cache_.end() &&
+        can_reuse_shape(prefiltered_it->second)) {
+      body->setOutputMetainfo(prefiltered_it->second.getTargetsMeta());
+      exec_desc.setResult(prefiltered_it->second);
+      prefiltered_filter_result_cache_.erase(prefiltered_it);
+      addTemporaryTable(-body->getId(), exec_desc.getResult().getDataPtr(), body);
+      remember_query_step_result();
+      return;
+    }
+  }
+  const auto remember_simple_project_result = [&]() {
+    const auto project = dynamic_cast<const RelProject*>(body);
+    if (!can_use_intra_query_cache || !project || !project->isSimple() ||
+        !exec_desc.getResult().getDataPtr() || project->inputCount() != 1) {
+      return;
+    }
+    auto target_expr_hashes = get_simple_project_expr_hashes(project);
+    if (target_expr_hashes.empty() && project->size() > 0) {
+      return;
+    }
+    projection_result_cache_[project->getInput(0)->toHash()].push_back(
+        {std::move(target_expr_hashes),
+         exec_desc.getResult().getTargetsMeta(),
+         exec_desc.getResult()});
+  };
+  const auto find_prefix_project_result = [&]() -> std::optional<ExecutionResult> {
+    const auto project = dynamic_cast<const RelProject*>(body);
+    if (!can_use_intra_query_cache || !project || !project->isSimple() ||
+        project->inputCount() != 1) {
+      return std::nullopt;
+    }
+    const auto target_expr_hashes = get_simple_project_expr_hashes(project);
+    if (target_expr_hashes.empty() && project->size() > 0) {
+      return std::nullopt;
+    }
+    const auto cache_it = projection_result_cache_.find(project->getInput(0)->toHash());
+    if (cache_it == projection_result_cache_.end()) {
+      return std::nullopt;
+    }
+    const ProjectionResultCacheEntry* best_match = nullptr;
+    for (const auto& entry : cache_it->second) {
+      if (!can_reuse_shape(entry.result) ||
+          entry.target_expr_hashes.size() < target_expr_hashes.size() ||
+          entry.targets_meta.size() < entry.target_expr_hashes.size() ||
+          !std::equal(target_expr_hashes.begin(),
+                      target_expr_hashes.end(),
+                      entry.target_expr_hashes.begin())) {
+        continue;
+      }
+      if (!best_match ||
+          entry.target_expr_hashes.size() < best_match->target_expr_hashes.size()) {
+        best_match = &entry;
+      }
+    }
+    if (!best_match) {
+      return std::nullopt;
+    }
+    auto targets_meta =
+        get_project_prefix_targets_meta(project, best_match->targets_meta);
+    return ExecutionResult(best_match->result.getDataPtr(), targets_meta);
+  };
+  const auto remember_compound_projection_prefix_result =
+      [&](const RelCompound* compound, const ExecutionResult& result) {
+        if (!can_use_intra_query_cache || !compound || compound->isAggregate() ||
+            !result.getDataPtr()) {
+          return;
+        }
+        const auto cache_key = get_compound_projection_prefix_cache_key(compound);
+        if (!cache_key) {
+          return;
+        }
+        compound_projection_result_cache_[*cache_key].push_back(
+            {get_compound_target_expr_hashes(compound), result.getTargetsMeta(), result});
+      };
+  const auto find_compound_projection_prefix_result =
+      [&]() -> std::optional<ExecutionResult> {
+    const auto compound = dynamic_cast<const RelCompound*>(body);
+    if (!can_use_intra_query_cache || !compound || compound->isAggregate()) {
+      return std::nullopt;
+    }
+    const auto cache_key = get_compound_projection_prefix_cache_key(compound);
+    if (!cache_key) {
+      return std::nullopt;
+    }
+    const auto cache_it = compound_projection_result_cache_.find(*cache_key);
+    if (cache_it == compound_projection_result_cache_.end()) {
+      return std::nullopt;
+    }
+    const auto target_expr_hashes = get_compound_target_expr_hashes(compound);
+    const ProjectionResultCacheEntry* best_match = nullptr;
+    for (const auto& entry : cache_it->second) {
+      if (!can_reuse_shape(entry.result) ||
+          entry.target_expr_hashes.size() < target_expr_hashes.size() ||
+          entry.targets_meta.size() < entry.target_expr_hashes.size() ||
+          !std::equal(target_expr_hashes.begin(),
+                      target_expr_hashes.end(),
+                      entry.target_expr_hashes.begin())) {
+        continue;
+      }
+      if (!best_match ||
+          entry.target_expr_hashes.size() < best_match->target_expr_hashes.size()) {
+        best_match = &entry;
+      }
+    }
+    if (!best_match) {
+      return std::nullopt;
+    }
+    auto targets_meta =
+        get_compound_prefix_targets_meta(compound, best_match->targets_meta);
+    return ExecutionResult(best_match->result.getDataPtr(), targets_meta);
+  };
+  const auto remember_aggregate_prefix_result = [&](const RelCompound* compound,
+                                                    const ExecutionResult& result) {
+    if (!can_use_local_result_reuse || !compound || !compound->isAggregate() ||
+        !result.getDataPtr()) {
+      return;
+    }
+    const auto cache_key = get_compound_aggregate_prefix_cache_key(compound);
+    if (!cache_key) {
+      return;
+    }
+    aggregate_prefix_result_cache_[*cache_key].push_back(
+        {get_compound_target_expr_hashes(compound), result.getTargetsMeta(), result});
+  };
+  const auto find_aggregate_prefix_result = [&]() -> std::optional<ExecutionResult> {
+    const auto compound = dynamic_cast<const RelCompound*>(body);
+    if (!can_use_local_result_reuse || !compound || !compound->isAggregate()) {
+      return std::nullopt;
+    }
+    const auto cache_key = get_compound_aggregate_prefix_cache_key(compound);
+    if (!cache_key) {
+      return std::nullopt;
+    }
+    const auto cache_it = aggregate_prefix_result_cache_.find(*cache_key);
+    if (cache_it == aggregate_prefix_result_cache_.end()) {
+      return std::nullopt;
+    }
+    const auto target_expr_hashes = get_compound_target_expr_hashes(compound);
+    const AggregatePrefixResultCacheEntry* best_match = nullptr;
+    for (const auto& entry : cache_it->second) {
+      if (!can_reuse_shape(entry.result) ||
+          entry.target_expr_hashes.size() < target_expr_hashes.size() ||
+          entry.targets_meta.size() < entry.target_expr_hashes.size() ||
+          !std::equal(target_expr_hashes.begin(),
+                      target_expr_hashes.end(),
+                      entry.target_expr_hashes.begin())) {
+        continue;
+      }
+      if (!best_match ||
+          entry.target_expr_hashes.size() < best_match->target_expr_hashes.size()) {
+        best_match = &entry;
+      }
+    }
+    if (!best_match) {
+      return std::nullopt;
+    }
+    auto targets_meta =
+        get_compound_prefix_targets_meta(compound, best_match->targets_meta);
+    return ExecutionResult(best_match->result.getDataPtr(), targets_meta);
+  };
   // let's check whether we have a cached query resultset of the input query
   // note that the resultset recycling for a top sort node query will be handled
   // within executeSort(body) function
-  if (canUseResultsetCache(eo) && has_valid_query_plan_dag(body) &&
+  if (layout_reusable && recycler_enabled && has_valid_query_plan_dag(body) &&
       !dynamic_cast<const RelSort*>(body)) {
     if (auto cached_resultset =
             executor_->getResultSetRecyclerHolder().getCachedQueryResultSet(
@@ -1787,7 +2403,39 @@ void RelAlgExecutor::executeRelAlgStep(const RaExecutionSequence& seq,
             *render_info, copied_target_exprs, cached_resultset->getTargetMetaInfo());
       }
       exec_desc.setResult({cached_resultset, cached_resultset->getTargetMetaInfo()});
-      addTemporaryTable(-body->getId(), exec_desc.getResult().getDataPtr());
+      addTemporaryTable(-body->getId(), exec_desc.getResult().getDataPtr(), body);
+      return;
+    }
+  }
+  if (auto prefix_project_result = find_prefix_project_result()) {
+    body->setOutputMetainfo(prefix_project_result->getTargetsMeta());
+    exec_desc.setResult(*prefix_project_result);
+    addTemporaryTable(-body->getId(), exec_desc.getResult().getDataPtr(), body);
+    remember_query_step_result();
+    return;
+  }
+  if (auto compound_projection_result = find_compound_projection_prefix_result()) {
+    body->setOutputMetainfo(compound_projection_result->getTargetsMeta());
+    exec_desc.setResult(*compound_projection_result);
+    addTemporaryTable(-body->getId(), exec_desc.getResult().getDataPtr(), body);
+    remember_query_step_result();
+    return;
+  }
+  if (auto aggregate_prefix_result = find_aggregate_prefix_result()) {
+    body->setOutputMetainfo(aggregate_prefix_result->getTargetsMeta());
+    exec_desc.setResult(*aggregate_prefix_result);
+    addTemporaryTable(-body->getId(), exec_desc.getResult().getDataPtr(), body);
+    remember_query_step_result();
+    return;
+  }
+  if (const auto project_body = dynamic_cast<const RelProject*>(body)) {
+    const auto next_step_idx = step_idx + 1;
+    const auto next_aggregate = next_step_idx < seq.size()
+                                    ? dynamic_cast<const RelAggregate*>(
+                                          seq.getDescriptor(next_step_idx)->getBody())
+                                    : nullptr;
+    if (can_fuse_aggregate_input_project(next_aggregate, project_body)) {
+      createProjectWorkUnit(project_body, SortInfo(), eo_copied);
       return;
     }
   }
@@ -1796,7 +2444,7 @@ void RelAlgExecutor::executeRelAlgStep(const RaExecutionSequence& seq,
   // note that dist-mode determines device_ids before entering this function
   // i.e., RelAlgExecutor::executeRelAlgQuerySingleStep
   // in such case, `skip_device_id_selection` is set to true and we skip this process
-  if (is_update_or_delete_or_window_query_step(body)) {
+  if (should_force_cpu_for_query_step(body)) {
     co_copied.device_type = ExecutorDeviceType::CPU;
   }
   if (!skip_device_id_selection) {
@@ -1805,12 +2453,7 @@ void RelAlgExecutor::executeRelAlgStep(const RaExecutionSequence& seq,
     executor_->clearDevicesToUse();
     if (!(dynamic_cast<const RelLogicalValues*>(body) ||
           dynamic_cast<const RelModify*>(body))) {
-      auto body_for_metadata_gen = body;
-      if (dynamic_cast<const RelSort*>(body)) {
-        // RelSort is handled without executing kernel
-        // but we need to process its input node
-        body_for_metadata_gen = body->getInput(0);
-      }
+      auto body_for_metadata_gen = get_body_for_device_selection_metadata(body);
       CHECK(body_for_metadata_gen);
       auto input_to_nest_level = get_input_nest_levels(body_for_metadata_gen, {});
       std::tie(input_descs, input_col_descs, std::ignore) =
@@ -1826,12 +2469,182 @@ void RelAlgExecutor::executeRelAlgStep(const RaExecutionSequence& seq,
 #endif
   }
 #if HAVE_CUDA
-  ScopeGuard resetCudaAllocator = [this, &skip_device_id_selection, &co_copied]() {
-    if (!skip_device_id_selection && co_copied.device_type == ExecutorDeviceType::GPU) {
+  const bool initialized_cuda_allocator =
+      !skip_device_id_selection && co_copied.device_type == ExecutorDeviceType::GPU;
+  ScopeGuard resetCudaAllocator = [this, initialized_cuda_allocator]() {
+    if (initialized_cuda_allocator) {
       executor_->clearCudaAllocator();
     }
   };
 #endif
+
+  const auto make_next_filter_for_aggregate = [&](const RelAlgNode* aggregate_node)
+      -> std::pair<const RelAlgNode*, std::optional<ResultSetEntryFilter>> {
+    const auto next_step_idx = step_idx + 1;
+    const auto next_node = next_step_idx < seq.size()
+                               ? seq.getDescriptor(next_step_idx)->getBody()
+                               : nullptr;
+    if (!g_enable_result_reduction_pipeline) {
+      return {next_node, std::nullopt};
+    }
+    auto entry_filter =
+        make_result_set_entry_filter_for_next_node(next_node, aggregate_node);
+    return {next_node, std::move(entry_filter)};
+  };
+  const auto next_node_consumes_source = [](const RelAlgNode* next_node,
+                                            const RelAlgNode* source_node) {
+    if (!next_node || !source_node) {
+      return false;
+    }
+    const auto same_node = [](const RelAlgNode* lhs, const RelAlgNode* rhs) {
+      return lhs && rhs && (lhs == rhs || lhs->getId() == rhs->getId());
+    };
+    std::vector<const RelAlgNode*> stack{next_node};
+    std::unordered_set<const RelAlgNode*> visited;
+    while (!stack.empty()) {
+      const auto current_node = stack.back();
+      stack.pop_back();
+      if (!current_node || !visited.insert(current_node).second) {
+        continue;
+      }
+      if (same_node(current_node, source_node)) {
+        return true;
+      }
+      for (size_t input_idx = 0; input_idx < current_node->inputCount(); ++input_idx) {
+        stack.push_back(current_node->getInput(input_idx));
+      }
+    }
+    return false;
+  };
+  std::function<bool(const RelAlgNode*, const RelAlgNode*)>
+      next_node_can_consume_device_resident_result =
+          [&](const RelAlgNode* next_node, const RelAlgNode* source_node) {
+            if (!next_node_consumes_source(next_node, source_node)) {
+              return false;
+            }
+            const auto sort = dynamic_cast<const RelSort*>(next_node);
+            if (sort) {
+              if (sort->getLimit().has_value()) {
+                return true;
+              }
+              CHECK_EQ(size_t(1), sort->inputCount());
+              return next_node_can_consume_device_resident_result(sort->getInput(0),
+                                                                  source_node);
+            }
+            return dynamic_cast<const RelFilter*>(next_node) ||
+                   dynamic_cast<const RelProject*>(next_node) ||
+                   dynamic_cast<const RelAggregate*>(next_node) ||
+                   dynamic_cast<const RelCompound*>(next_node) ||
+                   dynamic_cast<const RelJoin*>(next_node) ||
+                   dynamic_cast<const RelLeftDeepInnerJoin*>(next_node);
+          };
+  const auto downstream_node_can_consume_device_resident_result =
+      [&](const RelAlgNode* source_node) {
+        if (!g_enable_result_reduction_pipeline) {
+          return false;
+        }
+        for (auto future_step_idx = step_idx + 1; future_step_idx < seq.size();
+             ++future_step_idx) {
+          const auto future_node = seq.getDescriptor(future_step_idx)->getBody();
+          if (!next_node_consumes_source(future_node, source_node)) {
+            continue;
+          }
+          if (next_node_can_consume_device_resident_result(future_node, source_node)) {
+            return true;
+          }
+        }
+        return false;
+      };
+  const auto downstream_device_resident_output_columns =
+      [&](const RelAlgNode* source_node) {
+        std::vector<size_t> column_indices;
+        if (!g_enable_result_reduction_pipeline || !source_node) {
+          return column_indices;
+        }
+        const auto source_table_id = -static_cast<int32_t>(source_node->getId());
+        for (auto future_step_idx = step_idx + 1; future_step_idx < seq.size();
+             ++future_step_idx) {
+          const auto future_node = seq.getDescriptor(future_step_idx)->getBody();
+          if (!next_node_can_consume_device_resident_result(future_node, source_node) ||
+              should_force_cpu_for_query_step(future_node) ||
+              dynamic_cast<const RelLogicalValues*>(future_node) ||
+              dynamic_cast<const RelModify*>(future_node)) {
+            continue;
+          }
+          const auto metadata_node = get_body_for_device_selection_metadata(future_node);
+          if (!metadata_node) {
+            continue;
+          }
+          if (const auto aggregate = dynamic_cast<const RelAggregate*>(metadata_node)) {
+            CHECK_EQ(size_t(1), aggregate->inputCount());
+            const auto aggregate_input = aggregate->getInput(0);
+            const auto append_source_column = [&](const unsigned input_idx) {
+              const auto resolved_input =
+                  resolve_output_reference_for_descriptor(aggregate_input, input_idx);
+              const auto resolved_source = resolved_input.getSourceNode();
+              if (resolved_source && (resolved_source == source_node ||
+                                      resolved_source->getId() == source_node->getId())) {
+                column_indices.push_back(resolved_input.getIndex());
+              }
+            };
+            for (size_t group_idx = 0; group_idx < aggregate->getGroupByCount();
+                 ++group_idx) {
+              append_source_column(static_cast<unsigned>(group_idx));
+            }
+            for (const auto& agg_expr : aggregate->getAggExprs()) {
+              for (size_t operand_idx = 0; operand_idx < agg_expr->size();
+                   ++operand_idx) {
+                const auto input_idx = agg_expr->getOperand(operand_idx);
+                CHECK_GE(input_idx, 0);
+                append_source_column(static_cast<unsigned>(input_idx));
+              }
+            }
+            continue;
+          }
+          const auto input_to_nest_level = get_input_nest_levels(metadata_node, {});
+          std::list<std::shared_ptr<const InputColDescriptor>> input_columns;
+          std::tie(std::ignore, input_columns, std::ignore) =
+              get_input_desc(metadata_node, input_to_nest_level, {});
+          for (const auto& input_column : input_columns) {
+            CHECK(input_column);
+            if (input_column->getScanDesc().getTableKey().table_id == source_table_id &&
+                input_column->getColId() >= 0) {
+              column_indices.push_back(static_cast<size_t>(input_column->getColId()));
+            }
+          }
+        }
+        std::sort(column_indices.begin(), column_indices.end());
+        column_indices.erase(std::unique(column_indices.begin(), column_indices.end()),
+                             column_indices.end());
+        return column_indices;
+      };
+
+  const auto prefilter_aggregate_result_for_next_filter =
+      [&](const RelAlgNode* next_node,
+          const std::optional<ResultSetEntryFilter>& entry_filter,
+          ExecutionResult aggregate_result) -> ExecutionResult {
+    if (entry_filter) {
+      auto rows = aggregate_result.getDataPtr();
+      if (rows) {
+        if (rows->isEntryFilterApplied()) {
+          if (dynamic_cast<const RelFilter*>(next_node)) {
+            prefiltered_filter_result_cache_[next_node->getId()] = aggregate_result;
+          }
+        } else if (auto filtered_rows =
+                       rows->compactBaselineHashForReduction(0, &*entry_filter)) {
+          aggregate_result = ExecutionResult(std::move(filtered_rows),
+                                             aggregate_result.getTargetsMeta());
+          if (dynamic_cast<const RelFilter*>(next_node)) {
+            prefiltered_filter_result_cache_[next_node->getId()] = aggregate_result;
+          }
+        } else if (auto compacted_rows = rows->compactBaselineHashForReduction(0)) {
+          aggregate_result = ExecutionResult(std::move(compacted_rows),
+                                             aggregate_result.getTargetsMeta());
+        }
+      }
+    }
+    return aggregate_result;
+  };
 
   const auto compound = dynamic_cast<const RelCompound*>(body);
   if (compound) {
@@ -1840,8 +2653,29 @@ void RelAlgExecutor::executeRelAlgStep(const RaExecutionSequence& seq,
     } else if (compound->isUpdateViaSelect()) {
       executeUpdate(compound, co_copied, eo_copied, queue_time_ms);
     } else {
-      exec_desc.setResult(
-          executeCompound(compound, co_copied, eo_copied, render_info, queue_time_ms));
+      const auto [next_filter_node, entry_filter] =
+          compound->isAggregate()
+              ? make_next_filter_for_aggregate(compound)
+              : std::pair<const RelAlgNode*, std::optional<ResultSetEntryFilter>>{
+                    nullptr, std::nullopt};
+      const auto defer_gpu_host_storage =
+          downstream_node_can_consume_device_resident_result(compound);
+      const auto device_resident_output_columns =
+          downstream_device_resident_output_columns(compound);
+      auto compound_result = executeCompound(compound,
+                                             co_copied,
+                                             eo_copied,
+                                             render_info,
+                                             queue_time_ms,
+                                             entry_filter ? &*entry_filter : nullptr,
+                                             defer_gpu_host_storage,
+                                             device_resident_output_columns,
+                                             root_sort_info);
+      if (!compound_result.isFilterPushDownEnabled() && compound->isAggregate()) {
+        compound_result = prefilter_aggregate_result_for_next_filter(
+            next_filter_node, entry_filter, std::move(compound_result));
+      }
+      exec_desc.setResult(compound_result);
       VLOG(3) << "Returned from executeCompound(), addTemporaryTable("
               << static_cast<int>(-compound->getId()) << ", ...)"
               << " exec_desc.getResult().getDataPtr()->rowCount()="
@@ -1849,7 +2683,12 @@ void RelAlgExecutor::executeRelAlgStep(const RaExecutionSequence& seq,
       if (exec_desc.getResult().isFilterPushDownEnabled()) {
         return;
       }
-      addTemporaryTable(-compound->getId(), exec_desc.getResult().getDataPtr());
+      addTemporaryTable(-compound->getId(), exec_desc.getResult().getDataPtr(), compound);
+      remember_query_step_result();
+      if (!entry_filter.has_value()) {
+        remember_compound_projection_prefix_result(compound, exec_desc.getResult());
+        remember_aggregate_prefix_result(compound, exec_desc.getResult());
+      }
     }
     return;
   }
@@ -1883,8 +2722,15 @@ void RelAlgExecutor::executeRelAlgStep(const RaExecutionSequence& seq,
           }
         }
       }
-      exec_desc.setResult(executeProject(
-          project, co_copied, eo_copied, render_info, queue_time_ms, prev_count));
+      const auto device_resident_output_columns =
+          downstream_device_resident_output_columns(project);
+      exec_desc.setResult(executeProject(project,
+                                         co_copied,
+                                         eo_copied,
+                                         render_info,
+                                         queue_time_ms,
+                                         prev_count,
+                                         device_resident_output_columns));
       VLOG(3) << "Returned from executeProject(), addTemporaryTable("
               << static_cast<int>(-project->getId()) << ", ...)"
               << " exec_desc.getResult().getDataPtr()->rowCount()="
@@ -1892,22 +2738,41 @@ void RelAlgExecutor::executeRelAlgStep(const RaExecutionSequence& seq,
       if (exec_desc.getResult().isFilterPushDownEnabled()) {
         return;
       }
-      addTemporaryTable(-project->getId(), exec_desc.getResult().getDataPtr());
+      addTemporaryTable(-project->getId(), exec_desc.getResult().getDataPtr(), project);
+      remember_query_step_result();
+      remember_simple_project_result();
     }
     return;
   }
   const auto aggregate = dynamic_cast<const RelAggregate*>(body);
   if (aggregate) {
-    exec_desc.setResult(
-        executeAggregate(aggregate, co_copied, eo_copied, render_info, queue_time_ms));
-    addTemporaryTable(-aggregate->getId(), exec_desc.getResult().getDataPtr());
+    const auto [next_filter_node, entry_filter] =
+        make_next_filter_for_aggregate(aggregate);
+    const auto defer_gpu_host_storage =
+        downstream_node_can_consume_device_resident_result(aggregate);
+    const auto device_resident_output_columns =
+        downstream_device_resident_output_columns(aggregate);
+    auto aggregate_result = executeAggregate(aggregate,
+                                             co_copied,
+                                             eo_copied,
+                                             render_info,
+                                             queue_time_ms,
+                                             entry_filter ? &*entry_filter : nullptr,
+                                             defer_gpu_host_storage,
+                                             device_resident_output_columns,
+                                             root_sort_info);
+    exec_desc.setResult(prefilter_aggregate_result_for_next_filter(
+        next_filter_node, entry_filter, std::move(aggregate_result)));
+    addTemporaryTable(-aggregate->getId(), exec_desc.getResult().getDataPtr(), aggregate);
+    remember_query_step_result();
     return;
   }
   const auto filter = dynamic_cast<const RelFilter*>(body);
   if (filter) {
     exec_desc.setResult(
         executeFilter(filter, co_copied, eo_copied, render_info, queue_time_ms));
-    addTemporaryTable(-filter->getId(), exec_desc.getResult().getDataPtr());
+    addTemporaryTable(-filter->getId(), exec_desc.getResult().getDataPtr(), filter);
+    remember_query_step_result();
     return;
   }
   const auto sort = dynamic_cast<const RelSort*>(body);
@@ -1917,13 +2782,16 @@ void RelAlgExecutor::executeRelAlgStep(const RaExecutionSequence& seq,
     if (exec_desc.getResult().isFilterPushDownEnabled()) {
       return;
     }
-    addTemporaryTable(-sort->getId(), exec_desc.getResult().getDataPtr());
+    addTemporaryTable(-sort->getId(), exec_desc.getResult().getDataPtr(), sort);
+    remember_query_step_result();
     return;
   }
   const auto logical_values = dynamic_cast<const RelLogicalValues*>(body);
   if (logical_values) {
     exec_desc.setResult(executeLogicalValues(logical_values, eo_copied));
-    addTemporaryTable(-logical_values->getId(), exec_desc.getResult().getDataPtr());
+    addTemporaryTable(
+        -logical_values->getId(), exec_desc.getResult().getDataPtr(), logical_values);
+    remember_query_step_result();
     return;
   }
   const auto modify = dynamic_cast<const RelModify*>(body);
@@ -1935,14 +2803,18 @@ void RelAlgExecutor::executeRelAlgStep(const RaExecutionSequence& seq,
   if (logical_union) {
     exec_desc.setResult(executeUnion(
         logical_union, seq, co_copied, eo_copied, render_info, queue_time_ms));
-    addTemporaryTable(-logical_union->getId(), exec_desc.getResult().getDataPtr());
+    addTemporaryTable(
+        -logical_union->getId(), exec_desc.getResult().getDataPtr(), logical_union);
+    remember_query_step_result();
     return;
   }
   const auto table_func = dynamic_cast<const RelTableFunction*>(body);
   if (table_func) {
     exec_desc.setResult(
         executeTableFunction(table_func, co_copied, eo_copied, queue_time_ms));
-    addTemporaryTable(-table_func->getId(), exec_desc.getResult().getDataPtr());
+    addTemporaryTable(
+        -table_func->getId(), exec_desc.getResult().getDataPtr(), table_func);
+    remember_query_step_result();
     return;
   }
   LOG(FATAL) << "Unhandled body type: "
@@ -1959,7 +2831,7 @@ void RelAlgExecutor::handleNop(RaExecutionDesc& ed) {
   const auto it = temporary_tables_.find(-input->getId());
   CHECK(it != temporary_tables_.end());
   // set up temp table as it could be used by the outer query or next step
-  addTemporaryTable(-body->getId(), it->second);
+  addTemporaryTable(-body->getId(), it->second, body);
 
   ed.setResult({it->second, input->getOutputMetainfo()});
 }
@@ -2023,11 +2895,81 @@ std::shared_ptr<Analyzer::Expr> cast_dict_to_none(
   return input;
 }
 
+const RelAlgNode* terminal_node(RelAlgDag* dag) {
+  // Single-step execution and nested subqueries can have a hint-only DAG.
+  return dag && !dag->getNodes().empty() ? dag->getNodes().back().get() : nullptr;
+}
+
+bool is_final_result_input(const RelAlgNode* root, const RelAlgNode* node) {
+  const auto* sort = dynamic_cast<const RelSort*>(root);
+  return root == node || (sort && sort->inputCount() == 1 && sort->getInput(0) == node);
+}
+
+// Build the product from the original factors, before ordinary arithmetic
+// translation coerces them to a common type. SQL casts remain part of each factor.
+std::shared_ptr<Analyzer::BinOper> wide_decimal_product(
+    const RexScalar* rex,
+    const RelAlgTranslator& translator,
+    const bool for_sum,
+    const unsigned depth = 0) {
+  const auto* op = dynamic_cast<const RexOperator*>(rex);
+  if (!op || op->getOperator() != kMULTIPLY || op->size() != 2 || depth >= 2) {
+    return nullptr;
+  }
+  const auto factor = [&](const RexScalar* source) -> std::shared_ptr<Analyzer::Expr> {
+    if (const auto* child = dynamic_cast<const RexOperator*>(source);
+        child && child->getOperator() == kMULTIPLY) {
+      return wide_decimal_product(source, translator, for_sum, depth + 1);
+    }
+    return translator.translate(source);
+  };
+  auto lhs = factor(op->getOperand(0));
+  auto rhs = factor(op->getOperand(1));
+  if (!Analyzer::BinOper::supports_wide_decimal_product(lhs.get(), rhs.get())) {
+    return nullptr;
+  }
+  if (!for_sum && !depth &&
+      lhs->get_type_info().get_dimension() + rhs->get_type_info().get_dimension() <=
+          std::numeric_limits<int64_t>::digits10) {
+    return nullptr;
+  }
+  return Analyzer::BinOper::make_wide_decimal_product(std::move(lhs), std::move(rhs));
+}
+
+std::shared_ptr<Analyzer::Expr> wide_decimal_target(const RexScalar* rex,
+                                                    const RelAlgTranslator& translator,
+                                                    bool for_sum) {
+  const auto* op = dynamic_cast<const RexOperator*>(rex);
+  if (op && op->getOperator() == kCAST && op->size() == 1) {
+    auto dest = op->getType();
+    if (dest.is_decimal() && dest.get_dimension() > 0 &&
+        dest.get_dimension() <= std::numeric_limits<int64_t>::digits10) {
+      if (auto product = wide_decimal_product(op->getOperand(0), translator, for_sum)) {
+        dest.set_notnull(product->get_type_info().get_notnull());
+        return makeExpr<Analyzer::UOper>(dest, false, kCAST, std::move(product));
+      }
+    }
+    return nullptr;
+  }
+  return wide_decimal_product(rex, translator, for_sum);
+}
+
+bool is_decimal_product_input(const RexScalar* rex, const RelAlgTranslator& translator) {
+  auto op = dynamic_cast<const RexOperator*>(rex);
+  if (op && op->getOperator() == kCAST && op->size() == 1 && op->getType().is_decimal()) {
+    op = dynamic_cast<const RexOperator*>(op->getOperand(0));
+  }
+  return op && op->getOperator() == kMULTIPLY && op->size() == 2 &&
+         translator.translate(op->getOperand(0))->get_type_info().is_decimal() &&
+         translator.translate(op->getOperand(1))->get_type_info().is_decimal();
+}
+
 template <class RA>
 std::vector<std::shared_ptr<Analyzer::Expr>> translate_scalar_sources(
     const RA* ra_node,
     const RelAlgTranslator& translator,
-    const ::ExecutorType executor_type) {
+    const ::ExecutorType executor_type,
+    const bool terminal_projection = false) {
   std::vector<std::shared_ptr<Analyzer::Expr>> scalar_sources;
   const size_t scalar_sources_size = get_scalar_sources_size(ra_node);
   VLOG(3) << "get_scalar_sources_size("
@@ -2041,6 +2983,12 @@ std::vector<std::shared_ptr<Analyzer::Expr>> translate_scalar_sources(
       continue;
     }
 
+    if (terminal_projection) {
+      if (auto product = wide_decimal_target(scalar_rex, translator, false)) {
+        scalar_sources.push_back(std::move(product));
+        continue;
+      }
+    }
     const auto scalar_expr =
         rewrite_array_elements(translator.translate(scalar_rex).get());
     const auto rewritten_expr = rewrite_expr(scalar_expr.get());
@@ -2127,15 +3075,45 @@ std::vector<Analyzer::Expr*> translate_targets(
     const std::list<std::shared_ptr<Analyzer::Expr>>& groupby_exprs,
     const RelCompound* compound,
     const RelAlgTranslator& translator,
-    const ExecutorType executor_type) {
+    const ExecutorType executor_type,
+    const bool terminal_native,
+    const bool local_native) {
   std::vector<Analyzer::Expr*> target_exprs;
   for (size_t i = 0; i < compound->size(); ++i) {
     const auto target_rex = compound->getTargetExpr(i);
     const auto target_rex_agg = dynamic_cast<const RexAgg*>(target_rex);
     std::shared_ptr<Analyzer::Expr> target_expr;
     if (target_rex_agg) {
-      target_expr =
-          RelAlgTranslator::translateAggregateRex(target_rex_agg, scalar_sources);
+      const auto kind = target_rex_agg->getKind();
+      const bool average =
+          g_enable_scalable_decimal_ops && kind == kAVG && !target_rex_agg->isDistinct();
+      if (target_rex_agg->size() == 1 &&
+          (average ||
+           (terminal_native && ((kind == kSUM && !target_rex_agg->isDistinct()) ||
+                                shared::is_any<kMIN, kMAX>(kind))))) {
+        const size_t idx = target_rex_agg->getOperand(0);
+        if (auto product = wide_decimal_target(
+                compound->getScalarSource(idx), translator, kind == kSUM || average)) {
+          if (average && !local_native) {
+            throw std::runtime_error(
+                "Scalable DECIMAL product AVG requires a local native aggregate");
+          }
+          // Another aggregate can consume the same source with different semantics.
+          auto aggregate_sources = scalar_sources;
+          aggregate_sources.at(idx) = std::move(product);
+          target_expr =
+              RelAlgTranslator::translateAggregateRex(target_rex_agg, aggregate_sources);
+        } else if (average &&
+                   is_decimal_product_input(compound->getScalarSource(idx), translator)) {
+          throw std::runtime_error(
+              "Unsupported DECIMAL product for scalable AVG: expected two or three "
+              "DECIMAL factors of precision <= 18 and combined scale <= 38");
+        }
+      }
+      if (!target_expr) {
+        target_expr =
+            RelAlgTranslator::translateAggregateRex(target_rex_agg, scalar_sources);
+      }
     } else {
       const auto target_rex_scalar = dynamic_cast<const RexScalar*>(target_rex);
       const auto target_rex_ref = dynamic_cast<const RexRef*>(target_rex_scalar);
@@ -2145,7 +3123,8 @@ std::vector<Analyzer::Expr*> translate_targets(
         CHECK_LE(ref_idx, groupby_exprs.size());
         const auto groupby_expr = *std::next(groupby_exprs.begin(), ref_idx - 1);
         target_expr = var_ref(groupby_expr.get(), Analyzer::Var::kGROUPBY, ref_idx);
-      } else {
+      } else if (!terminal_native || !(target_expr = wide_decimal_target(
+                                           target_rex_scalar, translator, false))) {
         target_expr =
             rewrite_array_elements(translator.translate(target_rex_scalar).get());
         auto rewritten_expr = rewrite_expr(target_expr.get());
@@ -2308,7 +3287,6 @@ void RelAlgExecutor::executeUpdate(const RelAlgNode* node,
           auto eo = eo_in;
           if (dml_transaction_parameters_->tableIsTemporary()) {
             eo.output_columnar_hint = true;
-            VLOG(1) << "Disable lazy fetch: temporary table update query detected";
             co_project.allow_lazy_fetch = false;
             co_project.filter_on_deleted_column =
                 false;  // project the entire delete column for columnar update
@@ -2530,30 +3508,81 @@ void RelAlgExecutor::executeDelete(const RelAlgNode* node,
   }
 }
 
-ExecutionResult RelAlgExecutor::executeCompound(const RelCompound* compound,
-                                                const CompilationOptions& co,
-                                                const ExecutionOptions& eo,
-                                                RenderInfo* render_info,
-                                                const int64_t queue_time_ms) {
+ExecutionResult RelAlgExecutor::executeCompound(
+    const RelCompound* compound,
+    const CompilationOptions& co,
+    const ExecutionOptions& eo,
+    RenderInfo* render_info,
+    const int64_t queue_time_ms,
+    const ResultSetEntryFilter* deferred_sparse_baseline_filter,
+    const bool defer_gpu_baseline_hash_host_storage_before_copy,
+    const std::vector<size_t>& device_resident_output_column_indices,
+    const SortInfo& root_sort_info) {
   auto timer = DEBUG_TIMER(__func__);
-  const auto work_unit = createCompoundWorkUnit(compound, SortInfo(), eo);
+  auto work_unit = createCompoundWorkUnit(compound, root_sort_info, eo);
+  work_unit.exe_unit.defer_sparse_baseline_append_compaction =
+      deferred_sparse_baseline_filter != nullptr;
+  work_unit.exe_unit.defer_gpu_baseline_hash_host_storage_before_copy =
+      defer_gpu_baseline_hash_host_storage_before_copy;
+  work_unit.exe_unit.device_resident_output_column_indices =
+      device_resident_output_column_indices;
+  if (deferred_sparse_baseline_filter) {
+    work_unit.exe_unit.deferred_sparse_baseline_filter = *deferred_sparse_baseline_filter;
+  }
   CompilationOptions co_compound = co;
-  return executeWorkUnit(work_unit,
-                         compound->getOutputMetainfo(),
-                         compound->isAggregate(),
-                         co_compound,
-                         eo,
-                         render_info,
-                         queue_time_ms);
+  auto result = executeWorkUnit(work_unit,
+                                compound->getOutputMetainfo(),
+                                compound->isAggregate(),
+                                co_compound,
+                                eo,
+                                render_info,
+                                queue_time_ms);
+  const auto root = terminal_node(query_dag_.get());
+  if (g_enable_scalable_decimal_ops && !eo.just_explain && !eo.just_validate &&
+      !eo.just_calcite_explain && !result.isFilterPushDownEnabled() && !result.empty() &&
+      !is_final_result_input(root, compound) &&
+      !wide_decimal_project::match(root, compound)) {
+    const auto& rows = result.getRows();
+    const auto& targets = rows->getTargetInfos();
+    if (std::any_of(targets.begin(), targets.end(), [](const auto& target) {
+          return target.wide_decimal_layout == WideDecimalLayout::Avg256;
+        })) {
+      // A downstream SQL operator consumes a DOUBLE, never the five partial words.
+      wide_decimal_project::Plan identity;
+      for (size_t i = 0; i < targets.size(); ++i) {
+        identity.push_back({i, std::nullopt});
+      }
+      const auto& meta = result.getTargetsMeta();
+      auto scalar =
+          rows->projectWideDecimal(identity, meta, executor_, eo.output_columnar_hint);
+      scalar->setQueueTime(queue_time_ms);
+      return {std::move(scalar), meta};
+    }
+  }
+  return result;
 }
 
-ExecutionResult RelAlgExecutor::executeAggregate(const RelAggregate* aggregate,
-                                                 const CompilationOptions& co,
-                                                 const ExecutionOptions& eo,
-                                                 RenderInfo* render_info,
-                                                 const int64_t queue_time_ms) {
+ExecutionResult RelAlgExecutor::executeAggregate(
+    const RelAggregate* aggregate,
+    const CompilationOptions& co,
+    const ExecutionOptions& eo,
+    RenderInfo* render_info,
+    const int64_t queue_time_ms,
+    const ResultSetEntryFilter* deferred_sparse_baseline_filter,
+    const bool defer_gpu_baseline_hash_host_storage_before_copy,
+    const std::vector<size_t>& device_resident_output_column_indices,
+    const SortInfo& root_sort_info) {
   auto timer = DEBUG_TIMER(__func__);
-  const auto work_unit = createAggregateWorkUnit(aggregate, SortInfo(), eo.just_explain);
+  auto work_unit = createAggregateWorkUnit(aggregate, root_sort_info, eo.just_explain);
+  work_unit.exe_unit.defer_sparse_baseline_append_compaction =
+      deferred_sparse_baseline_filter != nullptr;
+  work_unit.exe_unit.defer_gpu_baseline_hash_host_storage_before_copy =
+      defer_gpu_baseline_hash_host_storage_before_copy;
+  work_unit.exe_unit.device_resident_output_column_indices =
+      device_resident_output_column_indices;
+  if (deferred_sparse_baseline_filter) {
+    work_unit.exe_unit.deferred_sparse_baseline_filter = *deferred_sparse_baseline_filter;
+  }
   return executeWorkUnit(work_unit,
                          aggregate->getOutputMetainfo(),
                          true,
@@ -2574,6 +3603,91 @@ bool is_window_execution_unit(const RelAlgExecutionUnit& ra_exe_unit) {
                      });
 }
 
+bool window_frame_covers_whole_partition(const Analyzer::WindowFunction* window_func) {
+  CHECK(window_func);
+  if (!window_func->hasFraming()) {
+    return true;
+  }
+  return window_func->getFrameStartBound()->getBoundType() ==
+             SqlWindowFrameBoundType::UNBOUNDED_PRECEDING &&
+         window_func->getFrameEndBound()->getBoundType() ==
+             SqlWindowFrameBoundType::UNBOUNDED_FOLLOWING;
+}
+
+bool window_partition_extrema_input_type_supported(const SQLTypeInfo& ti) {
+  if (ti.is_fp()) {
+    return ti.get_type() == kDOUBLE && ti.get_size() == 8;
+  }
+  return ti.get_size() == 8 &&
+         (ti.is_integer() || ti.is_decimal() || ti.is_time_or_date() || ti.is_boolean());
+}
+
+bool window_function_can_precompute_partition_extrema_on_gpu(
+    const Analyzer::WindowFunction* window_func) {
+  CHECK(window_func);
+  switch (window_func->getKind()) {
+    case SqlWindowFunctionKind::MIN:
+    case SqlWindowFunctionKind::MAX:
+      break;
+    default:
+      return false;
+  }
+  if (window_func->isMissingValueFillingFunction() ||
+      !window_func->getOrderKeys().empty() || !window_func->getCollation().empty() ||
+      !window_frame_covers_whole_partition(window_func) ||
+      window_func->getArgs().size() != 1) {
+    return false;
+  }
+  if (!dynamic_cast<const Analyzer::ColumnVar*>(window_func->getArgs().front().get())) {
+    return false;
+  }
+  return window_partition_extrema_input_type_supported(
+      window_func->getArgs().front()->get_type_info());
+}
+
+#ifdef HAVE_CUDA
+bool window_function_can_execute_on_gpu(const Analyzer::WindowFunction* window_func) {
+  CHECK(window_func);
+  if (window_func->getKind() == SqlWindowFunctionKind::MIN ||
+      window_func->getKind() == SqlWindowFunctionKind::MAX) {
+    return window_function_can_precompute_partition_extrema_on_gpu(window_func);
+  }
+  if (!is_gpu_window_function_kind_supported(window_func->getKind())) {
+    return false;
+  }
+  return !window_func->hasFraming() && !window_func->isMissingValueFillingFunction();
+}
+#endif
+
+bool can_execute_window_unit_on_single_gpu(const RelAlgExecutionUnit& ra_exe_unit,
+                                           const Executor* executor) {
+#ifdef HAVE_CUDA
+  if (!g_enable_result_reduction_pipeline || !executor->getDataMgr()->getCudaMgr()) {
+    return false;
+  }
+  if (!executor->isDevicesToUseInitialized() ||
+      executor->getAvailableDevicesToProcessQuery().size() != 1) {
+    return false;
+  }
+  bool saw_window = false;
+  for (const auto target_expr : ra_exe_unit.target_exprs) {
+    const auto window_func = dynamic_cast<const Analyzer::WindowFunction*>(target_expr);
+    if (!window_func) {
+      continue;
+    }
+    saw_window = true;
+    if (!window_function_can_execute_on_gpu(window_func)) {
+      return false;
+    }
+  }
+  return saw_window;
+#else
+  static_cast<void>(ra_exe_unit);
+  static_cast<void>(executor);
+  return false;
+#endif
+}
+
 }  // namespace
 
 ExecutionResult RelAlgExecutor::executeProject(
@@ -2582,9 +3696,42 @@ ExecutionResult RelAlgExecutor::executeProject(
     const ExecutionOptions& eo,
     RenderInfo* render_info,
     const int64_t queue_time_ms,
-    const std::optional<size_t> previous_count) {
+    const std::optional<size_t> previous_count,
+    const std::vector<size_t>& device_resident_output_column_indices) {
   auto timer = DEBUG_TIMER(__func__);
+  if (g_enable_scalable_decimal_ops && project->inputCount() == 1) {
+    const auto input = dynamic_cast<const RelCompound*>(project->getInput(0));
+    const auto it =
+        input ? temporary_tables_.find(-input->getId()) : temporary_tables_.end();
+    if (it != temporary_tables_.end() && it->second) {
+      const auto& rows = it->second;
+      const auto& targets = rows->getTargetInfos();
+      if (std::any_of(targets.begin(), targets.end(), [](const auto& target) {
+            return target.wide_decimal_layout != WideDecimalLayout::None;
+          })) {
+        const auto plan = wide_decimal_project::match(project, input);
+        if (!query_dag_ || project != &query_dag_->getRootNode() || !plan ||
+            eo.just_explain || eo.just_validate || eo.just_calcite_explain ||
+            render_info || eo.executor_type != ExecutorType::Native) {
+          throw std::runtime_error("Unsupported consumer of a wide DECIMAL aggregate");
+        }
+        std::vector<TargetMetaInfo> meta;
+        for (size_t i = 0; i < plan->size(); ++i) {
+          const auto& slot = plan->at(i);
+          meta.emplace_back(project->getFieldName(i),
+                            slot.cast.value_or(rows->getColType(slot.input)));
+        }
+        auto projected =
+            rows->projectWideDecimal(*plan, meta, executor_, eo.output_columnar_hint);
+        project->setOutputMetainfo(meta);
+        projected->setQueueTime(queue_time_ms);
+        return {projected, meta};
+      }
+    }
+  }
   auto work_unit = createProjectWorkUnit(project, SortInfo(), eo);
+  work_unit.exe_unit.device_resident_output_column_indices =
+      device_resident_output_column_indices;
   CompilationOptions co_project = co;
   if (project->isSimple()) {
     CHECK_EQ(size_t(1), project->inputCount());
@@ -2649,7 +3796,7 @@ ExecutionResult RelAlgExecutor::executeTableFunction(const RelTableFunction* tab
       VLOG(1) << "recycle table function's resultset of the root node "
               << table_func->getId() << " from resultset cache";
       result = {cached_resultset, cached_resultset->getTargetMetaInfo()};
-      addTemporaryTable(-body->getId(), result.getDataPtr());
+      addTemporaryTable(-body->getId(), result.getDataPtr(), body);
       return result;
     }
   }
@@ -2741,7 +3888,7 @@ void RelAlgExecutor::computeWindow(const WorkUnit& work_unit,
                                    const ExecutionOptions& eo,
                                    ColumnCacheMap& column_cache_map,
                                    const int64_t queue_time_ms) {
-  auto query_infos = get_table_infos(work_unit.exe_unit.input_descs, executor_);
+  auto query_infos = get_table_infos(work_unit.exe_unit, executor_);
   CHECK_EQ(query_infos.size(), size_t(1));
   if (query_infos.front().info.fragments.size() != 1) {
     throw std::runtime_error(
@@ -2981,8 +4128,13 @@ std::unique_ptr<WindowFunctionContext> RelAlgExecutor::createWindowFunctionConte
       }
     }
   }
-  if (context->getWindowFunction()->hasFraming() ||
-      context->getWindowFunction()->isMissingValueFillingFunction()) {
+  const bool needs_window_function_expression_columns =
+      context->getWindowFunction()->hasFraming() ||
+      context->getWindowFunction()->isMissingValueFillingFunction() ||
+      (g_enable_result_reduction_pipeline && co.device_type == ExecutorDeviceType::GPU &&
+       window_function_can_precompute_partition_extrema_on_gpu(
+           context->getWindowFunction()));
+  if (needs_window_function_expression_columns) {
     // todo (yoonmin) : if we try to support generic window function expression without
     // extra project node, we need to revisit here b/c the current logic assumes that
     // window function expression has a single input source
@@ -3591,8 +4743,8 @@ ExecutionResult RelAlgExecutor::executeSort(const RelSort* sort,
     SortInfo sort_info{order_entries, sort_algorithm, limit, offset};
     auto source_query_plan_dag = QueryPlanDagExtractor::applyLimitClauseToCacheKey(
         source_node->getQueryPlanDagHash(), sort_info);
-    if (canUseResultsetCache(eo) && has_valid_query_plan_dag(source_node) &&
-        !sort->isEmptyResult()) {
+    if (canUseResultsetCache(eo) && !has_context_dependent_decimal_output(source_node) &&
+        has_valid_query_plan_dag(source_node) && !sort->isEmptyResult()) {
       if (auto cached_resultset =
               executor_->getResultSetRecyclerHolder().getCachedQueryResultSet(
                   source_query_plan_dag)) {
@@ -3602,7 +4754,7 @@ ExecutionResult RelAlgExecutor::executeSort(const RelSort* sort,
         source_result =
             ExecutionResult{cached_resultset, cached_resultset->getTargetMetaInfo()};
         if (temporary_tables_.find(-source_node->getId()) == temporary_tables_.end()) {
-          addTemporaryTable(-source_node->getId(), cached_resultset);
+          addTemporaryTable(-source_node->getId(), cached_resultset, source_node);
         }
         use_speculative_top_n_sort = *cached_resultset->canUseSpeculativeTopNSort() &&
                                      co.device_type == ExecutorDeviceType::GPU;
@@ -3760,8 +4912,1097 @@ std::pair<size_t, shared::TableKey> groups_approx_upper_bound(
   return std::make_pair(std::max(max_num_groups, size_t(1)), table_key);
 }
 
+size_t groups_approx_fragment_upper_bound(
+    const std::vector<InputTableInfo>& table_infos) {
+  CHECK(!table_infos.empty());
+  constexpr size_t max_groups_buffer_entry_guess_cap = 100000000;
+  size_t max_num_groups = 1;
+  for (const auto& table_info : table_infos) {
+    const auto fragment_cardinality =
+        std::max(table_info.info.getFragmentNumTuplesUpperBound(), size_t(1));
+    if (max_num_groups > max_groups_buffer_entry_guess_cap / fragment_cardinality) {
+      return max_groups_buffer_entry_guess_cap;
+    }
+    max_num_groups *= fragment_cardinality;
+  }
+  return std::max(max_num_groups, size_t(1));
+}
+
+const Analyzer::ColumnVar* column_var_for_group_bound(const Analyzer::Expr* expr) {
+  if (const auto cast = dynamic_cast<const Analyzer::UOper*>(expr)) {
+    if (cast->get_optype() == kCAST &&
+        !cast->get_operand()->get_type_info().is_decimal()) {
+      expr = cast->get_operand();
+    }
+  }
+  return dynamic_cast<const Analyzer::ColumnVar*>(expr);
+}
+
+bool same_column_for_group_bound(const Analyzer::ColumnVar* lhs,
+                                 const Analyzer::ColumnVar* rhs) {
+  if (!lhs || !rhs) {
+    return false;
+  }
+  const auto lhs_key = lhs->getColumnKey();
+  const auto rhs_key = rhs->getColumnKey();
+  return lhs->get_rte_idx() == rhs->get_rte_idx() && lhs_key.db_id == rhs_key.db_id &&
+         lhs_key.table_id == rhs_key.table_id && lhs_key.column_id == rhs_key.column_id;
+}
+
+bool base_columns_contain_unique_key(
+    const std::vector<const Analyzer::ColumnVar*>& columns) {
+  if (columns.empty()) {
+    return false;
+  }
+  if (!columns.front()) {
+    return false;
+  }
+  const auto table_key = columns.front()->getTableKey();
+  if (table_key.table_id < 0) {
+    return false;
+  }
+  std::vector<const ColumnDescriptor*> column_descriptors;
+  column_descriptors.reserve(columns.size());
+  for (const auto column : columns) {
+    if (!column || column->getTableKey() != table_key ||
+        column->get_rte_idx() != columns.front()->get_rte_idx()) {
+      return false;
+    }
+    const auto column_descriptor =
+        Catalog_Namespace::get_metadata_for_column(column->getColumnKey());
+    if (!column_descriptor) {
+      return false;
+    }
+    column_descriptors.push_back(column_descriptor);
+  }
+
+  const auto catalog =
+      Catalog_Namespace::SysCatalog::instance().getCatalog(table_key.db_id);
+  const auto table_descriptor = Catalog_Namespace::get_metadata_for_table(table_key);
+  if (!catalog || !table_descriptor) {
+    return false;
+  }
+  for (const auto& constraint : catalog->getTableConstraints(table_descriptor)) {
+    if (!Catalog_Namespace::table_constraint_is_trusted(
+            constraint, g_trust_unenforced_table_constraints) ||
+        (constraint.type != Catalog_Namespace::TableConstraintType::PrimaryKey &&
+         constraint.type != Catalog_Namespace::TableConstraintType::Unique)) {
+      continue;
+    }
+    const auto contains_constraint_column = [&](const std::string& column_name) {
+      return std::any_of(column_descriptors.begin(),
+                         column_descriptors.end(),
+                         [&](const auto column_descriptor) {
+                           return boost::iequals(column_descriptor->columnName,
+                                                 column_name);
+                         });
+    };
+    if (!std::all_of(constraint.column_names.begin(),
+                     constraint.column_names.end(),
+                     contains_constraint_column)) {
+      continue;
+    }
+    if (constraint.type == Catalog_Namespace::TableConstraintType::PrimaryKey) {
+      return true;
+    }
+    const auto constraint_columns_are_not_null = std::all_of(
+        constraint.column_names.begin(),
+        constraint.column_names.end(),
+        [&](const std::string& column_name) {
+          const auto it = std::find_if(column_descriptors.begin(),
+                                       column_descriptors.end(),
+                                       [&](const auto column_descriptor) {
+                                         return boost::iequals(
+                                             column_descriptor->columnName, column_name);
+                                       });
+          return it != column_descriptors.end() && (*it)->columnType.get_notnull();
+        });
+    if (constraint_columns_are_not_null) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool rel_output_columns_contain_unique_key(const RelAlgNode* node,
+                                           const std::vector<size_t>& output_indices,
+                                           const size_t depth = 0) {
+  if (!node || output_indices.empty() || depth > 16 ||
+      std::any_of(output_indices.begin(), output_indices.end(), [&](const auto index) {
+        return index >= node->size();
+      })) {
+    return false;
+  }
+  if (const auto scan = dynamic_cast<const RelScan*>(node)) {
+    std::vector<const Analyzer::ColumnVar*> columns;
+    std::vector<std::shared_ptr<Analyzer::ColumnVar>> owned_columns;
+    owned_columns.reserve(output_indices.size());
+    columns.reserve(output_indices.size());
+    for (const auto output_idx : output_indices) {
+      const auto column_descriptor = scan->getCatalog().getMetadataForColumnBySpi(
+          scan->getTableDescriptor()->tableId, output_idx + 1);
+      if (!column_descriptor) {
+        return false;
+      }
+      owned_columns.emplace_back(makeExpr<Analyzer::ColumnVar>(
+          column_descriptor->columnType,
+          shared::ColumnKey{scan->getCatalog().getDatabaseId(),
+                            scan->getTableDescriptor()->tableId,
+                            column_descriptor->columnId},
+          0));
+      columns.push_back(owned_columns.back().get());
+    }
+    return base_columns_contain_unique_key(columns);
+  }
+  if (dynamic_cast<const RelFilter*>(node) || dynamic_cast<const RelSort*>(node)) {
+    CHECK_EQ(size_t(1), node->inputCount());
+    return rel_output_columns_contain_unique_key(
+        node->getInput(0), output_indices, depth + 1);
+  }
+  if (const auto aggregate = dynamic_cast<const RelAggregate*>(node)) {
+    if (!aggregate->getGroupByCount()) {
+      return false;
+    }
+    for (size_t group_idx = 0; group_idx < aggregate->getGroupByCount(); ++group_idx) {
+      if (std::find(output_indices.begin(), output_indices.end(), group_idx) ==
+          output_indices.end()) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  const auto recurse_through_inputs = [&](const auto get_input) {
+    const RelAlgNode* source_node{nullptr};
+    std::vector<size_t> source_indices;
+    source_indices.reserve(output_indices.size());
+    for (const auto output_idx : output_indices) {
+      const auto input = get_input(output_idx);
+      if (!input || (source_node && input->getSourceNode() != source_node)) {
+        return false;
+      }
+      source_node = input->getSourceNode();
+      source_indices.push_back(input->getIndex());
+    }
+    return source_node &&
+           rel_output_columns_contain_unique_key(source_node, source_indices, depth + 1);
+  };
+
+  if (const auto compound = dynamic_cast<const RelCompound*>(node)) {
+    if (compound->isAggregate()) {
+      if (!compound->getGroupByCount()) {
+        return false;
+      }
+      for (size_t group_idx = 0; group_idx < compound->getGroupByCount(); ++group_idx) {
+        const auto contains_group_key = std::any_of(
+            output_indices.begin(), output_indices.end(), [&](const auto output_idx) {
+              const auto rex_ref =
+                  dynamic_cast<const RexRef*>(compound->getTargetExpr(output_idx));
+              return rex_ref && rex_ref->getIndex() == group_idx + 1;
+            });
+        if (!contains_group_key) {
+          return false;
+        }
+      }
+      return true;
+    }
+    return recurse_through_inputs([&](const auto output_idx) {
+      return dynamic_cast<const RexInput*>(compound->getTargetExpr(output_idx));
+    });
+  }
+  if (const auto project = dynamic_cast<const RelProject*>(node)) {
+    return recurse_through_inputs([&](const auto output_idx) {
+      return dynamic_cast<const RexInput*>(project->getProjectAt(output_idx));
+    });
+  }
+  return false;
+}
+
+bool temporary_columns_contain_unique_key(
+    const std::vector<const Analyzer::ColumnVar*>& columns,
+    const TableIdToNodeMap& table_id_to_node_map) {
+  if (columns.empty()) {
+    return false;
+  }
+  if (!columns.front()) {
+    return false;
+  }
+  const auto table_key = columns.front()->getTableKey();
+  if (table_key.table_id >= 0) {
+    return false;
+  }
+  std::vector<size_t> output_indices;
+  output_indices.reserve(columns.size());
+  for (const auto column : columns) {
+    if (!column || column->getTableKey() != table_key ||
+        column->get_rte_idx() != columns.front()->get_rte_idx() ||
+        column->getColumnKey().column_id < 0) {
+      return false;
+    }
+    output_indices.push_back(static_cast<size_t>(column->getColumnKey().column_id));
+  }
+  const auto source_node =
+      get_temporary_table_source_node(table_key, table_id_to_node_map);
+  return source_node &&
+         rel_output_columns_contain_unique_key(source_node, output_indices);
+}
+
+bool joins_preserve_outer_row_count(const RelAlgExecutionUnit& ra_exe_unit) {
+  if (ra_exe_unit.input_descs.size() <= size_t(1) ||
+      ra_exe_unit.join_quals.size() + size_t(1) != ra_exe_unit.input_descs.size()) {
+    return false;
+  }
+  for (size_t join_idx = 0; join_idx < ra_exe_unit.join_quals.size(); ++join_idx) {
+    const auto& join_condition = ra_exe_unit.join_quals[join_idx];
+    if (join_condition.type != JoinType::INNER) {
+      return false;
+    }
+    const auto inner_rte_idx = static_cast<int>(join_idx + 1);
+    const auto inner_table_key = ra_exe_unit.input_descs[join_idx + 1].getTableKey();
+    std::vector<const Analyzer::ColumnVar*> inner_columns;
+    for (const auto& qual : join_condition.quals) {
+      const auto bin_oper = std::dynamic_pointer_cast<const Analyzer::BinOper>(qual);
+      if (!bin_oper || bin_oper->get_optype() != kEQ) {
+        continue;
+      }
+      const auto lhs = column_var_for_group_bound(bin_oper->get_left_operand());
+      const auto rhs = column_var_for_group_bound(bin_oper->get_right_operand());
+      const auto append_inner_column = [&](const Analyzer::ColumnVar* inner,
+                                           const Analyzer::ColumnVar* outer) {
+        if (inner && outer && inner->get_rte_idx() == inner_rte_idx &&
+            outer->get_rte_idx() < inner_rte_idx &&
+            inner->getTableKey() == inner_table_key) {
+          inner_columns.push_back(inner);
+        }
+      };
+      append_inner_column(lhs, rhs);
+      append_inner_column(rhs, lhs);
+    }
+    if (!base_columns_contain_unique_key(inner_columns) &&
+        !temporary_columns_contain_unique_key(inner_columns,
+                                              ra_exe_unit.table_id_to_node_map)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::optional<size_t> input_table_row_upper_bound(
+    const std::vector<InputTableInfo>& table_infos,
+    const shared::TableKey& table_key) {
+  for (const auto& table_info : table_infos) {
+    if (table_info.table_key.table_id == table_key.table_id &&
+        (table_info.table_key.db_id == table_key.db_id || table_key.table_id < 0)) {
+      return std::max(table_info.info.getNumTuplesUpperBound(), size_t(1));
+    }
+  }
+  return std::nullopt;
+}
+
+}  // namespace
+
+std::optional<size_t> fragment_dispatch::unique_temp_join_group_cardinality_upper_bound(
+    const RelAlgExecutionUnit& ra_exe_unit,
+    const std::vector<InputTableInfo>& table_infos) {
+  std::vector<const Analyzer::ColumnVar*> group_columns;
+  group_columns.reserve(ra_exe_unit.groupby_exprs.size());
+  for (const auto& groupby_expr : ra_exe_unit.groupby_exprs) {
+    const auto group_column =
+        groupby_expr ? column_var_for_group_bound(groupby_expr.get()) : nullptr;
+    if (!group_column) {
+      return std::nullopt;
+    }
+    group_columns.push_back(group_column);
+  }
+  if (group_columns.empty()) {
+    return std::nullopt;
+  }
+
+  std::optional<size_t> best_bound;
+  const auto consider_bound = [&best_bound](const std::optional<size_t> bound) {
+    if (!bound) {
+      return;
+    }
+    best_bound = best_bound ? std::min(*best_bound, *bound) : bound;
+  };
+  const auto consider_temporary_key = [&](const auto& temporary_columns) {
+    if (temporary_columns_contain_unique_key(temporary_columns,
+                                             ra_exe_unit.table_id_to_node_map)) {
+      consider_bound(input_table_row_upper_bound(
+          table_infos, temporary_columns.front()->getTableKey()));
+    }
+  };
+
+  consider_temporary_key(group_columns);
+
+  struct TemporaryGroupKeyCandidate {
+    shared::TableKey table_key;
+    int32_t rte_idx;
+    std::vector<const Analyzer::ColumnVar*> columns;
+    bool ambiguous{false};
+  };
+  std::vector<TemporaryGroupKeyCandidate> candidates;
+  const auto add_mapping = [&](const Analyzer::ColumnVar* group_column,
+                               const Analyzer::ColumnVar* temporary_column) {
+    if (!group_column || !temporary_column ||
+        temporary_column->getTableKey().table_id >= 0) {
+      return;
+    }
+    const auto group_it =
+        std::find_if(group_columns.begin(), group_columns.end(), [&](const auto column) {
+          return same_column_for_group_bound(column, group_column);
+        });
+    if (group_it == group_columns.end()) {
+      return;
+    }
+    const auto group_idx = static_cast<size_t>(group_it - group_columns.begin());
+    const auto candidate_it =
+        std::find_if(candidates.begin(), candidates.end(), [&](const auto& candidate) {
+          return candidate.table_key == temporary_column->getTableKey() &&
+                 candidate.rte_idx == temporary_column->get_rte_idx();
+        });
+    auto& candidate =
+        candidate_it == candidates.end()
+            ? candidates.emplace_back(TemporaryGroupKeyCandidate{
+                  temporary_column->getTableKey(),
+                  temporary_column->get_rte_idx(),
+                  std::vector<const Analyzer::ColumnVar*>(group_columns.size(), nullptr)})
+            : *candidate_it;
+    auto& mapped_column = candidate.columns[group_idx];
+    if (mapped_column && !same_column_for_group_bound(mapped_column, temporary_column)) {
+      candidate.ambiguous = true;
+      return;
+    }
+    mapped_column = temporary_column;
+  };
+
+  for (const auto& join_condition : ra_exe_unit.join_quals) {
+    if (join_condition.type != JoinType::INNER) {
+      continue;
+    }
+    for (const auto& qual : join_condition.quals) {
+      const auto bin_oper = std::dynamic_pointer_cast<const Analyzer::BinOper>(qual);
+      if (!bin_oper || bin_oper->get_optype() != kEQ) {
+        continue;
+      }
+      const auto lhs_tuple =
+          dynamic_cast<const Analyzer::ExpressionTuple*>(bin_oper->get_left_operand());
+      const auto rhs_tuple =
+          dynamic_cast<const Analyzer::ExpressionTuple*>(bin_oper->get_right_operand());
+      if (lhs_tuple || rhs_tuple) {
+        if (!lhs_tuple || !rhs_tuple ||
+            lhs_tuple->getTuple().size() != rhs_tuple->getTuple().size()) {
+          continue;
+        }
+        for (size_t tuple_idx = 0; tuple_idx < lhs_tuple->getTuple().size();
+             ++tuple_idx) {
+          const auto lhs =
+              column_var_for_group_bound(lhs_tuple->getTuple()[tuple_idx].get());
+          const auto rhs =
+              column_var_for_group_bound(rhs_tuple->getTuple()[tuple_idx].get());
+          add_mapping(lhs, rhs);
+          add_mapping(rhs, lhs);
+        }
+        continue;
+      }
+      const auto lhs = column_var_for_group_bound(bin_oper->get_left_operand());
+      const auto rhs = column_var_for_group_bound(bin_oper->get_right_operand());
+      add_mapping(lhs, rhs);
+      add_mapping(rhs, lhs);
+    }
+  }
+  for (const auto& candidate : candidates) {
+    if (!candidate.ambiguous &&
+        std::all_of(candidate.columns.begin(),
+                    candidate.columns.end(),
+                    [](const auto column) { return column != nullptr; })) {
+      consider_temporary_key(candidate.columns);
+    }
+  }
+  return best_bound;
+}
+
+namespace {
+
+size_t estimated_groupby_output_row_width(const RelAlgExecutionUnit& ra_exe_unit) {
+  const size_t col_count = std::max(
+      ra_exe_unit.groupby_exprs.size() + ra_exe_unit.target_exprs.size(), size_t(1));
+  return col_count * sizeof(int64_t);
+}
+
+size_t clamp_group_entries_to_gpu_slab(const RelAlgExecutionUnit& ra_exe_unit,
+                                       const Executor* executor,
+                                       const size_t entry_count) {
+  if (!entry_count) {
+    return entry_count;
+  }
+  CHECK(executor);
+  const auto row_width = estimated_groupby_output_row_width(ra_exe_unit);
+  if (!row_width) {
+    return entry_count;
+  }
+  const auto max_gpu_slab_size = executor->maxGpuSlabSize();
+  if (!max_gpu_slab_size) {
+    return entry_count;
+  }
+  constexpr size_t kGpuSlabHeadroomDivisor = 16;
+  const auto usable_bytes =
+      max_gpu_slab_size - (max_gpu_slab_size / kGpuSlabHeadroomDivisor);
+  const auto slab_limited_entries = std::max(usable_bytes / row_width, size_t(1));
+  return std::min(entry_count, slab_limited_entries);
+}
+
+}  // namespace
+
+std::optional<size_t> fragment_dispatch::slab_limited_speculative_groupby_entry_guess(
+    const RelAlgExecutionUnit& ra_exe_unit,
+    const Executor* executor,
+    const size_t proven_upper_bound) {
+  const auto slab_limited_bound =
+      clamp_group_entries_to_gpu_slab(ra_exe_unit, executor, proven_upper_bound);
+  return proven_upper_bound > slab_limited_bound
+             ? std::optional<size_t>(slab_limited_bound)
+             : std::nullopt;
+}
+
+namespace {
+
+size_t available_buffer_memory_bytes(const Buffer_Namespace::MemoryInfo& memory_info) {
+  return Buffer_Namespace::get_reclaimable_size_bytes(memory_info);
+}
+
+size_t min_available_gpu_buffer_memory_bytes(const Executor* executor) {
+  CHECK(executor);
+  const auto memory_info =
+      executor->getDataMgr()->getMemoryInfo(Data_Namespace::MemoryLevel::GPU_LEVEL);
+  if (memory_info.empty()) {
+    return std::numeric_limits<size_t>::max();
+  }
+  size_t min_available_bytes = std::numeric_limits<size_t>::max();
+  for (const auto& info : memory_info) {
+    min_available_bytes =
+        std::min(min_available_bytes, available_buffer_memory_bytes(info));
+  }
+  return min_available_bytes;
+}
+
+size_t selected_or_available_gpu_device_count(const Executor* executor) {
+  CHECK(executor);
+  if (executor->isDevicesToUseInitialized()) {
+    return executor->getAvailableDevicesToProcessQuery().size();
+  }
+  const auto data_mgr = executor->getDataMgr();
+  if (!data_mgr || !data_mgr->gpusPresent()) {
+    return 0;
+  }
+  const auto cuda_mgr = data_mgr->getCudaMgr();
+  return cuda_mgr ? static_cast<size_t>(cuda_mgr->getDeviceCount()) : size_t(0);
+}
+
+std::optional<shared::TableKey> groupby_source_table_key(
+    const RelAlgExecutionUnit& ra_exe_unit) {
+  auto comparator = Analyzer::ColumnVar::colvar_comp;
+  std::optional<shared::TableKey> source_table_key;
+  for (const auto& groupby_expr : ra_exe_unit.groupby_exprs) {
+    if (!groupby_expr) {
+      continue;
+    }
+    std::set<const Analyzer::ColumnVar*,
+             bool (*)(const Analyzer::ColumnVar*, const Analyzer::ColumnVar*)>
+        colvar_set(comparator);
+    groupby_expr->collect_column_var(colvar_set, /*include_agg=*/false);
+    for (const auto column : colvar_set) {
+      CHECK(column);
+      if (!source_table_key) {
+        source_table_key = column->getTableKey();
+      } else if (*source_table_key != column->getTableKey()) {
+        return std::nullopt;
+      }
+    }
+  }
+  if (!source_table_key) {
+    return std::nullopt;
+  }
+  for (const auto& input_desc : ra_exe_unit.input_descs) {
+    if (input_desc.getSourceType() == InputSourceType::TABLE &&
+        input_desc.getTableKey() == *source_table_key) {
+      return source_table_key;
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<size_t> single_integer_groupby_range_cardinality(
+    const RelAlgExecutionUnit& ra_exe_unit,
+    const std::vector<InputTableInfo>& table_infos,
+    const Executor* executor) {
+  if (ra_exe_unit.groupby_exprs.size() != size_t(1) ||
+      !groupby_source_table_key(ra_exe_unit) || !ra_exe_unit.groupby_exprs.front()) {
+    return std::nullopt;
+  }
+  const auto& groupby_expr = ra_exe_unit.groupby_exprs.front();
+  const auto& groupby_ti = groupby_expr->get_type_info();
+  const bool has_integer_range =
+      groupby_ti.is_number() || groupby_ti.is_boolean() || groupby_ti.is_time() ||
+      (groupby_ti.is_string() && groupby_ti.get_compression() == kENCODING_DICT);
+  if (!has_integer_range) {
+    return std::nullopt;
+  }
+  const auto expr_range =
+      getExpressionRange(groupby_expr.get(),
+                         table_infos,
+                         executor,
+                         boost::make_optional(ra_exe_unit.simple_quals));
+  if (expr_range.getType() != ExpressionRangeType::Integer ||
+      expr_range.getIntMin() > expr_range.getIntMax()) {
+    return std::nullopt;
+  }
+  try {
+    checked_int64_t cardinality = checked_int64_t(expr_range.getIntMax()) -
+                                  checked_int64_t(expr_range.getIntMin()) +
+                                  checked_int64_t(1);
+    if (expr_range.hasNulls()) {
+      ++cardinality;
+    }
+    if (cardinality <= 0) {
+      return std::nullopt;
+    }
+    return static_cast<size_t>(static_cast<int64_t>(cardinality));
+  } catch (...) {
+    return std::nullopt;
+  }
+}
+
+bool dense_single_integer_groupby_fits_global_gpu_buffer(
+    const RelAlgExecutionUnit& ra_exe_unit,
+    const std::optional<size_t> range_cardinality,
+    const size_t max_groups_buffer_entry_guess,
+    const Executor* executor) {
+  if (!range_cardinality || max_groups_buffer_entry_guess == 0) {
+    return false;
+  }
+  constexpr size_t kMaxPerfectHashRangeToEstimatedGroupsRatio = 2;
+  if (max_groups_buffer_entry_guess <=
+      std::numeric_limits<size_t>::max() / kMaxPerfectHashRangeToEstimatedGroupsRatio) {
+    if (*range_cardinality >
+        max_groups_buffer_entry_guess * kMaxPerfectHashRangeToEstimatedGroupsRatio) {
+      return false;
+    }
+  }
+
+  const size_t estimated_row_width = estimated_groupby_output_row_width(ra_exe_unit);
+  constexpr size_t kGroupByMemoryHeadroomDivisor = 5;
+  const auto available_bytes = min_available_gpu_buffer_memory_bytes(executor);
+  const auto budget_bytes =
+      available_bytes - (available_bytes / kGroupByMemoryHeadroomDivisor);
+  if (*range_cardinality > std::numeric_limits<size_t>::max() / estimated_row_width) {
+    return false;
+  }
+  return *range_cardinality * estimated_row_width <= budget_bytes;
+}
+
+bool small_groupby_global_buffer_should_stay_multifrag(
+    const RelAlgExecutionUnit& ra_exe_unit,
+    const size_t max_groups_buffer_entry_guess,
+    const Executor* executor) {
+  CHECK(executor);
+  if (max_groups_buffer_entry_guess == 0) {
+    return false;
+  }
+  const auto row_width = estimated_groupby_output_row_width(ra_exe_unit);
+  if (!row_width ||
+      max_groups_buffer_entry_guess > std::numeric_limits<size_t>::max() / row_width) {
+    return false;
+  }
+  const auto max_gpu_slab_size = executor->maxGpuSlabSize();
+  if (!max_gpu_slab_size) {
+    return false;
+  }
+  constexpr size_t kSmallGroupByBufferSlabFraction = 64;
+  const auto small_buffer_threshold =
+      std::max(max_gpu_slab_size / kSmallGroupByBufferSlabFraction, row_width);
+  return max_groups_buffer_entry_guess * row_width <= small_buffer_threshold;
+}
+
 bool is_projection(const RelAlgExecutionUnit& ra_exe_unit) {
   return ra_exe_unit.groupby_exprs.size() == 1 && !ra_exe_unit.groupby_exprs.front();
+}
+
+bool is_groupby_execution_unit(const RelAlgExecutionUnit& ra_exe_unit) {
+  return !ra_exe_unit.groupby_exprs.empty() && !is_projection(ra_exe_unit);
+}
+
+bool groupby_keys_reference_only_table(const RelAlgExecutionUnit& ra_exe_unit,
+                                       const shared::TableKey& table_key) {
+  const auto source_table_key = groupby_source_table_key(ra_exe_unit);
+  return source_table_key && *source_table_key == table_key;
+}
+
+bool groupby_has_nonconstant_expr(const RelAlgExecutionUnit& ra_exe_unit) {
+  for (const auto& groupby_expr : ra_exe_unit.groupby_exprs) {
+    if (groupby_expr && !dynamic_cast<const Analyzer::Constant*>(groupby_expr.get())) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::optional<size_t> groupby_kernel_batch_row_upper_bound(
+    const RelAlgExecutionUnit& ra_exe_unit,
+    const std::vector<InputTableInfo>& table_infos,
+    const Executor* executor) {
+  if (!executor || ra_exe_unit.input_descs.size() != size_t(1) ||
+      table_infos.size() != size_t(1) || !is_groupby_execution_unit(ra_exe_unit) ||
+      ra_exe_unit.union_all) {
+    return std::nullopt;
+  }
+  const auto source_type = ra_exe_unit.input_descs.front().getSourceType();
+  if (source_type != InputSourceType::TABLE && source_type != InputSourceType::RESULT) {
+    return std::nullopt;
+  }
+  const auto device_count = selected_or_available_gpu_device_count(executor);
+  if (!device_count) {
+    return std::nullopt;
+  }
+  const auto total_rows =
+      std::max(table_infos.front().info.getNumTuplesUpperBound(), size_t(1));
+  const auto fragment_rows =
+      std::max(table_infos.front().info.getFragmentNumTuplesUpperBound(), size_t(1));
+  if (total_rows <= fragment_rows) {
+    return std::nullopt;
+  }
+  const auto per_device_rows = (total_rows + device_count - 1) / device_count;
+  return std::max(fragment_rows, per_device_rows);
+}
+
+std::optional<size_t> outer_only_join_groupby_fragment_upper_bound(
+    const RelAlgExecutionUnit& ra_exe_unit,
+    const std::vector<InputTableInfo>& table_infos,
+    const Executor* executor) {
+  if (!executor || ra_exe_unit.input_descs.size() <= size_t(1) ||
+      table_infos.size() != ra_exe_unit.input_descs.size() ||
+      !is_groupby_execution_unit(ra_exe_unit) || ra_exe_unit.union_all) {
+    return std::nullopt;
+  }
+  if (selected_or_available_gpu_device_count(executor) != size_t(1)) {
+    return std::nullopt;
+  }
+  const auto& outer_desc = ra_exe_unit.input_descs.front();
+  if (outer_desc.getSourceType() != InputSourceType::TABLE) {
+    return std::nullopt;
+  }
+  const auto outer_table_key = outer_desc.getTableKey();
+  if (table_infos.front().table_key != outer_table_key ||
+      !groupby_keys_reference_only_table(ra_exe_unit, outer_table_key)) {
+    return std::nullopt;
+  }
+  const auto total_rows =
+      std::max(table_infos.front().info.getNumTuplesUpperBound(), size_t(1));
+  const auto fragment_rows =
+      std::max(table_infos.front().info.getFragmentNumTuplesUpperBound(), size_t(1));
+  if (total_rows <= fragment_rows) {
+    return std::nullopt;
+  }
+  return fragment_rows;
+}
+
+}  // namespace
+
+std::optional<size_t> fragment_dispatch::non_amplifying_join_groupby_initial_guess(
+    const RelAlgExecutionUnit& ra_exe_unit,
+    const std::vector<InputTableInfo>& table_infos) {
+  if (ra_exe_unit.input_descs.size() <= size_t(1) ||
+      table_infos.size() != ra_exe_unit.input_descs.size() ||
+      !is_groupby_execution_unit(ra_exe_unit) || ra_exe_unit.union_all ||
+      groupby_source_table_key(ra_exe_unit) ||
+      !joins_preserve_outer_row_count(ra_exe_unit)) {
+    return std::nullopt;
+  }
+  const auto& outer_desc = ra_exe_unit.input_descs.front();
+  if (outer_desc.getSourceType() != InputSourceType::TABLE ||
+      table_infos.front().table_key != outer_desc.getTableKey()) {
+    return std::nullopt;
+  }
+  const auto fragment_rows = table_infos.front().info.getFragmentNumTuplesUpperBound();
+  return fragment_rows ? std::make_optional(std::max(fragment_rows, size_t(1)))
+                       : std::nullopt;
+}
+
+namespace {
+
+std::optional<size_t> temporary_result_groupby_kernel_upper_bound(
+    const RelAlgExecutionUnit& ra_exe_unit,
+    const std::vector<InputTableInfo>& table_infos,
+    const Executor* executor) {
+  if (ra_exe_unit.input_descs.empty() ||
+      ra_exe_unit.input_descs.front().getSourceType() != InputSourceType::RESULT) {
+    return std::nullopt;
+  }
+  return groupby_kernel_batch_row_upper_bound(ra_exe_unit, table_infos, executor);
+}
+
+size_t kernel_per_fragment_groupby_entry_guess(
+    const RelAlgExecutionUnit& ra_exe_unit,
+    const std::vector<InputTableInfo>& table_infos,
+    const Executor* executor) {
+  const auto fragment_upper_bound =
+      outer_only_join_groupby_fragment_upper_bound(ra_exe_unit, table_infos, executor)
+          .value_or(groups_approx_fragment_upper_bound(table_infos));
+  const auto fragment_groups_buffer_entry_guess =
+      clamp_group_entries_to_gpu_slab(ra_exe_unit, executor, fragment_upper_bound);
+  const auto batch_kernel_upper_bound =
+      groupby_kernel_batch_row_upper_bound(ra_exe_unit, table_infos, executor);
+  if (!batch_kernel_upper_bound) {
+    return fragment_groups_buffer_entry_guess;
+  }
+  const auto batch_groups_buffer_entry_guess =
+      clamp_group_entries_to_gpu_slab(ra_exe_unit, executor, *batch_kernel_upper_bound);
+  return std::max(fragment_groups_buffer_entry_guess, batch_groups_buffer_entry_guess);
+}
+
+std::optional<size_t> temporary_result_groupby_entry_floor(
+    const RelAlgExecutionUnit& ra_exe_unit,
+    const std::vector<InputTableInfo>& table_infos,
+    const Executor* executor) {
+  const auto temporary_kernel_upper_bound =
+      temporary_result_groupby_kernel_upper_bound(ra_exe_unit, table_infos, executor);
+  if (!temporary_kernel_upper_bound) {
+    return std::nullopt;
+  }
+  return kernel_per_fragment_groupby_entry_guess(ra_exe_unit, table_infos, executor);
+}
+
+bool should_raise_gpu_groupby_entry_guess(const RelAlgExecutionUnit& ra_exe_unit,
+                                          const std::vector<InputTableInfo>& table_infos,
+                                          const size_t current_groups_buffer_entry_guess,
+                                          const size_t groups_buffer_entry_floor,
+                                          const Executor* executor) {
+  if (groups_buffer_entry_floor <= current_groups_buffer_entry_guess) {
+    return false;
+  }
+  if (temporary_result_groupby_entry_floor(ra_exe_unit, table_infos, executor)) {
+    return true;
+  }
+  return current_groups_buffer_entry_guess <= size_t(1) &&
+         groupby_has_nonconstant_expr(ra_exe_unit);
+}
+
+}  // namespace
+
+bool fragment_dispatch::should_prefer_kernel_per_fragment_groupby(
+    const RelAlgExecutionUnit& ra_exe_unit,
+    const std::vector<InputTableInfo>& table_infos,
+    const size_t max_groups_buffer_entry_guess,
+    const Executor* executor) {
+  if (ra_exe_unit.input_descs.empty() ||
+      table_infos.size() != ra_exe_unit.input_descs.size() ||
+      !is_groupby_execution_unit(ra_exe_unit)) {
+    return false;
+  }
+  const auto range_cardinality =
+      single_integer_groupby_range_cardinality(ra_exe_unit, table_infos, executor);
+  if (dense_single_integer_groupby_fits_global_gpu_buffer(
+          ra_exe_unit, range_cardinality, max_groups_buffer_entry_guess, executor)) {
+    return false;
+  }
+  const auto outer_fragment_upper_bound =
+      outer_only_join_groupby_fragment_upper_bound(ra_exe_unit, table_infos, executor);
+  auto effective_global_groups_buffer_entry_guess = max_groups_buffer_entry_guess;
+  if (outer_fragment_upper_bound) {
+    const auto outer_row_upper_bound =
+        std::max(table_infos.front().info.getNumTuplesUpperBound(), size_t(1));
+    // A known integer domain is an exact upper bound on the number of groups, even
+    // when a temporary RHS makes the outer table's row count look like the only safe
+    // bound. Use it before deciding to pay for one kernel launch per fragment.
+    effective_global_groups_buffer_entry_guess =
+        range_cardinality
+            ? std::min(outer_row_upper_bound, *range_cardinality)
+            : std::max(max_groups_buffer_entry_guess, outer_row_upper_bound);
+  }
+  if (small_groupby_global_buffer_should_stay_multifrag(
+          ra_exe_unit, effective_global_groups_buffer_entry_guess, executor)) {
+    return false;
+  }
+  const auto raw_fragment_upper_bound = outer_fragment_upper_bound.value_or(
+      groups_approx_fragment_upper_bound(table_infos));
+  const auto raw_fragment_groups_buffer_entry_guess =
+      clamp_group_entries_to_gpu_slab(ra_exe_unit, executor, raw_fragment_upper_bound);
+  const auto fragment_groups_buffer_entry_guess =
+      kernel_per_fragment_groupby_entry_guess(ra_exe_unit, table_infos, executor);
+  if (fragment_groups_buffer_entry_guess >= effective_global_groups_buffer_entry_guess) {
+    return false;
+  }
+  constexpr size_t kMinGlobalToFragmentGroupRatio = 8;
+  return effective_global_groups_buffer_entry_guess /
+             std::max(raw_fragment_groups_buffer_entry_guess, size_t(1)) >=
+         kMinGlobalToFragmentGroupRatio;
+}
+
+namespace {
+
+std::optional<size_t> projection_fragment_output_upper_bound(
+    const RelAlgExecutionUnit& ra_exe_unit,
+    const std::vector<InputTableInfo>& table_infos) {
+  if (!is_projection(ra_exe_unit) || ra_exe_unit.input_descs.size() != size_t(1) ||
+      table_infos.size() != size_t(1) || ra_exe_unit.union_all) {
+    return std::nullopt;
+  }
+  const auto fragment_tuple_bound =
+      table_infos.front().info.getFragmentNumTuplesUpperBound();
+  if (!fragment_tuple_bound) {
+    return std::nullopt;
+  }
+  return std::max(fragment_tuple_bound, size_t(1));
+}
+
+bool should_prefer_kernel_per_fragment_projection(
+    const size_t global_output_upper_bound,
+    const size_t device_count,
+    const size_t fragment_output_upper_bound) {
+  if (!device_count) {
+    return false;
+  }
+  const auto per_device_scan_limit =
+      (global_output_upper_bound + device_count - 1) / device_count;
+  if (per_device_scan_limit <= fragment_output_upper_bound) {
+    return false;
+  }
+  constexpr size_t kMinMultifragToFragmentProjectionRatio = 8;
+  return per_device_scan_limit / std::max(fragment_output_upper_bound, size_t(1)) >=
+         kMinMultifragToFragmentProjectionRatio;
+}
+
+std::optional<size_t> projection_output_row_width_upper_bound(
+    const RelAlgExecutionUnit& ra_exe_unit) {
+  if (!is_projection(ra_exe_unit) || ra_exe_unit.target_exprs.empty()) {
+    return std::nullopt;
+  }
+  // Projection buffers prepend an int64 row-index column before the target columns.
+  size_t row_width = sizeof(int64_t);
+  for (const auto& target_expr : ra_exe_unit.target_exprs) {
+    const auto logical_ti = get_logical_type_info(target_expr->get_type_info());
+    if (logical_ti.is_varlen()) {
+      return std::nullopt;
+    }
+    const auto elem_size = logical_ti.get_size();
+    if (elem_size <= 0) {
+      return std::nullopt;
+    }
+    const auto elem_width =
+        std::max<size_t>(static_cast<size_t>(elem_size), sizeof(int64_t));
+    if (row_width > std::numeric_limits<size_t>::max() - elem_width) {
+      return std::nullopt;
+    }
+    row_width += elem_width;
+  }
+  return std::max(row_width, sizeof(int64_t));
+}
+
+}  // namespace
+
+std::optional<size_t> fragment_dispatch::projection_batched_fragment_output_upper_bound(
+    const std::vector<InputTableInfo>& table_infos,
+    const size_t max_rows_per_batch) {
+  if (table_infos.size() != size_t(1) || max_rows_per_batch == 0) {
+    return std::nullopt;
+  }
+  const auto& fragments = table_infos.front().info.fragments;
+  if (fragments.empty()) {
+    return std::nullopt;
+  }
+
+  std::map<int, std::vector<size_t>> fragment_rows_by_device;
+  size_t largest_fragment_rows = 0;
+  for (const auto& fragment : fragments) {
+    if (fragment.deviceIds.size() <= static_cast<size_t>(Data_Namespace::GPU_LEVEL)) {
+      return std::nullopt;
+    }
+    const auto device_id = fragment.deviceIds[Data_Namespace::GPU_LEVEL];
+    if (device_id < 0) {
+      return std::nullopt;
+    }
+    const auto fragment_rows = fragment.getNumTuples();
+    if (fragment_rows == 0) {
+      continue;
+    }
+    if (fragment_rows > max_rows_per_batch) {
+      return std::nullopt;
+    }
+    largest_fragment_rows = std::max(largest_fragment_rows, fragment_rows);
+    fragment_rows_by_device[device_id].push_back(fragment_rows);
+  }
+
+  if (fragment_rows_by_device.empty()) {
+    return std::nullopt;
+  }
+
+  auto batching_stats = [](const std::vector<size_t>& fragment_rows,
+                           const size_t row_limit) {
+    std::pair<size_t, size_t> stats{0, 0};
+    size_t current_batch_rows = 0;
+    for (const auto rows : fragment_rows) {
+      if (current_batch_rows > 0 && current_batch_rows > row_limit - rows) {
+        ++stats.first;
+        stats.second = std::max(stats.second, current_batch_rows);
+        current_batch_rows = 0;
+      }
+      current_batch_rows += rows;
+    }
+    if (current_batch_rows > 0) {
+      ++stats.first;
+      stats.second = std::max(stats.second, current_batch_rows);
+    }
+    return stats;
+  };
+
+  std::map<int, size_t> target_batch_count_by_device;
+  for (const auto& [device_id, fragment_rows] : fragment_rows_by_device) {
+    target_batch_count_by_device[device_id] =
+        batching_stats(fragment_rows, max_rows_per_batch).first;
+  }
+
+  auto preserves_target_batch_counts = [&](const size_t row_limit) {
+    for (const auto& [device_id, fragment_rows] : fragment_rows_by_device) {
+      if (batching_stats(fragment_rows, row_limit).first >
+          target_batch_count_by_device.at(device_id)) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  size_t lower_bound = largest_fragment_rows;
+  size_t upper_bound = max_rows_per_batch;
+  while (lower_bound < upper_bound) {
+    const auto midpoint = lower_bound + (upper_bound - lower_bound) / size_t(2);
+    if (preserves_target_batch_counts(midpoint)) {
+      upper_bound = midpoint;
+    } else {
+      lower_bound = midpoint + size_t(1);
+    }
+  }
+
+  size_t max_batch_rows = 0;
+  for (const auto& [device_id, fragment_rows] : fragment_rows_by_device) {
+    (void)device_id;
+    max_batch_rows =
+        std::max(max_batch_rows, batching_stats(fragment_rows, lower_bound).second);
+  }
+  return max_batch_rows == 0 ? std::nullopt : std::optional<size_t>(max_batch_rows);
+}
+
+namespace {
+
+std::optional<size_t> projection_fragment_output_bound_for_preflight_bypass(
+    const RelAlgExecutionUnit& ra_exe_unit,
+    const std::vector<InputTableInfo>& table_infos,
+    const Executor* executor) {
+  if (ra_exe_unit.scan_limit != 0 || !ra_exe_unit.sort_info.order_entries.empty()) {
+    return std::nullopt;
+  }
+  const auto fragment_output_upper_bound =
+      projection_fragment_output_upper_bound(ra_exe_unit, table_infos);
+  if (!fragment_output_upper_bound) {
+    return std::nullopt;
+  }
+  const auto device_count = selected_or_available_gpu_device_count(executor);
+  const auto global_output_upper_bound = groups_approx_upper_bound(table_infos).first;
+  if (!should_prefer_kernel_per_fragment_projection(
+          global_output_upper_bound, device_count, *fragment_output_upper_bound)) {
+    return std::nullopt;
+  }
+  const auto row_width = projection_output_row_width_upper_bound(ra_exe_unit);
+  if (!row_width) {
+    return fragment_output_upper_bound;
+  }
+  const auto available_bytes = min_available_gpu_buffer_memory_bytes(executor);
+  const auto projection_buffer_budget =
+      std::min(g_max_memory_allocation_size, available_bytes / size_t(4));
+  const auto max_rows_by_budget = projection_buffer_budget / *row_width;
+  if (max_rows_by_budget <= *fragment_output_upper_bound) {
+    return fragment_output_upper_bound;
+  }
+  if (const auto batched_fragment_output_upper_bound =
+          fragment_dispatch::projection_batched_fragment_output_upper_bound(
+              table_infos, max_rows_by_budget)) {
+    return std::max(*fragment_output_upper_bound, *batched_fragment_output_upper_bound);
+  }
+  const auto per_device_output_upper_bound =
+      (global_output_upper_bound + device_count - 1) / device_count;
+  const auto output_upper_bound =
+      std::min(per_device_output_upper_bound, max_rows_by_budget);
+  return std::max(*fragment_output_upper_bound, output_upper_bound);
+}
+
+}  // namespace
+
+std::optional<size_t> fragment_dispatch::exact_per_device_projection_output_bound(
+    const RelAlgExecutionUnit& ra_exe_unit,
+    const std::vector<InputTableInfo>& table_infos) {
+  if (table_infos.size() != size_t(1) || ra_exe_unit.per_device_cardinality.empty()) {
+    return std::nullopt;
+  }
+
+  const auto& fragments = table_infos.front().info.fragments;
+  if (fragments.empty()) {
+    return std::nullopt;
+  }
+
+  std::unordered_map<size_t, int> fragment_devices;
+  fragment_devices.reserve(fragments.size());
+  for (const auto& fragment : fragments) {
+    if (fragment.fragmentId < 0 ||
+        fragment.deviceIds.size() <= static_cast<size_t>(Data_Namespace::GPU_LEVEL)) {
+      return std::nullopt;
+    }
+    fragment_devices.emplace(static_cast<size_t>(fragment.fragmentId),
+                             fragment.deviceIds[Data_Namespace::GPU_LEVEL]);
+  }
+  if (fragment_devices.size() != fragments.size()) {
+    return std::nullopt;
+  }
+
+  std::unordered_set<size_t> covered_fragments;
+  covered_fragments.reserve(fragments.size());
+  std::unordered_set<int> covered_devices;
+  size_t max_cardinality = 0;
+  for (const auto& [fragment_ids, cardinality] : ra_exe_unit.per_device_cardinality) {
+    if (fragment_ids.empty()) {
+      return std::nullopt;
+    }
+    std::optional<int> group_device;
+    for (const auto fragment_id : fragment_ids) {
+      const auto device_it = fragment_devices.find(fragment_id);
+      if (device_it == fragment_devices.end() ||
+          !covered_fragments.insert(fragment_id).second) {
+        return std::nullopt;
+      }
+      if (!group_device) {
+        group_device = device_it->second;
+      } else if (*group_device != device_it->second) {
+        return std::nullopt;
+      }
+    }
+    CHECK(group_device);
+    if (!covered_devices.insert(*group_device).second) {
+      return std::nullopt;
+    }
+    max_cardinality = std::max(max_cardinality, cardinality);
+  }
+  if (covered_fragments.size() != fragment_devices.size()) {
+    return std::nullopt;
+  }
+  return std::max(max_cardinality, size_t(1));
+}
+
+namespace {
+
+bool should_use_exact_projection_output_bound(const RelAlgExecutionUnit& ra_exe_unit,
+                                              const ExecutionOptions& eo) {
+  return eo.materializes_for_later_step && ra_exe_unit.input_descs.size() == size_t(1) &&
+         ra_exe_unit.join_quals.empty() &&
+         !(ra_exe_unit.simple_quals.empty() && ra_exe_unit.quals.empty()) &&
+         projection_output_row_width_upper_bound(ra_exe_unit).has_value();
 }
 
 bool can_output_columnar(const RelAlgExecutionUnit& ra_exe_unit,
@@ -3883,7 +6124,11 @@ RelAlgExecutionUnit decide_approx_count_distinct_implementation(
       }
       // Use a consistent threshold for the precise count-distinct implementation.
       const auto device_type = device_type_in;
-      const auto bitmap_sz_bits = arg_range.getIntMax() - arg_range.getIntMin() + 1;
+      const auto bitmap_sz_bits =
+          count_distinct_bitmap_bits(arg_range.getIntMin(), arg_range.getIntMax());
+      if (!bitmap_sz_bits) {
+        continue;
+      }
       const auto sub_bitmap_count =
           get_count_distinct_sub_bitmap_count(bitmap_sz_bits, ra_exe_unit, device_type);
       int64_t approx_bitmap_sz_bits{0};
@@ -3937,22 +6182,22 @@ void disable_lazy_fetch_if_necessary(CompilationOptions& co,
                                      RenderInfo* render_info,
                                      const RelAlgExecutionUnit& ra_exe_unit) {
   if (co.allow_lazy_fetch) {
+    if (ra_exe_unit.union_all) {
+      co.allow_lazy_fetch = false;
+      return;
+    }
     if (render_info && render_info->isInSitu()) {
-      VLOG(1) << "Disable lazy fetch: render in-situ query detected";
       co.allow_lazy_fetch = false;
       return;
     }
     for (auto* expr : ra_exe_unit.target_exprs) {
       if (StringFunctionDetector::hasStringFunction(expr)) {
-        VLOG(1) << "Disable lazy fetch: detect string function from target expression(s)";
         co.allow_lazy_fetch = false;
         return;
       }
     }
     for (auto& expr : ra_exe_unit.groupby_exprs) {
       if (StringFunctionDetector::hasStringFunction(expr.get())) {
-        VLOG(1)
-            << "Disable lazy fetch: detect string function from group-by expression(s)";
         co.allow_lazy_fetch = false;
         return;
       }
@@ -3975,12 +6220,20 @@ ExecutionResult RelAlgExecutor::executeWorkUnit(
   auto timer = DEBUG_TIMER(__func__);
   auto query_exec_time_begin = timer_start();
 
-  const auto query_infos = get_table_infos(work_unit.exe_unit.input_descs, executor_);
+  const auto query_infos = get_table_infos(work_unit.exe_unit, executor_);
   check_none_encoded_string_cast_tuple_limit(query_infos, work_unit.exe_unit);
 
   auto co = co_in;
   auto eo = eo_in;
-  ColumnCacheMap column_cache;
+  if (g_enable_result_reduction_pipeline && co.allow_lazy_fetch &&
+      work_unit.exe_unit.input_descs.size() == size_t(1) &&
+      execution_unit_requires_materialized_temporary_result_columns(work_unit.exe_unit,
+                                                                    temporary_tables_)) {
+    co.allow_lazy_fetch = false;
+  }
+  ColumnCacheMap step_column_cache;
+  ColumnCacheMap& column_cache =
+      g_enable_result_reduction_pipeline ? column_cache_ : step_column_cache;
   ScopeGuard clearWindowContextIfNecessary = [&]() {
     if (is_window_execution_unit(work_unit.exe_unit)) {
       WindowProjectNodeContext::reset(executor_);
@@ -3991,12 +6244,13 @@ ExecutionResult RelAlgExecutor::executeWorkUnit(
       throw std::runtime_error("Window functions support is disabled");
     }
     if (co.device_type == ExecutorDeviceType::GPU) {
-      // window function is currently only supported by CPU
-      // todo: relax this after landing window function on GPU
-      executor_->fixupAvailableDevicesToProcessForCpuQuery();
+      if (!can_execute_window_unit_on_single_gpu(work_unit.exe_unit, executor_)) {
+        executor_->fixupAvailableDevicesToProcessForCpuQuery();
+        co.device_type = ExecutorDeviceType::CPU;
+      }
+    } else {
+      co.device_type = ExecutorDeviceType::CPU;
     }
-    co.device_type = ExecutorDeviceType::CPU;
-    VLOG(1) << "Disable lazy fetch: window function detected";
     co.allow_lazy_fetch = false;
     computeWindow(work_unit, co, eo, column_cache, queue_time_ms);
   }
@@ -4023,14 +6277,9 @@ ExecutionResult RelAlgExecutor::executeWorkUnit(
   auto ra_exe_unit = decide_approx_count_distinct_implementation(
       work_unit.exe_unit, table_infos, executor_, co.device_type, target_exprs_owned_);
 
-  // register query hint if query_dag_ is valid
-  ra_exe_unit.query_hint = RegisteredQueryHint::defaults();
-  if (query_dag_) {
-    auto candidate = query_dag_->getQueryHint(body);
-    if (candidate) {
-      ra_exe_unit.query_hint = *candidate;
-    }
-  }
+  // Register query hints after any execution-unit rewrites so join-input hints
+  // participate in hash table construction.
+  ra_exe_unit.query_hint = get_query_hint_for_work_unit(query_dag_.get(), body);
 
   const auto& query_hints = ra_exe_unit.query_hint;
   ScopeGuard reset_cuda_block_grid_sizes = [&,
@@ -4094,15 +6343,34 @@ ExecutionResult RelAlgExecutor::executeWorkUnit(
   }
 
   auto max_groups_buffer_entry_guess = work_unit.max_groups_buffer_entry_guess;
+  const bool use_exact_projection_output_bound =
+      g_enable_result_reduction_pipeline && co.device_type == ExecutorDeviceType::GPU &&
+      eo.allow_multifrag && !render_info && !eo.just_explain &&
+      !eo.estimate_output_cardinality && is_projection(ra_exe_unit) &&
+      should_use_exact_projection_output_bound(ra_exe_unit, eo);
+  const auto fragment_projection_preflight_bypass_scan_limit =
+      g_enable_result_reduction_pipeline && co.device_type == ExecutorDeviceType::GPU &&
+              eo.allow_multifrag && !render_info && !eo.just_explain &&
+              !eo.estimate_output_cardinality && is_projection(ra_exe_unit) &&
+              !use_exact_projection_output_bound
+          ? projection_fragment_output_bound_for_preflight_bypass(
+                ra_exe_unit, table_infos, executor_)
+          : std::nullopt;
+  const bool force_kernel_per_fragment_projection =
+      fragment_projection_preflight_bypass_scan_limit.has_value();
   if (is_window_execution_unit(ra_exe_unit)) {
     CHECK_EQ(table_infos.size(), size_t(1));
     CHECK_EQ(table_infos.front().info.fragments.size(), size_t(1));
+    // Zero is the executor's CPU group-slot retry sentinel, not an empty input size.
     max_groups_buffer_entry_guess =
-        table_infos.front().info.fragments.front().getNumTuples();
+        std::max(table_infos.front().info.fragments.front().getNumTuples(), size_t(1));
     ra_exe_unit.scan_limit = max_groups_buffer_entry_guess;
   } else if (compute_output_buffer_size(ra_exe_unit) && !isRowidLookup(work_unit)) {
     if (previous_count && !exe_unit_has_quals(ra_exe_unit)) {
       ra_exe_unit.scan_limit = *previous_count;
+    } else if (fragment_projection_preflight_bypass_scan_limit) {
+      ra_exe_unit.scan_limit = *fragment_projection_preflight_bypass_scan_limit;
+      ra_exe_unit.use_bump_allocator = false;
     } else {
       // TODO(adb): enable bump allocator path for render queries
       if (can_use_bump_allocator(ra_exe_unit, co, eo) && !render_info) {
@@ -4114,6 +6382,11 @@ ExecutionResult RelAlgExecutor::executeWorkUnit(
         const auto filter_count_all = getFilteredCountAll(ra_exe_unit, true, co, eo);
         if (filter_count_all) {
           ra_exe_unit.scan_limit = std::max(*filter_count_all, size_t(1));
+          if (use_exact_projection_output_bound) {
+            ra_exe_unit.output_buffer_entry_count_hint =
+                fragment_dispatch::exact_per_device_projection_output_bound(ra_exe_unit,
+                                                                            table_infos);
+          }
           VLOG(1) << "Set a new scan limit from filtered_count_all: "
                   << ra_exe_unit.scan_limit;
           auto const has_limit_value = ra_exe_unit.sort_info.limit.has_value();
@@ -4161,17 +6434,69 @@ ExecutionResult RelAlgExecutor::executeWorkUnit(
     // Create a local copy so we can track those changes if we need to attempt a retry
     // due to OOM
     auto local_groups_buffer_entry_guess = max_groups_buffer_entry_guess_in;
+    auto local_ra_exe_unit = ra_exe_unit;
+    auto local_eo = eo;
+    if (has_ndv_estimation) {
+      // An exact projection allocation hint belongs to the preflight execution that
+      // produced it. If that allocation still overflowed, allow the retry to use the
+      // ordinary scan-limit/cardinality sizing instead of pinning it to the same hint.
+      local_ra_exe_unit.output_buffer_entry_count_hint.reset();
+    }
+    if (g_enable_result_reduction_pipeline && !local_eo.just_explain &&
+        co.device_type == ExecutorDeviceType::GPU && local_eo.allow_multifrag &&
+        is_groupby_execution_unit(local_ra_exe_unit)) {
+      const auto groupby_entry_floor = kernel_per_fragment_groupby_entry_guess(
+          local_ra_exe_unit, table_infos, executor_);
+      if (fragment_dispatch::should_prefer_kernel_per_fragment_groupby(
+              local_ra_exe_unit,
+              table_infos,
+              local_groups_buffer_entry_guess,
+              executor_)) {
+        local_groups_buffer_entry_guess = groupby_entry_floor;
+        local_ra_exe_unit.use_bump_allocator = false;
+        local_eo.allow_multifrag = false;
+      } else if (should_raise_gpu_groupby_entry_guess(local_ra_exe_unit,
+                                                      table_infos,
+                                                      local_groups_buffer_entry_guess,
+                                                      groupby_entry_floor,
+                                                      executor_)) {
+        local_groups_buffer_entry_guess = groupby_entry_floor;
+        local_ra_exe_unit.use_bump_allocator = false;
+      }
+    }
+    if (g_enable_result_reduction_pipeline && !local_eo.just_explain &&
+        !local_eo.estimate_output_cardinality &&
+        co.device_type == ExecutorDeviceType::GPU && local_eo.allow_multifrag &&
+        is_projection(local_ra_exe_unit)) {
+      const auto fragment_output_upper_bound =
+          projection_fragment_output_upper_bound(local_ra_exe_unit, table_infos);
+      if (fragment_output_upper_bound &&
+          (force_kernel_per_fragment_projection ||
+           should_prefer_kernel_per_fragment_projection(
+               local_ra_exe_unit.scan_limit,
+               executor_->getAvailableDevicesToProcessQuery().size(),
+               *fragment_output_upper_bound))) {
+        if (!force_kernel_per_fragment_projection) {
+          local_ra_exe_unit.scan_limit = *fragment_output_upper_bound;
+        }
+        local_ra_exe_unit.use_bump_allocator = false;
+        local_eo.allow_multifrag = false;
+      }
+    }
     try {
-      return {executor_->executeWorkUnit(local_groups_buffer_entry_guess,
-                                         is_agg,
-                                         table_infos,
-                                         ra_exe_unit,
-                                         co,
-                                         eo,
-                                         render_info,
-                                         has_cardinality_estimation,
-                                         column_cache),
-              targets_meta};
+      return {
+          executor_->executeWorkUnit(
+              local_groups_buffer_entry_guess,
+              is_agg,
+              table_infos,
+              local_ra_exe_unit,
+              co,
+              local_eo,
+              render_info,
+              has_cardinality_estimation,
+              column_cache,
+              g_enable_result_reduction_pipeline ? &result_set_column_cache_ : nullptr),
+          targets_meta};
     } catch (const QueryExecutionError& e) {
       if (!has_ndv_estimation && e.getErrorCode() < 0) {
         throw CardinalityEstimationRequired(/*range=*/0);
@@ -4180,21 +6505,31 @@ ExecutionResult RelAlgExecutor::executeWorkUnit(
         LOG(INFO) << err << ": " << to_description(err);
         throw QueryMustRunOnCpu(to_string(err));
       }
-      handlePersistentError(e.getErrorCode());
+      const bool retry_on_gpu = g_enable_gpu_oom_retry_policy &&
+                                co.device_type == ExecutorDeviceType::GPU &&
+                                e.hasErrorCode(ErrorCode::OUT_OF_GPU_MEM);
+      if (!retry_on_gpu || !e.wasMultifragKernelLaunch()) {
+        handlePersistentError(e.getErrorCode());
+        if (retry_on_gpu && g_allow_query_step_cpu_retry) {
+          // The persistent handler has already checked whole-query CPU permission.
+          throw QueryMustRunOnCpu(e.what());
+        }
+      }
       return handleOutOfMemoryRetry(
-          {ra_exe_unit, work_unit.body, local_groups_buffer_entry_guess},
+          {local_ra_exe_unit, work_unit.body, local_groups_buffer_entry_guess},
           column_cache,
           targets_meta,
           is_agg,
           co,
-          eo,
+          local_eo,
           render_info,
           e,
           queue_time_ms);
     }
   };
 
-  auto use_resultset_cache = canUseResultsetCache(eo);
+  auto use_resultset_cache =
+      canUseResultsetCache(eo) && !has_context_dependent_decimal_output(body);
   for (const auto& table_info : table_infos) {
     const auto db_id = table_info.table_key.db_id;
     if (db_id > 0) {
@@ -4208,20 +6543,38 @@ ExecutionResult RelAlgExecutor::executeWorkUnit(
       }
     }
   }
-  CardinalityCacheKey cache_key{ra_exe_unit};
+  CardinalityCacheKey cache_key{
+      ra_exe_unit,
+      g_enable_result_reduction_pipeline
+          ? estimator_cache_context(co, executor_, eo.outer_fragment_indices)
+          : outer_fragment_cache_context(eo.outer_fragment_indices),
+      &temporary_table_source_info_};
   try {
     auto cached_cardinality = executor_->getCachedCardinality(cache_key);
     auto card = cached_cardinality.second;
     if (cached_cardinality.first && card >= 0) {
       VLOG(1) << "Use cached cardinality for max_groups_buffer_entry_guess: " << card;
-      result = execute_and_handle_errors(
-          card, /*has_cardinality_estimation=*/true, /*has_ndv_estimation=*/false);
+      result = execute_and_handle_errors(card,
+                                         /*has_cardinality_estimation=*/true,
+                                         /*has_ndv_estimation=*/false);
     } else {
-      VLOG(1) << "Use default cardinality for max_groups_buffer_entry_guess: "
-              << max_groups_buffer_entry_guess;
+      auto non_amplifying_join_guess =
+          g_enable_result_reduction_pipeline && co.device_type == ExecutorDeviceType::GPU
+              ? fragment_dispatch::non_amplifying_join_groupby_initial_guess(ra_exe_unit,
+                                                                             table_infos)
+              : std::nullopt;
+      if (non_amplifying_join_guess &&
+          *non_amplifying_join_guess >
+              clamp_group_entries_to_gpu_slab(
+                  ra_exe_unit, executor_, *non_amplifying_join_guess)) {
+        non_amplifying_join_guess.reset();
+      }
+      const auto initial_groups_buffer_entry_guess =
+          non_amplifying_join_guess.value_or(max_groups_buffer_entry_guess);
       result = execute_and_handle_errors(
-          max_groups_buffer_entry_guess,
-          groups_approx_upper_bound(table_infos).first <= g_big_group_threshold,
+          initial_groups_buffer_entry_guess,
+          non_amplifying_join_guess.has_value() ||
+              groups_approx_upper_bound(table_infos).first <= g_big_group_threshold,
           /*has_ndv_estimation=*/false);
     }
   } catch (const CardinalityEstimationRequired& e) {
@@ -4234,8 +6587,6 @@ ExecutionResult RelAlgExecutor::executeWorkUnit(
               << card;
       result = execute_and_handle_errors(card, true, /*has_ndv_estimation=*/true);
     } else {
-      const auto ndv_groups_estimation =
-          getNDVEstimation(work_unit, e.range(), is_agg, co, eo);
       auto ndv_groups_estimator_multiplier = g_ndv_groups_estimator_multiplier;
       if (query_hints.isHintRegistered(QueryHint::kNDVGroupsEstimatorMultiplier)) {
         ndv_groups_estimator_multiplier = query_hints.ndv_groups_estimator_multiplier;
@@ -4243,21 +6594,56 @@ ExecutionResult RelAlgExecutor::executeWorkUnit(
                 << g_ndv_groups_estimator_multiplier << " -> "
                 << ndv_groups_estimator_multiplier;
       }
-      const auto estimated_groups_buffer_entry_guess =
-          ndv_groups_estimation > 0
-              ? static_cast<size_t>(static_cast<double>(ndv_groups_estimation) *
-                                    ndv_groups_estimator_multiplier)
-              : std::min(groups_approx_upper_bound(table_infos).first,
-                         g_estimator_failure_max_groupby_size);
-      CHECK_GT(estimated_groups_buffer_entry_guess, size_t(0));
-      VLOG(1) << "CardinalityEstimationRequired, Use ndv_estimation: "
-              << ndv_groups_estimation
-              << ", cardinality for estimated_groups_buffer_entry_guess: "
-              << estimated_groups_buffer_entry_guess;
-      result = execute_and_handle_errors(
-          estimated_groups_buffer_entry_guess, true, /*has_ndv_estimation=*/true);
-      if (!(eo.just_validate || eo.just_explain)) {
-        executor_->addToCardinalityCache(cache_key, estimated_groups_buffer_entry_guess);
+      size_t ndv_groups_estimation{0};
+      std::optional<size_t> unique_temp_group_bound =
+          g_enable_result_reduction_pipeline
+              ? fragment_dispatch::unique_temp_join_group_cardinality_upper_bound(
+                    ra_exe_unit, table_infos)
+              : std::nullopt;
+      const auto speculative_group_bound =
+          unique_temp_group_bound
+              ? fragment_dispatch::slab_limited_speculative_groupby_entry_guess(
+                    ra_exe_unit, executor_, *unique_temp_group_bound)
+              : std::nullopt;
+      const bool use_unique_temp_group_bound =
+          unique_temp_group_bound && !speculative_group_bound;
+      bool speculative_group_bound_succeeded{false};
+      if (co.device_type == ExecutorDeviceType::GPU && speculative_group_bound &&
+          !(eo.just_validate || eo.just_explain)) {
+        try {
+          result = execute_and_handle_errors(*speculative_group_bound,
+                                             /*has_cardinality_estimation=*/true,
+                                             /*has_ndv_estimation=*/false);
+          speculative_group_bound_succeeded = true;
+          executor_->addToCardinalityCache(cache_key, *speculative_group_bound);
+        } catch (const CardinalityEstimationRequired&) {
+          // The largest slab-safe table was insufficient. Preserve the existing HLL
+          // sizing and retry path rather than treating the speculative miss as fatal.
+        }
+      }
+      if (!speculative_group_bound_succeeded) {
+        if (!use_unique_temp_group_bound) {
+          ndv_groups_estimation = getNDVEstimation(work_unit, e.range(), is_agg, co, eo);
+        }
+        const auto estimated_groups_buffer_entry_guess =
+            use_unique_temp_group_bound
+                ? *unique_temp_group_bound
+                : (ndv_groups_estimation > 0
+                       ? static_cast<size_t>(static_cast<double>(ndv_groups_estimation) *
+                                             ndv_groups_estimator_multiplier)
+                       : std::min(groups_approx_upper_bound(table_infos).first,
+                                  g_estimator_failure_max_groupby_size));
+        CHECK_GT(estimated_groups_buffer_entry_guess, size_t(0));
+        VLOG(1) << "CardinalityEstimationRequired, Use ndv_estimation: "
+                << ndv_groups_estimation
+                << ", cardinality for estimated_groups_buffer_entry_guess: "
+                << estimated_groups_buffer_entry_guess;
+        result = execute_and_handle_errors(
+            estimated_groups_buffer_entry_guess, true, /*has_ndv_estimation=*/true);
+        if (!(eo.just_validate || eo.just_explain)) {
+          executor_->addToCardinalityCache(cache_key,
+                                           estimated_groups_buffer_entry_guess);
+        }
       }
     }
   }
@@ -4357,6 +6743,71 @@ bool RelAlgExecutor::hasDeletedRowInQuery(
 }
 
 namespace {
+// An exact count sizes a projection; an estimate can instead be retried. Admit only
+// filters whose complete input is versioned and whose literals stringify losslessly.
+std::optional<CardinalityCacheKey> filtered_count_key(
+    const RelAlgExecutionUnit& unit,
+    const RelAlgExecutionUnit& count_unit,
+    const CompilationOptions& co,
+    const Executor* executor,
+    const std::vector<size_t>& outer_fragment_indices) {
+  if (g_multi_instance || !is_projection(unit) || unit.union_all ||
+      unit.input_descs.size() != size_t(1) || !unit.join_quals.empty() ||
+      (unit.simple_quals.empty() && unit.quals.empty())) {
+    return std::nullopt;
+  }
+  const auto& input = unit.input_descs.front();
+  const auto table = input.getTableKey();
+  if (input.getSourceType() != InputSourceType::TABLE || table.table_id <= 0 ||
+      table.db_id <= 0) {
+    return std::nullopt;
+  }
+  const auto is_scan_column = [&](const Analyzer::Expr* expr) {
+    const auto col = dynamic_cast<const Analyzer::ColumnVar*>(expr);
+    return col && col->getTableKey() == table && col->get_rte_idx() == 0;
+  };
+  const auto is_repeatable_filter = [&](const auto& qual) {
+    const auto cmp = dynamic_cast<const Analyzer::BinOper*>(qual.get());
+    if (!cmp || !IS_COMPARISON(cmp->get_optype()) || cmp->get_qualifier() != kONE) {
+      return false;
+    }
+    const auto lhs = cmp->get_left_operand();
+    const auto rhs = cmp->get_right_operand();
+    return is_scan_column(lhs) && lhs->get_type_info().is_integer() &&
+           dynamic_cast<const Analyzer::Constant*>(rhs) &&
+           rhs->get_type_info().is_integer();
+  };
+  if (!std::all_of(unit.target_exprs.begin(), unit.target_exprs.end(), is_scan_column) ||
+      !std::all_of(
+          unit.simple_quals.begin(), unit.simple_quals.end(), is_repeatable_filter) ||
+      !std::all_of(unit.quals.begin(), unit.quals.end(), is_repeatable_filter)) {
+    return std::nullopt;
+  }
+  const auto cat = Catalog_Namespace::SysCatalog::instance().getCatalog(table.db_id);
+  const auto td = cat ? cat->getMetadataForTable(table.table_id, false) : nullptr;
+  // Administrative epoch resets invalidate the logical table, not a direct shard scan.
+  if (!td || td->shard >= 0 || td->isView || td->isTemporaryTable() ||
+      td->isForeignTable() || td->is_system_table) {
+    return std::nullopt;
+  }
+  std::ostringstream context;
+  context << estimator_cache_context(co, executor, outer_fragment_indices);
+  const auto shards = cat->getPhysicalTableIds(table.table_id);
+  if (shards.empty()) {
+    return std::nullopt;
+  }
+  try {
+    for (const auto shard : shards) {
+      context << "|epoch:" << table.db_id << ':' << shard << ':'
+              << cat->getDataMgr().getTableEpoch(table.db_id, shard);
+    }
+  } catch (const std::runtime_error& e) {
+    VLOG(1) << "Skip filtered count cache: cannot determine table epoch: " << e.what();
+    return std::nullopt;
+  }
+  return CardinalityCacheKey{count_unit, context.str()};
+}
+
 std::string get_table_name_from_table_key(shared::TableKey const& table_key) {
   std::string table_name{""};
   if (table_key.db_id > 0) {
@@ -4368,6 +6819,7 @@ std::string get_table_name_from_table_key(shared::TableKey const& table_key) {
   }
   return table_name;
 }
+
 }  // namespace
 
 std::optional<size_t> RelAlgExecutor::getFilteredCountAll(
@@ -4376,7 +6828,8 @@ std::optional<size_t> RelAlgExecutor::getFilteredCountAll(
     const CompilationOptions& co,
     const ExecutionOptions& eo) {
   auto const input_tables_info = get_table_infos(ra_exe_unit, executor_);
-  if (is_projection(ra_exe_unit) && ra_exe_unit.simple_quals.empty() &&
+  if (is_projection(ra_exe_unit) && ra_exe_unit.input_descs.size() == size_t(1) &&
+      input_tables_info.size() == size_t(1) && ra_exe_unit.simple_quals.empty() &&
       ra_exe_unit.quals.empty() && ra_exe_unit.join_quals.empty() &&
       !hasDeletedRowInQuery(input_tables_info)) {
     auto const max_row_info = groups_approx_upper_bound(input_tables_info);
@@ -4394,6 +6847,27 @@ std::optional<size_t> RelAlgExecutor::getFilteredCountAll(
                                   false,
                                   nullptr);
   const auto count_all_exe_unit = ra_exe_unit.createCountAllExecutionUnit(count.get());
+  std::optional<CardinalityCacheKey> filtered_count_cache_key;
+  if (g_enable_filtered_count_cache && !(eo.just_validate || eo.just_explain)) {
+    filtered_count_cache_key = filtered_count_key(
+        ra_exe_unit, count_all_exe_unit, co, executor_, eo.outer_fragment_indices);
+  }
+  if (filtered_count_cache_key) {
+    const auto cached_filtered_count =
+        executor_->getCachedFilteredCount(*filtered_count_cache_key);
+    if (cached_filtered_count.first) {
+      VLOG(1) << "Use cached projection pre-flight count: "
+              << cached_filtered_count.second.count;
+      ra_exe_unit.per_device_cardinality =
+          cached_filtered_count.second.per_device_cardinality;
+      if (co.device_type == ExecutorDeviceType::GPU &&
+          !fragment_dispatch::exact_per_device_projection_output_bound(
+              ra_exe_unit, input_tables_info)) {
+        ra_exe_unit.per_device_cardinality.clear();
+      }
+      return std::max(cached_filtered_count.second.count, size_t(1));
+    }
+  }
   size_t one{1};
   ResultSetPtr count_all_result;
   try {
@@ -4429,7 +6903,14 @@ std::optional<size_t> RelAlgExecutor::getFilteredCountAll(
   CHECK(count_ptr);
   CHECK_GE(*count_ptr, 0);
   auto count_upper_bound = static_cast<size_t>(*count_ptr);
-  return std::max(count_upper_bound, size_t(1));
+  count_upper_bound = std::max(count_upper_bound, size_t(1));
+  if (filtered_count_cache_key) {
+    executor_->addToFilteredCountCache(
+        *filtered_count_cache_key,
+        Executor::FilteredCountCacheValue{count_upper_bound,
+                                          count_all_exe_unit.per_device_cardinality});
+  }
+  return count_upper_bound;
 }
 
 bool RelAlgExecutor::isRowidLookup(const WorkUnit& work_unit) {
@@ -4478,12 +6959,12 @@ ExecutionResult RelAlgExecutor::handleOutOfMemoryRetry(
     RenderInfo* render_info,
     const QueryExecutionError& e,
     const int64_t queue_time_ms) {
-  // Disable the bump allocator
-  // Note that this will have basically the same affect as using the bump allocator for
-  // the kernel per fragment path. Need to unify the max_groups_buffer_entry_guess = 0
-  // path and the bump allocator path for kernel per fragment execution.
   auto ra_exe_unit_in = work_unit.exe_unit;
+  // The CPU fallback and legacy fragment attempt never use the GPU bump allocator.
+  // An eligible enhanced GPU attempt can enable it on its own copy below.
   ra_exe_unit_in.use_bump_allocator = false;
+  const bool enhanced =
+      g_enable_gpu_oom_retry_policy && co.device_type == ExecutorDeviceType::GPU;
 
   auto result = ExecutionResult{std::make_shared<ResultSet>(std::vector<TargetInfo>{},
                                                             co.device_type,
@@ -4499,28 +6980,128 @@ ExecutionResult RelAlgExecutor::handleOutOfMemoryRetry(
   eo_no_multifrag.setNoExplainExecutionOptions(true);
   eo_no_multifrag.allow_multifrag = false;
   eo_no_multifrag.find_push_down_candidates = false;
+  const bool can_use_projection_bump_allocator_retry =
+      enhanced && g_enable_bump_allocator && eo.executor_type != ::ExecutorType::Extern &&
+      !render_info && ra_exe_unit_in.sort_info.order_entries.empty() &&
+      compute_output_buffer_size(ra_exe_unit_in);
   if (e.wasMultifragKernelLaunch()) {
-    try {
-      // Attempt to retry using the kernel per fragment path. The smaller input size
-      // required may allow the entire kernel to execute in GPU memory.
-      LOG(WARNING) << "Multifrag query ran out of memory, retrying with multifragment "
-                      "kernels disabled.";
-      const auto ra_exe_unit = decide_approx_count_distinct_implementation(
-          ra_exe_unit_in, table_infos, executor_, co.device_type, target_exprs_owned_);
-      result = {executor_->executeWorkUnit(max_groups_buffer_entry_guess,
-                                           is_agg,
-                                           table_infos,
-                                           ra_exe_unit,
-                                           co,
-                                           eo_no_multifrag,
-                                           nullptr,
-                                           true,
-                                           column_cache),
-                targets_meta};
-      result.setQueueTime(queue_time_ms);
-    } catch (const QueryExecutionError& new_e) {
-      handlePersistentError(new_e.getErrorCode());
-      LOG(WARNING) << "Kernel per fragment query ran out of memory, retrying on CPU.";
+    bool reduced_group_guess = false;
+    if (enhanced) {
+      LOG(WARNING) << "Releasing transient GPU query buffers before "
+                      "kernel-per-fragment OOM retry.";
+      eo_no_multifrag.max_gpu_kernel_concurrency = 1;
+      result_set_column_cache_.clear();
+#ifdef HAVE_CUDA
+      executor_->clearCudaAllocator();
+      executor_->initializeCudaAllocator();
+#endif
+      // Only the outer input is restricted to a fragment. Do not lower a join
+      // guess using the product of the per-table fragment sizes.
+      if (is_groupby_execution_unit(ra_exe_unit_in) &&
+          (ra_exe_unit_in.input_descs.size() == size_t(1) ||
+           outer_only_join_groupby_fragment_upper_bound(
+               ra_exe_unit_in, table_infos, executor_))) {
+        const auto fragment_groups_buffer_entry_guess =
+            kernel_per_fragment_groupby_entry_guess(
+                ra_exe_unit_in, table_infos, executor_);
+        if (fragment_groups_buffer_entry_guess < max_groups_buffer_entry_guess) {
+          LOG(WARNING) << "Lowering max groups buffer entry guess from "
+                       << max_groups_buffer_entry_guess << " to "
+                       << fragment_groups_buffer_entry_guess
+                       << " for kernel-per-fragment GPU retry.";
+          max_groups_buffer_entry_guess = fragment_groups_buffer_entry_guess;
+          reduced_group_guess = true;
+        } else if (temporary_result_groupby_entry_floor(
+                       ra_exe_unit_in, table_infos, executor_) &&
+                   fragment_groups_buffer_entry_guess > max_groups_buffer_entry_guess) {
+          LOG(WARNING) << "Raising max groups buffer entry guess from "
+                       << max_groups_buffer_entry_guess << " to "
+                       << fragment_groups_buffer_entry_guess
+                       << " for temporary-result kernel-per-fragment GPU retry.";
+          max_groups_buffer_entry_guess = fragment_groups_buffer_entry_guess;
+        }
+      }
+    }
+    constexpr size_t max_kernel_per_fragment_gpu_retry_shrinks = 8;
+    size_t kernel_per_fragment_gpu_retry_shrinks = 0;
+    while (true) {
+      try {
+        // Attempt to retry using the kernel per fragment path. The smaller input size
+        // required may allow the entire kernel to execute in GPU memory.
+        LOG(WARNING) << "Multifrag query ran out of memory, retrying with multifragment "
+                        "kernels disabled.";
+        auto ra_exe_unit = decide_approx_count_distinct_implementation(
+            ra_exe_unit_in, table_infos, executor_, co.device_type, target_exprs_owned_);
+        if (can_use_projection_bump_allocator_retry) {
+          LOG(WARNING) << "Using GPU projection bump allocator for kernel-per-fragment "
+                          "OOM retry.";
+          ra_exe_unit.scan_limit = 0;
+          ra_exe_unit.use_bump_allocator = true;
+          eo_no_multifrag.output_columnar_hint = false;
+        }
+        result = {executor_->executeWorkUnit(max_groups_buffer_entry_guess,
+                                             is_agg,
+                                             table_infos,
+                                             ra_exe_unit,
+                                             co,
+                                             eo_no_multifrag,
+                                             nullptr,
+                                             true,
+                                             column_cache),
+                  targets_meta};
+        result.setQueueTime(queue_time_ms);
+        if (enhanced) {
+          return result;
+        }
+        // The established retry path completes on CPU even after the fragment attempt.
+      } catch (const QueryExecutionError& new_e) {
+        const bool retry_memory_exhausted =
+            new_e.hasErrorCode(ErrorCode::OUT_OF_GPU_MEM) ||
+            new_e.hasErrorCode(ErrorCode::OUT_OF_CPU_MEM);
+        if (enhanced && retry_memory_exhausted &&
+            is_groupby_execution_unit(ra_exe_unit_in) &&
+            kernel_per_fragment_gpu_retry_shrinks <
+                max_kernel_per_fragment_gpu_retry_shrinks &&
+            max_groups_buffer_entry_guess > size_t(1)) {
+          const auto next_groups_buffer_entry_guess =
+              std::max(max_groups_buffer_entry_guess / 2, size_t(1));
+          if (next_groups_buffer_entry_guess < max_groups_buffer_entry_guess) {
+            LOG(WARNING) << "Kernel-per-fragment GPU retry exhausted memory; lowering "
+                            "max groups buffer entry guess from "
+                         << max_groups_buffer_entry_guess << " to "
+                         << next_groups_buffer_entry_guess << " and retrying on GPU.";
+            max_groups_buffer_entry_guess = next_groups_buffer_entry_guess;
+            reduced_group_guess = true;
+            ++kernel_per_fragment_gpu_retry_shrinks;
+            result_set_column_cache_.clear();
+#ifdef HAVE_CUDA
+            executor_->clearCudaAllocator();
+            executor_->initializeCudaAllocator();
+#endif
+            continue;
+          }
+        }
+        // A speculative smaller table may run out of slots. Do not lose the
+        // original memory fallback because our own GPU retry reduced the guess.
+        const auto failure =
+            gpu_oom_retry::fragment_failure(e.getErrorCode(),
+                                            new_e.getErrorCode(),
+                                            reduced_group_guess,
+                                            enhanced,
+                                            g_allow_cpu_retry,
+                                            g_allow_query_step_cpu_retry);
+        if (failure.restart_step_on_cpu) {
+          throw QueryMustRunOnCpu(failure.error == new_e.getErrorCode() ? new_e.what()
+                                                                        : e.what());
+        }
+        handlePersistentError(failure.error);
+        if (enhanced) {
+          max_groups_buffer_entry_guess = work_unit.max_groups_buffer_entry_guess;
+        }
+        LOG(WARNING) << "Kernel per fragment query ran out of memory, retrying on CPU: "
+                     << new_e.what();
+      }
+      break;
     }
   }
 
@@ -4761,6 +7342,153 @@ bool only_inner_joins(const std::vector<JoinType>& join_types) {
   });
 }
 
+bool is_join_hint_source(const RelAlgNode* node) {
+  return dynamic_cast<const RelLeftDeepInnerJoin*>(node) ||
+         dynamic_cast<const RelJoin*>(node);
+}
+
+void merge_query_hint(RegisteredQueryHint& merged_hint,
+                      bool& has_hint,
+                      const RegisteredQueryHint& hint) {
+  merged_hint = has_hint ? (merged_hint || hint) : hint;
+  has_hint = true;
+}
+
+std::optional<RegisteredQueryHint> get_local_query_hint(const RelAlgDag* query_dag,
+                                                        const RelAlgNode* node) {
+  if (!query_dag || !node) {
+    return std::nullopt;
+  }
+  const auto& query_hints = query_dag->getQueryHints();
+  const auto node_it = query_hints.find(node);
+  if (node_it == query_hints.end()) {
+    return std::nullopt;
+  }
+  const auto hint_it = node_it->second.find(node->getId());
+  if (hint_it == node_it->second.end()) {
+    return std::nullopt;
+  }
+  return hint_it->second;
+}
+
+RegisteredQueryHint extract_hash_table_query_hints(const RegisteredQueryHint& hint) {
+  RegisteredQueryHint hash_table_hint = RegisteredQueryHint::defaults();
+  if (hint.isHintRegistered(QueryHint::kBBoxIntersectBucketThreshold)) {
+    hash_table_hint.registerHint(QueryHint::kBBoxIntersectBucketThreshold);
+    hash_table_hint.bbox_intersect_bucket_threshold =
+        hint.bbox_intersect_bucket_threshold;
+  }
+  if (hint.isHintRegistered(QueryHint::kBBoxIntersectMaxSize)) {
+    hash_table_hint.registerHint(QueryHint::kBBoxIntersectMaxSize);
+    hash_table_hint.bbox_intersect_max_size = hint.bbox_intersect_max_size;
+  }
+  if (hint.isHintRegistered(QueryHint::kBBoxIntersectAllowGpuBuild)) {
+    hash_table_hint.registerHint(QueryHint::kBBoxIntersectAllowGpuBuild);
+    hash_table_hint.bbox_intersect_allow_gpu_build = hint.bbox_intersect_allow_gpu_build;
+  }
+  if (hint.isHintRegistered(QueryHint::kBBoxIntersectNoCache)) {
+    hash_table_hint.registerHint(QueryHint::kBBoxIntersectNoCache);
+    hash_table_hint.bbox_intersect_no_cache = hint.bbox_intersect_no_cache;
+  }
+  if (hint.isHintRegistered(QueryHint::kBBoxIntersectKeysPerBin)) {
+    hash_table_hint.registerHint(QueryHint::kBBoxIntersectKeysPerBin);
+    hash_table_hint.bbox_intersect_keys_per_bin = hint.bbox_intersect_keys_per_bin;
+  }
+  if (hint.isHintRegistered(QueryHint::kMaxJoinHashTableSize)) {
+    hash_table_hint.registerHint(QueryHint::kMaxJoinHashTableSize);
+    hash_table_hint.max_join_hash_table_size = hint.max_join_hash_table_size;
+  }
+  if (hint.isHintRegistered(QueryHint::kforceBaselineHashJoin)) {
+    hash_table_hint.registerHint(QueryHint::kforceBaselineHashJoin);
+    hash_table_hint.force_baseline_hash_join = hint.force_baseline_hash_join;
+  }
+  if (hint.isHintRegistered(QueryHint::kforceOneToManyHashJoin)) {
+    hash_table_hint.registerHint(QueryHint::kforceOneToManyHashJoin);
+    hash_table_hint.force_one_to_many_hash_join = hint.force_one_to_many_hash_join;
+  }
+  return hash_table_hint;
+}
+
+void clear_query_hint(RegisteredQueryHint& hint, const QueryHint query_hint) {
+  hint.registered_hint.at(static_cast<int>(query_hint)) = false;
+}
+
+RegisteredQueryHint extract_work_unit_query_hints(const RegisteredQueryHint& hint) {
+  auto work_unit_hint = hint;
+  clear_query_hint(work_unit_hint, QueryHint::kBBoxIntersectBucketThreshold);
+  clear_query_hint(work_unit_hint, QueryHint::kBBoxIntersectMaxSize);
+  clear_query_hint(work_unit_hint, QueryHint::kBBoxIntersectAllowGpuBuild);
+  clear_query_hint(work_unit_hint, QueryHint::kBBoxIntersectNoCache);
+  clear_query_hint(work_unit_hint, QueryHint::kBBoxIntersectKeysPerBin);
+  clear_query_hint(work_unit_hint, QueryHint::kMaxJoinHashTableSize);
+  clear_query_hint(work_unit_hint, QueryHint::kforceBaselineHashJoin);
+  clear_query_hint(work_unit_hint, QueryHint::kforceOneToManyHashJoin);
+  return RegisteredQueryHint::defaults() || work_unit_hint;
+}
+
+RegisteredQueryHint get_query_hint_for_work_unit(const RelAlgDag* query_dag,
+                                                 const RelAlgNode* body) {
+  RegisteredQueryHint query_hint = RegisteredQueryHint::defaults();
+  if (!query_dag || !body) {
+    return query_hint;
+  }
+
+  if (query_dag->getQueryHints().empty()) {
+    return query_dag->getGlobalHints();
+  }
+  const auto add_local_work_hint = [&](const RelAlgNode* owner) {
+    if (auto local = get_local_query_hint(query_dag, owner)) {
+      query_hint = query_hint || extract_work_unit_query_hints(*local);
+    }
+  };
+  for (auto input : body->getInputs()) {
+    if (is_join_hint_source(input)) {
+      if (auto join = dynamic_cast<const RelLeftDeepInnerJoin*>(input)) {
+        for (const auto& original : join->getOriginalJoins()) {
+          add_local_work_hint(original.get());
+        }
+      }
+      add_local_work_hint(input);
+    }
+  }
+  // The block's own hints and explicit global settings take precedence.
+  if (auto hint = query_dag->getQueryHint(body)) {
+    query_hint = query_hint || *hint;
+  }
+  return query_hint;
+}
+
+bool has_pinned_join_levels(const RelAlgDag* dag, const RelLeftDeepInnerJoin* join) {
+  if (!dag || dag->getQueryHints().empty() || join->inputCount() <= 2) {
+    return false;
+  }
+  if (auto hint = get_local_query_hint(dag, join)) {
+    if (extract_hash_table_query_hints(*hint).isAnyQueryHintDelivered()) {
+      return true;
+    }
+  }
+  for (const auto& original : join->getOriginalJoins()) {
+    if (auto hint = get_local_query_hint(dag, original.get())) {
+      if (extract_hash_table_query_hints(*hint).isAnyQueryHintDelivered()) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+void apply_hash_table_query_hint_to_join_level(const RelAlgDag* query_dag,
+                                               const RelAlgNode* join,
+                                               JoinCondition& join_condition) {
+  if (auto candidate = get_local_query_hint(query_dag, join)) {
+    auto hash_table_hint = extract_hash_table_query_hints(*candidate);
+    if (hash_table_hint.isAnyQueryHintDelivered()) {
+      bool has_hint = join_condition.query_hint.isAnyQueryHintDelivered();
+      merge_query_hint(join_condition.query_hint, has_hint, hash_table_hint);
+    }
+  }
+}
+
 template <class RA>
 std::vector<size_t> do_table_reordering(
     std::vector<InputDescriptor>& input_descs,
@@ -4831,7 +7559,8 @@ RelAlgExecutor::WorkUnit RelAlgExecutor::createCompoundWorkUnit(
     left_deep_join_input_sizes = get_left_deep_join_input_sizes(left_deep_join);
     left_deep_join_quals = translateLeftDeepJoinFilter(
         left_deep_join, input_descs, input_to_nest_level, eo.just_explain);
-    if (eo.table_reordering && only_inner_joins(join_types)) {
+    if (eo.table_reordering && only_inner_joins(join_types) &&
+        !has_pinned_join_levels(query_dag_.get(), left_deep_join)) {
       input_permutation = do_table_reordering(input_descs,
                                               input_col_descs,
                                               left_deep_join_quals,
@@ -4839,11 +7568,22 @@ RelAlgExecutor::WorkUnit RelAlgExecutor::createCompoundWorkUnit(
                                               compound,
                                               query_infos,
                                               executor_);
+      query_infos = get_table_infos(input_descs, executor_);
       input_to_nest_level = get_input_nest_levels(compound, input_permutation);
       std::tie(input_descs, input_col_descs, std::ignore) =
           get_input_desc(compound, input_to_nest_level, input_permutation);
       left_deep_join_quals = translateLeftDeepJoinFilter(
           left_deep_join, input_descs, input_to_nest_level, eo.just_explain);
+    }
+  } else if (const auto join = dynamic_cast<const RelJoin*>(compound->getInput(0))) {
+    CHECK_GE(input_descs.size(), size_t(2));
+    left_deep_join_quals.resize(input_descs.size() - 1);
+    left_deep_join_quals.front().type = join->getJoinType();
+    apply_hash_table_query_hint_to_join_level(
+        query_dag_.get(), join, left_deep_join_quals.front());
+    if (join->getCondition()) {
+      left_deep_join_quals.front().quals = makeJoinQuals(
+          join->getCondition(), join_types, input_to_nest_level, eo.just_explain);
     }
   }
   auto const bbox_intersect_qual_info = convert_bbox_intersect_join(left_deep_join_quals,
@@ -4867,20 +7607,23 @@ RelAlgExecutor::WorkUnit RelAlgExecutor::createCompoundWorkUnit(
   const auto scalar_sources =
       translate_scalar_sources(compound, translator, eo.executor_type);
   const auto groupby_exprs = translate_groupby_exprs(compound, scalar_sources);
-  const auto target_exprs = translate_targets(target_exprs_owned_,
-                                              scalar_sources,
-                                              groupby_exprs,
-                                              compound,
-                                              translator,
-                                              eo.executor_type);
+  const auto target_exprs = translate_targets(
+      target_exprs_owned_,
+      scalar_sources,
+      groupby_exprs,
+      compound,
+      translator,
+      eo.executor_type,
+      g_enable_scalable_decimal_ops && eo.executor_type == ExecutorType::Native &&
+          eo.accepts_wide_decimal_result && !compound->isUpdateViaSelect() &&
+          !compound->isDeleteViaSelect() &&
+          (is_final_result_input(terminal_node(query_dag_.get()), compound) ||
+           wide_decimal_project::match(terminal_node(query_dag_.get()), compound)
+               .has_value()),
+      eo.executor_type == ExecutorType::Native && eo.accepts_wide_decimal_result &&
+          !compound->isUpdateViaSelect() && !compound->isDeleteViaSelect());
 
-  auto query_hint = RegisteredQueryHint::defaults();
-  if (query_dag_) {
-    auto candidate = query_dag_->getQueryHint(compound);
-    if (candidate) {
-      query_hint = *candidate;
-    }
-  }
+  auto query_hint = get_query_hint_for_work_unit(query_dag_.get(), compound);
   CHECK_EQ(compound->size(), target_exprs.size());
   const RelAlgExecutionUnit exe_unit = {input_descs,
                                         input_col_descs,
@@ -4914,6 +7657,7 @@ RelAlgExecutor::WorkUnit RelAlgExecutor::createCompoundWorkUnit(
         compound, left_deep_tree_id, left_deep_trees_info, executor_);
     rewritten_exe_unit.hash_table_build_plan_dag = join_info.hash_table_plan_dag;
     rewritten_exe_unit.table_id_to_node_map = join_info.table_id_to_node_map;
+    addTemporaryTableSourceNodes(rewritten_exe_unit.table_id_to_node_map);
   }
   return {rewritten_exe_unit,
           compound,
@@ -5096,6 +7840,18 @@ JoinQualsPerNestingLevel RelAlgExecutor::translateLeftDeepJoinFilter(
           join_types[rte_idx - 1] == JoinType::ANTI);
     result[rte_idx - 1].type = join_types[rte_idx - 1];
   }
+  // Original binary joins are stored outermost first. Preserve that order
+  // during table reordering when a hash-table hint is pinned to a level.
+  if (query_dag_ && !query_dag_->getQueryHints().empty()) {
+    const auto originals = join->getOriginalJoins();
+    CHECK_EQ(originals.size(), result.size());
+    for (size_t level = 0; level < result.size(); ++level) {
+      apply_hash_table_query_hint_to_join_level(
+          query_dag_.get(), originals[result.size() - 1 - level].get(), result[level]);
+    }
+    // A filter absorbed into this join owns the full prefix, i.e. the last build.
+    apply_hash_table_query_hint_to_join_level(query_dag_.get(), join, result.back());
+  }
   return result;
 }
 
@@ -5110,7 +7866,10 @@ std::vector<std::shared_ptr<Analyzer::Expr>> synthesize_inputs(
   CHECK_GE(size_t(2), ra_node->inputCount());
   const auto input = ra_node->getInput(nest_level);
   const auto it_rte_idx = input_to_nest_level.find(input);
-  CHECK(it_rte_idx != input_to_nest_level.end());
+  CHECK(it_rte_idx != input_to_nest_level.end())
+      << "Missing nest level for aggregate input "
+      << input->toString(RelRexToStringConfig::defaults()) << " while translating "
+      << ra_node->toString(RelRexToStringConfig::defaults());
   const int rte_idx = it_rte_idx->second;
   const auto table_key = table_key_from_ra(input);
   std::vector<std::shared_ptr<Analyzer::Expr>> inputs;
@@ -5124,6 +7883,200 @@ std::vector<std::shared_ptr<Analyzer::Expr>> synthesize_inputs(
     ++input_idx;
   }
   return inputs;
+}
+
+bool can_fuse_aggregate_input_project(const RelAggregate* aggregate,
+                                      const RelProject* project) {
+  if (!g_enable_result_reduction_pipeline || !aggregate || !project ||
+      aggregate->inputCount() != size_t(1) || project->inputCount() != size_t(1) ||
+      aggregate->getInput(0) != project || !project->isSimple() ||
+      project->hasWindowFunctionExpr() || project->isUpdateViaSelect() ||
+      project->isDeleteViaSelect()) {
+    return false;
+  }
+
+  const auto project_source = project->getInput(0);
+  if (dynamic_cast<const RelSort*>(project_source)) {
+    // A sort may also enforce LIMIT/OFFSET. Do not bypass that materialization
+    // boundary unless it has been represented in the fused work unit.
+    return false;
+  }
+  if (dynamic_cast<const RelJoin*>(project_source) ||
+      dynamic_cast<const RelLeftDeepInnerJoin*>(project_source)) {
+    // The aggregate translator can consume the materialized project output, but it
+    // cannot currently codegen a multi-source project directly inside the aggregate
+    // work unit.
+    return false;
+  }
+  const auto used_project_inputs = get_used_inputs(project);
+  for (const auto rex_input : std::get<0>(used_project_inputs)) {
+    const auto source_node = rex_input->getSourceNode();
+    if (!source_node) {
+      return false;
+    }
+    const auto resolved_input =
+        resolve_output_reference_for_descriptor(source_node, rex_input->getIndex());
+    if (!dynamic_cast<const RelScan*>(resolved_input.getSourceNode())) {
+      return false;
+    }
+  }
+
+  const auto project_size = project->size();
+  if (aggregate->getGroupByCount() > project_size) {
+    return false;
+  }
+  for (const auto& agg_expr : aggregate->getAggExprs()) {
+    for (size_t i = 0; i < agg_expr->size(); ++i) {
+      if (static_cast<size_t>(agg_expr->getOperand(i)) >= project_size) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+std::optional<ResultSetEntryLiteral> make_result_set_entry_literal(
+    const RexLiteral* literal) {
+  if (!literal) {
+    return std::nullopt;
+  }
+  ResultSetEntryLiteral result;
+  result.type_info = SQLTypeInfo(
+      literal->getType(), literal->getPrecision(), literal->getScale(), false);
+  result.is_null = literal->getType() == kNULLT;
+  switch (literal->getType()) {
+    case kINT:
+    case kBIGINT:
+    case kDECIMAL:
+    case kINTERVAL_DAY_TIME:
+    case kINTERVAL_YEAR_MONTH:
+    case kTIME:
+    case kTIMESTAMP:
+    case kDATE:
+      result.int_val = literal->getVal<int64_t>();
+      return result;
+    case kDOUBLE:
+      result.double_val = literal->getVal<double>();
+      return result;
+    case kBOOLEAN:
+      result.bool_val = literal->getVal<bool>();
+      return result;
+    case kNULLT:
+      return result;
+    default:
+      return std::nullopt;
+  }
+}
+
+bool same_rel_alg_node(const RelAlgNode* lhs, const RelAlgNode* rhs) {
+  return lhs && rhs && (lhs == rhs || lhs->getId() == rhs->getId());
+}
+
+std::optional<ResultSetEntryComparison> make_result_set_entry_comparison(
+    const RexScalar* rex,
+    const RelAlgNode* source_node) {
+  const auto oper = dynamic_cast<const RexOperator*>(rex);
+  if (!oper || !IS_COMPARISON(oper->getOperator()) || oper->size() != size_t(2)) {
+    return std::nullopt;
+  }
+
+  const auto lhs_input = dynamic_cast<const RexInput*>(oper->getOperand(0));
+  const auto rhs_input = dynamic_cast<const RexInput*>(oper->getOperand(1));
+  const auto lhs_literal = dynamic_cast<const RexLiteral*>(oper->getOperand(0));
+  const auto rhs_literal = dynamic_cast<const RexLiteral*>(oper->getOperand(1));
+
+  const RexInput* input{nullptr};
+  const RexLiteral* literal{nullptr};
+  auto comparison_op = oper->getOperator();
+  if (lhs_input && same_rel_alg_node(lhs_input->getSourceNode(), source_node) &&
+      rhs_literal) {
+    input = lhs_input;
+    literal = rhs_literal;
+  } else if (rhs_input && same_rel_alg_node(rhs_input->getSourceNode(), source_node) &&
+             lhs_literal) {
+    input = rhs_input;
+    literal = lhs_literal;
+    comparison_op = COMMUTE_COMPARISON(comparison_op);
+  } else {
+    return std::nullopt;
+  }
+
+  auto entry_literal = make_result_set_entry_literal(literal);
+  // ResultSet entry compaction intentionally handles ordinary scalar comparisons
+  // only. NULL predicates require SQL three-valued and null-safe comparison semantics,
+  // so leave them for the relational filter.
+  if (!entry_literal || entry_literal->is_null) {
+    return std::nullopt;
+  }
+  ResultSetEntryComparison comparison;
+  comparison.target_idx = input->getIndex();
+  comparison.op = comparison_op;
+  comparison.literal = *entry_literal;
+  return comparison;
+}
+
+bool append_result_set_entry_filter(const RexScalar* rex,
+                                    const RelAlgNode* source_node,
+                                    ResultSetEntryFilter& entry_filter) {
+  const auto oper = dynamic_cast<const RexOperator*>(rex);
+  if (oper && oper->getOperator() == kAND) {
+    for (size_t operand_idx = 0; operand_idx < oper->size(); ++operand_idx) {
+      if (!append_result_set_entry_filter(
+              oper->getOperand(operand_idx), source_node, entry_filter)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  auto comparison = make_result_set_entry_comparison(rex, source_node);
+  if (!comparison) {
+    return false;
+  }
+  entry_filter.push_back(*comparison);
+  return true;
+}
+
+std::optional<ResultSetEntryFilter> make_result_set_entry_filter(
+    const RexScalar* condition,
+    const RelAlgNode* source_node) {
+  if (!condition || !source_node) {
+    return std::nullopt;
+  }
+  ResultSetEntryFilter entry_filter;
+  if (!append_result_set_entry_filter(condition, source_node, entry_filter) ||
+      entry_filter.empty()) {
+    return std::nullopt;
+  }
+  return entry_filter;
+}
+
+std::optional<ResultSetEntryFilter> make_result_set_entry_filter(
+    const RelFilter* filter,
+    const RelAlgNode* source_node) {
+  if (!filter || !source_node || filter->inputCount() != size_t(1) ||
+      !same_rel_alg_node(filter->getInput(0), source_node)) {
+    return std::nullopt;
+  }
+  return make_result_set_entry_filter(filter->getCondition(), source_node);
+}
+
+std::optional<ResultSetEntryFilter> make_result_set_entry_filter_for_next_node(
+    const RelAlgNode* next_node,
+    const RelAlgNode* source_node) {
+  if (!next_node || !source_node || next_node->inputCount() != size_t(1) ||
+      !same_rel_alg_node(next_node->getInput(0), source_node)) {
+    return std::nullopt;
+  }
+  if (const auto filter = dynamic_cast<const RelFilter*>(next_node)) {
+    return make_result_set_entry_filter(filter, source_node);
+  }
+  if (const auto compound = dynamic_cast<const RelCompound*>(next_node)) {
+    if (const auto filter_expr = compound->getFilterExpr()) {
+      return make_result_set_entry_filter(filter_expr, source_node);
+    }
+  }
+  return std::nullopt;
 }
 
 std::vector<Analyzer::Expr*> get_raw_pointers(
@@ -5143,18 +8096,34 @@ RelAlgExecutor::WorkUnit RelAlgExecutor::createAggregateWorkUnit(
   std::vector<InputDescriptor> input_descs;
   std::list<std::shared_ptr<const InputColDescriptor>> input_col_descs;
   std::vector<std::shared_ptr<RexInput>> used_inputs_owned;
-  const auto input_to_nest_level = get_input_nest_levels(aggregate, {});
+  CHECK_EQ(size_t(1), aggregate->inputCount());
+  const auto input_project = dynamic_cast<const RelProject*>(aggregate->getInput(0));
+  const auto fuse_input_project =
+      can_fuse_aggregate_input_project(aggregate, input_project);
+  const auto input_ra = fuse_input_project ? static_cast<const RelAlgNode*>(input_project)
+                                           : static_cast<const RelAlgNode*>(aggregate);
+  const auto input_to_nest_level = get_input_nest_levels(input_ra, {});
   std::tie(input_descs, input_col_descs, used_inputs_owned) =
-      get_input_desc(aggregate, input_to_nest_level, {});
-  const auto join_type = get_join_type(aggregate);
+      fuse_input_project ? get_input_desc(input_project, input_to_nest_level, {})
+                         : get_input_desc(aggregate, input_to_nest_level, {});
+  const auto join_type = get_join_type(input_ra);
 
   RelAlgTranslator translator(
       query_state_, executor_, input_to_nest_level, {join_type}, now_, just_explain);
-  CHECK_EQ(size_t(1), aggregate->inputCount());
   const auto source = aggregate->getInput(0);
-  const auto& in_metainfo = source->getOutputMetainfo();
-  const auto scalar_sources =
-      synthesize_inputs(aggregate, size_t(0), in_metainfo, input_to_nest_level);
+  std::vector<std::shared_ptr<Analyzer::Expr>> scalar_sources;
+  if (fuse_input_project) {
+    CHECK(input_project);
+    auto project_scalar_sources =
+        translate_scalar_sources(input_project, translator, ExecutorType::Native);
+    input_project->setOutputMetainfo(
+        get_targets_meta(input_project, get_raw_pointers(project_scalar_sources)));
+    scalar_sources = std::move(project_scalar_sources);
+  } else {
+    const auto& in_metainfo = source->getOutputMetainfo();
+    scalar_sources =
+        synthesize_inputs(aggregate, size_t(0), in_metainfo, input_to_nest_level);
+  }
   const auto groupby_exprs = translate_groupby_exprs(aggregate, scalar_sources);
   const auto target_exprs = translate_targets(
       target_exprs_owned_, scalar_sources, groupby_exprs, aggregate, translator);
@@ -5163,15 +8132,11 @@ RelAlgExecutor::WorkUnit RelAlgExecutor::createAggregateWorkUnit(
 
   const auto targets_meta = get_targets_meta(aggregate, target_exprs);
   aggregate->setOutputMetainfo(targets_meta);
-  auto query_hint = RegisteredQueryHint::defaults();
-  if (query_dag_) {
-    auto candidate = query_dag_->getQueryHint(aggregate);
-    if (candidate) {
-      query_hint = *candidate;
-    }
-  }
+  auto query_hint = get_query_hint_for_work_unit(query_dag_.get(), aggregate);
   auto join_info = QueryPlanDagExtractor::extractJoinInfo(
       aggregate, std::nullopt, getLeftDeepJoinTreesInfo(), executor_);
+  auto table_id_to_node_map = join_info.table_id_to_node_map;
+  addTemporaryTableSourceNodes(table_id_to_node_map);
   return {RelAlgExecutionUnit{input_descs,
                               input_col_descs,
                               {},
@@ -5186,7 +8151,7 @@ RelAlgExecutor::WorkUnit RelAlgExecutor::createAggregateWorkUnit(
                               QueryPlanDagExtractor::applyLimitClauseToCacheKey(
                                   aggregate->getQueryPlanDagHash(), sort_info),
                               join_info.hash_table_plan_dag,
-                              join_info.table_id_to_node_map,
+                              table_id_to_node_map,
                               false,
                               std::nullopt,
                               query_state_},
@@ -5220,7 +8185,8 @@ RelAlgExecutor::WorkUnit RelAlgExecutor::createProjectWorkUnit(
     left_deep_join_input_sizes = get_left_deep_join_input_sizes(left_deep_join);
     left_deep_join_quals = translateLeftDeepJoinFilter(
         left_deep_join, input_descs, input_to_nest_level, eo.just_explain);
-    if (eo.table_reordering && only_inner_joins(join_types)) {
+    if (eo.table_reordering && only_inner_joins(join_types) &&
+        !has_pinned_join_levels(query_dag_.get(), left_deep_join)) {
       input_permutation = do_table_reordering(input_descs,
                                               input_col_descs,
                                               left_deep_join_quals,
@@ -5228,11 +8194,22 @@ RelAlgExecutor::WorkUnit RelAlgExecutor::createProjectWorkUnit(
                                               project,
                                               query_infos,
                                               executor_);
+      query_infos = get_table_infos(input_descs, executor_);
       input_to_nest_level = get_input_nest_levels(project, input_permutation);
       std::tie(input_descs, input_col_descs, std::ignore) =
           get_input_desc(project, input_to_nest_level, input_permutation);
       left_deep_join_quals = translateLeftDeepJoinFilter(
           left_deep_join, input_descs, input_to_nest_level, eo.just_explain);
+    }
+  } else if (const auto join = dynamic_cast<const RelJoin*>(project->getInput(0))) {
+    CHECK_GE(input_descs.size(), size_t(2));
+    left_deep_join_quals.resize(input_descs.size() - 1);
+    left_deep_join_quals.front().type = join->getJoinType();
+    apply_hash_table_query_hint_to_join_level(
+        query_dag_.get(), join, left_deep_join_quals.front());
+    if (join->getCondition()) {
+      left_deep_join_quals.front().quals = makeJoinQuals(
+          join->getCondition(), join_types, input_to_nest_level, eo.just_explain);
     }
   }
   auto const bbox_intersect_qual_info = convert_bbox_intersect_join(left_deep_join_quals,
@@ -5251,19 +8228,19 @@ RelAlgExecutor::WorkUnit RelAlgExecutor::createProjectWorkUnit(
   }
   RelAlgTranslator translator(
       query_state_, executor_, input_to_nest_level, join_types, now_, eo.just_explain);
-  const auto target_exprs_owned =
-      translate_scalar_sources(project, translator, eo.executor_type);
+  const auto target_exprs_owned = translate_scalar_sources(
+      project,
+      translator,
+      eo.executor_type,
+      g_enable_scalable_decimal_ops && eo.executor_type == ExecutorType::Native &&
+          eo.accepts_wide_decimal_result && !project->isUpdateViaSelect() &&
+          !project->isDeleteViaSelect() &&
+          is_final_result_input(terminal_node(query_dag_.get()), project));
 
   target_exprs_owned_.insert(
       target_exprs_owned_.end(), target_exprs_owned.begin(), target_exprs_owned.end());
   const auto target_exprs = get_raw_pointers(target_exprs_owned);
-  auto query_hint = RegisteredQueryHint::defaults();
-  if (query_dag_) {
-    auto candidate = query_dag_->getQueryHint(project);
-    if (candidate) {
-      query_hint = *candidate;
-    }
-  }
+  auto query_hint = get_query_hint_for_work_unit(query_dag_.get(), project);
   const RelAlgExecutionUnit exe_unit = {input_descs,
                                         input_col_descs,
                                         {},
@@ -5296,6 +8273,7 @@ RelAlgExecutor::WorkUnit RelAlgExecutor::createProjectWorkUnit(
         project, left_deep_tree_id, left_deep_trees_info, executor_);
     rewritten_exe_unit.hash_table_build_plan_dag = join_info.hash_table_plan_dag;
     rewritten_exe_unit.table_id_to_node_map = join_info.table_id_to_node_map;
+    addTemporaryTableSourceNodes(rewritten_exe_unit.table_id_to_node_map);
   }
   return {rewritten_exe_unit,
           project,
@@ -5707,15 +8685,11 @@ RelAlgExecutor::WorkUnit RelAlgExecutor::createFilterWorkUnit(const RelFilter* f
   const auto target_exprs = get_raw_pointers(target_exprs_owned);
   filter->setOutputMetainfo(in_metainfo);
   const auto rewritten_qual = rewrite_expr(qual.get());
-  auto query_hint = RegisteredQueryHint::defaults();
-  if (query_dag_) {
-    auto candidate = query_dag_->getQueryHint(filter);
-    if (candidate) {
-      query_hint = *candidate;
-    }
-  }
+  auto query_hint = get_query_hint_for_work_unit(query_dag_.get(), filter);
   auto join_info = QueryPlanDagExtractor::extractJoinInfo(
       filter, std::nullopt, getLeftDeepJoinTreesInfo(), executor_);
+  auto table_id_to_node_map = join_info.table_id_to_node_map;
+  addTemporaryTableSourceNodes(table_id_to_node_map);
   return {{input_descs,
            input_col_descs,
            {},
@@ -5730,7 +8704,7 @@ RelAlgExecutor::WorkUnit RelAlgExecutor::createFilterWorkUnit(const RelFilter* f
            QueryPlanDagExtractor::applyLimitClauseToCacheKey(
                filter->getQueryPlanDagHash(), sort_info),
            join_info.hash_table_plan_dag,
-           join_info.table_id_to_node_map},
+           table_id_to_node_map},
           filter,
           g_default_max_groups_buffer_entry_guess,
           nullptr};

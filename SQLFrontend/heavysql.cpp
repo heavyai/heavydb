@@ -173,7 +173,7 @@ void detect_table(char* file_name, TCopyParams& copy_params, ClientContext& cont
     }
     printf("\n");
     for (const auto& tct : _return.row_set.row_desc) {
-      printf("%20.20s ", type_info_from_thrift(tct.col_type).get_type_name().c_str());
+      printf("%20.20s ", thrift_to_name(tct.col_type).c_str());
     }
     printf("\n");
     for (const auto& row : _return.row_set.rows) {
@@ -187,9 +187,8 @@ void detect_table(char* file_name, TCopyParams& copy_params, ClientContext& cont
     oss << "CREATE TABLE your_table_name(";
     for (size_t i = 0; i < _return.row_set.row_desc.size(); ++i) {
       const auto tct = _return.row_set.row_desc[i];
-      oss << (i ? ", " : "") << tct.col_name << " "
-          << type_info_from_thrift(tct.col_type).get_type_name();
-      if (type_info_from_thrift(tct.col_type).is_string()) {
+      oss << (i ? ", " : "") << tct.col_name << " " << thrift_to_name(tct.col_type);
+      if (!tct.col_type.is_array && tct.col_type.type == TDatumType::STR) {
         oss << " ENCODING DICT";
       }
     }

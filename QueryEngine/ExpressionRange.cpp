@@ -12,11 +12,14 @@
 #include "Execute.h"
 #include "ExtractFromTime.h"
 #include "GroupByAndAggregate.h"
+#include "InputMetadata.h"
 #include "QueryPhysicalInputsCollector.h"
 
 #include <algorithm>
 #include <cfenv>
 #include <cmath>
+
+extern bool g_enable_result_reduction_pipeline;
 
 #define DEF_OPERATOR(fname, op)                                                    \
   ExpressionRange fname(const ExpressionRange& other) const {                      \
@@ -135,7 +138,7 @@ ExpressionRange apply_simple_quals(
     const Analyzer::ColumnVar* col_expr,
     const ExpressionRange& col_range,
     const boost::optional<std::list<std::shared_ptr<Analyzer::Expr>>> simple_quals) {
-  if (!simple_quals) {
+  if (!simple_quals || col_range.getType() == ExpressionRangeType::Invalid) {
     return col_range;
   }
   ExpressionRange qual_range(col_range);
@@ -668,6 +671,53 @@ ExpressionRange getExpressionRange(
   CHECK_LT(static_cast<size_t>(rte_idx), query_infos.size());
   bool is_outer_join_proj = rte_idx > 0 && executor->containsLeftDeepOuterJoin();
   const auto& column_key = col_expr->getColumnKey();
+  const auto& col_ti = col_expr->get_type_info();
+  if (!g_enable_result_reduction_pipeline && column_key.table_id < 0 &&
+      (col_ti.is_boolean() ||
+       (col_ti.is_dict_encoded_string() && col_ti.getStringDictKey().db_id > 0 &&
+        !col_ti.getStringDictKey().isTransientDict()))) {
+    const auto& fragments = query_infos[rte_idx].info.fragments;
+    // Chunk metadata for a temporary is synthesized for all its targets at once.
+    if (query_infos[rte_idx].table_key == col_expr->getTableKey() &&
+        std::all_of(fragments.begin(), fragments.end(), [](const auto& fragment) {
+          return !fragment.resultSet ||
+                 (fragment.resultSet->getQueryDescriptionType() !=
+                      QueryDescriptionType::TableFunction &&
+                  can_synthesize_fragment_bounds(*fragment.resultSet));
+        })) {
+      auto observed =
+          getLeafColumnRange(col_expr, query_infos, executor, is_outer_join_proj);
+      if (observed.getType() == ExpressionRangeType::Integer) {
+        return observed;
+      }
+    }
+  }
+  if (column_key.table_id < 0 && col_ti.is_boolean()) {
+    return ExpressionRange::makeIntRange(
+        0, 1, 0, !col_ti.get_notnull() || is_outer_join_proj);
+  }
+  if (column_key.table_id < 0 && col_ti.is_string()) {
+    if (col_ti.get_compression() == kENCODING_DICT) {
+      const auto& dict_key = col_ti.getStringDictKey();
+      if (dict_key.db_id > 0 && !dict_key.isTransientDict()) {
+        auto* sdp = executor->getStringDictionaryProxy(
+            dict_key, executor->getRowSetMemoryOwner(), true);
+        CHECK(sdp);
+        const auto persisted_entries = static_cast<int64_t>(sdp->storageEntryCount());
+        const auto transient_entries = static_cast<int64_t>(sdp->transientEntryCount());
+        const int64_t min_id = transient_entries ? -transient_entries - 1 : 0;
+        // A transient-only dictionary ends at -2. With no IDs, use the
+        // canonical empty non-NULL range [0, -1]; NULL rows can still exist.
+        const int64_t max_id =
+            transient_entries && !persisted_entries ? -2 : persisted_entries - 1;
+        return ExpressionRange::makeIntRange(
+            min_id, max_id, 0, !col_ti.get_notnull() || is_outer_join_proj);
+      }
+    }
+    // Temporary result-set strings without a stable dictionary id can carry conservative
+    // integer metadata after dictionary translation. Treat those ranges as unknown.
+    return ExpressionRange::makeInvalidRange();
+  }
   if (column_key.table_id > 0) {
     auto col_range = executor->getColRange(
         PhysicalInput{column_key.column_id, column_key.table_id, column_key.db_id});

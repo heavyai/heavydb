@@ -1077,6 +1077,10 @@ TEST(DataRecycler, Hashtable_For_BBox_Intersect_Reuse_Per_Parameter) {
       EXPECT_TRUE(q1_v2_ht_metainfo.has_value());
       EXPECT_TRUE(q1_v2_ht_metainfo->bbox_intersect_meta_info.has_value());
       auto q1_v2_tuning_param = q1_v2_ht_and_metainfo.cached_tuning_info;
+      ASSERT_TRUE(q1_v2_ht_metainfo && q1_v2_ht_metainfo->bbox_intersect_meta_info);
+      EXPECT_DOUBLE_EQ(
+          0.718,
+          q1_v2_ht_metainfo->bbox_intersect_meta_info->bbox_intersect_bucket_threshold);
       // we do not cache the tuning param if we give a related sql hint
       EXPECT_TRUE(!q1_v2_tuning_param.has_value());
       // due to the hint the same query has different hashtable params
@@ -1159,7 +1163,16 @@ TEST(DataRecycler, Hashtable_For_BBox_Intersect_Reuse_Per_Parameter) {
       EXPECT_TRUE(q2_v2_ht_metainfo->bbox_intersect_meta_info.has_value());
       auto q2_v2_tuning_param = q2_v2_ht_and_metainfo.cached_tuning_info;
       // we compute hashtable param when we give max_hashtable size hint
-      EXPECT_TRUE(q2_v2_tuning_param.has_value());
+      ASSERT_TRUE(q2_v2_tuning_param.has_value());
+      ASSERT_TRUE(q2_v2_ht_metainfo && q2_v2_ht_metainfo->bbox_intersect_meta_info);
+      const auto& settings = *q2_v2_ht_metainfo->bbox_intersect_meta_info;
+      EXPECT_EQ(2021u, settings.bbox_intersect_max_table_size_bytes);
+      EXPECT_DOUBLE_EQ(q2_v2_tuning_param->bucket_threshold,
+                       settings.bbox_intersect_bucket_threshold);
+      ASSERT_TRUE(q2_v2_ht_and_metainfo.cached_metric);
+      const auto before = q2_v2_ht_and_metainfo.cached_metric->getRefCount();
+      EXPECT_EQ(1, v<int64_t>(run_simple_query(q2_v2, dt)));
+      EXPECT_GT(q2_v2_ht_and_metainfo.cached_metric->getRefCount(), before);
       // we should have different meta info due to the updated ht when executing q2_v2
       EXPECT_TRUE(!compareHTParams(q2_ht_metainfo->bbox_intersect_meta_info,
                                    q2_v2_ht_metainfo->bbox_intersect_meta_info));
@@ -1810,6 +1823,94 @@ TEST(DataRecycler, Baseline_Hashtable_Cache_Maintanence) {
           BaselineJoinHashTable::getHashTableCache()->getCurrentCacheSizeForDevice(
               CacheItemType::BASELINE_HT, DataRecyclerUtil::CPU_DEVICE_IDENTIFIER);
       EXPECT_EQ(static_cast<size_t>(168), current_cache_size);
+    }
+  }
+}
+
+TEST(DataRecycler, UnsortedBuildAndResidualRepeats) {
+  ScopeGuard restore = [rewrite = g_enable_experimental_query_rewrites,
+                        reorder = g_from_table_reordering,
+                        trivial = g_trivial_loop_join_threshold,
+                        recycle = g_use_query_resultset_cache] {
+    g_enable_experimental_query_rewrites = rewrite;
+    g_from_table_reordering = reorder;
+    g_trivial_loop_join_threshold = trivial;
+    g_use_query_resultset_cache = recycle;
+  };
+  g_enable_experimental_query_rewrites = g_from_table_reordering = false;
+  g_trivial_loop_join_threshold = 0;
+  g_use_query_resultset_cache = false;
+  const auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+  const auto clear = [&] {
+    executor->clearMemory(MemoryLevel::CPU_LEVEL);
+    executor->getQueryPlanDagCache().clearQueryPlanCache();
+  };
+  const auto count = [](const auto& query) {
+    return v<int64_t>(run_simple_query(query, ExecutorDeviceType::CPU, true, false));
+  };
+  run_ddl_statement("CREATE TABLE residual_probe_85 (x INT, y INT, p INT);");
+  ScopeGuard drop_probe = [] { run_ddl_statement("DROP TABLE residual_probe_85;"); };
+  run_ddl_statement("CREATE TABLE residual_build_85 (x INT, y INT, p INT);");
+  ScopeGuard drop_build = [] { run_ddl_statement("DROP TABLE residual_build_85;"); };
+  QR::get()->runSQL("INSERT INTO residual_probe_85 VALUES (1,1,4),(2,1,7),(3,2,6);",
+                    ExecutorDeviceType::CPU);
+  QR::get()->runSQL("INSERT INTO residual_build_85 VALUES (1,1,4),(2,1,2),(3,2,9);",
+                    ExecutorDeviceType::CPU);
+  for (const bool composite : {false, true}) {
+    SCOPED_TRACE(composite);
+    const auto kind = composite ? CacheItemType::BASELINE_HT : CacheItemType::PERFECT_HT;
+    const auto entries = [&] {
+      return QR::get()->getNumberOfCachedItem(QueryRunner::CacheItemStatus::ALL, kind);
+    };
+    const auto query = [&](std::string probe, std::string build, std::string residual) {
+      return "SELECT COUNT(*) FROM " + probe + " a JOIN " + build + " b ON a.x=b.x" +
+             (composite ? " AND a.y=b.y" : "") + residual + ";";
+    };
+    clear();
+    // Grouping forces a materialized non-sort input, even when simple subqueries flatten.
+    const auto temp = query("t1", "(SELECT x, MAX(y) AS y FROM t2 GROUP BY x)", "");
+    const auto dag = QR::get()->getRelAlgDag(temp);
+    const auto* node = &dag->getRootNode();
+    while (node->inputCount() == 1) {
+      node = node->getInput(0);
+    }
+    ASSERT_EQ(size_t(2), node->inputCount());
+    ASSERT_TRUE(dynamic_cast<const RelLeftDeepInnerJoin*>(node) ||
+                dynamic_cast<const RelJoin*>(node));
+    const auto* build = node->getInput(1);
+    ASSERT_FALSE(dynamic_cast<const RelScan*>(build));
+    ASSERT_FALSE(dynamic_cast<const RelSort*>(build));
+    ASSERT_GT(build->getId(), size_t(0));
+    for (int i = 0; i < 2; ++i) {
+      ASSERT_EQ(3, count(temp));
+      EXPECT_EQ(0u, entries());
+    }
+    clear();
+    for (const bool inclusive : {false, true}) {
+      const auto stored = query("residual_probe_85",
+                                "residual_build_85",
+                                inclusive ? " AND a.p>=b.p" : " AND a.p>b.p");
+      const int expected = inclusive ? 2 : 1;
+      ASSERT_EQ(expected, count(stored));
+      const auto n = entries();
+      ASSERT_GE(n, 1u);
+      ASSERT_LE(n, 2u);  // Distinct residuals need not have distinct build tables.
+      std::set<QueryPlanHash> seen;
+      std::vector<std::shared_ptr<CacheItemMetric>> metrics;
+      size_t before = 0;
+      for (size_t i = 0; i < n; ++i) {
+        const auto metric = getCachedHashTableMetric(seen, kind);
+        ASSERT_TRUE(metric);
+        before += metric->getRefCount();
+        metrics.emplace_back(metric);
+      }
+      ASSERT_EQ(expected, count(stored));
+      EXPECT_EQ(n, entries());
+      size_t after = 0;
+      for (const auto& metric : metrics) {
+        after += metric->getRefCount();
+      }
+      EXPECT_GT(after, before);
     }
   }
 }
@@ -2844,6 +2945,45 @@ class HashtableRecyclerTest : public ::testing::Test {
 
   HashtableCacheMetaInfo meta_info_;
 };
+
+TEST_F(HashtableRecyclerTest, ReinsertAfterExactSizeEviction) {
+  hashtable_recycler_.setTotalCacheSize(item_type_, 2 * item_size_);
+  hashtable_recycler_.setMaxCacheItemSize(item_type_, item_size_);
+  auto table = std::make_shared<BaselineHashTable>(
+      MemoryLevel::CPU_LEVEL, hash_table_entry_info_, max_slab_size, nullptr, -1);
+  const auto put = [&](QueryPlanHash key) {
+    hashtable_recycler_.putItemToCache(key,
+                                       table,
+                                       item_type_,
+                                       device_identifier_,
+                                       item_size_,
+                                       compute_time_,
+                                       meta_info_);
+  };
+  const auto metric = [&](QueryPlanHash key) {
+    return hashtable_recycler_.getCachedItemMetric(item_type_, device_identifier_, key);
+  };
+  put(11);
+  put(22);
+  const auto first = metric(11), second = metric(22);
+  ASSERT_TRUE(first && second);
+  put(33);
+  ASSERT_TRUE(metric(33));
+  ASSERT_NE(bool(metric(11)), bool(metric(22)));  // Exactly one victim suffices.
+  const auto victim = metric(11) ? 22 : 11;
+  const auto old = victim == 22 ? second : first;
+  put(victim);
+  const auto replacement = metric(victim);
+  ASSERT_TRUE(replacement);
+  EXPECT_NE(old, replacement);
+  EXPECT_EQ(1u, replacement->getRefCount());
+  EXPECT_EQ(
+      2 * item_size_,
+      hashtable_recycler_.getCurrentCacheSizeForDevice(item_type_, device_identifier_));
+  EXPECT_EQ(table,
+            hashtable_recycler_.getItemFromCache(
+                victim, item_type_, device_identifier_, meta_info_));
+}
 
 TEST_F(HashtableRecyclerTest, PutAndGetCacheItem) {
   constexpr QueryPlanHash key = 1234;

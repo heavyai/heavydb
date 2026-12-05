@@ -4,19 +4,25 @@
  */
 
 #include "Logger/Logger.h"
+#include "QueryEngine/ColumnFetcher.h"
 #include "QueryEngine/ColumnarResults.h"
 #include "QueryEngine/Descriptors/RowSetMemoryOwner.h"
 #include "QueryEngine/Execute.h"
 #include "QueryEngine/ResultSet.h"
 #include "QueryEngine/TargetValue.h"
 #include "Shared/TargetInfo.h"
+#include "StringOps/StringOps.h"
 #include "Tests/DataMgrTestHelpers.h"
 #include "Tests/ResultSetTestUtils.h"
 #include "Tests/TestHelpers.h"
 
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <thread>
+
 extern bool g_is_test_env;
+extern "C" StringView string_decompress(int32_t, int64_t);
 
 class ColumnarResultsTester : public ColumnarResults {
  public:
@@ -82,6 +88,7 @@ void test_columnar_conversion(const std::vector<TargetInfo>& target_infos,
   }
   ColumnarResultsTester columnar_results(
       row_set_mem_owner, result_set, col_types.size(), col_types, is_parallel_conversion);
+  ASSERT_EQ(columnar_results.size(), result_set.rowCount());
 
   // Validate the results:
   for (size_t rs_row_idx = 0, cr_row_idx = 0; rs_row_idx < query_mem_desc.getEntryCount();
@@ -150,6 +157,149 @@ void test_columnar_conversion(const std::vector<TargetInfo>& target_infos,
   }
 }
 
+class DirectDict32 : public ::testing::Test {
+ protected:
+  SQLTypeInfo type{kTEXT, false};
+  std::shared_ptr<RowSetMemoryOwner> owner =
+      std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(),
+                                          Executor::UNITARY_EXECUTOR_ID);
+  int32_t stored_id, transient_id, missing_id;
+
+  void SetUp() override {
+    type.set_compression(kENCODING_DICT);
+    type.set_comp_param(1);
+    type.setStringDictKey({0, 1});
+    type.set_size(4);
+    auto dict =
+        std::make_shared<StringDictionary>(DictRef::InvalidDictRef(), "", true, false);
+    stored_id = dict->getOrAdd("stored");
+    auto* proxy = owner->addStringDict(dict, {0, 1}, dict->storageEntryCount());
+    transient_id = proxy->getOrAddTransient(std::string_view{"transient"});
+    missing_id = proxy->getIdOfString("absent");
+    ASSERT_GE(stored_id, 0);
+    ASSERT_LT(transient_id, StringDictionary::INVALID_STR_ID);
+    ASSERT_EQ(StringDictionary::INVALID_STR_ID, missing_id);
+  }
+
+  std::unique_ptr<ResultSet> makeRows(int64_t raw,
+                                      int8_t width,
+                                      bool columnar,
+                                      size_t count = 1) {
+    QueryMemoryDescriptor desc(
+        QueryDescriptionType::GroupByPerfectHash, 0, 0, false, {8});
+    desc.addColSlotInfo({std::make_tuple(int8_t{4}, width)});
+    desc.setAllTargetGroupbyIndices({-1});
+    desc.setEntryCount(count);
+    desc.setOutputColumnar(columnar);
+    const std::vector<TargetInfo> targets{{true, kSAMPLE, type, type, false, false}};
+    auto rows =
+        std::make_unique<ResultSet>(targets, ExecutorDeviceType::CPU, desc, owner, 0, 0);
+    auto* buffer = rows->allocateStorage()->getUnderlyingBuffer();
+    for (size_t i = 0; i < count; ++i) {
+      auto* row = buffer + i * (columnar ? 8 : desc.getRowSize());
+      write_key(i, row, 8);
+      auto* value = columnar ? buffer + desc.getColOffInBytes(0) + i * width : row + 8;
+      write_int(value, raw, width);
+    }
+    return rows;
+  }
+
+  int32_t convert(int64_t raw, int8_t width, bool columnar) {
+    auto rows = makeRows(raw, width, columnar);
+    ColumnarResultsTester converted(owner, *rows, 1, {type});
+    EXPECT_TRUE(converted.isDirectColumnarConversionPossible());
+    return converted.getEntryAt<int32_t>(0, 0);
+  }
+};
+
+TEST_F(DirectDict32, RowIteratorDistinguishesNullFromUnknownId) {
+  for (bool columnar : {false, true}) {
+    for (int8_t width : {4, 8}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "columnar=" << columnar << " width=" << +width);
+      const auto read = [&](int32_t id) {
+        return v<NullableString>(
+            makeRows(id, width, columnar)->getNextRow(true, false).at(0));
+      };
+      EXPECT_EQ("stored", boost::get<std::string>(read(stored_id)));
+      EXPECT_EQ("transient", boost::get<std::string>(read(transient_id)));
+      EXPECT_EQ(nullptr, boost::get<void*>(read(NULL_INT)));
+      EXPECT_EQ(nullptr, boost::get<void*>(read(missing_id)));
+      EXPECT_THROW(read(stored_id + 1), std::runtime_error);
+      EXPECT_THROW(read(transient_id - 1), std::runtime_error);
+    }
+  }
+}
+
+TEST_F(DirectDict32, DecompressIntersectionHitsAndMiss) {
+  const shared::StringDictKey source_key{0, 2};
+  auto source_dict = std::make_shared<StringDictionary>(source_key, "", true, false);
+  const auto hit = source_dict->getOrAdd("stored");
+  const auto transient = source_dict->getOrAdd("transient");
+  const auto miss = source_dict->getOrAdd("not in destination");
+  StringDictionaryProxy source(source_dict, source_key, source_dict->storageEntryCount());
+  const auto* dest = owner->getStringDictProxy(type.getStringDictKey());
+  const auto map = source.buildIntersectionTranslationMapToOtherProxy(dest, {});
+  ASSERT_EQ(stored_id, map[hit]);
+  ASSERT_EQ(transient_id, map[transient]);
+  ASSERT_EQ(StringDictionary::INVALID_STR_ID, map[miss]);
+  const auto decompress = [&](int32_t id) {
+    return string_decompress(id, reinterpret_cast<int64_t>(dest));
+  };
+  EXPECT_EQ("stored", decompress(map[hit]).stringView());
+  EXPECT_EQ("transient", decompress(map[transient]).stringView());
+  for (const auto id : {map[miss], int32_t{NULL_INT}}) {
+    const auto value = decompress(id);
+    EXPECT_EQ(nullptr, value.ptr_);
+    EXPECT_EQ(uint64_t{0}, value.len_);
+  }
+}
+
+TEST_F(DirectDict32, PreservesValuesAndNormalizesNull) {
+  for (bool columnar : {false, true}) {
+    for (int8_t width : {4, 8}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "columnar=" << columnar << " width=" << +width);
+      EXPECT_EQ(stored_id, convert(stored_id, width, columnar));
+      EXPECT_EQ(transient_id, convert(transient_id, width, columnar));
+      EXPECT_EQ(NULL_INT, convert(NULL_INT, width, columnar));
+      EXPECT_EQ(NULL_INT, convert(missing_id, width, columnar));
+      if (width == 8) {
+        EXPECT_EQ(transient_id,
+                  convert(static_cast<uint32_t>(transient_id), width, columnar));
+        EXPECT_EQ(NULL_INT, convert(static_cast<uint32_t>(NULL_INT), width, columnar));
+      }
+    }
+  }
+}
+
+TEST_F(DirectDict32, RejectsIdsOutsideQueryDictionary) {
+  for (bool columnar : {false, true}) {
+    for (int8_t width : {4, 8}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "columnar=" << columnar << " width=" << +width);
+      EXPECT_THROW(convert(stored_id + 1, width, columnar), std::runtime_error);
+      EXPECT_THROW(convert(transient_id - 1, width, columnar), std::runtime_error);
+      if (width == 8) {
+        EXPECT_THROW(convert(static_cast<uint32_t>(transient_id - 1), width, columnar),
+                     std::runtime_error);
+        EXPECT_THROW(convert((int64_t{1} << 32) + stored_id, width, columnar),
+                     std::runtime_error);
+        EXPECT_THROW(convert(int64_t{INT32_MIN} - 1, width, columnar),
+                     std::runtime_error);
+      }
+    }
+  }
+}
+
+TEST_F(DirectDict32, ParallelConversionReportsWorkerError) {
+  for (bool columnar : {false, true}) {
+    auto rows = makeRows(stored_id + 1, 8, columnar, 1024);
+    EXPECT_THROW(ColumnarResultsTester(owner, *rows, 1, {type}, true),
+                 std::runtime_error);
+  }
+}
+
 TEST(Construct, Empty) {
   std::vector<TargetInfo> target_infos;
   std::vector<SQLTypeInfo> sql_type_infos;
@@ -160,6 +310,120 @@ TEST(Construct, Empty) {
       target_infos, ExecutorDeviceType::CPU, query_mem_desc, row_set_mem_owner, 0, 0);
   ColumnarResultsTester columnar_results(
       row_set_mem_owner, result_set, sql_type_infos.size(), sql_type_infos);
+}
+
+TEST(ResultSetColumnCache, MergesColumnDemandAndOwnsResultSet) {
+  const SQLTypeInfo int_ti(kINT, false);
+  const SQLTypeInfo null_ti(kNULLT, false);
+  const std::vector<TargetInfo> target_infos{
+      {false, kMIN, int_ti, null_ti, false, false},
+      {false, kMIN, int_ti, null_ti, false, false},
+      {false, kMIN, int_ti, null_ti, false, false}};
+  const QueryMemoryDescriptor query_mem_desc;
+  auto row_set_mem_owner =
+      std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(), 0);
+  auto result_set = std::make_shared<ResultSet>(
+      target_infos, ExecutorDeviceType::CPU, query_mem_desc, row_set_mem_owner, 0, 0);
+  std::weak_ptr<ResultSet> result_set_lifetime = result_set;
+  ResultSetColumnCache cache;
+
+  EXPECT_FALSE(cache.getColumnSelection(result_set.get()).has_value());
+  cache.mergeColumnSelection(result_set, {2, 0, 2});
+  ASSERT_TRUE(cache.getColumnSelection(result_set.get()).has_value());
+  EXPECT_EQ(*cache.getColumnSelection(result_set.get()), (std::vector<size_t>{0, 2}));
+
+  cache.mergeColumnSelection(result_set, {1});
+  EXPECT_FALSE(cache.getColumnSelection(result_set.get()).has_value());
+  cache.mergeColumnSelection(result_set, {0});
+  EXPECT_FALSE(cache.getColumnSelection(result_set.get()).has_value());
+
+  result_set.reset();
+  EXPECT_FALSE(result_set_lifetime.expired());
+  cache.clear();
+  EXPECT_TRUE(result_set_lifetime.expired());
+}
+
+TEST(ResultSetColumnCache, CreatesEachEntryOnceAcrossConcurrentReaders) {
+  const QueryMemoryDescriptor query_mem_desc;
+  auto row_set_mem_owner =
+      std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(), 0);
+  auto result_set = std::make_shared<ResultSet>(std::vector<TargetInfo>{},
+                                                ExecutorDeviceType::CPU,
+                                                query_mem_desc,
+                                                row_set_mem_owner,
+                                                0,
+                                                0);
+  ResultSetColumnCache cache;
+  const ResultSetColumnCache::Key key{
+      result_set.get(), 0, Data_Namespace::CPU_LEVEL, 0, -1, true, false, false};
+  auto buffer_owner = std::make_shared<int8_t>(42);
+  std::atomic<size_t> create_count{0};
+  std::atomic<size_t> ready_count{0};
+  std::atomic<bool> start{false};
+  constexpr size_t thread_count = 16;
+  std::vector<const int8_t*> buffers(thread_count);
+  std::vector<std::thread> threads;
+  threads.reserve(thread_count);
+
+  for (size_t thread_idx = 0; thread_idx < thread_count; ++thread_idx) {
+    threads.emplace_back([&, thread_idx] {
+      ready_count.fetch_add(1, std::memory_order_release);
+      while (!start.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      buffers[thread_idx] = cache.getOrCreate(key, result_set, buffer_owner, [&] {
+        create_count.fetch_add(1, std::memory_order_relaxed);
+        return buffer_owner.get();
+      });
+    });
+  }
+  while (ready_count.load(std::memory_order_acquire) != thread_count) {
+    std::this_thread::yield();
+  }
+  start.store(true, std::memory_order_release);
+  for (auto& thread : threads) {
+    thread.join();
+  }
+
+  EXPECT_EQ(create_count.load(), size_t(1));
+  EXPECT_TRUE(std::all_of(buffers.begin(), buffers.end(), [&](const auto buffer) {
+    return buffer == buffer_owner.get();
+  }));
+}
+
+TEST(ColumnarResults, GroupConversionPreservesInputCursor) {
+  const SQLTypeInfo type{kBIGINT, false};
+  const std::vector<TargetInfo> targets{{true, kSUM, type, type, true, false}};
+  auto owner = std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(), 0);
+  for (const bool baseline : {false, true}) {
+    for (const bool columnar : {false, true}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "baseline=" << baseline << ", columnar=" << columnar);
+      auto desc = baseline ? baseline_hash_two_col_desc(targets, 8)
+                           : perfect_hash_one_col_desc(targets, 8, 0, 3);
+      desc.setOutputColumnar(columnar);
+      ResultSet rows(targets, ExecutorDeviceType::CPU, desc, owner, 0, 0);
+      auto storage = rows.allocateStorage();
+      EvenNumberGenerator generator;
+      fill_storage_buffer(storage->getUnderlyingBuffer(), targets, desc, generator, 2);
+
+      // A cold rowCount() on these four bins would rewind this cursor.
+      const auto first = rows.getNextRow(false, false);
+      ASSERT_EQ(size_t(1), first.size());
+      ColumnarResultsTester converted(owner, rows, 1, {type});
+      ASSERT_TRUE(converted.isDirectColumnarConversionPossible());
+      ASSERT_EQ(size_t(2), converted.size());
+      std::vector<int64_t> values{converted.getEntryAt<int64_t>(0, 0),
+                                  converted.getEntryAt<int64_t>(1, 0)};
+      EXPECT_EQ(values.front(), v<int64_t>(first.front()));
+      const auto next = rows.getNextRow(false, false);
+      ASSERT_EQ(size_t(1), next.size());
+      EXPECT_EQ(values.back(), v<int64_t>(next.front()));
+      EXPECT_TRUE(rows.getNextRow(false, false).empty());
+      std::sort(values.begin(), values.end());
+      EXPECT_EQ((std::vector<int64_t>{0, 2}), values);
+    }
+  }
 }
 
 // Projections:

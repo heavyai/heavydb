@@ -12,6 +12,9 @@
 #include "QueryEngine/Execute.h"
 #include "QueryEngine/QueryHint.h"
 #include "QueryEngine/RelAlgDagSerializer/Serializer.h"
+#include "QueryEngine/RelAlgExecutor.h"
+#include "QueryEngine/RelAlgOptimizer.h"
+#include "QueryEngine/RuntimeFunctions.h"
 #include "QueryRunner/QueryRunner.h"
 
 namespace po = boost::program_options;
@@ -24,6 +27,8 @@ using namespace Catalog_Namespace;
 
 extern bool g_enable_table_functions;
 extern bool g_enable_test_table_functions;
+extern bool g_allow_cpu_retry;
+extern bool g_allow_query_step_cpu_retry;
 
 using QR = QueryRunner::QueryRunner;
 
@@ -720,6 +725,105 @@ TEST(QueryHint, WindowFunction) {
             static_cast<size_t>(7));
 }
 
+TEST(QueryHint, SiblingJoinsKeepLocalHashTableHints) {
+  ScopeGuard restore = [rewrites = g_enable_experimental_query_rewrites,
+                        bbox = g_enable_bbox_intersect_hashjoin] {
+    g_enable_experimental_query_rewrites = rewrites;
+    g_enable_bbox_intersect_hashjoin = bbox;
+    QR::get()->clearCpuMemory();
+  };
+  g_enable_bbox_intersect_hashjoin = true;
+  const auto query = [](const std::string& second_hint) {
+    return "SELECT /*+ g_bbox_intersect_max_size(9999) */ x.id, y.id FROM "
+           "(SELECT /*+ bbox_intersect_max_size(7777) */ a.id FROM geospatial_test a "
+           "JOIN geospatial_inner_join_test b ON ST_Contains(b.poly, a.p)) x JOIN "
+           "(SELECT " +
+           second_hint +
+           " b.id FROM geospatial_inner_join_test b "
+           "JOIN geospatial_test a ON ST_Contains(a.poly, b.p)) y ON x.id=y.id;";
+  };
+  for (const bool rewrites : {false, true}) {
+    SCOPED_TRACE(rewrites);
+    g_enable_experimental_query_rewrites = rewrites;
+    QR::get()->clearCpuMemory();
+    run_query(query(""), ExecutorDeviceType::CPU);
+    ASSERT_EQ(size_t(2),
+              QR::get()->getNumberOfCachedItem(QueryRunner::CacheItemStatus::ALL,
+                                               CacheItemType::BBOX_INTERSECT_HT));
+    QR::get()->clearCpuMemory();
+    run_query(query("/*+ bbox_intersect_no_cache */"), ExecutorDeviceType::CPU);
+    ASSERT_EQ(size_t(1),
+              QR::get()->getNumberOfCachedItem(QueryRunner::CacheItemStatus::ALL,
+                                               CacheItemType::BBOX_INTERSECT_HT));
+    std::set<QueryPlanHash> visited;
+    const auto cached = getCachedHashTable(visited, CacheItemType::BBOX_INTERSECT_HT);
+    ASSERT_TRUE(cached.second);
+    EXPECT_FALSE(cached.second->isHintRegistered(QueryHint::kBBoxIntersectNoCache));
+    EXPECT_EQ(size_t(9999), cached.second->bbox_intersect_max_size);
+  }
+}
+
+TEST(QueryHint, BinaryJoinHashHintDoesNotEscapeItsLevel) {
+  ScopeGuard cleanup = [] { QR::get()->clearCpuMemory(); };
+  const std::string q =
+      "SELECT a.id FROM geospatial_test a JOIN geospatial_inner_join_test b "
+      "ON a.id=b.id JOIN subquery_test c ON a.id=c.x;";
+  for (const int owner : {-1, 0, 1}) {
+    SCOPED_TRACE(owner);
+    QR::get()->clearCpuMemory();
+    auto dag = QR::get()->getRelAlgDag(q);
+    const RelLeftDeepInnerJoin* join = nullptr;
+    dag->eachNode([&](const RelAlgNode* node) {
+      if (auto candidate = dynamic_cast<const RelLeftDeepInnerJoin*>(node)) {
+        if (candidate->inputCount() == 3) {
+          join = candidate;
+        }
+      }
+    });
+    ASSERT_NE(nullptr, join);
+    const auto originals = join->getOriginalJoins();
+    ASSERT_EQ(size_t(2), originals.size());
+    size_t build_rows = 0;
+    if (owner >= 0) {
+      RegisteredQueryHint hint;
+      hint.registerHint(QueryHint::kforceBaselineHashJoin);
+      hint.force_baseline_hash_join = true;
+      hint.registerHint(QueryHint::kforceOneToManyHashJoin);
+      hint.force_one_to_many_hash_join = true;
+      const auto* binary = originals.at(owner).get();
+      dag->getQueryHints()[binary].emplace(binary->getId(), hint);
+      const auto scan = dynamic_cast<const RelScan*>(binary->getInput(1));
+      ASSERT_NE(nullptr, scan);
+      const auto fragmenter = scan->getTableDescriptor()->fragmenter;
+      ASSERT_NE(nullptr, fragmenter);
+      build_rows = fragmenter->getNumRows();
+    }
+    RelAlgExecutor ra(
+        QR::get()->getExecutor().get(), std::move(dag), *QR::get()->getSession());
+    auto eo = QR::defaultExecutionOptionsForRunSQL();
+    eo.table_reordering = true;
+    ra.executeRelAlgQuery(
+        CompilationOptions::defaults(ExecutorDeviceType::CPU), eo, false, false, nullptr);
+    const auto count = [](CacheItemType type) {
+      return QR::get()->getNumberOfCachedItem(QueryRunner::CacheItemStatus::ALL, type);
+    };
+    EXPECT_EQ(owner < 0 ? 2u : 1u, count(CacheItemType::PERFECT_HT));
+    ASSERT_EQ(owner < 0 ? 0u : 1u, count(CacheItemType::BASELINE_HT));
+    if (owner >= 0) {
+      std::set<QueryPlanHash> visited;
+      const auto cached = QR::get()->getCachedHashtableWithoutCacheKey(
+          visited, CacheItemType::BASELINE_HT, DataRecyclerUtil::CPU_DEVICE_IDENTIFIER);
+      ASSERT_TRUE(std::get<1>(cached));
+      EXPECT_EQ(HashType::OneToMany, std::get<1>(cached)->getLayout());
+      EXPECT_EQ(build_rows, std::get<1>(cached)->getEmittedKeysCount());
+      const auto perfect = QR::get()->getCachedHashtableWithoutCacheKey(
+          visited, CacheItemType::PERFECT_HT, DataRecyclerUtil::CPU_DEVICE_IDENTIFIER);
+      ASSERT_TRUE(std::get<1>(perfect));
+      EXPECT_EQ(HashType::OneToOne, std::get<1>(perfect)->getLayout());
+    }
+  }
+}
+
 TEST(QueryHint, GlobalHint_BoundingBox_Intersect) {
   ScopeGuard reset_loop_join_state = [orig_bbox_intersect_hash_join =
                                           g_enable_bbox_intersect_hashjoin] {
@@ -1162,6 +1266,121 @@ TEST(QueryHint, Watchdog) {
   }
 }
 
+TEST(QueryHint, GpuWatchdogInterruptSignalsRegisteredModule) {
+#ifdef HAVE_CUDA
+  if (!QR::get()->gpusPresent()) {
+    GTEST_SKIP() << "Requires CUDA";
+  }
+  ScopeGuard restore = [watchdog = g_enable_dynamic_watchdog,
+                        non_kernel = g_enable_non_kernel_time_query_interrupt] {
+    g_enable_dynamic_watchdog = watchdog;
+    g_enable_non_kernel_time_query_interrupt = non_kernel;
+  };
+  g_enable_dynamic_watchdog = false;
+  g_enable_non_kernel_time_query_interrupt = true;
+  auto executor = Executor::getExecutor(1);
+  auto mgr = executor->getDataMgr()->getCudaMgr();
+  CUcontext previous;
+  ASSERT_EQ(CUDA_SUCCESS, cuCtxGetCurrent(&previous));
+  ScopeGuard restore_context = [previous] {
+    EXPECT_EQ(CUDA_SUCCESS, cuCtxSetCurrent(previous));
+  };
+  mgr->setContext(0);
+  // Only the module globals are used. No kernel is launched or timed out.
+  constexpr char ptx[] = R"ptx(
+.version 6.4
+.target sm_70
+.address_size 64
+.visible .global .align 8 .u64 dw_cycle_budget;
+.visible .global .align 8 .u64 dw_sm_cycle_start[1];
+.visible .global .align 4 .u32 dw_abort;
+.visible .global .align 4 .u32 runtime_interrupt_flag;
+.visible .entry unused() { ret; }
+)ptx";
+  CUmodule module;
+  ASSERT_EQ(CUDA_SUCCESS, cuModuleLoadData(&module, ptx));
+  ScopeGuard unload = [module] { EXPECT_EQ(CUDA_SUCCESS, cuModuleUnload(module)); };
+  CUdeviceptr dw, rt, budget;
+  size_t size;
+  ASSERT_EQ(CUDA_SUCCESS, cuModuleGetGlobal(&dw, &size, module, "dw_abort"));
+  ASSERT_EQ(sizeof(uint32_t), size);
+  ASSERT_EQ(CUDA_SUCCESS,
+            cuModuleGetGlobal(&rt, &size, module, "runtime_interrupt_flag"));
+  ASSERT_EQ(sizeof(uint32_t), size);
+  ASSERT_EQ(CUDA_SUCCESS, cuModuleGetGlobal(&budget, &size, module, "dw_cycle_budget"));
+  ASSERT_EQ(sizeof(uint64_t), size);
+  const std::string session = "hint-module-owner", submission = "hint-module-submission";
+  for (const bool watchdog : {true, false}) {
+    SCOPED_TRACE(watchdog);
+    executor->enrollQuerySession(session,
+                                 "SELECT",
+                                 submission,
+                                 executor->getExecutorId(),
+                                 QuerySessionStatus::RUNNING_QUERY_KERNEL);
+    ScopeGuard clear = [&] { executor->clearQuerySessionStatus(session, submission); };
+    ASSERT_EQ(CUDA_SUCCESS, cuMemsetD32(dw, 0, 1));
+    ASSERT_EQ(CUDA_SUCCESS, cuMemsetD32(rt, 0, 1));
+    ASSERT_EQ(CUDA_SUCCESS, cuMemsetD32(budget, 0, 2));
+    executor->registerGpuKernelInterrupt(
+        module, 0, nullptr, !watchdog, watchdog ? 10000 : 0);
+    ScopeGuard unregister = [&] { executor->unregisterActiveModule(0); };
+    uint64_t armed = 0;
+    ASSERT_EQ(CUDA_SUCCESS, cuMemcpyDtoH(&armed, budget, sizeof(armed)));
+    EXPECT_EQ(watchdog, armed != 0);
+    uint32_t signalled = 0;
+    ASSERT_EQ(CUDA_SUCCESS, cuMemcpyDtoH(&signalled, dw, sizeof(signalled)));
+    ASSERT_EQ(0u, signalled);
+    ASSERT_FALSE(check_interrupt());
+    executor->interrupt(session, session);
+    EXPECT_TRUE(executor->checkNonKernelTimeInterrupted());
+    ASSERT_EQ(CUDA_SUCCESS, cuMemcpyDtoH(&signalled, dw, sizeof(signalled)));
+    EXPECT_EQ(static_cast<uint32_t>(watchdog), signalled);
+    ASSERT_EQ(CUDA_SUCCESS, cuMemcpyDtoH(&signalled, rt, sizeof(signalled)));
+    EXPECT_EQ(static_cast<uint32_t>(!watchdog), signalled);
+    EXPECT_FALSE(check_interrupt());
+  }
+#else
+  GTEST_SKIP() << "Requires CUDA";
+#endif
+}
+
+TEST(QueryHint, GpuTimeLimitPartialBlock) {
+  constexpr auto gpu = ExecutorDeviceType::GPU;
+  if (skip_tests(gpu)) {
+    GTEST_SKIP() << "Requires CUDA";
+  }
+  ScopeGuard restore = [watchdog = g_enable_dynamic_watchdog,
+                        retry = g_allow_cpu_retry,
+                        step_retry = g_allow_query_step_cpu_retry,
+                        recycle = g_use_query_resultset_cache] {
+    g_enable_dynamic_watchdog = watchdog;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step_retry;
+    g_use_query_resultset_cache = recycle;
+  };
+  g_enable_dynamic_watchdog = false;
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = g_use_query_resultset_cache = false;
+  run_ddl_statement("CREATE TABLE wd_partial (k INT);");
+  ScopeGuard drop = [] { run_ddl_statement("DROP TABLE wd_partial;"); };
+  std::string insert = "INSERT INTO wd_partial VALUES ";
+  for (int i = 0; i <= 256; ++i) {
+    insert += (i ? ",(" : "(") + std::to_string(i) + ")";
+  }
+  run_query(insert + ";", ExecutorDeviceType::CPU);
+  const std::string query =
+      "SELECT /*+ query_time_limit(10000), cuda_block_size(128) */ "
+      "COUNT(*) FROM wd_partial WHERE MOD(k, 7) = 3;";
+  const auto hints = QR::get()->getParsedQueryHint(query);
+  ASSERT_TRUE(hints.isHintRegistered(QueryHint::kQueryTimeLimit));
+  ASSERT_TRUE(hints.isHintRegistered(QueryHint::kCudaBlockSize));
+  const auto result = run_query(query, gpu);
+  ASSERT_EQ(gpu, result->getDeviceType());
+  ASSERT_EQ(size_t(1), result->rowCount());
+  const auto row = result->getNextRow(true, false);
+  ASSERT_EQ(size_t(1), row.size());
+  EXPECT_EQ(int64_t(37), TestHelpers::v<int64_t>(row.front()));
+}
+
 TEST(QueryHint, DynamicWatchdog) {
   ScopeGuard reset_flag = [orig_flag = g_enable_dynamic_watchdog,
                            orig_val = g_dynamic_watchdog_time_limit] {
@@ -1335,6 +1554,67 @@ TEST(QueryHint, Subquery) {
     const auto rel_alg_dag = QR::get()->getRelAlgDag(q3);
     EXPECT_TRUE(rel_alg_dag->getGlobalHints().isAnyQueryHintDelivered());
   }
+}
+
+TEST(QueryHint, PointPolygonRejectsAnExplicitOneByteBudget) {
+  const auto cpu = ExecutorDeviceType::CPU;
+  run_ddl_statement("CREATE TABLE bbox_budget_pt(p POINT);");
+  ScopeGuard drop_pt = [] { run_ddl_statement("DROP TABLE bbox_budget_pt;"); };
+  run_ddl_statement("CREATE TABLE bbox_budget_area(poly POLYGON);");
+  ScopeGuard drop_area = [] { run_ddl_statement("DROP TABLE bbox_budget_area;"); };
+  run_query("INSERT INTO bbox_budget_pt VALUES ('POINT(1 1)'),('POINT(20 20)');", cpu);
+  run_query("INSERT INTO bbox_budget_area VALUES ('POLYGON((0 0,5 0,5 5,0 5,0 0))');",
+            cpu);
+  const auto query = [](const std::string& hint) {
+    return "SELECT " + hint +
+           " COUNT(*) FROM bbox_budget_pt a JOIN bbox_budget_area b "
+           "ON ST_Intersects(a.p,b.poly);";
+  };
+  for (auto dt : {cpu, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    for (const std::string hint : {"", "/*+ max_join_hashtable_size(1048576) */"}) {
+      QR::get()->clearCpuMemory();
+      const auto row = run_query(query(hint), dt)->getNextRow(true, true);
+      ASSERT_EQ(1u, row.size());
+      EXPECT_EQ(1, TestHelpers::v<int64_t>(row.at(0)));
+      if (dt == cpu) {
+        EXPECT_EQ(size_t(1),
+                  QR::get()->getNumberOfCachedItem(QueryRunner::CacheItemStatus::ALL,
+                                                   CacheItemType::BBOX_INTERSECT_HT));
+      }
+    }
+    QR::get()->clearCpuMemory();
+    EXPECT_TRUE(QR::get()->runSQLThrowingException(
+        query("/*+ max_join_hashtable_size(1) */"), "> 1)", dt));
+    for (const std::string tuning_hint :
+         {"/*+ bbox_intersect_max_size(1) */",
+          "/*+ bbox_intersect_max_size(1), max_join_hashtable_size(1048576) */"}) {
+      QR::get()->clearCpuMemory();
+      const auto row = run_query(query(tuning_hint), dt)->getNextRow(true, true);
+      ASSERT_EQ(1u, row.size());
+      EXPECT_EQ(1, TestHelpers::v<int64_t>(row.at(0)));
+      if (dt == cpu) {
+        EXPECT_EQ(size_t(0),
+                  QR::get()->getNumberOfCachedItem(QueryRunner::CacheItemStatus::ALL,
+                                                   CacheItemType::BBOX_INTERSECT_HT));
+      }
+    }
+  }
+}
+
+TEST(QueryHint, GlobalJoinBudgetWinsOverLocalBudget) {
+  const auto query = [](const size_t global_bytes, const size_t local_bytes) {
+    return "SELECT /*+ g_max_join_hashtable_size(" + std::to_string(global_bytes) +
+           ") */ COUNT(*) FROM (SELECT /*+ max_join_hashtable_size(" +
+           std::to_string(local_bytes) +
+           ") */ R.v FROM JOIN_HINT_TEST R JOIN JOIN_HINT_TEST S ON R.v=S.v "
+           "GROUP BY R.v) T;";
+  };
+  const auto cpu = ExecutorDeviceType::CPU;
+  QR::get()->clearCpuMemory();
+  EXPECT_NO_THROW(run_query(query(1048576, 1), cpu));
+  QR::get()->clearCpuMemory();
+  EXPECT_THROW(run_query(query(1, 1048576), cpu), std::runtime_error);
 }
 
 TEST(QueryHint, HashJoinSpec) {

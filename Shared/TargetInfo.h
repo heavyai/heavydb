@@ -35,6 +35,20 @@ inline bool target_expr_has_varlen_projection(
   return !(dynamic_cast<const Analyzer::GeoExpr*>(target_expr.get()) == nullptr);
 }
 
+// The SQL precision alone does not identify the physical result layout.
+enum class WideDecimalLayout : uint8_t { None, Value128, Sum256, Min256, Max256, Avg256 };
+
+inline constexpr bool is_wide_decimal_aggregate(const WideDecimalLayout layout) {
+  return layout == WideDecimalLayout::Sum256 || layout == WideDecimalLayout::Min256 ||
+         layout == WideDecimalLayout::Max256 || layout == WideDecimalLayout::Avg256;
+}
+
+inline constexpr size_t wide_decimal_slot_count(const WideDecimalLayout layout) {
+  return layout == WideDecimalLayout::Value128 ? 3
+         : is_wide_decimal_aggregate(layout)   ? 5
+                                               : 0;
+}
+
 struct TargetInfo {
   bool is_agg;
   SQLAgg agg_kind;
@@ -43,6 +57,8 @@ struct TargetInfo {
   bool skip_null_val;
   bool is_distinct;
   bool is_varlen_projection;
+  WideDecimalLayout wide_decimal_layout{WideDecimalLayout::None};
+  int wide_decimal_source_scale{-1};  // -1 uses sql_type's scale.
 #ifndef __CUDACC__
  public:
   inline std::string toString() const {
@@ -59,6 +75,12 @@ struct TargetInfo {
     result += "is_distinct=" + std::string(is_distinct ? "true" : "false") + ", ";
     result +=
         "is_varlen_projection=" + std::string(is_varlen_projection ? "true" : "false") +
+        (wide_decimal_layout == WideDecimalLayout::None
+             ? ""
+             : ", wide_decimal_slots=" +
+                   std::to_string(wide_decimal_slot_count(wide_decimal_layout)) +
+                   ", wide_decimal_source_scale=" +
+                   std::to_string(wide_decimal_source_scale)) +
         ")";
     return result;
   }

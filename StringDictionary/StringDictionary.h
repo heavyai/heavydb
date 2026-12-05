@@ -162,6 +162,7 @@ class StringDictionary {
   std::string getString(int32_t string_id) const;
   std::string_view getStringView(int32_t string_id) const;
   std::pair<char*, size_t> getStringBytes(int32_t string_id) const noexcept;
+  std::pair<char*, size_t> getStringBytesIfPresent(int32_t string_id) const noexcept;
   size_t storageEntryCount() const;
   bool isSortedPermutationCacheComplete() const;
 
