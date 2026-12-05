@@ -75,8 +75,9 @@ def main():
     # yield "Cannot apply ... Supported form(s)"; an unregistered name
     # yields "No match found for function signature" — e.g. a TF dropped
     # by whitelisted_table_functions[] in TableFunctionsFactory.cpp.
-    TFS = ["tf_geo_union", "tf_geo_collect", "tf_geo_makeline",
-           "tf_geo_makeline_ordered", "tf_geo_dump", "tf_geo_geometryn"]
+    TFS = ["tf_geo_union", "tf_geo_collect", "tf_geo_extent",
+           "tf_geo_makeline", "tf_geo_makeline_ordered", "tf_geo_dump",
+           "tf_geo_geometryn"]
     for fn in TFS:
         r = run_sql(a.heavysql, a.port,
                     f"SELECT * FROM TABLE({fn}(1));", a.db)
@@ -181,27 +182,85 @@ def main():
           r.startswith("POLYGON") or r.startswith("MULTIPOLYGON"), r[:60])
     alive("alive-after-union")
 
-    # ---- tf_geo_collect: concatenation, NO dissolve ----
+    # ---- tf_geo_collect: concatenation, NO dissolve (3 typed outputs:
+    # mpts/mlns/mpys — matching family filled, others NULL) ----
     r = run_sql(a.heavysql, a.port,
-        "SELECT u FROM TABLE(tf_geo_collect("
-        "cursor(SELECT geom FROM u_t WHERE grp=1))) t(u);", a.db)
+        "SELECT mpys FROM TABLE(tf_geo_collect("
+        "cursor(SELECT geom FROM u_t WHERE grp=1))) t(mpts,mlns,mpys);", a.db)
     probe("collect-overlap-multipoly-wkt", r.startswith("MULTIPOLYGON"), r[:50])
 
     run_sql(a.heavysql, a.port, "DROP TABLE IF EXISTS mat_c;", a.db)
     run_sql(a.heavysql, a.port,
-        "CREATE TABLE mat_c AS SELECT u FROM TABLE(tf_geo_collect("
-        "cursor(SELECT geom FROM u_t WHERE grp=1))) x(u);", a.db)
+        "CREATE TABLE mat_c AS SELECT mpys FROM TABLE(tf_geo_collect("
+        "cursor(SELECT geom FROM u_t WHERE grp=1))) x(mpts,mlns,mpys);", a.db)
     r = run_sql(a.heavysql, a.port,
-        "SELECT ST_NumGeometries(u), ST_Area(u) FROM mat_c;", a.db)
+        "SELECT ST_NumGeometries(mpys), ST_Area(mpys) FROM mat_c;", a.db)
     parts = r.split("|")
     ok = (len(parts) == 2 and parts[0].strip() == "2" and
           abs(abs(float(parts[1])) - 8.0) < 1e-5)
     probe("collect-keeps-overlap-2parts-area8", ok, r[:50])
 
     r = run_sql(a.heavysql, a.port,
-        "SELECT u FROM TABLE(tf_geo_collect("
-        "cursor(SELECT geom FROM u_n))) t(u);", a.db)
-    probe("collect-all-null-one-null-row", r.strip() == "NULL", r[:40])
+        "SELECT mpts, mlns, mpys FROM TABLE(tf_geo_collect("
+        "cursor(SELECT geom FROM u_n))) t(mpts,mlns,mpys);", a.db)
+    probe("collect-all-null-one-null-row", r.strip() == "NULL|NULL|NULL", r[:40])
+
+    # non-polygon input families land in their own output columns
+    run_sql(a.heavysql, a.port, "DROP TABLE IF EXISTS c_pts;", a.db)
+    run_sql(a.heavysql, a.port,
+            "CREATE TABLE c_pts (p GEOMETRY(POINT,0));", a.db)
+    run_sql(a.heavysql, a.port,
+            "INSERT INTO c_pts VALUES ('POINT(0 0)'),('POINT(5 5)'),(NULL);",
+            a.db)
+    r = run_sql(a.heavysql, a.port,
+        "SELECT mpts, mpys FROM TABLE(tf_geo_collect("
+        "cursor(SELECT p FROM c_pts))) t(mpts,mlns,mpys);", a.db)
+    parts = r.split("|")
+    ok = (len(parts) == 2 and parts[0].strip().startswith("MULTIPOINT")
+          and parts[1].strip() == "NULL")
+    probe("collect-points-multipoint", ok, r[:60])
+    run_sql(a.heavysql, a.port, "DROP TABLE IF EXISTS c_lns;", a.db)
+    run_sql(a.heavysql, a.port,
+            "CREATE TABLE c_lns (l GEOMETRY(LINESTRING,0));", a.db)
+    run_sql(a.heavysql, a.port,
+            "INSERT INTO c_lns VALUES ('LINESTRING(0 0,1 1)'),"
+            "('LINESTRING(2 2,3 3)');", a.db)
+    run_sql(a.heavysql, a.port, "DROP TABLE IF EXISTS mat_cl;", a.db)
+    run_sql(a.heavysql, a.port,
+        "CREATE TABLE mat_cl AS SELECT mlns FROM TABLE(tf_geo_collect("
+        "cursor(SELECT l FROM c_lns))) x(mpts,mlns,mpys);", a.db)
+    r = run_sql(a.heavysql, a.port,
+        "SELECT ST_NumGeometries(mlns) FROM mat_cl;", a.db)
+    probe("collect-lines-multiline-2parts", r.strip() == "2", r[:60])
+
+    # ---- tf_geo_extent: aggregate bbox -> POLYGON envelope ----
+    r = run_sql(a.heavysql, a.port,
+        "SELECT e FROM TABLE(tf_geo_extent("
+        "cursor(SELECT geom FROM u_t))) t(e);", a.db)
+    probe("extent-poly-envelope-wkt",
+          r.strip() == "POLYGON ((0 0,11 0,11 11,0 11,0 0))", r[:60])
+    # filtered subset: group 1 only -> union of the two overlapping squares
+    r = run_sql(a.heavysql, a.port,
+        "SELECT ST_AsText(e) FROM TABLE(tf_geo_extent("
+        "cursor(SELECT geom FROM u_t WHERE grp=1))) t(e);", a.db)
+    probe("extent-filtered-grp1", r.strip() == "POLYGON ((0 0,3 0,3 3,0 3,0 0))",
+          r[:60])
+    r = run_sql(a.heavysql, a.port,
+        "SELECT e FROM TABLE(tf_geo_extent("
+        "cursor(SELECT geom FROM u_n))) t(e);", a.db)
+    probe("extent-all-null-one-null-row", r.strip() == "NULL", r[:40])
+    r = run_sql(a.heavysql, a.port,
+        "SELECT e FROM TABLE(tf_geo_extent("
+        "cursor(SELECT p FROM c_pts))) t(e);", a.db)
+    probe("extent-points-bbox",
+          r.strip() == "POLYGON ((0 0,5 0,5 5,0 5,0 0))", r[:60])
+    # downstream composability: predicates work on the extent polygon
+    # (TF output srid is 0 — literal must match or the srid check throws).
+    r = run_sql(a.heavysql, a.port,
+        "SELECT COUNT(*) FROM TABLE(tf_geo_extent("
+        "cursor(SELECT geom FROM u_t))) t(e) WHERE ST_Contains("
+        "e, ST_GeomFromText('POINT(1.5 1.5)',0));", a.db)
+    probe("extent-contains-point", r.strip() == "1", r[:40])
 
     # ---- tf_geo_makeline / tf_geo_makeline_ordered ----
     run_sql(a.heavysql, a.port, "DROP TABLE IF EXISTS m_t;", a.db)
