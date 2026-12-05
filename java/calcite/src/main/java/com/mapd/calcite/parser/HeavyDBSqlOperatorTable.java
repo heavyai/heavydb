@@ -299,6 +299,8 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
             true));
     addOperator(new ST_Intersection());
     addOperator(new ST_Union());
+    addOperator(new ST_Collect());
+    addOperator(new ST_Extent());
     addOperator(new ST_Difference());
     addOperator(new CastToGeography());
     addOperator(new EncodeText());
@@ -3332,7 +3334,10 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
     public RelDataType inferReturnType(SqlOperatorBinding opBinding) {
       assert opBinding.getOperandCount() == 4 || opBinding.getOperandCount() == 5;
       final RelDataTypeFactory typeFactory = opBinding.getTypeFactory();
-      return typeFactory.createSqlType(SqlTypeName.GEOMETRY);
+      // Nullable: a NULL bound (e.g. from an all-null aggregate group) yields
+      // a NULL envelope.
+      return typeFactory.createTypeWithNullability(
+              typeFactory.createSqlType(SqlTypeName.GEOMETRY), true);
     }
   }
 
@@ -3487,6 +3492,35 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
       st_union_sig.add(SqlTypeFamily.ANY);
       st_union_sig.add(SqlTypeFamily.ANY);
       return st_union_sig;
+    }
+  }
+
+  // Pairwise ST_Collect(a, b): same-family geometries -> flat MULTI*.
+  // (The aggregate form cannot ride the grouped-aggregate machinery —
+  // variable-length state; tf_geo_collect is the aggregate analogue.)
+  static class ST_Collect extends SqlFunction {
+    ST_Collect() {
+      super("ST_Collect",
+              SqlKind.OTHER_FUNCTION,
+              null,
+              null,
+              OperandTypes.family(signature()),
+              SqlFunctionCategory.SYSTEM);
+    }
+
+    @Override
+    public RelDataType inferReturnType(SqlOperatorBinding opBinding) {
+      assert opBinding.getOperandCount() == 2;
+      final RelDataTypeFactory typeFactory = opBinding.getTypeFactory();
+      return typeFactory.createSqlType(SqlTypeName.GEOMETRY);
+    }
+
+    private static java.util.List<SqlTypeFamily> signature() {
+      java.util.List<SqlTypeFamily> st_collect_sig =
+              new java.util.ArrayList<SqlTypeFamily>();
+      st_collect_sig.add(SqlTypeFamily.ANY);
+      st_collect_sig.add(SqlTypeFamily.ANY);
+      return st_collect_sig;
     }
   }
 
@@ -3716,6 +3750,32 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
     @Override
     public RelDataType inferReturnType(SqlOperatorBinding opBinding) {
       return opBinding.getOperandType(0);
+    }
+  }
+
+  // ST_Extent parses as an aggregate (PostGIS contract); STExtentRule
+  // rewrites it into MIN/MAX of row bounds + ST_MakeEnvelope before
+  // translation — the grouped-aggregate buffer cannot carry geo results.
+  public static class ST_Extent extends SqlAggFunction {
+    public ST_Extent() {
+      super("ST_Extent",
+              null,
+              SqlKind.OTHER_FUNCTION,
+              null,
+              null,
+              OperandTypes.family(SqlTypeFamily.ANY),
+              SqlFunctionCategory.SYSTEM,
+              false,
+              false,
+              Optionality.FORBIDDEN);
+    }
+
+    @Override
+    public RelDataType inferReturnType(SqlOperatorBinding opBinding) {
+      assert opBinding.getOperandCount() == 1;
+      final RelDataTypeFactory typeFactory = opBinding.getTypeFactory();
+      return typeFactory.createTypeWithNullability(
+              typeFactory.createSqlType(SqlTypeName.GEOMETRY), true);
     }
   }
 
