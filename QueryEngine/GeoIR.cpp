@@ -281,6 +281,29 @@ std::vector<llvm::Value*> CodeGenerator::codegenGeoBinOper(
   // Basic set of arguments is currently common to all Geos_* func invocations:
   // op kind, type of the first geo arg0, geo arg0 components
   std::string func = "Geos_Wkb"s;
+  if (geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kMAKEENVELOPE) {
+    // Scalar-args ctor (ST_MakeEnvelope runtime bounds): args0 carries the
+    // four doubles — no geo (ptr,size) marshalling. Geos_4d's ABI is
+    // (op, x1,y1,x2,y2, srid_in, result slots..., result_srid, declared).
+    func = "Geos_4d"s;
+    argument_list.insert(
+        argument_list.begin(),
+        cgen_state_->llInt(static_cast<int>(geo_expr->getOp())));
+    argument_list.insert(
+        argument_list.end(),
+        cgen_state_->llInt(geo_expr->get_type_info().get_input_srid()));
+    auto result_srid =
+        cgen_state_->llInt(geo_expr->get_type_info().get_output_srid());
+    // needs_geos=true even though Geos_4d calls no GEOS API: the flag gates
+    // linking GeosRuntime.bc (where Geos_4d and fromWkb live) into the query
+    // module — with false the extern is an unresolved symbol at JIT.
+    return codegenGeoConstructorCall(func,
+                                     geo_expr->get_type_info().get_type(),
+                                     /* needs_geos = */ true,
+                                     argument_list,
+                                     result_srid,
+                                     co);
+  }
   if (geo_expr->getTypeInfo0().transforms() || geo_expr->get_type_info().transforms()) {
     // If there is a transform on the argument and/or on the result of the operation,
     // verify that the argument's output srid is equal to result's input srid
@@ -332,6 +355,7 @@ std::vector<llvm::Value*> CodeGenerator::codegenGeoBinOper(
       geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kINTERSECTION ||
       geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kUNION ||
       geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kSYMDIFFERENCE ||
+      geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kCOLLECT ||
       is_binary_predicate || is_binary_scalar) {
     func += "_Wkb"s;
     if (geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kEQUALS) {
