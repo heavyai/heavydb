@@ -269,11 +269,11 @@ TEMPLATE_NOINLINE int32_t tf_geo_extent__cpu_template(
     return 1;
   }
 
-  // Closed 5-vertex ring: sw, se, ne, nw, sw.
+  // Open 4-vertex ring: sw, se, ne, nw — stored rings omit closure.
   std::vector<std::vector<double>> ring{
       {bounds.xmin, bounds.ymin, bounds.xmax, bounds.ymin, bounds.xmax, bounds.ymax,
-       bounds.xmin, bounds.ymax, bounds.xmin, bounds.ymin}};
-  mgr.set_output_item_values_total_number(0, 5);
+       bounds.xmin, bounds.ymax}};
+  mgr.set_output_item_values_total_number(0, 4);
   mgr.set_output_row_size(1);
   const auto status = extent[0].fromCoords(ring);
   if (status != FlatBufferManager::Status::Success) {
