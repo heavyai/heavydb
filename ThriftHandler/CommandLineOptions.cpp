@@ -38,6 +38,7 @@ bool g_enable_thrift_logs{false};
 extern bool g_use_table_device_offset;
 extern float g_fraction_code_cache_to_evict;
 extern bool g_cache_string_hash;
+extern bool g_enable_query_like_cache;
 extern bool g_enable_idp_temporary_users;
 extern bool g_enable_left_join_filter_hoisting;
 extern int64_t g_large_ndv_threshold;
@@ -887,6 +888,12 @@ void CommandLineOptions::fillOptions() {
           ->default_value(false)
           ->implicit_value(true),
       "Use deduplicated string-operation translation and tight output ID ranges.");
+  desc.add_options()(
+      "enable-query-like-cache",
+      po::value<bool>(&g_enable_query_like_cache)
+          ->default_value(false)
+          ->implicit_value(true),
+      "Reuse dictionary LIKE and ILIKE match lists within a query result owner.");
 #ifdef __linux__
   desc.add_options()("enable-stringdict-mremap-growth",
                      po::value<bool>(&g_enable_stringdict_mremap_growth)
