@@ -234,15 +234,27 @@ def main():
     probe("collect-lines-multiline-2parts", r.strip() == "2", r[:60])
 
     # ---- tf_geo_extent: aggregate bbox -> POLYGON envelope ----
+    # ENCODING NONE fixture: u_t is COMPRESSED(32) so its coords carry
+    # float32 drift; exact-WKT probes need lossless storage.
+    run_sql(a.heavysql, a.port, "DROP TABLE IF EXISTS e_t;", a.db)
+    run_sql(a.heavysql, a.port,
+            "CREATE TABLE e_t (geom GEOMETRY(POLYGON,4326) ENCODING NONE,"
+            " grp INTEGER);", a.db)
+    run_sql(a.heavysql, a.port,
+            "INSERT INTO e_t VALUES "
+            "('POLYGON((0 0,2 0,2 2,0 2,0 0))',1),"
+            "('POLYGON((1 1,3 1,3 3,1 3,1 1))',1),"
+            "('POLYGON((10 10,11 10,11 11,10 11,10 10))',2),"
+            "(NULL,2);", a.db)
     r = run_sql(a.heavysql, a.port,
-        "SELECT e FROM TABLE(tf_geo_extent("
-        "cursor(SELECT geom FROM u_t))) t(e);", a.db)
+        "SELECT ST_AsText(e) FROM TABLE(tf_geo_extent("
+        "cursor(SELECT geom FROM e_t))) t(e);", a.db)
     probe("extent-poly-envelope-wkt",
           r.strip() == "POLYGON ((0 0,11 0,11 11,0 11,0 0))", r[:60])
     # filtered subset: group 1 only -> union of the two overlapping squares
     r = run_sql(a.heavysql, a.port,
         "SELECT ST_AsText(e) FROM TABLE(tf_geo_extent("
-        "cursor(SELECT geom FROM u_t WHERE grp=1))) t(e);", a.db)
+        "cursor(SELECT geom FROM e_t WHERE grp=1))) t(e);", a.db)
     probe("extent-filtered-grp1", r.strip() == "POLYGON ((0 0,3 0,3 3,0 3,0 0))",
           r[:60])
     r = run_sql(a.heavysql, a.port,
@@ -255,12 +267,14 @@ def main():
     probe("extent-points-bbox",
           r.strip() == "POLYGON ((0 0,5 0,5 5,0 5,0 0))", r[:60])
     # downstream composability: predicates work on the extent polygon
-    # (TF output srid is 0 — literal must match or the srid check throws).
+    # (TF output srid inherits the input column's — 4326 here, so the
+    # literal must match or the srid check throws).
     r = run_sql(a.heavysql, a.port,
         "SELECT COUNT(*) FROM TABLE(tf_geo_extent("
-        "cursor(SELECT geom FROM u_t))) t(e) WHERE ST_Contains("
-        "e, ST_GeomFromText('POINT(1.5 1.5)',0));", a.db)
+        "cursor(SELECT geom FROM e_t))) t(e) WHERE ST_Contains("
+        "e, ST_GeomFromText('POINT(1.5 1.5)',4326));", a.db)
     probe("extent-contains-point", r.strip() == "1", r[:40])
+    run_sql(a.heavysql, a.port, "DROP TABLE IF EXISTS e_t;", a.db)
 
     # ---- tf_geo_makeline / tf_geo_makeline_ordered ----
     run_sql(a.heavysql, a.port, "DROP TABLE IF EXISTS m_t;", a.db)
