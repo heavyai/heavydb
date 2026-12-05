@@ -83,6 +83,7 @@ extern size_t g_parallel_top_max;
 
 extern bool g_enable_window_functions;
 extern bool g_enable_calcite_view_optimize;
+extern bool g_enable_query_like_cache;
 extern bool g_enable_bump_allocator;
 extern bool g_enable_interop;
 extern bool g_enable_union;
@@ -13779,9 +13780,11 @@ TEST_F(Select, GpuSharedMemoryKeyedAndReductionPolicies) {
 
 TEST_F(Select, DictionaryLikeIncludesNewTransientValues) {
   SKIP_WITH_TEMP_TABLES();
-  ScopeGuard restore = [retry = g_allow_cpu_retry,
+  ScopeGuard restore = [like_cache = g_enable_query_like_cache,
+                        retry = g_allow_cpu_retry,
                         step_retry = g_allow_query_step_cpu_retry,
                         reuse = g_use_query_resultset_cache] {
+    g_enable_query_like_cache = like_cache;
     g_allow_cpu_retry = retry;
     g_allow_query_step_cpu_retry = step_retry;
     g_use_query_resultset_cache = reuse;
@@ -13800,9 +13803,14 @@ TEST_F(Select, DictionaryLikeIncludesNewTransientValues) {
       return v<int64_t>(run_simple_agg(
           "SELECT COUNT(*) FROM like_transients WHERE " + predicate + ";", dt));
     };
-    EXPECT_EQ(int64_t(1), count("s LIKE 'A%' OR UPPER(s) LIKE 'A%'"));
-    EXPECT_EQ(int64_t(0), count("s LIKE 'A%'"));
-    EXPECT_EQ(int64_t(1), count("UPPER(s) LIKE 'A%'"));
+    for (bool cache : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "query LIKE cache=" << cache);
+      g_enable_query_like_cache = cache;
+      EXPECT_EQ(int64_t(1), count("s LIKE 'A%' OR UPPER(s) LIKE 'A%'"));
+      EXPECT_EQ(int64_t(0), count("s LIKE 'A%'"));
+      EXPECT_EQ(int64_t(1), count("UPPER(s) LIKE 'A%'"));
+      EXPECT_EQ(int64_t(1), count("s ILIKE 'A%'"));
+    }
   }
 }
 
