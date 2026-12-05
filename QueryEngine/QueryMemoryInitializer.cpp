@@ -51,16 +51,6 @@ struct AddNbytes {
 // first exception, so the original error is what the query reports.
 constexpr size_t kInitAbortCheckInterval = size_t(1) << 16;
 
-inline void throw_if_init_should_abort(const Executor* executor) {
-  if ((g_enable_runtime_query_interrupt || g_enable_non_kernel_time_query_interrupt) &&
-      executor && executor->checkNonKernelTimeInterrupted()) {
-    throw QueryExecutionError(ErrorCode::INTERRUPTED);
-  }
-  if (tbb::is_current_task_group_canceling()) {
-    throw QueryExecutionError(ErrorCode::INTERRUPTED);
-  }
-}
-
 inline void check_total_bitmap_memory(const QueryMemoryDescriptor& query_mem_desc) {
   const size_t groups_buffer_entry_count = query_mem_desc.getEntryCount();
   checked_int64_t total_bytes_per_group = 0;
@@ -638,6 +628,20 @@ void QueryMemoryInitializer::initGroupByBuffer(
   }
 }
 
+// Unlike the other callers of checkNonKernelTimeInterrupted(), either interrupt flag
+// enables the check: this loop runs while the kernels are being launched, which is the
+// territory of the runtime interrupt, so a KILL QUERY must stop it even when only
+// g_enable_runtime_query_interrupt is on.
+void QueryMemoryInitializer::throwIfInitShouldAbort(const Executor* executor) {
+  if ((g_enable_runtime_query_interrupt || g_enable_non_kernel_time_query_interrupt) &&
+      executor && executor->checkNonKernelTimeInterrupted()) {
+    throw QueryExecutionError(ErrorCode::INTERRUPTED);
+  }
+  if (tbb::is_current_task_group_canceling()) {
+    throw QueryExecutionError(ErrorCode::INTERRUPTED);
+  }
+}
+
 void QueryMemoryInitializer::initRowGroups(const QueryMemoryDescriptor& query_mem_desc,
                                            int64_t* groups_buffer,
                                            const std::vector<int64_t>& init_vals,
@@ -703,7 +707,7 @@ void QueryMemoryInitializer::initRowGroups(const QueryMemoryDescriptor& query_me
         for (size_t bin = 0; bin < static_cast<size_t>(groups_buffer_entry_count);
              ++bin, buffer_ptr += row_size) {
           if (UNLIKELY((bin & (kInitAbortCheckInterval - 1)) == 0)) {
-            throw_if_init_should_abort(executor);
+            throwIfInitShouldAbort(executor);
           }
           initColumnsPerRow(query_mem_desc_fixedup,
                             &buffer_ptr[col_base_off],
@@ -717,7 +721,7 @@ void QueryMemoryInitializer::initRowGroups(const QueryMemoryDescriptor& query_me
     for (size_t bin = 0; bin < static_cast<size_t>(groups_buffer_entry_count);
          ++bin, buffer_ptr += row_size) {
       if (UNLIKELY((bin & (kInitAbortCheckInterval - 1)) == 0)) {
-        throw_if_init_should_abort(executor);
+        throwIfInitShouldAbort(executor);
       }
       result_set::fill_empty_key(
           buffer_ptr, key_count, query_mem_desc.getEffectiveKeyWidth());

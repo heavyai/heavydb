@@ -101,14 +101,22 @@ class QueryNeedsTooManyGpuSlots : public std::runtime_error {
             ") in executor resource pool") {}
 };
 
+// The opening of every "request exceeds the CPU result memory a query may be granted"
+// message. Shared so that the messages stay identical, since callers and tests identify
+// the error by this text.
+inline std::string cpu_result_mem_exceeded_message(const size_t max_cpu_result_mem,
+                                                   const size_t requested_cpu_result_mem) {
+  return "Query requested more CPU result memory (" +
+         format_num_bytes(requested_cpu_result_mem) + ") than available per query (" +
+         format_num_bytes(max_cpu_result_mem) + ") in executor resource pool";
+}
+
 class QueryNeedsTooMuchCpuResultMem : public std::runtime_error {
  public:
   QueryNeedsTooMuchCpuResultMem(const size_t max_cpu_result_mem,
                                 const size_t requested_cpu_result_mem)
-      : std::runtime_error(
-            "Query requested more CPU result memory (" +
-            format_num_bytes(requested_cpu_result_mem) + ") than available per query (" +
-            format_num_bytes(max_cpu_result_mem) + ") in executor resource pool") {}
+      : std::runtime_error(cpu_result_mem_exceeded_message(max_cpu_result_mem,
+                                                           requested_cpu_result_mem)) {}
 };
 
 /**

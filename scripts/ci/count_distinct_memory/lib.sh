@@ -9,7 +9,6 @@
 #
 # Required env:  BUILD_DIR  directory containing bin/heavydb, bin/initheavy, bin/heavysql
 # Optional env:  WORK_DIR   scratch dir (default: mktemp -d)
-#                ROWS       number of distinct rows/groups to load (default 2000000)
 #                GPU=1      do not pass --cpu-only (needs a CUDA build and a visible GPU)
 #                RSS_CAP_MB safety cap: the harness SIGKILLs the server above this RSS,
 #                           and reports it as "oom-killed" (default 6000)
@@ -18,7 +17,6 @@ set -u
 
 : "${BUILD_DIR:?set BUILD_DIR to a build directory with bin/heavydb}"
 WORK_DIR="${WORK_DIR:-$(mktemp -d)}"
-ROWS="${ROWS:-2000000}"
 RSS_CAP_MB="${RSS_CAP_MB:-6000}"
 PORT="${PORT:-16274}"
 HTTP_PORT="${HTTP_PORT:-16278}"
@@ -93,24 +91,6 @@ sample_rss_until_exit() {  # sample_rss_until_exit <outfile> <pid>
 }
 
 peak_rss_mb() { awk 'BEGIN{m=0} $2>m{m=$2} END{print m}' "$1"; }
-
-# Table with $ROWS rows; k is a unique BIGINT with a wide range (forces a baseline-hash
-# group-by whose size comes from the cardinality estimator); d is a DOUBLE, which gives
-# COUNT(DISTINCT d) the set-based (UnorderedSet) implementation on CPU.
-load_table() {
-  python3 -I - "$WORK_DIR/t.csv" "$ROWS" <<'EOF'
-import sys
-path, n = sys.argv[1], int(sys.argv[2])
-with open(path, "w") as f:
-    for i in range(n):
-        f.write(f"{i * 7919 + 1000000007},{i % 1000}.5\n")
-EOF
-  hsql "DROP TABLE IF EXISTS t;" >/dev/null
-  hsql "CREATE TABLE t (k BIGINT, d DOUBLE) WITH (fragment_size=500000);" >/dev/null
-  hsql "COPY t FROM '$WORK_DIR/t.csv' WITH (header='false');" | tail -2
-}
-
-QUERY_SET_PATH="SELECT COUNT(*), SUM(c) FROM (SELECT k, COUNT(DISTINCT d) c FROM t GROUP BY k) x;"
 
 # Table with $NUM_GROUPS distinct values of the group-by key `grp`, 2 rows per group.
 # grp TEXT DICT(32) is the group-by key; the COUNT(DISTINCT <string expr>) argument has no

@@ -148,10 +148,9 @@ std::unique_ptr<ExecutorResourceHandle> ExecutorResourceMgr::request_resources(
         // with fewer slots cannot help. Say what was asked for, what is available and
         // what to change, rather than reporting the internal slot adjustment.
         throw std::runtime_error(
-            "Query requested more CPU result memory (" +
-            format_num_bytes(request_info.cpu_result_mem) +
-            ") than available per query (" + format_num_bytes(max_result_mem_bytes) +
-            ") in executor resource pool, and even a single CPU slot needs " +
+            cpu_result_mem_exceeded_message(max_result_mem_bytes,
+                                            request_info.cpu_result_mem) +
+            ", and even a single CPU slot needs " +
             format_num_bytes(current_per_slot_res_buf_mem_bytes) +
             " of it, so the query cannot run with fewer slots. Reduce the memory the "
             "query needs (for example fewer GROUP BY groups, or a filter on the input; "

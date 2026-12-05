@@ -2226,6 +2226,14 @@ ResultSetPtr Executor::executeWorkUnitImpl(
       column_fetcher.freeLinearizedBuf();
       column_fetcher.freeTemporaryCpuLinearizedIdxBuf();
     };
+    if (!eo.just_validate && !eo.just_explain) {
+      // A query can run several steps (e.g. a cardinality estimation step followed by
+      // the main step), and each one ends in RUNNING_REDUCTION. Set the status before
+      // compiling, which also builds the step's join hash tables, so that SHOW QUERIES
+      // and KILL QUERY see this step as running for all of it.
+      updateCurrentQuerySessionStatus(
+          eo, ra_exe_unit.query_state, QuerySessionStatus::RUNNING_QUERY_KERNEL);
+    }
     auto query_comp_desc_owned = std::make_unique<QueryCompilationDescriptor>();
     std::unique_ptr<QueryMemoryDescriptor> query_mem_desc_owned;
     if (eo.executor_type == ExecutorType::Native) {
@@ -2274,12 +2282,6 @@ ResultSetPtr Executor::executeWorkUnitImpl(
     }
     if (!eo.just_validate) {
       auto const available_cpus = static_cast<size_t>(cpu_threads());
-      // A query can run several steps (e.g. a cardinality estimation step followed by the
-      // main step), and each one ends in RUNNING_REDUCTION. Without this, the next step's
-      // kernels would run while SHOW QUERIES keeps reporting RUNNING_REDUCTION, and
-      // KILL QUERY would not be routed to the executor running them.
-      updateCurrentQuerySessionStatus(
-          eo, ra_exe_unit.query_state, QuerySessionStatus::RUNNING_QUERY_KERNEL);
       try {
         auto kernels = createKernels(shared_context,
                                      ra_exe_unit,
@@ -3238,9 +3240,15 @@ void Executor::launchKernelsViaResourceMgr(
   // the RowSetMemoryOwner until the query's results are released. So this bounds what
   // concurrent launches can allocate, not the memory that earlier steps or queries still
   // hold.
-  const size_t cpu_result_mem_bytes_per_kernel =
-      query_mem_desc.getBufferSizeBytes(device_type) +
+  const size_t count_distinct_set_heap_bytes =
       query_mem_desc.getCountDistinctSetHeapBytes(device_type);
+  const size_t cpu_result_mem_bytes_per_kernel =
+      query_mem_desc.getBufferSizeBytes(device_type) + count_distinct_set_heap_bytes;
+  if (count_distinct_set_heap_bytes) {
+    VLOG(1) << "Per-kernel CPU result memory includes "
+            << format_num_bytes(count_distinct_set_heap_bytes)
+            << " of set-based COUNT(DISTINCT) sets";
+  }
 
   std::vector<std::pair<int32_t, FragmentsList>> kernel_fragments_list;
   kernel_fragments_list.reserve(num_kernels);

@@ -23,10 +23,10 @@ checks add what only a real server shows.
 | T0 control | the same query with `MAX()` instead of `COUNT(DISTINCT)` stays within the CPU pool |
 | T1 limits | the set-based query stays within pool + slack, or fails cleanly with the server up |
 | T2 status | `SHOW QUERIES` does not report `RUNNING_REDUCTION` while the kernel step runs |
-| T3 kill | `KILL QUERY` while the step is allocating stops further growth (<=100 MB) and the query (<=2 s) |
+| T3 kill | `KILL QUERY` while the step is allocating stops further growth (<=250 MB, which includes the ~0.2 s heavysql needs to connect) and the query (<=2 s) |
 
 Without the fix T1-T3 fail (T1: the server is killed at the memory cap; T2: stuck on
-`RUNNING_REDUCTION`; T3: the allocation continues for another 300+ MB). T0 always passes; it
+`RUNNING_REDUCTION`; T3: the allocation continues for another ~400 MB). T0 always passes; it
 shows the harness is not failing for unrelated reasons.
 
 ## Query shape and data
@@ -42,15 +42,8 @@ The table is loaded with the default pool (a 256 MB pool is too small for the di
 import), then the server is restarted with `--cpu-buffer-mem-bytes` (T0/T1: 256 MB; T2/T3: 2 GiB
 so the query is admitted and actually allocates), 8 CPU threads and 4 executors. A watchdog
 SIGKILLs the server above baseline + pool + slack (`SLACK_MB`, default 128) and reports it as
-"killed at cap", standing in for the kernel OOM killer. Knobs: `NUM_GROUPS`, `THREADS`,
+"killed at cap", standing in for the kernel OOM killer. Knobs: `NUM_GROUPS`, `THREADS`, `KILL_GROWTH_MAX_MB`,
 `EXECUTORS`, `POOL_BYTES`, `RUN_POOL_BYTES`, `SLACK_MB`, `WORK_DIR`, `PORT`, `GPU`.
-
-## Diagnostics (not run by CI)
-
-`QSEL=distinct NUM_GROUPS=2000000 THREADS=4 explore.sh` runs the query once with memory-status
-logging; `phase_report.py <heavydb.INFO>` splits each kernel thread's process memory into the
-query-memory-initialization phase and the scan phase. On this shape, about three
-quarters of the growth is the init loop and the rest is the sets filling during the scan.
 
 ## Limits
 

@@ -320,6 +320,8 @@ class QueryMemoryDescriptor {
   // created while the output buffer is initialized. It is not part of the output buffer,
   // so callers that budget per-kernel result memory (e.g. the Executor Resource Manager)
   // must add it. Zero when no target uses the set-based implementation.
+  // TODO: MODE (AggMode) and APPROX_QUANTILE (TDigest) also allocate one heap object per
+  // group-by entry in the same initialization loop and are not budgeted yet.
   size_t getCountDistinctSetHeapBytes(const ExecutorDeviceType device_type) const;
 
   const ColSlotContext& getColSlotContext() const { return col_slot_context_; }
