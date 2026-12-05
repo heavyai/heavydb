@@ -451,6 +451,19 @@ class Executor {
 
   std::string dumpCache() const;
 
+  static void clearExternalCachesForTable(const bool for_update,
+                                          const shared::TableKey& table,
+                                          const ChunkKey& prefix) {
+    const auto hash = boost::hash_value(prefix);
+    ResultSetCacheInvalidator::invalidateCachesByTable(hash);
+    if (for_update) {
+      UpdateTriggeredCacheInvalidator::invalidateCachesByTable(hash);
+    } else {
+      DeleteTriggeredCacheInvalidator::invalidateCachesByTable(hash);
+    }
+    Executor::invalidateCardinalityCacheForTable(table);
+  }
+
   static void clearExternalCaches(bool for_update,
                                   const TableDescriptor* td,
                                   const int current_db_id) {
@@ -458,14 +471,8 @@ class Executor {
     if (td) {
       const auto& table_chunk_key_prefix = td->getTableChunkKey(current_db_id);
       if (!table_chunk_key_prefix.empty()) {
-        auto table_key = boost::hash_value(table_chunk_key_prefix);
-        ResultSetCacheInvalidator::invalidateCachesByTable(table_key);
-        if (for_update) {
-          UpdateTriggeredCacheInvalidator::invalidateCachesByTable(table_key);
-        } else {
-          DeleteTriggeredCacheInvalidator::invalidateCachesByTable(table_key);
-        }
-        Executor::invalidateCardinalityCacheForTable({current_db_id, td->tableId});
+        clearExternalCachesForTable(
+            for_update, {current_db_id, td->tableId}, table_chunk_key_prefix);
         clearEntireCache = false;
       }
     }
@@ -1554,6 +1561,7 @@ class Executor {
   std::shared_ptr<CudaAllocator> getCudaAllocatorShared(int device_id) const;
   CUstream getCudaStream(int device_id) const;
   void clearCudaAllocator();
+  size_t getCudaAllocatorCount() const;
 
  private:
   std::vector<int8_t> serializeLiterals(

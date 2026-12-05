@@ -62,6 +62,7 @@ struct TableDescriptor {
   // RexInput node
   std::vector<int> columnIdBySpi_;  // spi = 1,2,3,...
   std::string storageType;          // foreign/local storage
+  std::string storageCompression{"none"};
   File_Namespace::TableMetadataPolicy storageMetadata{
       File_Namespace::TableMetadataPolicy::Pages};
 
@@ -91,8 +92,9 @@ struct TableDescriptor {
 
   inline bool isForeignTable() const { return storageType == StorageType::FOREIGN_TABLE; }
 
-  bool supportsStorageMetadata() const;
+  bool supportsStorageCompression() const;
   void validateStorageMetadataPolicy(File_Namespace::TableMetadataPolicy policy) const;
+  void checkStorageCompressionWriteAllowed() const;
   void checkStorageMetadataWriteAllowed() const;
 
   inline bool isTemporaryTable() const {

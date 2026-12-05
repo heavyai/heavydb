@@ -3250,7 +3250,7 @@ void AlterTableAlterColumnCommand::alterColumn() {
   }
 
   Parser::check_alter_table_privilege(*session_ptr_, td);
-  td->checkStorageMetadataWriteAllowed();
+  td->checkStorageCompressionWriteAllowed();
 
   for (const auto& coldef : columns) {
     const auto& column_name = *coldef.get_column_name();
@@ -3441,10 +3441,13 @@ ExecutionResult AlterTableCommand::execute(bool read_only_mode) {
       }
       for (auto itr = options.MemberBegin(); itr != options.MemberEnd(); ++itr) {
         const auto option_name = json_str(itr->name);
-        const auto is_policy = boost::iequals(option_name, "STORAGE_METADATA");
+        const auto is_policy = boost::iequals(option_name, "STORAGE_COMPRESSION") ||
+                               boost::iequals(option_name, "STORAGE_METADATA");
         std::unique_ptr<Parser::Literal> literal_value;
-        if (is_policy && itr->value.IsString()) {
-          const auto value = json_str(itr->value);
+        if (is_policy && (itr->value.IsString() || itr->value.IsBool())) {
+          const auto value = itr->value.IsString()
+                                 ? json_str(itr->value)
+                                 : (itr->value.GetBool() ? "true" : "false");
           literal_value = std::make_unique<Parser::StringLiteral>(new std::string(value));
         } else if (itr->value.IsString()) {
           const auto value = json_str(itr->value);

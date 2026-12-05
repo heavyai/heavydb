@@ -3259,7 +3259,7 @@ void RelAlgExecutor::executeUpdate(const RelAlgNode* node,
                                                      const bool is_aggregate) {
     auto table_descriptor = node->getModifiedTableDescriptor();
     CHECK(table_descriptor);
-    table_descriptor->checkStorageMetadataWriteAllowed();
+    table_descriptor->checkStorageCompressionWriteAllowed();
     if (node->isVarlenUpdateRequired() && !table_descriptor->hasDeletedCol) {
       throw std::runtime_error(
           "UPDATE queries involving variable length columns are only supported on tables "
@@ -3414,7 +3414,7 @@ void RelAlgExecutor::executeDelete(const RelAlgNode* node,
                                                      const bool is_aggregate) {
     auto* table_descriptor = node->getModifiedTableDescriptor();
     CHECK(table_descriptor);
-    table_descriptor->checkStorageMetadataWriteAllowed();
+    table_descriptor->checkStorageCompressionWriteAllowed();
     if (!table_descriptor->hasDeletedCol) {
       throw std::runtime_error(
           "DELETE queries are only supported on tables with the vacuum attribute set to "
@@ -4358,7 +4358,7 @@ ExecutionResult RelAlgExecutor::executeSimpleInsert(
   const auto& catalog = session.getCatalog();
   const auto td = catalog.getMetadataForTable(table_id);
   CHECK(td);
-  td->checkStorageMetadataWriteAllowed();
+  td->checkStorageCompressionWriteAllowed();
   size_t rows_per_leaf = rows_number;
   if (td->nShards == 0) {
     rows_per_leaf =

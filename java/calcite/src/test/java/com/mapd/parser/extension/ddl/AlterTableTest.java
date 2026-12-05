@@ -34,16 +34,22 @@ public class AlterTableTest extends DDLTest {
   @Test
   public void setTableOptionWithOrWithoutParentheses() throws Exception {
     assertSetOption("storage_metadata", "'SIDECAR_ONLY'", "SIDECAR_ONLY");
+    assertSetOption("storage_compression", "'SNAPPY'", "SNAPPY");
     assertSetOption("max_rollback_epochs", "0", "0");
   }
 
   @Test
   public void preserveAllSetOptionsForNativeValidation() throws Exception {
-    final String sql = "ALTER TABLE test SET (storage_metadata='PAGES', max_rows=10);";
+    assertSetOptions("storage_metadata", "PAGES");
+    assertSetOptions("storage_compression", "NONE");
+  }
+
+  private void assertSetOptions(String name, String value) throws Exception {
+    final String sql = "ALTER TABLE test SET (" + name + "='" + value + "', max_rows=10);";
     final JsonObject ddl =
             gson.fromJson(processDdlCommand(sql).plan_result, JsonObject.class);
     final JsonObject expected = new JsonObject();
-    expected.addProperty("storage_metadata", "PAGES");
+    expected.addProperty(name, value);
     expected.addProperty("max_rows", "10");
     assertEquals(expected, ddl.getAsJsonObject("payload").getAsJsonObject("options"));
   }
