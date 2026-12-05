@@ -3208,6 +3208,29 @@ TEST_F(Select, GroupByKeylessAndNotKeyless) {
   }
 }
 
+TEST_F(Select, NullableGroupKeyAverageInHavingAndCase) {
+  const std::string ddl = "CREATE TABLE avg_group_key (i INT);";
+  const std::string insert =
+      "INSERT INTO avg_group_key VALUES (1), (2), (2), (NULL), (NULL), (3);";
+  const std::string drop = "DROP TABLE avg_group_key;";
+  run_ddl_statement(ddl);
+  ScopeGuard drop_table = [&] { run_ddl_statement(drop); };
+  g_sqlite_comparator.query(ddl);
+  ScopeGuard drop_reference = [&] { g_sqlite_comparator.query(drop); };
+  run_multiple_agg(insert, ExecutorDeviceType::CPU);
+  g_sqlite_comparator.query(insert);
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    c("SELECT i, AVG(i) FROM avg_group_key GROUP BY i HAVING AVG(i) IS NULL;", dt);
+    c("SELECT i, AVG(i) FROM avg_group_key GROUP BY i HAVING AVG(i) IS NOT NULL "
+      "ORDER BY 1;",
+      dt);
+    c("SELECT i, CASE WHEN AVG(i) IS NULL THEN 'null' ELSE 'value' END "
+      "FROM avg_group_key GROUP BY i ORDER BY 1 NULLS FIRST;",
+      dt);
+  }
+}
+
 TEST_F(Select, Having) {
   for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
     SKIP_NO_GPU();
