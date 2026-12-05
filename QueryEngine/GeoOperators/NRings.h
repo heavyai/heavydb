@@ -52,6 +52,24 @@ class NRings : public Codegen {
       const std::vector<llvm::Value*>& pos_lvs,
       CgenState* cgen_state) final {
     CHECK_EQ(pos_lvs.size(), size());
+
+    auto const operand_expr = getOperand(0);
+    if (dynamic_cast<const Analyzer::GeoUOper*>(operand_expr) ||
+        dynamic_cast<const Analyzer::GeoBinOper*>(operand_expr)) {
+      // Computed POLYGON result: {coords, coords_size, ring_sizes,
+      // ring_sizes_size} — ring count is ring_sizes_size / 4. The raw size
+      // lv doubles as the null probe (NULL_INT when the input is null).
+      if (arg_lvs.size() != size_t(4)) {
+        throw std::runtime_error("ST_NRings unsupported for input type");
+      }
+      auto const ring_sz_lv = arg_lvs[3];
+      auto num_rings_lv = cgen_state->ir_builder_.CreateZExtOrTrunc(
+          cgen_state->ir_builder_.CreateUDiv(
+              ring_sz_lv, llvm::ConstantInt::get(ring_sz_lv->getType(), 4)),
+          get_int_type(32, cgen_state->context_));
+      return std::make_tuple(std::vector<llvm::Value*>{num_rings_lv}, ring_sz_lv);
+    }
+
     CHECK_EQ(arg_lvs.size(), size_t(1));
     auto& argument_lv = arg_lvs.front();
     std::string fn_name("array_size");
