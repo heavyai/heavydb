@@ -322,6 +322,7 @@ std::string ProjHitTestColSqlBuilder::visitFunctionOper(
                                    "ST_Intersection"sv,
                                    "ST_Difference"sv,
                                    "ST_Union"sv,
+                                   "ST_Collect"sv,
                                    "ST_Buffer"sv,
                                    "ST_IsEmpty"sv,
                                    "ST_IsValid"sv,
