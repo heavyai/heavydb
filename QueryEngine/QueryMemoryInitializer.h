@@ -26,6 +26,12 @@ class AggMode;
 
 class QueryMemoryInitializer {
  public:
+  // Called periodically by the group-by entry initialization loop; throws
+  // QueryExecutionError(ErrorCode::INTERRUPTED) if the current query's session was
+  // interrupted or if the task group this kernel runs in has been cancelled (a sibling
+  // kernel failed). Public so tests can exercise it directly.
+  static void throwIfInitShouldAbort(const Executor* executor);
+
   using ModeIndexSet = robin_hood::unordered_set<size_t>;
   using QuantileParam = std::optional<double>;
   struct TargetAggOpsMetadata {
