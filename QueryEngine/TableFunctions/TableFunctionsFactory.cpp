@@ -377,6 +377,12 @@ bool is_table_function_whitelisted(std::string_view const function_name) {
 #endif
       "tf_feature_self_similarity",
       "tf_feature_similarity",
+      "tf_geo_collect",
+      "tf_geo_dump",
+      "tf_geo_extent",
+      "tf_geo_geometryn",
+      "tf_geo_makeline",
+      "tf_geo_makeline_ordered",
       "tf_geo_multi_rasterize",
       "tf_geo_rasterize",
       "tf_geo_rasterize_slope",

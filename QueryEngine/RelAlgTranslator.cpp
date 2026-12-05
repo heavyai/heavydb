@@ -2245,6 +2245,8 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateFunction(
                    "ST_Intersection"sv,
                    "ST_Difference"sv,
                    "ST_Union"sv,
+                   "ST_Collect"sv,
+                   "ST_SymDifference"sv,
                    "ST_Buffer"sv,
                    "ST_ConcaveHull"sv,
                    "ST_InteriorRingN"sv,
