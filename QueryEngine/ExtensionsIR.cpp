@@ -572,6 +572,16 @@ llvm::Value* CodeGenerator::endArgsNullcheck(
       cgen_state_->ir_builder_.CreateStore(
           llvm::ConstantInt::get(get_int_type(64, cgen_state_->context_), 0),
           arr_null_size);
+
+      // The data ptr must be a real nullptr, not leftover alloca bytes:
+      // downstream null probes (IS NULL, text-eq arg checks) read field 0
+      // directly and would otherwise deref garbage.
+      const auto arr_null_data =
+          cgen_state_->ir_builder_.CreateStructGEP(arr_struct_ty, null_array_ptr, 0);
+      cgen_state_->ir_builder_.CreateStore(
+          llvm::ConstantPointerNull::get(
+              llvm::cast<llvm::PointerType>(arr_struct_ty->getElementType(0))),
+          arr_null_data);
     }
     ext_call_phi->addIncoming(fn_ret_lv, bbs.args_notnull_bb);
     ext_call_phi->addIncoming(func_ti.is_buffer() ? null_array_ptr : null_lv,
@@ -694,6 +704,25 @@ llvm::Value* CodeGenerator::codegenFunctionOperNullArg(
                 arg_ti.get_compression() == kENCODING_GEOINT
                     ? llvm::Type::getInt32PtrTy(cgen_state_->context_)
                     : llvm::Type::getDoublePtrTy(cgen_state_->context_)));
+        one_arg_null = cgen_state_->ir_builder_.CreateOr(one_arg_null, is_null_lv);
+      }
+      continue;
+    }
+    if (arg_ti.is_geometry() &&
+        (dynamic_cast<const Analyzer::GeoUOper*>(arg) ||
+         dynamic_cast<const Analyzer::GeoBinOper*>(arg))) {
+      // Computed-geo operand (GeoUOper/GeoBinOper ctor result): null inputs
+      // materialize null result coords (set_null_geo_result emits
+      // coords=nullptr), so a direct pointer check IS the null probe.
+      // Without it the UDF body decompresses {nullptr, NULL_INT} and dies
+      // inside vector resize — a server crash in row context.
+      const auto coords_lv = orig_arg_lvs[j];
+      if (coords_lv->getType()->isPointerTy()) {
+        auto is_null_lv = cgen_state_->ir_builder_.CreateICmp(
+            llvm::CmpInst::ICMP_EQ,
+            coords_lv,
+            llvm::ConstantPointerNull::get(
+                llvm::cast<llvm::PointerType>(coords_lv->getType())));
         one_arg_null = cgen_state_->ir_builder_.CreateOr(one_arg_null, is_null_lv);
       }
       continue;
