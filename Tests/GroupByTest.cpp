@@ -634,6 +634,32 @@ TEST_F(CountDistinctSetMemoryTest, RunsWhenWithinLimit) {
   EXPECT_EQ(result[1], static_cast<int64_t>(kNumGroups));  // one distinct d per group
 }
 
+// With several fragments the step requests several CPU slots, so the ERM first tries to
+// shrink the slot count. One slot's buffer plus sets still exceeds the limit, so the
+// query must be rejected with the message that explains why fewer slots cannot help.
+TEST_F(CountDistinctSetMemoryTest, RejectedWhenOneSlotExceedsLimit) {
+  run_ddl_statement("DROP TABLE IF EXISTS count_distinct_set_mem_frags;");
+  run_ddl_statement(
+      "CREATE TABLE count_distinct_set_mem_frags (k INT, d DOUBLE) WITH "
+      "(fragment_size = 50000);");
+  ScopeGuard drop_table = [] {
+    run_ddl_statement("DROP TABLE IF EXISTS count_distinct_set_mem_frags;");
+  };
+  run_ddl_statement("COPY count_distinct_set_mem_frags FROM '" + csv_path_.string() +
+                    "' WITH (header='false');");
+  setCpuResultMemLimit(kLimitBetweenBufferAndSets);
+
+  try {
+    run("SELECT COUNT(*), SUM(c) FROM (SELECT k, COUNT(DISTINCT d) AS c FROM "
+        "count_distinct_set_mem_frags GROUP BY k) x;");
+    FAIL() << "Expected the query to be rejected for needing too much CPU result memory";
+  } catch (const std::runtime_error& e) {
+    EXPECT_NE(std::string(e.what()).find("even a single CPU slot needs"),
+              std::string::npos)
+        << e.what();
+  }
+}
+
 int main(int argc, char** argv) {
   g_is_test_env = true;
 
