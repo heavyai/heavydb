@@ -12,9 +12,11 @@
   Usage:
     SELECT * FROM TABLE(tf_geo_union(cursor(SELECT geom FROM parcels)));
     SELECT * FROM TABLE(tf_geo_collect(cursor(SELECT geom FROM parcels)));
+    SELECT * FROM TABLE(tf_geo_extent(cursor(SELECT geom FROM parcels)));
 
-  Input column type: GeoPolygon or GeoMultiPolygon (the dissolve case).
-  Output: a single row, GeoMultiPolygon (a polygon union can split).
+  Input column type: tf_geo_union accepts GeoPolygon/GeoMultiPolygon (the
+  dissolve case) -> single GeoMultiPolygon row (a union can split).
+  tf_geo_collect/tf_geo_extent accept all six geo column types.
   All-null/empty input produces a single NULL row.
 
   GEOS is an optional runtime dependency: heavydb never links libgeos_c
@@ -81,17 +83,56 @@ inline std::vector<std::vector<std::vector<double>>> asPolygonList(
   return mpoly.toCoords();
 }
 
+// Running aggregate bbox. empty() means no coordinate was ever added.
+struct Bounds {
+  double xmin{std::numeric_limits<double>::infinity()};
+  double ymin{std::numeric_limits<double>::infinity()};
+  double xmax{-std::numeric_limits<double>::infinity()};
+  double ymax{-std::numeric_limits<double>::infinity()};
+  bool empty() const { return !(xmin <= xmax); }
+  void add(double x, double y) {
+    xmin = std::min(xmin, x);
+    ymin = std::min(ymin, y);
+    xmax = std::max(xmax, x);
+    ymax = std::max(ymax, y);
+  }
+  void addFlat(const std::vector<double>& flat) {
+    for (size_t i = 0; i + 1 < flat.size(); i += 2) {
+      add(flat[i], flat[i + 1]);
+    }
+  }
+  void addMembers(const DumpMembers& members) {
+    for (const auto& p : members.pts) {
+      add(p.x, p.y);
+    }
+    for (const auto& l : members.lns) {
+      addFlat(l);
+    }
+    for (const auto& poly : members.pys) {
+      for (const auto& ring : poly) {
+        addFlat(ring);
+      }
+    }
+  }
+};
+
 }  // namespace tf_geo_setops_detail
 
 // clang-format off
 /*
   UDTF: tf_geo_collect__cpu_template(TableFunctionManager,
-  Cursor<Column<T> geoms>) -> Column<GeoMultiPolygon> collected,
-  T=[GeoPolygon, GeoMultiPolygon]
+  Cursor<Column<T> geoms>) ->
+  Column<GeoMultiPoint> mpts, Column<GeoMultiLineString> mlns,
+  Column<GeoMultiPolygon> mpys,
+  T=[GeoPoint, GeoMultiPoint, GeoLineString, GeoMultiLineString,
+     GeoPolygon, GeoMultiPolygon]
 
-  ST_Collect analogue: concatenates all polygon components into one
-  MULTIPOLYGON with NO dissolving (overlap preserved). Pure coordinate
-  repack — no GEOS dependency.
+  ST_Collect analogue: concatenates all member components into one MULTI*
+  with NO dissolving (overlap preserved). Pure coordinate repack — no GEOS
+  dependency. One output row total; the column matching the input's
+  geometry family is filled, the other two NULL (tf_geo_dump-style typed
+  outputs — the type system has no GEOMETRYCOLLECTION, so mixed-family
+  collection is not expressible; a geo column carries one subtype anyway).
 */
 // clang-format on
 
@@ -99,41 +140,144 @@ template <typename T>
 TEMPLATE_NOINLINE int32_t tf_geo_collect__cpu_template(
     TableFunctionManager& mgr,
     const Column<T>& geoms,
-    Column<GeoMultiPolygon>& collected) {
-  std::vector<std::vector<std::vector<double>>> out;
+    Column<GeoMultiPoint>& mpts_out,
+    Column<GeoMultiLineString>& mlns_out,
+    Column<GeoMultiPolygon>& mpys_out) {
+  tf_geo_setops_detail::DumpMembers collected;
   for (int64_t i = 0; i < geoms.size(); ++i) {
     if (geoms.isNull(i)) {
       continue;
     }
     try {
-      auto polys = tf_geo_setops_detail::asPolygonList(geoms[i]);
-      out.insert(out.end(),
-                 std::make_move_iterator(polys.begin()),
-                 std::make_move_iterator(polys.end()));
+      auto members = tf_geo_setops_detail::membersOf(geoms[i]);
+      collected.pts.insert(collected.pts.end(),
+                           std::make_move_iterator(members.pts.begin()),
+                           std::make_move_iterator(members.pts.end()));
+      collected.lns.insert(collected.lns.end(),
+                           std::make_move_iterator(members.lns.begin()),
+                           std::make_move_iterator(members.lns.end()));
+      collected.pys.insert(collected.pys.end(),
+                           std::make_move_iterator(members.pys.begin()),
+                           std::make_move_iterator(members.pys.end()));
     } catch (const std::exception& e) {
       return mgr.ERROR_MESSAGE(std::string("tf_geo_collect: toCoords failed: ") +
                                e.what());
     }
   }
 
-  if (out.empty()) {
+  if (collected.size() == 0) {
     mgr.set_output_item_values_total_number(0, 0);
+    mgr.set_output_item_values_total_number(1, 0);
+    mgr.set_output_item_values_total_number(2, 0);
     mgr.set_output_row_size(1);
-    collected.setNull(0);
+    mpts_out.setNull(0);
+    mlns_out.setNull(0);
+    mpys_out.setNull(0);
     return 1;
   }
 
-  int64_t total_points = 0;
-  for (const auto& poly : out) {
-    for (const auto& ring : poly) {
-      total_points += static_cast<int64_t>(ring.size() / 2);
+  int64_t total_ln_pts = 0;
+  for (const auto& l : collected.lns) {
+    total_ln_pts += static_cast<int64_t>(l.size() / 2);
+  }
+  int64_t total_py_pts = 0;
+  for (const auto& p : collected.pys) {
+    for (const auto& r : p) {
+      total_py_pts += static_cast<int64_t>(r.size() / 2);
     }
   }
-  mgr.set_output_item_values_total_number(0, total_points);
+  mgr.set_output_item_values_total_number(0, static_cast<int64_t>(collected.pts.size()));
+  mgr.set_output_item_values_total_number(1, total_ln_pts);
+  mgr.set_output_item_values_total_number(2, total_py_pts);
   mgr.set_output_row_size(1);
-  const auto status = collected[0].fromCoords(out);
+
+  // Exactly one family can be non-empty for a single-subtype input column;
+  // the other two outputs are NULL.
+  if (!collected.pts.empty()) {
+    std::vector<double> flat;
+    flat.reserve(collected.pts.size() * 2);
+    for (const auto& p : collected.pts) {
+      flat.push_back(p.x);
+      flat.push_back(p.y);
+    }
+    const auto status = mpts_out[0].fromCoords(flat);
+    if (status != FlatBufferManager::Status::Success) {
+      return mgr.ERROR_MESSAGE("tf_geo_collect: multipoint fromCoords failed: " +
+                               ::toString(status));
+    }
+  } else {
+    mpts_out.setNull(0);
+  }
+  if (!collected.lns.empty()) {
+    const auto status = mlns_out[0].fromCoords(collected.lns);
+    if (status != FlatBufferManager::Status::Success) {
+      return mgr.ERROR_MESSAGE("tf_geo_collect: multilinestring fromCoords failed: " +
+                               ::toString(status));
+    }
+  } else {
+    mlns_out.setNull(0);
+  }
+  if (!collected.pys.empty()) {
+    const auto status = mpys_out[0].fromCoords(collected.pys);
+    if (status != FlatBufferManager::Status::Success) {
+      return mgr.ERROR_MESSAGE("tf_geo_collect: multipolygon fromCoords failed: " +
+                               ::toString(status));
+    }
+  } else {
+    mpys_out.setNull(0);
+  }
+  return 1;
+}
+
+// clang-format off
+/*
+  UDTF: tf_geo_extent__cpu_template(TableFunctionManager,
+  Cursor<Column<T> geoms>) -> Column<GeoPolygon> extent,
+  T=[GeoPoint, GeoMultiPoint, GeoLineString, GeoMultiLineString,
+     GeoPolygon, GeoMultiPolygon]
+
+  ST_Extent analogue: merges every non-null input's bbox into one aggregate
+  extent, emitted as the axis-aligned POLYGON envelope (heavydb has no BOX
+  type — the polygon is the composable shape: ST_XMin/ST_Intersects etc.
+  all work on it). All-null/empty input yields one NULL row.
+  Pure coordinate scan — no GEOS dependency.
+*/
+// clang-format on
+
+template <typename T>
+TEMPLATE_NOINLINE int32_t tf_geo_extent__cpu_template(
+    TableFunctionManager& mgr,
+    const Column<T>& geoms,
+    Column<GeoPolygon>& extent) {
+  tf_geo_setops_detail::Bounds bounds;
+  for (int64_t i = 0; i < geoms.size(); ++i) {
+    if (geoms.isNull(i)) {
+      continue;
+    }
+    try {
+      bounds.addMembers(tf_geo_setops_detail::membersOf(geoms[i]));
+    } catch (const std::exception& e) {
+      return mgr.ERROR_MESSAGE(std::string("tf_geo_extent: toCoords failed: ") +
+                               e.what());
+    }
+  }
+
+  if (bounds.empty()) {
+    mgr.set_output_item_values_total_number(0, 0);
+    mgr.set_output_row_size(1);
+    extent.setNull(0);
+    return 1;
+  }
+
+  // Closed 5-vertex ring: sw, se, ne, nw, sw.
+  std::vector<std::vector<double>> ring{
+      {bounds.xmin, bounds.ymin, bounds.xmax, bounds.ymin, bounds.xmax, bounds.ymax,
+       bounds.xmin, bounds.ymax, bounds.xmin, bounds.ymin}};
+  mgr.set_output_item_values_total_number(0, 5);
+  mgr.set_output_row_size(1);
+  const auto status = extent[0].fromCoords(ring);
   if (status != FlatBufferManager::Status::Success) {
-    return mgr.ERROR_MESSAGE("tf_geo_collect: fromCoords failed: " +
+    return mgr.ERROR_MESSAGE("tf_geo_extent: fromCoords failed: " +
                              ::toString(status));
   }
   return 1;
