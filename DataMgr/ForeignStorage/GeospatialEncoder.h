@@ -10,6 +10,7 @@
 #include "Geospatial/Types.h"
 
 #include "DataMgr/ArrayNoneEncoder.h"
+#include "DataMgr/ForeignStorage/WkbDecoder.h"
 #include "DataMgr/FixedLengthArrayNoneEncoder.h"
 #include "DataMgr/ForeignStorage/ForeignStorageException.h"
 #include "DataMgr/StringNoneEncoder.h"
@@ -197,9 +198,64 @@ class GeospatialEncoder {
       throwMalformedGeoElement(geo_column_descriptor_->columnName);
     }
 
+    finishGeoElement(import_ti.get_type());
+  }
+
+  // processWkbElement — WKB-encoded geometry (GeoParquet baseline).
+  // Same output contract as processGeoElement but decodes binary with
+  // the native single-pass decoder instead of WKT text parsing. The
+  // decoder writes heavydb's decomposed layout directly — memcpy+minmax
+  // on little-endian input rather than an OGR object roundtrip.
+  void processWkbElement(const uint8_t* data, size_t len) {
+    WkbDecodeResult decoded;
+    std::vector<double> wkb_coords;
+    std::vector<int32_t> wkb_ring_sizes;
+    std::vector<int32_t> wkb_poly_ring_counts;
+    try {
+      decodeWkb(data, len, decoded, wkb_coords, wkb_ring_sizes, wkb_poly_ring_counts);
+    } catch (const WkbError&) {
+      throwMalformedGeoElement(geo_column_descriptor_->columnName);
+    }
+
+    static const SQLTypes type_map[] = {
+        kNULLT,      // 0 — unused
+        kPOINT,      // 1
+        kLINESTRING, // 2
+        kPOLYGON,    // 3
+        kMULTIPOINT, // 4
+        kMULTILINESTRING, // 5
+        kMULTIPOLYGON,    // 6
+    };
+    const SQLTypes wkb_type = type_map[decoded.base_type];
+
+    // coords — stride-drop to XY when the blob carries Z/M ordinates.
+    // heavydb's physical coords column is XY-interleaved; vertical
+    // ordinate support would be a type-system change, not a decode one.
+    if (decoded.dims == 2) {
+      coords_parse_buffer_.insert(coords_parse_buffer_.end(),
+                                  wkb_coords.begin(), wkb_coords.end());
+    } else {
+      for (size_t k = 0; k + 1 < wkb_coords.size(); k += decoded.dims) {
+        coords_parse_buffer_.push_back(wkb_coords[k]);
+        coords_parse_buffer_.push_back(wkb_coords[k + 1]);
+      }
+    }
+
+    if (decoded.has_bounds) {
+      bounds_parse_buffer_.assign(decoded.bounds, decoded.bounds + 4);
+    }
+    ring_or_line_sizes_parse_buffer_.assign(
+        wkb_ring_sizes.begin(), wkb_ring_sizes.end());
+    poly_rings_parse_buffer_.assign(
+        wkb_poly_ring_counts.begin(), wkb_poly_ring_counts.end());
+
+    finishGeoElement(wkb_type);
+  }
+
+  void finishGeoElement(const SQLTypes import_type) {
     // validate types
 
-    if (!geo_promoted_type_match(import_ti.get_type(),
+    if (!geo_promoted_type_match(import_type,
                                  geo_column_descriptor_->columnType.get_type())) {
       throwMismatchedGeoElement(geo_column_descriptor_->columnName);
     }

@@ -12,16 +12,28 @@
 
 namespace foreign_storage {
 
+// GeoEncoding — how the parquet byte arrays carry geometry. WKT is the
+// historical heavydb assumption (text in string-ish columns); WKB is
+// the GeoParquet baseline binary encoding declared in the file's geo
+// kv-metadata, decoded natively for scan throughput.
+enum class GeoEncoding { WKT, WKB };
+
 class ParquetGeospatialEncoder : public ParquetEncoder, public GeospatialEncoder {
  public:
-  ParquetGeospatialEncoder(const bool geo_validate_geometry)
-      : ParquetEncoder(nullptr), GeospatialEncoder(geo_validate_geometry) {}
+  ParquetGeospatialEncoder(
+      const bool geo_validate_geometry,
+      const GeoEncoding geo_encoding = GeoEncoding::WKT)
+      : ParquetEncoder(nullptr)
+      , GeospatialEncoder(geo_validate_geometry)
+      , geo_encoding_(geo_encoding) {}
 
   ParquetGeospatialEncoder(std::list<Chunk_NS::Chunk>& chunks,
                            std::list<std::unique_ptr<ChunkMetadata>>& chunk_metadata,
-                           const bool geo_validate_geometry)
+                           const bool geo_validate_geometry,
+                           const GeoEncoding geo_encoding = GeoEncoding::WKT)
       : ParquetEncoder(nullptr)
-      , GeospatialEncoder(chunks, chunk_metadata, geo_validate_geometry) {}
+      , GeospatialEncoder(chunks, chunk_metadata, geo_validate_geometry)
+      , geo_encoding_(geo_encoding) {}
 
   void appendData(const int16_t* def_levels,
                   const int16_t* rep_levels,
@@ -43,10 +55,13 @@ class ParquetGeospatialEncoder : public ParquetEncoder, public GeospatialEncoder
       } else {
         CHECK(j < values_read);
         auto& byte_array = parquet_data_ptr[j++];
-        auto geo_string_view = std::string_view{
-            reinterpret_cast<const char*>(byte_array.ptr), byte_array.len};
         try {
-          processGeoElement(geo_string_view);
+          if (geo_encoding_ == GeoEncoding::WKB) {
+            processWkbElement(byte_array.ptr, byte_array.len);
+          } else {
+            processGeoElement(std::string_view{
+                reinterpret_cast<const char*>(byte_array.ptr), byte_array.len});
+          }
         } catch (const std::runtime_error& error) {
           if (is_error_tracking_enabled_) {
             invalid_indices_.insert(current_chunk_offset_ + i);
@@ -79,6 +94,9 @@ class ParquetGeospatialEncoder : public ParquetEncoder, public GeospatialEncoder
     // `is_error_tracking_enabled_` flag to handle this case
     appendData(def_levels, rep_levels, values_read, levels_read, values);
   }
+
+ protected:
+  GeoEncoding geo_encoding_ = GeoEncoding::WKT;
 };
 
 template <class T>
@@ -158,6 +176,7 @@ class ParquetLatLonGeospatialEncoder : public ParquetGeospatialEncoder {
     // `is_error_tracking_enabled_` flag to handle this case
     appendData(def_levels, rep_levels, values_read, levels_read, values);
   }
+
 };
 
 }  // namespace foreign_storage
