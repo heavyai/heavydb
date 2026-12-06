@@ -46,6 +46,7 @@ static_assert(false, "LLVM Version >= 14 is required.");
 #include <llvm/Transforms/Utils.h>
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
 #include <llvm/Transforms/Utils/Cloning.h>
+#include <unwind.h>
 
 #if LLVM_VERSION_MAJOR >= 17
 #include <llvm/TargetParser/Host.h>
@@ -415,18 +416,34 @@ std::string assemblyForCPU(ExecutionEngineWrapper& execution_engine,
   return "Assembly for the CPU:\n" + std::string(code_str.str()) + "\nEnd of assembly";
 }
 
-ExecutionEngineWrapper create_execution_engine(llvm::Module* llvm_module,
-                                               llvm::EngineBuilder& eb,
-                                               const CompilationOptions& co) {
+ExecutionEngineWrapper create_execution_engine(
+    llvm::Module* llvm_module,
+    llvm::EngineBuilder& eb,
+    const CompilationOptions& co,
+    const std::vector<std::pair<std::string, uint64_t>>& external_symbols = {}) {
   auto timer = DEBUG_TIMER(__func__);
   ExecutionEngineWrapper execution_engine(eb.create(), co);
   CHECK(execution_engine.get());
   // Force the module data layout to match the layout for the selected target
   llvm_module->setDataLayout(execution_engine->getDataLayout());
 
+  // _Unwind_Resume exists in a statically-linked binary only as a local
+  // (non-dynamic) symbol, so the JIT's dlsym-based resolver cannot find it;
+  // modules lowering an exception `resume` call it. Map it explicitly.
+  execution_engine->addGlobalMapping("_Unwind_Resume",
+                                     reinterpret_cast<uint64_t>(&_Unwind_Resume));
+  for (const auto& external : external_symbols) {
+    execution_engine->addGlobalMapping(external.first, external.second);
+  }
+
   LOG(ASM) << assemblyForCPU(execution_engine, llvm_module);
 
   execution_engine->finalizeObject();
+  // Unresolved externals only surface through getErrorMessage(); without this
+  // check the engine executes emitted code whose call sites still hold the
+  // zero placeholder.
+  CHECK(execution_engine->getErrorMessage().empty())
+      << "finalizeObject failed: " << execution_engine->getErrorMessage();
   return execution_engine;
 }
 
@@ -437,7 +454,8 @@ std::mutex CodeGenerator::initialize_cpu_backend_mutex_;
 ExecutionEngineWrapper CodeGenerator::generateNativeCPUCode(
     llvm::Function* func,
     const std::unordered_set<llvm::Function*>& live_funcs,
-    const CompilationOptions& co) {
+    const CompilationOptions& co,
+    const std::vector<std::pair<std::string, uint64_t>>& external_symbols) {
   auto timer = DEBUG_TIMER(__func__);
   llvm::Module* llvm_module = func->getParent();
   CHECK(llvm_module);
@@ -479,7 +497,7 @@ ExecutionEngineWrapper CodeGenerator::generateNativeCPUCode(
     eb.setOptLevel(llvm::CodeGenOpt::None);
   }
 
-  return create_execution_engine(llvm_module, eb, co);
+  return create_execution_engine(llvm_module, eb, co, external_symbols);
 }
 
 std::shared_ptr<CompilationContext> Executor::optimizeAndCodegenCPU(
@@ -547,19 +565,51 @@ std::shared_ptr<CompilationContext> Executor::optimizeAndCodegenCPU(
                                  cgen_state_.get(),
                                  llvm::Linker::Flags::LinkOnlyNeeded);
 
-  auto execution_engine =
-      CodeGenerator::generateNativeCPUCode(query_func, live_funcs, co);
-
+  std::vector<std::pair<std::string, uint64_t>> external_symbols;
 #ifdef ENABLE_GEOS
   if (cgen_state_->needs_geos_) {
-    // Ensure ExecutionEngine knows about the toWkb and fromWkb functions, required for
-    // run-time linking of code in GeosRuntime.cpp/bc. Only one of the functions needs
-    // to be added here in order for both of them to be found and linked. It is still
-    // unclear why those functions do not get automatically linked without this, and
-    // why that failure to link is also not reported. Also requires #include "WKB.h".
-    execution_engine->addGlobalMapping("toWkb", reinterpret_cast<uint64_t>(&toWkb));
+    // Ensure ExecutionEngine knows about every function GeosRuntime.cpp/bc calls
+    // out of the JIT module. The GEOS C-API functions and toWkb/fromWkb are plain
+    // declarations inside the bitcode, so they must resolve against the main
+    // program's symbol table; a name not found at resolve time is silently
+    // emitted as a call to address 0 (the failure is not reported), which makes
+    // relying on ambient dynamic lookup fragile. Registering them explicitly
+    // before finalizeObject makes resolution deterministic regardless of
+    // link/load order.
+    external_symbols = {
+        {"GEOS_init_r", reinterpret_cast<uint64_t>(&GEOS_init_r)},
+        {"GEOS_finish_r", reinterpret_cast<uint64_t>(&GEOS_finish_r)},
+        {"GEOSContext_setNoticeHandler_r",
+         reinterpret_cast<uint64_t>(&GEOSContext_setNoticeHandler_r)},
+        {"GEOSContext_setErrorHandler_r",
+         reinterpret_cast<uint64_t>(&GEOSContext_setErrorHandler_r)},
+        {"GEOSGeomFromWKB_buf_r",
+         reinterpret_cast<uint64_t>(&GEOSGeomFromWKB_buf_r)},
+        {"GEOSGeomToWKB_buf_r", reinterpret_cast<uint64_t>(&GEOSGeomToWKB_buf_r)},
+        {"GEOSGeom_destroy_r", reinterpret_cast<uint64_t>(&GEOSGeom_destroy_r)},
+        {"GEOSGeom_clone_r", reinterpret_cast<uint64_t>(&GEOSGeom_clone_r)},
+        {"GEOSGeomTypeId_r", reinterpret_cast<uint64_t>(&GEOSGeomTypeId_r)},
+        {"GEOSBuffer_r", reinterpret_cast<uint64_t>(&GEOSBuffer_r)},
+#if (GEOS_VERSION_MAJOR > 3) || (GEOS_VERSION_MAJOR == 3 && GEOS_VERSION_MINOR >= 11)
+        {"GEOSConcaveHull_r", reinterpret_cast<uint64_t>(&GEOSConcaveHull_r)},
+#endif
+        {"GEOSConvexHull_r", reinterpret_cast<uint64_t>(&GEOSConvexHull_r)},
+        {"GEOSDifference_r", reinterpret_cast<uint64_t>(&GEOSDifference_r)},
+        {"GEOSIntersection_r",
+         reinterpret_cast<uint64_t>(&GEOSIntersection_r)},
+        {"GEOSUnion_r", reinterpret_cast<uint64_t>(&GEOSUnion_r)},
+        {"GEOSEquals_r", reinterpret_cast<uint64_t>(&GEOSEquals_r)},
+        {"GEOSEqualsExact_r", reinterpret_cast<uint64_t>(&GEOSEqualsExact_r)},
+        {"GEOSisEmpty_r", reinterpret_cast<uint64_t>(&GEOSisEmpty_r)},
+        {"GEOSisValid_r", reinterpret_cast<uint64_t>(&GEOSisValid_r)},
+        {"toWkb", reinterpret_cast<uint64_t>(&toWkb)},
+        {"fromWkb", reinterpret_cast<uint64_t>(&fromWkb)},
+    };
   }
 #endif
+
+  auto execution_engine =
+      CodeGenerator::generateNativeCPUCode(query_func, live_funcs, co, external_symbols);
 
   auto cpu_compilation_context =
       std::make_shared<CpuCompilationContext>(std::move(execution_engine));
