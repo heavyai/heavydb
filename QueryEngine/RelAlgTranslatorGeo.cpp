@@ -1164,9 +1164,13 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateUnaryGeoFunction(
                               " expects a POLYGON or MULTIPOLYGON");
     }
     CHECK_EQ(geoargs.size(), size_t(1));
-    arg_ti = rex_function->getType();  // TODO: remove
+    // Operand-derived nullability: computed geo (constructors, transforms)
+    // can carry NULL since the Phase 3.2 null-propagation ruling, and
+    // Calcite's inferred return type treats those operands as NOT NULL.
+    auto expr_ti = rex_function->getType();
+    expr_ti.set_notnull(arg_ti.get_notnull());
     return makeExpr<Analyzer::GeoOperator>(
-        rex_function->getType(),
+        expr_ti,
         rex_function->getName(),
         std::vector<std::shared_ptr<Analyzer::Expr>>{geoargs.front()});
   } else if (rex_function->getName() == "ST_NumGeometries"sv) {
@@ -1181,9 +1185,10 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateUnaryGeoFunction(
       throw QueryNotSupported(rex_function->getName() + " expects a geo parameter");
     }
     CHECK_EQ(geoargs.size(), size_t(1));
-    arg_ti = rex_function->getType();  // TODO: remove
+    auto expr_ti = rex_function->getType();
+    expr_ti.set_notnull(arg_ti.get_notnull());
     return makeExpr<Analyzer::GeoOperator>(
-        rex_function->getType(),
+        expr_ti,
         rex_function->getName(),
         std::vector<std::shared_ptr<Analyzer::Expr>>{geoargs.front()});
   } else if (rex_function->getName() == "ST_NPoints"sv) {
@@ -1223,8 +1228,11 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateUnaryGeoFunction(
       throw QueryNotSupported(rex_function->getName() +
                               " expects a POLYGON or MULTIPOLYGON");
     }
+    // Operand-derived nullability (see ST_NRings above).
+    auto expr_ti = rex_function->getType();
+    expr_ti.set_notnull(arg_ti.get_notnull());
     return makeExpr<Analyzer::GeoOperator>(
-        rex_function->getType(),
+        expr_ti,
         rex_function->getName(),
         std::vector<std::shared_ptr<Analyzer::Expr>>{geoargs.front()},
         legacy_transform_srid > 0 ? std::make_optional<int>(legacy_transform_srid)
@@ -1266,13 +1274,9 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateUnaryGeoFunction(
       throw QueryNotSupported(rex_function->getName() + " expects a POINT");
     }
     auto function_ti = rex_function->getType();
-    if (std::dynamic_pointer_cast<Analyzer::GeoOperator>(new_geoargs.front())) {
-      function_ti.set_notnull(false);
-    }
-    if (std::dynamic_pointer_cast<Analyzer::GeoConstant>(new_geoargs.front())) {
-      // TODO(adb): fixup null handling
-      function_ti.set_notnull(true);
-    }
+    // Operand-derived nullability: GeoOperator/GeoBinOper/GeoUOper operands
+    // may carry NULL (Phase 3.2); GeoConstant operands report notnull here.
+    function_ti.set_notnull(arg_expr_ti.get_notnull());
     return makeExpr<Analyzer::GeoOperator>(
         function_ti,
         rex_function->getName(),
