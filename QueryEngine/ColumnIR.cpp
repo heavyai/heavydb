@@ -129,7 +129,8 @@ std::vector<llvm::Value*> CodeGenerator::codegenColVar(const Analyzer::ColumnVar
         CHECK(!cd0->isVirtualCol);
         const auto col0_var =
             makeExpr<Analyzer::ColumnVar>(col0_ti, temp_column_key, rte_idx);
-        if (plan_state_->isColumnToFetch(temp_column_key)) {
+        if (plan_state_->isColumnToFetch(temp_column_key) ||
+            plan_state_->isColumnToFetch(column_key)) {
           // sync the fetch status for all physical columns
           fetch_physical_columns = true;
         }
