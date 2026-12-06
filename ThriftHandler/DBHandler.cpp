@@ -166,11 +166,6 @@ struct ForceDisconnect : public std::runtime_error {
 
 }  // namespace
 
-#ifdef ENABLE_GEOS
-// from Geospatial/GeosValidation.cpp
-extern std::unique_ptr<std::string> g_libgeos_so_filename;
-#endif
-
 DBHandler::DBHandler(const std::string& base_data_path,
                      const bool allow_multifrag,
                      const bool jit_debug,
@@ -616,8 +611,9 @@ void DBHandler::initialize(const bool is_new_db) {
 
 #ifdef ENABLE_GEOS
   if (!libgeos_so_filename_.empty()) {
-    g_libgeos_so_filename.reset(new std::string(libgeos_so_filename_));
-    LOG(INFO) << "Overriding default geos library with '" + *g_libgeos_so_filename + "'";
+    LOG(WARNING) << "--libgeos-so-filename is deprecated and ignored: GEOS is "
+                    "linked into the server binary (libgeos_c was set to '"
+                 << libgeos_so_filename_ << "').";
   }
 #endif
 }

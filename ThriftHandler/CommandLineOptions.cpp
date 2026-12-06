@@ -1352,8 +1352,9 @@ void CommandLineOptions::fillDeveloperOptions() {
 #ifdef ENABLE_GEOS
   desc.add_options()("libgeos-so-filename",
                      po::value<std::string>(&libgeos_so_filename),
-                     "Specify libgeos shared object filename to be used for "
-                     "libgeos-backed geo operations.");
+                     "DEPRECATED: ignored. GEOS is linked into the server "
+                     "binary; this option is accepted for backward "
+                     "compatibility only.");
 #endif
   desc.add_options()("enable-gpu-dynamic-smem",
                      po::value<bool>(&g_enable_gpu_dynamic_smem)

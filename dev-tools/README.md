@@ -62,12 +62,11 @@ dev-tools/dev.sh build [target] [options]
 
 | Target | What it does |
 |---|---|
-| *(none)* | Build immerse + webserver + geos-dsos + heavydb + docs (common dev case) |
+| *(none)* | Build immerse + webserver + heavydb + docs (common dev case) |
 | `all` | Build ALL components (including HeavyIQ) + heavydb + docs |
 | `immerse` | Build just the Immerse frontend artifact |
 | `webserver` | Build just the web server artifact |
 | `heavyiq` | Build just the HeavyIQ artifact |
-| `geos-dsos` | Build just the GEOS DSO artifact |
 | `docs` | Build Sphinx developer docs into `build/docs/html/` |
 | `heavydb` | Build heavydb only (using existing component artifacts) |
 | `image` | Build a product Docker image from a pre-existing tarball (no recompile) |
@@ -138,14 +137,6 @@ When the product starts HeavyIQ, `scripts/start_heavyiq.sh` creates a virtual
 environment, installs the optional pyheavydb wheel with `--no-deps`, then
 installs `requirements.txt`. The deployment environment supplies package-index
 access and pip configuration. Air-gapped HeavyIQ installation is not supported.
-
-**GEOS DSOs** — the artifact contains flat `libgeos*` shared objects for
-`--libgeos-path /var/lib/heavyai/libgeos`. Install manually:
-
-```bash
-mkdir -p /var/lib/heavyai/libgeos
-tar xJf heavydb-libgeos-<os>-<arch>.tar.xz -C /var/lib/heavyai/libgeos
-```
 
 **Docs** — Sphinx HTML is written to `build/docs/html/`. Docs build
 outside the heavydb deps container (Sphinx runs in the dedicated docs Docker
@@ -244,7 +235,6 @@ One log file per step:
 | WebServer | `webserver.log` |
 | HeavyIQ | `heavyiq.log` |
 | pyheavydb artifact | `pyheavydb.log` or `pyheavydb-<source>.log` |
-| GEOS DSOs | `geos-dsos.log` |
 | heavydb cmake+make | `heavydb.log` |
 | Docs (Doxygen, optional) | `docs-doxygen.log` |
 | Docs (Sphinx) | `docs.log` |
