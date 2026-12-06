@@ -28,6 +28,8 @@
 
 constexpr int32_t bin_min_sentinel{std::numeric_limits<int32_t>::lowest()};
 constexpr double ray_step_epsilon{0.00001};
+// Default cap on additional loss (dB) applied by single knife-edge diffraction
+// for terrain-shadowed receivers. 0 disables diffraction (legacy hard shadow).
 
 template <typename T>
 inline double convert_power_watts_to_dbm(const T power_watts) {
@@ -395,6 +397,170 @@ void write_local_signal_dbm_output(Column<T>& out_max_signal_strength_dbm,
   }
 }
 
+// Insert `signal`/`source_id` into a per-bin descending-sorted top-K
+// list at dbms[local_bin_idx * top_k .. +top_k). With top_k == 1 this
+// degenerates to the plain max-write used by the historical path.
+template <typename S, typename T, typename U>
+inline void record_topk_signal(T* dbms,
+                               S* ids,
+                               const int64_t top_k,
+                               const U signal,
+                               const S source_id) {
+  // One slot per source: if already listed, keep the stronger ray and
+  // re-bubble it up; else sorted-insert (evicting the tail).
+  for (int64_t rank = 0; rank < top_k; ++rank) {
+    if (ids[rank] == source_id) {
+      if (signal <= dbms[rank]) {
+        return;
+      }
+      while (rank > 0 && dbms[rank - 1] < signal) {
+        dbms[rank] = dbms[rank - 1];
+        ids[rank] = ids[rank - 1];
+        --rank;
+      }
+      dbms[rank] = signal;
+      ids[rank] = source_id;
+      return;
+    }
+  }
+  if (signal <= dbms[top_k - 1]) {
+    return;
+  }
+  int64_t rank = top_k - 1;
+  while (rank > 0 && dbms[rank - 1] < signal) {
+    dbms[rank] = dbms[rank - 1];
+    ids[rank] = ids[rank - 1];
+    --rank;
+  }
+  dbms[rank] = signal;
+  ids[rank] = source_id;
+}
+
+// Merge a per-partition local top-K list into the global top-K list
+// (both descending-sorted, top_k <= 64). Caller holds the partition
+// mutex.
+template <typename S, typename T>
+inline void merge_topk_lists(T* g_dbms,
+                             S* g_ids,
+                             const T* l_dbms,
+                             const S* l_ids,
+                             const int64_t top_k,
+                             const T sentinel) {
+  T tmp_dbm[64];
+  S tmp_id[64];
+  int64_t gi = 0, li = 0, o = 0;
+  while (o < top_k && (gi < top_k || li < top_k)) {
+    // pick the stronger remaining entry; a source already merged is
+    // skipped (one slot per source across partition-local lists)
+    bool take_global;
+    if (gi >= top_k) {
+      take_global = false;
+    } else if (li >= top_k) {
+      take_global = true;
+    } else {
+      take_global = g_dbms[gi] >= l_dbms[li];
+    }
+    const T cand_dbm = take_global ? g_dbms[gi] : l_dbms[li];
+    const S cand_id = take_global ? g_ids[gi] : l_ids[li];
+    if (take_global) {
+      ++gi;
+    } else {
+      ++li;
+    }
+    bool dup = false;
+    for (int64_t j = 0; j < o; ++j) {
+      if (tmp_id[j] == cand_id) {
+        dup = true;
+        break;
+      }
+    }
+    if (dup) {
+      continue;
+    }
+    tmp_dbm[o] = cand_dbm;
+    tmp_id[o] = cand_id;
+    ++o;
+  }
+  for (; o < top_k; ++o) {
+    tmp_dbm[o] = sentinel;
+    tmp_id[o] = S{};
+  }
+  std::copy(tmp_dbm, tmp_dbm + top_k, g_dbms);
+  std::copy(tmp_id, tmp_id + top_k, g_ids);
+}
+
+// top_k variant of write_local_signal_dbm_output: merges each bin's
+// local top-K list into a global per-bin top-K vector pair instead of
+// a scalar max into the output columns.
+template <typename S, typename T>
+void write_local_topk_output(std::vector<T>& global_topk_dbms,
+                             std::vector<S>& global_topk_ids,
+                             const std::vector<T>& local_max_signal_dbms,
+                             const std::vector<S>& local_max_signal_dbms_source_ids,
+                             const std::pair<int64_t, int64_t>& centroid_partition,
+                             const int64_t partition_size,
+                             const int64_t num_x_partitions,
+                             const int64_t num_y_partitions,
+                             const int64_t num_global_x_bins,
+                             const int64_t num_global_y_bins,
+                             const int64_t top_k,
+                             const T numeric_null_sentinel,
+                             std::vector<std::mutex>& spatial_output_mutexes) {
+  const int64_t num_local_x_bins{partition_size * 3};
+  const int64_t global_x_bin_offset = (centroid_partition.first - 1) * partition_size;
+  const int64_t global_y_bin_offset = (centroid_partition.second - 1) * partition_size;
+  for (int64_t x_partition_idx = centroid_partition.first - 1;
+       x_partition_idx <= centroid_partition.first + 1;
+       ++x_partition_idx) {
+    for (int64_t y_partition_idx = centroid_partition.second - 1;
+         y_partition_idx <= centroid_partition.second + 1;
+         ++y_partition_idx) {
+      if (x_partition_idx < 0 || x_partition_idx >= num_x_partitions ||
+          y_partition_idx < 0 || y_partition_idx >= num_y_partitions) {
+        continue;
+      }
+      const int64_t partition_idx =
+          x_y_bin_to_bin_index(x_partition_idx, y_partition_idx, num_x_partitions);
+      const int64_t start_x_bin_idx =
+          (x_partition_idx - centroid_partition.first + 1) * partition_size;
+      const int64_t start_y_bin_idx =
+          (y_partition_idx - centroid_partition.second + 1) * partition_size;
+      const std::lock_guard<std::mutex> partition_write_lock(
+          spatial_output_mutexes[partition_idx]);
+      for (int64_t y_bin_idx = start_y_bin_idx;
+           y_bin_idx < start_y_bin_idx + partition_size;
+           ++y_bin_idx) {
+        const int64_t global_y_bin_idx = y_bin_idx + global_y_bin_offset;
+        if (global_y_bin_idx >= num_global_y_bins) {
+          continue;
+        }
+        for (int64_t x_bin_idx = start_x_bin_idx;
+             x_bin_idx < start_x_bin_idx + partition_size;
+             ++x_bin_idx) {
+          const int64_t global_x_bin_idx = x_bin_idx + global_x_bin_offset;
+          if (global_x_bin_idx >= num_global_x_bins) {
+            continue;
+          }
+          const int64_t global_bin_idx =
+              x_y_bin_to_bin_index(global_x_bin_idx, global_y_bin_idx, num_global_x_bins);
+          const int64_t local_bin_idx =
+              x_y_bin_to_bin_index(x_bin_idx, y_bin_idx, num_local_x_bins);
+          const T* local_dbms = &local_max_signal_dbms[local_bin_idx * top_k];
+          if (local_dbms[0] == numeric_null_sentinel) {
+            continue;
+          }
+          merge_topk_lists(&global_topk_dbms[global_bin_idx * top_k],
+                           &global_topk_ids[global_bin_idx * top_k],
+                           local_dbms,
+                           &local_max_signal_dbms_source_ids[local_bin_idx * top_k],
+                           top_k,
+                           numeric_null_sentinel);
+        }
+      }
+    }
+  }
+}
+
 template <typename T1>
 T1 get_max_ray_step(const int32_t num_ray_steps,
                     const T1 angle_radians_step,
@@ -435,6 +601,52 @@ T get_horizontal_tx_power_component(const AntennaPattern& antenna_pattern,
       source_antenna_azimuth_degrees, bearing_angle_degrees, AntennaAxis::HORIZONTAL);
 }
 
+// Single knife-edge diffraction loss per ITU-R P.526, applied when a receiver
+// is shadowed by terrain (ray_step_receiver_z_slope < max_obscured_z_slope).
+// The ray step that last raised max_obscured_z_slope is modeled as a knife
+// edge at distance d1 = obstruction_xy_meters from the source, with
+// d2 = receiver_xy_meters - d1 the remaining distance to the receiver. With
+// h_eff the obstruction height above the tx-rx line-of-sight measured at
+// the obstruction (slope deficit times d1) and wavelength
+// lambda, the Fresnel diffraction parameter is
+//   nu = h_eff * sqrt(2 / lambda * (1 / d1 + 1 / d2))
+// and the additional diffraction loss (dB) is
+//   J(nu) = 6.9 + 20 * log10(sqrt((nu - 0.1)^2 + 1) + nu - 0.1)  for nu > -0.78
+//   J(nu) = 0                                                  otherwise.
+// The result is clamped to [0, diffraction_max_loss_db]. Degenerate geometry
+// (untracked or non-forward obstruction distance) conservatively returns the
+// full diffraction_max_loss_db.
+template <typename T1>
+T1 knife_edge_diffraction_loss_db(const T1 max_obscured_z_slope,
+                                  const T1 obstruction_xy_meters,
+                                  const T1 ray_step_receiver_z_slope,
+                                  const T1 receiver_xy_meters,
+                                  const T1 source_freq_mhz,
+                                  const T1 diffraction_max_loss_db) {
+  const T1 remaining_xy_meters = receiver_xy_meters - obstruction_xy_meters;
+  if (obstruction_xy_meters <= 0.0 || remaining_xy_meters <= 0.0) {
+    // Obstruction distance untracked -- assume the worst allowed loss rather
+    // than zero loss
+    return std::max(diffraction_max_loss_db, static_cast<T1>(0.0));
+  }
+  const T1 h_eff =
+      (max_obscured_z_slope - ray_step_receiver_z_slope) * obstruction_xy_meters;
+  if (h_eff <= 0.0) {
+    return 0.0;
+  }
+  const T1 wavelength_meters = 299.792458 / source_freq_mhz;  // c / f, f in MHz
+  const T1 nu = h_eff * sqrt(2.0 / wavelength_meters *
+                             (1.0 / obstruction_xy_meters +
+                              1.0 / remaining_xy_meters));
+  if (nu <= -0.78) {
+    return 0.0;
+  }
+  const T1 nu_shifted = nu - 0.1;
+  const T1 loss_db =
+      6.9 + 20.0 * log10(sqrt(nu_shifted * nu_shifted + 1.0) + nu_shifted);
+  return std::min(std::max(loss_db, static_cast<T1>(0.0)), diffraction_max_loss_db);
+}
+
 template <typename S, typename T1, typename Z1>
 void propagate_ray(const S source_id,
                    const T1 start_x_bin,
@@ -455,13 +667,21 @@ void propagate_ray(const S source_id,
                    const int32_t start_ray_step,
                    const int32_t num_ray_steps,
                    const T1 starting_max_obscured_z_slope,
+                   const T1 starting_max_obscured_slope_xy_meters,
                    const T1 ray_step_in_bins,
                    const int32_t num_local_bins_per_dim,
                    const T1 min_receiver_signal_strength_dbm,
+                   const T1 diffraction_max_loss_db,
+    const T1 attenuation_freq_ref_mhz,
+    const T1 attenuation_freq_exponent,
+    const T1 wall_through_loss_db,
+    const T1 wall_interior_rate_dbm,
+    const T1 wall_rate_threshold_dbm,
                    const Column<Z1>& out_max_z,
                    const GeoRaster<T1, Z1>& geo_raster,
                    std::vector<T1>& local_max_signal_dbms,
-                   std::vector<S>& local_max_signal_dbms_source_ids) {
+                   std::vector<S>& local_max_signal_dbms_source_ids,
+                   const int64_t top_k = 1) {
   const auto horizontal_direction_tx_power_component = get_horizontal_tx_power_component(
       antenna_pattern, source_antenna_azimuth_degrees, angle_radians);
 
@@ -476,6 +696,9 @@ void propagate_ray(const S source_id,
   const T1 ray_y_step = sin(angle_radians) * ray_step_in_bins;
   T1 ray_step_z = assumed_ground_z;
   T1 max_obscured_z_slope = starting_max_obscured_z_slope;
+  // Source-relative distance where max_obscured_z_slope was last raised --
+  // the knife-edge obstruction distance (d1) for diffraction
+  T1 max_obscured_slope_xy_meters = starting_max_obscured_slope_xy_meters;
   for (int32_t s = start_ray_step; s < max_ray_step; ++s) {
     const T1 ray_step_with_epsilon = s + ray_step_epsilon;
     const int32_t ray_step_x_bin =
@@ -499,14 +722,28 @@ void propagate_ray(const S source_id,
         ray_step_z + assumed_receiver_height_agl - source_z;
     const T1 ray_step_receiver_z_slope =
         receiver_z_meters_from_source / xy_meters_from_source;
+    T1 diffraction_loss_db{0.0};
     if (ray_step_receiver_z_slope < max_obscured_z_slope) {
-      continue;
+      if (diffraction_max_loss_db <= 0.0) {
+        // Diffraction disabled -- receiver is in a hard shadow
+        continue;
+      }
+      // Shadowed receiver: single knife-edge diffraction loss instead of zero
+      // contribution
+      diffraction_loss_db =
+          knife_edge_diffraction_loss_db(max_obscured_z_slope,
+                                         max_obscured_slope_xy_meters,
+                                         ray_step_receiver_z_slope,
+                                         xy_meters_from_source,
+                                         source_freq_mhz,
+                                         diffraction_max_loss_db);
     }
     const T1 terrain_z_meters_from_source = ray_step_z - source_z;
     const T1 ray_step_terrain_z_slope =
         terrain_z_meters_from_source / xy_meters_from_source;
     if (ray_step_terrain_z_slope > max_obscured_z_slope) {
       max_obscured_z_slope = ray_step_terrain_z_slope;
+      max_obscured_slope_xy_meters = xy_meters_from_source;
     }
 
     const auto vertical_direction_tx_power_component =
@@ -526,14 +763,16 @@ void propagate_ray(const S source_id,
     const auto local_rf_signal_dbm =
         source_power_dbm + antenna_pattern.gain +
         horizontal_direction_tx_power_component + vertical_direction_tx_power_component -
-        (20.0 * log10(sqrt(ray_step_distance_squared)) + 20.0 * log_10_freq - 27.55);
+        (20.0 * log10(sqrt(ray_step_distance_squared)) + 20.0 * log_10_freq - 27.55) -
+        diffraction_loss_db;
     if (local_rf_signal_dbm < min_receiver_signal_strength_dbm) {
       return;
     }
-    if (local_rf_signal_dbm > local_max_signal_dbms[local_bin_idx]) {
-      local_max_signal_dbms[local_bin_idx] = local_rf_signal_dbm;
-      local_max_signal_dbms_source_ids[local_bin_idx] = source_id;
-    }
+    record_topk_signal(&local_max_signal_dbms[local_bin_idx * top_k],
+                       &local_max_signal_dbms_source_ids[local_bin_idx * top_k],
+                       top_k,
+                       local_rf_signal_dbm,
+                       source_id);
   }
   if (max_ray_step < num_ray_steps) {
     const T1 new_angle_step = angle_radians_step * 0.5;
@@ -556,13 +795,21 @@ void propagate_ray(const S source_id,
                   max_ray_step,
                   num_ray_steps,
                   max_obscured_z_slope,
+                  max_obscured_slope_xy_meters,
                   ray_step_in_bins,
                   num_local_bins_per_dim,
                   min_receiver_signal_strength_dbm,
+                  diffraction_max_loss_db,
+                  attenuation_freq_ref_mhz,
+                  attenuation_freq_exponent,
+                  wall_through_loss_db,
+                  wall_interior_rate_dbm,
+                  wall_rate_threshold_dbm,
                   out_max_z,
                   geo_raster,
                   local_max_signal_dbms,
-                  local_max_signal_dbms_source_ids);
+                  local_max_signal_dbms_source_ids,
+                  top_k);
     propagate_ray(source_id,
                   start_x_bin,
                   start_y_bin,
@@ -582,13 +829,21 @@ void propagate_ray(const S source_id,
                   max_ray_step,
                   num_ray_steps,
                   max_obscured_z_slope,
+                  max_obscured_slope_xy_meters,
                   ray_step_in_bins,
                   num_local_bins_per_dim,
                   min_receiver_signal_strength_dbm,
+                  diffraction_max_loss_db,
+                  attenuation_freq_ref_mhz,
+                  attenuation_freq_exponent,
+                  wall_through_loss_db,
+                  wall_interior_rate_dbm,
+                  wall_rate_threshold_dbm,
                   out_max_z,
                   geo_raster,
                   local_max_signal_dbms,
-                  local_max_signal_dbms_source_ids);
+                  local_max_signal_dbms_source_ids,
+                  top_k);
   }
 }
 
@@ -614,16 +869,24 @@ void propagate_ray_with_attenuation(
     const int32_t start_ray_step,
     const int32_t num_ray_steps,
     const T1 starting_max_obscured_z_slope,
+    const T1 starting_max_obscured_slope_xy_meters,
     const T1 ray_step_in_bins,
     const int32_t num_local_bins_per_dim,
     const T1 min_receiver_signal_strength_dbm,
+    const T1 diffraction_max_loss_db,
+    const T1 attenuation_freq_ref_mhz,
+    const T1 attenuation_freq_exponent,
+    const T1 wall_through_loss_db,
+    const T1 wall_interior_rate_dbm,
+    const T1 wall_rate_threshold_dbm,
     const Column<Z1>& ground_z,
     const Column<Z1>& terrain_z,
     const Column<Z1>& terrain_attenuation_dbm_per_meter,
     const GeoRaster<T1, Z1>& geo_raster,
     AngleAttenuationsFlatMap<T1> vertical_angle_attenuations_dbm,
     std::vector<T1>& local_max_signal_dbms,
-    std::vector<S>& local_max_signal_dbms_source_ids) {
+    std::vector<S>& local_max_signal_dbms_source_ids,
+    const int64_t top_k = 1) {
   const auto horizontal_direction_tx_power_component = get_horizontal_tx_power_component(
       antenna_pattern, source_antenna_azimuth_degrees, angle_radians);
 
@@ -638,8 +901,26 @@ void propagate_ray_with_attenuation(
   const T1 ray_y_step = sin(angle_radians) * ray_step_in_bins;
   T1 ray_step_terrain_z = assumed_terrain_z;
   T1 ray_step_ground_z = assumed_ground_z;
+  // Frequency-scaled clutter/building attenuation: real penetration
+  // and shadow losses grow roughly ~f^0.5; ref<=0 keeps the flat rate.
+  const T1 attenuation_freq_scale =
+      (attenuation_freq_ref_mhz > 0.0)
+          ? static_cast<T1>(pow(source_freq_mhz /
+                                    static_cast<T1>(attenuation_freq_ref_mhz),
+                                static_cast<T1>(attenuation_freq_exponent)))
+          : static_cast<T1>(1.0);
   T1 ray_step_attenuation_dbm_per_meter = 0.0;
+  // Per-wall-loss model (Sionna-style material interaction): buildings
+  // attenuate at their facades, not per-meter of interior depth. When
+  // wall_through_loss_db > 0, a ray crossing INTO a building (rate rises
+  // past wall_rate_threshold_dbm) is charged the fixed through-building
+  // price once; new occluding edges deeper inside the run are charged
+  // only wall_interior_rate_dbm * bin_dim. <=0 disables (per-meter).
+  T1 prev_step_attenuation_dbm_per_meter = 0.0;
   T1 max_obscured_z_slope = starting_max_obscured_z_slope;
+  // Source-relative distance where max_obscured_z_slope was last raised --
+  // the knife-edge obstruction distance (d1) for diffraction
+  T1 max_obscured_slope_xy_meters = starting_max_obscured_slope_xy_meters;
   for (int32_t s = start_ray_step; s < max_ray_step; ++s) {
     const T1 ray_step_with_epsilon = s + ray_step_epsilon;
     const int32_t ray_step_x_bin =
@@ -660,6 +941,8 @@ void propagate_ray_with_attenuation(
       ray_step_terrain_z = terrain_z[ray_step_raster_idx];
     }
     if (!terrain_attenuation_dbm_per_meter.isNull(ray_step_raster_idx)) {
+      prev_step_attenuation_dbm_per_meter =
+          ray_step_attenuation_dbm_per_meter;
       ray_step_attenuation_dbm_per_meter =
           terrain_attenuation_dbm_per_meter[ray_step_raster_idx];
     }
@@ -683,17 +966,40 @@ void propagate_ray_with_attenuation(
     if (ray_step_terrain_z_slope > new_max_obscured_slope) {
       const T1 obscured_theta = atan(new_max_obscured_slope);
       const T1 terrain_theta = atan(ray_step_terrain_z_slope);
-      const T1 attenuation_dbm =
-          ray_step_attenuation_dbm_per_meter * geo_raster.bin_dim_meters_;
+      T1 attenuation_dbm =
+          ray_step_attenuation_dbm_per_meter * geo_raster.bin_dim_meters_ *
+          attenuation_freq_scale;
+      if (wall_through_loss_db > 0.0 &&
+          ray_step_attenuation_dbm_per_meter > wall_rate_threshold_dbm) {
+        attenuation_dbm =
+            (prev_step_attenuation_dbm_per_meter <= wall_rate_threshold_dbm)
+                ? wall_through_loss_db * attenuation_freq_scale
+                : wall_interior_rate_dbm * geo_raster.bin_dim_meters_ *
+                      attenuation_freq_scale;
+      }
       vertical_angle_attenuations_dbm.add_attenuations(
           obscured_theta, terrain_theta, attenuation_dbm);
     }
 
+    T1 diffraction_loss_db{0.0};
     if (ray_step_receiver_z_slope < max_obscured_z_slope) {
-      continue;
+      if (diffraction_max_loss_db <= 0.0) {
+        // Diffraction disabled -- receiver is in a hard shadow
+        continue;
+      }
+      // Shadowed receiver: single knife-edge diffraction loss instead of zero
+      // contribution
+      diffraction_loss_db =
+          knife_edge_diffraction_loss_db(max_obscured_z_slope,
+                                         max_obscured_slope_xy_meters,
+                                         ray_step_receiver_z_slope,
+                                         xy_meters_from_source,
+                                         source_freq_mhz,
+                                         diffraction_max_loss_db);
     }
     if (ray_step_ground_z_slope > max_obscured_z_slope) {
       max_obscured_z_slope = ray_step_ground_z_slope;
+      max_obscured_slope_xy_meters = xy_meters_from_source;
     }
 
     const auto vertical_direction_tx_power_component =
@@ -722,13 +1028,15 @@ void propagate_ray_with_attenuation(
     const T1 receiver_attenuation_dbm =
         vertical_angle_attenuations_dbm.get_angle_attenuation(receiver_theta) *
         (ray_step_distance / xy_meters_from_source);
-    const auto local_rf_signal_dbm =
-        local_rf_signal_dbm_without_attenuation - receiver_attenuation_dbm;
+    const auto local_rf_signal_dbm = local_rf_signal_dbm_without_attenuation -
+                                     receiver_attenuation_dbm - diffraction_loss_db;
 
-    if (local_rf_signal_dbm >= min_receiver_signal_strength_dbm &&
-        local_rf_signal_dbm > local_max_signal_dbms[local_bin_idx]) {
-      local_max_signal_dbms[local_bin_idx] = local_rf_signal_dbm;
-      local_max_signal_dbms_source_ids[local_bin_idx] = source_id;
+    if (local_rf_signal_dbm >= min_receiver_signal_strength_dbm) {
+      record_topk_signal(&local_max_signal_dbms[local_bin_idx * top_k],
+                         &local_max_signal_dbms_source_ids[local_bin_idx * top_k],
+                         top_k,
+                         local_rf_signal_dbm,
+                         source_id);
     }
   }
   if (max_ray_step < num_ray_steps) {
@@ -753,16 +1061,24 @@ void propagate_ray_with_attenuation(
                                    max_ray_step,
                                    num_ray_steps,
                                    max_obscured_z_slope,
+                                   max_obscured_slope_xy_meters,
                                    ray_step_in_bins,
                                    num_local_bins_per_dim,
                                    min_receiver_signal_strength_dbm,
+                                   diffraction_max_loss_db,
+                                   attenuation_freq_ref_mhz,
+                                   attenuation_freq_exponent,
+                                   wall_through_loss_db,
+                                   wall_interior_rate_dbm,
+                                   wall_rate_threshold_dbm,
                                    ground_z,
                                    terrain_z,
                                    terrain_attenuation_dbm_per_meter,
                                    geo_raster,
                                    vertical_angle_attenuations_dbm,
                                    local_max_signal_dbms,
-                                   local_max_signal_dbms_source_ids);
+                                   local_max_signal_dbms_source_ids,
+                                   top_k);
     propagate_ray_with_attenuation(source_id,
                                    start_x_bin,
                                    start_y_bin,
@@ -783,16 +1099,24 @@ void propagate_ray_with_attenuation(
                                    max_ray_step,
                                    num_ray_steps,
                                    max_obscured_z_slope,
+                                   max_obscured_slope_xy_meters,
                                    ray_step_in_bins,
                                    num_local_bins_per_dim,
                                    min_receiver_signal_strength_dbm,
+                                   diffraction_max_loss_db,
+                                   attenuation_freq_ref_mhz,
+                                   attenuation_freq_exponent,
+                                   wall_through_loss_db,
+                                   wall_interior_rate_dbm,
+                                   wall_rate_threshold_dbm,
                                    ground_z,
                                    terrain_z,
                                    terrain_attenuation_dbm_per_meter,
                                    geo_raster,
                                    vertical_angle_attenuations_dbm,
                                    local_max_signal_dbms,
-                                   local_max_signal_dbms_source_ids);
+                                   local_max_signal_dbms_source_ids,
+                                   top_k);
   }
 }
 
@@ -970,7 +1294,14 @@ class AntennaArrayFlattener {
    double min_receiver_signal_strength_dbm | default=-120.0,
    double default_source_height_agl_meters | default=20.0, 
    double ray_step_bin_multiple | default=1.0,
-   int64_t loop_grain_size | default=4) | filter_table_function_transpose=on -> 
+   int64_t loop_grain_size | default=4,
+   double diffraction_max_loss_db | default=0.0,
+   double attenuation_freq_ref_mhz | default=0.0,
+   double attenuation_freq_exponent | default=0.5,
+   double wall_through_loss_db | default=0.0,
+   double wall_interior_rate_dbm | default=0.1,
+   double wall_rate_threshold_dbm | default=0.3,
+   int64_t top_k_per_bin | default=0) | filter_table_function_transpose=on -> 
    Column<T1> x, Column<T1> y, Column<Z1> elevation_amsl_meters, 
    Column <S> rf_source_id | input_id=args<0>, Column<T1> max_rf_signal_strength_dbm, 
    S=[int64_t, TextEncodingDict], T1=[double], Z1=[double], T2=[double], Z2=[double], T3=[float, double]
@@ -1011,6 +1342,13 @@ TEMPLATE_NOINLINE int32_t tf_rf_prop_max_signal__cpu_template(
     const double assumed_source_height_above_ground,
     const double ray_step_bin_multiple,
     const int64_t loop_grain_size,
+    const double diffraction_max_loss_db,
+    const double attenuation_freq_ref_mhz,
+    const double attenuation_freq_exponent,
+    const double wall_through_loss_db,
+    const double wall_interior_rate_dbm,
+    const double wall_rate_threshold_dbm,
+    const int64_t top_k_per_bin,
     Column<T1>& out_x,
     Column<T1>& out_y,
     Column<Z1>& out_max_z,
@@ -1020,6 +1358,39 @@ TEMPLATE_NOINLINE int32_t tf_rf_prop_max_signal__cpu_template(
 
   if (!is_valid_tf_input(bin_dim_meters, 0.0, BoundsType::Min, IntervalType::Exclusive)) {
     return mgr.ERROR_MESSAGE("bin_dim_meters must be > 0");
+  }
+  if (!is_valid_tf_input(
+          diffraction_max_loss_db, 0.0, BoundsType::Min, IntervalType::Inclusive)) {
+    return mgr.ERROR_MESSAGE("diffraction_max_loss_db must be >= 0 "
+                             "(0 disables diffraction)");
+  }
+  if (!is_valid_tf_input(attenuation_freq_ref_mhz,
+                         0.0, BoundsType::Min, IntervalType::Inclusive)) {
+    return mgr.ERROR_MESSAGE("attenuation_freq_ref_mhz must be >= 0 "
+                             "(0 disables frequency scaling)");
+  }
+  if (!is_valid_tf_input(attenuation_freq_exponent,
+                         0.0, BoundsType::Min, IntervalType::Inclusive)) {
+    return mgr.ERROR_MESSAGE("attenuation_freq_exponent must be >= 0");
+  }
+  if (!is_valid_tf_input(wall_through_loss_db,
+                         0.0, BoundsType::Min, IntervalType::Inclusive)) {
+    return mgr.ERROR_MESSAGE("wall_through_loss_db must be >= 0 "
+                             "(0 disables the per-wall model)");
+  }
+  if (!is_valid_tf_input(wall_interior_rate_dbm,
+                         0.0, BoundsType::Min, IntervalType::Inclusive)) {
+    return mgr.ERROR_MESSAGE("wall_interior_rate_dbm must be >= 0");
+  }
+  if (!is_valid_tf_input(top_k_per_bin,
+                         static_cast<int64_t>(0),
+                         BoundsType::Min,
+                         IntervalType::Inclusive)) {
+    return mgr.ERROR_MESSAGE("top_k_per_bin must be >= 0");
+  }
+  const int64_t top_k = std::max<int64_t>(1, top_k_per_bin);
+  if (top_k > 64) {
+    return mgr.ERROR_MESSAGE("top_k_per_bin must be <= 64");
   }
   if (!is_valid_tf_input(
           assumed_receiver_height_agl, 0.0, BoundsType::Min, IntervalType::Inclusive)) {
@@ -1095,7 +1466,38 @@ TEMPLATE_NOINLINE int32_t tf_rf_prop_max_signal__cpu_template(
                                       RasterAggType::GAUSS_AVG,
                                       geo_raster.z_cols_[2]);
 
-  geo_raster.outputDenseColumns(mgr, out_x, out_y, out_max_z, 1);
+  if (top_k > 1) {
+    // K rows per bin, grouped rank-major per bin: emit dense raster
+    // coords once per rank slot; signal/id are emitted at the tail.
+    mgr.set_output_row_size(geo_raster.num_bins_ * top_k);
+    const int64_t l_num_x_bins = geo_raster.num_x_bins_;
+    const int64_t l_num_y_bins = geo_raster.num_y_bins_;
+    tbb::parallel_for(
+        tbb::blocked_range<int64_t>(0, l_num_y_bins),
+        [&](const tbb::blocked_range<int64_t>& r) {
+          for (int64_t y_bin = r.begin(); y_bin != r.end(); ++y_bin) {
+            for (int64_t x_bin = 0; x_bin < l_num_x_bins; ++x_bin) {
+              const int64_t bin_idx =
+                  x_y_bin_to_bin_index(x_bin, y_bin, l_num_x_bins);
+              const auto z_val = geo_raster.z_cols_[1][bin_idx];
+              for (int64_t k = 0; k < top_k; ++k) {
+                const int64_t row = bin_idx * top_k + k;
+                out_x[row] = geo_raster.x_min_ +
+                             (x_bin + 0.5) * geo_raster.x_scale_bin_to_input_;
+                out_y[row] = geo_raster.y_min_ +
+                             (y_bin + 0.5) * geo_raster.y_scale_bin_to_input_;
+                if (z_val == geo_raster.null_sentinel_) {
+                  out_max_z.setNull(row);
+                } else {
+                  out_max_z[row] = z_val;
+                }
+              }
+            }
+          }
+        });
+  } else {
+    geo_raster.outputDenseColumns(mgr, out_x, out_y, out_max_z, 1);
+  }
 
   if (check_interrupt()) {
     return mgr.ERROR_MESSAGE("Interrupted after GeoRaster");
@@ -1148,6 +1550,20 @@ TEMPLATE_NOINLINE int32_t tf_rf_prop_max_signal__cpu_template(
                     });
 
   if (num_rf_sources == 0 || all_sources_out_of_bounds) {
+    if (top_k > 1) {
+      // out columns are sized num_bins*top_k — fill the tail rows'
+      // signal/id slots too (x/y/z already emitted per rank)
+      tbb::parallel_for(
+          tbb::blocked_range<size_t>(num_bins, num_bins * top_k),
+          [&](const tbb::blocked_range<size_t>& r) {
+            for (size_t row = r.begin(); row != r.end(); ++row) {
+              out_strongest_rf_source_id[row] = integer_null_sentinel;
+              out_max_rf_signal_strength_dbm[row] =
+                  rf_signal_sentinel_fill_value;
+            }
+          });
+      return num_bins * top_k;
+    }
     return num_bins;
   }
 
@@ -1225,6 +1641,12 @@ TEMPLATE_NOINLINE int32_t tf_rf_prop_max_signal__cpu_template(
                                num_y_partitions);
 
     std::vector<std::mutex> spatial_output_mutexes(num_partitions);
+    std::vector<T1> global_topk_dbms;
+    std::vector<S> global_topk_ids;
+    if (top_k > 1) {
+      global_topk_dbms.assign(num_bins * top_k, numeric_min_sentinel);
+      global_topk_ids.assign(num_bins * top_k, integer_null_sentinel);
+    }
     // constexpr int64_t num_vertical_angles{720};
 
     if (check_interrupt()) {
@@ -1235,8 +1657,9 @@ TEMPLATE_NOINLINE int32_t tf_rf_prop_max_signal__cpu_template(
         tbb::blocked_range<int64_t>(
             partition_info.first_valid_element, num_rf_sources, tbb_loop_grain_size),
         [&](const tbb::blocked_range<int64_t>& r) {
-          std::vector<T1> local_max_signal_dbms(num_local_bins, numeric_min_sentinel);
-          std::vector<S> local_max_signal_dbms_source_ids(num_local_bins,
+          std::vector<T1> local_max_signal_dbms(num_local_bins * top_k,
+                                                numeric_min_sentinel);
+          std::vector<S> local_max_signal_dbms_source_ids(num_local_bins * top_k,
                                                           integer_null_sentinel);
 
           int32_t old_centroid_partition = std::numeric_limits<int32_t>::lowest();
@@ -1281,18 +1704,34 @@ TEMPLATE_NOINLINE int32_t tf_rf_prop_max_signal__cpu_template(
                 old_centroid_partition != std::numeric_limits<int32_t>::lowest()) {
               const auto old_partition_x_y_indexes =
                   bin_to_x_y_bin_indexes(old_centroid_partition, num_x_partitions);
-              write_local_signal_dbm_output(out_max_rf_signal_strength_dbm,
-                                            out_strongest_rf_source_id,
-                                            local_max_signal_dbms,
-                                            local_max_signal_dbms_source_ids,
-                                            old_partition_x_y_indexes,
-                                            partition_size,
-                                            num_x_partitions,
-                                            num_y_partitions,
-                                            num_x_bins,
-                                            num_y_bins,
-                                            numeric_min_sentinel,
-                                            spatial_output_mutexes);
+              if (top_k > 1) {
+                write_local_topk_output(global_topk_dbms,
+                                        global_topk_ids,
+                                        local_max_signal_dbms,
+                                        local_max_signal_dbms_source_ids,
+                                        old_partition_x_y_indexes,
+                                        partition_size,
+                                        num_x_partitions,
+                                        num_y_partitions,
+                                        num_x_bins,
+                                        num_y_bins,
+                                        top_k,
+                                        numeric_min_sentinel,
+                                        spatial_output_mutexes);
+              } else {
+                write_local_signal_dbm_output(out_max_rf_signal_strength_dbm,
+                                              out_strongest_rf_source_id,
+                                              local_max_signal_dbms,
+                                              local_max_signal_dbms_source_ids,
+                                              old_partition_x_y_indexes,
+                                              partition_size,
+                                              num_x_partitions,
+                                              num_y_partitions,
+                                              num_x_bins,
+                                              num_y_bins,
+                                              numeric_min_sentinel,
+                                              spatial_output_mutexes);
+              }
               current_local_partition_num_iterations = 0;
               std::fill(local_max_signal_dbms.begin(),
                         local_max_signal_dbms.end(),
@@ -1351,35 +1790,80 @@ TEMPLATE_NOINLINE int32_t tf_rf_prop_max_signal__cpu_template(
                   0,
                   num_ray_steps,
                   numeric_min_sentinel,  // starting_max_obscured_z_slope
+                  static_cast<T1>(0.0),  // starting_max_obscured_slope_xy_meters
                   ray_step_in_bins,
                   num_local_bins_per_dim,
                   static_cast<T1>(min_receiver_signal_strength_dbm),
+                  static_cast<T1>(diffraction_max_loss_db),
+                            static_cast<T1>(attenuation_freq_ref_mhz),
+                            static_cast<T1>(attenuation_freq_exponent),
+                            static_cast<T1>(wall_through_loss_db),
+                            static_cast<T1>(wall_interior_rate_dbm),
+                            static_cast<T1>(wall_rate_threshold_dbm),
                   binned_ground_z,
                   out_max_z,
                   binned_terrain_attenuation_dbm_per_meter,
                   geo_raster,
                   vertical_angle_attenuations,
                   local_max_signal_dbms,
-                  local_max_signal_dbms_source_ids);
+                  local_max_signal_dbms_source_ids,
+                  top_k);
             }
           }
           if (current_local_partition_num_iterations > 0) {
             const auto old_partition_x_y_indexes =
                 bin_to_x_y_bin_indexes(old_centroid_partition, num_x_partitions);
-            write_local_signal_dbm_output(out_max_rf_signal_strength_dbm,
-                                          out_strongest_rf_source_id,
-                                          local_max_signal_dbms,
-                                          local_max_signal_dbms_source_ids,
-                                          old_partition_x_y_indexes,
-                                          partition_size,
-                                          num_x_partitions,
-                                          num_y_partitions,
-                                          num_x_bins,
-                                          num_y_bins,
-                                          numeric_min_sentinel,
-                                          spatial_output_mutexes);
+            if (top_k > 1) {
+              write_local_topk_output(global_topk_dbms,
+                                      global_topk_ids,
+                                      local_max_signal_dbms,
+                                      local_max_signal_dbms_source_ids,
+                                      old_partition_x_y_indexes,
+                                      partition_size,
+                                      num_x_partitions,
+                                      num_y_partitions,
+                                      num_x_bins,
+                                      num_y_bins,
+                                      top_k,
+                                      numeric_min_sentinel,
+                                      spatial_output_mutexes);
+            } else {
+              write_local_signal_dbm_output(out_max_rf_signal_strength_dbm,
+                                            out_strongest_rf_source_id,
+                                            local_max_signal_dbms,
+                                            local_max_signal_dbms_source_ids,
+                                            old_partition_x_y_indexes,
+                                            partition_size,
+                                            num_x_partitions,
+                                            num_y_partitions,
+                                            num_x_bins,
+                                            num_y_bins,
+                                            numeric_min_sentinel,
+                                            spatial_output_mutexes);
+            }
           }
         });
+    if (top_k > 1) {
+      tbb::parallel_for(
+          tbb::blocked_range<size_t>(0, num_bins),
+          [&](const tbb::blocked_range<size_t>& r) {
+            for (size_t bin_idx = r.begin(); bin_idx != r.end(); ++bin_idx) {
+              for (int64_t k = 0; k < top_k; ++k) {
+                const int64_t row =
+                    static_cast<int64_t>(bin_idx) * top_k + k;
+                const T1 dbm = global_topk_dbms[row];
+                if (dbm == numeric_min_sentinel) {
+                  out_max_rf_signal_strength_dbm.setNull(row);
+                  out_strongest_rf_source_id.setNull(row);
+                } else {
+                  out_max_rf_signal_strength_dbm[row] = dbm;
+                  out_strongest_rf_source_id[row] = global_topk_ids[row];
+                }
+              }
+            }
+          });
+      return num_bins * top_k;
+    }
     tbb::parallel_for(
         tbb::blocked_range<size_t>(0, num_bins),
         [&](const tbb::blocked_range<size_t>& r) {
@@ -1412,7 +1896,13 @@ TEMPLATE_NOINLINE int32_t tf_rf_prop_max_signal__cpu_template(
    bool rf_source_z_is_relative_to_terrain, bool geographic_coords, double bin_dim_meters, double assumed_receiver_height_agl,
    double max_ray_travel_meters, int64_t initial_rays_per_source, double rays_per_bin_autosplit_threshold,
    double min_receiver_signal_strength_dbm, double default_source_height_agl_meters, 
-   double ray_step_bin_multiple, int64_t loop_grain_size) | filter_table_function_transpose=on -> 
+   double ray_step_bin_multiple, int64_t loop_grain_size,
+   double diffraction_max_loss_db | default=0.0,
+   double attenuation_freq_ref_mhz | default=0.0,
+   double attenuation_freq_exponent | default=0.5,
+   double wall_through_loss_db | default=0.0,
+   double wall_interior_rate_dbm | default=0.1,
+   double wall_rate_threshold_dbm | default=0.3) | filter_table_function_transpose=on -> 
    Column<T1> x, Column<T1> y, Column<Z1> elevation_amsl_meters, 
    Column <S> rf_source_id | input_id=args<0>, Column<T1> max_rf_signal_strength_dbm, 
    S=[int32_t, int64_t, TextEncodingDict], T1=[float, double], Z1=[double], T2=[double], Z2=[double], T3=[float, double]
@@ -1453,6 +1943,12 @@ TEMPLATE_NOINLINE int32_t tf_rf_prop_max_signal__cpu_template(
     const double assumed_source_height_above_ground,
     const double ray_step_bin_multiple,
     const int64_t loop_grain_size,
+    const double diffraction_max_loss_db,
+    const double attenuation_freq_ref_mhz,
+    const double attenuation_freq_exponent,
+    const double wall_through_loss_db,
+    const double wall_interior_rate_dbm,
+    const double wall_rate_threshold_dbm,
     Column<T1>& out_x,
     Column<T1>& out_y,
     Column<Z1>& out_max_z,
@@ -1503,6 +1999,13 @@ TEMPLATE_NOINLINE int32_t tf_rf_prop_max_signal__cpu_template(
         assumed_source_height_above_ground,
         ray_step_bin_multiple,
         loop_grain_size,
+        diffraction_max_loss_db,
+        attenuation_freq_ref_mhz,
+        attenuation_freq_exponent,
+        wall_through_loss_db,
+        wall_interior_rate_dbm,
+        wall_rate_threshold_dbm,
+        int64_t{0},
         out_x,
         out_y,
         out_max_z,
@@ -1536,7 +2039,13 @@ TEMPLATE_NOINLINE int32_t tf_rf_prop_max_signal__cpu_template(
    double min_receiver_signal_strength_dbm | default = -120.0,
    double default_source_height_agl_meters | default = 20.0, 
    double ray_step_bin_multiple | default = 1.0,
-   int64_t loop_grain_size | default = 4) | filter_table_function_transpose=on -> 
+   int64_t loop_grain_size | default = 4,
+   double diffraction_max_loss_db | default = 0.0,
+   double attenuation_freq_ref_mhz | default = 0.0,
+   double attenuation_freq_exponent | default = 0.5,
+   double wall_through_loss_db | default=0.0,
+   double wall_interior_rate_dbm | default=0.1,
+   double wall_rate_threshold_dbm | default=0.3) | filter_table_function_transpose=on -> 
    Column<T1> x, Column<T1> y, Column<Z1> elevation_amsl_meters, 
    Column <S> rf_source_id | input_id=args<0>, Column<T1> max_rf_signal_strength_dbm, 
    S=[int64_t, TextEncodingDict], T1=[double], Z1=[double], T2=[double], Z2=[double], T3=[float, double]
@@ -1575,6 +2084,12 @@ TEMPLATE_NOINLINE int32_t tf_rf_prop_max_signal__cpu_template(
     const double assumed_source_height_above_ground,
     const double ray_step_bin_multiple,
     const int64_t loop_grain_size,
+    const double diffraction_max_loss_db,
+    const double attenuation_freq_ref_mhz,
+    const double attenuation_freq_exponent,
+    const double wall_through_loss_db,
+    const double wall_interior_rate_dbm,
+    const double wall_rate_threshold_dbm,
     Column<T1>& out_x,
     Column<T1>& out_y,
     Column<Z1>& out_max_z,
@@ -1583,6 +2098,29 @@ TEMPLATE_NOINLINE int32_t tf_rf_prop_max_signal__cpu_template(
   auto timer = DEBUG_TIMER(__func__);
   if (!is_valid_tf_input(bin_dim_meters, 0.0, BoundsType::Min, IntervalType::Exclusive)) {
     return mgr.ERROR_MESSAGE("bin_dim_meters must be > 0");
+  }
+  if (!is_valid_tf_input(
+          diffraction_max_loss_db, 0.0, BoundsType::Min, IntervalType::Inclusive)) {
+    return mgr.ERROR_MESSAGE("diffraction_max_loss_db must be >= 0 "
+                             "(0 disables diffraction)");
+  }
+  if (!is_valid_tf_input(attenuation_freq_ref_mhz,
+                         0.0, BoundsType::Min, IntervalType::Inclusive)) {
+    return mgr.ERROR_MESSAGE("attenuation_freq_ref_mhz must be >= 0 "
+                             "(0 disables frequency scaling)");
+  }
+  if (!is_valid_tf_input(attenuation_freq_exponent,
+                         0.0, BoundsType::Min, IntervalType::Inclusive)) {
+    return mgr.ERROR_MESSAGE("attenuation_freq_exponent must be >= 0");
+  }
+  if (!is_valid_tf_input(wall_through_loss_db,
+                         0.0, BoundsType::Min, IntervalType::Inclusive)) {
+    return mgr.ERROR_MESSAGE("wall_through_loss_db must be >= 0 "
+                             "(0 disables the per-wall model)");
+  }
+  if (!is_valid_tf_input(wall_interior_rate_dbm,
+                         0.0, BoundsType::Min, IntervalType::Inclusive)) {
+    return mgr.ERROR_MESSAGE("wall_interior_rate_dbm must be >= 0");
   }
   if (!is_valid_tf_input(
           assumed_receiver_height_agl, 0.0, BoundsType::Min, IntervalType::Inclusive)) {
@@ -1882,9 +2420,16 @@ TEMPLATE_NOINLINE int32_t tf_rf_prop_max_signal__cpu_template(
                             0,
                             num_ray_steps,
                             numeric_min_sentinel,  // starting_max_obscured_z_slope
+                            static_cast<T1>(0.0),  // starting_max_obscured_slope_xy_meters
                             ray_step_in_bins,
                             num_local_bins_per_dim,
                             static_cast<T1>(min_receiver_signal_strength_dbm),
+                            static_cast<T1>(diffraction_max_loss_db),
+                            static_cast<T1>(attenuation_freq_ref_mhz),
+                            static_cast<T1>(attenuation_freq_exponent),
+                            static_cast<T1>(wall_through_loss_db),
+                            static_cast<T1>(wall_interior_rate_dbm),
+                            static_cast<T1>(wall_rate_threshold_dbm),
                             out_max_z,
                             geo_raster,
                             local_max_signal_dbms,
@@ -1947,7 +2492,13 @@ TEMPLATE_NOINLINE int32_t tf_rf_prop_max_signal__cpu_template(
    double min_receiver_signal_strength_dbm | default = -120.0,
    double default_source_height_agl_meters | default = 20.0, 
    double ray_step_bin_multiple | default = 1.0,
-   int64_t loop_grain_size | default = 4) | filter_table_function_transpose=on -> 
+   int64_t loop_grain_size | default = 4,
+   double diffraction_max_loss_db | default = 0.0,
+   double attenuation_freq_ref_mhz | default = 0.0,
+   double attenuation_freq_exponent | default = 0.5,
+   double wall_through_loss_db | default=0.0,
+   double wall_interior_rate_dbm | default=0.1,
+   double wall_rate_threshold_dbm | default=0.3) | filter_table_function_transpose=on -> 
    Column<T1> x, Column<T1> y, Column<Z1> elevation_amsl_meters, 
    Column <S> rf_source_id | input_id=args<0>, Column<T1> max_rf_signal_strength_dbm, 
    S=[int32_t, int64_t, TextEncodingDict], T1=[float, double], Z1=[double], T2=[double], Z2=[double], T3=[float, double]
@@ -1986,6 +2537,12 @@ TEMPLATE_NOINLINE int32_t tf_rf_prop_max_signal__cpu_template(
     const double assumed_source_height_above_ground,
     const double ray_step_bin_multiple,
     const int64_t loop_grain_size,
+    const double diffraction_max_loss_db,
+    const double attenuation_freq_ref_mhz,
+    const double attenuation_freq_exponent,
+    const double wall_through_loss_db,
+    const double wall_interior_rate_dbm,
+    const double wall_rate_threshold_dbm,
     Column<T1>& out_x,
     Column<T1>& out_y,
     Column<Z1>& out_max_z,
@@ -2034,6 +2591,12 @@ TEMPLATE_NOINLINE int32_t tf_rf_prop_max_signal__cpu_template(
         assumed_source_height_above_ground,
         ray_step_bin_multiple,
         loop_grain_size,
+        diffraction_max_loss_db,
+        attenuation_freq_ref_mhz,
+        attenuation_freq_exponent,
+        wall_through_loss_db,
+        wall_interior_rate_dbm,
+        wall_rate_threshold_dbm,
         out_x,
         out_y,
         out_max_z,
@@ -2063,7 +2626,13 @@ TEMPLATE_NOINLINE int32_t tf_rf_prop_max_signal__cpu_template(
    double min_receiver_signal_strength_dbm | default = -120.0,
    double default_source_height_agl_meters | default = 20.0, 
    double ray_step_bin_multiple | default = 1.0,
-   int64_t loop_grain_size | default = 4) | filter_table_function_transpose=on -> 
+      int64_t loop_grain_size | default = 4,
+   double diffraction_max_loss_db | default = 0.0,
+   double attenuation_freq_ref_mhz | default = 0.0,
+   double attenuation_freq_exponent | default = 0.5,
+   double wall_through_loss_db | default=0.0,
+   double wall_interior_rate_dbm | default=0.1,
+   double wall_rate_threshold_dbm | default=0.3) | filter_table_function_transpose=on -> 
    Column<T1> x, Column<T1> y, Column<Z1> elevation_amsl_meters, 
    Column <S> rf_source_id | input_id=args<0>, Column<T1> max_rf_signal_strength_dbm, 
    S=[int64_t, TextEncodingDict], T1=[double], Z1=[double], T2=[double], Z2=[double]
@@ -2092,6 +2661,12 @@ tf_rf_prop_max_signal__cpu_template(TableFunctionManager& mgr,
                                     const double assumed_source_height_above_ground,
                                     const double ray_step_bin_multiple,
                                     const int64_t loop_grain_size,
+                                    const double diffraction_max_loss_db,
+                                    const double attenuation_freq_ref_mhz,
+                                    const double attenuation_freq_exponent,
+                                    const double wall_through_loss_db,
+                                    const double wall_interior_rate_dbm,
+                                    const double wall_rate_threshold_dbm,
                                     Column<T1>& out_x,
                                     Column<T1>& out_y,
                                     Column<Z1>& out_max_z,
@@ -2148,6 +2723,12 @@ tf_rf_prop_max_signal__cpu_template(TableFunctionManager& mgr,
                                              assumed_source_height_above_ground,
                                              ray_step_bin_multiple,
                                              loop_grain_size,
+                                             diffraction_max_loss_db,
+                                             attenuation_freq_ref_mhz,
+                                             attenuation_freq_exponent,
+                                             wall_through_loss_db,
+                                             wall_interior_rate_dbm,
+                                             wall_rate_threshold_dbm,
                                              out_x,
                                              out_y,
                                              out_max_z,
@@ -2169,7 +2750,13 @@ tf_rf_prop_max_signal__cpu_template(TableFunctionManager& mgr,
    double min_receiver_signal_strength_dbm | default = -120.0,
    double default_source_height_agl_meters | default = 20.0, 
    double ray_step_bin_multiple | default = 1.0,
-   int64_t loop_grain_size | default = 4) | filter_table_function_transpose=on -> 
+      int64_t loop_grain_size | default = 4,
+   double diffraction_max_loss_db | default = 0.0,
+   double attenuation_freq_ref_mhz | default = 0.0,
+   double attenuation_freq_exponent | default = 0.5,
+   double wall_through_loss_db | default=0.0,
+   double wall_interior_rate_dbm | default=0.1,
+   double wall_rate_threshold_dbm | default=0.3) | filter_table_function_transpose=on -> 
    Column<T1> x, Column<T1> y, Column<Z1> elevation_amsl_meters, 
    Column <S> rf_source_id | input_id=args<0>, Column<T1> max_rf_signal_strength_dbm, 
    S=[int64_t, TextEncodingDict], T1=[double], Z1=[double], T2=[double], Z2=[double]
@@ -2197,6 +2784,12 @@ tf_rf_prop_max_signal__cpu_template(TableFunctionManager& mgr,
                                     const double assumed_source_height_above_ground,
                                     const double ray_step_bin_multiple,
                                     const int64_t loop_grain_size,
+                                    const double diffraction_max_loss_db,
+                                    const double attenuation_freq_ref_mhz,
+                                    const double attenuation_freq_exponent,
+                                    const double wall_through_loss_db,
+                                    const double wall_interior_rate_dbm,
+                                    const double wall_rate_threshold_dbm,
                                     Column<T1>& out_x,
                                     Column<T1>& out_y,
                                     Column<Z1>& out_max_z,
@@ -2231,6 +2824,12 @@ tf_rf_prop_max_signal__cpu_template(TableFunctionManager& mgr,
                                              assumed_source_height_above_ground,
                                              ray_step_bin_multiple,
                                              loop_grain_size,
+                                             diffraction_max_loss_db,
+                                             attenuation_freq_ref_mhz,
+                                             attenuation_freq_exponent,
+                                             wall_through_loss_db,
+                                             wall_interior_rate_dbm,
+                                             wall_rate_threshold_dbm,
                                              out_x,
                                              out_y,
                                              out_max_z,
@@ -2247,7 +2846,13 @@ tf_rf_prop_max_signal__cpu_template(TableFunctionManager& mgr,
   double bin_dim_meters,
   double max_ray_travel_meters | default = 3000.0,
   int64_t num_rays_per_source | default = 360,
-  double min_receiver_signal_strength_dbm | default = -120.0) | filter_table_function_transpose=on ->
+    double min_receiver_signal_strength_dbm | default = -120.0,
+  double diffraction_max_loss_db | default = 0.0,
+   double attenuation_freq_ref_mhz | default = 0.0,
+   double attenuation_freq_exponent | default = 0.5,
+   double wall_through_loss_db | default=0.0,
+   double wall_interior_rate_dbm | default=0.1,
+   double wall_rate_threshold_dbm | default=0.3) | filter_table_function_transpose=on -> 
   Column<T1> x, Column<T1> y, Column<Z1> elevation_amsl_meters,
   Column <S> rf_source_id | input_id=args<0>, Column<T1> max_rf_signal_strength_dbm,
   S=[int64_t, TextEncodingDict], T1=[double], Z1=[double], T2=[double], Z2=[double]
@@ -2271,6 +2876,12 @@ tf_rf_prop_max_signal__cpu_template(TableFunctionManager& mgr,
                                     const double max_ray_travel_meters,
                                     const int64_t num_rays_per_source,
                                     const double min_receiver_signal_strength_dbm,
+                                    const double diffraction_max_loss_db,
+                                    const double attenuation_freq_ref_mhz,
+                                    const double attenuation_freq_exponent,
+                                    const double wall_through_loss_db,
+                                    const double wall_interior_rate_dbm,
+                                    const double wall_rate_threshold_dbm,
                                     Column<T1>& out_x,
                                     Column<T1>& out_y,
                                     Column<Z1>& out_max_z,
@@ -2308,6 +2919,12 @@ tf_rf_prop_max_signal__cpu_template(TableFunctionManager& mgr,
                                              assumed_source_height_above_ground,
                                              ray_step_bin_multiple,
                                              loop_grain_size,
+                                             diffraction_max_loss_db,
+                                             attenuation_freq_ref_mhz,
+                                             attenuation_freq_exponent,
+                                             wall_through_loss_db,
+                                             wall_interior_rate_dbm,
+                                             wall_rate_threshold_dbm,
                                              out_x,
                                              out_y,
                                              out_max_z,
