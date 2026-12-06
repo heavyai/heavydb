@@ -1400,9 +1400,9 @@ void appendToColumnBuilder<arrow::Decimal128Builder, int64_t>(
   auto typed_builder =
       dynamic_cast<arrow::Decimal128Builder*>(column_builder.builder.get());
   CHECK(typed_builder);
-  CHECK_EQ(is_valid->size(), vals.size());
   if (column_builder.field->nullable()) {
     CHECK(is_valid.get());
+    CHECK_EQ(is_valid->size(), vals.size());
     for (size_t i = 0; i < vals.size(); i++) {
       const auto v = vals[i];
       const auto valid = (*is_valid)[i];
@@ -1427,10 +1427,10 @@ void appendToColumnBuilder<arrow::StringBuilder, std::string>(
   std::vector<std::string> vals = boost::get<std::vector<std::string>>(values);
   auto typed_builder = dynamic_cast<arrow::StringBuilder*>(column_builder.builder.get());
   CHECK(typed_builder);
-  CHECK_EQ(is_valid->size(), vals.size());
 
   if (column_builder.field->nullable()) {
     CHECK(is_valid.get());
+    CHECK_EQ(is_valid->size(), vals.size());
 
     // TODO: Generate this instead of the boolean bitmap
     std::vector<uint8_t> transformed_bitmap;
@@ -1462,7 +1462,7 @@ void appendToColumnBuilder<arrow::StringDictionary32Builder, int32_t>(
     auto& val = vals[i];
     if ((column_builder.string_remap_mode == ArrowStringRemapMode::ALL_STRINGS_REMAPPED ||
          val < 0) &&
-        (*is_valid)[i]) {
+        (!is_valid || (*is_valid)[i])) {
       vals[i] = column_builder.string_remapping.at(val);
     }
   }
@@ -1519,18 +1519,14 @@ void appendToListColumnBuilder(ArrowResultSetConverter::ColumnBuilder& column_bu
     }
   } else {
     for (size_t i = 0; i < vals.size(); i++) {
-      if ((*is_valid)[i]) {
-        const auto& val = vals[i];
-        ARROW_THROW_NOT_OK(list_builder->Append());
-        if constexpr (std::is_same_v<BUILDER_TYPE, arrow::BooleanBuilder>) {
-          std::vector<uint8_t> bval(val.size());
-          std::copy(val.begin(), val.end(), bval.begin());
-          ARROW_THROW_NOT_OK(value_builder->AppendValues(bval.data(), bval.size()));
-        } else {
-          ARROW_THROW_NOT_OK(value_builder->AppendValues(val.data(), val.size()));
-        }
+      const auto& val = vals[i];
+      ARROW_THROW_NOT_OK(list_builder->Append());
+      if constexpr (std::is_same_v<BUILDER_TYPE, arrow::BooleanBuilder>) {
+        std::vector<uint8_t> bval(val.size());
+        std::copy(val.begin(), val.end(), bval.begin());
+        ARROW_THROW_NOT_OK(value_builder->AppendValues(bval.data(), bval.size()));
       } else {
-        ARROW_THROW_NOT_OK(list_builder->AppendNull());
+        ARROW_THROW_NOT_OK(value_builder->AppendValues(val.data(), val.size()));
       }
     }
   }
@@ -1571,14 +1567,10 @@ void appendToListColumnBuilder<arrow::StringDictionaryBuilder, int64_t>(
     }
   } else {
     for (size_t i = 0; i < vec2d.size(); i++) {
-      if ((*is_valid)[i]) {
-        auto& vec1d = vec2d[i];
-        ARROW_THROW_NOT_OK(list_builder->Append());
-        remap_string_values(column_builder, {}, vec1d);
-        ARROW_THROW_NOT_OK(value_builder->AppendIndices(vec1d.data(), vec1d.size()));
-      } else {
-        ARROW_THROW_NOT_OK(list_builder->AppendNull());
-      }
+      auto& vec1d = vec2d[i];
+      ARROW_THROW_NOT_OK(list_builder->Append());
+      remap_string_values(column_builder, {}, vec1d);
+      ARROW_THROW_NOT_OK(value_builder->AppendIndices(vec1d.data(), vec1d.size()));
     }
   }
 }
