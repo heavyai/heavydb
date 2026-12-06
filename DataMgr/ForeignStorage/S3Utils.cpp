@@ -40,6 +40,14 @@ Aws::S3::S3ClientConfiguration get_s3_client_config(const ForeignServer* foreign
   s3_config.useVirtualAddressing = foreign_server->getOptionAsBool(
       AbstractFileStorageDataWrapper::S3_USE_VIRTUAL_ADDRESSING_KEY,
       /*default_value=*/true);
+  // Objects PUT by boto3 >= 1.36 carry a stored CRC32 trailer. WHEN_SUPPORTED
+  // response validation recomputes with a different algorithm expectation and
+  // fails GetObject with "Response checksums mismatch"; WHEN_REQUIRED leaves
+  // validation to calls that mandate it. Same reasoning for request checksums.
+  s3_config.checksumConfig.requestChecksumCalculation =
+      Aws::Client::RequestChecksumCalculation::WHEN_REQUIRED;
+  s3_config.checksumConfig.responseChecksumValidation =
+      Aws::Client::ResponseChecksumValidation::WHEN_REQUIRED;
   return s3_config;
 }
 
