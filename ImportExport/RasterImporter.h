@@ -118,6 +118,26 @@ class RasterImporter {
                                const SQLTypes column_sql_type,
                                int8_t* raw_pixel_bytes);
 
+  // Number of per-thread datasource handles opened by import() — the max
+  // legal thread_idx for the getRawPixels*/getProjectedPixel* calls.
+  // import() may clamp this to 1 for HDF5-backed drivers.
+  size_t getNumImportThreads() const {
+    return datasource_handles_.empty() ? size_t(0)
+                                       : datasource_handles_.front().size();
+  }
+
+  // True when every import-band index lives in the same datasource —
+  // required for a single dataset-level multi-band RasterIO.
+  bool bandsShareDataSource(const std::vector<int32_t>& band_indices) const;
+
+  // One dataset-level RasterIO reading all band_indices into a pixel-
+  // interleaved int16 buffer: [p0b0,p0b1,...,p1b0,...]. Bands must share
+  // a datasource (check bandsShareDataSource first).
+  void getRawPixelsMultiBand(const uint32_t thread_idx,
+                             const std::vector<int32_t>& band_indices,
+                             const ChunkBoundingBox& chunk_size,
+                             int16_t* raw_pixel_bytes);
+
  private:
   struct ImportBandInfo {
     std::string name;
