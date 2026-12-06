@@ -238,6 +238,7 @@ function install_required_ubuntu_packages() {
       libgoogle-perftools-dev \
       libiberty-dev \
       libicu-dev \
+      libjpeg-turbo8-dev \
       liblzma-dev \
       libmd-dev \
       libncurses5-dev \
@@ -641,7 +642,8 @@ function install_sqlite3() {
 
 EXPAT_VERSION=2.10.0
 PROJ_VERSION=9.6.0
-GDAL_VERSION=3.10.3
+GDAL_VERSION=3.13.3
+GDAL_SOURCE_SHA256=5e0c388d83da2d686cc00a40272882432cdb54edff43d4af173e532844a0a0ea
 TIFF_VERSION=4.7.2
 GEOTIFF_VERSION=1.7.4
 PDAL_VERSION=2.4.2
@@ -824,6 +826,7 @@ function install_gdal_and_pdal() {
     # disable opencl image processing acceleration (new in 3.7, don't need it)
     # disable use of libarchive (for 7z and RAR compression, but CentOS version is too old to use)
     download https://github.com/OSGeo/gdal/releases/download/v${GDAL_VERSION}/gdal-${GDAL_VERSION}.tar.gz
+    echo "${GDAL_SOURCE_SHA256}  gdal-${GDAL_VERSION}.tar.gz" | sha256sum --check -
     tar xzvf gdal-${GDAL_VERSION}.tar.gz
     pushd gdal-${GDAL_VERSION}
     mkdir -p build

@@ -399,6 +399,9 @@ if (NOT IS_REDHAT)
 endif()
 find_library(XML2_LIBRARY xml2 REQUIRED)
 list(APPEND GDAL_LIBRARIES ${PNG_LIBRARIES} ${GDALExtra_LIBRARIES} ${EXPAT_LIBRARIES})
+# static libgdal.a carries OpenMP pragmas (gdaldataset matrix paths) —
+# without libgomp the final link fails on GOMP_parallel/omp_get_num_threads
+list(APPEND GDAL_LIBRARIES gomp)
 if (NOT IS_REDHAT)
   list (APPEND GDAL_LIBRARIES ${PROJ_LIBRARIES} ${TIFF_LIBRARIES}) 
 endif()
