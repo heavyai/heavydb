@@ -6,21 +6,44 @@
 #include "CodeGenerator.h"
 #include "Execute.h"
 
+namespace {
+
+// Local replicate of CgenState::makeArrayLiteral (which is private): serialize a
+// constant array's element values into a contiguous vector in element order.
+template <typename T>
+std::vector<T> arrayLiteralValues(const Analyzer::Constant* constant_array) {
+  const auto& list = constant_array->get_value_list();
+  std::vector<T> values;
+  values.reserve(list.size());
+  for (const auto& expr : list) {
+    const auto* element = dynamic_cast<const Analyzer::Constant*>(expr.get());
+    CHECK(element) << "Constant expected: " << expr->toString();
+    values.push_back(get_datum_value<T>(element->get_constval()));
+  }
+  return values;
+}
+
+}  // namespace
+
 std::vector<llvm::Value*> CodeGenerator::codegen(const Analyzer::Constant* constant,
                                                  const EncodingType enc_type,
                                                  const shared::StringDictKey& dict_id,
                                                  const CompilationOptions& co) {
   AUTOMATIC_IR_METADATA(cgen_state_);
+  // Geo constants dispatch to codegenGeoConstant regardless of literal hoisting: their
+  // physical array constants are serialized through the literal buffer when hoisting is
+  // on, or as module-global byte arrays when it is off (e.g. UPDATE/DELETE compilation,
+  // where hoisting is disabled for dict-encoded string update reasons that do not apply
+  // to arrays).
+  if (const auto geo_constant = dynamic_cast<const Analyzer::GeoConstant*>(constant)) {
+    return codegenGeoConstant(geo_constant, co);
+  }
   if (co.hoist_literals) {
-    if (const auto geo_constant = dynamic_cast<const Analyzer::GeoConstant*>(constant)) {
-      return codegenGeoConstant(geo_constant, co);
-    } else {
-      std::unordered_map<int, const Analyzer::Constant*> constants;
-      for (auto device_id : executor_->getAvailableDevicesToProcessQuery()) {
-        constants.emplace(device_id, constant);
-      }
-      return codegenHoistedConstants(constants, enc_type, dict_id);
+    std::unordered_map<int, const Analyzer::Constant*> constants;
+    for (auto device_id : executor_->getAvailableDevicesToProcessQuery()) {
+      constants.emplace(device_id, constant);
     }
+    return codegenHoistedConstants(constants, enc_type, dict_id);
   }
   const auto& type_info = constant->get_type_info();
   const auto type =
@@ -70,6 +93,61 @@ std::vector<llvm::Value*> CodeGenerator::codegen(const Analyzer::Constant* const
       return {cgen_state_->llInt(int64_t(0)),
               cgen_state_->addStringConstant(str_const),
               cgen_state_->llInt(static_cast<int32_t>(str_const.size()))};
+    }
+    case kARRAY: {
+      if (constant->get_is_null()) {
+        throw std::runtime_error("NULL array literal not supported in this context");
+      }
+      std::vector<int8_t> bytes;
+      const auto append_literal = [&bytes](const auto& values) {
+        using T = typename std::decay_t<decltype(values)>::value_type;
+        const auto* begin = reinterpret_cast<const int8_t*>(values.data());
+        bytes.insert(bytes.end(), begin, begin + values.size() * sizeof(T));
+      };
+      const auto subtype = type_info.get_subtype();
+      if (enc_type == kENCODING_GEOINT && subtype == kTINYINT) {
+        append_literal(arrayLiteralValues<int8_t>(constant));
+      } else if (enc_type == kENCODING_NONE) {
+        switch (subtype) {
+          case kDOUBLE:
+            append_literal(arrayLiteralValues<double>(constant));
+            break;
+          case kFLOAT:
+            append_literal(arrayLiteralValues<float>(constant));
+            break;
+          case kINT:
+            append_literal(arrayLiteralValues<int32_t>(constant));
+            break;
+          case kTINYINT:
+            append_literal(arrayLiteralValues<int8_t>(constant));
+            break;
+          default:
+            throw std::runtime_error("Unsupported literal array: " +
+                                     type_info.toString());
+        }
+      } else {
+        throw std::runtime_error("Unsupported literal array encoding: " +
+                                 type_info.toString());
+      }
+      CHECK(!bytes.empty());
+      CHECK(cgen_state_->module_);
+      auto* const i8_array_type =
+          llvm::ArrayType::get(get_int_type(8, cgen_state_->context_), bytes.size());
+      auto* const initializer = llvm::ConstantDataArray::get(
+          cgen_state_->context_,
+          llvm::ArrayRef<uint8_t>(reinterpret_cast<const uint8_t*>(bytes.data()),
+                                  bytes.size()));
+      auto* const global = new llvm::GlobalVariable(*cgen_state_->module_,
+                                                    i8_array_type,
+                                                    /*isConstant=*/true,
+                                                    llvm::GlobalValue::InternalLinkage,
+                                                    initializer,
+                                                    "array_literal");
+      auto* const i8_ptr_type =
+          llvm::PointerType::get(get_int_type(8, cgen_state_->context_), 0);
+      auto* const ptr = cgen_state_->ir_builder_.CreateBitCast(global, i8_ptr_type);
+      // Match the hoisted literal representation: {i8* start_address, i32 length}.
+      return {ptr, cgen_state_->llInt(static_cast<int32_t>(bytes.size()))};
     }
     default:
       CHECK(false);
