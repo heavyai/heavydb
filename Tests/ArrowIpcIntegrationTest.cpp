@@ -418,6 +418,7 @@ class ArrowIpcBasic : public ::testing::Test {
     run_ddl_statement("DROP TABLE IF EXISTS test_data_text;");
     run_ddl_statement("DROP TABLE IF EXISTS test_data_array;");
     run_ddl_statement("DROP TABLE IF EXISTS test_data_array_text;");
+    run_ddl_statement("DROP TABLE IF EXISTS test_data_notnull;");
 
     run_ddl_statement(R"(
       CREATE TABLE
@@ -456,6 +457,18 @@ class ArrowIpcBasic : public ::testing::Test {
     run_ddl_statement(R"(
         CREATE TABLE
           test_data_array_text(t TEXT[] ENCODING DICT);
+    )");
+
+    run_ddl_statement(R"(
+        CREATE TABLE
+          test_data_notnull(i INT NOT NULL,
+                            bi BIGINT NOT NULL,
+                            d DECIMAL(12,3) NOT NULL,
+                            f8 DOUBLE NOT NULL,
+                            tdict TEXT NOT NULL ENCODING DICT(32),
+                            tnone TEXT NOT NULL ENCODING NONE,
+                            f8arr DOUBLE[] NOT NULL,
+                            tarr TEXT[] NOT NULL ENCODING DICT);
     )");
 
     run_ddl_statement("INSERT INTO arrow_ipc_test VALUES (1, 1.1, 'foo');");
@@ -506,6 +519,13 @@ class ArrowIpcBasic : public ::testing::Test {
         run_ddl_statement(query);
       }
     }
+
+    run_ddl_statement(
+        "INSERT INTO test_data_notnull VALUES "
+        "(1, 10, 1.5, 2.5, 'aa', 'xx', {1.0, 2.0}, {'p', 'q'});");
+    run_ddl_statement(
+        "INSERT INTO test_data_notnull VALUES "
+        "(2, 20, 2.5, 3.5, 'bb', 'yy', {3.0}, {'r', 's', 't'});");
   }
 
   void TearDown()
@@ -775,6 +795,103 @@ TEST_F(ArrowIpcBasic, IpcCpuArrayTextValues) {
   test_array_text_values(df.record_batch);
 
   deallocate_df(data_frame, ExecutorDeviceType::CPU);
+}
+
+// Regression coverage for the ArrowResultSetConverter non-nullable crashes:
+// is_valid is only allocated for nullable columns, and several append paths
+// dereferenced it unconditionally — any NOT NULL dict-string, decimal, text,
+// or list column (including string/decimal literals) SIGSEGV'd sql_execute_df.
+TEST_F(ArrowIpcBasic, IpcCpuNotNullColumns) {
+  auto data_frame = execute_arrow_ipc("SELECT * FROM test_data_notnull ORDER BY i;",
+                                      ExecutorDeviceType::CPU);
+  ASSERT_TRUE(data_frame.df_size > 0);
+  auto df =
+      ArrowOutput(data_frame, ExecutorDeviceType::CPU, TArrowTransport::SHARED_MEMORY);
+
+  ASSERT_EQ(df.schema->num_fields(), 8);
+  for (const auto& field : df.schema->fields()) {
+    EXPECT_FALSE(field->nullable())
+        << "NOT NULL source column produced nullable arrow field: " << field->name();
+  }
+  const auto& batch = df.record_batch;
+  ASSERT_EQ(batch->num_rows(), 2);
+
+  const auto& i_col = static_cast<const arrow::Int32Array&>(*batch->column(0));
+  EXPECT_EQ(i_col.Value(0), 1);
+  EXPECT_EQ(i_col.Value(1), 2);
+  const auto& bi_col = static_cast<const arrow::Int64Array&>(*batch->column(1));
+  EXPECT_EQ(bi_col.Value(0), 10);
+  EXPECT_EQ(bi_col.Value(1), 20);
+  ASSERT_EQ(batch->column(2)->type()->id(), arrow::Type::type::DECIMAL128);
+  const auto& f8_col = static_cast<const arrow::DoubleArray&>(*batch->column(3));
+  EXPECT_DOUBLE_EQ(f8_col.Value(0), 2.5);
+  EXPECT_DOUBLE_EQ(f8_col.Value(1), 3.5);
+
+  // NOT NULL dict-encoded text
+  ASSERT_EQ(batch->column(4)->type()->id(), arrow::Type::type::DICTIONARY);
+  const auto& tdict =
+      static_cast<const arrow::DictionaryArray&>(*batch->column(4));
+  EXPECT_EQ(tdict.dictionary()->GetScalar(tdict.GetValueIndex(0)).ValueOrDie()->ToString(),
+            "aa");
+  EXPECT_EQ(tdict.dictionary()->GetScalar(tdict.GetValueIndex(1)).ValueOrDie()->ToString(),
+            "bb");
+
+  // NOT NULL none-encoded text
+  const auto& tnone = static_cast<const arrow::StringArray&>(*batch->column(5));
+  EXPECT_EQ(tnone.GetString(0), "xx");
+  EXPECT_EQ(tnone.GetString(1), "yy");
+
+  // NOT NULL DOUBLE[]
+  const auto& f8arr = static_cast<const arrow::ListArray&>(*batch->column(6));
+  const auto& f8vals = static_cast<const arrow::DoubleArray&>(*f8arr.values());
+  ASSERT_EQ(f8arr.value_length(0), 2);
+  EXPECT_DOUBLE_EQ(f8vals.Value(f8arr.value_offset(0)), 1.0);
+  EXPECT_DOUBLE_EQ(f8vals.Value(f8arr.value_offset(0) + 1), 2.0);
+  ASSERT_EQ(f8arr.value_length(1), 1);
+  EXPECT_DOUBLE_EQ(f8vals.Value(f8arr.value_offset(1)), 3.0);
+
+  // NOT NULL TEXT[] DICT — this path additionally used to drop the dictionary
+  // memo entirely, emitting indices into an empty dictionary
+  const auto& tarr = static_cast<const arrow::ListArray&>(*batch->column(7));
+  const std::vector<std::vector<std::string>> expected_tarr = {{"p", "q"},
+                                                             {"r", "s", "t"}};
+  ASSERT_EQ(tarr.length(), 2);
+  for (int64_t row = 0; row < tarr.length(); row++) {
+    const auto slice = tarr.value_slice(row);
+    const auto* dict = dynamic_cast<arrow::DictionaryArray*>(slice.get());
+    ASSERT_TRUE(dict);
+    ASSERT_EQ(dict->indices()->length(), static_cast<int64_t>(expected_tarr[row].size()));
+    for (int64_t j = 0; j < dict->indices()->length(); j++) {
+      EXPECT_EQ(dict->dictionary()
+                    ->GetScalar(dict->GetValueIndex(j))
+                    .ValueOrDie()
+                    ->ToString(),
+                expected_tarr[row][j]);
+    }
+  }
+
+  deallocate_df(data_frame, ExecutorDeviceType::CPU);
+}
+
+// Literal projections type as NOT NULL columns — these exact query shapes
+// segfaulted the server before the fix.
+TEST_F(ArrowIpcBasic, IpcCpuLiteralProjections) {
+  const std::vector<std::pair<const char*, int64_t>> queries = {
+      {"SELECT 1 AS answer, 'hello' AS greeting;", 1},
+      {"SELECT 1.5 AS dec_lit;", 1},
+      {"SELECT 'a' AS s;", 1},
+      {"SELECT 1 AS x UNION ALL SELECT 2;", 2},
+      {"SELECT 1.0 AS x UNION ALL SELECT 2.0;", 2},
+  };
+  for (const auto& [sql, expected_rows] : queries) {
+    auto data_frame = execute_arrow_ipc(sql, ExecutorDeviceType::CPU);
+    ASSERT_TRUE(data_frame.df_size > 0) << sql;
+    auto df =
+        ArrowOutput(data_frame, ExecutorDeviceType::CPU, TArrowTransport::SHARED_MEMORY);
+    ASSERT_TRUE(df.record_batch) << sql;
+    EXPECT_EQ(df.record_batch->num_rows(), expected_rows) << sql;
+    deallocate_df(data_frame, ExecutorDeviceType::CPU);
+  }
 }
 
 TEST_F(ArrowIpcBasic, IpcGpu) {

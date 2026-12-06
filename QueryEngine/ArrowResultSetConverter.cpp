@@ -1569,6 +1569,7 @@ void appendToListColumnBuilder<arrow::StringDictionaryBuilder, int64_t>(
     for (size_t i = 0; i < vec2d.size(); i++) {
       auto& vec1d = vec2d[i];
       ARROW_THROW_NOT_OK(list_builder->Append());
+      ARROW_THROW_NOT_OK(value_builder->InsertMemoValues(*column_builder.string_array));
       remap_string_values(column_builder, {}, vec1d);
       ARROW_THROW_NOT_OK(value_builder->AppendIndices(vec1d.data(), vec1d.size()));
     }
