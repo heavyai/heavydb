@@ -25,6 +25,7 @@
 #include "ParquetDetectStringEncoder.h"
 #include "ParquetFixedLengthArrayEncoder.h"
 #include "ParquetFixedLengthEncoder.h"
+#include "GeoParquetMetadata.h"
 #include "ParquetGeospatialEncoder.h"
 #include "ParquetGeospatialImportEncoder.h"
 #include "ParquetStringEncoder.h"
@@ -834,7 +835,8 @@ std::shared_ptr<ParquetEncoder> create_parquet_geospatial_encoder(
     std::list<std::unique_ptr<ChunkMetadata>>& chunk_metadata,
     const bool is_metadata_scan,
     const bool is_for_import,
-    const bool geo_validate_geometry) {
+    const bool geo_validate_geometry,
+    const GeoEncoding geo_encoding = GeoEncoding::WKT) {
   auto column_type = omnisci_column->columnType;
   if (column_type.get_type() == kPOINT &&
       (parquet_column->physical_type() == parquet::Type::DOUBLE ||
@@ -872,7 +874,8 @@ std::shared_ptr<ParquetEncoder> create_parquet_geospatial_encoder(
                                                             geo_validate_geometry);
   }
   if (is_metadata_scan) {
-    return std::make_shared<ParquetGeospatialEncoder>(geo_validate_geometry);
+    return std::make_shared<ParquetGeospatialEncoder>(geo_validate_geometry,
+                                                      geo_encoding);
   }
   for (auto chunks_iter = chunks.begin(); chunks_iter != chunks.end(); ++chunks_iter) {
     chunk_metadata.emplace_back(std::make_unique<ChunkMetadata>());
@@ -880,7 +883,35 @@ std::shared_ptr<ParquetEncoder> create_parquet_geospatial_encoder(
     chunk_metadata_ptr->sqlType = chunks_iter->getColumnDesc()->columnType;
   }
   return std::make_shared<ParquetGeospatialEncoder>(
-      chunks, chunk_metadata, geo_validate_geometry);
+      chunks, chunk_metadata, geo_validate_geometry, geo_encoding);
+}
+
+
+// geo_encoding_for_column — the GeoParquet kv-metadata decision for
+// one column: WKB when declared with that encoding, WKT otherwise
+// (the historical heavydb assumption). Declared-but-native encodings
+// (point/linestring/polygon struct encodings from the 1.1 spec) fail
+// loud — silent misdecode is worse than an honest unsupported error.
+// No geo metadata at all yields WKT, preserving pre-existing behavior
+// for string-column geometries.
+GeoEncoding geo_encoding_for_column(const ReaderPtr& file_reader,
+                                    const std::string& column_name) {
+  const auto kv =
+      file_reader->parquet_reader()->metadata()->key_value_metadata();
+  const auto geo = parseGeoParquetMetadata(kv);
+  const auto encoding = geo.encodingFor(column_name);
+  if (!encoding.has_value()) {
+    return GeoEncoding::WKT;
+  }
+  if (encoding.value() == "WKB") {
+    return GeoEncoding::WKB;
+  }
+  if (encoding.value() == "WKT") {
+    return GeoEncoding::WKT;
+  }
+  throw std::runtime_error(
+      "GeoParquet encoding '" + encoding.value() + "' for column '" +
+      column_name + "' is not supported — only WKB and WKT encodings are currently readable");
 }
 
 // forward declare `create_parquet_array_encoder`: `create_parquet_encoder` and
@@ -938,7 +969,8 @@ std::shared_ptr<ParquetEncoder> create_parquet_encoder(
     const bool is_metadata_scan,
     const bool is_for_import,
     const bool is_for_detect,
-    const bool geo_validate_geometry) {
+    const bool geo_validate_geometry,
+    const GeoEncoding geo_encoding = GeoEncoding::WKT) {
   CHECK(!(is_metadata_scan && is_for_import));
   auto buffer = chunks.empty() ? nullptr : chunks.begin()->getBuffer();
   if (auto encoder = create_parquet_geospatial_encoder(omnisci_column,
@@ -947,7 +979,8 @@ std::shared_ptr<ParquetEncoder> create_parquet_encoder(
                                                        chunk_metadata,
                                                        is_metadata_scan,
                                                        is_for_import,
-                                                       geo_validate_geometry)) {
+                                                       geo_validate_geometry,
+                                                       geo_encoding)) {
     return encoder;
   }
   if (auto encoder = create_parquet_array_encoder(omnisci_column,
@@ -1769,11 +1802,23 @@ MaxRowGroupSizeStats validate_column_mapping_and_row_group_metadata(
           bool is_all_nulls = stats->null_count() == column_chunk->num_values();
           bool is_list =
               is_valid_parquet_list_column(file_metadata->schema()->Column(pcol_idx));
+          // Opaque binary columns (BYTE_ARRAY / FIXED_LEN_BYTE_ARRAY with no
+          // logical type — GeoParquet WKB geometry being the common case) can
+          // never carry min/max statistics: the sort order is undefined for
+          // them, so no writer emits them. Requiring stats here makes every
+          // WKB-bearing GeoParquet file unqueryable regardless of writer.
+          // Exempting them degrades row-group pruning for that column only —
+          // never correctness — matching the all-nulls and list exemptions.
+          const auto* col_schema = file_metadata->schema()->Column(pcol_idx);
+          bool is_opaque_binary =
+              col_schema->logical_type()->is_none() &&
+              (col_schema->physical_type() == parquet::Type::BYTE_ARRAY ||
+               col_schema->physical_type() == parquet::Type::FIXED_LEN_BYTE_ARRAY);
           // Given a list, it is possible it has no min or max if it is comprised
           // only of empty lists & nulls. This can not be detected by comparing
           // the null count; therefore we afford list types the benefit of the
           // doubt in this situation.
-          if (!(stats->HasMinMax() || is_all_nulls || is_list)) {
+          if (!(stats->HasMinMax() || is_all_nulls || is_list || is_opaque_binary)) {
             contains_metadata = false;
           }
         }
@@ -1980,6 +2025,10 @@ std::list<std::unique_ptr<ChunkMetadata>> LazyParquetChunkLoader::appendRowGroup
 
   const bool geo_validate_geometry =
       foreign_table_->getOptionAsBool(ForeignTable::GEO_VALIDATE_GEOMETRY_KEY);
+  const auto scan_geo_encoding =
+      column_descriptor->columnType.is_geometry()
+          ? geo_encoding_for_column(first_file_reader, first_parquet_column_descriptor->name())
+          : GeoEncoding::WKT;
   auto encoder = create_parquet_encoder(column_descriptor,
                                         first_parquet_column_descriptor,
                                         chunks,
@@ -1988,7 +2037,8 @@ std::list<std::unique_ptr<ChunkMetadata>> LazyParquetChunkLoader::appendRowGroup
                                         false,
                                         false,
                                         is_for_detect,
-                                        geo_validate_geometry);
+                                        geo_validate_geometry,
+                                        scan_geo_encoding);
   CHECK(encoder.get());
 
   if (rejected_row_indices) {  // error tracking is enabled
@@ -2186,6 +2236,58 @@ std::list<std::unique_ptr<ChunkMetadata>> LazyParquetChunkLoader::appendRowGroup
   VLOG(1) << " Parquet data conversion time: " << encoding_timer_ms.elapsed() << "ms";
 
   return chunk_metadata;
+}
+
+
+SQLTypes sql_type_for_geoparquet_geometry_types(
+    const std::vector<std::string>& geometry_types,
+    const std::string& column_name) {
+  auto base_type = [](const std::string& gt) -> SQLTypes {
+    if (gt == "Point" || gt == "MultiPoint") {
+      return kMULTIPOINT;
+    }
+    if (gt == "LineString" || gt == "MultiLineString") {
+      return kMULTILINESTRING;
+    }
+    if (gt == "Polygon" || gt == "MultiPolygon") {
+      return kMULTIPOLYGON;
+    }
+    throw std::runtime_error("GeoParquet geometry type '" + gt +
+                             "' is not supported");
+  };
+  if (geometry_types.empty()) {
+    // declared geometry without type detail — the most permissive
+    // family is unknowable; MULTIPOLYGON cannot hold points. Default
+    // to the promoted family only when the scan later agrees, but at
+    // detect time the honest answer is: cannot infer.
+    throw std::runtime_error(
+        "GeoParquet column '" + column_name +
+        "' declares no geometry_types — cannot infer a geometry type");
+  }
+  SQLTypes result = base_type(geometry_types[0]);
+  for (size_t i = 1; i < geometry_types.size(); ++i) {
+    const SQLTypes next = base_type(geometry_types[i]);
+    if (next != result) {
+      throw std::runtime_error(
+          "GeoParquet column '" + column_name +
+          "' mixes geometry families — heavydb geo columns are single-family; "
+          "specify the column type manually");
+    }
+  }
+  // single-type declarations map to the unpromoted type for fidelity
+  if (geometry_types.size() == 1) {
+    const auto& gt = geometry_types[0];
+    if (gt == "Point") {
+      return kPOINT;
+    }
+    if (gt == "LineString") {
+      return kLINESTRING;
+    }
+    if (gt == "Polygon") {
+      return kPOLYGON;
+    }
+  }
+  return result;
 }
 
 SQLTypeInfo LazyParquetChunkLoader::suggestColumnMapping(
@@ -2559,10 +2661,32 @@ DataPreview LazyParquetChunkLoader::previewFiles(const std::vector<std::string>&
     }
 
     PreviewContext preview_context;
+    const auto geo_metadata =
+        parseGeoParquetMetadata(first_file_metadata->key_value_metadata());
     for (int i = 0; i < num_columns; ++i) {
       auto col = first_file_metadata->schema()->Column(i);
       ColumnDescriptor& cd = preview_context.column_descriptors.emplace_back();
       auto sql_type = LazyParquetChunkLoader::suggestColumnMapping(col);
+      // GeoParquet metadata overrides the physical-type guess: a WKB
+      // binary column declared as geometry in the footer is typed as
+      // the geometry it is rather than TEXT.
+      if (const auto* geo_col = geo_metadata.columnNamed(col->name());
+          geo_col != nullptr &&
+          (geo_col->encoding == "WKB" || geo_col->encoding == "WKT")) {
+        // CRS coherence step 2: stamp the declared CRS as the column
+        // SRID (input == output — no reprojection anywhere). 0 means the
+        // file declares no crs member; per plan this is "unknown", not a
+        // false-confident 4326. kENCODING_NONE is retained — GEOINT32
+        // quantization is a lon/lat grid and must never touch projected
+        // coordinates.
+        const int epsg = epsg_from_projjson_crs(geo_col->crs.value_or(""));
+        sql_type = SQLTypeInfo(
+            sql_type_for_geoparquet_geometry_types(geo_col->geometry_types,
+                                                   col->name()),
+            epsg,
+            epsg,
+            false);
+      }
       cd.columnType = sql_type;
       cd.columnName =
           sql_type.is_array() ? col->path()->ToDotVector()[0] + "_array" : col->name();
