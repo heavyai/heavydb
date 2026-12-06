@@ -9,6 +9,8 @@
 #include <aws/s3/S3ClientConfiguration.h>
 #include <aws/s3/S3EndpointProvider.h>
 #include <aws/s3/model/ListObjectsV2Request.h>
+#include <aws/s3/model/ListObjectsV2Result.h>
+#include <aws/s3/model/Object.h>
 
 #include <boost/filesystem.hpp>
 
@@ -102,14 +104,14 @@ std::shared_ptr<Aws::Auth::AWSCredentialsProvider> get_credentials(
 
 namespace {
 Aws::S3::Model::ListObjectsV2Outcome s3_list_objects_v2(
-    const std::unique_ptr<Aws::S3::S3Client>& s3_client,
+    const std::shared_ptr<Aws::S3::S3Client>& s3_client,
     const Aws::S3::Model::ListObjectsV2Request& objects_request) {
   auto timer = DEBUG_TIMER(__func__);
   return s3_client->ListObjectsV2(objects_request);
 }
 }  // namespace
 
-std::vector<S3FileInfo> list_files_s3(const std::unique_ptr<Aws::S3::S3Client>& s3_client,
+std::vector<S3FileInfo> list_files_s3(const std::shared_ptr<Aws::S3::S3Client>& s3_client,
                                       const std::string& prefix_name,
                                       const std::string& bucket_name,
                                       const shared::FilePathOptions& options) {
@@ -117,42 +119,52 @@ std::vector<S3FileInfo> list_files_s3(const std::unique_ptr<Aws::S3::S3Client>& 
   std::vector<S3FileInfo> file_infos;
   objects_request.WithBucket(bucket_name);
   objects_request.WithPrefix(prefix_name);
-  auto list_objects_outcome = s3_list_objects_v2(s3_client, objects_request);
-  if (list_objects_outcome.IsSuccess()) {
-    auto object_list = list_objects_outcome.GetResult().GetContents();
-    if (0 == object_list.size()) {
-      throw_file_not_found_error(get_file_path(bucket_name, prefix_name));
-    }
-    object_list = s3_objects_filter_sort_files(object_list, options);
 
-    // Instantiate FileReaderS3 for each valid object
-    for (auto const& obj : object_list) {
-      std::string objkey = obj.GetKey().c_str();
+  // Page through the whole listing — ListObjectsV2 caps at 1000 keys per call.
+  Aws::S3::Model::ListObjectsV2Result list_objects_result;
+  Aws::Vector<Aws::S3::Model::Object> all_objects;
+  do {
+    auto list_objects_outcome = s3_list_objects_v2(s3_client, objects_request);
+    if (!list_objects_outcome.IsSuccess()) {
+      if (list_objects_outcome.GetError().GetResponseCode() ==
+          Aws::Http::HttpResponseCode::NOT_FOUND) {
+        throw_file_not_found_error(get_file_path(bucket_name, prefix_name));
+      } else {
+        throw_file_access_error(
+            get_file_path(bucket_name, prefix_name),
+            get_error_message(list_objects_outcome.GetError().GetExceptionName(),
+                              list_objects_outcome.GetError().GetMessage()));
+      }
+    }
+    list_objects_result = list_objects_outcome.GetResult();
+    for (auto const& obj : list_objects_result.GetContents()) {
+      all_objects.push_back(obj);
+    }
+    objects_request.SetContinuationToken(list_objects_result.GetNextContinuationToken());
+  } while (list_objects_result.GetIsTruncated());
 
-      // skip keys with trailing / (directories) or basename with heading '.'
-      // (hidden/system files)
-      boost::filesystem::path path{objkey};
-      if (0 == obj.GetSize()) {
-        continue;
-      }
-      if ('/' == objkey.back()) {
-        continue;
-      }
-      if ('.' == path.filename().string().front()) {
-        continue;
-      }
-      file_infos.emplace_back(S3FileInfo(objkey, obj.GetSize()));
+  if (0 == all_objects.size()) {
+    throw_file_not_found_error(get_file_path(bucket_name, prefix_name));
+  }
+  auto object_list = s3_objects_filter_sort_files(all_objects, options);
+
+  // Instantiate FileReaderS3 for each valid object
+  for (auto const& obj : object_list) {
+    std::string objkey = obj.GetKey().c_str();
+
+    // skip keys with trailing / (directories) or basename with heading '.'
+    // (hidden/system files)
+    boost::filesystem::path path{objkey};
+    if (0 == obj.GetSize()) {
+      continue;
     }
-  } else {
-    if (list_objects_outcome.GetError().GetResponseCode() ==
-        Aws::Http::HttpResponseCode::NOT_FOUND) {
-      throw_file_not_found_error(get_file_path(bucket_name, prefix_name));
-    } else {
-      throw_file_access_error(
-          get_file_path(bucket_name, prefix_name),
-          get_error_message(list_objects_outcome.GetError().GetExceptionName(),
-                            list_objects_outcome.GetError().GetMessage()));
+    if ('/' == objkey.back()) {
+      continue;
     }
+    if ('.' == path.filename().string().front()) {
+      continue;
+    }
+    file_infos.emplace_back(S3FileInfo(objkey, obj.GetSize()));
   }
   return file_infos;
 }
