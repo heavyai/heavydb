@@ -1535,7 +1535,15 @@ void appendToColumnBuilder<arrow::Decimal128Builder, int64_t>(
   auto typed_builder =
       dynamic_cast<arrow::Decimal128Builder*>(column_builder.builder.get());
   CHECK(typed_builder);
-<<<<<<< HEAD
+  if (const auto* exact =
+          boost::get<std::vector<result_set::FinalizedDecimalTarget>>(&values)) {
+    for (const auto& value : *exact) {
+      ARROW_THROW_NOT_OK(result_set::appendFinalizedDecimal(
+          *typed_builder, value, column_builder.field->nullable()));
+    }
+    return;
+  }
+  const auto& vals = boost::get<std::vector<int64_t>>(values);
   if (column_builder.field->nullable()) {
     CHECK(is_valid.get());
     CHECK_EQ(is_valid->size(), vals.size());
@@ -1611,7 +1619,7 @@ void appendToColumnBuilder<arrow::StringDictionary32Builder, int32_t>(
     const bool valid = !is_valid || (*is_valid)[i];
     if ((column_builder.string_remap_mode == ArrowStringRemapMode::ALL_STRINGS_REMAPPED ||
          val < 0) &&
-<<<<<<< HEAD
+        valid) {
       vals[i] = column_builder.string_remapping.at(val);
     }
   }
@@ -1669,12 +1677,20 @@ void appendToListColumnBuilder(ArrowResultSetConverter::ColumnBuilder& column_bu
       }
     }
   } else {
-<<<<<<< HEAD
+    for (const auto& val : vals) {
+      std::vector<uint8_t> bitmap(val.size());
+      std::transform(val.begin(), val.end(), bitmap.begin(), [](VALUE_TYPE pvalue) {
+        return static_cast<VALUE_TYPE>(pvalue) != null_type<VALUE_TYPE>::value;
+      });
       ARROW_THROW_NOT_OK(list_builder->Append());
       if constexpr (std::is_same_v<BUILDER_TYPE, arrow::BooleanBuilder>) {
         std::vector<uint8_t> bval(val.size());
         std::copy(val.begin(), val.end(), bval.begin());
-<<<<<<< HEAD
+        ARROW_THROW_NOT_OK(
+            value_builder->AppendValues(bval.data(), bval.size(), bitmap.data()));
+      } else {
+        ARROW_THROW_NOT_OK(
+            value_builder->AppendValues(val.data(), val.size(), bitmap.data()));
       }
     }
   }
@@ -1716,7 +1732,16 @@ void appendToListColumnBuilder<arrow::StringDictionaryBuilder, int64_t>(
       }
     }
   } else {
-<<<<<<< HEAD
+    for (auto& vec1d : vec2d) {
+      std::vector<uint8_t> bitmap(vec1d.size());
+      std::transform(vec1d.begin(), vec1d.end(), bitmap.begin(), [](int64_t pvalue) {
+        return pvalue != null_type<int32_t>::value;
+      });
+      ARROW_THROW_NOT_OK(list_builder->Append());
+      ARROW_THROW_NOT_OK(value_builder->InsertMemoValues(*column_builder.string_array));
+      remap_string_values(column_builder, bitmap, vec1d);
+      ARROW_THROW_NOT_OK(value_builder->AppendIndices(
+          vec1d.data(), static_cast<int64_t>(vec1d.size()), bitmap.data()));
     }
   }
 }
