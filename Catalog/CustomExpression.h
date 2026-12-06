@@ -35,14 +35,18 @@ struct CustomExpression {
 
   static std::string dataSourceTypeToString(DataSourceType type_enum) {
     // Only table data source type is currently supported
-    CHECK(type_enum == DataSourceType::TABLE)
-        << "Unexpected data source type: " << static_cast<int>(type_enum);
+    if (type_enum != DataSourceType::TABLE) {
+      throw std::runtime_error("Unexpected data source type: " +
+                               std::to_string(static_cast<int>(type_enum)));
+    }
     return "TABLE";
   }
 
   static DataSourceType dataSourceTypeFromString(const std::string& type_str) {
     // Only table data source type is currently supported
-    CHECK_EQ(type_str, "TABLE");
+    if (type_str != "TABLE") {
+      throw std::runtime_error("Unexpected data source type string: " + type_str);
+    }
     return DataSourceType::TABLE;
   }
 
