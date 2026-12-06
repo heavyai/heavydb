@@ -622,6 +622,13 @@ list(APPEND SANITY_TEST_PROGRAMS OmniSQLUtilitiesTest)
 
 ##########
 
+add_executable(OrderedCommitterTest OrderedCommitterTest.cpp)
+target_link_libraries(OrderedCommitterTest gtest Logger Shared ${Boost_LIBRARIES})
+add_test(OrderedCommitterTest OrderedCommitterTest ${TEST_ARGS})
+list(APPEND SANITY_TEST_PROGRAMS OrderedCommitterTest)
+
+##########
+
 list(LENGTH SANITY_TEST_PROGRAMS _P3_END_P)
 list(LENGTH SANITY_TESTS _P3_END_T)
 math(EXPR _P3_COUNT_P "${_P3_END_P} - ${_P3_START_P}")
