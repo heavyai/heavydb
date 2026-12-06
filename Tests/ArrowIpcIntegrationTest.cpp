@@ -22,6 +22,7 @@
 #include <thrift/transport/TBufferTransports.h>
 #include <thrift/transport/TSocket.h>
 #include <boost/program_options.hpp>
+#include <set>
 #include "Shared/SysDefinitions.h"
 #include "Shared/ThriftJSONProtocolInclude.h"
 
@@ -890,6 +891,57 @@ TEST_F(ArrowIpcBasic, IpcCpuLiteralProjections) {
         ArrowOutput(data_frame, ExecutorDeviceType::CPU, TArrowTransport::SHARED_MEMORY);
     ASSERT_TRUE(df.record_batch) << sql;
     EXPECT_EQ(df.record_batch->num_rows(), expected_rows) << sql;
+    deallocate_df(data_frame, ExecutorDeviceType::CPU);
+  }
+}
+
+// UNION ALL over dict-encoded columns produces rows whose raw string ids live in
+// per-branch dictionary namespaces while the merged output column advertises an
+// anonymous (literal) dict key. ResultSet::getUniqueStringsForDictEncodedTargetCol
+// must resolve each row's ids against the dict key of the storage that produced
+// it — resolving them all on the output column's key used to abort the server.
+TEST_F(ArrowIpcBasic, IpcCpuUnionDictColumns) {
+  // Dict-encoded column values UNION a literal not in that dictionary
+  {
+    auto data_frame = execute_arrow_ipc(
+        "SELECT tdict AS v FROM test_data_notnull UNION ALL SELECT 'zz_notindict';",
+        ExecutorDeviceType::CPU);
+    ASSERT_TRUE(data_frame.df_size > 0);
+    auto df =
+        ArrowOutput(data_frame, ExecutorDeviceType::CPU, TArrowTransport::SHARED_MEMORY);
+    ASSERT_TRUE(df.record_batch);
+    ASSERT_EQ(df.record_batch->num_rows(), 3);
+    const auto& col =
+        static_cast<const arrow::DictionaryArray&>(*df.record_batch->column(0));
+    std::set<std::string> values;
+    for (int64_t i = 0; i < col.length(); i++) {
+      values.insert(
+          col.dictionary()->GetScalar(col.GetValueIndex(i)).ValueOrDie()->ToString());
+    }
+    EXPECT_EQ(values,
+              (std::set<std::string>{"aa", "bb", "zz_notindict"}));
+    deallocate_df(data_frame, ExecutorDeviceType::CPU);
+  }
+  // Dict-encoded columns from two different dictionaries
+  {
+    auto data_frame = execute_arrow_ipc(
+        "SELECT tdict AS v FROM test_data_notnull UNION ALL SELECT t FROM "
+        "arrow_ipc_test WHERE t IS NOT NULL;",
+        ExecutorDeviceType::CPU);
+    ASSERT_TRUE(data_frame.df_size > 0);
+    auto df =
+        ArrowOutput(data_frame, ExecutorDeviceType::CPU, TArrowTransport::SHARED_MEMORY);
+    ASSERT_TRUE(df.record_batch);
+    ASSERT_EQ(df.record_batch->num_rows(), 6);
+    const auto& col =
+        static_cast<const arrow::DictionaryArray&>(*df.record_batch->column(0));
+    std::set<std::string> values;
+    for (int64_t i = 0; i < col.length(); i++) {
+      values.insert(
+          col.dictionary()->GetScalar(col.GetValueIndex(i)).ValueOrDie()->ToString());
+    }
+    EXPECT_EQ(values,
+              (std::set<std::string>{"aa", "bb", "foo", "bar", "hello", "world"}));
     deallocate_df(data_frame, ExecutorDeviceType::CPU);
   }
 }
