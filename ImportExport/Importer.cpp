@@ -5188,10 +5188,22 @@ bool Importer::gdalStatInternal(const std::string& path,
   Geospatial::GDAL::setAuthorizationTokens(copy_params.s3_config);
 
 #if (GDAL_VERSION_MAJOR > 2) || (GDAL_VERSION_MAJOR == 2 && GDAL_VERSION_MINOR >= 3)
-  // clear GDAL stat cache
-  // without this, file existence will be cached, even if authentication changes
-  // supposed to be available from GDAL 2.2.1 but our CentOS build disagrees
-  VSICurlClearCache();
+  // Clear the GDAL stat cache only when the S3 credentials changed —
+  // VSICurlClearCache() also drops the byte-range read cache, so calling it
+  // unconditionally on every stat would defeat /vsis3/ streaming caches.
+  {
+    static std::mutex auth_cache_mutex;
+    static std::string last_auth_signature;
+    const auto& sc = copy_params.s3_config;
+    const std::string auth_signature =
+        sc.region + '\x1f' + sc.endpoint + '\x1f' + sc.access_key + '\x1f' +
+        sc.secret_key + '\x1f' + sc.session_token;
+    std::lock_guard<std::mutex> guard(auth_cache_mutex);
+    if (auth_signature != last_auth_signature) {
+      VSICurlClearCache();
+      last_auth_signature = auth_signature;
+    }
+  }
 #endif
 
   // stat path
