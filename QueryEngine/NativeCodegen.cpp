@@ -76,91 +76,45 @@ float g_fraction_code_cache_to_evict = 0.2;
 
 #ifdef ENABLE_GEOS
 
-#include <llvm/Support/DynamicLibrary.h>
+#define GEOS_USE_ONLY_R_API
+#include <geos_c.h>
 
 #include "QueryEngine/WKB.h"
 
-// from Geospatial/GeosValidation.cpp
-extern std::unique_ptr<std::string> g_libgeos_so_filename;
-
-static llvm::sys::DynamicLibrary geos_dynamic_library;
 static std::mutex geos_init_mutex;
+static bool geos_checked = false;
 static bool geos_failed_to_load_previously = false;
 
 namespace {
 
-void load_geos_dynamic_library() {
+// GEOS is linked into the server binary at build time (statically by
+// default), so no DSO has to be located or loaded here: the symbols
+// referenced by GeosRuntime.bc resolve against the binary's exported dynamic
+// symbol table when the JIT links the runtime module. All that remains to do
+// lazily is the version check.
+void check_geos_version() {
   std::lock_guard<std::mutex> guard(geos_init_mutex);
 
   if (geos_failed_to_load_previously) {
     std::string exception_message(
-        "Failed to load GEOS library previously. See earlier error messages.");
+        "Invalid GEOS library version detected previously. See earlier error messages.");
     LOG(ERROR) << exception_message;
     throw std::runtime_error(exception_message);
   }
 
-  if (!geos_dynamic_library.isValid()) {
-    // validate filename
-    if (!g_libgeos_so_filename || g_libgeos_so_filename->empty()) {
-      LOG(WARNING) << "Misconfigured GEOS library file name, trying 'libgeos_c.so'";
-      g_libgeos_so_filename.reset(new std::string("libgeos_c.so"));
-    }
-    auto filename = *g_libgeos_so_filename;
-
-    auto log_ld_library_path = []() {
-      auto const* llp = getenv("LD_LIBRARY_PATH");
-      if (llp) {
-        LOG(ERROR) << "  LD_LIBRARY_PATH is set to '" << llp << "'";
-      } else {
-        LOG(ERROR) << "  LD_LIBRARY_PATH is unset";
-      }
-    };
-
-    // get handle to GEOS DSO
-    std::string error_message;
-    geos_dynamic_library =
-        llvm::sys::DynamicLibrary::getPermanentLibrary(filename.c_str(), &error_message);
-    if (!geos_dynamic_library.isValid()) {
-      std::string exception_message(
-          "Failed to load GEOS library. To use ST functions that require GEOS, ensure "
-          "that the GEOS library files are separately installed and that their location "
-          "is set in $LD_LIBRARY_PATH in the server environment.");
-      LOG(ERROR) << exception_message;
-      LOG(ERROR) << "  " << error_message;
-      log_ld_library_path();
-      throw std::runtime_error(exception_message);
-    }
-
-    // validate GEOS version
-    // any failure here permanently disables GEOS-backed ST functions
-    // @TODO(se) move version validation to startup
-    using PFN_GEOSversion = const char* (*)();
-    PFN_GEOSversion pfn_GEOSversion =
-        (PFN_GEOSversion)geos_dynamic_library.SearchForAddressOfSymbol("GEOSversion");
-    if (!pfn_GEOSversion) {
-      // report
-      std::string exception_message =
-          "Loaded GEOS library but failed to determine version. Version " +
-          Geospatial::geos_version_required() + " or higher is required.";
-      LOG(ERROR) << exception_message;
-      log_ld_library_path();
-      // don't try again
-      geos_failed_to_load_previously = true;
-      throw std::runtime_error(exception_message);
-    }
-    std::string geos_version = pfn_GEOSversion();
+  if (!geos_checked) {
+    std::string geos_version = GEOSversion();
     if (!Geospatial::geos_validate_version(geos_version)) {
-      // report
       std::string exception_message =
           "Invalid GEOS library version found (" + geos_version + "). Version " +
           Geospatial::geos_version_required() + " or higher is required.";
       LOG(ERROR) << exception_message;
-      log_ld_library_path();
       // don't try again
       geos_failed_to_load_previously = true;
       throw std::runtime_error(exception_message);
     }
-    LOG(INFO) << "Loaded GEOS library v" << geos_version
+    geos_checked = true;
+    LOG(INFO) << "Using linked GEOS library v" << geos_version
               << ". GEOS-backed ST functions enabled.";
   }
 }
@@ -559,7 +513,7 @@ std::shared_ptr<CompilationContext> Executor::optimizeAndCodegenCPU(
 
   if (cgen_state_->needs_geos_) {
 #ifdef ENABLE_GEOS
-    load_geos_dynamic_library();
+    check_geos_version();
 
     // Read geos runtime module and bind GEOS API function references to GEOS library
     auto rt_geos_module_copy = llvm::CloneModule(

@@ -69,7 +69,8 @@ while (( $# )); do
             ;;
         --libgeos-path)
             shift
-            LIBGEOS_PATH="$1" ;;
+            echo "WARN: --libgeos-path is deprecated and ignored: GEOS is linked into the heavydb binary." >&2
+            ;;
         --non-interactive)
             ;;
         --disable-open-frontend)
@@ -118,22 +119,6 @@ if ! export_nvidia_graphics_env; then
   echo -e "${YELLOW}Warning: ${NORMAL}Cannot find the Nvidia Vulkan driver manifest file \"nvidia_icd.json\" in the expected system directories. As a result the backend renderer may not work.
   Please verify that the nvidia driver and vulkan loader are installed appropriately.
   See: ${LBLUE}https://docs.omnisci.com/troubleshooting/vulkan-graphics-api-beta#bare-metal-installs${NORMAL} for some installation and troubleshooting tips."
-fi
-
-# prepend libgeos DSO path to $LD_LIBRARY_PATH if valid
-if [ ! -z "${LIBGEOS_PATH}" ] ; then
-    if [ -d ${LIBGEOS_PATH} ] ; then
-        echo "Will use libgeos from ${LIBGEOS_PATH}"
-        if [ -z ${LD_LIBRARY_PATH} ] ; then
-            export LD_LIBRARY_PATH=${LIBGEOS_PATH}
-        else
-            export LD_LIBRARY_PATH=${LIBGEOS_PATH}:${LD_LIBRARY_PATH}
-        fi
-    else
-        echo "WARN: libgeos path does not exist or is not a directory, ignoring: --libgeos-path ${LIBGEOS_PATH}" >&2
-    fi
-else
-    echo "WARN: libgeos path not specified. Some SQL 'ST' functions will not be available." >&2
 fi
 
 ./bin/heavydb $MAPD_DATA $RO --port $MAPD_TCP_PORT --http-port $MAPD_HTTP_PORT --calcite-port $MAPD_CALCITE_PORT $CONFIG $VERBOSE ${FORWARDED_ARGS[@]} &

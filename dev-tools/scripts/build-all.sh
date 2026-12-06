@@ -11,7 +11,7 @@ _do_build() {
   local want_heavyiq="$1"
   shift
 
-  local want_immerse=1 want_webserver=1 want_geos_dsos=1
+  local want_immerse=1 want_webserver=1
   local ref="" heavyiq_ref="" immerse_ref="" webserver_ref="" pyheavydb_ref=""
   local pyheavydb_source="project"
   local repos_dir="" distro="ubuntu22.04" cuda_version="" component_dir=""
@@ -116,7 +116,6 @@ _do_build() {
   fi
   [ "$want_immerse" -eq 1 ]   && _build_immerse   "$repos_dir" "${immerse_ref:-$ref}"   "$component_dir" "$deps_image"
   [ "$want_webserver" -eq 1 ] && _build_webserver "$repos_dir" "${webserver_ref:-$ref}" "$component_dir" "$deps_image"
-  [ "$want_geos_dsos" -eq 1 ] && _build_geos_dsos "$component_dir" "$deps_image"
 
   # Build heavydb, passing through all options and selecting the components we built.
   local heavydb_args=(
@@ -177,7 +176,7 @@ cmd_build_all() {
       cat <<'EOF'
 Usage: dev-tools/dev.sh build all [options]
 
-Builds ALL components from source (heavyiq, immerse, webserver, geos-dsos),
+Builds ALL components from source (heavyiq, immerse, webserver),
 then builds heavydb, bundles them, and builds docs. To build without HeavyIQ
 use "dev-tools/dev.sh build" instead.
 
@@ -238,12 +237,11 @@ cmd_build() {
 Usage: dev-tools/dev.sh build [target] [options]
 
 Targets:
-  (none)              Build immerse + webserver + geos-dsos + heavydb + docs (default)
+  (none)              Build immerse + webserver + heavydb + docs (default)
   all                 Build ALL components (including heavyiq) + heavydb + docs
   immerse             Build just the Immerse frontend component
   webserver           Build just the web server component
   heavyiq             Build just the HeavyIQ component
-  geos-dsos           Build just the GEOS DSO component
   docs                Build Sphinx developer docs (optional Doxygen if available)
   heavydb             Build heavydb only (bundles existing component outputs)
   image               Build a product Docker image from a pre-existing tarball
@@ -258,7 +256,7 @@ EOF
       _do_build 0 "$@" ;;
     all)
       shift; cmd_build_all "$@" ;;
-    immerse|webserver|heavyiq|geos-dsos)
+    immerse|webserver|heavyiq)
       shift; cmd_build_component "$target" "$@" ;;
     docs)
       shift; cmd_build_docs "$@" ;;

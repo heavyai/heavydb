@@ -117,7 +117,9 @@ class CommandLineOptions {
   std::string allowed_export_paths{};
 
 #ifdef ENABLE_GEOS
-  std::string libgeos_so_filename = {"libgeos_c.so"};
+  // Deprecated: GEOS is linked into the server binary. Accepted and ignored
+  // for backward compatibility; a non-empty value logs a deprecation warning.
+  std::string libgeos_so_filename{};
 #endif
 
 #ifdef HAVE_TORCH_TFS

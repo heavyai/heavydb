@@ -32,4 +32,4 @@ endif()
 
 add_library(Geospatial Compression.cpp Types.cpp GDAL.cpp GeosValidation.cpp GeosVersion.cpp H3Shim.cpp)
 find_library(H3_LIB h3)
-target_link_libraries(Geospatial Shared ${GDAL_LIBRARIES} ${CURL_LIBRARIES} ${GDAL_EXTRA_LIBRARIES} ${H3_LIB})
+target_link_libraries(Geospatial Shared ${GDAL_LIBRARIES} ${CURL_LIBRARIES} ${GDAL_EXTRA_LIBRARIES} ${H3_LIB} ${GEOS_LIBRARIES})

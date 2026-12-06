@@ -21,7 +21,7 @@
 | double-conversion | [BSD-like](<https://raw.githubusercontent.com/google/double-conversion/master/COPYING>) | Folly |
 | earcut.hpp | [ISC](<https://raw.githubusercontent.com/mapbox/earcut.hpp/master/LICENSE>) | Omniverse Export Polygon Triangulation |
 | gdal | [MIT](<https://raw.githubusercontent.com/OSGeo/gdal/master/LICENSE.TXT>) | GDAL, Geospatial import |
-| geos | [LGPLv2.1](<https://raw.githubusercontent.com/libgeos/geos/master/COPYING>) | Geo support, dynamic linked |
+| geos | [LGPLv2.1](<https://raw.githubusercontent.com/libgeos/geos/master/COPYING>) | Geo support, statically linked (relinkable via source build) |
 | gflags | [BSD-like](<https://raw.githubusercontent.com/gflags/gflags/master/COPYING.txt>) | Folly |
 | GLFW | [zlib](https://raw.githubusercontent.com/glfw/glfw/master/LICENSE.md) | Rendering tools |
 | GLM | [MIT](<https://raw.githubusercontent.com/g-truc/glm/master/copying.txt>) | Rendering support |

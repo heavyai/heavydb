@@ -896,17 +896,32 @@ function install_gdal_and_pdal() {
     check_artifact_cleanup PDAL-${PDAL_VERSION}-src.tar.bz2 PDAL-${PDAL_VERSION}-src
 }
 
-GEOS_VERSION=3.11.1
+GEOS_VERSION=3.15.1
 
 function install_geos() {
     download https://download.osgeo.org/geos/geos-${GEOS_VERSION}.tar.bz2
     tar xvf geos-${GEOS_VERSION}.tar.bz2
     pushd geos-${GEOS_VERSION}
+    # Shared build: kept for other deps/tools that consume geos-config or
+    # link libgeos_c.so at build time.
     mkdir build
     pushd build
     cmake .. -DCMAKE_BUILD_TYPE=Release \
              -DCMAKE_INSTALL_PREFIX=${PREFIX} \
              -DBUILD_SHARED_LIBS=on \
+             -DBUILD_GEOSOP=off \
+             -DBUILD_TESTING=off
+    cmake_build_and_install
+    popd
+    # Static build: heavydb links libgeos_c/libgeos statically so the shipped
+    # binary carries a pinned GEOS with no runtime .so dependency (GEOS
+    # predicate behavior varies between versions; pinning keeps results
+    # reproducible).
+    mkdir build-static
+    pushd build-static
+    cmake .. -DCMAKE_BUILD_TYPE=Release \
+             -DCMAKE_INSTALL_PREFIX=${PREFIX} \
+             -DBUILD_SHARED_LIBS=off \
              -DBUILD_GEOSOP=off \
              -DBUILD_TESTING=off
     cmake_build_and_install

@@ -27,7 +27,7 @@ Builds a local deps container image (~2 hours).
 
 ---
 
-### `build immerse / webserver / heavyiq / geos-dsos`
+### `build immerse / webserver / heavyiq`
 
 Builds a single component artifact.
 
@@ -215,7 +215,7 @@ inside it. Use this to reproduce exact CI behaviour without a local build.
 
 ### Deps image (`_resolve_deps_image`)
 
-Called by: `build heavydb`, `build [all]`, `build immerse/webserver/heavyiq/geos-dsos`, `test`, `shell`.
+Called by: `build heavydb`, `build [all]`, `build immerse/webserver/heavyiq`, `test`, `shell`.
 
 Scans local Docker images matching `ghcr.io/heavyai/heavydb/core-build-*-<lib_type>-*-<arch>`.
 Filters by `--distro` and `--cuda-version` when supplied. Deduplicates by image ID (multiple tags of the same image count as one; when an image has multiple tags, the one listed first by `docker images` is used). Errors if:

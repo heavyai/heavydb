@@ -325,83 +325,6 @@ _build_webserver() {
   echo "WebServer artifact: $output_dir/${tarball}" >&2
 }
 
-_build_geos_dsos() {
-  local output_dir="$1" deps_image="$2"
-  
-  local geos_version
-  geos_version=$(grep '^GEOS_VERSION=' "$REPO_ROOT/scripts/common-functions.sh" | cut -d= -f2)
-  [ -n "$geos_version" ] || { echo "ERROR: GEOS_VERSION not found in scripts/common-functions.sh" >&2; exit 1; }
-
-  local geos_cache="${HEAVYAI_DEV_CACHE:-$(cd "$REPO_ROOT/.." && pwd)/.heavyai-dev}/geos"
-  mkdir -p "$geos_cache" "$output_dir"
-
-  echo "Building GEOS DSOs (version ${geos_version}) in deps container..." >&2
-  _run_logged "geos-dsos" "${_BUILD_LOG_DIR}/geos-dsos.log" \
-    docker run --rm \
-      -v "$REPO_ROOT:/src:ro" \
-      -v "$output_dir:/out" \
-      -v "$geos_cache:/cache" \
-      -w /out \
-      -e USER=root \
-      -e GEOS_VERSION="$geos_version" \
-      "$deps_image" \
-      bash -c '
-        set -euo pipefail
-        source /usr/local/mapd-deps/mapd-deps.sh
-
-        NPROC=$(nproc 2>/dev/null || echo 8)
-        [ "$NPROC" -gt 24 ] && NPROC=24
-
-        source /etc/os-release
-        OS=${ID}${VERSION_ID}
-        ARCH=$(uname -m)
-        FILENAME=heavydb-libgeos-${OS}-${ARCH}.tar
-
-        rm -rf "geos-${GEOS_VERSION}.tar.bz2" "geos-${GEOS_VERSION}"
-
-        wget -q "https://download.osgeo.org/geos/geos-${GEOS_VERSION}.tar.bz2"
-        tar xf "geos-${GEOS_VERSION}.tar.bz2"
-
-        pushd "geos-${GEOS_VERSION}"
-
-        mkdir build install
-
-        pushd build
-        cmake .. -DCMAKE_BUILD_TYPE=Release \
-                 -DCMAKE_INSTALL_PREFIX=../install \
-                 -DBUILD_SHARED_LIBS=on \
-                 -DBUILD_GEOSOP=off \
-                 -DBUILD_TESTING=off
-        cmake --build . --parallel "${NPROC}" && cmake --install .
-        popd
-
-        pushd install
-        if [ "${ID}" = "rocky" ] || [ "${ID}" = "rhel" ]; then
-          pushd lib64
-        else
-          pushd lib
-        fi
-        rm -f "../../../${FILENAME}" "../../../${FILENAME}.xz"
-        tar cf "../../../${FILENAME}" libgeos*
-        xz -T"${NPROC}" "../../../${FILENAME}"
-        popd
-        popd
-
-        popd
-
-        rm -rf "geos-${GEOS_VERSION}.tar.bz2" "geos-${GEOS_VERSION}"
-        echo "GEOS DSO artifact: /out/${FILENAME}.xz"
-      '
-
-  local artifact
-  artifact=$(find "$output_dir" -maxdepth 1 -name 'heavydb-libgeos-*.tar.xz' 2>/dev/null | sort | tail -1 || true)
-  if [ -z "$artifact" ]; then
-    echo "ERROR: GEOS DSO build did not produce heavydb-libgeos-*.tar.xz in $output_dir" >&2
-    exit 1
-  fi
-  echo "GEOS DSO artifact: $artifact" >&2
-}
-
 cmd_build_component() {
   for arg in "$@"; do
     case "$arg" in --help|-h)
@@ -416,7 +339,6 @@ Components:
              include only an explicitly selected pyheavydb wheel.
   immerse    Node.js frontend (npm run deploy → packages/*.zip)
   webserver  Go HTTP server   (Linux-x86_64-heavy_web_server.tar.gz)
-  geos-dsos  GEOS shared libs (heavydb-libgeos-<os>-<arch>.tar.xz).
   docs       Sphinx developer docs (build/docs/html/). Uses the
              docs Docker image; optional host Doxygen when a heavydb build exists.
 
@@ -498,13 +420,12 @@ EOF
       ;;
     immerse)   _build_immerse   "$repos_dir" "$ref" "$output_dir" "$deps_image" ;;
     webserver) _build_webserver "$repos_dir" "$ref" "$output_dir" "$deps_image" ;;
-    geos-dsos) _build_geos_dsos "$output_dir" "$deps_image" ;;
     docs)
       # Docs write under the heavydb build dir (parent of components/), not
       # into the component artifact directory. Does not use the deps image.
       _build_docs "$(dirname "$output_dir")" ;;
     *)
-      echo "ERROR: unknown component '$component'. Use heavyiq, immerse, webserver, geos-dsos, or docs." >&2
+      echo "ERROR: unknown component '$component'. Use heavyiq, immerse, webserver, or docs." >&2
       exit 1 ;;
   esac
 }

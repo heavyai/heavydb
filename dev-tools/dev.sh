@@ -41,9 +41,9 @@ Usage: dev-tools/dev.sh <subcommand> [args...]
 
 Subcommands:
   build [target] [options]   Build things. Targets:
-                               (none)    immerse + webserver + geos-dsos + heavydb + docs
+                               (none)    immerse + webserver + heavydb + docs
                                all       all components + heavydb + docs
-                               immerse|webserver|heavyiq|geos-dsos|docs   component only
+                               immerse|webserver|heavyiq|docs   component only
                                heavydb   heavydb only
                                image     product Docker image from a pre-existing tarball
                                deps      deps container image
