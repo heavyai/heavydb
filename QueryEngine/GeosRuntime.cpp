@@ -19,6 +19,7 @@
 #include "Geospatial/Types.h"
 #include "QueryEngine/GeosRuntime.h"
 #include "QueryEngine/WKB.h"
+#include "Shared/InlineNullValues.h"
 #include "Shared/funcannotations.h"
 
 #define GEOS_USE_ONLY_R_API
@@ -36,6 +37,49 @@ struct FreeDeleter {
   void operator()(uint8_t* p) { free(p); }
 };
 using WkbUniquePtr = std::unique_ptr<uint8_t, FreeDeleter>;
+
+// NULL-input propagation markers for the Geos_Wkb* entry points (Phase 3.2).
+// Constructors: a null coords pointer is the detected null downstream
+// (codegenIsNull checks the leading buffer lv against nullptr, and the
+// result-set geo target passes a null datum through), while the inline-null
+// int size lets chained native geo operators — which key null detection on
+// the coords-size lv — propagate NULL through constructor chains.
+void set_null_geo_result(int32_t* result_type,
+                         int8_t** result_coords,
+                         int64_t* result_coords_size,
+                         int32_t** result_meta1,
+                         int64_t* result_meta1_size,
+                         int32_t** result_meta2,
+                         int64_t* result_meta2_size) {
+  if (result_type) {
+    *result_type = -1;
+  }
+  if (result_coords) {
+    *result_coords = nullptr;
+  }
+  if (result_coords_size) {
+    *result_coords_size = static_cast<int64_t>(NULL_INT);
+  }
+  if (result_meta1) {
+    *result_meta1 = nullptr;
+  }
+  if (result_meta1_size) {
+    *result_meta1_size = static_cast<int64_t>(NULL_INT);
+  }
+  if (result_meta2) {
+    *result_meta2 = nullptr;
+  }
+  if (result_meta2_size) {
+    *result_meta2_size = static_cast<int64_t>(NULL_INT);
+  }
+}
+
+// Predicates: NULL_BOOLEAN is the engine's three-valued-logic sentinel —
+// codegenIsNull detects it, toBool() maps it to false (rows filter out), and
+// the logical_and/or/not runtime helpers carry it through Boolean algebra.
+void set_null_geo_predicate_result(bool* result) {
+  *reinterpret_cast<int8_t*>(result) = static_cast<int8_t>(NULL_BOOLEAN);
+}
 }  // namespace
 
 // called by GEOS on notice
@@ -143,6 +187,22 @@ extern "C" RUNTIME_EXPORT bool Geos_Wkb_Wkb(
   // What if intersection is not a POLYGON? POINT? LINESTRING, MULTIPOLYGON?
   // What if intersection is empty? Return null buffer pointers? Return false?
   // What if geos fails?
+
+  // NULL in -> NULL out: either operand null produces a null row rather than
+  // materializing garbage or failing the query.
+  if (is_null_geo_input(
+          arg1_type, arg1_coords, arg1_coords_size, arg1_ic) ||
+      is_null_geo_input(
+          arg2_type, arg2_coords, arg2_coords_size, arg2_ic)) {
+    set_null_geo_result(result_type,
+                        result_coords,
+                        result_coords_size,
+                        result_meta1,
+                        result_meta1_size,
+                        result_meta2,
+                        result_meta2_size);
+    return true;
+  }
 
   int32_t* best_planar_srid_ptr = nullptr;
   if (arg1_srid_out == 4326 &&
@@ -258,6 +318,13 @@ extern "C" RUNTIME_EXPORT bool Geos_Wkb_Wkb_Predicate(
     int32_t arg2_srid_out,
     bool* result) {
 #ifndef __CUDACC__
+  if (is_null_geo_input(
+          arg1_type, arg1_coords, arg1_coords_size, arg1_ic) ||
+      is_null_geo_input(
+          arg2_type, arg2_coords, arg2_coords_size, arg2_ic)) {
+    set_null_geo_predicate_result(result);
+    return true;
+  }
   size_t wkb1_size{};
   WkbUniquePtr wkb1_ptr(toWkb(&wkb1_size,
                               arg1_type,
@@ -344,6 +411,16 @@ extern "C" RUNTIME_EXPORT bool Geos_Wkb_double(
     // TODO: add support for output compression
     int32_t result_srid_out) {
 #ifndef __CUDACC__
+  if (is_null_geo_input(arg1_type, arg1_coords, arg1_coords_size, arg1_ic)) {
+    set_null_geo_result(result_type,
+                        result_coords,
+                        result_coords_size,
+                        result_meta1,
+                        result_meta1_size,
+                        result_meta2,
+                        result_meta2_size);
+    return true;
+  }
   int32_t best_planar_srid;
   int32_t* best_planar_srid_ptr = nullptr;
   if (arg1_srid_out == 4326 &&
@@ -438,6 +515,10 @@ extern "C" RUNTIME_EXPORT bool Geos_Wkb(
 #ifndef __CUDACC__
   if (!result) {
     return false;
+  }
+  if (is_null_geo_input(arg_type, arg_coords, arg_coords_size, arg_ic)) {
+    set_null_geo_predicate_result(result);
+    return true;
   }
   size_t wkb_size{};
   WkbUniquePtr wkb_ptr(toWkb(&wkb_size,

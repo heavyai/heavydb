@@ -10,6 +10,16 @@
 
 #include "Shared/funcannotations.h"
 
+// NULL geometry input test shared by toWkb and the Geos_Wkb* entry points:
+// varlen physical columns arrive as a null pointer (NULL array datum /
+// undecodable flatbuffer slot), and fixed-size point coords arrive carrying
+// the compress_null_point sentinel encoding. Host-side only — not exported
+// to the JIT symbol table.
+bool is_null_geo_input(int32_t type,
+                       const int8_t* coords,
+                       int64_t coords_size,
+                       int32_t ic);
+
 extern "C" RUNTIME_EXPORT NEVER_INLINE uint8_t* toWkb(
     size_t* wkb_size,
     int type,  // internal geometry type
