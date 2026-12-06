@@ -23,6 +23,27 @@ extern "C" RUNTIME_EXPORT NEVER_INLINE uint8_t* toWkb(
     int32_t srid_out,    // output srid
     int32_t* best_planar_srid_ptr) {
   *wkb_size = 0u;
+  // NULL geometry input: varlen physical columns arrive as a null pointer
+  // (NULL array datum / undecodable flatbuffer slot), and fixed-size point
+  // coords arrive carrying the compress_null_point sentinel encoding.
+  // Signal null input so callers mark the result row NULL instead of
+  // materializing a garbage degenerate geometry. A valid EMPTY geometry
+  // carries a non-null coords pointer, so this does not conflate the two.
+  if (!coords) {
+    return nullptr;
+  }
+  if (static_cast<SQLTypes>(type) == kPOINT) {
+    if (ic == COMPRESSION_GEOINT32) {
+      if (coords_size >= static_cast<int64_t>(2 * sizeof(int32_t)) &&
+          Geospatial::is_null_point_longitude_geoint32(
+              *reinterpret_cast<const int32_t*>(coords))) {
+        return nullptr;
+      }
+    } else if (coords_size >= static_cast<int64_t>(2 * sizeof(double)) &&
+               *reinterpret_cast<const double*>(coords) == NULL_ARRAY_DOUBLE) {
+      return nullptr;
+    }
+  }
   // decompressed double coords
   auto cv = Geospatial::decompress_coords<double, int32_t>(ic, coords, coords_size);
   auto execute_transform = (srid_in > 0 && srid_out > 0 && srid_in != srid_out);
