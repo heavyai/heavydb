@@ -30,6 +30,11 @@ constexpr char kYCoordProp[] = "y";
 constexpr char kLayoutProp[] = "layout";
 constexpr char kFromProp[] = "from";
 
+// "raster_mesh2d" format type
+constexpr char kFlatProp[] = "flat";
+constexpr char kWidthProp[] = "width";
+constexpr char kHeightProp[] = "height";
+
 // cross_section 1d/2d format type
 constexpr char kXYCrossSectionProp[] = "xyCrossSection";
 constexpr char kCrossSectionNumPointsProp[] = "numPoints";

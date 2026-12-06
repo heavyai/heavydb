@@ -30,6 +30,27 @@ void RasterMeshFormatJson::validate(const JSONLocation& parent_loc) {
 
   validateCoordinateProp(coords_loc, JSONSchema_v1::Data::kXCoordProp);
   validateCoordinateProp(coords_loc, JSONSchema_v1::Data::kYCoordProp);
+
+  if (parent_loc.hasMember(JSONSchema_v1::Data::kFlatProp)) {
+    const auto flat_loc = parent_loc.getMember(JSONSchema_v1::Data::kFlatProp);
+    RUNTIME_EX_ASSERT(flat_loc.isBool(),
+                      RapidJSONUtils::createJsonParseError(
+                          flat_loc,
+                          "The '" + std::string(JSONSchema_v1::Data::kFlatProp) +
+                              "' format property must be a boolean when present."));
+  }
+
+  for (const char* prop :
+       {JSONSchema_v1::Data::kWidthProp, JSONSchema_v1::Data::kHeightProp}) {
+    if (parent_loc.hasMember(prop)) {
+      const auto dim_loc = parent_loc.getMember(prop);
+      RUNTIME_EX_ASSERT(
+          dim_loc.isUint() && dim_loc.getUint() > 0,
+          RapidJSONUtils::createJsonParseError(
+              dim_loc, "The '" + std::string(prop) +
+                           "' format property must be a positive integer when present."));
+    }
+  }
 }
 
 void RasterMeshFormatJson::parse(RasterMeshFormatJson& mesh_format_json,
@@ -47,6 +68,22 @@ void RasterMeshFormatJson::parse(RasterMeshFormatJson& mesh_format_json,
   CHECK(y_loc.isValid());
   CHECK(y_loc.isString());
   mesh_format_json.y_coord_name = y_loc.getString();
+
+  if (parent_loc.hasMember(JSONSchema_v1::Data::kFlatProp)) {
+    const auto flat_loc = parent_loc.getMember(JSONSchema_v1::Data::kFlatProp);
+    CHECK(flat_loc.isValid());
+    CHECK(flat_loc.isBool());
+    mesh_format_json.flat = flat_loc.getBool();
+  }
+
+  if (parent_loc.hasMember(JSONSchema_v1::Data::kWidthProp)) {
+    mesh_format_json.declared_width =
+        parent_loc.getMember(JSONSchema_v1::Data::kWidthProp).getUint();
+  }
+  if (parent_loc.hasMember(JSONSchema_v1::Data::kHeightProp)) {
+    mesh_format_json.declared_height =
+        parent_loc.getMember(JSONSchema_v1::Data::kHeightProp).getUint();
+  }
 }
 
 }  // namespace QueryRenderer
