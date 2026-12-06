@@ -484,25 +484,33 @@ void ColumnarResults::materializeAllColumnsThroughIteration(const ResultSet& row
     // index: rows may carry a permutation (e.g. sorted results feeding a
     // downstream operator), and assigning output slots by atomic fetch_add in
     // thread-completion order destroys that logical order. Two phases: count
-    // non-empty rows per interval, prefix-sum into per-interval base offsets,
-    // then write each interval's rows at compacted deterministic positions.
+    // non-empty rows per interval while recording per-interval bitmaps,
+    // prefix-sum into per-interval base offsets, then write each interval's
+    // rows at compacted deterministic positions. Each row's emptiness is read
+    // exactly once (in the count phase); the write phase consults only the
+    // bitmaps.
     std::vector<Interval<size_t>> intervals;
     for (auto interval : makeIntervals(size_t(0), rows.entryCount(), worker_count)) {
       intervals.push_back(interval);
     }
     std::vector<size_t> interval_counts(intervals.size(), 0);
+    std::vector<std::vector<uint64_t>> interval_bitmaps(intervals.size());
     {
       std::vector<std::future<void>> count_threads;
       for (const auto& interval : intervals) {
         count_threads.push_back(std::async(
             std::launch::async,
-            [&rows, &interval_counts](const Interval<size_t> iv) {
+            [&rows, &interval_counts, &interval_bitmaps](const Interval<size_t> iv) {
+              const size_t len = iv.end - iv.begin;
+              std::vector<uint64_t> bitmap((len + 63) / 64, 0);
               size_t cnt = 0;
               for (size_t i = iv.begin; i < iv.end; ++i) {
                 if (!rows.isRowAtEmpty(i)) {
+                  bitmap[(i - iv.begin) / 64] |= uint64_t(1) << ((i - iv.begin) % 64);
                   ++cnt;
                 }
               }
+              interval_bitmaps[iv.index] = std::move(bitmap);
               interval_counts[iv.index] = cnt;
             },
             interval));
@@ -536,21 +544,24 @@ void ColumnarResults::materializeAllColumnsThroughIteration(const ResultSet& row
     for (const auto& interval : intervals) {
       conversion_threads.push_back(std::async(
           std::launch::async,
-          [&do_work, &rows, &interval_bases, this](const Interval<size_t> iv) {
+          [&do_work, &interval_bases, &interval_bitmaps, this](const Interval<size_t> iv) {
             size_t out_idx = interval_bases[iv.index];
-            if (g_enable_non_kernel_time_query_interrupt) {
-              size_t local_idx = 0;
-              for (size_t i = iv.begin; i < iv.end; ++i, ++local_idx) {
-                checkInterruption(local_idx);
-                if (!rows.isRowAtEmpty(i)) {
-                  do_work(i, out_idx++);
+            const auto& bitmap = interval_bitmaps[iv.index];
+            const size_t len = iv.end - iv.begin;
+            size_t local_idx = 0;
+            for (size_t word_idx = 0; word_idx < bitmap.size(); ++word_idx) {
+              uint64_t word = bitmap[word_idx];
+              while (word) {
+                const size_t bit = __builtin_ctzll(word);
+                word &= word - 1;
+                const size_t j = word_idx * 64 + bit;
+                if (j >= len) {
+                  break;
                 }
-              }
-            } else {
-              for (size_t i = iv.begin; i < iv.end; ++i) {
-                if (!rows.isRowAtEmpty(i)) {
-                  do_work(i, out_idx++);
+                if (g_enable_non_kernel_time_query_interrupt) {
+                  checkInterruption(local_idx++);
                 }
+                do_work(iv.begin + j, out_idx++);
               }
             }
           },
