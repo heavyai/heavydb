@@ -16,6 +16,8 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <filesystem>
+#include <fstream>
 #include <list>
 #include <memory>
 #include <regex>
@@ -422,33 +424,54 @@ void add_data_file_symlinks(const std::string& table_data_dir) {
   }
 }
 
-void rename_table_directories(const File_Namespace::GlobalFileMgr* global_file_mgr,
-                              const std::string& temp_data_dir,
-                              const std::vector<std::string>& target_paths,
-                              const std::string& name_prefix) {
-  boost::filesystem::path base_path(temp_data_dir);
-  boost::filesystem::directory_iterator end_it;
-  int target_path_index = 0;
-  for (boost::filesystem::directory_iterator fit(base_path); fit != end_it; ++fit) {
-    if (!boost::filesystem::is_regular_file(fit->status())) {
-      const std::string file_path = fit->path().string();
-      const std::string file_name = fit->path().filename().string();
-      if (boost::istarts_with(file_name, name_prefix)) {
-        const std::string target_path =
-            abs_path(global_file_mgr) + "/" + target_paths[target_path_index++];
-        if (std::rename(file_path.c_str(), target_path.c_str())) {
-          throw std::runtime_error("Failed to rename file " + file_path + " to " +
-                                   target_path + ": " + std::strerror(errno));
-        }
-        // Delete any old/invalid symlinks contained in table dump.
-        delete_old_symlinks(target_path);
-        File_Namespace::FileMgr::renameAndSymlinkLegacyFiles(target_path);
-        // For post-rebrand table dumps, symlinks need to be added here, since file mgr
-        // migration would already have been executed for the dumped table.
-        add_data_file_symlinks(target_path);
-      }
+using DirectoryMoves =
+    std::vector<std::pair<std::filesystem::path, std::filesystem::path>>;
+
+DirectoryMoves plan_table_directory_moves(const std::filesystem::path& extracted,
+                                          const std::filesystem::path& base,
+                                          const std::vector<std::string>& targets,
+                                          const bool columns_remapped) {
+  using FileMgr = File_Namespace::FileMgr;
+  std::vector<std::string> sources;
+  for (const auto& entry : std::filesystem::directory_iterator(extracted)) {
+    const auto name = entry.path().filename().string();
+    if (boost::istarts_with(name, "table_") &&
+        std::filesystem::is_directory(entry.symlink_status())) {
+      sources.push_back(name);
     }
   }
+  if (sources.size() != targets.size()) {
+    throw std::runtime_error("Unexpected number of table directories in archive.");
+  }
+  // Keep identical physical IDs paired even if tar extraction changed directory order.
+  const bool same_ids =
+      std::is_permutation(sources.begin(), sources.end(), targets.begin());
+  DirectoryMoves moves;
+  for (size_t i = 0; i < sources.size(); ++i) {
+    const auto& src = sources[i];
+    const auto& dst = same_ids ? src : targets[i];
+    const auto version_file = extracted / src / FileMgr::FILE_MGR_VERSION_FILENAME;
+    const auto status = std::filesystem::symlink_status(version_file);
+    if (std::filesystem::exists(status)) {  // Pre-versioned archives have none.
+      if (!std::filesystem::is_regular_file(status)) {
+        throw std::runtime_error("Invalid archived file manager version file.");
+      }
+      int32_t version;
+      std::ifstream in(version_file, std::ios::binary);
+      if (!in.read(reinterpret_cast<char*>(&version), sizeof(version)) ||
+          version > FileMgr::LATEST_FILE_MGR_VERSION || version < 0) {
+        throw std::runtime_error("Invalid or unsupported archived file manager version.");
+      }
+      if (version == FileMgr::SIDECAR_METADATA_FILE_MGR_VERSION &&
+          (src != dst || columns_remapped)) {
+        throw std::runtime_error(
+            "Cannot restore v3 sidecar metadata to different database, table or column "
+            "IDs. Use COPY TO and COPY FROM to migrate the rows.");
+      }
+    }
+    moves.emplace_back(extracted / src, base / dst);
+  }
+  return moves;
 }
 
 std::unordered_map<int, int> find_render_group_columns(
@@ -676,9 +699,16 @@ void TableArchiver::restoreTable(const Catalog_Namespace::SessionInfo& session,
                              "' while restoring table.");
   }
 
+  bool keep_backup = false;
   ScopeGuard cleanup_guard = [&] {
-    if (std::filesystem::exists(uuid_dir)) {
-      std::filesystem::remove_all(uuid_dir);
+    if (keep_backup) {
+      LOG(ERROR) << "Restore rollback did not finish; backup retained in " << uuid_dir;
+    } else {
+      std::error_code ec;
+      std::filesystem::remove_all(uuid_dir, ec);
+      if (ec) {
+        LOG(WARNING) << "Could not clean up restore directory " << uuid_dir << ": " << ec;
+      }
     }
   };
 
@@ -827,6 +857,14 @@ void TableArchiver::restoreTable(const Catalog_Namespace::SessionInfo& session,
                                : boost::lexical_cast<int32_t>(simple_file_cat(
                                      archive_path, table_epoch_filename, compression));
 
+  const auto base = uuid_dir.parent_path();
+  const auto data_file_dirs = cat_->getTableDataDirectories(td);
+  const auto moves =
+      plan_table_directory_moves(temp_data_dir,
+                                 base,
+                                 data_file_dirs,
+                                 was_table_altered || !render_group_column_ids.empty());
+
   // drop the render group columns here
   if (do_drop_render_group_columns) {
     drop_render_group_columns(render_group_column_ids, temp_data_dir, table_epoch);
@@ -842,57 +880,66 @@ void TableArchiver::restoreTable(const Catalog_Namespace::SessionInfo& session,
   }
 
   // finally,,, swap table data/dict dirs!
-  const auto data_file_dirs = cat_->getTableDataDirectories(td);
   const auto dict_file_dirs = cat_->getTableDictDirectories(td);
   // move current target dirs, if exists, to backup dir
-  std::vector<std::string> both_file_dirs;
-  std::merge(data_file_dirs.begin(),
-             data_file_dirs.end(),
-             dict_file_dirs.begin(),
-             dict_file_dirs.end(),
-             std::back_inserter(both_file_dirs));
+  auto both_file_dirs = data_file_dirs;
+  both_file_dirs.insert(
+      both_file_dirs.end(), dict_file_dirs.begin(), dict_file_dirs.end());
+  const auto db_id = cat_->getCurrentDB().dbId;
+  const auto physical_tables = cat_->getPhysicalTablesDescriptors(td, false);
+  std::filesystem::create_directory(temp_back_dir);
   bool backup_completed = false;
+  bool reopening = false;
   try {
-    run("rm -rf " + temp_back_dir.string());
-    run("mkdir -p " + temp_back_dir.string());
     for (const auto& dir : both_file_dirs) {
-      const auto dir_full_path = abs_path(global_file_mgr) + "/" + dir;
-      if (boost::filesystem::is_directory(dir_full_path)) {
-        run("mv " + dir_full_path + " " + temp_back_dir.string());
+      if (std::filesystem::is_directory(base / dir)) {
+        std::filesystem::rename(base / dir, temp_back_dir / dir);
       }
     }
     backup_completed = true;
     // Move table directories from temp dir to main data directory.
-    rename_table_directories(global_file_mgr, temp_data_dir, data_file_dirs, "table_");
+    for (const auto& [src, dst] : moves) {
+      std::filesystem::rename(src, dst);
+      delete_old_symlinks(dst.string());
+      File_Namespace::FileMgr::renameAndSymlinkLegacyFiles(dst.string());
+      add_data_file_symlinks(dst.string());
+    }
     // Move dictionaries from temp dir to main dir.
     for (const auto& dit : dict_paths_map) {
       if (!dit.first.empty() && !dit.second.empty()) {
-        const auto src_dict_path = temp_data_dir.string() + "/" + dit.first;
-        const auto dst_dict_path = abs_path(global_file_mgr) + "/" + dit.second;
-        run("mv " + src_dict_path + " " + dst_dict_path);
+        std::filesystem::rename(temp_data_dir / dit.first, base / dit.second);
       }
     }
-    // throw if sanity test forces a rollback
+    // Opening may reject the installed files, including after an earlier shard opened.
+    reopening = true;
+    cat_->setTableEpoch(db_id, td->tableId, table_epoch);
     if (g_test_rollback_dump_restore) {
-      throw std::runtime_error("lol!");
+      throw std::runtime_error("Test requested rollback at restored epoch " +
+                               std::to_string(cat_->getTableEpoch(db_id, td->tableId)));
     }
   } catch (...) {
+    keep_backup = true;
+    if (reopening) {
+      for (const auto* shard : physical_tables) {
+        global_file_mgr->closeFileMgr(db_id, shard->tableId);
+      }
+    }
     // once backup is completed, whatever in abs_path(global_file_mgr) is the "src"
     // dirs that are to be rolled back and discarded
     if (backup_completed) {
-      run("rm -rf " + boost::algorithm::join(both_file_dirs, " "),
-          abs_path(global_file_mgr));
+      for (const auto& dir : both_file_dirs) {
+        std::filesystem::remove_all(base / dir);
+      }
     }
     // complete rollback by recovering original "dst" table dirs from backup dir
-    boost::filesystem::path base_path(temp_back_dir);
-    boost::filesystem::directory_iterator end_it;
-    for (boost::filesystem::directory_iterator fit(base_path); fit != end_it; ++fit) {
-      run("mv " + fit->path().string() + " .", abs_path(global_file_mgr));
+    for (const auto& dir : both_file_dirs) {
+      if (std::filesystem::exists(temp_back_dir / dir)) {
+        std::filesystem::rename(temp_back_dir / dir, base / dir);
+      }
     }
+    keep_backup = false;
     throw;
   }
-  // set for reloading table from the restored/migrated files
-  cat_->setTableEpoch(cat_->getCurrentDB().dbId, td->tableId, table_epoch);
   if (do_load_metadata) {
     // set remaining metadata
     set_comment_metadata(metadata, td->tableName, *cat_);
