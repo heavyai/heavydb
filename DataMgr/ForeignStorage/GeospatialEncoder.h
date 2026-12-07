@@ -276,8 +276,16 @@ class GeospatialEncoder {
           encode_as_array_datum(ring_or_line_sizes_parse_buffer_));
     }
 
-    // append poly rings
+    // append poly rings — a bare POLYGON promoted into a MULTIPOLYGON
+    // column carries ring sizes but no member counts (the decoder only
+    // emits poly_ring_counts for wkbMultiPolygon frames); synthesize one
+    // member owning all decoded rings so the stored multipolygon is not
+    // an empty-member shell
     if (hasPolyRingsColumn()) {
+      if (poly_rings_parse_buffer_.empty() && import_type == kPOLYGON) {
+        poly_rings_parse_buffer_.push_back(
+            static_cast<int32_t>(ring_or_line_sizes_parse_buffer_.size()));
+      }
       poly_rings_datum_buffer_.emplace_back(
           encode_as_array_datum(poly_rings_parse_buffer_));
     }
