@@ -512,7 +512,7 @@ class FileMgr : public AbstractBufferMgr {  // implements
   void migrateEpochFileV0();
   void migrateLegacyFilesV1();
 
-  OpenFilesResult openFiles();
+  OpenFilesResult openFiles(bool verify_paged_recovery = false);
 
   void clearFileInfos();
 

@@ -531,7 +531,7 @@ bool sync_directory(const std::string& path) {
 }
 }  // namespace
 
-OpenFilesResult FileMgr::openFiles() {
+OpenFilesResult FileMgr::openFiles(bool verify_paged_recovery) {
   OpenFilesResult result;
   result.max_file_id = -1;
   const auto clock_begin = timer_start();
@@ -588,8 +588,14 @@ OpenFilesResult FileMgr::openFiles() {
       result.page_count, PAGE_HEADER_PROBE_BYTES, "Native page-header probe overflow");
 
   if (loadPageHeaderManifest(data_files, result)) {
-    loadFileBufferMetadataManifest(data_files, result);
-    return result;
+    if (loadFileBufferMetadataManifest(data_files, result) || !verify_paged_recovery ||
+        result.header_infos.empty()) {
+      return result;
+    }
+    // A cached inventory is enough to read, but not to change the disk format marker.
+    clearFileInfos();
+    result.header_infos.clear();
+    result.used_page_header_manifest = false;
   }
 
   for (const auto& file_metadata : data_files) {
@@ -616,11 +622,15 @@ void FileMgr::init(const size_t num_reader_threads, const int32_t epochOverride)
       setEpoch(epochOverride);
     }
 
-    auto open_files_result = openFiles();
+    const bool verify_paged_recovery =
+        fileMgrVersion_ == SIDECAR_METADATA_FILE_MGR_VERSION && epochOverride == -1 &&
+        !g_read_only && !g_multi_instance && maxRollbackEpochs_ == 0 &&
+        epochFloor() == epoch();
+    auto open_files_result = openFiles(verify_paged_recovery);
     if (!open_files_result.compaction_status_file_name.empty()) {
       resumeFileCompaction(open_files_result.compaction_status_file_name);
       clearFileInfos();
-      open_files_result = openFiles();
+      open_files_result = openFiles(verify_paged_recovery);
       CHECK(open_files_result.compaction_status_file_name.empty());
     }
 
@@ -661,6 +671,16 @@ void FileMgr::init(const size_t num_reader_threads, const int32_t epochOverride)
           lastChunkKey, startIt, header_vec.end(), metadata_payload_for(lastChunkKey));
     }
     nextFileId_ = open_files_result.max_file_id + 1;
+    // The first v3 checkpoint writes its marker before committing the epoch. If
+    // recovery decoded every live chunk from pages, only that marker needs undoing.
+    if (verify_paged_recovery && !open_files_result.used_metadata_payload_manifest &&
+        !chunkIndex_.empty() && !checkpoint_has_gdeflate_.load() &&
+        std::all_of(chunkIndex_.begin(), chunkIndex_.end(), [](const auto& entry) {
+          return entry.second->numMetadataPages() && !entry.second->isMissingPages();
+        })) {
+      syncFilesToDisk();  // Persist any page headers restored by the recovery scan first.
+      setFileMgrVersion(DEFAULT_FILE_MGR_VERSION);
+    }
     rollOffOldData(epoch(), true /* only checkpoint if data is rolled off */);
     incrementEpoch();
     freePages();

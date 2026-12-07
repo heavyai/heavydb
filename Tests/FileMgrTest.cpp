@@ -38,6 +38,7 @@
 #include "TestHelpers.h"
 
 extern bool g_read_only;
+extern bool g_multi_instance;
 
 namespace fs = std::filesystem;
 namespace fn = File_Namespace;
@@ -2127,6 +2128,64 @@ TEST_F(FileMgrTest, file_buffer_metadata_sidecar_rejects_oversized_payload) {
   fs::resize_file(manifest_path, manifest_size - sizeof(uint64_t));
 
   run_and_catch([&] { getFileMgr(); }, "invalid metadata payload size");
+}
+
+TEST_F(FileMgrTest, RecoverPagedCheckpointAfterInterruptedSidecarPromotion) {
+  FileMgrManifestsGuard manifests{true};
+  FileBufferMetadataSidecarOnlyGuard writer{false};
+  setMaxRollbackEpochs(0);
+  getFileMgr()->checkpoint();
+  setMetadataPolicy(MetadataPolicy::SidecarOnly);
+  auto* fm = getFileMgr();
+  const auto epoch = fm->lastCheckpointedEpoch();
+  const auto version_path = fm->getFilePath(fn::FileMgr::FILE_MGR_VERSION_FILENAME);
+  const auto headers = fm->getFilePath(kPageHeaderManifestFilename);
+  ASSERT_EQ(readFileMgrVersion(), fn::FileMgr::DEFAULT_FILE_MGR_VERSION);
+  global_file_mgr_->closeFileMgr(db_id, tb_id);
+  // First durable write of a v2 -> v3 checkpoint, before it touches any pages.
+  {
+    std::ofstream version(version_path.string(), std::ios::binary | std::ios::trunc);
+    const int32_t v3 = fn::FileMgr::SIDECAR_METADATA_FILE_MGR_VERSION;
+    ASSERT_TRUE(version.write(reinterpret_cast<const char*>(&v3), sizeof(v3)));
+  }
+  const auto reopen = [&] {
+    global_file_mgr_->closeFileMgr(db_id, tb_id);
+    return getFileMgr();
+  };
+  {
+    const auto saved = g_read_only;
+    ScopeGuard restore = [&] { g_read_only = saved; };
+    g_read_only = true;
+    ASSERT_EQ(reopen()->lastCheckpointedEpoch(), epoch);
+    EXPECT_EQ(readFileMgrVersion(), fn::FileMgr::SIDECAR_METADATA_FILE_MGR_VERSION);
+  }
+  {
+    const auto saved = g_multi_instance;
+    ScopeGuard restore = [&] { g_multi_instance = saved; };
+    g_multi_instance = true;
+    ASSERT_EQ(reopen()->lastCheckpointedEpoch(), epoch);
+    EXPECT_EQ(readFileMgrVersion(), fn::FileMgr::SIDECAR_METADATA_FILE_MGR_VERSION);
+  }
+  fn::FileMgrParams params;
+  params.max_rollback_epochs = 0;
+  params.epoch = epoch;
+  global_file_mgr_->setFileMgrParams(db_id, tb_id, params);
+  ASSERT_EQ(readFileMgrVersion(), fn::FileMgr::SIDECAR_METADATA_FILE_MGR_VERSION);
+  ASSERT_TRUE(bf::exists(headers));
+
+  // A normal open must verify the pages even when a header cache is available.
+  fm = reopen();
+  ASSERT_EQ(readFileMgrVersion(), fn::FileMgr::DEFAULT_FILE_MGR_VERSION);
+  EXPECT_EQ(fm->lastCheckpointedEpoch(), epoch);
+  auto* buffer = fm->getBuffer(default_key);
+  ASSERT_GT(buffer->numMetadataPages(), size_t{0});
+  int32_t value{};
+  buffer->read(reinterpret_cast<int8_t*>(&value), sizeof(value));
+  EXPECT_EQ(value, 1);
+  setMetadataPolicy(MetadataPolicy::Pages);
+  EXPECT_NO_THROW(global_file_mgr_->validateTableStorageForRollback(db_id, tb_id, 0));
+  EXPECT_EQ(reopen()->lastCheckpointedEpoch(), epoch);
+  EXPECT_EQ(readFileMgrVersion(), fn::FileMgr::DEFAULT_FILE_MGR_VERSION);
 }
 
 TEST_F(FileMgrTest, file_buffer_metadata_sidecar_version_downgrades_after_restore) {
