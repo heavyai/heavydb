@@ -24,9 +24,13 @@
 #include "AwsHelpers.h"
 #include "DataMgr/HeavyDbAwsSdk.h"
 #endif
+#include "DataMgr/FileMgr/FileBuffer.h"
+#include "DataMgr/FileMgr/FileMgr.h"
 #include "QueryEngine/ExpressionRange.h"
 #include "QueryEngine/ResultSet.h"
 #include "QueryRunner/QueryRunner.h"
+#include "Shared/scope.h"
+#include "TableArchiver/TableArchiver.h"
 #include "TestHelpers.h"
 
 #ifndef BASE_PATH
@@ -38,7 +42,10 @@ using namespace TestHelpers;
 extern bool g_test_rollback_dump_restore;
 extern bool g_allow_s3_server_privileges;
 
-const static std::string tar_ball_path = "/tmp/_Orz__";
+const static std::string tar_ball_path =
+    (boost::filesystem::temp_directory_path() /
+     boost::filesystem::unique_path("heavydb-dump-%%%%-%%%%-%%%%"))
+        .string();
 
 namespace {
 bool g_hoist_literals{true};
@@ -57,7 +64,7 @@ void clear() {
   EXPECT_NO_THROW(run_ddl_statement("DROP TABLE IF EXISTS s;"));
   EXPECT_NO_THROW(run_ddl_statement("DROP TABLE IF EXISTS t;"));
   EXPECT_NO_THROW(run_ddl_statement("DROP TABLE IF EXISTS x;"));
-  CHECK_EQ(0, boost::process::system(("rm -rf " + tar_ball_path).c_str()));
+  boost::filesystem::remove_all(tar_ball_path);
 }
 
 static int nshard;
@@ -241,6 +248,15 @@ TEST_UNSHARDED_AND_SHARDED(DumpRestoreTest, DumpMigrate_Altered_Rollback)
 
 class DumpAndRestoreTest : public ::testing::Test {
  protected:
+  // Public RESTORE drops its newly created table on error. Exercise the directory
+  // transaction itself so a test can inspect the original files after rollback.
+  void installArchive(const std::string& name) {
+    auto session = QR::get()->getSession();
+    auto& cat = session->getCatalog();
+    TableArchiver(&cat).restoreTable(
+        *session, cat.getMetadataForTable(name, false), tar_ball_path, "");
+  }
+
   void SetUp() override {
     boost::filesystem::remove_all(tar_ball_path);
     run_ddl_statement("DROP TABLE IF EXISTS test_table;");
@@ -310,6 +326,111 @@ class DumpAndRestoreTest : public ::testing::Test {
     }
   }
 };
+
+TEST_F(DumpAndRestoreTest, RollbackAfterReopenKeepsOriginalRowsAndEpoch) {
+  run_ddl_statement("CREATE TABLE test_table (i INT, s TEXT ENCODING DICT(32));");
+  run_multiple_agg("INSERT INTO test_table VALUES (1, 'before');");
+  auto& cat = QR::get()->getSession()->getCatalog();
+  const auto epoch = [&] {
+    return cat.getTableEpoch(cat.getCurrentDB().dbId,
+                             cat.getMetadataForTable("test_table", false)->tableId);
+  };
+  const auto archived_epoch = epoch();
+  run_ddl_statement("DUMP TABLE test_table TO '" + tar_ball_path +
+                    "' WITH (compression='none');");
+  run_multiple_agg("INSERT INTO test_table VALUES (2, 'after');");
+  const auto before_restore = epoch();
+  ASSERT_GT(before_restore, archived_epoch);
+  {
+    ScopeGuard reset = [] { g_test_rollback_dump_restore = false; };
+    g_test_rollback_dump_restore = true;
+    try {
+      installArchive("test_table");
+      FAIL() << "Expected rollback after reopen";
+    } catch (const std::runtime_error& e) {
+      ASSERT_EQ(
+          "Test requested rollback at restored epoch " + std::to_string(archived_epoch),
+          e.what());
+    }
+  }
+  EXPECT_EQ(before_restore, epoch());
+  sqlAndCompareResult("SELECT i FROM test_table ORDER BY i;", std::vector<int64_t>{1, 2});
+  sqlAndCompareResult("SELECT s FROM test_table WHERE i=2;",
+                      std::vector<std::string>{"after"});
+  run_multiple_agg("INSERT INTO test_table VALUES (3, 'next');");
+  sqlAndCompareResult("SELECT i FROM test_table WHERE s='next';",
+                      std::vector<int64_t>{3});
+}
+
+TEST_F(DumpAndRestoreTest, DurableSidecarRequiresMatchingPhysicalIds) {
+  using namespace File_Namespace;
+  const auto saved_only = g_enable_file_buffer_metadata_sidecar_only;
+  ScopeGuard reset = [&] { g_enable_file_buffer_metadata_sidecar_only = saved_only; };
+  g_enable_file_buffer_metadata_sidecar_only = true;
+  run_ddl_statement(
+      "CREATE TABLE test_table (i INT) WITH "
+      "(MAX_ROLLBACK_EPOCHS=0, STORAGE_METADATA='SIDECAR_ONLY');");
+  run_multiple_agg("INSERT INTO test_table VALUES (17);");
+  // Changing the policy alone leaves the durable v3 metadata in place.
+  run_ddl_statement("ALTER TABLE test_table SET STORAGE_METADATA='PAGES';");
+  const auto dump =
+      "DUMP TABLE test_table TO '" + tar_ball_path + "' WITH (compression='none');";
+  const auto restore = "RESTORE TABLE test_table_2 FROM '" + tar_ball_path +
+                       "' WITH (compression='none');";
+  run_ddl_statement(dump);
+  installArchive("test_table");
+  sqlAndCompareResult("SELECT i FROM test_table;", std::vector<int64_t>{17});
+  queryAndAssertException(
+      restore,
+      "Cannot restore v3 sidecar metadata to different database, table or column "
+      "IDs. Use COPY TO and COPY FROM to migrate the rows.");
+  EXPECT_EQ(nullptr, QR::get()->getCatalog()->getMetadataForTable("test_table_2", false));
+  sqlAndCompareResult("SELECT i FROM test_table;", std::vector<int64_t>{17});
+
+  run_ddl_statement("OPTIMIZE TABLE test_table WITH (STORAGE_METADATA='CURRENT');");
+  boost::filesystem::remove(tar_ball_path);
+  run_ddl_statement(dump);
+  run_ddl_statement(restore);
+  sqlAndCompareResult("SELECT i FROM test_table_2;", std::vector<int64_t>{17});
+}
+
+TEST_F(DumpAndRestoreTest, AdvisorySidecarCanMoveToAnotherTable) {
+  auto& manifests = File_Namespace::g_enable_file_mgr_manifests;
+  const auto saved = manifests;
+  ScopeGuard reset = [&] { manifests = saved; };
+  manifests = true;
+  run_ddl_statement(
+      "CREATE TABLE test_table (i INT) WITH (STORAGE_METADATA='SIDECAR_CACHE');");
+  run_multiple_agg("INSERT INTO test_table VALUES (29);");
+  run_ddl_statement("DUMP TABLE test_table TO '" + tar_ball_path + "';");
+  run_ddl_statement("RESTORE TABLE test_table_2 FROM '" + tar_ball_path + "';");
+  sqlAndCompareResult("SELECT i FROM test_table_2;", std::vector<int64_t>{29});
+}
+
+TEST_F(DumpAndRestoreTest, DurableSidecarRejectsColumnRemapAtSameTableId) {
+  auto& only = File_Namespace::g_enable_file_buffer_metadata_sidecar_only;
+  const bool saved = only;
+  ScopeGuard reset = [&] { only = saved; };
+  only = true;
+  run_ddl_statement(
+      "CREATE TABLE test_table (i INT, v INT, w INT) WITH "
+      "(MAX_ROLLBACK_EPOCHS=0, STORAGE_METADATA='SIDECAR_ONLY');");
+  run_multiple_agg("INSERT INTO test_table VALUES (17, 21, 11);");
+  run_ddl_statement("DUMP TABLE test_table TO '" + tar_ball_path +
+                    "' WITH (compression='none');");
+  run_ddl_statement("ALTER TABLE test_table DROP COLUMN v;");
+  run_ddl_statement("ALTER TABLE test_table ADD COLUMN v INT DEFAULT 37;");
+  try {
+    installArchive("test_table");
+    FAIL() << "Expected refusal to remap a durable sidecar column";
+  } catch (const std::runtime_error& e) {
+    ASSERT_STREQ(
+        "Cannot restore v3 sidecar metadata to different database, table or column "
+        "IDs. Use COPY TO and COPY FROM to migrate the rows.",
+        e.what());
+  }
+  sqlAndCompareResult("SELECT v FROM test_table WHERE i=17;", std::vector<int64_t>{37});
+}
 
 TEST_F(DumpAndRestoreTest, ForeignTableDump) {
   run_ddl_statement(
@@ -547,7 +668,7 @@ void compression_test_clean(std::string file_path) {
 }
 
 TEST_F(DumpAndRestoreTest, CompressionOptions) {
-  std::string test_file_path = "/tmp/compression_test";
+  const auto& test_file_path = tar_ball_path;
   compression_test_clean(test_file_path);
 
   // create a table

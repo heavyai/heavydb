@@ -29,6 +29,7 @@ class TableArchiver {
                     const shared::S3Config& s3_options);
 
  private:
+  friend class DumpAndRestoreTest;
   void restoreTable(const Catalog_Namespace::SessionInfo& session,
                     const TableDescriptor* td,
                     const std::string& archive_path,
