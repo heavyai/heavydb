@@ -841,11 +841,12 @@ SqlDdl SqlAlterTable(Span s) :
         }
     |
         <SET>
-        Option(sqlAlterTableBuilder)
         (
-            <COMMA>
+            Options(sqlAlterTableBuilder)
+        |
             Option(sqlAlterTableBuilder)
-        )*
+            ( <COMMA> Option(sqlAlterTableBuilder) )*
+        )
         {
             sqlAlterTableBuilder.alterOptions();
         }

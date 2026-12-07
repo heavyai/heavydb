@@ -311,6 +311,8 @@ class Catalog final {
   int32_t getTableEpoch(const int32_t db_id, const int32_t table_id) const;
   void setTableEpoch(const int db_id, const int table_id, const int new_epoch);
   void setMaxRollbackEpochs(const int32_t table_id, const int32_t max_rollback_epochs);
+  void setStorageMetadata(int32_t table_id, File_Namespace::TableMetadataPolicy policy);
+  void rewriteTableStorageMetadata(int32_t table_id) const;
   void setMaxRows(const int32_t table_id, const int64_t max_rows);
 
   std::vector<TableEpochInfo> getTableEpochs(const int32_t db_id,
@@ -879,6 +881,9 @@ class Catalog final {
       const std::map<int32_t, std::string>& user_name_by_user_id);
   void refreshDictionaryCachesForTableUnlocked(const TableDescriptor& td);
   void buildTablesMapUnlocked();
+  void publishTableStorageMetadata(const TableDescriptor& td) const;
+  void clearTableStorageMetadata(int32_t table_id) const;
+  void validateStorageForRollback(const TableDescriptor* td) const;
   void buildColumnsMapUnlocked();
   void updateViewsInMapUnlocked();
   void updateViewUnlocked(TableDescriptor&);

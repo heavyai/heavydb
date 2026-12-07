@@ -8,6 +8,8 @@
  * @brief Unit tests for BufferMgr classes.
  */
 
+#include <algorithm>
+#include <functional>
 #include <future>
 
 #include <gtest/gtest.h>
@@ -225,6 +227,18 @@ class MockBufferMgr : public UnimplementedBufferMgr {
   }
 
   ParentMgrMethod getCalledMethod() { return called_method_; }
+
+  void fetchBuffers(const std::vector<Data_Namespace::BufferFetchRequest>& requests,
+                    const std::vector<AbstractBuffer*>& destinations) override {
+    if (observe_batch_) {
+      observe_batch_(requests, destinations);
+    }
+    AbstractBufferMgr::fetchBuffers(requests, destinations);
+  }
+
+  std::function<void(const std::vector<Data_Namespace::BufferFetchRequest>&,
+                     const std::vector<AbstractBuffer*>&)>
+      observe_batch_;
 
   const std::vector<ParentMgrCallParams>& getCapturedParams() { return captured_params_; }
 
@@ -1554,7 +1568,7 @@ TEST_P(BufferMgrTest, ReserveBufferNewSlabCreation) {
   assertSegmentAttributes(
       0, 1, Buffer_Namespace::USED, test_chunk_key_2_, test_buffer_size_);
   assertSegmentAttributes(0, 2, Buffer_Namespace::FREE);
-  assertExpectedBufferMgrAttributes(2 * test_buffer_size_, max_slab_size_, 2, 1);
+  assertExpectedBufferMgrAttributes(2 * test_buffer_size_, max_slab_size_, 2);
 
   auto segment_it = getSegmentAt(0, 0);
   segment_it = buffer_mgr_->reserveBuffer(segment_it, max_slab_size_);
@@ -1796,6 +1810,23 @@ TEST_P(BufferMgrTest, FetchBufferCacheHit) {
   assertNoParentMethodCalled();
 }
 
+TEST_P(BufferMgrTest, FetchBufferReleasesCopyPinOnHitAndMiss) {
+  class RejectReserve : public foreign_storage::ForeignStorageBuffer {
+    void reserve(size_t) override { throw std::bad_alloc{}; }
+  } destination;
+
+  buffer_mgr_ = createBufferMgr();
+  const auto size = mock_parent_mgr_.buffer_content_.size();
+  EXPECT_THROW(buffer_mgr_->fetchBuffer(test_chunk_key_, &destination, size),
+               std::bad_alloc);
+  auto* buffer = buffer_mgr_->getBuffer(test_chunk_key_, size);
+  EXPECT_EQ(buffer->getPinCount(), 1) << "copy failed on cache miss";
+  EXPECT_THROW(buffer_mgr_->fetchBuffer(test_chunk_key_, &destination, size),
+               std::bad_alloc);
+  EXPECT_EQ(buffer->getPinCount(), 1) << "copy failed on cache hit";
+  buffer->unPin();
+}
+
 TEST_P(BufferMgrTest, FetchBufferCacheHitNumBytesGreaterThanBufferSize) {
   buffer_mgr_ = createBufferMgr();
   EXPECT_FALSE(buffer_mgr_->isBufferOnDevice(test_chunk_key_));
@@ -1845,6 +1876,7 @@ TEST_P(BufferMgrTest,
                    test_chunk_key_, dest_buffer.get(), new_source_content.size()),
                foreign_storage::ForeignStorageException);
 
+  EXPECT_EQ(buffer->getPinCount(), 1);
   assertExpectedBufferMgrAttributes(test_buffer_size_, max_slab_size_, 1);
   assertParentMethodCalledWithParams(
       ParentMgrMethod::kFetchBuffer,
@@ -1951,10 +1983,122 @@ TEST_P(BufferMgrTest,
   EXPECT_THROW(buffer_mgr_->getBuffer(test_chunk_key_, new_source_content.size()),
                foreign_storage::ForeignStorageException);
 
+  EXPECT_EQ(buffer->getPinCount(), 1);
   assertExpectedBufferMgrAttributes(test_buffer_size_, max_slab_size_, 1);
   assertParentMethodCalledWithParams(
       ParentMgrMethod::kFetchBuffer,
       {{test_chunk_key_, buffer, new_source_content.size()}});
+}
+
+TEST_P(BufferMgrTest, GetBuffersForeignStorageExceptionRollsBackPinsAndCreations) {
+  buffer_mgr_ = createBufferMgr();
+  auto* existing_buffer =
+      buffer_mgr_->createBuffer(test_chunk_key_, page_size_, test_buffer_size_);
+  std::vector<int8_t> source_content{1, 2, 3, 4};
+  existing_buffer->append(source_content.data(), source_content.size());
+  ASSERT_EQ(existing_buffer->getPinCount(), 1);
+
+  mock_parent_mgr_.throwForeignStorageException();
+  const auto requested_size = mock_parent_mgr_.buffer_content_.size();
+  const std::vector<Data_Namespace::BufferFetchRequest> requests{
+      {test_chunk_key_, requested_size},
+      {test_chunk_key_, requested_size},
+      {test_chunk_key_2_, requested_size}};
+
+  EXPECT_THROW(buffer_mgr_->getBuffers(requests),
+               foreign_storage::ForeignStorageException);
+  EXPECT_TRUE(buffer_mgr_->isBufferOnDevice(test_chunk_key_));
+  EXPECT_FALSE(buffer_mgr_->isBufferOnDevice(test_chunk_key_2_));
+  EXPECT_EQ(existing_buffer->getPinCount(), 1);
+  EXPECT_EQ(buffer_mgr_->getNumChunks(), size_t(1));
+}
+
+TEST_P(BufferMgrTest, GetBuffersCreationFailureRollsBackEarlierRequests) {
+  buffer_mgr_ = createBufferMgr();
+  auto* hit = buffer_mgr_->createBuffer(test_chunk_key_, page_size_, test_buffer_size_);
+  const ChunkKey never_reached{1, 1, 1, 4};
+  const std::vector<Data_Namespace::BufferFetchRequest> requests{
+      {test_chunk_key_, 0},
+      {test_chunk_key_2_, page_size_},
+      {test_chunk_key_2_, page_size_},
+      {test_chunk_key_3_, max_slab_size_ + 1},
+      {never_reached, page_size_},
+      {test_chunk_key_, 0}};
+
+  EXPECT_THROW(buffer_mgr_->getBuffers(requests), TooBigForSlab);
+  EXPECT_EQ(hit->getPinCount(), 1);
+  EXPECT_EQ(buffer_mgr_->getNumChunks(), size_t(1));
+  EXPECT_FALSE(buffer_mgr_->isBufferOnDevice(test_chunk_key_2_));
+  EXPECT_FALSE(buffer_mgr_->isBufferOnDevice(test_chunk_key_3_));
+  EXPECT_FALSE(buffer_mgr_->isBufferOnDevice(never_reached));
+  assertNoParentMethodCalled();
+  hit->unPin();
+}
+
+TEST_P(BufferMgrTest, GetBuffersPinsDuplicatesAndBatchesDistinctMisses) {
+  buffer_mgr_ = createBufferMgr();
+  auto& payload = mock_parent_mgr_.buffer_content_;
+  auto* hit = buffer_mgr_->createBuffer(test_chunk_key_, page_size_, test_buffer_size_);
+  hit->append(payload.data(), payload.size());
+  const auto n = payload.size();
+  std::vector<std::vector<ParentMgrCallParams>> batches;
+  mock_parent_mgr_.skipParamTracking();
+  mock_parent_mgr_.observe_batch_ = [&](const auto& requests, const auto& dests) {
+    ASSERT_EQ(requests.size(), dests.size());
+    auto& batch = batches.emplace_back();
+    for (size_t i = 0; i < requests.size(); ++i) {
+      batch.push_back({requests[i].key, dests[i], requests[i].num_bytes});
+    }
+  };
+  const std::vector<Data_Namespace::BufferFetchRequest> requests{{test_chunk_key_3_, n},
+                                                                 {test_chunk_key_, n},
+                                                                 {test_chunk_key_2_, 1},
+                                                                 {test_chunk_key_2_, n},
+                                                                 {test_chunk_key_, n}};
+  const auto buffers = buffer_mgr_->getBuffers(requests);
+  ASSERT_EQ(buffers.size(), requests.size());
+  EXPECT_EQ(buffers[1], hit);
+  EXPECT_EQ(buffers[4], hit);
+  EXPECT_EQ(buffers[2], buffers[3]);
+  EXPECT_NE(buffers[0], buffers[2]);
+  EXPECT_EQ(hit->getPinCount(), 3);
+  EXPECT_EQ(buffers[2]->getPinCount(), 2);
+  EXPECT_EQ(buffers[0]->getPinCount(), 1);
+  ASSERT_EQ(batches.size(), size_t(1));
+  const std::vector<ParentMgrCallParams> expected{{test_chunk_key_2_, buffers[2], n},
+                                                  {test_chunk_key_3_, buffers[0], n}};
+  EXPECT_TRUE(std::is_permutation(
+      batches[0].begin(), batches[0].end(), expected.begin(), expected.end()));
+  for (auto* buffer : buffers) {
+    std::vector<int8_t> got(n);
+    buffer->read(got.data(), got.size());
+    EXPECT_EQ(got, payload);
+    buffer->unPin();
+  }
+  EXPECT_EQ(hit->getPinCount(), 1);
+  EXPECT_EQ(buffers[2]->getPinCount(), 0);
+  EXPECT_EQ(buffers[0]->getPinCount(), 0);
+  hit->unPin();
+}
+
+TEST_P(BufferMgrTest, GetBuffersTopsUpAnUndersizedHit) {
+  buffer_mgr_ = createBufferMgr();
+  auto& payload = mock_parent_mgr_.buffer_content_;
+  auto* hit = buffer_mgr_->createBuffer(test_chunk_key_, page_size_, test_buffer_size_);
+  hit->append(payload.data(), 4);
+  const auto buffers = buffer_mgr_->getBuffers({{test_chunk_key_, payload.size()}});
+  ASSERT_EQ(buffers.size(), size_t(1));
+  ASSERT_EQ(buffers[0], hit);
+  EXPECT_EQ(hit->size(), payload.size());
+  EXPECT_EQ(hit->getPinCount(), 2);
+  std::vector<int8_t> got(payload.size());
+  hit->read(got.data(), got.size());
+  EXPECT_EQ(got, payload);
+  assertParentMethodCalledWithParams(ParentMgrMethod::kFetchBuffer,
+                                     {{test_chunk_key_, hit, payload.size()}});
+  buffers[0]->unPin();
+  EXPECT_EQ(hit->getPinCount(), 1);
+  hit->unPin();
 }
 
 TEST_P(BufferMgrTest, GetBufferCacheMiss) {
@@ -2117,7 +2261,7 @@ TEST_P(BufferMgrTest, GetBufferReentrantReserveNewSlabCreationError) {
   EXPECT_THROW(buffer_mgr_->getBuffer(test_chunk_key_, new_source_content.size()),
                OutOfMemory);
 
-  assertExpectedBufferMgrAttributes(2 * test_buffer_size_, max_slab_size_, 2);
+  assertExpectedBufferMgrAttributes(2 * test_buffer_size_, max_slab_size_, 2, 1);
   auto segment_it = getSegmentAt(0, 1);
   assertParentMethodCalledWithParams(
       ParentMgrMethod::kFetchBuffer,

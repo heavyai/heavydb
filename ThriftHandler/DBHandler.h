@@ -618,7 +618,7 @@ class DBHandler : public HeavyIf {
                     query_state::StdLog& stdlog);
   void disconnect_impl(Catalog_Namespace::SessionInfoPtr& session_ptr);
   void check_table_load_privileges(const Catalog_Namespace::SessionInfo& session_info,
-                                   const std::string& table_name);
+                                   const TableDescriptor& table);
   void get_tables_impl(std::vector<std::string>& table_names,
                        const Catalog_Namespace::SessionInfo&,
                        const GetTablesType get_tables_type,

@@ -3562,7 +3562,7 @@ DBHandler::prepare_loader_generic(
   const auto td = (*td_with_lock)();
   CHECK(td);
 
-  check_table_load_privileges(session_info, table_name);
+  check_table_load_privileges(session_info, *td);
 
   loader->reset(new import_export::Loader(cat, td));
 
@@ -5462,7 +5462,7 @@ void DBHandler::import_table(const TSessionId& session_id_or_json,
             cat, table_name);
     const auto td = td_with_lock();
     CHECK(td);
-    check_table_load_privileges(*session_ptr, table_name);
+    check_table_load_privileges(*session_ptr, *td);
 
     std::string copy_from_source;
     import_export::CopyParams copy_params = thrift_to_copyparams(cp);
@@ -5977,7 +5977,7 @@ void DBHandler::importGeoTableSingle(const TSessionId& session_id,
     }
 
     try {
-      check_table_load_privileges(*session_ptr, this_table_name);
+      check_table_load_privileges(*session_ptr, *td);
     } catch (const std::exception& e) {
       // capture the error and abort this layer
       caught_exception_messages.emplace_back(e.what());
@@ -6320,10 +6320,10 @@ std::shared_ptr<Catalog_Namespace::SessionInfo> DBHandler::get_session_ptr(
 
 void DBHandler::check_table_load_privileges(
     const Catalog_Namespace::SessionInfo& session_info,
-    const std::string& table_name) {
+    const TableDescriptor& table) {
   auto user_metadata = session_info.get_currentUser();
   auto& cat = session_info.getCatalog();
-  DBObject dbObject(table_name, TableDBObjectType);
+  DBObject dbObject(table.tableName, TableDBObjectType);
   dbObject.loadKey(cat);
   dbObject.setPrivileges(AccessPrivileges::INSERT_INTO_TABLE);
   std::vector<DBObject> privObjects;
@@ -6331,7 +6331,12 @@ void DBHandler::check_table_load_privileges(
   if (!SysCatalog::instance().checkPrivileges(user_metadata, privObjects)) {
     THROW_DB_EXCEPTION("Violation of access privileges: user " +
                        user_metadata.userLoggable() +
-                       " has no insert privileges for table " + table_name + ".");
+                       " has no insert privileges for table " + table.tableName + ".");
+  }
+  try {
+    table.checkStorageMetadataWriteAllowed();
+  } catch (const std::runtime_error& e) {
+    THROW_DB_EXCEPTION(e.what());
   }
 }
 

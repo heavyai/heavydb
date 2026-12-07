@@ -215,6 +215,11 @@ option(ENABLE_CUDA "Enable CUDA support" ON)
 if(ENABLE_CUDA)
   enable_language(CUDA)
   include_directories(${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+  foreach(CUDA_TOOLKIT_INCLUDE_DIR ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+    if(EXISTS "${CUDA_TOOLKIT_INCLUDE_DIR}/cccl")
+      include_directories("${CUDA_TOOLKIT_INCLUDE_DIR}/cccl")
+    endif()
+  endforeach()
   include_directories(ThirdParty/warpcore/include)
   include_directories(ThirdParty/hpc_helpers/include)
   list(APPEND CUDA_LIBRARIES cuda)
@@ -723,14 +728,53 @@ if(ENABLE_IMPORT_PARQUET)
     message(STATUS "Parquet not found. Disabling Parquet Importer support.")
   else()
     add_definitions("-DENABLE_IMPORT_PARQUET")
-    # when we found libparquet it means we're using arrow 11+
-    # and deps scripts must have built parquet as well as snappy
-    find_package(Snappy REQUIRED)
   endif()
 endif()
 
+# Native storage compression uses Snappy independently of Parquet import support.
+find_package(Snappy REQUIRED)
 find_library(lz4_LIBRARY lz4 REQUIRED)
 find_library(bz2_LIBRARY bz2 REQUIRED)
+
+set(nvcomp_ROOT "" CACHE PATH "Optional nvCOMP SDK prefix")
+if(nvcomp_ROOT)
+  set(nvcomp_include_hint "${nvcomp_ROOT}/include")
+  set(nvcomp_library_hints "${nvcomp_ROOT}/lib" "${nvcomp_ROOT}/lib64"
+                           "${nvcomp_ROOT}/lib/${CMAKE_LIBRARY_ARCHITECTURE}")
+endif()
+find_path(nvcomp_cpu_INCLUDE_DIR
+          nvcomp/native/gdeflate_cpu.h
+          HINTS ${nvcomp_include_hint}
+          PATHS /usr/include/nvcomp_13)
+find_library(nvcomp_cpu_LIBRARY
+             nvcomp_cpu
+             HINTS ${nvcomp_library_hints}
+             PATHS /usr/lib/x86_64-linux-gnu/nvcomp/13)
+if(nvcomp_cpu_INCLUDE_DIR AND nvcomp_cpu_LIBRARY)
+  message(STATUS "Found nvCOMP CPU codecs: ${nvcomp_cpu_LIBRARY}")
+else()
+  unset(nvcomp_cpu_INCLUDE_DIR CACHE)
+  unset(nvcomp_cpu_LIBRARY CACHE)
+  message(STATUS "nvCOMP CPU codecs not found. Native GDeflate storage disabled.")
+endif()
+
+if(ENABLE_CUDA)
+  find_path(nvcomp_INCLUDE_DIR nvcomp/lz4.h HINTS ${nvcomp_include_hint}
+            PATHS /usr/include/nvcomp_13)
+  find_library(nvcomp_LIBRARY nvcomp HINTS ${nvcomp_library_hints}
+               PATHS /usr/lib/x86_64-linux-gnu/nvcomp/13)
+  set(nvcomp_BITCOMP_FOUND FALSE)
+  if(nvcomp_INCLUDE_DIR AND nvcomp_LIBRARY)
+    message(STATUS "Found nvCOMP: ${nvcomp_LIBRARY}")
+    if(EXISTS "${nvcomp_INCLUDE_DIR}/nvcomp/bitcomp.h" AND
+       EXISTS "${nvcomp_INCLUDE_DIR}/nvcomp/native/bitcomp.h")
+      set(nvcomp_BITCOMP_FOUND TRUE)
+      message(STATUS "Found nvCOMP Bitcomp support")
+    endif()
+  else()
+    message(STATUS "nvCOMP not found. Native storage GPU decompression disabled.")
+  endif()
+endif()
 
 list(APPEND Arrow_LIBRARIES ${lz4_LIBRARY} ${Snappy_LIBRARIES} ${bz2_LIBRARY}) # zstd linked elsewhere for GDAL
 if(ENABLE_AWS_S3)
@@ -913,6 +957,7 @@ if(ENABLE_RENDERING)
 endif()
 
 find_package(CPR REQUIRED)
+include_directories(SYSTEM ${CPR_INCLUDE_DIRS})
 
 if(ENABLE_RUNTIME_LIBS)
   if(ENABLE_TORCH_TFS)

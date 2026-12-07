@@ -119,6 +119,14 @@ inline ExecutionOptions get_execution_options() {
 
 }  // namespace
 
+void TableOptimizer::rewriteStorageMetadata() const {
+  auto timer = DEBUG_TIMER(__func__);
+  heavyai::unique_lock<heavyai::shared_mutex> execute_lock(executor_->execute_mutex_);
+  const auto table_lock = lockmgr::TableDataLockMgr::getWriteLockForTable(
+      {cat_.getDatabaseId(), td_->tableId});
+  cat_.rewriteTableStorageMetadata(td_->tableId);
+}
+
 void TableOptimizer::recomputeMetadata() const {
   auto timer = DEBUG_TIMER(__func__);
   heavyai::unique_lock<heavyai::shared_mutex> lock(executor_->execute_mutex_);

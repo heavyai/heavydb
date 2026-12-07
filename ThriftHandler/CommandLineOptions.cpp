@@ -17,6 +17,7 @@ using namespace std::string_literals;
 
 #include <filesystem>
 #include "CommandLineOptions.h"
+#include "DataMgr/FileMgr/FileMgr.h"
 #include "ImportExport/ForeignDataImporter.h"
 #include "MapDRelease.h"
 #include "MigrationMgr/MigrationMgr.h"
@@ -966,6 +967,22 @@ void CommandLineOptions::fillDeveloperOptions() {
   po::options_description& desc = developer_desc_;
 
   desc.add_options()("dev-options", "Print internal developer options.");
+  desc.add_options()(
+      "enable-file-mgr-manifests",
+      po::value<bool>(&File_Namespace::g_enable_file_mgr_manifests)
+          ->default_value(File_Namespace::g_enable_file_mgr_manifests)
+          ->implicit_value(true),
+      "Allow advisory manifests for SIDECAR_CACHE tables and the optional page-header "
+      "index for converted SIDECAR_ONLY tables. "
+      "Disabling the cache does not disable reads of required sidecar metadata.");
+  desc.add_options()(
+      "enable-file-buffer-metadata-sidecar-only",
+      po::value<bool>(&File_Namespace::g_enable_file_buffer_metadata_sidecar_only)
+          ->default_value(File_Namespace::g_enable_file_buffer_metadata_sidecar_only)
+          ->implicit_value(true),
+      "Allow STORAGE_METADATA='SIDECAR_ONLY' on opted-in zero-retention tables. "
+      "Use OPTIMIZE with STORAGE_METADATA='CURRENT' to convert existing chunks. "
+      "Disabling the switch does not make existing sidecar-only chunks unreadable.");
 #ifdef HAVE_RENDERING
   desc.add_options()(
       "render-compositor-use-last-gpu",
