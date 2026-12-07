@@ -6,6 +6,7 @@
 #pragma once
 
 #include <boost/dynamic_bitset.hpp>
+#include <mutex>
 #include <set>
 #include <string_view>
 #include "DataMgr/ForeignStorage/AbstractFileStorageDataWrapper.h"
@@ -112,7 +113,8 @@ class RasterDataWrapper : public AbstractFileStorageDataWrapper {
 
   boost::dynamic_bitset<> importBandChunk(AbstractBuffer* buffer,
                                           const ChunkKey& key,
-                                          AbstractBuffer* delete_buffer = nullptr);
+                                          AbstractBuffer* delete_buffer = nullptr,
+                                          const uint32_t thread_idx = 0);
   void importPointChunk(AbstractBuffer* buffer,
                         const ChunkKey& key,
                         AbstractBuffer* idx_buffer = nullptr);
@@ -159,6 +161,8 @@ class RasterDataWrapper : public AbstractFileStorageDataWrapper {
   std::vector<std::map<UnprojectedPoint, import_export::RasterImporter::CoordBuffers>>
       coordinate_caches_;  // Each raster file has a separate cache, hence vector of map.
   std::map<ChunkKey, std::shared_ptr<ChunkMetadata>> chunk_metadata_map_;
+  // Serializes delete_buffer appends when band-chunk workers run in parallel.
+  std::mutex delete_buffer_mutex_;
 
   static constexpr int32_t kNumPointColumns{2};
   bool is_restored_{false};
