@@ -4097,14 +4097,32 @@ ExecutionResult ReassignOwnedCommand::execute(bool read_only_mode) {
     throw std::runtime_error{
         "Only super users can reassign ownership of database objects."};
   }
+  // Reassigning changes dashboard owners in place, so wait for in-flight operations on
+  // the affected dashboards and block new ones until it completes. Locks are taken in
+  // ascending id order. Order: executor lock, then dashboard locks (the Thrift handlers
+  // never take the executor lock, so there is no cycle). A dashboard created by an old
+  // owner after the enumeration is reassigned without its lock.
+  const auto reassign = [this](Catalog_Namespace::Catalog& catalog) {
+    std::set<int32_t> owned_dashboard_ids;
+    for (const auto& dashboard : catalog.getAllDashboardsMetadataCopy()) {
+      if (old_owners_.count(dashboard.user)) {
+        owned_dashboard_ids.insert(dashboard.dashboardId);
+      }
+    }
+    std::vector<lockmgr::WriteLock> dashboard_locks;
+    for (const auto dashboard_id : owned_dashboard_ids) {
+      dashboard_locks.push_back(lockmgr::DashboardLockMgr::getWriteLockForTable(
+          ChunkKey{catalog.getDatabaseId(), dashboard_id}));
+    }
+    catalog.reassignOwners(old_owners_, new_owner_);
+  };
   if (all_) {
     auto catalogs = Catalog_Namespace::SysCatalog::instance().getCatalogsForAllDbs();
     for (auto& catalog : catalogs) {
-      catalog->reassignOwners(old_owners_, new_owner_);
+      reassign(*catalog);
     }
   } else {
-    const auto catalog = session_ptr_->get_catalog_ptr();
-    catalog->reassignOwners(old_owners_, new_owner_);
+    reassign(*session_ptr_->get_catalog_ptr());
   }
   return ExecutionResult();
 }

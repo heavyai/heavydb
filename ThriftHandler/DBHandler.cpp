@@ -157,7 +157,32 @@ namespace {
 bool dashboard_exists(const Catalog_Namespace::Catalog& cat,
                       const int32_t user_id,
                       const std::string& dashboard_name) {
-  return (cat.getMetadataForDashboard(std::to_string(user_id), dashboard_name));
+  return cat.getDashboardId(std::to_string(user_id), dashboard_name).has_value();
+}
+
+// Takes a dashboard lock for each of the given ids that currently exist, in ascending id
+// order (a consistent order avoids deadlocks between callers locking several). Ids that
+// do not exist are skipped, so unknown ids never add a mutex to the lock manager; callers
+// must look the dashboards up again while holding the locks.
+template <typename LOCK_TYPE>
+std::vector<LOCK_TYPE> lock_existing_dashboards(const Catalog_Namespace::Catalog& cat,
+                                                std::vector<int32_t> dashboard_ids) {
+  std::sort(dashboard_ids.begin(), dashboard_ids.end());
+  dashboard_ids.erase(std::unique(dashboard_ids.begin(), dashboard_ids.end()),
+                      dashboard_ids.end());
+  std::vector<LOCK_TYPE> locks;
+  for (const auto dashboard_id : dashboard_ids) {
+    if (!cat.getMetadataForDashboard(dashboard_id)) {
+      continue;
+    }
+    const ChunkKey key{cat.getDatabaseId(), dashboard_id};
+    if constexpr (std::is_same_v<LOCK_TYPE, lockmgr::ReadLock>) {
+      locks.push_back(lockmgr::DashboardLockMgr::getReadLockForTable(key));
+    } else {
+      locks.push_back(lockmgr::DashboardLockMgr::getWriteLockForTable(key));
+    }
+  }
+  return locks;
 }
 
 struct ForceDisconnect : public std::runtime_error {
@@ -4857,19 +4882,24 @@ void DBHandler::get_dashboard(TDashboard& dashboard,
   auto session_ptr = stdlog.getConstSessionInfo();
   auto const& cat = session_ptr->getCatalog();
   Catalog_Namespace::UserMetadata user_meta;
-  auto dash = cat.getMetadataForDashboard(dashboard_id);
-  if (!dash) {
-    THROW_DB_EXCEPTION("Dashboard with dashboard id " + std::to_string(dashboard_id) +
-                       " doesn't exist");
+  // The descriptor is owned by the catalog and destroyed by replace/delete, so it may
+  // only be used while the dashboard lock is held.
+  try {
+    const auto dash_with_lock =
+        lockmgr::DashboardLockContainer<lockmgr::ReadLock>::acquireDashboard(
+            cat, dashboard_id);
+    const auto dash = dash_with_lock();
+    if (!is_allowed_on_dashboard(
+            *session_ptr, dash->dashboardId, AccessPrivileges::VIEW_DASHBOARD)) {
+      THROW_DB_EXCEPTION("User has no view privileges for the dashboard with id " +
+                         std::to_string(dashboard_id));
+    }
+    user_meta.userName = "";
+    SysCatalog::instance().getMetadataForUserById(dash->userId, user_meta);
+    dashboard = get_dashboard_impl(session_ptr, user_meta, dash);
+  } catch (const Catalog_Namespace::DashboardNotFoundException& e) {
+    THROW_DB_EXCEPTION(e.what());
   }
-  if (!is_allowed_on_dashboard(
-          *session_ptr, dash->dashboardId, AccessPrivileges::VIEW_DASHBOARD)) {
-    THROW_DB_EXCEPTION("User has no view privileges for the dashboard with id " +
-                       std::to_string(dashboard_id));
-  }
-  user_meta.userName = "";
-  SysCatalog::instance().getMetadataForUserById(dash->userId, user_meta);
-  dashboard = get_dashboard_impl(session_ptr, user_meta, dash);
 }
 
 void DBHandler::get_dashboards(std::vector<TDashboard>& dashboards,
@@ -4881,15 +4911,27 @@ void DBHandler::get_dashboards(std::vector<TDashboard>& dashboards,
   auto session_ptr = stdlog.getConstSessionInfo();
   auto const& cat = session_ptr->getCatalog();
   Catalog_Namespace::UserMetadata user_meta;
-  const auto dashes = cat.getAllDashboardsMetadata();
+  // Only the ids are taken from this snapshot of copies; each dashboard is then read
+  // under its own lock. A dashboard deleted since the snapshot is skipped.
+  const auto dashes = cat.getAllDashboardsMetadataCopy();
   user_meta.userName = "";
-  for (const auto dash : dashes) {
-    if (is_allowed_on_dashboard(
-            *session_ptr, dash->dashboardId, AccessPrivileges::VIEW_DASHBOARD)) {
-      // dashboardState is intentionally not populated here
-      // for payload reasons
-      // use get_dashboard call to get state
-      dashboards.push_back(get_dashboard_impl(session_ptr, user_meta, dash, false));
+  for (const auto& snapshot : dashes) {
+    try {
+      const auto dash_with_lock =
+          lockmgr::DashboardLockContainer<lockmgr::ReadLock>::acquireDashboard(
+              cat, snapshot.dashboardId);
+      const auto dash = dash_with_lock();
+      if (is_allowed_on_dashboard(
+              *session_ptr, dash->dashboardId, AccessPrivileges::VIEW_DASHBOARD)) {
+        // dashboardState is intentionally not populated here
+        // for payload reasons
+        // use get_dashboard call to get state
+        dashboards.push_back(get_dashboard_impl(session_ptr, user_meta, dash, false));
+      }
+    } catch (const Catalog_Namespace::DashboardNotFoundException&) {
+      // Deleted since the snapshot was taken.
+    } catch (const DBObject::DoesNotExistError&) {
+      // Same, raised while generating the privilege check key.
     }
   }
 }
@@ -5037,14 +5079,23 @@ void DBHandler::replace_dashboard(const TSessionId& session_id_or_json,
     dbhandler::check_not_info_schema_db(cat.name(), true);
   }
 
+  // Replacing destroys the existing descriptor, so wait for readers of this dashboard.
+  // Held until the replacement is complete.
+  const auto dashboard_locks =
+      lock_existing_dashboards<lockmgr::WriteLock>(cat, {dashboard_id});
+  if (dashboard_locks.empty() || !cat.getMetadataForDashboard(dashboard_id)) {
+    THROW_DB_EXCEPTION("Dashboard with dashboard id " + std::to_string(dashboard_id) +
+                       " doesn't exist");
+  }
+
   if (!is_allowed_on_dashboard(
           *session_ptr, dashboard_id, AccessPrivileges::EDIT_DASHBOARD)) {
     THROW_DB_EXCEPTION("Not enough privileges to replace a dashboard.");
   }
 
-  if (auto dash = cat.getMetadataForDashboard(
+  if (const auto existing_id = cat.getDashboardId(
           std::to_string(session_ptr->get_currentUser().userId), dashboard_name)) {
-    if (dash->dashboardId != dashboard_id) {
+    if (*existing_id != dashboard_id) {
       THROW_DB_EXCEPTION("Dashboard with name: " + dashboard_name + " already exists.");
     }
   }
@@ -5087,6 +5138,10 @@ void DBHandler::delete_dashboards(const TSessionId& session_id_or_json,
   if (!g_allow_system_dashboard_update) {
     dbhandler::check_not_info_schema_db(cat.name(), true);
   }
+  // Deleting destroys the descriptors, so wait for readers of these dashboards. Ids that
+  // do not exist are left for the catalog to report.
+  const auto dashboard_locks =
+      lock_existing_dashboards<lockmgr::WriteLock>(cat, dashboard_ids);
   // Checks will be performed in catalog
   try {
     cat.deleteMetadataForDashboards(dashboard_ids, session_ptr->get_currentUser());
@@ -5102,12 +5157,18 @@ std::vector<std::string> DBHandler::get_valid_groups(const TSessionId& session_i
   SET_REQUEST_ID(request_info.requestId());
   const auto session_info = get_session_copy(request_info.sessionId());
   auto& cat = session_info.getCatalog();
-  auto dash = cat.getMetadataForDashboard(dashboard_id);
-  if (!dash) {
+  int32_t dashboard_owner_id{};
+  try {
+    const auto dash_with_lock =
+        lockmgr::DashboardLockContainer<lockmgr::ReadLock>::acquireDashboard(
+            cat, dashboard_id);
+    dashboard_owner_id = dash_with_lock()->userId;
+  } catch (const Catalog_Namespace::DashboardNotFoundException&) {
     THROW_DB_EXCEPTION("Dashboard id " + std::to_string(dashboard_id) +
                        " does not exist");
-  } else if (session_info.get_currentUser().userId != dash->userId &&
-             !session_info.get_currentUser().isSuper) {
+  }
+  if (session_info.get_currentUser().userId != dashboard_owner_id &&
+      !session_info.get_currentUser().isSuper) {
     throw std::runtime_error(
         "User should be either owner of dashboard or super user to share/unshare it");
   }
@@ -5174,6 +5235,9 @@ void DBHandler::shareOrUnshareDashboards(const TSessionId& session_id,
   auto const& catalog = session_ptr->getCatalog();
   auto& sys_catalog = SysCatalog::instance();
   validateGroups(groups);
+  // Held through the grant/revoke so validated dashboards cannot be deleted meanwhile.
+  const auto dashboard_locks =
+      lock_existing_dashboards<lockmgr::ReadLock>(catalog, dashboard_ids);
   validateDashboardIdsForSharing(*session_ptr, dashboard_ids);
   std::vector<DBObject> batch_objects;
   for (auto const& dashboard_id : dashboard_ids) {
@@ -5250,12 +5314,15 @@ void DBHandler::get_dashboard_grantees(
   auto session_ptr = stdlog.getConstSessionInfo();
   auto const& cat = session_ptr->getCatalog();
   Catalog_Namespace::UserMetadata user_meta;
-  auto dash = cat.getMetadataForDashboard(dashboard_id);
-  if (!dash) {
+  const auto dashboard_locks =
+      lock_existing_dashboards<lockmgr::ReadLock>(cat, {dashboard_id});
+  const auto dash = cat.getMetadataForDashboard(dashboard_id);
+  if (dashboard_locks.empty() || !dash) {
     THROW_DB_EXCEPTION("Dashboard id " + std::to_string(dashboard_id) +
                        " does not exist");
-  } else if (session_ptr->get_currentUser().userId != dash->userId &&
-             !session_ptr->get_currentUser().isSuper) {
+  }
+  if (session_ptr->get_currentUser().userId != dash->userId &&
+      !session_ptr->get_currentUser().isSuper) {
     THROW_DB_EXCEPTION(
         "User should be either owner of dashboard or super user to access grantees");
   }

@@ -2229,6 +2229,16 @@ void Catalog::deleteMetadataForDashboards(const std::vector<int32_t> dashboard_i
   }
 }
 
+std::optional<int32_t> Catalog::getDashboardId(const std::string& user_id,
+                                               const std::string& dashboard_name) const {
+  cat_read_lock read_lock(this);
+  const auto it = dashboardDescriptorMap_.find(user_id + ":" + dashboard_name);
+  if (it == dashboardDescriptorMap_.end()) {
+    return std::nullopt;
+  }
+  return it->second->dashboardId;
+}
+
 const DashboardDescriptor* Catalog::getMetadataForDashboard(
     const string& userId,
     const string& dashName) const {
@@ -2415,6 +2425,25 @@ std::vector<DashboardDescriptor> Catalog::getAllDashboardsMetadataForSysTable() 
     dashboard.userId = cat_dashboard->userId;
     dashboard.updateTime = cat_dashboard->updateTime;
     dashboard.dashboardMetadata = cat_dashboard->dashboardMetadata;
+  }
+  return dashboards;
+}
+
+std::vector<DashboardDescriptor> Catalog::getAllDashboardsMetadataCopy() const {
+  cat_read_lock read_lock(this);
+  std::vector<DashboardDescriptor> dashboards;
+  dashboards.reserve(dashboardDescriptorMap_.size());
+  for (const auto& dashboard_entry : dashboardDescriptorMap_) {
+    const auto& cat_dashboard = dashboard_entry.second;
+    auto& dashboard = dashboards.emplace_back();
+    dashboard.dashboardId = cat_dashboard->dashboardId;
+    dashboard.dashboardName = cat_dashboard->dashboardName;
+    dashboard.imageHash = cat_dashboard->imageHash;
+    dashboard.updateTime = cat_dashboard->updateTime;
+    dashboard.dashboardMetadata = cat_dashboard->dashboardMetadata;
+    dashboard.userId = cat_dashboard->userId;
+    dashboard.user = cat_dashboard->user;
+    dashboard.dashboardSystemRoleName = cat_dashboard->dashboardSystemRoleName;
   }
   return dashboards;
 }
@@ -5880,6 +5909,12 @@ void Catalog::renameColumn(const TableDescriptor* td,
 int32_t Catalog::createDashboard(DashboardDescriptor& vd) {
   cat_write_lock write_lock(this);
   cat_sqlite_lock sqlite_lock(this);
+  // Checked under the catalog write lock so concurrent creates/replaces cannot both
+  // claim a name; inserting over an existing map entry would destroy its descriptor.
+  if (dashboardDescriptorMap_.count(std::to_string(vd.userId) + ":" + vd.dashboardName)) {
+    throw std::runtime_error("Dashboard with name: " + vd.dashboardName +
+                             " already exists.");
+  }
   sqliteConnector_.query("BEGIN TRANSACTION");
   try {
     // TODO(andrew): this should be an upsert
@@ -5944,6 +5979,14 @@ int32_t Catalog::createDashboard(DashboardDescriptor& vd) {
 void Catalog::replaceDashboard(DashboardDescriptor& vd) {
   cat_write_lock write_lock(this);
   cat_sqlite_lock sqlite_lock(this);
+
+  // Another dashboard owning the target name would have its descriptor overwritten.
+  if (const auto it = dashboardDescriptorMap_.find(std::to_string(vd.userId) + ":" +
+                                                   vd.dashboardName);
+      it != dashboardDescriptorMap_.end() && it->second->dashboardId != vd.dashboardId) {
+    throw std::runtime_error("Dashboard with name: " + vd.dashboardName +
+                             " already exists.");
+  }
 
   CHECK(sqliteConnector_.getSqlitePtr());
   sqliteConnector_.query("BEGIN TRANSACTION");
