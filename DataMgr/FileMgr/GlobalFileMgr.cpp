@@ -228,8 +228,9 @@ void GlobalFileMgr::validateTableStorageForRollback(int db_id,
       fm->willUseSidecarOnlyFileBufferMetadata()) {
     throw std::runtime_error(
         "Cannot enable rollback while sidecar-only metadata is stored or pending. "
-        "Set STORAGE_METADATA='PAGES' and run OPTIMIZE TABLE with "
-        "STORAGE_METADATA='CURRENT' before changing retention.");
+        "For an unsharded table, set STORAGE_METADATA='PAGES' and run OPTIMIZE TABLE "
+        "with STORAGE_METADATA='CURRENT'. For a sharded table, export the rows and "
+        "import them into a new sharded table before enabling rollback there.");
   }
 }
 

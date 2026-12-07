@@ -95,6 +95,21 @@ the table's current setting to its existing chunks; ``CURRENT`` is not a
 server default. To restore rollback history on an ONLY table, first convert
 the existing metadata back to physical pages, then raise retention.
 
+An older experimental server could write sidecar-only metadata for shards.
+After upgrade, the table policy can say ``PAGES`` while its existing shards
+still use version 3. The table remains readable, but those shards cannot
+be converted in place: metadata policy maintenance is not supported for
+sharded tables. Rollback retention cannot be raised while any shard still
+depends on the sidecar, and physical file packing is skipped for v3 shards.
+
+To recover, pause writes and export the rows with ``COPY (SELECT ...) TO``.
+Create a new table with the intended schema, shard key and shard count,
+omitting ``STORAGE_METADATA`` to use the default physical pages. Load it with
+``COPY FROM`` using matching format and NULL options. Verify the rows and
+required grants before switching users to the replacement. Rollback
+retention on the new table covers its own history, not the original table's
+epochs. A native ``DUMP`` is not a logical export.
+
 Foreign Tables and Disk Cache
 =============================
 

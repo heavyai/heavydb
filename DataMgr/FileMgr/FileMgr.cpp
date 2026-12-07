@@ -2540,8 +2540,9 @@ bool FileMgr::compactFiles() {
   if (fileMgrVersion_ == SIDECAR_METADATA_FILE_MGR_VERSION) {
     LOG(WARNING) << "Skipped physical file compaction for " << describeSelf()
                  << ": the durable metadata sidecar refers to the current files. "
-                    "No files were packed. Convert metadata to physical pages before "
-                    "requesting file compaction.";
+                    "No files were packed. For an unsharded table, convert metadata "
+                    "to physical pages first. For a sharded table, export the rows "
+                    "and import them into a new sharded table.";
     return false;
   }
   readOnlyCheck("run file compaction");
