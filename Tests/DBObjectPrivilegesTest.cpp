@@ -19,6 +19,7 @@
 #include "DBHandlerTestHelpers.h"
 #include "Shared/SysDefinitions.h"
 #include "Shared/scope.h"
+#include "SqliteConnector/SqliteConnector.h"
 #include "TestHelpers.h"
 #include "ThriftHandler/QueryAuth.h"
 #include "ThriftHandler/QueryParsing.h"
@@ -359,6 +360,34 @@ TEST_F(DatabaseDdlTest, ChangeOwner) {
   assertExpectedDatabase(createDatabaseMetadata("test_database", shared::kRootUserId));
   sql("ALTER DATABASE test_database OWNER TO test_user;");
   assertExpectedDatabase(createDatabaseMetadata("test_database", getTestUser().userId));
+}
+
+TEST_F(DatabaseDdlTest, ChangeOwnerMigratesColdCatalog) {
+  createTestDatabase();
+  DBMetadata db;
+  ASSERT_TRUE(sys_cat.getMetadataForDB("test_database", db));
+  ASSERT_EQ(shared::kRootUserId, db.dbOwner);
+  {
+    TSessionId session;
+    login(shared::kRootUsername, shared::kDefaultRootPasswd, db.dbName, session);
+    ScopeGuard disconnect = [&] { logout(session); };
+    TQueryResult result;
+    sql(result, "CREATE TABLE owner_probe (i INT);", session);
+  }
+
+  // Model the first access after upgrading a catalog that predates storage_metadata.
+  sys_cat.removeCatalog(db.dbName);
+  SqliteConnector disk(
+      db.dbName, sys_cat.getCatalogBasePath() + "/" + shared::kCatalogDirectoryName);
+  disk.query("ALTER TABLE mapd_tables DROP COLUMN storage_metadata");
+  ASSERT_EQ(nullptr, sys_cat.getCatalog(db.dbId));
+
+  sys_cat.changeDatabaseOwner(db.dbName, "test_user");
+  ASSERT_TRUE(sys_cat.getMetadataForDB("test_database", db));
+  EXPECT_EQ(getTestUser().userId, db.dbOwner);
+  disk.query("SELECT storage_metadata FROM mapd_tables WHERE name = 'owner_probe'");
+  ASSERT_EQ(1u, disk.getNumRows());
+  EXPECT_EQ("PAGES", disk.getData<std::string>(0, 0));
 }
 
 TEST_F(DatabaseDdlTest, ChangeOwnerPreviousOwnerDropped) {

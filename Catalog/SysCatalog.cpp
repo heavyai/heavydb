@@ -1667,7 +1667,7 @@ void SysCatalog::changeDatabaseOwner(std::string const& dbname,
   }
 
   bool original_owner_exists = getMetadataForUserById(db.dbOwner, original_owner);
-  auto cat = getCatalog(db, true);
+  auto cat = getCatalog(db, false);
   DBObject db_object(db.dbName, DBObjectType::DatabaseDBObjectType);
   runUpdateQueriesAndChangeOwnership(
       user,
