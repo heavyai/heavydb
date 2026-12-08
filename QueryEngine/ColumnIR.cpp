@@ -546,6 +546,20 @@ llvm::Value* CodeGenerator::foundOuterJoinMatch(const size_t nesting_level) cons
   return cgen_state_->outer_join_match_found_per_level_[nesting_level - 1];
 }
 
+llvm::Value* CodeGenerator::replaceStoredEmptyText(llvm::Value* value,
+                                                   int32_t storage_sentinel,
+                                                   int32_t empty_id,
+                                                   const CompilationOptions& co) {
+  CHECK(value->getType()->isIntegerTy(32));
+  Datum id{};
+  id.intval = empty_id;
+  const auto literal = makeExpr<Analyzer::Constant>(SQLTypeInfo(kINT), false, id);
+  auto* empty_lv = codegen(literal.get(), true, co).front();
+  auto& ir = cgen_state_->ir_builder_;
+  return ir.CreateSelect(
+      ir.CreateICmpEQ(value, cgen_state_->llInt(storage_sentinel)), empty_lv, value);
+}
+
 std::vector<llvm::Value*> CodeGenerator::codegenOuterJoinNullPlaceholder(
     const Analyzer::ColumnVar* col_var,
     const bool fetch_column,
@@ -569,7 +583,16 @@ std::vector<llvm::Value*> CodeGenerator::codegenOuterJoinNullPlaceholder(
       cgen_state_->context_, "back_from_outer_join", cgen_state_->current_func_);
   cgen_state_->ir_builder_.SetInsertPoint(outer_join_args_bb);
   Executor::FetchCacheAnchor anchor(cgen_state_);
-  const auto orig_lvs = codegenColVar(col_var, fetch_column, true, co);
+  const auto empty_id = !col_var->get_type_info().get_notnull()
+                            ? executor()->getStoredEmptyTextId(col_var)
+                            : std::nullopt;
+  if (empty_id) {
+    plan_state_->addColumnToFetch(col_var->getColumnKey());
+  }
+  auto orig_lvs = codegenColVar(col_var, fetch_column || empty_id.has_value(), true, co);
+  if (empty_id) {
+    orig_lvs.front() = replaceStoredEmptyText(orig_lvs.front(), NULL_INT, *empty_id, co);
+  }
   // sometimes col_var used in the join qual needs to cast its column to sync with
   // the target join column's type which generates a code with a new bb like cast_bb
   // if so, we need to keep that bb to correctly construct phi_bb

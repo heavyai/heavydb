@@ -186,6 +186,12 @@ class CodeGenerator {
   llvm::Value* codegenUMinus(const Analyzer::UOper*, const CompilationOptions&);
 
   llvm::Value* codegenCmp(const Analyzer::BinOper*, const CompilationOptions&);
+  llvm::Value* codegenOuterJoinTextEquality(const Analyzer::BinOper*,
+                                            const CompilationOptions&);
+  llvm::Value* replaceStoredEmptyText(llvm::Value* value,
+                                      int32_t storage_sentinel,
+                                      int32_t empty_id,
+                                      const CompilationOptions&);
 
   llvm::Value* codegenCmp(const SQLOps,
                           const SQLQualifier,

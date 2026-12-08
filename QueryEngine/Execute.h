@@ -658,6 +658,7 @@ class Executor {
   }
 
   const ColumnDescriptor* getColumnDescriptor(const Analyzer::ColumnVar*) const;
+  std::optional<int32_t> getStoredEmptyTextId(const Analyzer::ColumnVar*) const;
 
   const ColumnDescriptor* getPhysicalColumnDescriptor(const Analyzer::ColumnVar*,
                                                       int) const;

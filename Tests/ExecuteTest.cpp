@@ -14990,6 +14990,62 @@ TEST_F(Select, EmptyDictionaryTextSortsBeforeNonemptyText) {
   }
 }
 
+TEST_F(Select, LeftJoinDistinguishesMatchedEmptyTextFromNull) {
+  const std::string t{"dict_text_outer_join"};
+  run_ddl_statement("DROP TABLE IF EXISTS " + t + ";");
+  run_ddl_statement("CREATE TABLE " + t +
+                    " (id INT NOT NULL, s TEXT NOT NULL ENCODING DICT(32), "
+                    "n TEXT ENCODING DICT(32), s2 TEXT NOT NULL ENCODING DICT(8)) "
+                    "WITH (FRAGMENT_SIZE=2);");
+  ScopeGuard cleanup = [&] { run_ddl_statement("DROP TABLE " + t + ";"); };
+  run_multiple_agg("INSERT INTO " + t +
+                       " VALUES (1,'b',NULL,'a'),(2,'','x',''),"
+                       "(3,'a','a','b'),(4,'',NULL,'');",
+                   ExecutorDeviceType::CPU);
+  const auto join = " FROM " + t + " x LEFT JOIN " + t + " y ON x.id=y.id+1";
+  for (const auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    SCOPED_TRACE(::testing::Message() << dt);
+    const auto results =
+        run_multiple_agg("SELECT x.id,y.s" + join + " ORDER BY x.id;", dt);
+    const std::vector<std::optional<std::string>> expected{std::nullopt, "b", "", "a"};
+    for (size_t i = 0; i < expected.size(); ++i) {
+      const auto row = results->getNextRow(true, false);
+      ASSERT_EQ(2u, row.size());
+      EXPECT_EQ(static_cast<int64_t>(i + 1), v<int64_t>(row.front()));
+      const auto value = v<NullableString>(row.back());
+      const auto* str = boost::get<std::string>(&value);
+      EXPECT_EQ(expected[i], str ? std::make_optional(*str) : std::nullopt);
+    }
+    EXPECT_TRUE(results->getNextRow(true, false).empty());
+    assertInt64RowsEqual(
+        run_multiple_agg(
+            "SELECT x.id" + join + " ORDER BY y.s ASC NULLS LAST,x.id LIMIT 1;", dt),
+        {{3}});
+    assertInt64RowsEqual(
+        run_multiple_agg("SELECT x.id" + join + " WHERE y.s IS NULL ORDER BY x.id;", dt),
+        {{1}});
+    assertInt64RowsEqual(
+        run_multiple_agg("SELECT x.id" + join + " WHERE y.n IS NULL ORDER BY x.id;", dt),
+        {{1}, {2}});
+    assertInt64RowsEqual(
+        run_multiple_agg("SELECT COUNT(y.s),COUNT(DISTINCT y.s)" + join + ";", dt),
+        {{3, 3}});
+    for (const std::string pred : {"x.s=y.s", "y.s=x.s"}) {
+      assertInt64RowsEqual(
+          run_multiple_agg("SELECT x.id FROM " + t + " x LEFT JOIN " + t +
+                               " y ON x.id=y.id WHERE " + pred + " ORDER BY x.id;",
+                           dt),
+          {{1}, {2}, {3}, {4}});
+    }
+    assertInt64RowsEqual(
+        run_multiple_agg("SELECT x.id FROM " + t + " x LEFT JOIN " + t +
+                             " y ON x.id=y.id WHERE y.s=x.s2 ORDER BY x.id;",
+                         dt),
+        {{2}, {4}});
+  }
+}
+
 TEST_F(Select, PipelinedSampleStringsPreserveDictionaryIds) {
   SKIP_WITH_TEMP_TABLES();
   ResultReductionPipelineTestMode pipeline_mode;

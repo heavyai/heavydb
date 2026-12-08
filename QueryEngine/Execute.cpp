@@ -787,6 +787,36 @@ const ColumnDescriptor* Executor::getColumnDescriptor(
   return get_column_descriptor_maybe(col_var->getColumnKey());
 }
 
+std::optional<int32_t> Executor::getStoredEmptyTextId(
+    const Analyzer::ColumnVar* col_var) const {
+  const auto& ti = col_var->get_type_info();
+  if (!ti.is_dict_encoded_string()) {
+    return std::nullopt;
+  }
+  const auto& key = col_var->getColumnKey();
+  const SQLTypeInfo* source = nullptr;
+  if (const auto* cd = getColumnDescriptor(col_var)) {
+    source = &cd->columnType;
+  } else if (key.table_id < 0 && getTemporaryTables()) {
+    const auto it = getTemporaryTables()->find(key.table_id);
+    if (it != getTemporaryTables()->end()) {
+      const auto& targets = it->second->getTargetInfos();
+      if (key.column_id >= 0 && size_t(key.column_id) < targets.size() &&
+          !targets[key.column_id].is_agg) {
+        source = &targets[key.column_id].sql_type;
+      }
+    }
+  }
+  if (!source || !source->is_dict_encoded_string() || !source->get_notnull() ||
+      source->getStringDictKey() != ti.getStringDictKey()) {
+    return std::nullopt;
+  }
+  // The storage sentinel represents empty text in a NOT NULL dictionary column.
+  // Once the join makes the value nullable it needs an ordinary, visible ID.
+  return getStringDictionaryProxy(ti.getStringDictKey(), getRowSetMemoryOwner(), true)
+      ->getOrAddTransient(std::string_view{});
+}
+
 const ColumnDescriptor* Executor::getPhysicalColumnDescriptor(
     const Analyzer::ColumnVar* col_var,
     int n) const {

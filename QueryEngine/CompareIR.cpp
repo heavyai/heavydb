@@ -471,8 +471,61 @@ llvm::Value* CodeGenerator::codegenCmp(const Analyzer::BinOper* bin_oper,
       return prefix_cmp;
     }
   }
+  if ((optype == kEQ || optype == kNE) && qualifier == kONE && lhs_ti.is_string() &&
+      rhs_ti.is_string() && executor_ && executor_->containsLeftDeepOuterJoin()) {
+    if (auto* comparison = codegenOuterJoinTextEquality(bin_oper, co)) {
+      return comparison;
+    }
+  }
   auto lhs_lvs = codegen(lhs, true, co);
   return codegenCmp(optype, qualifier, lhs_lvs, lhs_ti, rhs, co);
+}
+
+llvm::Value* CodeGenerator::codegenOuterJoinTextEquality(
+    const Analyzer::BinOper* bin_oper,
+    const CompilationOptions& co) {
+  // Different dictionaries may have a decoding cast on each side. Normalize before
+  // that cast, so each ID is decoded by its own dictionary.
+  const auto column = [](const Analyzer::Expr* expr) {
+    if (const auto* cast = dynamic_cast<const Analyzer::UOper*>(expr);
+        cast && cast->get_optype() == kCAST &&
+        cast->get_type_info().is_text_encoding_none()) {
+      expr = cast->get_operand();
+    }
+    return dynamic_cast<const Analyzer::ColumnVar*>(expr);
+  };
+  const auto* stored_expr = bin_oper->get_left_operand();
+  const auto* widened_expr = bin_oper->get_right_operand();
+  auto* stored = column(stored_expr);
+  auto* widened = column(widened_expr);
+  if (!stored || !widened) {
+    return nullptr;
+  }
+  if (!stored->get_type_info().get_notnull()) {
+    std::swap(stored, widened);
+    std::swap(stored_expr, widened_expr);
+  }
+  const auto& type = stored->get_type_info();
+  if (!type.get_notnull() || widened->get_type_info().get_notnull() ||
+      widened->get_rte_idx() <= 0 || !executor_->getStoredEmptyTextId(widened)) {
+    return nullptr;
+  }
+  const auto id = executor_->getStoredEmptyTextId(stored);
+  if (!id) {
+    return nullptr;
+  }
+  plan_state_->addColumnToFetch(stored->getColumnKey());
+  auto* value = codegen(stored, true, co).front();
+  value = replaceStoredEmptyText(value, inline_fixed_encoding_null_val(type), *id, co);
+  if (stored != stored_expr) {
+    value = codegenCast(value, type, stored_expr->get_type_info(), false, co);
+  }
+  return codegenCmp(bin_oper->get_optype(),
+                    kONE,
+                    {value},
+                    stored_expr->get_type_info(),
+                    widened_expr,
+                    co);
 }
 
 llvm::Value* CodeGenerator::codegenBoundingBoxIntersect(

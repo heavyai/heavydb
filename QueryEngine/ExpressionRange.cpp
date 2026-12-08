@@ -661,11 +661,11 @@ ExpressionRange getLeafColumnRange(const Analyzer::ColumnVar* col_expr,
   return ExpressionRange::makeInvalidRange();
 }
 
-ExpressionRange getExpressionRange(
+static ExpressionRange get_input_column_range(
     const Analyzer::ColumnVar* col_expr,
     const std::vector<InputTableInfo>& query_infos,
     const Executor* executor,
-    boost::optional<std::list<std::shared_ptr<Analyzer::Expr>>> simple_quals) {
+    const boost::optional<std::list<std::shared_ptr<Analyzer::Expr>>>& simple_quals) {
   const int rte_idx = col_expr->get_rte_idx();
   CHECK_GE(rte_idx, 0);
   CHECK_LT(static_cast<size_t>(rte_idx), query_infos.size());
@@ -727,6 +727,21 @@ ExpressionRange getExpressionRange(
     return apply_simple_quals(col_expr, col_range, simple_quals);
   }
   return getLeafColumnRange(col_expr, query_infos, executor, is_outer_join_proj);
+}
+
+ExpressionRange getExpressionRange(
+    const Analyzer::ColumnVar* col_expr,
+    const std::vector<InputTableInfo>& query_infos,
+    const Executor* executor,
+    boost::optional<std::list<std::shared_ptr<Analyzer::Expr>>> simple_quals) {
+  auto range = get_input_column_range(col_expr, query_infos, executor, simple_quals);
+  if (col_expr->get_rte_idx() > 0 && col_expr->get_type_info().is_dict_encoded_string() &&
+      !col_expr->get_type_info().get_notnull() && executor->containsLeftDeepOuterJoin()) {
+    if (const auto id = executor->getStoredEmptyTextId(col_expr)) {
+      return range || ExpressionRange::makeIntRange(*id, *id, 0, true);
+    }
+  }
+  return range;
 }
 
 ExpressionRange getExpressionRange(const Analyzer::StringOper* string_oper_expr,
