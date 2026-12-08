@@ -319,6 +319,7 @@ std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoFunct
       const auto rex_function0 = dynamic_cast<const RexFunctionOperator*>(rex_scalar0);
       if (rex_function0 && func_resolve(rex_function0->getName(),
                                         "ST_Intersection"sv,
+                                        "ST_LineIntersection"sv,
                                         "ST_Difference"sv,
                                         "ST_Union"sv,
                                         "ST_Buffer"sv,
@@ -802,6 +803,7 @@ std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoFunct
       return {translateUnaryGeoConstructor(rex_function, arg_ti, with_bounds)};
     } else if (func_resolve(rex_function->getName(),
                             "ST_Intersection"sv,
+                            "ST_LineIntersection"sv,
                             "ST_Difference"sv,
                             "ST_Union"sv,
                             "ST_Buffer"sv,
@@ -908,6 +910,7 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateGeoProjection(
     const auto rex_function0 = dynamic_cast<const RexFunctionOperator*>(rex_scalar0);
     if (rex_function0 && func_resolve(rex_function0->getName(),
                                       "ST_Intersection"sv,
+                                      "ST_LineIntersection"sv,
                                       "ST_Difference"sv,
                                       "ST_Union"sv,
                                       "ST_Buffer"sv,
@@ -968,7 +971,9 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateBinaryGeoConstructor(
                           " geo constructor requires enabled GEOS support");
 #endif
   Geospatial::GeoBase::GeoOp op = Geospatial::GeoBase::GeoOp::kINTERSECTION;
-  if (rex_function->getName() == "ST_Difference"sv) {
+  if (rex_function->getName() == "ST_LineIntersection"sv) {
+    op = Geospatial::GeoBase::GeoOp::kLINEINTERSECTION;
+  } else if (rex_function->getName() == "ST_Difference"sv) {
     op = Geospatial::GeoBase::GeoOp::kDIFFERENCE;
   } else if (rex_function->getName() == "ST_Union"sv) {
     op = Geospatial::GeoBase::GeoOp::kUNION;
@@ -984,6 +989,7 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateBinaryGeoConstructor(
   SQLTypeInfo arg1_ti;
   if (func_resolve(rex_function->getName(),
                    "ST_Intersection"sv,
+                   "ST_LineIntersection"sv,
                    "ST_Difference"sv,
                    "ST_Union"sv,
                    "ST_Buffer"sv,
@@ -1000,6 +1006,7 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateBinaryGeoConstructor(
   }
   if (func_resolve(rex_function->getName(),
                    "ST_Intersection"sv,
+                   "ST_LineIntersection"sv,
                    "ST_Difference"sv,
                    "ST_Union"sv)) {
     // Second arg: geometry
@@ -1015,6 +1022,22 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateBinaryGeoConstructor(
       throw QueryNotSupported(rex_function->getName() +
                               " geo constructor requires arguments with matching srids");
     }
+    if (rex_function->getName() == "ST_LineIntersection"sv) {
+      const auto is_line = [](const SQLTypes type) {
+        return type == kLINESTRING || type == kMULTILINESTRING;
+      };
+      const auto is_polygonal = [](const SQLTypes type) {
+        return type == kPOLYGON || type == kMULTIPOLYGON;
+      };
+      const auto line0_poly1 =
+          is_line(arg0_ti.get_type()) && is_polygonal(arg1_ti.get_type());
+      const auto poly0_line1 =
+          is_polygonal(arg0_ti.get_type()) && is_line(arg1_ti.get_type());
+      if (!line0_poly1 && !poly0_line1) {
+        throw QueryNotSupported(
+            "ST_LineIntersection requires one LINESTRING/MULTILINESTRING argument and one POLYGON/MULTIPOLYGON argument");
+      }
+    }
   } else if (func_resolve(rex_function->getName(), "ST_Buffer"sv, "ST_ConcaveHull"sv)) {
     // Second arg: double scalar
     auto param_expr = translateScalarRex(rex_function->getOperand(1));
@@ -1027,10 +1050,13 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateBinaryGeoConstructor(
 
   // Record the optional transform request that can be sent by an ecompassing TRANSFORM
   auto srid = ti.get_output_srid();
-  // Build the typeinfo of the constructed geometry
   SQLTypeInfo arg_ti = arg0_ti;
-  arg_ti.set_type(kMULTIPOLYGON);
+  arg_ti.set_type(rex_function->getName() == "ST_LineIntersection"sv ? kMULTILINESTRING
+                                                                     : kMULTIPOLYGON);
   arg_ti.set_subtype(kGEOMETRY);
+  if (rex_function->getName() == "ST_LineIntersection"sv) {
+    arg_ti.set_notnull(false);
+  }
   arg_ti.set_compression(kENCODING_NONE);  // Constructed geometries are not compressed
   arg_ti.set_comp_param(0);
   arg_ti.set_input_srid(arg0_ti.get_output_srid());
