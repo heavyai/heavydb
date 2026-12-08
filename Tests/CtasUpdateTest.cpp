@@ -11,6 +11,7 @@
 #include "LockMgr/LockMgr.h"
 #include "QueryEngine/ErrorHandling.h"
 #include "Shared/ScalableDecimalOps.h"
+#include "Shared/scope.h"
 #include "TestHelpers.h"
 
 // uncomment to run full test suite
@@ -2592,6 +2593,45 @@ TEST_F(Select, CtasDistinctPreservesSharedDictionaryEmptyText) {
                          {i(4), std::string("")}});
   }
   drop_tables();
+}
+
+TEST_F(Select, CtasPreservesNullableExpressionWithSharedDictionary) {
+  const auto drop = [] {
+    sql("DROP TABLE IF EXISTS ctas_nullable_shared;");
+    sql("DROP TABLE IF EXISTS ctas_nullable_independent;");
+    sql("DROP TABLE IF EXISTS ctas_nullable_src;");
+  };
+  drop();
+  ScopeGuard cleanup = [&] { drop(); };
+  sql("CREATE TABLE ctas_nullable_src(id INT, s TEXT NOT NULL ENCODING DICT(16));");
+  sql("INSERT INTO ctas_nullable_src VALUES (1,'a'),(2,'b');");
+  auto& cat = getCatalog();
+  const auto column = [&](const std::string& table, const std::string& name) {
+    const auto* td = cat.getMetadataForTable(table, false);
+    return td ? cat.getMetadataForColumn(td->tableId, name) : nullptr;
+  };
+  const auto* source = column("ctas_nullable_src", "s");
+  ASSERT_TRUE(source);
+  ASSERT_TRUE(source->columnType.get_notnull());
+  const int source_dict_id = source->columnType.get_comp_param();
+  for (const bool shared : {true, false}) {
+    const std::string target =
+        shared ? "ctas_nullable_shared" : "ctas_nullable_independent";
+    SCOPED_TRACE(target);
+    sql("CREATE TABLE " + target +
+        " AS SELECT id, CASE WHEN id=2 THEN CAST(NULL AS TEXT) ELSE s END AS v "
+        "FROM ctas_nullable_src" +
+        (shared ? ";" : " WITH (USE_SHARED_DICTIONARIES='FALSE');"));
+    const auto* dest = column(target, "v");
+    ASSERT_TRUE(dest);
+    EXPECT_FALSE(dest->columnType.get_notnull());
+    EXPECT_EQ(shared, dest->columnType.get_comp_param() == source_dict_id);
+    if (shared) {
+      EXPECT_EQ(2, dest->columnType.get_size());
+    }
+    sqlAndCompareResult("SELECT COUNT(*), COUNT(v) FROM " + target + ";", {{i(2), i(1)}});
+    sqlAndCompareResult("SELECT id FROM " + target + " WHERE v IS NULL;", {{i(2)}});
+  }
 }
 
 TEST_F(Select, CtasItasValidation) {

@@ -4504,6 +4504,17 @@ const ColumnDescriptor* get_foreign_col(
   return cat.getMetadataForColumn(td->tableId, foreign_col_name);
 }
 
+void copy_shared_dictionary_type(SQLTypeInfo& target, const SQLTypeInfo& source) {
+  const bool scalar_text =
+      target.is_dict_encoded_string() && source.is_dict_encoded_string();
+  const bool notnull = target.get_notnull();
+  target = source;
+  if (scalar_text) {
+    // Sharing a dictionary does not share the source column's NULL constraint.
+    target.set_notnull(notnull);
+  }
+}
+
 }  // namespace
 
 void Catalog::addReferenceToForeignDict(ColumnDescriptor& referencing_column,
@@ -4512,7 +4523,7 @@ void Catalog::addReferenceToForeignDict(ColumnDescriptor& referencing_column,
   cat_write_lock write_lock(this);
   const auto foreign_ref_col = get_foreign_col(*this, shared_dict_def);
   CHECK(foreign_ref_col);
-  referencing_column.columnType = foreign_ref_col->columnType;
+  copy_shared_dictionary_type(referencing_column.columnType, foreign_ref_col->columnType);
   const int dict_id = referencing_column.columnType.get_comp_param();
   const DictRef dict_ref(currentDB_.dbId, dict_id);
   const auto dictIt = dictDescriptorMapByRef_.find(dict_ref);
@@ -4552,7 +4563,7 @@ bool Catalog::setColumnSharedDictionary(
               return !ref_column.compare(it.columnName);
             });
         CHECK(colIt != cdd.end());
-        cd.columnType = colIt->columnType;
+        copy_shared_dictionary_type(cd.columnType, colIt->columnType);
 
         const int dict_id = colIt->columnType.get_comp_param();
         CHECK_GE(dict_id, 1);
