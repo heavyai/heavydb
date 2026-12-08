@@ -1398,7 +1398,7 @@ class ResultSet {
                      const size_t col_idx,
                      const size_t local_entry_idx) const;
 
-  const std::vector<TargetInfo> targets_;
+  std::vector<TargetInfo> targets_;
   const ExecutorDeviceType device_type_;
   const int device_id_;
   const int thread_idx_;

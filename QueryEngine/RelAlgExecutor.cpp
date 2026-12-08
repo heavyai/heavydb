@@ -8374,28 +8374,38 @@ RelAlgExecutor::WorkUnit RelAlgExecutor::createUnionWorkUnit(
   auto query_rewriter = std::make_unique<QueryRewriter>(query_infos, executor_);
   const auto rewritten_exe_unit = query_rewriter->rewrite(exe_unit);
 
+  // Use the input dictionary for its IDs, but expose the nullability of both arms.
+  const auto& compatible_types = logical_union->getOutputMetainfo();
+  auto set_output = [&](const auto* node) {
+    auto meta = get_targets_meta(node, rewritten_exe_unit.target_exprs);
+    CHECK_EQ(meta.size(), compatible_types.size());
+    for (size_t i = 0; i < meta.size(); ++i) {
+      auto ti = meta[i].get_type_info();
+      if (ti.is_dict_encoded_string() && ti.get_notnull() &&
+          !compatible_types[i].get_type_info().get_notnull()) {
+        auto physical = meta[i].get_physical_type_info();
+        ti.set_notnull(false);
+        physical.set_notnull(false);
+        meta[i] = TargetMetaInfo(meta[i].get_resname(), ti, physical);
+      }
+    }
+    logical_union->setOutputMetainfo(meta);
+  };
   RelAlgNode const* input0 = logical_union->getInput(0);
   if (auto const* node = dynamic_cast<const RelCompound*>(input0)) {
-    logical_union->setOutputMetainfo(
-        get_targets_meta(node, rewritten_exe_unit.target_exprs));
+    set_output(node);
   } else if (auto const* node = dynamic_cast<const RelProject*>(input0)) {
-    logical_union->setOutputMetainfo(
-        get_targets_meta(node, rewritten_exe_unit.target_exprs));
+    set_output(node);
   } else if (auto const* node = dynamic_cast<const RelLogicalUnion*>(input0)) {
-    logical_union->setOutputMetainfo(
-        get_targets_meta(node, rewritten_exe_unit.target_exprs));
+    set_output(node);
   } else if (auto const* node = dynamic_cast<const RelAggregate*>(input0)) {
-    logical_union->setOutputMetainfo(
-        get_targets_meta(node, rewritten_exe_unit.target_exprs));
+    set_output(node);
   } else if (auto const* node = dynamic_cast<const RelScan*>(input0)) {
-    logical_union->setOutputMetainfo(
-        get_targets_meta(node, rewritten_exe_unit.target_exprs));
+    set_output(node);
   } else if (auto const* node = dynamic_cast<const RelFilter*>(input0)) {
-    logical_union->setOutputMetainfo(
-        get_targets_meta(node, rewritten_exe_unit.target_exprs));
+    set_output(node);
   } else if (auto const* node = dynamic_cast<const RelLogicalValues*>(input0)) {
-    logical_union->setOutputMetainfo(
-        get_targets_meta(node, rewritten_exe_unit.target_exprs));
+    set_output(node);
   } else if (dynamic_cast<const RelSort*>(input0)) {
     throw QueryNotSupported("LIMIT and OFFSET are not currently supported with UNION.");
   } else {

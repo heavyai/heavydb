@@ -7,6 +7,7 @@
 #include "ArrowDecimalTarget.h"
 #include "ArrowResultSet.h"
 #include "Execute.h"
+#include "ResultSetDictionaryKey.h"
 #include "arrow/ipc/dictionary.h"
 #include "arrow/ipc/options.h"
 
@@ -1250,6 +1251,13 @@ void ArrowResultSetConverter::initializeColumnBuilder(
     auto timer = DEBUG_TIMER("Translate string dictionary to Arrow dictionary");
     if (!col_type.is_array()) {
       column_builder.builder.reset(new arrow::StringDictionary32Builder());
+      column_builder.has_stored_empty_key =
+          !field->nullable() &&
+          is_empty_dictionary_result(col_type,
+                                     results_->getTargetInfos()[results_col_slot_idx],
+                                     results_->getQueryMemDesc(),
+                                     results_col_slot_idx,
+                                     NULL_INT);
     }
     // add values to the builder
     const auto& dict_key = col_type.getStringDictKey();
@@ -1481,11 +1489,24 @@ void appendToColumnBuilder<arrow::StringDictionary32Builder, int32_t>(
   // remap negative values if ArrowStringRemapMode == ONLY_TRANSIENT_STRINGS_REMAPPED or
   // everything if ALL_STRINGS_REMAPPED
   CHECK(column_builder.string_remap_mode != ArrowStringRemapMode::INVALID);
+  size_t begin = 0;
+  CHECK(!is_valid || is_valid->size() == vals.size());
   for (size_t i = 0; i < vals.size(); i++) {
     auto& val = vals[i];
+    if (column_builder.has_stored_empty_key && val == NULL_INT) {
+      // Append the value through Arrow's memo. This also reuses an ordinary
+      // dictionary entry for empty text if one was already serialized.
+      if (i != begin) {
+        ARROW_THROW_NOT_OK(typed_builder->AppendIndices(vals.data() + begin, i - begin));
+      }
+      ARROW_THROW_NOT_OK(typed_builder->Append(""));
+      begin = i + 1;
+      continue;
+    }
+    const bool valid = !is_valid || (*is_valid)[i];
     if ((column_builder.string_remap_mode == ArrowStringRemapMode::ALL_STRINGS_REMAPPED ||
          val < 0) &&
-        (*is_valid)[i]) {
+        valid) {
       vals[i] = column_builder.string_remapping.at(val);
     }
   }
@@ -1502,9 +1523,9 @@ void appendToColumnBuilder<arrow::StringDictionary32Builder, int32_t>(
 
     ARROW_THROW_NOT_OK(typed_builder->AppendIndices(
         vals.data(), static_cast<int64_t>(vals.size()), transformed_bitmap.data()));
-  } else {
+  } else if (begin < vals.size()) {
     ARROW_THROW_NOT_OK(
-        typed_builder->AppendIndices(vals.data(), static_cast<int64_t>(vals.size())));
+        typed_builder->AppendIndices(vals.data() + begin, vals.size() - begin));
   }
 }
 

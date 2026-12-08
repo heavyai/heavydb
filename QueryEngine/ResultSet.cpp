@@ -2509,17 +2509,20 @@ StringDictionaryProxy* ResultSet::getStringDictionaryProxy(
 }
 
 class ResultSet::CellCallback {
-  StringDictionaryProxy::IdMap const id_map_;
-  int64_t const null_int_;
+  std::optional<StringDictionaryProxy::IdMap> const id_map_;
+  const int32_t empty_or_null_;
 
  public:
-  CellCallback(StringDictionaryProxy::IdMap&& id_map, int64_t const null_int)
-      : id_map_(std::move(id_map)), null_int_(null_int) {}
+  CellCallback(std::optional<StringDictionaryProxy::IdMap> id_map,
+               const int32_t empty_or_null)
+      : id_map_(std::move(id_map)), empty_or_null_(empty_or_null) {}
   void operator()(int8_t* const cell_ptr) const {
     using StringId = int32_t;
     StringId* const string_id_ptr = reinterpret_cast<StringId*>(cell_ptr);
-    if (*string_id_ptr != null_int_) {
-      *string_id_ptr = id_map_[*string_id_ptr];
+    if (*string_id_ptr == NULL_INT) {
+      *string_id_ptr = empty_or_null_;
+    } else if (id_map_ && *string_id_ptr != StringDictionary::INVALID_STR_ID) {
+      *string_id_ptr = (*id_map_)[*string_id_ptr];
     }
   }
 };
@@ -2556,30 +2559,41 @@ void ResultSet::translateDictEncodedColumns(std::vector<TargetInfo> const& targe
     for (size_t target_idx = start_idx; target_idx < targets.size(); ++target_idx) {
       auto const& type_lhs = targets[target_idx].sql_type;
       if (type_lhs.is_dict_encoded_string()) {
-        auto& type_rhs =
-            const_cast<SQLTypeInfo&>(storage_->targets_[target_idx].sql_type);
+        auto& type_rhs = storage_->targets_[target_idx].sql_type;
         CHECK(type_rhs.is_dict_encoded_string());
-        if (type_lhs.getStringDictKey() != type_rhs.getStringDictKey()) {
+        const bool translate = type_lhs.getStringDictKey() != type_rhs.getStringDictKey();
+        const bool widen_to_nullable = type_rhs.get_notnull() && !type_lhs.get_notnull();
+        if (translate || widen_to_nullable) {
           materializeDeviceColumnarCpuStorageIfNeeded();
           auto* const sdp_lhs = getStringDictionaryProxy(type_lhs.getStringDictKey());
           CHECK(sdp_lhs);
-          auto const* const sdp_rhs =
-              getStringDictionaryProxy(type_rhs.getStringDictKey());
-          CHECK(sdp_rhs);
+          std::optional<StringDictionaryProxy::IdMap> id_map;
+          if (translate) {
+            auto const* const sdp_rhs =
+                getStringDictionaryProxy(type_rhs.getStringDictKey());
+            CHECK(sdp_rhs);
+            id_map.emplace(sdp_lhs->transientUnion(*sdp_rhs));
+          }
+          // The source's NOT NULL sentinel denotes stored empty text. Give it
+          // an ordinary query-local ID before it can coexist with a real NULL.
+          const int32_t empty_or_null =
+              widen_to_nullable ? sdp_lhs->getOrAddTransient(std::string_view{})
+                                : NULL_INT;
           state.cur_target_idx_ = target_idx;
-          CellCallback const translate_string_ids(sdp_lhs->transientUnion(*sdp_rhs),
-                                                  inline_int_null_val(type_rhs));
+          CellCallback const translate_string_ids(std::move(id_map), empty_or_null);
           eachCellInColumn(state, translate_string_ids);
           type_rhs.set_comp_param(type_lhs.get_comp_param());
           type_rhs.setStringDictKey(type_lhs.getStringDictKey());
+          type_rhs.set_notnull(type_lhs.get_notnull());
+          targets_[target_idx].sql_type = type_rhs;
           for (auto& appended_storage : appended_storage_) {
             CHECK(appended_storage);
             CHECK_EQ(targets.size(), appended_storage->targets_.size());
-            auto& appended_type_rhs =
-                const_cast<SQLTypeInfo&>(appended_storage->targets_[target_idx].sql_type);
+            auto& appended_type_rhs = appended_storage->targets_[target_idx].sql_type;
             CHECK(appended_type_rhs.is_dict_encoded_string());
             appended_type_rhs.set_comp_param(type_lhs.get_comp_param());
             appended_type_rhs.setStringDictKey(type_lhs.getStringDictKey());
+            appended_type_rhs.set_notnull(type_lhs.get_notnull());
           }
           translated_dict_encoded_target = true;
           if (target_idx < lazy_fetch_info_.size() &&
@@ -2591,6 +2605,7 @@ void ResultSet::translateDictEncodedColumns(std::vector<TargetInfo> const& targe
     }
     if (translated_dict_encoded_target) {
       device_columnar_fragments_.clear();
+      clearDeviceRowwiseBufferFragments();
     }
     if (!materialized_lazy_targets.empty()) {
       std::vector<ColumnLazyFetchInfo> lazy_fetch_info;
@@ -3629,11 +3644,11 @@ ResultSet::MaterializedSortBuffers<BUFFER_ITERATOR_TYPE>::
     const auto decode_sort_string =
         [this, &entry_ti, string_dict_proxy, target_idx](
             const int32_t string_id) -> std::optional<std::string> {
-      if (is_populated_group_empty_string(entry_ti,
-                                          result_set_->targets_[target_idx],
-                                          result_set_->query_mem_desc_,
-                                          target_idx,
-                                          string_id)) {
+      if (is_empty_dictionary_result(entry_ti,
+                                     result_set_->targets_[target_idx],
+                                     result_set_->query_mem_desc_,
+                                     target_idx,
+                                     string_id)) {
         return std::string{};
       }
       if (string_id == inline_int_null_value<int32_t>() ||
@@ -4135,17 +4150,17 @@ bool ResultSet::ResultSetComparator<BUFFER_ITERATOR_TYPE>::operator()(
     if (lhs_entry_ti.is_dict_encoded_string() &&
         (lhs_entry_ti.get_notnull() || rhs_entry_ti.get_notnull())) {
       const bool lhs_empty =
-          lhs_v.isInt() && is_populated_group_empty_string(lhs_entry_ti,
-                                                           lhs_agg_info,
-                                                           lhs_storage->query_mem_desc_,
-                                                           target_idx,
-                                                           lhs_v.i1);
+          lhs_v.isInt() && is_empty_dictionary_result(lhs_entry_ti,
+                                                      lhs_agg_info,
+                                                      lhs_storage->query_mem_desc_,
+                                                      target_idx,
+                                                      lhs_v.i1);
       const bool rhs_empty =
-          rhs_v.isInt() && is_populated_group_empty_string(rhs_entry_ti,
-                                                           rhs_agg_info,
-                                                           rhs_storage->query_mem_desc_,
-                                                           target_idx,
-                                                           rhs_v.i1);
+          rhs_v.isInt() && is_empty_dictionary_result(rhs_entry_ti,
+                                                      rhs_agg_info,
+                                                      rhs_storage->query_mem_desc_,
+                                                      target_idx,
+                                                      rhs_v.i1);
       if (lhs_empty && rhs_empty) {
         ++dictionary_string_sorted_permutation_idx;
         continue;

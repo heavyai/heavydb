@@ -279,6 +279,7 @@ class ArrowResultSetConverter {
     SQLTypes physical_type;
     ArrowStringRemapMode string_remap_mode{ArrowStringRemapMode::INVALID};
     std::unordered_map<StrId, ArrowStrId> string_remapping;
+    bool has_stored_empty_key{false};
   };
 
   ArrowResultSetConverter(const std::shared_ptr<ResultSet>& results,

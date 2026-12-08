@@ -14922,6 +14922,74 @@ TEST_F(Select, PipelinedGroupedExtremaPreserveNullableValues) {
   }
 }
 
+TEST_F(Select, EmptyDictionaryTextSortsBeforeNonemptyText) {
+  const std::string table{"dict_text_sort_order"};
+  run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
+  run_ddl_statement("CREATE TABLE " + table +
+                    " (id INT, s TEXT NOT NULL ENCODING DICT(32), "
+                    "nullable_s TEXT ENCODING DICT(32));");
+  ScopeGuard drop_table = [&] { run_ddl_statement("DROP TABLE " + table + ";"); };
+  run_multiple_agg(
+      "INSERT INTO " + table + " VALUES (1,'b','b'),(2,'',NULL),(3,'a','a');",
+      ExecutorDeviceType::CPU);
+
+  for (const auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    const auto expect_ids = [&](const std::string& relation,
+                                const std::string& order,
+                                const std::vector<int64_t>& expected) {
+      const auto sql = "SELECT id FROM " + relation + " ORDER BY " + order + ";";
+      SCOPED_TRACE(::testing::Message() << dt << ": " << sql);
+      const auto rows = run_multiple_agg(sql, dt);
+      std::vector<int64_t> actual;
+      for (auto row = rows->getNextRow(false, false); !row.empty();
+           row = rows->getNextRow(false, false)) {
+        actual.push_back(v<int64_t>(row.front()));
+      }
+      EXPECT_EQ(expected, actual);
+    };
+    expect_ids(table, "s ASC NULLS LAST, id", {2, 3, 1});
+    expect_ids(table, "s DESC NULLS FIRST, id", {1, 3, 2});
+    expect_ids(table, "s, id LIMIT 1", {2});
+    expect_ids(table, "s DESC, id LIMIT 1", {1});
+    expect_ids(table, "nullable_s ASC NULLS LAST, id", {3, 1, 2});
+    expect_ids(table, "nullable_s DESC NULLS FIRST, id", {2, 1, 3});
+    expect_ids(table, "CASE WHEN id=1 OR id=3 THEN s ELSE '' END, id", {2, 3, 1});
+    expect_ids("(SELECT id,s FROM " + table + " WHERE id=2 UNION ALL SELECT id,s FROM " +
+                   table + " WHERE id<>2) u",
+               "s ASC NULLS LAST, id",
+               {2, 3, 1});
+    expect_ids("(SELECT id,s FROM " + table +
+                   " WHERE id=1 UNION ALL SELECT id,nullable_s FROM " + table +
+                   " WHERE id<>1) u",
+               "s ASC NULLS LAST, id",
+               {3, 1, 2});
+    const std::string left =
+        "SELECT CASE WHEN id=2 THEN 4 ELSE id END AS id,s AS v FROM " + table +
+        " WHERE id<3";
+    const std::string right = "SELECT id,nullable_s AS v FROM " + table + " WHERE id<>1";
+    for (const auto& arms :
+         {left + " UNION ALL " + right, right + " UNION ALL " + left}) {
+      const auto relation = "(" + arms + ") u";
+      expect_ids(relation, "v ASC NULLS LAST, id", {4, 3, 1, 2});
+      expect_ids(relation, "v DESC NULLS FIRST, id", {2, 1, 3, 4});
+      expect_ids(relation, "v ASC NULLS LAST, id LIMIT 1", {4});
+      const auto rows =
+          run_multiple_agg("SELECT id,v FROM " + relation + " ORDER BY id;", dt);
+      const std::vector<std::optional<std::string>> expected{"b", std::nullopt, "a", ""};
+      for (size_t i = 0; i < expected.size(); ++i) {
+        const auto row = rows->getNextRow(true, false);
+        ASSERT_EQ(2u, row.size());
+        EXPECT_EQ(static_cast<int64_t>(i + 1), v<int64_t>(row.front()));
+        const auto value = v<NullableString>(row.back());
+        const auto* text = boost::get<std::string>(&value);
+        EXPECT_EQ(expected[i], text ? std::make_optional(*text) : std::nullopt);
+      }
+      EXPECT_TRUE(rows->getNextRow(true, false).empty());
+    }
+  }
+}
+
 TEST_F(Select, PipelinedSampleStringsPreserveDictionaryIds) {
   SKIP_WITH_TEMP_TABLES();
   ResultReductionPipelineTestMode pipeline_mode;
@@ -15013,8 +15081,9 @@ TEST_F(Select, PipelinedSampleStringsPreserveDictionaryIds) {
             assert_strings("SELECT SAMPLE(s) FROM " + table + " WHERE k = 99;",
                            {std::nullopt},
                            true);
-            assert_strings(
-                "SELECT s FROM " + table + " WHERE k = -1;", {empty_value}, true);
+            assert_strings("SELECT s FROM " + table + " WHERE k = -1;",
+                           {notnull ? std::make_optional(std::string{}) : std::nullopt},
+                           true);
             // The scalar slot alone cannot distinguish one NULL_INT input from none.
             assert_strings("SELECT SAMPLE(s) FROM " + table + " WHERE k = -1;",
                            {std::nullopt},

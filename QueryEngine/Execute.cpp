@@ -1798,8 +1798,18 @@ ResultSetPtr Executor::resultsUnion(SharedKernelContext& shared_context,
                                     const RelAlgExecutionUnit& ra_exe_unit) {
   auto timer = DEBUG_TIMER(__func__);
   auto& results_per_device = shared_context.getFragmentResults();
-  auto const targets = shared::transform<std::vector<TargetInfo>>(
-      ra_exe_unit.target_exprs, GetTargetInfo{});
+  auto targets = shared::transform<std::vector<TargetInfo>>(ra_exe_unit.target_exprs,
+                                                            GetTargetInfo{});
+  if (ra_exe_unit.union_all) {
+    CHECK_EQ(targets.size(), ra_exe_unit.target_exprs_union.size());
+    for (size_t i = 0; i < targets.size(); ++i) {
+      auto& type = targets[i].sql_type;
+      if (type.is_dict_encoded_string() &&
+          !ra_exe_unit.target_exprs_union[i]->get_type_info().get_notnull()) {
+        type.set_notnull(false);
+      }
+    }
+  }
   if (results_per_device.empty()) {
     return std::make_shared<ResultSet>(targets,
                                        ExecutorDeviceType::CPU,

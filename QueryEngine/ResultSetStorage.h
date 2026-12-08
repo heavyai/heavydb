@@ -235,7 +235,7 @@ class ResultSetStorage {
 
   size_t binSearchRowCount() const;
 
-  const std::vector<TargetInfo> targets_;
+  std::vector<TargetInfo> targets_;
   QueryMemoryDescriptor query_mem_desc_;
   int8_t* buff_;
   const bool buff_is_provided_;

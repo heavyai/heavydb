@@ -362,10 +362,42 @@ TEST(Sort, EmptyDictionaryEncodingsTieBeforeSecondaryKey) {
                 0,
                 ExecutorDeviceType::CPU,
                 executor.get());
-      // Stock has NULL before a real empty string. The pipeline renders both
-      // as empty in this NOT NULL projection, so the secondary key decides.
-      EXPECT_EQ((pipeline ? Permutation{1, 0} : Permutation{0, 1}),
-                rows.getPermutationBuffer());
+      // Both encodings sort as empty text, so the secondary key decides.
+      EXPECT_EQ((Permutation{1, 0}), rows.getPermutationBuffer());
+    }
+  }
+}
+
+TEST(SparseArrowDictionary, StoredEmptyTextSurvivesBothDictionaryBuilders) {
+  auto qr = QR::get();
+  qr->runDDLStatement(
+      "CREATE TABLE arrow_nn_empty (id INT, s TEXT NOT NULL ENCODING DICT(32));");
+  ScopeGuard cleanup = [qr] { qr->runDDLStatement("DROP TABLE arrow_nn_empty;"); };
+  qr->runSQL("INSERT INTO arrow_nn_empty VALUES (1,'b'),(2,''),(3,'a'),(4,'');",
+             ExecutorDeviceType::CPU);
+  const auto rows =
+      qr->runSQL("SELECT s FROM arrow_nn_empty ORDER BY id;", ExecutorDeviceType::CPU);
+  for (const bool bulk : {false, true}) {
+    ArrowResultSetConverter converter(rows,
+                                      nullptr,
+                                      ExecutorDeviceType::CPU,
+                                      0,
+                                      {"s"},
+                                      -1,
+                                      ArrowTransport::WIRE,
+                                      bulk ? 0 : std::numeric_limits<size_t>::max(),
+                                      1.0);
+    const auto batch = converter.convertToArrow();
+    ASSERT_TRUE(batch->ValidateFull().ok());
+    const auto col = std::dynamic_pointer_cast<arrow::DictionaryArray>(batch->column(0));
+    ASSERT_TRUE(col);
+    ASSERT_EQ(4, col->length());
+    EXPECT_EQ(0, col->null_count());
+    const auto dict = std::dynamic_pointer_cast<arrow::StringArray>(col->dictionary());
+    ASSERT_TRUE(dict);
+    const std::vector<std::string> expected{"b", "", "a", ""};
+    for (int i = 0; i < 4; ++i) {
+      EXPECT_EQ(expected[i], dict->GetString(col->GetValueIndex(i)));
     }
   }
 }

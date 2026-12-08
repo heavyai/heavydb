@@ -2915,12 +2915,11 @@ ScalarTargetValue ResultSet::makeStringTargetValue(
     std::optional<size_t> target_logical_idx) const {
   if (translate_strings) {
     const auto string_id = static_cast<int32_t>(ival);
-    if (target_logical_idx &&
-        is_populated_group_empty_string(chosen_type,
-                                        targets_[*target_logical_idx],
-                                        query_mem_desc_,
-                                        *target_logical_idx,
-                                        string_id)) {
+    if (target_logical_idx && is_empty_dictionary_result(chosen_type,
+                                                         targets_[*target_logical_idx],
+                                                         query_mem_desc_,
+                                                         *target_logical_idx,
+                                                         string_id)) {
       return NullableString(std::string{});
     }
     // TODO(alex): this isn't nice, fix it
