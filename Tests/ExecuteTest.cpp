@@ -28282,6 +28282,24 @@ INSTANTIATE_TEST_SUITE_P(
                                            true})),
     WindowFunctionLiteralArg::testName);
 
+TEST_F(Select, WindowFrameRejectsUnsupportedTextBeforeTreeAllocation) {
+  const auto cpu = ExecutorDeviceType::CPU;
+  const std::string table{"window_frame_input_type"};
+  run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
+  run_ddl_statement("CREATE TABLE " + table + " (i INT, s TEXT ENCODING DICT(32));");
+  ScopeGuard drop = [&] { run_ddl_statement("DROP TABLE " + table + ";"); };
+  run_multiple_agg("INSERT INTO " + table + " VALUES (1,'a'),(2,'b');", cpu);
+  const auto frame = " OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM " +
+                     table + " ORDER BY i;";
+  try {
+    run_multiple_agg("SELECT COUNT(s)" + frame, cpu);
+    FAIL() << "Expected the text frame argument to be rejected";
+  } catch (const std::runtime_error& e) {
+    EXPECT_NE(std::string::npos, std::string(e.what()).find("TEXT is not supported"));
+  }
+  assertInt64RowsEqual(run_multiple_agg("SELECT SUM(i)" + frame, cpu), {{1}, {3}});
+}
+
 TEST_F(Select, WindowFunctionFraming) {
   auto dt = ExecutorDeviceType::CPU;
   // to make a stable test result, we use a table having non-peer row

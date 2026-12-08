@@ -957,6 +957,12 @@ void WindowFunctionContext::compute(
                           : input_col_ti.get_type();
     auto const c_it = aggregate_tree_map.find(cache_key);
     if (needsToBuildAggregateTree()) {
+      if (!(input_col_ti.is_number() || input_col_ti.is_boolean() ||
+            input_col_ti.is_time_or_date())) {
+        throw QueryNotSupported("Window aggregate function over frame on a column type " +
+                                ::toString(input_col_ti.get_type()) +
+                                " is not supported.");
+      }
       if (c_it != aggregate_tree_map.cend()) {
         VLOG(1) << "Reuse aggregate tree for window function framing";
         resizeStorageForWindowFraming(true);
@@ -2040,11 +2046,6 @@ void WindowFunctionContext::buildAggregationTreeForPartition(
     const int32_t* original_rowid_buf,
     const int64_t* ordered_rowid_buf,
     const SQLTypeInfo& input_col_ti) {
-  if (!(input_col_ti.is_number() || input_col_ti.is_boolean() ||
-        input_col_ti.is_time_or_date())) {
-    throw QueryNotSupported("Window aggregate function over frame on a column type " +
-                            ::toString(input_col_ti.get_type()) + " is not supported.");
-  }
   if (input_col_ti.is_time_or_date() &&
       !allow_framing_on_time_or_date(window_func_->getKind()) &&
       !(agg_type == SqlWindowFunctionKind::MIN ||
