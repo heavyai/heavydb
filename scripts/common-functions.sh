@@ -388,9 +388,9 @@ function install_boost() {
   check_artifact_cleanup boost_${BOOST_VERSION}.tar.bz2 boost_${BOOST_VERSION}
 }
 
-OPENSSL_VERSION=3.6.5
+OPENSSL_VERSION=3.5.10
 function install_openssl() {
-  download_make_install https://www.openssl.org/source/old/3.0/openssl-${OPENSSL_VERSION}.tar.gz "openssl-${OPENSSL_VERSION}.tar.gz" "" "linux-${ARCH} no-shared no-dso -fPIC"
+  download_make_install https://www.openssl.org/source/old/3.0/openssl-${OPENSSL_VERSION}.tar.gz "openssl-${OPENSSL_VERSION}.tar.gz" "" "linux-${ARCH} no-shared no-dso no-quic -fPIC"
 }
 
 LDAP_VERSION=2.5.16
