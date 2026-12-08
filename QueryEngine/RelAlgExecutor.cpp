@@ -3308,6 +3308,7 @@ void RelAlgExecutor::executeUpdate(const RelAlgNode* node,
                                          executor_->row_set_mem_owner_,
                                          update_callback,
                                          is_aggregate);
+            update_transaction_parameters->publishDictionaryUpdates();
             post_execution_callback_ = [table_update_metadata, this, catalog]() {
               dml_transaction_parameters_->finalizeTransaction(*catalog);
               TableOptimizer table_optimizer{

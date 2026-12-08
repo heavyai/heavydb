@@ -1643,6 +1643,21 @@ bool is_native_notnull_dictionary_column(const Analyzer::Expr* target) {
          cd->columnType.getStringDictKey() == type.getStringDictKey();
 }
 
+std::optional<int32_t> stored_empty_id_for_logical_cast(const Analyzer::UOper* cast,
+                                                        const Executor* executor) {
+  const auto& to = cast->get_type_info();
+  const auto* operand = cast->get_operand();
+  const auto& from = operand->get_type_info();
+  if (!to.is_dict_encoded_string() || to.get_notnull() ||
+      !from.is_dict_encoded_string() ||
+      to.getStringDictKey() != from.getStringDictKey() ||
+      !is_stored_notnull_dictionary_target(operand, executor)) {
+    return std::nullopt;
+  }
+  return executor->getStringDictionaryProxy(to.getStringDictKey(), true)
+      ->getOrAddTransientEmpty();
+}
+
 bool is_stored_notnull_dictionary_target(const Analyzer::Expr* target,
                                          const Executor* executor) {
   const auto& type = target->get_type_info();

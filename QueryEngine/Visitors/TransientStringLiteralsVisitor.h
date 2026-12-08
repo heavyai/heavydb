@@ -6,6 +6,7 @@
 #pragma once
 
 #include "Logger/Logger.h"
+#include "QueryEngine/ResultSetDictionaryKey.h"
 #include "QueryEngine/ScalarExprVisitor.h"
 #include "Shared/DbObjectKeys.h"
 #include "StringOps/StringOps.h"
@@ -52,6 +53,8 @@ class TransientStringLiteralsVisitor : public ScalarExprVisitor<void*> {
     if (!(uoper->get_optype() == kCAST && uoper_ti.is_dict_encoded_string())) {
       return defaultResult();
     }
+    // Reserve the logical empty ID before a consuming map captures its source domain.
+    stored_empty_id_for_logical_cast(uoper, executor_);
     const bool outputs_target_sdp = uoper_ti.getStringDictKey() == sdp_->getDictKey();
 
     if (!parent_feeds_sdp_ && !outputs_target_sdp) {

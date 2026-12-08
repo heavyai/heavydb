@@ -5,6 +5,7 @@
 
 #include "CodeGenerator.h"
 #include "Execute.h"
+#include "ResultSetDictionaryKey.h"
 #include "StringDictionaryTranslationMgr.h"
 
 llvm::Value* CodeGenerator::codegenCast(const Analyzer::UOper* uoper,
@@ -55,6 +56,13 @@ llvm::Value* CodeGenerator::codegenCast(const Analyzer::UOper* uoper,
     }
   } else {
     operand_lv = codegen(operand, true, co).front();
+    if (const auto empty_id = stored_empty_id_for_logical_cast(uoper, executor())) {
+      const auto* col = static_cast<const Analyzer::ColumnVar*>(operand);
+      const auto marker = col->getColumnKey().table_id > 0
+                              ? inline_fixed_encoding_null_val(col->get_type_info())
+                              : NULL_INT;
+      return replaceStoredEmptyText(operand_lv, marker, *empty_id, co);
+    }
   }
 
   // If the operand is a TextEncodingNone struct ({i8*, i64, i8})

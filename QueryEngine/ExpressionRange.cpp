@@ -14,6 +14,7 @@
 #include "GroupByAndAggregate.h"
 #include "InputMetadata.h"
 #include "QueryPhysicalInputsCollector.h"
+#include "ResultSetDictionaryKey.h"
 
 #include <algorithm>
 #include <cfenv>
@@ -933,6 +934,11 @@ ExpressionRange getExpressionRange(
   }
   const auto& ti = u_expr->get_type_info();
   if (ti.is_string() && ti.get_compression() == kENCODING_DICT) {
+    if (const auto id = stored_empty_id_for_logical_cast(u_expr, executor)) {
+      const auto range =
+          getExpressionRange(u_expr->get_operand(), query_infos, executor, simple_quals);
+      return range || ExpressionRange::makeIntRange(*id, *id, 0, false);
+    }
     const auto sdp = executor->getStringDictionaryProxy(
         ti.getStringDictKey(), executor->getRowSetMemoryOwner(), true);
     CHECK(sdp);

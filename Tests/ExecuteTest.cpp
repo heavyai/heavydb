@@ -23903,6 +23903,150 @@ TEST(Update, TextEncodingDict8) {
   }
 }
 
+namespace {
+std::vector<int64_t> temp_update_keys(const std::string& table,
+                                      const std::string& column) {
+  const auto rows = run_multiple_agg(
+      "SELECT KEY_FOR_STRING(" + column + ") FROM " + table + " ORDER BY id;",
+      ExecutorDeviceType::CPU);
+  std::vector<int64_t> keys;
+  for (auto row = rows->getNextRow(false, false); !row.empty();
+       row = rows->getNextRow(false, false)) {
+    keys.push_back(v<int64_t>(row.front()));
+  }
+  return keys;
+}
+}  // namespace
+
+TEST(Update, TemporaryDictionaryAssignmentKeys) {
+  const std::string t = "temp_assign_keys";
+  ScopeGuard drop = [&] { run_ddl_statement("DROP TABLE IF EXISTS " + t + ";"); };
+  const auto sql = [](const std::string& s) {
+    return run_multiple_agg(s, ExecutorDeviceType::CPU);
+  };
+  for (const int width : {8, 16, 32}) {
+    SCOPED_TRACE(width);
+    run_ddl_statement("DROP TABLE IF EXISTS " + t + ";");
+    const auto enc = " ENCODING DICT(" + std::to_string(width) + ")";
+    run_ddl_statement("CREATE TEMPORARY TABLE " + t + " (id INT, s TEXT NOT NULL" + enc +
+                      ", n TEXT" + enc + ") WITH (FRAGMENT_SIZE=2);");
+    sql("INSERT INTO " + t +
+        " VALUES (1,'a','b'),(2,'','a'),(3,'b',NULL),(4,'c','new');");
+    const int64_t empty = width == 8 ? 255 : width == 16 ? 65535 : NULL_INT;
+    const std::vector<int64_t> initial{0, empty, 1, 2};
+    ASSERT_EQ(initial, temp_update_keys(t, "s"));
+    // A rejected NULL in the last fragment must not publish the first fragment.
+    EXPECT_THROW(sql("UPDATE " + t +
+                     " SET s=CASE WHEN id=1 THEN 'unused' WHEN id=4 "
+                     "THEN CAST(NULL AS TEXT) ELSE s END;"),
+                 std::runtime_error);
+    ASSERT_EQ(initial, temp_update_keys(t, "s"));
+    sql("UPDATE " + t + " SET s=CASE WHEN id=1 THEN 'b' ELSE s END;");
+    EXPECT_EQ((std::vector<int64_t>{1, empty, 1, 2}), temp_update_keys(t, "s"));
+    // Source key 2 denotes 'new' in n but 'c' in s. The new destination key is 3:
+    // the rejected expression above must not have interned 'unused'.
+    sql("UPDATE " + t + " SET s=n WHERE id=4;");
+    ASSERT_EQ((std::vector<int64_t>{1, empty, 1, 3}), temp_update_keys(t, "s"));
+    sql("UPDATE " + t + " SET n=NULL WHERE id=2;");
+    EXPECT_EQ((std::vector<int64_t>{0, NULL_INT, NULL_INT, 2}), temp_update_keys(t, "n"));
+    sql("UPDATE " + t + " SET s=CASE WHEN id=1 THEN 'b' ELSE 'a' END;");
+    EXPECT_EQ((std::vector<int64_t>{1, 0, 0, 0}), temp_update_keys(t, "s"));
+    sql("UPDATE " + t + " SET s='c' WHERE n='new';");
+    EXPECT_EQ((std::vector<int64_t>{1, 0, 0, 2}), temp_update_keys(t, "s"));
+    sql("UPDATE " + t + " SET s='' WHERE n='new';");
+    EXPECT_EQ((std::vector<int64_t>{1, 0, 0, empty}), temp_update_keys(t, "s"));
+  }
+}
+
+TEST(Update, TemporaryDictionaryAssignmentLiterals) {
+  const std::string t = "temp_assign_literals";
+  ScopeGuard drop = [&] { run_ddl_statement("DROP TABLE IF EXISTS " + t + ";"); };
+  const auto sql = [](const std::string& s) {
+    return run_multiple_agg(s, ExecutorDeviceType::CPU);
+  };
+  for (const int width : {8, 16, 32}) {
+    SCOPED_TRACE(width);
+    run_ddl_statement("DROP TABLE IF EXISTS " + t + ";");
+    // With no deleted column and no WHERE, the entire projection is a literal.
+    run_ddl_statement("CREATE TEMPORARY TABLE " + t +
+                      " (id INT,s TEXT NOT NULL ENCODING DICT(" + std::to_string(width) +
+                      ")) WITH (VACUUM='IMMEDIATE');");
+    sql("INSERT INTO " + t + " VALUES (1,'x'),(2,'y');");
+    sql("UPDATE " + t + " SET s='';");
+    const int64_t empty = width == 8 ? 255 : width == 16 ? 65535 : NULL_INT;
+    const std::vector<int64_t> expected{empty, empty};
+    ASSERT_EQ(expected, temp_update_keys(t, "s"));
+    EXPECT_THROW(sql("UPDATE " + t + " SET s=NULL;"), std::runtime_error);
+    EXPECT_EQ(expected, temp_update_keys(t, "s"));
+  }
+}
+
+TEST(Update, TemporaryDictionaryAssignmentDeletedRows) {
+  const std::string t = "temp_assign_deleted";
+  const auto cpu = ExecutorDeviceType::CPU;
+  run_ddl_statement("DROP TABLE IF EXISTS " + t + ";");
+  ScopeGuard drop = [&] { run_ddl_statement("DROP TABLE IF EXISTS " + t + ";"); };
+  run_ddl_statement("CREATE TEMPORARY TABLE " + t +
+                    " (id INT NOT NULL,s TEXT NOT NULL ENCODING DICT(32)) "
+                    "WITH (VACUUM='DELAYED',FRAGMENT_SIZE=10);");
+  run_multiple_agg("INSERT INTO " + t + " VALUES (2,'two');", cpu);
+  run_multiple_agg("INSERT INTO " + t + " VALUES (1,'one');", cpu);
+  run_multiple_agg("DELETE FROM " + t + " WHERE id=2;", cpu);
+  const auto check_survivor = [&] {
+    const auto rs =
+        run_multiple_agg("SELECT rowid,id,KEY_FOR_STRING(s),s FROM " + t + ";", cpu);
+    const auto row = rs->getNextRow(true, false);
+    ASSERT_EQ(size_t(4), row.size());
+    EXPECT_EQ(int64_t(1), v<int64_t>(row[0]));  // The deleted slot was not vacuumed.
+    EXPECT_EQ(int64_t(1), v<int64_t>(row[1]));
+    EXPECT_EQ(int64_t(1), v<int64_t>(row[2]));
+    EXPECT_EQ("one", boost::get<std::string>(v<NullableString>(row[3])));
+    EXPECT_TRUE(rs->getNextRow(true, false).empty());
+  };
+  ASSERT_NO_FATAL_FAILURE(check_survivor());
+  run_multiple_agg(
+      "UPDATE " + t + " SET s=CASE WHEN id=2 THEN CAST(NULL AS TEXT) ELSE s END;", cpu);
+  ASSERT_NO_FATAL_FAILURE(check_survivor());
+  EXPECT_THROW(run_multiple_agg("UPDATE " + t +
+                                    " SET s=CASE WHEN id=1 THEN CAST(NULL AS TEXT) "
+                                    "ELSE s END;",
+                                cpu),
+               std::runtime_error);
+  check_survivor();
+}
+
+TEST(Update, TemporaryDictionaryAssignmentBounds) {
+  const std::string t = "temp_assign_bounds";
+  const auto cpu = ExecutorDeviceType::CPU;
+  run_ddl_statement("DROP TABLE IF EXISTS " + t + ";");
+  ScopeGuard drop = [&] { run_ddl_statement("DROP TABLE IF EXISTS " + t + ";"); };
+  run_ddl_statement("CREATE TEMPORARY TABLE " + t +
+                    " (id INT,s TEXT NOT NULL ENCODING DICT(8),w TEXT ENCODING DICT(16)) "
+                    "WITH (FRAGMENT_SIZE=64);");
+  std::string values;
+  for (int i = 0; i <= 255; ++i) {
+    values += (i ? ",(" : "(") + std::to_string(i) + ",'s" + std::to_string(i % 255) +
+              "','w" + std::to_string(i) + "')";
+  }
+  run_multiple_agg("INSERT INTO " + t + " VALUES " + values + ";", cpu);
+  const auto initial = temp_update_keys(t, "s");
+  ASSERT_EQ(size_t(256), initial.size());
+  ASSERT_EQ(int64_t(254), initial[254]);
+  ASSERT_EQ(int64_t(255), temp_update_keys(t, "w").at(255));
+  // Existing wide key 255 is legal; it must not be copied as DICT(8)'s empty marker.
+  EXPECT_THROW(
+      run_multiple_agg(
+          "UPDATE " + t +
+              " SET s=CASE WHEN id=0 THEN 's1' WHEN id=255 THEN 'new' ELSE s END;",
+          cpu),
+      std::runtime_error);
+  EXPECT_EQ(initial, temp_update_keys(t, "s"));
+  run_multiple_agg("UPDATE " + t + " SET s='s254' WHERE id=0;", cpu);
+  EXPECT_EQ(int64_t(254), temp_update_keys(t, "s").front());
+  run_multiple_agg("UPDATE " + t + " SET w='w255' WHERE id=0;", cpu);
+  EXPECT_EQ(int64_t(255), temp_update_keys(t, "w").front());
+}
+
 TEST(Update, MultiColumnInteger) {
   for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
     SKIP_NO_GPU();
