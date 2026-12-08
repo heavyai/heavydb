@@ -2908,20 +2908,11 @@ std::string ResultSet::getString(SQLTypeInfo const& ti, int64_t const ival) cons
   return sdp->getString(ival);
 }
 
-ScalarTargetValue ResultSet::makeStringTargetValue(
-    SQLTypeInfo const& chosen_type,
-    bool const translate_strings,
-    int64_t const ival,
-    std::optional<size_t> target_logical_idx) const {
+ScalarTargetValue ResultSet::makeStringTargetValue(SQLTypeInfo const& chosen_type,
+                                                   bool const translate_strings,
+                                                   int64_t const ival) const {
   if (translate_strings) {
     const auto string_id = static_cast<int32_t>(ival);
-    if (target_logical_idx && is_empty_dictionary_result(chosen_type,
-                                                         targets_[*target_logical_idx],
-                                                         query_mem_desc_,
-                                                         *target_logical_idx,
-                                                         string_id)) {
-      return NullableString(std::string{});
-    }
     // TODO(alex): this isn't nice, fix it
     if (string_id == NULL_INT || string_id == StringDictionary::INVALID_STR_ID) {
       return NullableString(nullptr);
@@ -3061,12 +3052,20 @@ TargetValue ResultSet::makeTargetValue(const int8_t* ptr,
     return ival;
   }
   if (chosen_type.is_string() && chosen_type.get_compression() == kENCODING_DICT) {
-    if (!g_enable_result_reduction_pipeline || !chosen_type.get_notnull()) {
+    // Pipelined dictionary group keys have an explicit target-to-key mapping.
+    // Never export their bucket address as a raw dictionary ID.
+    if (!g_enable_result_reduction_pipeline || !chosen_type.get_notnull() ||
+        (query_mem_desc.getQueryDescriptionType() ==
+             QueryDescriptionType::GroupByPerfectHash &&
+         query_mem_desc.targetGroupbyIndicesSize())) {
       ival = normalize_translated_group_key_null(
           query_mem_desc, target_info, target_logical_idx, ival);
     }
-    return makeStringTargetValue(
-        chosen_type, translate_strings, ival, target_logical_idx);
+    if (translate_strings &&
+        is_empty_dictionary_result(chosen_type, target_info, query_mem_desc, ival)) {
+      return NullableString(std::string{});
+    }
+    return makeStringTargetValue(chosen_type, translate_strings, ival);
   }
   if (chosen_type.is_decimal()) {
     if (decimal_to_double) {

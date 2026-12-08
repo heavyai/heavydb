@@ -1256,7 +1256,6 @@ void ArrowResultSetConverter::initializeColumnBuilder(
           is_empty_dictionary_result(col_type,
                                      results_->getTargetInfos()[results_col_slot_idx],
                                      results_->getQueryMemDesc(),
-                                     results_col_slot_idx,
                                      NULL_INT);
     }
     // add values to the builder

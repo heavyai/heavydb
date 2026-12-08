@@ -710,8 +710,10 @@ static ExpressionRange get_input_column_range(
         // canonical empty non-NULL range [0, -1]; NULL rows can still exist.
         const int64_t max_id =
             transient_entries && !persisted_entries ? -2 : persisted_entries - 1;
-        return ExpressionRange::makeIntRange(
-            min_id, max_id, 0, !col_ti.get_notnull() || is_outer_join_proj);
+        // Dictionary bounds do not describe the storage marker. Even a NOT NULL
+        // result can carry it for empty text. Reserve its slot in this fallback;
+        // observed fragment bounds above already describe the actual values.
+        return ExpressionRange::makeIntRange(min_id, max_id, 0, true);
       }
     }
     // Temporary result-set strings without a stable dictionary id can carry conservative

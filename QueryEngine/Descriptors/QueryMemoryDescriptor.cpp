@@ -8,6 +8,7 @@
 #include "../Execute.h"
 #include "../ExpressionRewrite.h"
 #include "../GroupByAndAggregate.h"
+#include "../ResultSetDictionaryKey.h"
 #include "../StreamingTopN.h"
 #include "../UsedColumnsVisitor.h"
 #include "ColSlotContext.h"
@@ -81,43 +82,6 @@ std::vector<int64_t> target_expr_group_by_indices(
   return indices;
 }
 
-ColRangeInfo get_groupby_expr_range_info(const RelAlgExecutionUnit& ra_exe_unit,
-                                         const std::vector<InputTableInfo>& query_infos,
-                                         const Analyzer::Expr* expr,
-                                         const Executor* executor) {
-  if (!expr) {
-    return {QueryDescriptionType::Projection, 0, 0, 0, false};
-  }
-
-  const auto expr_range = getExpressionRange(
-      expr, query_infos, executor, boost::make_optional(ra_exe_unit.simple_quals));
-  switch (expr_range.getType()) {
-    case ExpressionRangeType::Integer:
-      if (expr_range.getIntMin() > expr_range.getIntMax()) {
-        return {
-            QueryDescriptionType::GroupByBaselineHash, 0, -1, 0, expr_range.hasNulls()};
-      }
-      return {QueryDescriptionType::GroupByPerfectHash,
-              expr_range.getIntMin(),
-              expr_range.getIntMax(),
-              expr_range.getBucket(),
-              expr_range.hasNulls()};
-    case ExpressionRangeType::Float:
-    case ExpressionRangeType::Double:
-      if (expr_range.getFpMin() > expr_range.getFpMax()) {
-        return {
-            QueryDescriptionType::GroupByBaselineHash, 0, -1, 0, expr_range.hasNulls()};
-      }
-      return {QueryDescriptionType::GroupByBaselineHash, 0, 0, 0, false};
-    case ExpressionRangeType::Invalid:
-      return {QueryDescriptionType::GroupByBaselineHash, 0, 0, 0, false};
-    default:
-      CHECK(false);
-  }
-  CHECK(false);
-  return {QueryDescriptionType::NonGroupedAggregate, 0, 0, 0, false};
-}
-
 int64_t translated_null_key_for_range(const ColRangeInfo& col_range_info) {
   CHECK(col_range_info.hash_type_ == QueryDescriptionType::GroupByPerfectHash);
   return static_cast<int64_t>(checked_int64_t(col_range_info.max) +
@@ -143,7 +107,7 @@ std::vector<int64_t> translated_groupby_nulls(
         group_col_widths.size() == 1 &&
                 col_range_info.hash_type_ == QueryDescriptionType::GroupByPerfectHash
             ? col_range_info
-            : get_groupby_expr_range_info(
+            : GroupByAndAggregate::getGroupKeyRange(
                   ra_exe_unit, query_infos, groupby_expr.get(), executor);
     if (group_col_range_info.hash_type_ == QueryDescriptionType::GroupByPerfectHash &&
         group_col_range_info.has_nulls) {
@@ -1654,6 +1618,55 @@ std::string QueryMemoryDescriptor::reductionKey() const {
   return str;
 }
 
+bool is_native_notnull_dictionary_column(const Analyzer::Expr* target) {
+  const auto& type = target->get_type_info();
+  if (!type.is_dict_encoded_string() || !type.get_notnull()) {
+    return false;
+  }
+  const auto* col = dynamic_cast<const Analyzer::ColumnVar*>(target);
+  if (!col || col->get_rte_idx() < 0) {
+    return false;
+  }
+  const auto& key = col->getColumnKey();
+  if (key.table_id <= 0 || key.db_id <= 0 || key.column_id <= 0) {
+    return false;
+  }
+  const auto catalog = Catalog_Namespace::SysCatalog::instance().getCatalog(key.db_id);
+  const auto* td = catalog ? catalog->getMetadataForTable(key.table_id, false) : nullptr;
+  // Foreign scans can use placeholder statistics rather than native chunk bounds.
+  if (!td || !td->storageType.empty() || td->isView || td->is_system_table) {
+    return false;
+  }
+  const auto* cd = catalog->getMetadataForColumn(key.table_id, key.column_id);
+  return cd && !cd->isVirtualCol && cd->columnType.is_dict_encoded_string() &&
+         cd->columnType.get_notnull() && cd->columnType.get_size() == type.get_size() &&
+         cd->columnType.getStringDictKey() == type.getStringDictKey();
+}
+
+namespace {
+bool is_stored_dictionary_target(const Analyzer::Expr* target, const Executor* executor) {
+  const auto* col = dynamic_cast<const Analyzer::ColumnVar*>(target);
+  if (!col || col->get_rte_idx() < 0) {
+    return false;
+  }
+  const auto& key = col->getColumnKey();
+  if (key.table_id >= 0) {
+    return executor && is_native_notnull_dictionary_column(target);
+  }
+  const auto* temporaries = executor ? executor->getTemporaryTables() : nullptr;
+  if (!temporaries || key.column_id < 0) {
+    return false;
+  }
+  const auto it = temporaries->find(key.table_id);
+  if (it == temporaries->end()) {
+    return false;
+  }
+  const auto& targets = it->second->getTargetInfos();
+  const auto index = static_cast<size_t>(key.column_id);
+  return index < targets.size() && targets[index].is_stored_notnull_dictionary;
+}
+}  // namespace
+
 std::vector<TargetInfo> target_exprs_to_infos(
     const std::vector<Analyzer::Expr*>& targets,
     const QueryMemoryDescriptor& query_mem_desc) {
@@ -1661,6 +1674,11 @@ std::vector<TargetInfo> target_exprs_to_infos(
   size_t index = 0;
   for (const auto target_expr : targets) {
     auto target = get_target_info(target_expr, g_bigint_count);
+    if (!target.is_agg && target.sql_type.is_dict_encoded_string() &&
+        target.sql_type.get_notnull()) {
+      target.is_stored_notnull_dictionary =
+          is_stored_dictionary_target(target_expr, query_mem_desc.getExecutor());
+    }
     if (query_mem_desc.getQueryDescriptionType() ==
         QueryDescriptionType::NonGroupedAggregate) {
       set_notnull(target, false);

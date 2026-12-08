@@ -27,6 +27,7 @@
 #include "DataMgr/BufferMgr/BufferMgr.h"
 #include "Execute.h"
 #include "QueryTemplateGenerator.h"
+#include "ResultSetDictionaryKey.h"
 #include "RuntimeFunctions.h"
 #include "Shared/misc.h"
 #include "StreamingTopN.h"
@@ -311,7 +312,7 @@ size_t count(std::vector<Analyzer::Expr*> const& target_exprs) {
 ColRangeInfo get_expr_range_info(const RelAlgExecutionUnit& ra_exe_unit,
                                  const std::vector<InputTableInfo>& query_infos,
                                  const Analyzer::Expr* expr,
-                                 Executor* executor) {
+                                 const Executor* executor) {
   if (!expr) {
     return {QueryDescriptionType::Projection, 0, 0, 0, false};
   }
@@ -348,6 +349,21 @@ ColRangeInfo get_expr_range_info(const RelAlgExecutionUnit& ra_exe_unit,
 }
 
 }  // namespace
+
+ColRangeInfo GroupByAndAggregate::getGroupKeyRange(
+    const RelAlgExecutionUnit& ra_exe_unit,
+    const std::vector<InputTableInfo>& query_infos,
+    const Analyzer::Expr* expr,
+    const Executor* executor) {
+  auto range = get_expr_range_info(ra_exe_unit, query_infos, expr, executor);
+  // Recomputed chunk statistics count stored empty strings as non-NULL SQL values.
+  // The grouping layout still needs a slot for their logical dictionary marker.
+  if (range.hash_type_ == QueryDescriptionType::GroupByPerfectHash && !range.has_nulls &&
+      is_native_notnull_dictionary_column(expr)) {
+    range.has_nulls = true;
+  }
+  return range;
+}
 
 size_t GroupByAndAggregate::getBaselineThreshold(const RelAlgExecutionUnit& ra_exe_unit,
                                                  ExecutorDeviceType device_type) {
@@ -409,7 +425,7 @@ bool GroupByAndAggregate::canClaimSharedGroupKey(
         desc.getMaxVal(), desc.getBucket(), desc.hasNulls());
   }
   // A composite descriptor's min/max describe the bin index, not a stored key.
-  const auto first = get_expr_range_info(
+  const auto first = getGroupKeyRange(
       ra_exe_unit_, query_infos_, ra_exe_unit_.groupby_exprs.front().get(), executor_);
   return first.hash_type_ == QueryDescriptionType::GroupByPerfectHash &&
          gpu_shared_memory::can_claim_first_key(first.max, first.bucket, first.has_nulls);
@@ -429,8 +445,8 @@ ColRangeInfo GroupByAndAggregate::getColRangeInfo() {
       checked_int64_t cardinality{1};
       bool has_nulls{false};
       for (const auto& groupby_expr : ra_exe_unit_.groupby_exprs) {
-        auto col_range_info = get_expr_range_info(
-            ra_exe_unit_, query_infos_, groupby_expr.get(), executor_);
+        auto col_range_info =
+            getGroupKeyRange(ra_exe_unit_, query_infos_, groupby_expr.get(), executor_);
         if (col_range_info.hash_type_ != QueryDescriptionType::GroupByPerfectHash) {
           // going through baseline hash if a non-integer type is encountered
           return {QueryDescriptionType::GroupByBaselineHash,
@@ -482,7 +498,7 @@ ColRangeInfo GroupByAndAggregate::getColRangeInfo() {
             0,
             false};
   }
-  const auto col_range_info = get_expr_range_info(
+  const auto col_range_info = getGroupKeyRange(
       ra_exe_unit_, query_infos_, ra_exe_unit_.groupby_exprs.front().get(), executor_);
   if (!ra_exe_unit_.groupby_exprs.front()) {
     return col_range_info;
@@ -1522,7 +1538,7 @@ std::tuple<llvm::Value*, llvm::Value*> GroupByAndAggregate::codegenGroupBy(
   CHECK(query_mem_desc.getGroupbyColCount() == ra_exe_unit_.groupby_exprs.size());
   for (const auto& group_expr : ra_exe_unit_.groupby_exprs) {
     const auto col_range_info =
-        get_expr_range_info(ra_exe_unit_, query_infos_, group_expr.get(), executor_);
+        getGroupKeyRange(ra_exe_unit_, query_infos_, group_expr.get(), executor_);
     const auto translated_null_value = static_cast<int64_t>(
         query_mem_desc.isSingleColumnGroupByWithPerfectHash()
             ? checked_int64_t(query_mem_desc.getMaxVal()) +
@@ -1792,7 +1808,7 @@ llvm::Function* GroupByAndAggregate::codegenPerfectHashFunction() {
   std::vector<int64_t> cardinalities;
   for (const auto& groupby_expr : ra_exe_unit_.groupby_exprs) {
     auto col_range_info =
-        get_expr_range_info(ra_exe_unit_, query_infos_, groupby_expr.get(), executor_);
+        getGroupKeyRange(ra_exe_unit_, query_infos_, groupby_expr.get(), executor_);
     CHECK(col_range_info.hash_type_ == QueryDescriptionType::GroupByPerfectHash);
     cardinalities.push_back(getBucketedCardinality(col_range_info));
   }
@@ -1805,7 +1821,7 @@ llvm::Function* GroupByAndAggregate::codegenPerfectHashFunction() {
     auto key_comp_lv =
         key_hash_func_builder.CreateLoad(gep->getType()->getPointerElementType(), gep);
     auto col_range_info =
-        get_expr_range_info(ra_exe_unit_, query_infos_, groupby_expr.get(), executor_);
+        getGroupKeyRange(ra_exe_unit_, query_infos_, groupby_expr.get(), executor_);
     auto crt_term_lv =
         key_hash_func_builder.CreateSub(key_comp_lv, LL_INT(col_range_info.min));
     if (col_range_info.bucket) {
@@ -2347,8 +2363,13 @@ std::vector<llvm::Value*> GroupByAndAggregate::codegenAggArg(
   // TODO(alex): handle arrays uniformly?
   CodeGenerator code_generator(executor_);
   if (target_expr) {
-    if (g_enable_result_reduction_pipeline && !force_fetch_column && !agg_expr &&
-        !ra_exe_unit_.groupby_exprs.empty()) {
+    const auto& target_ti = target_expr->get_type_info();
+    // A selected narrow dictionary key must use the same widened marker as the group.
+    if (!force_fetch_column && !agg_expr && !ra_exe_unit_.groupby_exprs.empty() &&
+        (g_enable_result_reduction_pipeline ||
+         (target_ti.is_dict_encoded_string() &&
+          target_ti.get_size() < target_ti.get_logical_size() &&
+          is_native_notnull_dictionary_column(target_expr)))) {
       size_t groupby_idx = 0;
       for (const auto& groupby_expr : ra_exe_unit_.groupby_exprs) {
         if (groupby_expr && *groupby_expr == *target_expr) {
@@ -2359,7 +2380,6 @@ std::vector<llvm::Value*> GroupByAndAggregate::codegenAggArg(
       }
     }
 
-    const auto& target_ti = target_expr->get_type_info();
     if (target_ti.is_buffer() &&
         !executor_->plan_state_->isLazyFetchColumn(target_expr)) {
       const auto target_lvs =

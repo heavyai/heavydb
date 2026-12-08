@@ -18,6 +18,7 @@
 #include "../QueryEngine/ArrowResultSet.h"
 #include "../QueryEngine/CgenState.h"
 #include "../QueryEngine/CodeCacheAccessor.h"
+#include "../QueryEngine/ColumnarResults.h"
 #include "../QueryEngine/CountDistinctRange.h"
 #include "../QueryEngine/Descriptors/RelAlgExecutionDescriptor.h"
 #include "../QueryEngine/EquiJoinCondition.h"
@@ -15046,6 +15047,163 @@ TEST_F(Select, LeftJoinDistinguishesMatchedEmptyTextFromNull) {
   }
 }
 
+TEST_F(Select, DistinctDictionaryGroupKeysPreserveEmptyText) {
+  ResultReductionPipelineTestMode mode;
+  const std::string t{"distinct_dictionary_keys"};
+  for (const int bits : {8, 16, 32}) {
+    const auto encoding = " ENCODING DICT(" + std::to_string(bits) + ")";
+    run_ddl_statement("DROP TABLE IF EXISTS " + t + ";");
+    run_ddl_statement("CREATE TABLE " + t + " (id INT NOT NULL,s TEXT NOT NULL" +
+                      encoding + ",n TEXT" + encoding + ") WITH (FRAGMENT_SIZE=2);");
+    ScopeGuard cleanup = [&] { run_ddl_statement("DROP TABLE " + t + ";"); };
+    run_multiple_agg("INSERT INTO " + t +
+                         " VALUES (1,'b','b'),(2,'',NULL),(3,'a','a'),"
+                         "(4,'',NULL),(1,'b','b'),(2,'',NULL);",
+                     ExecutorDeviceType::CPU);
+    for (const auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+      SKIP_NO_GPU();
+      for (const bool pipeline : {false, true}) {
+        g_enable_result_reduction_pipeline = pipeline;
+        SCOPED_TRACE(::testing::Message()
+                     << bits << " bits, " << dt << ", pipeline=" << pipeline);
+        for (const bool nullable : {false, true}) {
+          const std::string col = nullable ? "n" : "s";
+          const auto rows = run_multiple_agg(
+              "SELECT DISTINCT id," + col + " FROM " + t + " ORDER BY id;", dt);
+          const auto empty = nullable ? std::nullopt : std::make_optional(std::string{});
+          const std::vector<std::optional<std::string>> want{"b", empty, "a", empty};
+          for (size_t i = 0; i < want.size(); ++i) {
+            const auto row = rows->getNextRow(true, false);
+            ASSERT_EQ(2u, row.size());
+            EXPECT_EQ(static_cast<int64_t>(i + 1), v<int64_t>(row.front()));
+            const auto value = v<NullableString>(row.back());
+            const auto* s = boost::get<std::string>(&value);
+            EXPECT_EQ(want[i], s ? std::make_optional(*s) : std::nullopt);
+          }
+          EXPECT_TRUE(rows->getNextRow(true, false).empty());
+        }
+        assertInt64RowsEqual(
+            run_multiple_agg(
+                "SELECT COUNT(*) FROM (SELECT DISTINCT id,s FROM " + t + ") d;", dt),
+            {{4}});
+        assertInt64RowsEqual(run_multiple_agg("SELECT COUNT(*),MIN(id) FROM " + t +
+                                                  " GROUP BY s ORDER BY MIN(id);",
+                                              dt),
+                             {{2, 1}, {3, 2}, {1, 3}});
+        assertInt64RowsEqual(
+            run_multiple_agg(
+                "SELECT id FROM (SELECT DISTINCT id,s FROM " + t + ") d ORDER BY s,id;",
+                dt),
+            {{2}, {4}, {3}, {1}});
+        {
+          ScopeGuard restore = [old = g_baseline_groupby_threshold] {
+            g_baseline_groupby_threshold = old;
+          };
+          g_baseline_groupby_threshold = 0;
+          const auto baseline =
+              run_multiple_agg("SELECT id,s FROM " + t + " GROUP BY id,s;", dt);
+          ASSERT_EQ(QueryDescriptionType::GroupByBaselineHash,
+                    baseline->getQueryMemDesc().getQueryDescriptionType());
+          std::map<int64_t, std::string> actual;
+          for (auto row = baseline->getNextRow(true, false); !row.empty();
+               row = baseline->getNextRow(true, false)) {
+            ASSERT_EQ(2u, row.size());
+            const auto str = v<NullableString>(row[1]);
+            const auto* value = boost::get<std::string>(&str);
+            ASSERT_NE(nullptr, value);
+            ASSERT_TRUE(actual.emplace(v<int64_t>(row[0]), *value).second);
+          }
+          const std::map<int64_t, std::string> expected{
+              {1, "b"}, {2, ""}, {3, "a"}, {4, ""}};
+          EXPECT_EQ(expected, actual);
+        }
+      }
+    }
+  }
+}
+
+TEST_F(Select, DictionaryGroupDistinguishesStoredKeysFromComputedNulls) {
+  ResultReductionPipelineTestMode mode;
+  g_enable_result_reduction_pipeline = false;
+  const auto cpu = ExecutorDeviceType::CPU;
+  run_ddl_statement(
+      "CREATE TABLE dict_group_origin (id INT NOT NULL, s TEXT NOT NULL "
+      "ENCODING DICT(8), j TEXT NOT NULL ENCODING DICT(32));");
+  ScopeGuard drop = [] { run_ddl_statement("DROP TABLE dict_group_origin;"); };
+  run_multiple_agg(
+      R"(INSERT INTO dict_group_origin VALUES (1,'b','{"k":"v"}'),(100000000,'','{}');)",
+      cpu);
+  const auto grouped = run_multiple_agg(
+      "SELECT DISTINCT id,s,JSON_VALUE(j,'$.k') FROM dict_group_origin ORDER BY id;",
+      cpu);
+  const auto first = grouped->getNextRow(true, false);
+  ASSERT_EQ(3u, first.size());
+  EXPECT_EQ("v", boost::get<std::string>(v<NullableString>(first[2])));
+  const auto second = grouped->getNextRow(true, false);
+  ASSERT_EQ(3u, second.size());
+  EXPECT_EQ(100000000, v<int64_t>(second[0]));
+  EXPECT_EQ("", boost::get<std::string>(v<NullableString>(second[1])));
+  const auto value = v<NullableString>(second[2]);
+  const auto missing = boost::get<void*>(&value);
+  EXPECT_TRUE(missing && !*missing);
+  EXPECT_TRUE(grouped->getNextRow(true, false).empty());
+
+  const auto regrouped = run_multiple_agg(
+      "SELECT s,COUNT(*) FROM (SELECT DISTINCT id,s FROM dict_group_origin) a "
+      "GROUP BY s ORDER BY s;",
+      cpu);
+  const auto empty = regrouped->getNextRow(true, false);
+  ASSERT_EQ(2u, empty.size());
+  EXPECT_EQ("", boost::get<std::string>(v<NullableString>(empty[0])));
+  EXPECT_EQ(1, v<int64_t>(empty[1]));
+}
+
+TEST_F(Select, PerfectHashReservesStoredDictionaryMarkerBeforeEmptyInsert) {
+  ResultReductionPipelineTestMode mode;
+  ScopeGuard restore_cache = [old = g_use_query_resultset_cache] {
+    g_use_query_resultset_cache = old;
+  };
+  g_use_query_resultset_cache = false;
+  const auto cpu = ExecutorDeviceType::CPU;
+  const std::string table{"dict_group_marker_slot"};
+  const std::string query = "SELECT s,COUNT(*) FROM " + table + " GROUP BY s;";
+  for (const int bits : {8, 16, 32}) {
+    SCOPED_TRACE(bits);
+    run_ddl_statement("CREATE TABLE " + table + " (s TEXT NOT NULL ENCODING DICT(" +
+                      std::to_string(bits) + "));");
+    ScopeGuard drop = [&] { run_ddl_statement("DROP TABLE " + table + ";"); };
+    run_multiple_agg("INSERT INTO " + table + " VALUES ('a'),('b'),('b');", cpu);
+    // Prove that both plans reserve a third slot before storing an empty value.
+    for (const bool pipeline : {false, true}) {
+      SCOPED_TRACE(pipeline);
+      g_enable_result_reduction_pipeline = pipeline;
+      const auto rows = run_multiple_agg(query, cpu);
+      const auto& desc = rows->getQueryMemDesc();
+      ASSERT_EQ(QueryDescriptionType::GroupByPerfectHash, desc.getQueryDescriptionType());
+      ASSERT_TRUE(desc.hasNulls());
+      ASSERT_GE(desc.getEntryCount(), 3u);
+    }
+    run_multiple_agg("INSERT INTO " + table + " VALUES (''),(''),('');", cpu);
+    run_ddl_statement("OPTIMIZE TABLE " + table + ";");
+    for (const bool pipeline : {false, true}) {
+      SCOPED_TRACE(pipeline);
+      g_enable_result_reduction_pipeline = pipeline;
+      const auto rows = run_multiple_agg(query, cpu);
+      std::map<std::string, int64_t> actual;
+      for (auto row = rows->getNextRow(true, false); !row.empty();
+           row = rows->getNextRow(true, false)) {
+        ASSERT_EQ(2u, row.size());
+        const auto key = v<NullableString>(row[0]);
+        const auto* s = boost::get<std::string>(&key);
+        ASSERT_NE(nullptr, s);
+        ASSERT_TRUE(actual.emplace(*s, v<int64_t>(row[1])).second);
+      }
+      const std::map<std::string, int64_t> expected{{"", 3}, {"a", 1}, {"b", 2}};
+      EXPECT_EQ(expected, actual);
+    }
+  }
+}
+
 TEST_F(Select, PipelinedSampleStringsPreserveDictionaryIds) {
   SKIP_WITH_TEMP_TABLES();
   ResultReductionPipelineTestMode pipeline_mode;
@@ -15150,7 +15308,10 @@ TEST_F(Select, PipelinedSampleStringsPreserveDictionaryIds) {
                            true);
             assert_strings(
                 "SELECT s FROM " + table + " GROUP BY s ORDER BY s NULLS FIRST;",
-                {empty_value, "alpha", "mango", "zulu"},
+                {notnull ? std::make_optional(std::string{}) : std::nullopt,
+                 "alpha",
+                 "mango",
+                 "zulu"},
                 true);
             if (!notnull) {
               auto keys = run_multiple_agg(
@@ -15231,6 +15392,64 @@ TEST_F(Select, CorrelatedHavingPreservesNullKeys) {
   }
 }
 
+TEST_F(Select, MaterializedDictionaryGroupDoesNotExportItsBucketAsAnId) {
+  ResultReductionPipelineTestMode mode;
+  run_ddl_statement("CREATE TABLE dict_range_review (v TEXT NOT NULL ENCODING DICT(8));");
+  ScopeGuard drop = [] { run_ddl_statement("DROP TABLE dict_range_review;"); };
+  const auto cpu = ExecutorDeviceType::CPU;
+  run_multiple_agg("INSERT INTO dict_range_review VALUES (''),('b');", cpu);
+  run_ddl_statement(
+      "CREATE TABLE dict_range_owner (v TEXT NOT NULL, "
+      "SHARED DICTIONARY(v) REFERENCES dict_range_review(v));");
+  ScopeGuard drop_peer = [] { run_ddl_statement("DROP TABLE dict_range_owner;"); };
+  run_multiple_agg("INSERT INTO dict_range_owner VALUES ('c');", cpu);
+  assertInt64RowsEqual(
+      run_multiple_agg("SELECT KEY_FOR_STRING(v) FROM dict_range_owner;", cpu), {{1}});
+  const std::string sql = "SELECT DISTINCT v FROM dict_range_review ORDER BY v;";
+  for (const bool pipeline : {false, true}) {
+    g_enable_result_reduction_pipeline = pipeline;
+    const auto rows = run_multiple_agg(sql, cpu);
+    ASSERT_EQ(2u, rows->rowCount());
+    const auto row = rows->getNextRow(false, false);
+    ASSERT_EQ(1u, row.size());
+    EXPECT_EQ(NULL_INT, v<int64_t>(row[0]));
+    const auto executor = QR::get()->getExecutor();
+    const auto session = QR::get()->getSession();
+    RelAlgExecutor leaf(executor.get(),
+                        QR::get()->getRelAlgDag(sql),
+                        *session,
+                        QR::create_query_state(session, sql));
+    ScopeGuard finish = [&] { leaf.cleanupPostExecution(); };
+    leaf.prepareLeafExecution(
+        {}, leaf.computeStringDictionaryGenerations(), leaf.computeTableGenerations());
+    InputTableInfo table{{0, -1}, {}};
+    auto& f = table.info.fragments.emplace_back();
+    f.resultSet = rows.get();
+    f.resultSetMutex = std::make_shared<std::mutex>();
+    const Analyzer::ColumnVar col(rows->getColType(0), {0, -1, 0}, 0);
+    const auto r = getExpressionRange(&col, {table}, executor.get());
+    ASSERT_EQ(ExpressionRangeType::Integer, r.getType());
+    auto ty = get_logical_type_info(rows->getColType(0));
+    ty.setUsesFlatBuffer(rows->getColType(0).supportsFlatBuffer());
+    rows->moveToBegin();
+    ColumnarResults materialized(
+        rows->getRowSetMemOwner(), *rows, 1, {ty}, executor->getExecutorId(), 0);
+    ASSERT_EQ(2u, materialized.size());
+    ASSERT_EQ(4, ty.get_size());
+    std::array<int32_t, 2> keys{};
+    std::memcpy(keys.data(), materialized.getColumnBuffers().at(0), sizeof(keys));
+    const auto* dict = executor->getStringDictionaryProxy(
+        ty.getStringDictKey(), executor->getRowSetMemoryOwner(), true);
+    ASSERT_EQ("c", dict->getString(1));
+    // A string from another table owns ID 1, the first group's internal bucket.
+    EXPECT_EQ(NULL_INT, keys[0]);
+    EXPECT_EQ(0, keys[1]);
+    EXPECT_TRUE(r.hasNulls());
+    EXPECT_LE(r.getIntMin(), keys[1]);
+    EXPECT_GE(r.getIntMax(), keys[1]);
+  }
+}
+
 TEST_F(Select, TemporaryDictionaryKeyDomainPreservesNullsAndTransients) {
   SKIP_WITH_TEMP_TABLES();
   const auto cpu = ExecutorDeviceType::CPU;
@@ -15275,7 +15494,9 @@ TEST_F(Select, TemporaryDictionaryKeyDomainPreservesNullsAndTransients) {
       ASSERT_EQ(ExpressionRangeType::Integer, range.getType());
       EXPECT_EQ(lo, range.getIntMin());
       EXPECT_EQ(hi, range.getIntMax());
-      EXPECT_EQ(i == 0, range.hasNulls());
+      // In the absence of observed bounds, NOT NULL does not rule out the
+      // physical marker for a stored empty string.
+      EXPECT_TRUE(range.hasNulls());
     };
     check_range(0, i == 0 ? -1 : 0);
     ASSERT_EQ(-2, proxy->getOrAddTransient(std::string("first")));

@@ -1526,6 +1526,14 @@ void ResultSet::retainAppendBacking(const ResultSet& that) {
 }
 
 void ResultSet::appendHostInputs(ResultSet& that) {
+  // A column in a UNION is of stored origin only if every contributing arm is.
+  // Record this while appending, before publishing the result as a temporary.
+  for (size_t i = 0; i < targets_.size(); ++i) {
+    if (targets_[i].is_stored_notnull_dictionary) {
+      targets_[i].is_stored_notnull_dictionary =
+          i < that.targets_.size() && that.targets_[i].is_stored_notnull_dictionary;
+    }
+  }
   chunks_.insert(chunks_.end(), that.chunks_.begin(), that.chunks_.end());
   const auto target_col_buffer_storage_count = col_buffers_.size();
   const auto source_col_buffer_storage_count = that.col_buffers_.size();
@@ -3647,7 +3655,6 @@ ResultSet::MaterializedSortBuffers<BUFFER_ITERATOR_TYPE>::
       if (is_empty_dictionary_result(entry_ti,
                                      result_set_->targets_[target_idx],
                                      result_set_->query_mem_desc_,
-                                     target_idx,
                                      string_id)) {
         return std::string{};
       }
@@ -4150,17 +4157,13 @@ bool ResultSet::ResultSetComparator<BUFFER_ITERATOR_TYPE>::operator()(
     if (lhs_entry_ti.is_dict_encoded_string() &&
         (lhs_entry_ti.get_notnull() || rhs_entry_ti.get_notnull())) {
       const bool lhs_empty =
-          lhs_v.isInt() && is_empty_dictionary_result(lhs_entry_ti,
-                                                      lhs_agg_info,
-                                                      lhs_storage->query_mem_desc_,
-                                                      target_idx,
-                                                      lhs_v.i1);
+          lhs_v.isInt() &&
+          is_empty_dictionary_result(
+              lhs_entry_ti, lhs_agg_info, lhs_storage->query_mem_desc_, lhs_v.i1);
       const bool rhs_empty =
-          rhs_v.isInt() && is_empty_dictionary_result(rhs_entry_ti,
-                                                      rhs_agg_info,
-                                                      rhs_storage->query_mem_desc_,
-                                                      target_idx,
-                                                      rhs_v.i1);
+          rhs_v.isInt() &&
+          is_empty_dictionary_result(
+              rhs_entry_ti, rhs_agg_info, rhs_storage->query_mem_desc_, rhs_v.i1);
       if (lhs_empty && rhs_empty) {
         ++dictionary_string_sorted_permutation_idx;
         continue;

@@ -59,6 +59,7 @@ struct TargetInfo {
   bool is_varlen_projection;
   WideDecimalLayout wide_decimal_layout{WideDecimalLayout::None};
   int wide_decimal_source_scale{-1};  // -1 uses sql_type's scale.
+  bool is_stored_notnull_dictionary{false};
 #ifndef __CUDACC__
  public:
   inline std::string toString() const {

@@ -2572,6 +2572,28 @@ TEST_F(WideDecimalItas, PersistsFittingProductsAndSumsAtDestinationScale) {
   sqlAndCompareResult("SELECT COUNT(*) FROM wide_decimal_itas_dst;", {{i(3)}});
 }
 
+TEST_F(Select, CtasDistinctPreservesSharedDictionaryEmptyText) {
+  auto drop_tables = [] {
+    sql("DROP TABLE IF EXISTS ctas_distinct_dst;");
+    sql("DROP TABLE IF EXISTS ctas_distinct_src;");
+  };
+  for (const auto bits : {8, 16, 32}) {
+    SCOPED_TRACE(bits);
+    drop_tables();
+    sql("CREATE TABLE ctas_distinct_src(id INT NOT NULL, s TEXT NOT NULL ENCODING DICT(" +
+        std::to_string(bits) + "));");
+    sql("INSERT INTO ctas_distinct_src VALUES(1,'b'),(2,''),(3,'a'),(4,''),(2,'');");
+    sql("CREATE TABLE ctas_distinct_dst AS (SELECT DISTINCT id,s FROM ctas_distinct_src)"
+        " WITH (use_shared_dictionaries='true');");
+    sqlAndCompareResult("SELECT id,s FROM ctas_distinct_dst ORDER BY id;",
+                        {{i(1), std::string("b")},
+                         {i(2), std::string("")},
+                         {i(3), std::string("a")},
+                         {i(4), std::string("")}});
+  }
+  drop_tables();
+}
+
 TEST_F(Select, CtasItasValidation) {
   auto drop_table = []() {
     sql("DROP TABLE IF EXISTS CTAS_ITAS_VALIDATION_1;");

@@ -966,11 +966,9 @@ class ResultSet {
                               const bool decimal_to_double,
                               const size_t entry_buff_idx) const;
 
-  ScalarTargetValue makeStringTargetValue(
-      SQLTypeInfo const& chosen_type,
-      bool const translate_strings,
-      int64_t const ival,
-      std::optional<size_t> target_logical_idx = std::nullopt) const;
+  ScalarTargetValue makeStringTargetValue(SQLTypeInfo const& chosen_type,
+                                          bool const translate_strings,
+                                          int64_t const ival) const;
 
   TargetValue makeVarlenTargetValue(const int8_t* ptr1,
                                     const int8_t compact_sz1,

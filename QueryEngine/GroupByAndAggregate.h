@@ -56,6 +56,11 @@ struct KeylessInfo {
 
 class GroupByAndAggregate {
  public:
+  static ColRangeInfo getGroupKeyRange(const RelAlgExecutionUnit&,
+                                       const std::vector<InputTableInfo>&,
+                                       const Analyzer::Expr*,
+                                       const Executor*);
+
   GroupByAndAggregate(Executor* executor,
                       const ExecutorDeviceType device_type,
                       const RelAlgExecutionUnit& ra_exe_unit,
