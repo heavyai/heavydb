@@ -26998,6 +26998,41 @@ TEST_F(Select, WindowExtremaUseSelectedDeviceOnPopulatedAndEmptyInput) {
   }
 }
 
+TEST_F(Select, WindowCountIncludesStoredEmptyText) {
+  const auto cpu = ExecutorDeviceType::CPU;
+  const std::string table{"window_count_empty_text"};
+  for (const auto width : {8, 16, 32}) {
+    SCOPED_TRACE(width);
+    const auto encoding = " ENCODING DICT(" + std::to_string(width) + ")";
+    run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
+    run_ddl_statement("CREATE TABLE " + table +
+                      " (i INT NOT NULL, p INT NOT NULL, "
+                      "s TEXT NOT NULL" +
+                      encoding + ", n TEXT" + encoding + ");");
+    ScopeGuard drop = [&] { run_ddl_statement("DROP TABLE " + table + ";"); };
+    run_multiple_agg("INSERT INTO " + table +
+                         " VALUES (1,1,'','a'),(2,1,'b',NULL),"
+                         "(3,1,'',NULL),(4,2,'a','a'),(5,2,'b',NULL);",
+                     cpu);
+    assertInt64RowsEqual(
+        run_multiple_agg("SELECT i, COUNT(s) OVER (), COUNT(s) OVER (PARTITION BY p "
+                         "ORDER BY i), COUNT(n) OVER (PARTITION BY p ORDER BY i) FROM " +
+                             table + " ORDER BY i;",
+                         cpu),
+        {{1, 5, 1, 1}, {2, 5, 2, 1}, {3, 5, 3, 1}, {4, 5, 1, 1}, {5, 5, 2, 1}});
+    assertInt64RowsEqual(
+        run_multiple_agg("SELECT i, COUNT(s) OVER () FROM (SELECT DISTINCT i,s FROM " +
+                             table + " ORDER BY i DESC LIMIT 3) d ORDER BY i;",
+                         cpu),
+        {{3, 3}, {4, 3}, {5, 3}});
+    assertInt64RowsEqual(
+        run_multiple_agg("SELECT l.i, COUNT(r.s) OVER (ORDER BY l.i) FROM " + table +
+                             " l LEFT JOIN " + table + " r ON l.i=r.i+1 ORDER BY l.i;",
+                         cpu),
+        {{1, 0}, {2, 1}, {3, 2}, {4, 3}, {5, 4}});
+  }
+}
+
 TEST_F(Select, WindowFunctionOneRowPartitions) {
   auto dt = ExecutorDeviceType::CPU;
   for (std::string table_name : {"test_window_func", "test_window_func_multi_frag"}) {

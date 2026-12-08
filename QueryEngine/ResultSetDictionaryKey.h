@@ -10,6 +10,8 @@
 extern bool g_enable_result_reduction_pipeline;
 
 bool is_native_notnull_dictionary_column(const Analyzer::Expr* expr);
+bool is_stored_notnull_dictionary_target(const Analyzer::Expr* expr,
+                                         const Executor* executor);
 
 // Dictionary encoding uses the NULL bit pattern for an empty input string.
 // A returned GROUP BY row proves there was input; an ungrouped aggregate does not.

@@ -1643,8 +1643,12 @@ bool is_native_notnull_dictionary_column(const Analyzer::Expr* target) {
          cd->columnType.getStringDictKey() == type.getStringDictKey();
 }
 
-namespace {
-bool is_stored_dictionary_target(const Analyzer::Expr* target, const Executor* executor) {
+bool is_stored_notnull_dictionary_target(const Analyzer::Expr* target,
+                                         const Executor* executor) {
+  const auto& type = target->get_type_info();
+  if (!type.is_dict_encoded_string() || !type.get_notnull()) {
+    return false;
+  }
   const auto* col = dynamic_cast<const Analyzer::ColumnVar*>(target);
   if (!col || col->get_rte_idx() < 0) {
     return false;
@@ -1665,7 +1669,6 @@ bool is_stored_dictionary_target(const Analyzer::Expr* target, const Executor* e
   const auto index = static_cast<size_t>(key.column_id);
   return index < targets.size() && targets[index].is_stored_notnull_dictionary;
 }
-}  // namespace
 
 std::vector<TargetInfo> target_exprs_to_infos(
     const std::vector<Analyzer::Expr*>& targets,
@@ -1674,10 +1677,9 @@ std::vector<TargetInfo> target_exprs_to_infos(
   size_t index = 0;
   for (const auto target_expr : targets) {
     auto target = get_target_info(target_expr, g_bigint_count);
-    if (!target.is_agg && target.sql_type.is_dict_encoded_string() &&
-        target.sql_type.get_notnull()) {
+    if (!target.is_agg) {
       target.is_stored_notnull_dictionary =
-          is_stored_dictionary_target(target_expr, query_mem_desc.getExecutor());
+          is_stored_notnull_dictionary_target(target_expr, query_mem_desc.getExecutor());
     }
     if (query_mem_desc.getQueryDescriptionType() ==
         QueryDescriptionType::NonGroupedAggregate) {

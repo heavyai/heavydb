@@ -6,6 +6,7 @@
 #include "CodeGenerator.h"
 #include "CodegenHelper.h"
 #include "Execute.h"
+#include "ResultSetDictionaryKey.h"
 #include "WindowContext.h"
 
 llvm::Value* Executor::codegenWindowFunction(const size_t target_index,
@@ -1459,8 +1460,10 @@ llvm::Value* Executor::codegenWindowFunctionAggregateCalls(llvm::Value* aggregat
     auto modified_window_func_null_val = window_func_null_val;
     if (args.empty() ||
         (window_func->getKind() == SqlWindowFunctionKind::COUNT &&
-         dynamic_cast<Analyzer::Constant*>(args.front().get()) != nullptr)) {
-      // a count aggregation without an expression: COUNT(1) or COUNT(*)
+         (dynamic_cast<Analyzer::Constant*>(args.front().get()) != nullptr ||
+          is_stored_notnull_dictionary_target(args.front().get(), this)))) {
+      // Stored NOT NULL text contributes one row even when its dictionary marker
+      // represents the empty string. A nullable or computed value must still be read.
       agg_func_args.push_back(cgen_state_->llInt(int64_t(1)));
     } else {
       // we use #base_agg_func_name##_skip_val agg function
