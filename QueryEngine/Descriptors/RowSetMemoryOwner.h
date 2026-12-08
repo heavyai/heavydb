@@ -397,6 +397,18 @@ class RowSetMemoryOwner final : public SimpleAllocator, boost::noncopyable {
     return it->second.get();
   }
 
+  bool hasQueryLocalDictionaryIds(shared::StringDictKey key) const {
+    if (key.db_id < 0 || key.isTransientDict()) {
+      return true;
+    }
+    if (key.dict_id < 0) {
+      key.dict_id = REGULAR_DICT(key.dict_id);
+    }
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    const auto it = str_dict_proxy_owned_.find(key);
+    return it != str_dict_proxy_owned_.end() && it->second->transientEntryCount() != 0;
+  }
+
   StringDictionaryProxy* getOrAddStringDictProxy(const shared::StringDictKey& dict_key,
                                                  const bool with_generation);
 

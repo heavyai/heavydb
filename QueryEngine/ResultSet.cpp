@@ -2558,7 +2558,17 @@ void write_int_to_buff(int8_t* const ptr, const int8_t compact_sz, const int64_t
 // A lazy target reads its source ID from the fetched column, but materializes the
 // translated ID in the result slot; the fetched column is not a translation buffer.
 void ResultSet::translateDictEncodedColumns(std::vector<TargetInfo> const& targets,
-                                            size_t const start_idx) {
+                                            size_t const start_idx,
+                                            const bool union_all) {
+  if (!storage_ && union_all) {
+    for (size_t i = start_idx; i < targets.size(); ++i) {
+      if (targets[i].sql_type.is_dict_encoded_string()) {
+        targets_.at(i).is_stored_notnull_dictionary =
+            targets[i].is_stored_notnull_dictionary;
+        targets_[i].sql_type = targets[i].sql_type;
+      }
+    }
+  }
   if (storage_) {
     CHECK_EQ(targets.size(), storage_->targets_.size());
     RowIterationState state;
@@ -2571,7 +2581,13 @@ void ResultSet::translateDictEncodedColumns(std::vector<TargetInfo> const& targe
         CHECK(type_rhs.is_dict_encoded_string());
         const bool translate = type_lhs.getStringDictKey() != type_rhs.getStringDictKey();
         const bool widen_to_nullable = type_rhs.get_notnull() && !type_lhs.get_notnull();
-        if (translate || widen_to_nullable) {
+        // The UNION destination is stored only if both declared arms are. A
+        // stored marker becomes logical empty even if both arms are NOT NULL.
+        const bool to_logical_empty =
+            union_all ? storage_->targets_[target_idx].is_stored_notnull_dictionary &&
+                            !targets[target_idx].is_stored_notnull_dictionary
+                      : widen_to_nullable;
+        if (translate || widen_to_nullable || to_logical_empty) {
           materializeDeviceColumnarCpuStorageIfNeeded();
           auto* const sdp_lhs = getStringDictionaryProxy(type_lhs.getStringDictKey());
           CHECK(sdp_lhs);
@@ -2582,11 +2598,8 @@ void ResultSet::translateDictEncodedColumns(std::vector<TargetInfo> const& targe
             CHECK(sdp_rhs);
             id_map.emplace(sdp_lhs->transientUnion(*sdp_rhs));
           }
-          // The source's NOT NULL sentinel denotes stored empty text. Give it
-          // an ordinary query-local ID before it can coexist with a real NULL.
           const int32_t empty_or_null =
-              widen_to_nullable ? sdp_lhs->getOrAddTransient(std::string_view{})
-                                : NULL_INT;
+              to_logical_empty ? sdp_lhs->getOrAddTransientEmpty() : NULL_INT;
           state.cur_target_idx_ = target_idx;
           CellCallback const translate_string_ids(std::move(id_map), empty_or_null);
           eachCellInColumn(state, translate_string_ids);
@@ -2594,6 +2607,10 @@ void ResultSet::translateDictEncodedColumns(std::vector<TargetInfo> const& targe
           type_rhs.setStringDictKey(type_lhs.getStringDictKey());
           type_rhs.set_notnull(type_lhs.get_notnull());
           targets_[target_idx].sql_type = type_rhs;
+          if (union_all && to_logical_empty) {
+            targets_[target_idx].is_stored_notnull_dictionary = false;
+            storage_->targets_[target_idx].is_stored_notnull_dictionary = false;
+          }
           for (auto& appended_storage : appended_storage_) {
             CHECK(appended_storage);
             CHECK_EQ(targets.size(), appended_storage->targets_.size());
@@ -2602,6 +2619,9 @@ void ResultSet::translateDictEncodedColumns(std::vector<TargetInfo> const& targe
             appended_type_rhs.set_comp_param(type_lhs.get_comp_param());
             appended_type_rhs.setStringDictKey(type_lhs.getStringDictKey());
             appended_type_rhs.set_notnull(type_lhs.get_notnull());
+            if (union_all && to_logical_empty) {
+              appended_storage->targets_[target_idx].is_stored_notnull_dictionary = false;
+            }
           }
           translated_dict_encoded_target = true;
           if (target_idx < lazy_fetch_info_.size() &&
@@ -5940,6 +5960,23 @@ bool ResultSet::hasDeviceBufferOwnership() const {
   return std::any_of(device_columnar_fragments_.begin(),
                      device_columnar_fragments_.end(),
                      [](const auto& fragments) { return !fragments.empty(); });
+}
+
+bool ResultSet::mayHaveQueryLocalDictionaryIds() const {
+  for (const auto& target : targets_) {
+    if (target.sql_type.is_dict_encoded_string()) {
+      const auto key = target.sql_type.getStringDictKey();
+      const auto has_local_ids = [&](const auto& owner) {
+        return !owner || owner->hasQueryLocalDictionaryIds(key);
+      };
+      if (has_local_ids(row_set_mem_owner_) || std::any_of(appended_host_owners_.begin(),
+                                                           appended_host_owners_.end(),
+                                                           has_local_ids)) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 bool ResultSet::mayHaveDevicePayload() const {

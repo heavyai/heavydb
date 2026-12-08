@@ -9,11 +9,13 @@
 #include "../ExpressionRewrite.h"
 #include "../GroupByAndAggregate.h"
 #include "../ResultSetDictionaryKey.h"
+#include "../StoredDictionaryColumn.h"
 #include "../StreamingTopN.h"
 #include "../UsedColumnsVisitor.h"
 #include "ColSlotContext.h"
 
 #include "../ThriftSerializers.h"
+#include "Catalog/ForeignTable.h"
 
 #include <boost/algorithm/cxx11/any_of.hpp>
 
@@ -1618,7 +1620,35 @@ std::string QueryMemoryDescriptor::reductionKey() const {
   return str;
 }
 
-bool is_native_notnull_dictionary_column(const Analyzer::Expr* target) {
+bool column_stores_dictionary_empty_marker(const TableDescriptor& table,
+                                           const ColumnDescriptor& column) {
+  if (table.isView || table.is_system_table || column.isVirtualCol ||
+      !column.columnType.is_dict_encoded_string() || !column.columnType.get_notnull()) {
+    return false;
+  }
+  if (table.storageType.empty()) {
+    return true;
+  }
+  // These wrappers encode scalar text with StringDictionary::getOrAddBulk,
+  // directly or via TypedImportBuffer. Their statistics are not native bounds.
+  const auto* foreign = dynamic_cast<const foreign_storage::ForeignTable*>(&table);
+  if (!foreign || !foreign->foreign_server) {
+    return false;
+  }
+  using Wrapper = foreign_storage::DataWrapperType;
+  const auto& type = foreign->foreign_server->data_wrapper_type;
+#ifdef EE_FSI_ODBC
+  if (type == Wrapper::ODBC) {
+    return true;
+  }
+#endif
+  return type == Wrapper::PARQUET || type == Wrapper::CSV ||
+         type == Wrapper::REGEX_PARSER;
+}
+
+namespace {
+bool is_physical_notnull_dictionary_column(const Analyzer::Expr* target,
+                                           const bool native_only) {
   const auto& type = target->get_type_info();
   if (!type.is_dict_encoded_string() || !type.get_notnull()) {
     return false;
@@ -1634,13 +1664,18 @@ bool is_native_notnull_dictionary_column(const Analyzer::Expr* target) {
   const auto catalog = Catalog_Namespace::SysCatalog::instance().getCatalog(key.db_id);
   const auto* td = catalog ? catalog->getMetadataForTable(key.table_id, false) : nullptr;
   // Foreign scans can use placeholder statistics rather than native chunk bounds.
-  if (!td || !td->storageType.empty() || td->isView || td->is_system_table) {
+  if (!td || (native_only && !td->storageType.empty())) {
     return false;
   }
   const auto* cd = catalog->getMetadataForColumn(key.table_id, key.column_id);
-  return cd && !cd->isVirtualCol && cd->columnType.is_dict_encoded_string() &&
-         cd->columnType.get_notnull() && cd->columnType.get_size() == type.get_size() &&
+  return cd && column_stores_dictionary_empty_marker(*td, *cd) &&
+         cd->columnType.get_size() == type.get_size() &&
          cd->columnType.getStringDictKey() == type.getStringDictKey();
+}
+}  // namespace
+
+bool is_native_notnull_dictionary_column(const Analyzer::Expr* target) {
+  return is_physical_notnull_dictionary_column(target, true);
 }
 
 std::optional<int32_t> stored_empty_id_for_logical_cast(const Analyzer::UOper* cast,
@@ -1658,8 +1693,10 @@ std::optional<int32_t> stored_empty_id_for_logical_cast(const Analyzer::UOper* c
       ->getOrAddTransientEmpty();
 }
 
-bool is_stored_notnull_dictionary_target(const Analyzer::Expr* target,
-                                         const Executor* executor) {
+namespace {
+bool is_stored_dictionary_target(const Analyzer::Expr* target,
+                                 const Executor* executor,
+                                 const bool native_only) {
   const auto& type = target->get_type_info();
   if (!type.is_dict_encoded_string() || !type.get_notnull()) {
     return false;
@@ -1670,7 +1707,7 @@ bool is_stored_notnull_dictionary_target(const Analyzer::Expr* target,
   }
   const auto& key = col->getColumnKey();
   if (key.table_id >= 0) {
-    return executor && is_native_notnull_dictionary_column(target);
+    return executor && is_physical_notnull_dictionary_column(target, native_only);
   }
   const auto* temporaries = executor ? executor->getTemporaryTables() : nullptr;
   if (!temporaries || key.column_id < 0) {
@@ -1684,6 +1721,12 @@ bool is_stored_notnull_dictionary_target(const Analyzer::Expr* target,
   const auto index = static_cast<size_t>(key.column_id);
   return index < targets.size() && targets[index].is_stored_notnull_dictionary;
 }
+}  // namespace
+
+bool is_stored_notnull_dictionary_target(const Analyzer::Expr* target,
+                                         const Executor* executor) {
+  return is_stored_dictionary_target(target, executor, false);
+}
 
 std::vector<TargetInfo> target_exprs_to_infos(
     const std::vector<Analyzer::Expr*>& targets,
@@ -1693,8 +1736,14 @@ std::vector<TargetInfo> target_exprs_to_infos(
   for (const auto target_expr : targets) {
     auto target = get_target_info(target_expr, g_bigint_count);
     if (!target.is_agg) {
-      target.is_stored_notnull_dictionary =
-          is_stored_notnull_dictionary_target(target_expr, query_mem_desc.getExecutor());
+      // Narrow foreign scan projections expand the physical marker to NULL_INT;
+      // do not promise this for a group key backed by foreign range metadata.
+      const auto& type = target_expr->get_type_info();
+      const bool native_only =
+          query_mem_desc.getQueryDescriptionType() != QueryDescriptionType::Projection &&
+          type.is_dict_encoded_string() && type.get_size() < type.get_logical_size();
+      target.is_stored_notnull_dictionary = is_stored_dictionary_target(
+          target_expr, query_mem_desc.getExecutor(), native_only);
     }
     if (query_mem_desc.getQueryDescriptionType() ==
         QueryDescriptionType::NonGroupedAggregate) {

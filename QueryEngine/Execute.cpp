@@ -59,6 +59,7 @@
 #include "QueryEngine/QueryTemplateGenerator.h"
 #include "QueryEngine/RelAlgDag.h"
 #include "QueryEngine/ResultSetBufferAccessors.h"
+#include "QueryEngine/ResultSetDictionaryKey.h"
 #include "QueryEngine/ResultSetReductionHelpers.h"
 #include "QueryEngine/ResultSetReductionJIT.h"
 #include "QueryEngine/RuntimeFunctions.h"
@@ -1812,18 +1813,19 @@ namespace {
 
 ResultSetPtr get_merged_result(
     std::vector<std::pair<ResultSetPtr, std::vector<size_t>>>& results_per_device,
-    std::vector<TargetInfo> const& targets) {
+    std::vector<TargetInfo> const& targets,
+    const bool union_all) {
   auto& first = results_per_device.front().first;
   CHECK(first);
   auto const first_target_idx = result_set::first_dict_encoded_idx(targets);
   if (first_target_idx) {
-    first->translateDictEncodedColumns(targets, *first_target_idx);
+    first->translateDictEncodedColumns(targets, *first_target_idx, union_all);
   }
   for (size_t dev_idx = 1; dev_idx < results_per_device.size(); ++dev_idx) {
     const auto& next = results_per_device[dev_idx].first;
     CHECK(next);
     if (first_target_idx) {
-      next->translateDictEncodedColumns(targets, *first_target_idx);
+      next->translateDictEncodedColumns(targets, *first_target_idx, union_all);
     }
     first->append(*next);
   }
@@ -1848,8 +1850,15 @@ ResultSetPtr Executor::resultsUnion(SharedKernelContext& shared_context,
     CHECK_EQ(targets.size(), ra_exe_unit.target_exprs_union.size());
     for (size_t i = 0; i < targets.size(); ++i) {
       auto& type = targets[i].sql_type;
-      if (type.is_dict_encoded_string() &&
-          !ra_exe_unit.target_exprs_union[i]->get_type_info().get_notnull()) {
+      if (!type.is_dict_encoded_string()) {
+        continue;
+      }
+      // Determine the output contract even if one arm contributes no fragments.
+      const auto* rhs = ra_exe_unit.target_exprs_union[i];
+      targets[i].is_stored_notnull_dictionary =
+          is_stored_notnull_dictionary_target(ra_exe_unit.target_exprs[i], this) &&
+          is_stored_notnull_dictionary_target(rhs, this);
+      if (!rhs->get_type_info().get_notnull()) {
         type.set_notnull(false);
       }
     }
@@ -1871,7 +1880,8 @@ ResultSetPtr Executor::resultsUnion(SharedKernelContext& shared_context,
               return lhs.second.front() < rhs.second.front();
             });
 
-  return get_merged_result(results_per_device, targets);
+  return get_merged_result(
+      results_per_device, targets, ra_exe_unit.union_all.value_or(false));
 }
 
 ResultSetPtr Executor::reduceMultiDeviceResults(

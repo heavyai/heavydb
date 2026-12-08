@@ -1758,6 +1758,52 @@ TEST_P(StringFunctionTest, CaseStatement) {
           "else name end) from string_function_test_countries order by id asc;"));
 }
 
+TEST_P(StringFunctionTest, CaseDictionaryEmptyAndNull) {
+  for (const int width : {8, 32}) {
+    SCOPED_TRACE(width);
+    const auto table = "case_dict_null_" + std::to_string(width);
+    const auto drop = "DROP TABLE IF EXISTS " + table + ";";
+    sql(drop);
+    ScopeGuard cleanup = [&] { sql(drop); };
+    const auto encoding = " ENCODING DICT(" + std::to_string(width) + ")";
+    sql("CREATE TABLE " + table + " (id INT NOT NULL, s TEXT NOT NULL" + encoding +
+        ", n TEXT" + encoding + ");");
+    sql("INSERT INTO " + table +
+        " VALUES (1,'',NULL),(2,'','ok'),(3,'kept','ok'),(4,'ignored',NULL);");
+
+    const auto source =
+        " FROM (SELECT id, s, CASE WHEN id < 4 THEN s ELSE NULL END AS x, "
+        "CASE WHEN id = 4 THEN NULL ELSE s END AS y, "
+        "CASE WHEN id < 4 THEN n ELSE NULL END AS z FROM " +
+        table + ") q";
+    sqlAndCompareResult("SELECT x, x IS NULL, y, y IS NULL, z IS NULL, s, s IS NULL" +
+                            source + " ORDER BY id;",
+                        {{"", False, "", False, True, "", False},
+                         {"", False, "", False, False, "", False},
+                         {"kept", False, "kept", False, False, "kept", False},
+                         {Null, True, Null, True, True, "ignored", False}});
+    sqlAndCompareResult("SELECT x = s, s <> y" + source + " ORDER BY id;",
+                        {{True, False}, {True, False}, {True, False}, {Null, Null}});
+    sqlAndCompareResult(
+        "SELECT id, v = s, s <> v, v IS NULL FROM "
+        "(SELECT id, s, CASE WHEN id = 4 THEN CAST(NULL AS TEXT) ELSE s END AS v FROM " +
+            table + " ORDER BY id DESC LIMIT 3) q ORDER BY id;",
+        {{i(2), True, False, False},
+         {i(3), True, False, False},
+         {i(4), Null, Null, True}});
+    sqlAndCompareResult(
+        "SELECT x, COUNT(*), COUNT(x)" + source + " GROUP BY x ORDER BY MIN(id);",
+        {{"", i(2), i(2)}, {"kept", i(1), i(1)}, {Null, i(1), i(0)}});
+
+    // Consume a stored group key across a LIMIT, not just a base column.
+    sqlAndCompareResult(
+        "SELECT COUNT(CASE WHEN first_id = 1 THEN s ELSE NULL END) FROM "
+        "(SELECT s, MIN(id) AS first_id FROM " +
+            table + " GROUP BY s ORDER BY first_id LIMIT 2) g;",
+        {{i(1)}});
+  }
+}
+
 TEST_P(StringFunctionTest, GroupBy) {
   sqlAndCompareResult(
       "select lower(first_name), count(*) from string_function_test_people "

@@ -125,6 +125,11 @@ void ResultSetRecycler::putItemToCache(QueryPlanHash key,
     VLOG(1) << "Not caching a result with a device-dependent payload";
     return;
   }
+  // A later query can use the same integer for unrelated text in its own proxy.
+  if (item_ptr->mayHaveQueryLocalDictionaryIds()) {
+    VLOG(1) << "Not caching a result with query-local dictionary IDs";
+    return;
+  }
   CHECK(meta_info.has_value());
   std::lock_guard<std::mutex> lock(getCacheLock());
   auto resultset_cache = getCachedItemContainer(item_type, device_identifier);

@@ -815,7 +815,8 @@ class ResultSet {
   static double calculateQuantile(quantile::TDigest* const t_digest);
 
   void translateDictEncodedColumns(std::vector<TargetInfo> const&,
-                                   size_t const start_idx);
+                                   size_t const start_idx,
+                                   bool union_all = false);
 
   struct RowIterationState {
     size_t prev_target_idx_{0};
@@ -841,6 +842,7 @@ class ResultSet {
 
   bool hasDeviceBufferOwnership() const;
   bool mayHaveDevicePayload() const;
+  bool mayHaveQueryLocalDictionaryIds() const;
 
   void setCudaStream(const Executor* executor, int device_id);
 

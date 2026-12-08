@@ -38,6 +38,7 @@
 #include "../Shared/StringTransform.h"
 #include "../Shared/scope.h"
 #include "../SqliteConnector/SqliteConnector.h"
+#include "../StringDictionary/StringDictionary.h"
 
 #include <gtest/gtest.h>
 #include <rapidjson/document.h>
@@ -30512,6 +30513,257 @@ TEST_F(Select, DISABLED_Interop) {
       dt);
   }
   g_enable_interop = false;
+}
+
+TEST_F(Select, MaterializedDictionaryJoinKeysPreserveEmptyAndNull) {
+  ScopeGuard restore = [reorder = g_from_table_reordering,
+                        cache = g_use_query_resultset_cache,
+                        limit = g_trivial_loop_join_threshold,
+                        retry = g_allow_cpu_retry,
+                        step_retry = g_allow_query_step_cpu_retry] {
+    g_from_table_reordering = reorder;
+    g_use_query_resultset_cache = cache;
+    g_trivial_loop_join_threshold = limit;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step_retry;
+  };
+  g_from_table_reordering = g_use_query_resultset_cache = false;
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = false;
+  g_trivial_loop_join_threshold = 0;
+
+  const std::string a{"dict_join_keys_a"}, b{"dict_join_keys_b"},
+      gate{"dict_join_gate_ids"}, nullable_keys{"dict_join_shared_nullable"};
+  for (const auto& table : {nullable_keys, a, b, gate}) {
+    run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
+  }
+  ScopeGuard cleanup = [&] {
+    for (const auto& table : {nullable_keys, a, b, gate}) {
+      run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
+    }
+  };
+  for (const auto& table : {a, b}) {
+    run_ddl_statement("CREATE TABLE " + table +
+                      " (id INT NOT NULL, s TEXT NOT NULL ENCODING DICT(32), "
+                      "g INT NOT NULL);");
+  }
+  run_multiple_agg(
+      "INSERT INTO " + a + " VALUES (0,'skip',0),(1,'',0),(2,'x',0),(3,'y',1),(4,'z',0);",
+      ExecutorDeviceType::CPU);
+  run_multiple_agg("INSERT INTO " + b +
+                       " VALUES (0,'y',1),(1,'',0),(2,'y',0),(3,'x',1),(4,'b-only',1);",
+                   ExecutorDeviceType::CPU);
+  run_ddl_statement("CREATE TABLE " + gate +
+                    " (id INT NOT NULL, s TEXT ENCODING DICT(32), "
+                    "nonempty TEXT NOT NULL ENCODING DICT(32));");
+  run_multiple_agg("INSERT INTO " + gate +
+                       " VALUES (1,NULL,'X'),(2,NULL,'Y'),(3,'y','X'),(4,NULL,'Y');",
+                   ExecutorDeviceType::CPU);
+  run_ddl_statement("CREATE TABLE " + nullable_keys +
+                    " (id INT NOT NULL,s TEXT,SHARED DICTIONARY (s) REFERENCES " + a +
+                    "(s));");
+  run_multiple_agg("INSERT INTO " + nullable_keys + " VALUES (8,NULL),(9,'x');",
+                   ExecutorDeviceType::CPU);
+  const auto logical = [](int null_id) {
+    return "CASE WHEN id=" + std::to_string(null_id) +
+           " THEN CAST(NULL AS TEXT) ELSE s END";
+  };
+  const auto left = [&](const std::string& key) {
+    return "(SELECT id,g," + key + " AS k FROM " + a + " ORDER BY id DESC LIMIT 4) p";
+  };
+  const auto right = [](const std::string& table, const std::string& key) {
+    return "(SELECT id,g," + key + " AS k FROM " + table + " ORDER BY id LIMIT 4) q";
+  };
+  const auto p = left(logical(0));
+  const auto p_null = left(logical(4));
+  const auto arm = "SELECT id," + logical(4) + " AS k FROM " + a;
+  const auto through_join = "(SELECT x.id,x.k FROM (" + arm +
+                            " ORDER BY id DESC LIMIT 4) x JOIN " + gate +
+                            " g ON x.id=g.id ORDER BY x.id LIMIT 4) p";
+  const auto union_keys =
+      [](const std::string& first, const std::string& second, const std::string& alias) {
+        return "(SELECT u.id,u.k FROM (" + first + " UNION ALL " + second +
+               ") u ORDER BY u.id LIMIT 4) " + alias;
+      };
+  const auto first = arm + " WHERE id BETWEEN 1 AND 2";
+  const auto through_union = union_keys(first, arm + " WHERE id BETWEEN 3 AND 4", "p");
+  const auto nullable_union =
+      union_keys(first, "SELECT id,s AS k FROM " + gate + " WHERE id IN (3,4)", "p");
+  const auto raw_arm = "SELECT id,s AS k FROM " + b;
+  const auto raw_union =
+      union_keys(raw_arm + " WHERE id<2", raw_arm + " WHERE id>=2", "q");
+  const auto raw_empty_and_x = raw_arm + " WHERE id IN (1,3)";
+  const auto lower_y =
+      "SELECT id,LOWER(nonempty) AS k FROM " + gate + " WHERE id IN (2,4)";
+  const auto mixed = union_keys(raw_empty_and_x, lower_y, "q");
+  const auto case_over_mixed =
+      "(SELECT q.id,CASE WHEN q.id=4 THEN CAST(NULL AS TEXT) ELSE q.k END AS k FROM " +
+      mixed + " ORDER BY q.id LIMIT 4) q";
+  const auto key_rows = run_multiple_agg_no_loop_join(
+      "SELECT KEY_FOR_STRING(q.k) FROM " + mixed + " WHERE q.id=1;",
+      ExecutorDeviceType::CPU);
+  ASSERT_EQ(1u, key_rows->rowCount());
+  const auto key_row = key_rows->getNextRow(false, false);
+  ASSERT_EQ(1u, key_row.size());
+  const auto empty_key = v<int64_t>(key_row.front());
+  EXPECT_NE(empty_key, StringDictionary::INVALID_STR_ID);
+  EXPECT_NE(empty_key, inline_int_null_value<int32_t>());
+  for (const auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    SCOPED_TRACE(::testing::Message() << dt);
+    const auto shared_where = "SELECT n.id,t.id FROM " + nullable_keys + " n," + a +
+                              " t WHERE n.s IS NOT DISTINCT FROM t.s;";
+    assertInt64RowSetEqual(run_multiple_agg_no_loop_join(shared_where, dt), {{9, 2}});
+    const auto raw = right(b, "s");
+    // Only the join key is normalized. The INNER join still exposes the stored key.
+    const auto key_sql = "SELECT q.id,KEY_FOR_STRING(q.k) FROM " + p + " JOIN " + raw +
+                         " ON p.k=q.k WHERE q.id=1;";
+    assertInt64RowsEqual(run_multiple_agg_no_loop_join(key_sql, dt),
+                         {{1, inline_int_null_value<int32_t>()}});
+    // Same dictionary, different inputs: an empty key differs from a nonempty
+    // key in either direction, but not from itself. The selected NULL never matches.
+    const auto unequal = "SELECT p.id,q.id FROM " + p_null + " JOIN " + a +
+                         " q ON p.g=q.g WHERE p.k<>q.s;";
+    assertInt64RowSetEqual(run_multiple_agg_no_loop_join(unequal, dt),
+                           {{1, 0}, {1, 2}, {1, 4}, {2, 0}, {2, 1}, {2, 4}});
+    for (const bool null_safe : {false, true}) {
+      const std::string eq = null_safe ? " IS NOT DISTINCT FROM " : " = ";
+      using Pairs = std::vector<std::vector<int64_t>>;
+      const auto pairs = [&](const std::string& sql, const Pairs& expected) {
+        SCOPED_TRACE(sql);
+        assertInt64RowSetEqual(run_multiple_agg_no_loop_join(sql, dt), expected);
+      };
+      const auto check = [&](const std::string& from,
+                             const Pairs& expected,
+                             const std::string& hint = "",
+                             const std::string& extra = "") {
+        const auto sql = "SELECT " + hint + " p.id,q.id FROM " + from + " ON p.k" + eq +
+                         "q.k" + extra + ";";
+        pairs(sql, expected);
+      };
+      const Pairs cross_pairs{{1, 1}, {2, 3}, {3, 0}, {3, 2}};
+      check(p + " JOIN " + raw, cross_pairs);
+      const auto nested = left(
+          "CASE WHEN id=0 THEN CAST(NULL AS TEXT) ELSE "
+          "CASE WHEN id=3 THEN 'y' ELSE s END END");
+      check(nested + " JOIN " + raw, cross_pairs);
+      const auto with_upper = left(
+          "CASE WHEN id=4 THEN CAST(NULL AS TEXT) "
+          "WHEN id=3 THEN UPPER(s) ELSE s END");
+      check(with_upper + " JOIN " + raw, {{1, 1}, {2, 3}});
+      check("(SELECT id,k,g FROM " + p + " GROUP BY id,k,g) p JOIN " + raw, cross_pairs);
+      check(p + " JOIN (SELECT id,k,g FROM " + raw + " GROUP BY id,k,g) q", cross_pairs);
+      const auto comma =
+          "SELECT p.id,q.id FROM " + p + ", " + raw + " WHERE p.k" + eq + "q.k";
+      pairs(comma + ";", cross_pairs);
+      pairs(comma + " AND p.id+q.id <> 3;", {{1, 1}, {2, 3}, {3, 2}});
+      const auto by_g = "SELECT p.id,q.id FROM " + p + " JOIN " + raw + " ON p.g=q.g";
+      pairs(by_g + " WHERE p.k" + eq + "q.k;", {{1, 1}, {3, 0}});
+      // Different dictionaries require CPU string decoding in this OR residual.
+      const auto residual = " AND (p.k" + eq + "q.k OR (p.id=4 AND q.id=2));";
+      if (dt == ExecutorDeviceType::CPU) {
+        pairs(by_g + residual, {{1, 1}, {3, 0}, {4, 2}});
+      } else {
+        pairs("SELECT p.id,q.id FROM " + p + " JOIN " + right(a, "s") + " ON p.g=q.g" +
+                  residual,
+              {{1, 1}, {2, 2}, {3, 3}, {4, 2}});
+      }
+      check(p_null + " LEFT JOIN " + raw,
+            {{1, 1}, {2, 3}, {3, 0}, {3, 2}, {4, inline_int_null_value<int32_t>()}});
+      Pairs both_nullable{{1, 1}, {2, 3}, {3, 2}};
+      if (null_safe) {
+        both_nullable.push_back({4, 0});
+      }
+      check(p_null + " JOIN " + right(b, logical(0)), both_nullable);
+      // Each producer carries both a stored empty (id 1) and a selected NULL (id 4).
+      for (const auto& source : {through_join, through_union}) {
+        check(source + " JOIN " + raw, cross_pairs);
+        check(raw + " JOIN " + source, cross_pairs, "/*+ force_baseline_hash_join */");
+        check(source + " JOIN " + right(b, logical(0)), both_nullable);
+      }
+      check(p_null + " JOIN " + raw_union, cross_pairs);
+      check(nullable_union + " JOIN " + raw, cross_pairs);
+      const Pairs mixed_pairs{{1, 1}, {2, 3}, {3, 2}, {3, 4}};
+      check(p_null + " JOIN " + mixed, mixed_pairs);
+      pairs("SELECT p.id,q.id FROM " + a + " p JOIN " + mixed + " ON p.s" + eq + "q.k;",
+            mixed_pairs);
+      pairs("SELECT p.id,q.id FROM " + a + " p JOIN " + case_over_mixed + " ON p.s" + eq +
+                "q.k;",
+            {{1, 1}, {2, 3}, {3, 2}});
+
+      const auto same = right(a, "s");
+      const Pairs same_pairs{{1, 1}, {2, 2}, {3, 3}};
+      check(p_null + " JOIN " + same, same_pairs, "/*+ force_baseline_hash_join */");
+      check(same + " JOIN " + p_null, same_pairs, "/*+ force_baseline_hash_join */");
+      // The integer predicate admits (4,1); a real NULL must not join a stored empty.
+      check(p_null + " JOIN " + same, same_pairs, "", " AND p.g=q.g");
+    }
+  }
+}
+
+TEST_F(Select, KeepResultDictionaryJoinKeysRespectQueryOwners) {
+  SKIP_WITH_TEMP_TABLES();
+  ScopeGuard restore = [recycle = g_enable_data_recycler,
+                        reuse = g_use_query_resultset_cache,
+                        automatic = g_allow_auto_resultset_caching,
+                        skip = g_allow_query_step_skipping,
+                        limit = g_trivial_loop_join_threshold] {
+    g_enable_data_recycler = recycle;
+    g_use_query_resultset_cache = reuse;
+    g_allow_auto_resultset_caching = automatic;
+    g_allow_query_step_skipping = skip;
+    g_trivial_loop_join_threshold = limit;
+  };
+  g_enable_data_recycler = g_use_query_resultset_cache = g_allow_query_step_skipping =
+      true;
+  g_allow_auto_resultset_caching = false;
+  g_trivial_loop_join_threshold = 0;
+  const auto cpu = ExecutorDeviceType::CPU;
+  const std::string table{"dict_join_cache_domains"};
+  const auto drop = "DROP TABLE IF EXISTS " + table + ";";
+  run_ddl_statement(drop);
+  ScopeGuard cleanup = [&] { run_ddl_statement(drop); };
+  run_ddl_statement(
+      "CREATE TABLE " + table +
+      " (id INT NOT NULL, s TEXT NOT NULL ENCODING DICT(32), g INT NOT NULL);");
+  run_multiple_agg("INSERT INTO " + table +
+                       " VALUES (0,'skip',0),(1,'',0),(2,'x',0),(3,'y',1),(4,'z',1);",
+                   cpu);
+
+  const auto producer = [&](const std::string& literal, const std::string& alias) {
+    return "(SELECT /*+ keep_result */ id,g,CASE WHEN id=0 THEN CAST(NULL AS TEXT) "
+           "WHEN id=4 THEN '" +
+           literal + "' ELSE s END AS k FROM " + table + " ORDER BY id LIMIT 5) " + alias;
+  };
+  const auto p = producer("left-only", "p");
+  const auto q = producer("right-only", "q");
+  // Each warmup has its own proxy. The numeric ID of a literal isn't its identity.
+  for (const auto& input : {p, q}) {
+    const auto warm = run_multiple_agg(
+        "SELECT id,KEY_FOR_STRING(k) FROM " + input + " ORDER BY id;", cpu);
+    ASSERT_EQ(5u, warm->rowCount());
+  }
+  const auto join = "SELECT p.id,q.id FROM " + p + " JOIN " + q + " ON p.k ";
+  assertInt64RowSetEqual(run_multiple_agg_no_loop_join(join + "= q.k;", cpu),
+                         {{1, 1}, {2, 2}, {3, 3}});
+  assertInt64RowSetEqual(
+      run_multiple_agg_no_loop_join(join + "IS NOT DISTINCT FROM q.k;", cpu),
+      {{0, 0}, {1, 1}, {2, 2}, {3, 3}});
+
+  // An all-integer result is still reusable. Measure an actual hit for this key.
+  const auto control = "SELECT /*+ keep_result */ SUM(id) FROM " + table + ";";
+  const auto first = run_multiple_agg(control, cpu);
+  assertInt64RowsEqual(first, {{10}});
+  auto recycler = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID)
+                      ->getResultSetRecyclerHolder()
+                      .getResultSetRecycler();
+  const auto metric =
+      recycler->getCachedItemMetric(CacheItemType::QUERY_RESULTSET,
+                                    DataRecyclerUtil::CPU_DEVICE_IDENTIFIER,
+                                    first->getQueryPlanHash());
+  ASSERT_TRUE(metric);
+  const auto refs = metric->getRefCount();
+  assertInt64RowsEqual(run_multiple_agg(control, cpu), {{10}});
+  EXPECT_GT(metric->getRefCount(), refs);
 }
 
 // Test https://github.com/omnisci/omniscidb/issues/463

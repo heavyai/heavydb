@@ -17,6 +17,7 @@
 #include "GroupByAndAggregate.h"
 #include "Logger/Logger.h"
 #include "OutputBufferInitialization.h"
+#include "ResultSetDictionaryKey.h"
 #include "Shared/scope.h"
 
 #include <optional>
@@ -204,6 +205,19 @@ void TargetExprCodegen::codegen(
           ? std::vector<llvm::Value*>{executor->codegenWindowFunction(target_idx, co)}
           : group_by_and_agg->codegenAggArg(
                 target_expr, co, materialized_projection_target);
+  if (column_projection_target && target_expr_ti.is_dict_encoded_string() &&
+      target_expr_ti.get_size() < target_expr_ti.get_logical_size() &&
+      query_mem_desc.getQueryDescriptionType() == QueryDescriptionType::Projection &&
+      !executor->plan_state_->isLazyFetchColumn(target_expr) &&
+      column_projection_target->getColumnKey().table_id > 0 &&
+      is_stored_notnull_dictionary_target(target_expr, executor)) {
+    // Eager projections must use the same logical marker as lazy-decoded slots.
+    const auto marker =
+        static_cast<int32_t>(inline_fixed_encoding_null_val(target_expr_ti));
+    auto& value = target_lvs.front();
+    value = LL_BUILDER.CreateSelect(
+        LL_BUILDER.CreateICmpEQ(value, LL_INT(marker)), LL_INT(int32_t(NULL_INT)), value);
+  }
   const auto window_func_context =
       window_func ? WindowProjectNodeContext::getActiveWindowFunctionContext(executor)
                   : nullptr;

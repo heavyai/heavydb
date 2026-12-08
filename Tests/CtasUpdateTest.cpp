@@ -2573,6 +2573,26 @@ TEST_F(WideDecimalItas, PersistsFittingProductsAndSumsAtDestinationScale) {
   sqlAndCompareResult("SELECT COUNT(*) FROM wide_decimal_itas_dst;", {{i(3)}});
 }
 
+TEST_F(Select, CtasCaseStoresEmptyTextAtDestinationWidth) {
+  for (const int bits : {8, 16}) {
+    SCOPED_TRACE(bits);
+    sql("DROP TABLE IF EXISTS case_width_dst;");
+    sql("DROP TABLE IF EXISTS case_width_src;");
+    sql("CREATE TABLE case_width_src(id INT, s TEXT NOT NULL ENCODING DICT(" +
+        std::to_string(bits) + "));");
+    sql("INSERT INTO case_width_src VALUES(1,'anchor'),(2,''),(3,'unused');");
+    sql("CREATE TABLE case_width_dst AS SELECT id, "
+        "CASE WHEN id=3 THEN CAST(NULL AS TEXT) ELSE s END AS v FROM case_width_src "
+        "WITH (use_shared_dictionaries='true');");
+    // Nullable dictionary storage encodes both empty text and SQL NULL with its
+    // physical sentinel. Neither may narrow to ID zero ('anchor').
+    sqlAndCompareResult("SELECT id,v FROM case_width_dst ORDER BY id;",
+                        {{i(1), std::string("anchor")}, {i(2), Null}, {i(3), Null}});
+    sql("DROP TABLE case_width_dst;");
+    sql("DROP TABLE case_width_src;");
+  }
+}
+
 TEST_F(Select, CtasDistinctPreservesSharedDictionaryEmptyText) {
   auto drop_tables = [] {
     sql("DROP TABLE IF EXISTS ctas_distinct_dst;");
