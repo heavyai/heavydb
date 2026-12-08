@@ -65,6 +65,7 @@ class StringDictionaryProxy {
   std::vector<int32_t> getTransientBulk(const std::vector<std::string>& strings) const;
   int32_t getOrAddTransient(const std::string&);
   int32_t getOrAddTransient(const std::string_view);
+  int32_t getOrAddTransientEmpty();
   // Not currently used
   std::vector<int32_t> getOrAddTransientBulk(const std::vector<std::string>& strings);
   int32_t getIdOfString(const std::string& str) const;
@@ -278,10 +279,6 @@ class StringDictionaryProxy {
   size_t getTransientBulkImpl(const std::vector<std::string>& strings,
                               int32_t* string_ids,
                               const bool take_read_lock) const;
-  template <typename String>
-  size_t transientLookupBulk(const std::vector<String>& lookup_strings,
-                             int32_t* string_ids,
-                             const bool take_read_lock) const;
   template <typename String>
   size_t transientLookupBulkUnlocked(const std::vector<String>& lookup_strings,
                                      int32_t* string_ids) const;

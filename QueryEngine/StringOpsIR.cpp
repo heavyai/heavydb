@@ -52,15 +52,18 @@ apply_string_ops_and_encode(const char* str_ptr,
                             const int32_t str_len,
                             const int64_t string_ops_handle,
                             const int64_t string_dict_handle) {
+  if (!str_ptr) {
+    return inline_int_null_value<int32_t>();
+  }
   std::string raw_str(str_ptr, str_len);
   auto string_ops =
       reinterpret_cast<const StringOps_Namespace::StringOps*>(string_ops_handle);
   auto string_dict_proxy = reinterpret_cast<StringDictionaryProxy*>(string_dict_handle);
-  const auto result_str = string_ops->operator()(raw_str);
-  if (result_str.empty()) {
+  const auto result = string_ops->evalNullable(raw_str);
+  if (result.is_null) {
     return inline_int_null_value<int32_t>();
   }
-  return string_dict_proxy->getOrAddTransient(result_str);
+  return string_dict_proxy->getOrAddTransient(result.str);
 }
 
 extern "C" RUNTIME_EXPORT int32_t
@@ -549,7 +552,7 @@ llvm::Value* CodeGenerator::codegen(const Analyzer::StringOper* expr,
 
   return cgen_state_
       ->moveStringDictionaryTranslationMgr(std::move(string_dictionary_translation_mgr))
-      ->codegen(str_id_lv[0], expr_ti, true /* add_nullcheck */, co);
+      ->codegen(str_id_lv[0], expr_ti, true /* add_nullcheck */, co, expr->getArg(0));
 }
 
 // Method below is for join probes, as we cast the StringOper nodes to ColumnVars early to
@@ -583,7 +586,7 @@ llvm::Value* CodeGenerator::codegenPseudoStringOper(
 
   return cgen_state_
       ->moveStringDictionaryTranslationMgr(std::move(string_dictionary_translation_mgr))
-      ->codegen(str_id_lv[0], expr_ti, true /* add_nullcheck */, co);
+      ->codegen(str_id_lv[0], expr_ti, true /* add_nullcheck */, co, expr);
 }
 
 llvm::Value* CodeGenerator::codegen(const Analyzer::LikeExpr* expr,

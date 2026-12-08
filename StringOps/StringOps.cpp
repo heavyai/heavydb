@@ -859,7 +859,8 @@ NullableStrType JsonValue::operator()(const std::string& str) const {
   }
   // Now get value as string
   if (json_val.IsString()) {
-    return NullableStrType(std::string(json_val.GetString()));
+    return NullableStrType::present(
+        std::string(json_val.GetString(), json_val.GetStringLength()));
   } else if (json_val.IsNumber()) {
     if (json_val.IsDouble()) {
       return NullableStrType(std::to_string(json_val.GetDouble()));
@@ -1119,17 +1120,33 @@ NullableStrType LLMTransform::operator()(const std::string& str_val) const {
 }
 
 std::string StringOps::operator()(const std::string& str) const {
+  return evalNullable(str).str;
+}
+
+bool StringOps::canReturnEmptyString() const {
+  return !string_ops_.empty() &&
+         string_ops_.back()->getOpInfo().getOpKind() == SqlStringOpKind::JSON_VALUE;
+}
+
+bool hasJsonValue(const std::vector<StringOpInfo>& infos) {
+  return std::any_of(infos.begin(), infos.end(), [](const auto& op) {
+    return op.getOpKind() == SqlStringOpKind::JSON_VALUE;
+  });
+}
+
+NullableStrType StringOps::evalNullable(std::string_view str) const {
   NullableStrType modified_str(str);
-  if (modified_str.is_null) {
-    return "";  // How we currently represent dictionary-encoded nulls
+  if (json_input_ && str.empty()) {
+    // An actual dictionary entry is a present input, even when its length is zero.
+    modified_str.is_null = false;
   }
   for (const auto& string_op : string_ops_) {
-    modified_str = string_op->operator()(modified_str.str);
     if (modified_str.is_null) {
-      return "";  // How we currently represent dictionary-encoded nulls
+      break;
     }
+    modified_str = string_op->operator()(modified_str.str);
   }
-  return modified_str.str;
+  return modified_str;
 }
 
 std::string StringOps::multi_input_eval(const std::string_view str1,
@@ -1148,28 +1165,24 @@ std::string StringOps::multi_input_eval(const std::string_view str1,
   return modified_str1.str;
 }
 
-std::string_view StringOps::operator()(const std::string_view sv,
-                                       std::string& sv_storage) const {
-  sv_storage = sv;
-  NullableStrType nullable_str(sv);
-  for (const auto& string_op : string_ops_) {
-    nullable_str = string_op->operator()(nullable_str.str);
-    if (nullable_str.is_null) {
-      return "";
-    }
-  }
-  sv_storage = nullable_str.str;
-  return sv_storage;
-}
-
-std::string_view StringOps::evalViewOrCopy(const std::string_view sv,
-                                           std::string& sv_storage) const {
+std::optional<std::string_view> StringOps::evalViewOrCopy(const std::string_view sv,
+                                                          std::string& sv_storage) const {
   if (string_ops_.size() == 1) {
     if (const auto view_result = string_ops_.front()->tryStringViewEval(sv)) {
-      return *view_result;
+      return view_result->empty() ? std::nullopt : view_result;
     }
   }
   return operator()(sv, sv_storage);
+}
+
+std::optional<std::string_view> StringOps::operator()(std::string_view sv,
+                                                      std::string& sv_storage) const {
+  auto result = evalNullable(sv);
+  if (result.is_null) {
+    return std::nullopt;
+  }
+  sv_storage = std::move(result.str);
+  return sv_storage;
 }
 
 Datum StringOps::numericEval(const std::string_view str) const {

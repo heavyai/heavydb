@@ -276,7 +276,7 @@ TEST_F(StringDictionaryTest, SubstringViewEvaluationMatchesOwnedEvaluation) {
 
     std::string view_storage;
     const auto view_result = substring_op.evalViewOrCopy(input, view_storage);
-    EXPECT_EQ(substring_op(input), std::string(view_result))
+    EXPECT_EQ(substring_op(input), std::string(view_result.value_or("")))
         << "start: " << start_value << ", length: " << length_value;
   }
 }
@@ -572,6 +572,75 @@ TEST_F(StringDictionaryProxyTest, LazySelfStringOpUnionPreservesCanonicalPersist
   EXPECT_EQ(2, id_map[literal_ids[1]]);
   EXPECT_EQ(size_t{1}, id_map.numUntranslatedStrings());
   EXPECT_LT(dictionary->computeCacheSize() - deferred_cache_size, size_t{16 * 1024});
+}
+
+TEST_F(StringDictionaryProxyTest, JsonValueKeepsEmptyAndNullIdsDistinct) {
+  ScopeGuard restore = [fast = g_enable_fast_string_op_translation,
+                        lazy = g_enable_lazy_string_dictionary_hash_recovery] {
+    g_enable_fast_string_op_translation = fast;
+    g_enable_lazy_string_dictionary_hash_recovery = lazy;
+  };
+  const DictRef key(-1, 112);
+  const auto path = std::string(BASE_PATH1) + "_json_value";
+  std::filesystem::create_directories(path);
+  ScopeGuard cleanup = [&] { std::filesystem::remove_all(path); };
+  {
+    StringDictionary writer(key, path, false, false, g_cache_string_hash);
+    ASSERT_EQ(0, writer.getOrAdd(R"({"k":""})"));
+    ASSERT_EQ(1, writer.getOrAdd("{}"));
+    ASSERT_TRUE(writer.checkpoint());
+  }
+  std::string json_path = "$.k";
+  Datum literal;
+  literal.stringval = &json_path;
+  const StringOps_Namespace::StringOps ops({StringOps_Namespace::StringOpInfo(
+      SqlStringOpKind::JSON_VALUE, SQLTypeInfo(kTEXT), {{1, {kTEXT, literal}}})});
+  std::string absent_path = "$.absent";
+  literal.stringval = &absent_path;
+  const StringOps_Namespace::StringOps absent({StringOps_Namespace::StringOpInfo(
+      SqlStringOpKind::JSON_VALUE, SQLTypeInfo(kTEXT), {{1, {kTEXT, literal}}})});
+  for (auto [fast, lazy] : {std::pair{false, false},
+                            std::pair{false, true},
+                            std::pair{true, false},
+                            std::pair{true, true}}) {
+    SCOPED_TRACE(::testing::Message() << "fast=" << fast << ", lazy=" << lazy);
+    g_enable_fast_string_op_translation = fast;
+    g_enable_lazy_string_dictionary_hash_recovery = lazy;
+    auto dictionary =
+        std::make_shared<StringDictionary>(key, path, false, true, g_cache_string_hash);
+    StringDictionaryProxy proxy(dictionary, key, 2);
+    const auto inputs = proxy.getOrAddTransientBulk({R"({"k": ""})", R"({"k":null})"});
+    const auto null_id = inline_int_null_value<int32_t>();
+    const auto missing = proxy.buildUnionTranslationMapToOtherProxy(&proxy, absent);
+    EXPECT_EQ(null_id, missing[0]);
+    EXPECT_EQ(null_id, missing[inputs[0]]);
+    EXPECT_EQ(2u, proxy.transientEntryCount());
+    const auto map = proxy.buildUnionTranslationMapToOtherProxy(&proxy, ops);
+    ASSERT_NE(null_id, map[0]);
+    ASSERT_NE(StringDictionary::INVALID_STR_ID, map[0]);
+    EXPECT_EQ("", proxy.getString(map[0]));
+    EXPECT_EQ(map[0], map[inputs[0]]);
+    EXPECT_EQ(null_id, map[1]);
+    EXPECT_EQ(null_id, map[inputs[1]]);
+    EXPECT_EQ(3u, proxy.transientEntryCount());
+    EXPECT_EQ(2u, map.numUntranslatedStrings());
+    EXPECT_EQ(2u, dictionary->storageEntryCount());
+
+    const DictRef peer_key(-1, 113);
+    auto peer_dict = std::make_shared<StringDictionary>(
+        peer_key, "", true, false, g_cache_string_hash);
+    ASSERT_EQ(0, peer_dict->getOrAdd("other"));
+    StringDictionaryProxy peer(peer_dict, peer_key, peer_dict->storageEntryCount());
+    const auto before = proxy.buildIntersectionTranslationMapToOtherProxy(&peer, {});
+    EXPECT_EQ(StringDictionary::INVALID_STR_ID, before[map[0]]);
+    EXPECT_EQ(0u, peer.transientEntryCount());
+    const auto peer_empty = peer.getOrAddTransientEmpty();
+    ASSERT_NE(map[0], peer_empty);
+    const auto after = proxy.buildIntersectionTranslationMapToOtherProxy(&peer, {});
+    EXPECT_EQ(peer_empty, after[map[0]]);
+    EXPECT_EQ(before.numUntranslatedStrings(), 1 + after.numUntranslatedStrings());
+    EXPECT_EQ(1u, peer.transientEntryCount());
+  }
 }
 
 TEST_F(StringDictionaryProxyTest, LazySelfSubstringUnionHandlesAbsentSourceLengths) {

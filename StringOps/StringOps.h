@@ -31,6 +31,12 @@ struct NullableStrType {
   NullableStrType(const std::string& str) : str(str), is_null(str.empty()) {}
   NullableStrType(const std::string_view sv) : str(sv), is_null(sv.empty()) {}
   NullableStrType() : is_null(true) {}
+  static NullableStrType present(std::string value) {
+    NullableStrType result;
+    result.str = std::move(value);
+    result.is_null = false;
+    return result;
+  }
 
   std::pair<std::string, bool> toPair() const { return {str, is_null}; }
 
@@ -797,23 +803,28 @@ std::pair<std::string, bool /* is null */> apply_string_op_to_literals(
 
 Datum apply_numeric_op_to_literals(const StringOpInfo& string_op_info);
 
+bool hasJsonValue(const std::vector<StringOpInfo>& infos);
+
 class StringOps {
  public:
   StringOps() : string_ops_(genStringOpsFromOpInfos({})), num_ops_(0UL) {}
 
   StringOps(const std::vector<StringOpInfo>& string_op_infos)
       : string_ops_(genStringOpsFromOpInfos(string_op_infos))
-      , num_ops_(string_op_infos.size()) {}
+      , num_ops_(string_op_infos.size())
+      , json_input_(hasJsonValue(string_op_infos)) {}
 
   std::string operator()(const std::string& str) const;
+  NullableStrType evalNullable(std::string_view str) const;
+  bool canReturnEmptyString() const;
 
   std::string multi_input_eval(const std::string_view str1,
                                const std::string_view str2) const;
 
-  std::string_view operator()(const std::string_view sv, std::string& sv_storage) const;
-
-  std::string_view evalViewOrCopy(const std::string_view sv,
-                                  std::string& sv_storage) const;
+  std::optional<std::string_view> operator()(std::string_view sv,
+                                             std::string& sv_storage) const;
+  std::optional<std::string_view> evalViewOrCopy(const std::string_view sv,
+                                                 std::string& sv_storage) const;
 
   Datum numericEval(const std::string_view str) const;
   Datum numericEval(const std::string_view str1, const std::string_view str2) const;
@@ -830,6 +841,7 @@ class StringOps {
 
   const std::vector<std::unique_ptr<const StringOp>> string_ops_;
   const size_t num_ops_;
+  const bool json_input_{false};
 };
 
 }  // namespace StringOps_Namespace

@@ -67,7 +67,8 @@ class StringDictionaryTranslationMgr {
   llvm::Value* codegen(llvm::Value* str_id_input,
                        const SQLTypeInfo& input_ti,
                        const bool add_nullcheck,
-                       const CompilationOptions& co) const;
+                       const CompilationOptions& co,
+                       const Analyzer::Expr* source_expr = nullptr) const;
 
   bool isMapValid() const;
   const int8_t* data() const;

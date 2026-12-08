@@ -18,6 +18,7 @@
 #include "GpuMemUtils.h"
 #endif  // HAVE_CUDA
 #include "Parser/ParserNode.h"
+#include "ResultSetDictionaryKey.h"
 #include "RuntimeFunctions.h"
 #include "Shared/StringTransform.h"
 #include "Shared/checked_alloc.h"
@@ -263,10 +264,12 @@ StringDictionaryTranslationMgr::getTranslationMappedConstants() const {
   return constants_owned;
 }
 
-llvm::Value* StringDictionaryTranslationMgr::codegen(llvm::Value* input_str_id_lv,
-                                                     const SQLTypeInfo& input_ti,
-                                                     const bool add_nullcheck,
-                                                     const CompilationOptions& co) const {
+llvm::Value* StringDictionaryTranslationMgr::codegen(
+    llvm::Value* input_str_id_lv,
+    const SQLTypeInfo& input_ti,
+    const bool add_nullcheck,
+    const CompilationOptions& co,
+    const Analyzer::Expr* source_expr) const {
   CHECK(kernel_translation_maps_.size() == device_ids_.size() || has_null_string_op_);
   if (!co.hoist_literals && kernel_translation_maps_.size() > 1UL) {
     // Currently the only way to have multiple kernel translation maps is
@@ -332,7 +335,31 @@ llvm::Value* StringDictionaryTranslationMgr::codegen(llvm::Value* input_str_id_l
   CHECK_EQ(size_t(1), translation_map_handle_lvs.size());
 
   std::unique_ptr<CodeGenerator::NullCheckCodegen> nullcheck_codegen;
-  const bool is_nullable = !input_ti.get_notnull();
+  const bool json_input =
+      source_expr && StringOps_Namespace::hasJsonValue(string_op_infos_);
+  if (json_input && source_string_dict_key_.db_id > 0 &&
+      is_stored_notnull_dictionary_target(source_expr, executor_)) {
+    // Physical NOT NULL text and SQL NULL must not address the same map entry.
+    const auto& ti = source_expr->get_type_info();
+    const auto* col = dynamic_cast<const Analyzer::ColumnVar*>(source_expr);
+    const auto marker = col->getColumnKey().table_id > 0
+                            ? static_cast<int32_t>(inline_fixed_encoding_null_val(ti))
+                            : static_cast<int32_t>(NULL_INT);
+    auto* proxy = executor_->getStringDictionaryProxy(source_string_dict_key_, true);
+    Datum d{};
+    d.intval = proxy->getOrAddTransientEmpty();
+    if (d.intval < minSourceStringId()) {
+      throw std::runtime_error("JSON input translation map is missing the empty text ID");
+    }
+    auto literal = makeExpr<Analyzer::Constant>(SQLTypeInfo(kINT), false, d);
+    auto* empty = code_generator.codegen(literal.get(), true, co).front();
+    auto& ir = cgen_state_ptr->ir_builder_;
+    input_str_id_lv =
+        ir.CreateSelect(ir.CreateICmpEQ(input_str_id_lv, cgen_state_ptr->llInt(marker)),
+                        empty,
+                        input_str_id_lv);
+  }
+  const bool is_nullable = json_input || !input_ti.get_notnull();
   const auto decoded_input_ti = SQLTypeInfo(kTEXT, is_nullable, kENCODING_DICT);
   if (add_nullcheck && is_nullable) {
     nullcheck_codegen = std::make_unique<CodeGenerator::NullCheckCodegen>(

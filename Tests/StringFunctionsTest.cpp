@@ -970,6 +970,38 @@ TEST_P(StringFunctionTest, JsonValue) {
       {{Null}, {Null}, {Null}, {Null}});
 }
 
+TEST_P(StringFunctionTest, JsonValueDistinguishesEmptyFromNull) {
+  const std::string table = "json_value_nulls";
+  const auto drop = "DROP TABLE IF EXISTS " + table + ";";
+  sql(drop);
+  ScopeGuard cleanup = [&] { sql(drop); };
+  sql("CREATE TABLE " + table +
+      " (i INT, d TEXT NOT NULL ENCODING DICT(8), s TEXT ENCODING NONE, "
+      "r TEXT ENCODING DICT(8));");
+  sql("INSERT INTO " + table +
+      R"( VALUES (1,'{"k":""}','{"k":""}','{"k":"v"}'),(2,'{}','{}','{}'),)"
+      R"((3,'{"k":null}','{"k":null}',NULL),(4,'{"k":"v"}','{"k":"v"}','{"k":""}'),)"
+      R"((5,'','',NULL);)");
+  for (const std::string col : {"d", "s"}) {
+    const auto value = "JSON_VALUE(" + col + ", '$.k')";
+    sqlAndCompareResult(
+        "SELECT " + value + ", " + value + " IS NULL FROM " + table + " ORDER BY i;",
+        {{"", False}, {Null, True}, {Null, True}, {"v", False}, {Null, True}});
+  }
+  sqlAndCompareResult(R"(SELECT JSON_VALUE('{"k":""}','$.k') IS NULL;)", {{False}});
+  sqlAndCompareResult(
+      "SELECT JSON_VALUE(TRIM(d),'$.k'), JSON_VALUE('{\"k\":\"v\"}' || d,'$.k') FROM " +
+          table + " WHERE i=5;",
+      {{Null, "v"}});
+  sqlAndCompareResult("SELECT JSON_VALUE(r.d,'$.k') FROM " + table + " l LEFT JOIN " +
+                          table + " r ON l.i = r.i ORDER BY l.i;",
+                      {{""}, {Null}, {Null}, {"v"}, {Null}});
+  sqlAndCompareResult(
+      "SELECT l.i,r.i FROM " + table + " l JOIN " + table +
+          " r ON JSON_VALUE(l.d,'$.k')=JSON_VALUE(r.r,'$.k') ORDER BY l.i;",
+      {{i(1), i(4)}, {i(4), i(1)}});
+}
+
 TEST_P(StringFunctionTest, JsonValueParseMode) {
   // Explicit Lax Mode (the default)
   sqlAndCompareResult(

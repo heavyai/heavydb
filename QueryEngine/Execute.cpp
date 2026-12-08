@@ -665,6 +665,13 @@ Executor::getJoinIntersectionStringProxyTranslationMap(
   std::lock_guard<std::mutex> lock(
       str_dict_mutex_);  // TODO: can we use RowSetMemOwner state mutex here?
   // First translate lhs onto itself if there are string ops
+  if (StringOps_Namespace::hasJsonValue(source_string_op_infos)) {
+    row_set_mem_owner->getOrAddStringDictProxy(source_proxy->getDictKey(), true)
+        ->getOrAddTransientEmpty();
+  }
+  if (StringOps_Namespace::hasJsonValue(dest_string_op_infos)) {
+    dest_proxy->getOrAddTransientEmpty();
+  }
   if (!dest_string_op_infos.empty()) {
     row_set_mem_owner->addStringProxyUnionTranslationMap(
         dest_proxy, dest_proxy, dest_string_op_infos);
@@ -694,6 +701,10 @@ const StringDictionaryProxy::IdMap* RowSetMemoryOwner::getOrAddStringProxyTransl
     const std::vector<StringOps_Namespace::StringOpInfo>& string_op_infos) {
   const auto source_proxy = getOrAddStringDictProxy(source_dict_key_in, with_generation);
   const auto dest_proxy = getOrAddStringDictProxy(dest_dict_key_in, with_generation);
+  if (StringOps_Namespace::hasJsonValue(string_op_infos)) {
+    // The map must include the empty input before its domain and cache key are fixed.
+    source_proxy->getOrAddTransientEmpty();
+  }
   if (g_enable_result_reduction_pipeline && with_generation &&
       translation_type == StringTranslationType::SOURCE_UNION &&
       !string_op_infos.empty() && source_dict_key_in.db_id > 0 &&
@@ -745,6 +756,9 @@ RowSetMemoryOwner::getOrAddStringProxyNumericTranslationMap(
     const bool with_generation,
     const std::vector<StringOps_Namespace::StringOpInfo>& string_op_infos) {
   const auto source_proxy = getOrAddStringDictProxy(source_dict_key_in, with_generation);
+  if (StringOps_Namespace::hasJsonValue(string_op_infos)) {
+    source_proxy->getOrAddTransientEmpty();
+  }
   return addStringProxyNumericTranslationMap(source_proxy, string_op_infos);
 }
 
