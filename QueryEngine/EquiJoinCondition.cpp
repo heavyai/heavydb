@@ -80,11 +80,18 @@ std::optional<NormalizedEquiJoinQual> normalize_equi_join_qual(
 
   auto lhs = remove_safe_join_normalization_cast(bin_oper->get_own_left_operand());
   auto rhs = remove_safe_join_normalization_cast(bin_oper->get_own_right_operand());
-  if ((lhs->get_type_info().is_string() || rhs->get_type_info().is_string()) &&
-      !(lhs->get_type_info().is_dict_encoded_string() &&
-        rhs->get_type_info().is_dict_encoded_string())) {
-    // Keep the SQL string comparison, including its decode, as a residual.
-    return std::nullopt;
+  if (lhs->get_type_info().is_string() || rhs->get_type_info().is_string()) {
+    const auto is_dictionary_key = [](const Analyzer::Expr* expr) {
+      const auto* cast = dynamic_cast<const Analyzer::UOper*>(expr);
+      return expr->get_type_info().is_dict_encoded_string() &&
+             !(cast && cast->get_optype() == kCAST &&
+               cast->get_operand()->get_type_info().is_none_encoded_string());
+    };
+    // Casting plain text to a dictionary type doesn't give its source a stored key.
+    // Leave the original comparison as a residual beside the usable hash keys.
+    if (!is_dictionary_key(lhs.get()) || !is_dictionary_key(rhs.get())) {
+      return std::nullopt;
+    }
   }
   const auto lhs_col = get_join_side_col_var(lhs);
   const auto rhs_col = get_join_side_col_var(rhs);

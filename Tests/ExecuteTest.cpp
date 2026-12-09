@@ -8859,10 +8859,12 @@ TEST_F(Select, JoinKeyNormalizationPreservesSqlComparisons) {
 TEST_F(Select, JoinKeyNormalizationMixedTextResidual) {
   SKIP_WITH_TEMP_TABLES();
   ScopeGuard restore = [saved = g_enable_join_key_normalization,
+                        threshold = g_trivial_loop_join_threshold,
                         reuse = g_use_query_resultset_cache,
                         retry = g_allow_cpu_retry,
                         step_retry = g_allow_query_step_cpu_retry] {
     g_enable_join_key_normalization = saved;
+    g_trivial_loop_join_threshold = threshold;
     g_use_query_resultset_cache = reuse;
     g_allow_cpu_retry = retry;
     g_allow_query_step_cpu_retry = step_retry;
@@ -8870,20 +8872,39 @@ TEST_F(Select, JoinKeyNormalizationMixedTextResidual) {
   g_use_query_resultset_cache = g_allow_cpu_retry = false;
   // The dictionary decode for the none-encoded comparison requires a CPU step.
   g_allow_query_step_cpu_retry = true;
-  const std::string sql =
-      "SELECT COUNT(1) FROM CTX1 S, CTX2 R WHERE R.v3=S.v3 AND "
-      "R.v4=S.v4 AND R.v2=S.v1;";
+  const std::string candidates =
+      "SELECT COUNT(1) FROM CTX1 S, CTX2 R WHERE R.v3=S.v3 AND R.v4=S.v4";
+  const auto sql = candidates + " AND R.v2=S.v1;";
+  const auto reversed = candidates + " AND S.v1=R.v2;";
   for (bool enabled : {false, true}) {
     g_enable_join_key_normalization = enabled;
     for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
       SKIP_NO_GPU();
       VLOG(1) << "Join key normalization text test: enabled=" << enabled
               << " requested_device=" << dt << " sql=" << sql;
-      EXPECT_EQ(int64_t(6),
-                v<int64_t>(run_simple_agg("SELECT COUNT(1) FROM CTX1 S, CTX2 R "
-                                          "WHERE R.v3=S.v3 AND R.v4=S.v4;",
-                                          dt)));
-      EXPECT_EQ(int64_t(4), v<int64_t>(run_simple_agg(sql, dt))) << "enabled=" << enabled;
+      const auto count = [&](const std::string& query) {
+        auto rows = run_multiple_agg_no_loop_join(query, dt);
+        return v<int64_t>(rows->getNextRow(false, false).at(0));
+      };
+      // With the ordinary threshold the two-row inner table permits a trivial loop.
+      g_trivial_loop_join_threshold = 1000;
+      EXPECT_EQ(int64_t{4}, count(sql));
+      g_trivial_loop_join_threshold = 1;
+      EXPECT_EQ(int64_t{6}, count(candidates + ";"));
+      EXPECT_EQ(int64_t{4}, count(reversed));
+      if (enabled) {
+        EXPECT_EQ(int64_t{4}, count(sql));
+      } else {
+        try {
+          count(sql);
+          ADD_FAILURE() << "Expected the non-trivial loop join to be refused";
+        } catch (const std::runtime_error& e) {
+          EXPECT_NE(std::string::npos,
+                    std::string(e.what()).find(
+                        "Cannot fall back to loop join for non-trivial inner table size"))
+              << e.what();
+        }
+      }
     }
   }
 }
