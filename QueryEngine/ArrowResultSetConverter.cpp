@@ -751,14 +751,7 @@ std::shared_ptr<arrow::RecordBatch> ArrowResultSetConverter::getArrowBatch(
           continue;
         }
 
-        if (const auto* exact = boost::get<result_set::FinalizedDecimalTarget>(&row[j])) {
-          using Decimals = std::vector<result_set::FinalizedDecimalTarget>;
-          if (!value_seg[j]) {
-            value_seg[j] = std::make_shared<ValueArray>(Decimals{});
-            boost::get<Decimals>(*value_seg[j]).reserve(local_entry_count);
-          }
-          boost::get<Decimals>(*value_seg[j]).push_back(*exact);
-        } else if (auto scalar_value = boost::get<ScalarTargetValue>(&row[j])) {
+        if (auto scalar_value = boost::get<ScalarTargetValue>(&row[j])) {
           // TODO(miyu): support more types other than scalar.
           CHECK(scalar_value);
           const auto& column = builders[j];
@@ -844,6 +837,14 @@ std::shared_ptr<arrow::RecordBatch> ArrowResultSetConverter::getArrowBatch(
               throw std::runtime_error(column.col_type.get_type_name() +
                                        " is not supported in Arrow result sets.");
           }
+        } else if (const auto* exact =
+                       boost::get<result_set::FinalizedDecimalTarget>(&row[j])) {
+          using Decimals = std::vector<result_set::FinalizedDecimalTarget>;
+          if (!value_seg[j]) {
+            value_seg[j] = std::make_shared<ValueArray>(Decimals{});
+            boost::get<Decimals>(*value_seg[j]).reserve(local_entry_count);
+          }
+          boost::get<Decimals>(*value_seg[j]).push_back(*exact);
         } else if (auto array = boost::get<ArrayTargetValue>(&row[j])) {
           // array := Boost::optional<std::vector<ScalarTargetValue>>
           const auto& column = builders[j];
@@ -976,6 +977,9 @@ std::shared_ptr<arrow::RecordBatch> ArrowResultSetConverter::getArrowBatch(
       // Currently column converter cannot handle some data types.
       // Treat them as lazy.
       switch (builders[i].physical_type) {
+        // Even a one-slot coefficient needs widening to Arrow's Decimal128.
+        case kNUMERIC:
+        case kDECIMAL:
         case kBOOLEAN:
         case kTIME:
         case kDATE:

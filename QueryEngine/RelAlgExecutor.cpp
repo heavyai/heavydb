@@ -3537,9 +3537,12 @@ ExecutionResult RelAlgExecutor::executeCompound(
                                 eo,
                                 render_info,
                                 queue_time_ms);
+  if (!g_enable_scalable_decimal_ops) {
+    return result;
+  }
   const auto root = terminal_node(query_dag_.get());
-  if (g_enable_scalable_decimal_ops && !eo.just_explain && !eo.just_validate &&
-      !eo.just_calcite_explain && !result.isFilterPushDownEnabled() && !result.empty() &&
+  if (!eo.just_explain && !eo.just_validate && !eo.just_calcite_explain &&
+      !result.isFilterPushDownEnabled() && !result.empty() &&
       !is_final_result_input(root, compound) &&
       !wide_decimal_project::match(root, compound)) {
     const auto& rows = result.getRows();

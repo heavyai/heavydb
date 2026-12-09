@@ -7638,6 +7638,62 @@ TEST(WideDecimalResult, ProjectCompletedSparseBinsInBothLayouts) {
   }
 }
 
+TEST(WideDecimalResult, NarrowNumericColumnarArrow) {
+  ScopeGuard restore = [direct = g_enable_direct_columnarization] {
+    g_enable_direct_columnarization = direct;
+  };
+  g_enable_direct_columnarization = true;
+  const SQLTypeInfo numeric(kNUMERIC, 18, 2, false), decimal(kDECIMAL, 18, 3, false);
+  const SQLTypeInfo integer(kBIGINT, true);
+  const std::vector<TargetInfo> targets{
+      {false, kMIN, numeric, SQLTypeInfo(kNULLT), false, false},
+      {false, kMIN, integer, SQLTypeInfo(kNULLT), false, false},
+      {false, kMIN, decimal, SQLTypeInfo(kNULLT), false, false}};
+  QueryMemoryDescriptor desc(QueryDescriptionType::Projection, 0, 0, false, {8});
+  for (size_t col = 0; col < targets.size(); ++col) {
+    desc.addColSlotInfo({{8, 8}});
+  }
+  desc.setOutputColumnar(true);
+  desc.setEntryCount(3);
+  auto owner = std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(),
+                                                   Executor::UNITARY_EXECUTOR_ID);
+  auto rows =
+      std::make_shared<ResultSet>(targets, ExecutorDeviceType::CPU, desc, owner, 0, 0);
+  auto* buf = rows->allocateStorage()->getUnderlyingBuffer();
+  const int64_t values[][3] = {
+      {-125, 17, 2000}, {NULL_BIGINT, 19, -1}, {0, 23, NULL_BIGINT}};
+  for (size_t r = 0; r < 3; ++r) {
+    write_int(buf + r * 8, r, 8);
+    for (size_t c = 0; c < 3; ++c) {
+      write_int(buf + desc.getColOffInBytes(c) + r * 8, values[r][c], 8);
+    }
+  }
+  ASSERT_TRUE(rows->isDirectColumnarConversionPossible());
+  ArrowResultSetConverter converter(rows,
+                                    nullptr,
+                                    ExecutorDeviceType::CPU,
+                                    0,
+                                    {"n", "id", "d"},
+                                    -1,
+                                    ArrowTransport::WIRE);
+  const auto batch = converter.convertToArrow();
+  ASSERT_TRUE(batch->ValidateFull().ok());
+  ASSERT_EQ(3, batch->num_rows());
+  const auto n = std::dynamic_pointer_cast<arrow::Decimal128Array>(batch->column(0));
+  const auto id = std::dynamic_pointer_cast<arrow::Int64Array>(batch->column(1));
+  const auto d = std::dynamic_pointer_cast<arrow::Decimal128Array>(batch->column(2));
+  ASSERT_TRUE(n && id && d);
+  EXPECT_EQ("-1.25", n->FormatValue(0));
+  EXPECT_TRUE(n->IsNull(1));
+  EXPECT_EQ("0.00", n->FormatValue(2));
+  EXPECT_EQ("2.000", d->FormatValue(0));
+  EXPECT_EQ("-0.001", d->FormatValue(1));
+  EXPECT_TRUE(d->IsNull(2));
+  for (size_t i = 0; i < 3; ++i) {
+    EXPECT_EQ(values[i][1], id->Value(i));
+  }
+}
+
 TEST(WideDecimalResult, ExactAndLegacyIteration) {
   const SQLTypeInfo integer(kDECIMAL, 38, 0, false);
   const SQLTypeInfo fraction(kDECIMAL, 38, 38, false);
