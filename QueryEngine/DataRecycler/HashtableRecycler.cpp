@@ -6,6 +6,7 @@
 #include "HashtableRecycler.h"
 
 extern bool g_is_test_env;
+extern bool g_enable_result_reduction_pipeline;
 
 bool HashtableRecycler::hasItemInCache(
     QueryPlanHash key,
@@ -365,7 +366,7 @@ bool HashtableRecycler::isSafeToCacheHashtable(
   if (table_key.table_id < 0) {
     const auto origin_table_id = table_key.table_id * -1;
     auto inner_node = getNodeByTableId({table_key.db_id, origin_table_id});
-    if (!inner_node && table_key.db_id != 0) {
+    if (!inner_node && g_enable_result_reduction_pipeline && table_key.db_id != 0) {
       inner_node = getNodeByTableId({0, origin_table_id});
     }
     if (!inner_node) {

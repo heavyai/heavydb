@@ -8,6 +8,7 @@
 #include "DataMgr/DataMgr.h"
 #include "Logger/Logger.h"
 #include "QueryEngine/ColumnFetcher.h"
+#include "QueryEngine/DataRecycler/HashtableRecycler.h"
 #include "QueryEngine/Execute.h"
 #include "QueryEngine/ExtensionFunctionsWhitelist.h"
 #include "QueryEngine/ExternalCacheInvalidators.h"
@@ -16,6 +17,7 @@
 #include "QueryEngine/JoinHashTable/Builders/PerfectHashTableBuilder.h"
 #include "QueryEngine/JoinHashTable/JoinColumnFetchPolicy.h"
 #include "QueryEngine/JoinHashTable/Runtime/HashJoinRuntime.h"
+#include "QueryEngine/RelAlgDag.h"
 #include "QueryEngine/ResultSet.h"
 #include "QueryRunner/QueryRunner.h"
 #include "Shared/scope.h"
@@ -62,6 +64,28 @@ ExecutorDeviceType g_device_type;
 class Build : public TestHelpers::TbbPrivateServerKiller {};
 class MultiFragmentTest : public TestHelpers::TbbPrivateServerKiller {};
 class Other : public TestHelpers::TbbPrivateServerKiller {};
+
+TEST_F(Build, TemporaryProducerCacheLookupFollowsPipelinePolicy) {
+  ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline] {
+    g_enable_result_reduction_pipeline = pipeline;
+  };
+  const auto source = std::make_shared<RelLogicalValues>();
+  const RelSort sorted({}, 1, 0, source);
+  const shared::TableKey temp{3, -7};
+  const auto safe = [&](const TableIdToNodeMap& producers, bool translate = false) {
+    return HashtableRecycler::isSafeToCacheHashtable(producers, translate, {}, temp);
+  };
+  for (bool pipeline : {false, true}) {
+    g_enable_result_reduction_pipeline = pipeline;
+    SCOPED_TRACE(pipeline);
+    EXPECT_TRUE(safe({{{3, 7}, source.get()}}));
+    EXPECT_FALSE(safe({}));
+    EXPECT_EQ(pipeline, safe({{{0, 7}, source.get()}}));
+    EXPECT_FALSE(safe({{{0, 7}, &sorted}}));
+    EXPECT_FALSE(safe({{{3, 7}, &sorted}, {{0, 7}, source.get()}}));
+    EXPECT_FALSE(safe({{{3, 7}, source.get()}}, true));
+  }
+}
 
 template <typename Key>
 void checkEmptyBaselineSlots(Executor* executor, const bool gpu) {
