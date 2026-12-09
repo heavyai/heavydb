@@ -1848,6 +1848,13 @@ void CodeGenerator::linkModuleWithLibdevice(
 #endif
 }
 
+CodeGenerator::GpuCompileStart CodeGenerator::startGpuCompileTimerWithoutDiskCache() {
+  if (!g_gpu_cubin_cache_path.empty()) {
+    return std::nullopt;
+  }
+  return timer_start();
+}
+
 std::shared_ptr<GpuCompilationContext> CodeGenerator::generateNativeGPUCode(
     Executor* executor,
     llvm::Function* func,
@@ -1856,10 +1863,11 @@ std::shared_ptr<GpuCompilationContext> CodeGenerator::generateNativeGPUCode(
     const bool is_gpu_smem_used,
     const CompilationOptions& co,
     const GPUTarget& gpu_target,
-    const CodeCacheKey& code_cache_key) {
+    const CodeCacheKey& code_cache_key,
+    GpuCompileStart caller_start) {
 #ifdef HAVE_CUDA
   auto timer = DEBUG_TIMER(__func__);
-  const auto compile_start = timer_start();
+  const auto compile_start = caller_start ? *caller_start : timer_start();
   auto llvm_module = func->getParent();
   /*
     `func` is one of the following generated functions:
@@ -2098,6 +2106,7 @@ std::shared_ptr<CompilationContext> Executor::optimizeAndCodegenGPU(
     return cached_code;
   }
 
+  const auto compile_start = CodeGenerator::startGpuCompileTimerWithoutDiskCache();
   std::optional<CachedCubin> cached_cubin;
   if (can_use_persistent_gpu_cubin_cache(this)) {
     cached_cubin =
@@ -2148,7 +2157,8 @@ std::shared_ptr<CompilationContext> Executor::optimizeAndCodegenGPU(
                                                                is_gpu_smem_used,
                                                                co,
                                                                gpu_target,
-                                                               key);
+                                                               key,
+                                                               compile_start);
   } catch (const gpu_cubin_cache::LoadOutOfMemory&) {
     throw;
   } catch (const CudaMgr_Namespace::CudaErrorException& cuda_error) {
@@ -2166,7 +2176,8 @@ std::shared_ptr<CompilationContext> Executor::optimizeAndCodegenGPU(
                                                                  is_gpu_smem_used,
                                                                  co,
                                                                  gpu_target,
-                                                                 key);
+                                                                 key,
+                                                                 compile_start);
     } else {
       throw;
     }

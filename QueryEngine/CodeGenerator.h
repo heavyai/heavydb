@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <optional>
 
 #include <llvm/IR/Value.h>
@@ -116,6 +117,9 @@ class CodeGenerator {
                                       llvm::PassManagerBuilder& pass_manager_builder,
                                       const GPUTarget& gpu_target);
 
+  using GpuCompileStart = std::optional<std::chrono::steady_clock::time_point>;
+  static GpuCompileStart startGpuCompileTimerWithoutDiskCache();
+
   static std::shared_ptr<GpuCompilationContext> generateNativeGPUCode(
       Executor* executor,
       llvm::Function* func,
@@ -124,7 +128,8 @@ class CodeGenerator {
       const bool is_gpu_smem_used,
       const CompilationOptions& co,
       const GPUTarget& gpu_target,
-      const CodeCacheKey& code_cache_key);
+      const CodeCacheKey& code_cache_key,
+      GpuCompileStart caller_start);
 
   static void link_udf_module(const std::unique_ptr<llvm::Module>& udf_module,
                               llvm::Module& module,
