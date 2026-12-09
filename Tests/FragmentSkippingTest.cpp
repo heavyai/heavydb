@@ -6,11 +6,14 @@
 #include "Catalog/Catalog.h"
 #include "QueryEngine/Execute.h"
 #include "QueryRunner/QueryRunner.h"
+#include "Shared/scope.h"
 #include "TestHelpers.h"
 
+#include <algorithm>
 #include <cstring>
 
 using QR = QueryRunner::QueryRunner;
+extern bool g_use_query_resultset_cache;
 
 namespace {
 using Expr = std::shared_ptr<Analyzer::Expr>;
@@ -146,6 +149,96 @@ TEST_F(FragmentSkippingTest, NoBoundsAreNotZeroBounds) {
     g_enable_extended_fragment_skipping = enabled;
     EXPECT_EQ(Ids({2}), retained(key, fragments, comparison(id, kGT, kINT, "2")));
     EXPECT_EQ((std::vector<int64_t>{3, 4}), ids_for("id > 2"));
+  }
+}
+
+TEST_F(FragmentSkippingTest, NativeZeroBoundsAndIncompletePruningEvidence) {
+  auto* qr = QR::get();
+  qr->runDDLStatement("DROP TABLE IF EXISTS prune_evidence;");
+  qr->runDDLStatement(
+      "CREATE TABLE prune_evidence(k INT NOT NULL, f DOUBLE NOT NULL) "
+      "WITH (fragment_size=2);");
+  ScopeGuard cleanup = [qr, cache = g_use_query_resultset_cache] {
+    g_use_query_resultset_cache = cache;
+    qr->runDDLStatement("DROP TABLE prune_evidence;");
+  };
+  g_use_query_resultset_cache = false;
+  qr->runSQL(
+      "INSERT INTO prune_evidence VALUES "
+      "(0,0.0),(0,0.0),(2,2.0),(3,3.0),(7,7.0),(8,8.0);",
+      cpu);
+  const auto cat = qr->getCatalog();
+  const auto td = cat->getMetadataForTable("prune_evidence");
+  ASSERT_TRUE(td && td->fragmenter);
+  const shared::TableKey source{cat->getDatabaseId(), td->tableId};
+  const auto k = cat->getMetadataForColumn(td->tableId, "k");
+  const auto f = cat->getMetadataForColumn(td->tableId, "f");
+  ASSERT_TRUE(k && f);
+  const auto complete = td->fragmenter->getFragmentsForQuery().fragments;
+  ASSERT_EQ(3u, complete.size());
+  const auto& zero = complete[0].getChunkMetadataMapPhysical();
+  ASSERT_EQ(kINT, zero.at(k->columnId)->sqlType.get_type());
+  ASSERT_EQ(0, zero.at(k->columnId)->chunkStats.min.intval);
+  ASSERT_EQ(0, zero.at(k->columnId)->chunkStats.max.intval);
+  ASSERT_EQ(kDOUBLE, zero.at(f->columnId)->sqlType.get_type());
+  ASSERT_EQ(0.0, zero.at(f->columnId)->chunkStats.min.doubleval);
+  ASSERT_EQ(0.0, zero.at(f->columnId)->chunkStats.max.doubleval);
+
+  // Only change the evidence supplied to skipFragment, never the catalog or
+  // the metadata used to read the actual chunks. Keep the real zero fragment.
+  auto incomplete = complete;
+  auto absent = complete[1].getChunkMetadataMapPhysicalCopy();
+  ASSERT_EQ(1u, absent.erase(k->columnId));
+  ASSERT_EQ(1u, absent.erase(f->columnId));
+  incomplete[1].setChunkMetadataMap(absent);
+  auto mismatched = complete[2].getChunkMetadataMapPhysicalCopy();
+  std::swap(mismatched.at(k->columnId), mismatched.at(f->columnId));
+  incomplete[2].setChunkMetadataMap(mismatched);
+
+  using Values = std::vector<int64_t>;
+  for (const bool enabled : {false, true}) {
+    g_enable_extended_fragment_skipping = enabled;
+    for (const auto cd : {k, f}) {
+      const auto lhs = makeExpr<Analyzer::ColumnVar>(
+          cd->columnType, shared::ColumnKey(source, cd->columnId), 0);
+      const auto check = [&](const SQLOps op,
+                             const char* sql_op,
+                             const char* literal,
+                             const Ids& known_ids,
+                             const Ids& conservative_ids,
+                             const Values& expected) {
+        SCOPED_TRACE(::testing::Message() << "extended=" << enabled << " "
+                                          << cd->columnName << sql_op << literal);
+        const auto qual = comparison(lhs, op, cd->columnType, literal);
+        EXPECT_EQ(known_ids, retained(source, complete, qual));
+        const auto selected = retained(source, incomplete, qual);
+        ASSERT_EQ(conservative_ids, selected);
+        // Evaluate the predicate as a projection so a second pruning decision
+        // using the catalog cannot hide which fragments were actually read.
+        auto eo = QR::defaultExecutionOptionsForRunSQL();
+        eo.outer_fragment_indices = selected;
+        auto rows = qr->runSQL(
+            "SELECT k, " + cd->columnName + sql_op + literal + " FROM prune_evidence;",
+            CompilationOptions::defaults(cpu),
+            eo);
+        Values matches;
+        size_t visited = 0;
+        for (auto row = rows->getNextRow(false, false); !row.empty();
+             row = rows->getNextRow(false, false)) {
+          ASSERT_EQ(2u, row.size());
+          ++visited;
+          if (TestHelpers::v<int64_t>(row[1])) {
+            matches.push_back(TestHelpers::v<int64_t>(row[0]));
+          }
+        }
+        EXPECT_EQ(2 * selected.size(), visited);
+        std::sort(matches.begin(), matches.end());
+        EXPECT_EQ(expected, matches);
+      };
+      check(kEQ, "=", "0", {0}, {0, 1, 2}, {0, 0});
+      check(kGT, ">", "0", {1, 2}, {1, 2}, {2, 3, 7, 8});
+      check(kEQ, "=", "7", {2}, {1, 2}, {7});
+    }
   }
 }
 
