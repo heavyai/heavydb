@@ -225,8 +225,7 @@ std::optional<size_t> reduce_and_compact_baseline_group_by_buffers_from_gpu(
     int8_t** compacted_device_buffer,
     const bool skip_host_copy_for_compacted) {
 #ifdef HAVE_CUDA
-  if (!g_enable_result_reduction_pipeline || !target_infos || !init_vals ||
-      block_buffer_count <= 1) {
+  if (!target_infos || !init_vals || block_buffer_count <= 1) {
     return std::nullopt;
   }
   const auto slots =
@@ -585,8 +584,7 @@ std::optional<size_t> compact_and_copy_baseline_group_by_buffer_from_gpu(
     const std::vector<int64_t>* preserved_keys,
     bool* entry_filter_applied) {
 #ifdef HAVE_CUDA
-  if (!g_enable_result_reduction_pipeline ||
-      query_mem_desc.getQueryDescriptionType() !=
+  if (query_mem_desc.getQueryDescriptionType() !=
           QueryDescriptionType::GroupByBaselineHash ||
       query_mem_desc.didOutputColumnar() || query_mem_desc.hasKeylessHash() ||
       query_mem_desc.hasVarlenOutput() ||
@@ -846,22 +844,24 @@ std::optional<size_t> copy_group_by_buffers_from_gpu(
   if (block_buffer_count == 1 && !prepend_index_buffer) {
     CHECK_EQ(coalesced_size(query_mem_desc, groups_buffer_size, block_buffer_count),
              groups_buffer_size);
-    if (auto compacted_row_count = compact_and_copy_baseline_group_by_buffer_from_gpu(
-            device_allocator,
-            group_by_buffers,
-            host_buffer_capacity,
-            group_by_dev_buffers_mem,
-            query_mem_desc,
-            device_id,
-            cuda_stream,
-            first_group_buffer_idx,
-            target_infos,
-            compacted_device_buffer,
-            skip_host_copy_for_compacted,
-            entry_filter,
-            preserved_keys,
-            entry_filter_applied)) {
-      return compacted_row_count;
+    if (g_enable_result_reduction_pipeline) {
+      if (auto compacted_row_count = compact_and_copy_baseline_group_by_buffer_from_gpu(
+              device_allocator,
+              group_by_buffers,
+              host_buffer_capacity,
+              group_by_dev_buffers_mem,
+              query_mem_desc,
+              device_id,
+              cuda_stream,
+              first_group_buffer_idx,
+              target_infos,
+              compacted_device_buffer,
+              skip_host_copy_for_compacted,
+              entry_filter,
+              preserved_keys,
+              entry_filter_applied)) {
+        return compacted_row_count;
+      }
     }
     if ((skip_host_copy_for_compacted || skip_host_copy_for_perfect_hash) &&
         query_mem_desc.getQueryDescriptionType() ==
@@ -882,7 +882,7 @@ std::optional<size_t> copy_group_by_buffers_from_gpu(
     }
     return std::nullopt;
   }
-  if (!prepend_index_buffer && !has_varlen_output) {
+  if (g_enable_result_reduction_pipeline && !prepend_index_buffer && !has_varlen_output) {
     if (auto compacted_row_count = reduce_and_compact_baseline_group_by_buffers_from_gpu(
             device_allocator,
             group_by_buffers,
