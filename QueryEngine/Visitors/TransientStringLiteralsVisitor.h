@@ -21,7 +21,7 @@ class TransientStringLiteralsVisitor : public ScalarExprVisitor<void*> {
   void* visitConstant(const Analyzer::Constant* constant) const override {
     if (constant->get_type_info().is_string() && !constant->get_is_null()) {
       CHECK(constant->get_constval().stringval);
-      pending_string_literals_.push_back(*constant->get_constval().stringval);
+      addPresentLiteral(*constant->get_constval().stringval);
     }
     return defaultResult();
   }
@@ -31,10 +31,9 @@ class TransientStringLiteralsVisitor : public ScalarExprVisitor<void*> {
       return;
     }
     const auto& first = pending_string_literals_.front();
-    // Bulk lookup handles empty strings and length checks, and can avoid recovering
-    // the stored dictionary's hash table. Preserve those paths.
+    // Bulk lookup checks length and can avoid recovering the stored hash table.
     if (pending_string_literals_.size() == 1 &&
-        !g_enable_lazy_string_dictionary_hash_recovery && !first.empty() &&
+        !g_enable_lazy_string_dictionary_hash_recovery &&
         first.size() <= StringDictionary::MAX_STRLEN) {
       sdp_->getOrAddTransient(first);
     } else {
@@ -148,12 +147,8 @@ class TransientStringLiteralsVisitor : public ScalarExprVisitor<void*> {
       CHECK_EQ(string_op_info.numLiterals(), string_oper->getArity());
       const auto str_result_and_null_status =
           StringOps_Namespace::apply_string_op_to_literals(string_op_info);
-      if (string_oper->get_type_info().is_string() &&
-          !str_result_and_null_status.second &&
-          !str_result_and_null_status.first
-               .empty()) {  // Todo(todd): Is there a central/non-magic function/constant
-                            // to determine if a none-encoded string is null
-        pending_string_literals_.push_back(str_result_and_null_status.first);
+      if (!str_result_and_null_status.second) {
+        addPresentLiteral(str_result_and_null_status.first);
       }
     }
     return defaultResult();
@@ -163,6 +158,17 @@ class TransientStringLiteralsVisitor : public ScalarExprVisitor<void*> {
   void* defaultResult() const override { return nullptr; }
 
  private:
+  void addPresentLiteral(const std::string& text) const {
+    if (text.empty()) {
+      // Stored bulk lookup treats zero bytes as NULL. This literal is a value:
+      // register it in the proxy, in encounter order, before sizing groups.
+      flushStringLiterals();
+      sdp_->getOrAddTransientEmpty();
+    } else {
+      pending_string_literals_.push_back(text);
+    }
+  }
+
   mutable StringDictionaryProxy* sdp_;
   mutable Executor* executor_;
   mutable bool parent_feeds_sdp_{false};

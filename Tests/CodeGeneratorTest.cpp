@@ -172,7 +172,11 @@ TEST(CodeGeneratorTest, PendingStringLiteralFlushPreservesBulkIds) {
       {"first"},
       {"after_generation"},
       {""},
-      {"second", "stored", "first", "second", "third"}};
+      {"second", "stored", "", "first", "second", "third"}};
+  const Analyzer::Constant sql_null(kTEXT, true, Datum{});
+  visitor.visitConstant(&sql_null);
+  visitor.flushStringLiterals();
+  ASSERT_EQ(0u, actual.transientEntryCount());
   for (const auto& group : groups) {
     for (const auto& text : group) {
       Datum value{};
@@ -180,14 +184,22 @@ TEST(CodeGeneratorTest, PendingStringLiteralFlushPreservesBulkIds) {
       const Analyzer::Constant literal(kTEXT, false, value);
       visitor.visitConstant(&literal);
     }
-    EXPECT_EQ(expected.transientEntryCount(), actual.transientEntryCount());
-    expected.getOrAddTransientBulk(group);
+    for (const auto& text : group) {
+      if (text.empty()) {
+        expected.getOrAddTransientEmpty();
+      } else {
+        expected.getOrAddTransient(text);
+      }
+    }
     visitor.flushStringLiterals();
     EXPECT_EQ(expected.transientEntryCount(), actual.transientEntryCount());
     for (const auto& text : group) {
       EXPECT_EQ(expected.getIdOfString(text), actual.getIdOfString(text)) << text;
     }
   }
+  EXPECT_LT(actual.getIdOfString(""), StringDictionary::INVALID_STR_ID);
+  EXPECT_NE(inline_int_null_value<int32_t>(), actual.getIdOfString(""));
+  EXPECT_EQ(2u, dictionary->storageEntryCount());
 }
 
 TEST(CodeGeneratorTest, IntegerConstant) {

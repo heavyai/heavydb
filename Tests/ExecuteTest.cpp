@@ -15123,6 +15123,49 @@ TEST_F(Select, DistinctDictionaryGroupKeysPreserveEmptyText) {
   }
 }
 
+TEST_F(Select, GroupedCaseKeepsPresentEmptyLiteral) {
+  const auto cpu = ExecutorDeviceType::CPU;
+  run_ddl_statement(
+      "CREATE TABLE grouped_case_literal (id INT, s TEXT ENCODING DICT(32)) "
+      "WITH (fragment_size=2);");
+  ScopeGuard cleanup = [] { run_ddl_statement("DROP TABLE grouped_case_literal;"); };
+  run_multiple_agg(
+      "INSERT INTO grouped_case_literal VALUES "
+      "(1,'apple'),(2,'pear'),(3,NULL),(4,'apple'),(5,'');",
+      cpu);
+  const auto text = [](const TargetValue& cell) -> std::optional<std::string> {
+    const auto value = v<NullableString>(cell);
+    const auto* str = boost::get<std::string>(&value);
+    return str ? std::make_optional(*str) : std::nullopt;
+  };
+  const std::string projection = "SELECT CASE WHEN id=1 THEN '' ELSE s END AS c,";
+  const auto groups = run_multiple_agg(
+      projection + "COUNT(*) AS n FROM grouped_case_literal GROUP BY c;", cpu);
+  std::map<std::optional<std::string>, int64_t> counts;
+  for (auto row = groups->getNextRow(true, false); !row.empty();
+       row = groups->getNextRow(true, false)) {
+    ASSERT_EQ(2u, row.size());
+    ASSERT_TRUE(counts.emplace(text(row[0]), v<int64_t>(row[1])).second);
+  }
+  const decltype(counts) expected{{"", 1}, {"apple", 1}, {"pear", 1}, {std::nullopt, 2}};
+  ASSERT_EQ(expected, counts);
+
+  const auto pairs = run_multiple_agg(
+      projection +
+          "id,COUNT(*) AS n FROM grouped_case_literal GROUP BY c,id ORDER BY id;",
+      cpu);
+  const std::vector<std::optional<std::string>> values{
+      "", "pear", std::nullopt, "apple", std::nullopt};
+  for (size_t i = 0; i < values.size(); ++i) {
+    const auto row = pairs->getNextRow(true, false);
+    ASSERT_EQ(3u, row.size());
+    EXPECT_EQ(values[i], text(row[0]));
+    EXPECT_EQ(static_cast<int64_t>(i + 1), v<int64_t>(row[1]));
+    EXPECT_EQ(1, v<int64_t>(row[2]));
+  }
+  EXPECT_TRUE(pairs->getNextRow(true, false).empty());
+}
+
 TEST_F(Select, DictionaryGroupDistinguishesStoredKeysFromComputedNulls) {
   ResultReductionPipelineTestMode mode;
   g_enable_result_reduction_pipeline = false;
