@@ -5891,6 +5891,58 @@ TEST(MoreReduce, ColumnarPerfectInitSkipsInterleavedMappedKey) {
   }
 }
 
+TEST(MoreReduce, AllNullSerializedSampleHasNoPayloadToRewrite) {
+  ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline] {
+    g_enable_result_reduction_pipeline = pipeline;
+  };
+  const SQLTypeInfo text(kTEXT, false, kENCODING_NONE);
+  const std::vector<TargetInfo> targets{{true, kSAMPLE, text, text, true, false}};
+  auto desc = perfect_hash_one_col_desc(targets, 8, 7, 7, {8});
+  desc.setHasKeylessHash(false);
+  ASSERT_EQ(size_t{1}, desc.getEntryCount());
+  ASSERT_EQ(3 * sizeof(int64_t), desc.getRowSize());
+  auto owner = std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(),
+                                                   Executor::UNITARY_EXECUTOR_ID);
+  for (const bool pipeline : {false, true}) {
+    g_enable_result_reduction_pipeline = pipeline;
+    for (const bool is_null : {true, false}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "pipeline=" << pipeline << " null=" << is_null);
+      std::vector<std::string> payloads;
+      if (!is_null) {
+        payloads.emplace_back("");
+      }
+      ResultSet rows(targets, ExecutorDeviceType::CPU, desc, owner, 0, 0);
+      const auto storage = rows.allocateStorage({0, 0});
+      auto* fields = reinterpret_cast<int64_t*>(storage->getUnderlyingBuffer());
+      fields[0] = 7;  // Occupied group, irrespective of its aggregate value.
+      fields[1] = is_null ? -1 : 0;
+      fields[2] = 0;
+      storage->rewriteAggregateBufferOffsets(payloads);
+      rows.setSeparateVarlenStorageValid(true);
+      if (is_null) {
+        // With no payloads the rewriter leaves the serialized NULL index in place.
+        ASSERT_EQ(int64_t{-1}, fields[1]);
+      } else {
+        ASSERT_EQ(reinterpret_cast<int64_t>(payloads.front().c_str()), fields[1]);
+      }
+      const auto row = rows.getNextRow(false, false);
+      ASSERT_EQ(size_t{1}, row.size());
+      const auto value = v<NullableString>(row.front());
+      if (is_null) {
+        const auto ptr = boost::get<void*>(&value);
+        ASSERT_TRUE(ptr);
+        EXPECT_EQ(nullptr, *ptr);
+      } else {
+        const auto str = boost::get<std::string>(&value);
+        ASSERT_TRUE(str);
+        EXPECT_TRUE(str->empty());
+      }
+      EXPECT_TRUE(rows.getNextRow(false, false).empty());
+    }
+  }
+}
+
 TEST(MoreReduce, OffsetRewrite) {
   std::vector<TargetInfo> target_infos;
   SQLTypeInfo bigint_ti(kBIGINT, false);
