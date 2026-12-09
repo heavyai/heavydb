@@ -487,9 +487,11 @@ TEST(SparseArrowDictionary, StoredAndTransientIdsAcrossSegments) {
   const TargetInfo target{false, kMIN, text, SQLTypeInfo(kNULLT), false, false};
   QueryMemoryDescriptor desc(QueryDescriptionType::Projection, 0, 0, false, {8});
   desc.setEntryCount(n);
+  desc.setAvailableCpuThreads(2);
   desc.addColSlotInfo({{4, 8}});
   desc.addColSlotInfo({{4, 8}});
-  auto rows = std::make_shared<ResultSet>(std::vector<TargetInfo>{target, target},
+  desc.addColSlotInfo({{4, 8}});
+  auto rows = std::make_shared<ResultSet>(std::vector<TargetInfo>{target, target, target},
                                           ExecutorDeviceType::CPU,
                                           desc,
                                           owner,
@@ -501,6 +503,7 @@ TEST(SparseArrowDictionary, StoredAndTransientIdsAcrossSegments) {
     write_int(row, r, 8);
     write_int(row + desc.getColOffInBytes(0), r % 2 ? transient : stored, 8);
     write_int(row + desc.getColOffInBytes(1), r % 3 ? stored : null_id, 8);
+    write_int(row + desc.getColOffInBytes(2), transient, 8);
   }
   for (const bool pipeline : {false, true}) {
     SCOPED_TRACE(pipeline);
@@ -522,19 +525,19 @@ TEST(SparseArrowDictionary, StoredAndTransientIdsAcrossSegments) {
       }
       EXPECT_TRUE(expected.empty());
     }
-    // Force the sparse path for both columns even though the dictionary is tiny.
+    // Force three sparse builders with a worker allowance of two.
     ArrowResultSetConverter converter(rows,
                                       nullptr,
                                       ExecutorDeviceType::CPU,
                                       0,
-                                      {"a", "b"},
+                                      {"a", "b", "c"},
                                       -1,
                                       ArrowTransport::WIRE,
                                       std::numeric_limits<size_t>::max(),
                                       0.0);
     const auto batch = converter.convertToArrow();
     ASSERT_EQ(static_cast<int64_t>(n), batch->num_rows());
-    for (int c = 0; c < 2; ++c) {
+    for (int c = 0; c < 3; ++c) {
       const auto col =
           std::dynamic_pointer_cast<arrow::DictionaryArray>(batch->column(c));
       ASSERT_TRUE(col);
@@ -543,13 +546,14 @@ TEST(SparseArrowDictionary, StoredAndTransientIdsAcrossSegments) {
       ASSERT_TRUE(values);
       ASSERT_EQ(c ? 1 : 2, values->length());
       for (size_t r = 0; r < n; ++r) {
-        const bool is_null = c && r % 3 == 0;
+        const bool is_null = c == 1 && r % 3 == 0;
         ASSERT_EQ(is_null, col->IsNull(r));
         if (!is_null) {
           const auto idx = col->GetValueIndex(r);
           ASSERT_GE(idx, 0);
           ASSERT_LT(idx, values->length());
-          ASSERT_EQ(!c && r % 2 ? "transient" : "stored", values->GetString(idx));
+          ASSERT_EQ(c == 2 || (c == 0 && r % 2) ? "transient" : "stored",
+                    values->GetString(idx));
         }
       }
     }

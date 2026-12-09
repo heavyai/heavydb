@@ -774,33 +774,44 @@ std::shared_ptr<arrow::RecordBatch> ArrowResultSetConverter::getArrowBatch(
         &sparse_dictionary_values[i];
   }
 
-  // Create array builders
-  const bool parallel_sparse_dictionary_builders =
-      result_row_count > 10000 && sparse_dictionary_columns.size() > 1;
-  std::vector<std::future<void>> sparse_dictionary_builder_tasks;
-  sparse_dictionary_builder_tasks.reserve(sparse_dictionary_columns.size());
-  const auto parent_thread_local_ids = logger::thread_local_ids();
+  const auto initialize_builder = [&](size_t i) {
+    initializeColumnBuilder(builders[i],
+                            col_types[i],
+                            i,
+                            schema->field(i),
+                            sparse_dictionary_values_by_column[i]);
+  };
+  const size_t sparse_workers =
+      g_enable_result_reduction_pipeline && result_row_count > 10000
+          ? std::min({sparse_dictionary_columns.size(),
+                      results_->getQueryMemDesc().getAvailableCpuThreads(),
+                      static_cast<size_t>(cpu_threads())})
+          : 0;
   for (size_t i = 0; i < col_count; ++i) {
-    if (parallel_sparse_dictionary_builders && sparse_dictionary_values_by_column[i]) {
-      sparse_dictionary_builder_tasks.emplace_back(std::async(std::launch::async, [&, i] {
-        logger::LocalIdsScopeGuard lisg = parent_thread_local_ids.setNewThreadId();
-        DEBUG_TIMER_NEW_THREAD(parent_thread_local_ids.thread_id_);
-        initializeColumnBuilder(builders[i],
-                                col_types[i],
-                                i,
-                                schema->field(i),
-                                sparse_dictionary_values_by_column[i]);
-      }));
-    } else {
-      initializeColumnBuilder(builders[i],
-                              col_types[i],
-                              i,
-                              schema->field(i),
-                              sparse_dictionary_values_by_column[i]);
+    if (sparse_workers <= 1 || !sparse_dictionary_values_by_column[i]) {
+      initialize_builder(i);
     }
   }
-  for (auto& task : sparse_dictionary_builder_tasks) {
-    task.get();
+  if (sparse_workers > 1) {
+    const auto build_sparse = [&](size_t worker) {
+      for (size_t i = worker; i < sparse_dictionary_columns.size(); i += sparse_workers) {
+        initialize_builder(sparse_dictionary_columns[i]);
+      }
+    };
+    const auto parent_thread_local_ids = logger::thread_local_ids();
+    std::vector<std::future<void>> tasks;
+    tasks.reserve(sparse_workers - 1);
+    for (size_t worker = 1; worker < sparse_workers; ++worker) {
+      tasks.emplace_back(std::async(std::launch::async, [&, worker] {
+        logger::LocalIdsScopeGuard lisg = parent_thread_local_ids.setNewThreadId();
+        DEBUG_TIMER_NEW_THREAD(parent_thread_local_ids.thread_id_);
+        build_sparse(worker);
+      }));
+    }
+    build_sparse(0);
+    for (auto& task : tasks) {
+      task.get();
+    }
   }
 
   // TODO(miyu): speed up for columnar buffers
