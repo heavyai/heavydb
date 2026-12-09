@@ -1037,9 +1037,26 @@ CountDistinctDescriptors init_count_distinct_descriptors(
       if (g_enable_watchdog && !(arg_range_info.isEmpty()) &&
           worst_case_num_groups > too_many_entries &&
           count_distinct_impl_type == CountDistinctImplType::UnorderedSet) {
-        throw WatchdogException(
-            "Detect too many input entries for set-based count distinct operator under "
-            "the watchdog");
+        // A completed baseline hash table may contain far fewer rows than bins.
+        // Refine a would-be refusal only for a non-expanding scan of that result.
+        const auto* arg_col =
+            dynamic_cast<const Analyzer::ColumnVar*>(agg_expr->get_arg());
+        const bool simple_scan =
+            query_infos.size() == 1 && ra_exe_unit.input_descs.size() == 1 &&
+            ra_exe_unit.join_quals.empty() && !ra_exe_unit.union_all && arg_col &&
+            arg_col->get_rte_idx() == 0 &&
+            arg_col->getTableKey() == query_infos.front().table_key &&
+            std::all_of(ra_exe_unit.groupby_exprs.begin(),
+                        ra_exe_unit.groupby_exprs.end(),
+                        [](const auto& key) {
+                          return dynamic_cast<const Analyzer::ColumnVar*>(key.get());
+                        });
+        if (!simple_scan || !materialized_baseline_fits_row_limit(query_infos.front(),
+                                                                  too_many_entries)) {
+          throw WatchdogException(
+              "Detect too many input entries for set-based count distinct operator under "
+              "the watchdog");
+        }
       }
       count_distinct_descriptors.emplace_back(
           CountDistinctDescriptor{count_distinct_impl_type,

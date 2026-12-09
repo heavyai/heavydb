@@ -810,6 +810,23 @@ std::optional<ChunkMetadataMap> synthesize_lazy_fetch_source_metadata(
 }
 }  // namespace
 
+bool materialized_baseline_fits_row_limit(const InputTableInfo& input,
+                                          const size_t limit) {
+  if (input.table_key.table_id >= 0 || input.info.fragments.size() != 1) {
+    return false;
+  }
+  const auto* rows = input.info.fragments.front().resultSet;
+  if (!rows || rows->getDeviceType() != ExecutorDeviceType::CPU ||
+      rows->hasDeviceBufferOwnership() || !rows->getStorage() ||
+      rows->getQueryDescriptionType() != QueryDescriptionType::GroupByBaselineHash ||
+      rows->hasMultipleStorages() || rows->isTruncated() ||
+      !rows->isPermutationBufferEmpty()) {
+    return false;
+  }
+  // Count occupied bins without decoding targets or moving the row cursor.
+  return rows->rowCount(/*force_parallel=*/true) <= limit;
+}
+
 bool can_synthesize_fragment_bounds(const ResultSet& rows) {
   // Metadata synthesis visits every target, not just the filtered column.
   for (size_t col = 0; col < rows.colCount(); ++col) {

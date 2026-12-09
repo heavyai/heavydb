@@ -4355,6 +4355,14 @@ TEST(Reduce, BaselineKernelDestinationRequiresSpaceForTheUnion) {
                          ResultSetManager::BaselineDestination::ReuseKernelTableIfItFits);
       ASSERT_EQ(c.reuse, result == a.get());
       ASSERT_EQ(c.final_capacity, result->entryCount());
+      InputTableInfo temporary{{0, -1}, {}};
+      auto& fragment = temporary.info.fragments.emplace_back();
+      fragment.resultSet = result;
+      fragment.resultSetMutex = std::make_shared<std::mutex>();
+      ASSERT_GT(temporary.info.getNumTuplesUpperBound(), expected.size());
+      ASSERT_TRUE(materialized_baseline_fits_row_limit(temporary, expected.size()));
+      ASSERT_FALSE(materialized_baseline_fits_row_limit(temporary, expected.size() - 1));
+      EXPECT_EQ(c.final_capacity, temporary.info.getNumTuplesUpperBound());
       ASSERT_EQ(expected.size(), result->rowCount());
       const auto n = result->entryCount();
       auto data = reinterpret_cast<int64_t*>(result->getStorage()->getUnderlyingBuffer());
