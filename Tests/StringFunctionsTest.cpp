@@ -815,6 +815,28 @@ TEST_P(StringFunctionTest, RegexpSubstr4Args) {
        {"sue.smith@example.com"}});
 }
 
+TEST_P(StringFunctionTest, RegexpSubstrNegativeOccurrenceCaptures) {
+  const std::string drop = "DROP TABLE IF EXISTS regexp_capture_cases;";
+  sql(drop);
+  ScopeGuard cleanup = [&] { sql(drop); };
+  sql("CREATE TABLE regexp_capture_cases(id INT NOT NULL,s TEXT ENCODING DICT(32));");
+  sql("INSERT INTO regexp_capture_cases VALUES (1,'A1 B C333'),(2,'D44'),(3,NULL);");
+
+  const std::string prefix = "REGEXP_SUBSTR(s,'([A-Z])([0-9]+)?',1,";
+  const auto capture = [&](int occurrence, int group) {
+    return prefix + std::to_string(occurrence) + ",'ce'," + std::to_string(group) + ")";
+  };
+  sqlAndCompareResult("SELECT " + capture(-1, 2) + "," + capture(-2, 1) + "," +
+                          capture(-3, 1) + "," + capture(-4, 1) + "," + capture(-2, 2) +
+                          "," + capture(1, 2) + "," + prefix +
+                          "-1) FROM regexp_capture_cases ORDER BY id;",
+                      {{"333", "B", "A", Null, Null, "1", "C333"},
+                       {"44", Null, Null, Null, Null, "44", "D44"},
+                       {Null, Null, Null, Null, Null, Null, Null}});
+  sqlAndCompareResult("SELECT REGEXP_MATCH('Q7 R88','([A-Z])([0-9]+)',1,-2,'ce',2);",
+                      {{"7"}});
+}
+
 // 5th arg is regex params, 6th is sub-match index if 'e' is specified as regex param
 TEST_P(StringFunctionTest, RegexpSubstr5Or6Args) {
   // case sensitive

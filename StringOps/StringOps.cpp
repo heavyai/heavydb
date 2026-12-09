@@ -673,22 +673,21 @@ NullableStrType RegexpSubstr::operator()(const std::string& str) const {
   std::string::const_iterator search_start(str.cbegin() + wrapped_start);
   boost::smatch match;
   while (boost::regex_search(search_start, str.cend(), match, regex_pattern_)) {
-    if (match_idx++ == occurrence_) {
-      if (sub_match_info_.first) {
-        return RegexpSubstr::get_sub_match(match, sub_match_info_);
+    const bool selected = match_idx++ == occurrence_;
+    if (selected || occurrence_ < 0) {
+      auto value =
+          sub_match_info_.first ? get_sub_match(match, sub_match_info_) : match.str();
+      if (selected) {
+        return value;
       }
-      return NullableStrType(match[0]);
+      regex_matches.emplace_back(std::move(value));
     }
-    regex_matches.emplace_back(match[0]);
     search_start =
         match.suffix().first;  // Move to position after last char of matched string
   }
   const int64_t wrapped_match = occurrence_ >= 0 ? occurrence_ : match_idx + occurrence_;
   if (wrapped_match < 0 || wrapped_match >= match_idx) {
     return NullableStrType();
-  }
-  if (sub_match_info_.first) {
-    return RegexpSubstr::get_sub_match(match, sub_match_info_);
   }
   return regex_matches[wrapped_match];
 }
