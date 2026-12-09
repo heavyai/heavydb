@@ -14,6 +14,7 @@
 #include <exception>
 #include <fstream>
 #include <future>
+#include <optional>
 #include <stdexcept>
 #ifdef ENABLE_TBB
 #include <tbb/task_group.h>
@@ -1150,6 +1151,63 @@ size_t process_anon_rss_mb() {
   return 0;
 }
 
+struct SetInitRun {
+  size_t base_mb{0};  // RSS before the query
+  size_t kill_mb{0};  // RSS when the kill was issued (0 if it never was)
+  size_t peak_mb{0};  // highest RSS seen while the query ran (after the kill, if any)
+  bool finished_before_kill{false};
+  bool no_executor_found{false};
+  std::exception_ptr error;
+};
+
+// Runs the set-based COUNT(DISTINCT) query on t_cd_init_kill, sampling the process RSS
+// until it ends. With `kill_at_growth_mb`, issues KILL QUERY once RSS has grown by that
+// much.
+SetInitRun run_set_init_query(const std::optional<size_t> kill_at_growth_mb) {
+  auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+  const std::string session = generate_random_string(32);
+  // Return heap freed by earlier queries to the OS, so that the sets' growth shows in
+  // RSS instead of being served from pages the process already holds.
+  malloc_trim(0);
+  SetInitRun run;
+  run.base_mb = run.peak_mb = process_anon_rss_mb();
+  std::atomic<bool> done{false};
+  auto query_future = std::async(std::launch::async, [&] {
+    try {
+      run_query(
+          "SELECT k, COUNT(DISTINCT d), COUNT(DISTINCT d + 1), COUNT(DISTINCT d + 2), "
+          "COUNT(DISTINCT d + 3) FROM t_cd_init_kill GROUP BY k;",
+          ExecutorDeviceType::CPU,
+          session);
+    } catch (...) {
+      run.error = std::current_exception();
+    }
+    done.store(true);
+  });
+  ScopeGuard wait_for_query = [&query_future] { query_future.wait(); };
+
+  if (kill_at_growth_mb) {
+    while (!done.load() && process_anon_rss_mb() < run.base_mb + *kill_at_growth_mb) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    run.finished_before_kill = done.load();
+    const auto executor_ids = executor->getExecutorIdsRunningQuery(session);
+    run.no_executor_found = executor_ids.empty();
+    if (!run.finished_before_kill && !run.no_executor_found) {
+      run.kill_mb = process_anon_rss_mb();
+      run.peak_mb = run.kill_mb;
+      for (const auto executor_id : executor_ids) {
+        Executor::getExecutor(executor_id)->interrupt(session, session);
+      }
+    }
+  }
+  while (!done.load()) {
+    run.peak_mb = std::max(run.peak_mb, process_anon_rss_mb());
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  return run;
+}
+
 }  // namespace
 
 // Initializing the output buffer of a set-based COUNT(DISTINCT) allocates one set per
@@ -1162,54 +1220,28 @@ TEST(Interrupt, Kill_During_CountDistinct_Set_Init) {
   // in the init loop, growth after the kill is several hundred MB.
   constexpr size_t kMaxGrowthAfterKillMb = 300;
 
-  auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
-  const std::string session = generate_random_string(32);
-  // Return heap freed by earlier queries to the OS, so that the sets' growth shows in
-  // RSS instead of being served from pages the process already holds.
-  malloc_trim(0);
-  const size_t base_mb = process_anon_rss_mb();
-  std::atomic<bool> done{false};
-  std::exception_ptr query_error;
-  auto query_future = std::async(std::launch::async, [&] {
-    try {
-      run_query(
-          "SELECT k, COUNT(DISTINCT d), COUNT(DISTINCT d + 1), COUNT(DISTINCT d + 2), "
-          "COUNT(DISTINCT d + 3) FROM t_cd_init_kill GROUP BY k;",
-          ExecutorDeviceType::CPU,
-          session);
-    } catch (...) {
-      query_error = std::current_exception();
-    }
-    done.store(true);
-  });
-  ScopeGuard wait_for_query = [&query_future] { query_future.wait(); };
+  // Without a kill the query must grow past the kill point plus the allowed growth
+  // after it, otherwise the bound below could not fail in this environment.
+  const auto uninterrupted = run_set_init_query(std::nullopt);
+  ASSERT_FALSE(uninterrupted.error) << "the uninterrupted query failed";
+  ASSERT_GT(uninterrupted.peak_mb - uninterrupted.base_mb,
+            kKillAtGrowthMb + kMaxGrowthAfterKillMb)
+      << "the uninterrupted query's memory grew too little to tell a kill from a "
+         "completed run";
 
-  while (!done.load() && process_anon_rss_mb() < base_mb + kKillAtGrowthMb) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-  }
-  ASSERT_FALSE(done.load()) << "query finished before its memory grew by "
-                            << kKillAtGrowthMb << " MB";
-  const auto executor_ids = executor->getExecutorIdsRunningQuery(session);
-  ASSERT_FALSE(executor_ids.empty()) << "no executor is running the query's kernels";
-  const size_t kill_mb = process_anon_rss_mb();
-  for (const auto executor_id : executor_ids) {
-    Executor::getExecutor(executor_id)->interrupt(session, session);
-  }
-  size_t peak_mb = kill_mb;
-  while (!done.load()) {
-    peak_mb = std::max(peak_mb, process_anon_rss_mb());
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-  }
-
-  ASSERT_TRUE(query_error) << "query was not interrupted";
+  const auto killed = run_set_init_query(kKillAtGrowthMb);
+  ASSERT_FALSE(killed.finished_before_kill)
+      << "query finished before its memory grew by " << kKillAtGrowthMb << " MB";
+  ASSERT_FALSE(killed.no_executor_found) << "no executor is running the query's kernels";
+  ASSERT_TRUE(killed.error) << "query was not interrupted";
   try {
-    std::rethrow_exception(query_error);
+    std::rethrow_exception(killed.error);
   } catch (const std::exception& e) {
     EXPECT_NE(std::string(e.what()).find("interrupted"), std::string::npos) << e.what();
   }
-  EXPECT_LE(peak_mb - kill_mb, kMaxGrowthAfterKillMb)
-      << "memory kept growing after KILL QUERY (killed at +" << (kill_mb - base_mb)
-      << " MB)";
+  EXPECT_LE(killed.peak_mb - killed.kill_mb, kMaxGrowthAfterKillMb)
+      << "memory kept growing after KILL QUERY (killed at +"
+      << (killed.kill_mb - killed.base_mb) << " MB)";
 }
 
 #ifdef ENABLE_TBB

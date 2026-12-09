@@ -532,10 +532,12 @@ class CountDistinctSetMemoryTest : public ::testing::Test {
  protected:
   static constexpr size_t kNumGroups = 200000;
 
-  // Sized from the query, not from a measurement: with one group-by entry per key, the
-  // output buffer of the queries below is about 16-24 bytes per group (3-5 MB) and the
-  // set heap about 70 bytes per group (14 MB). A limit between the two admits the
-  // buffer alone but not buffer plus sets, with margin on both sides.
+  // Derived from the query shape, 200000 groups with one perfect-hash entry each (the
+  // sizes can be read from Execute.cpp's VLOG(1) of the per-kernel request):
+  //  - output buffer: about 16 bytes per entry, 3.2 MB
+  //  - set heap: kCountDistinctSetHeapBytesPerEntry (80 bytes) per entry, 16 MB
+  // So the buffer alone needs 3.2 MB and buffer plus sets 19.2 MB. 9 MB admits the first
+  // but not the second, with about 2x margin on both sides; 256 MB is far above both.
   static constexpr size_t kLimitBetweenBufferAndSets = 9 * 1000 * 1000;
   static constexpr size_t kLimitAboveBoth = 256 * 1000 * 1000;
 
@@ -550,21 +552,28 @@ class CountDistinctSetMemoryTest : public ::testing::Test {
                 ExecutorResourceMgr_Namespace::ResourceType::CPU_RESULT_MEM)
             .second;
 
-    run_ddl_statement("DROP TABLE IF EXISTS count_distinct_set_mem;");
-    run_ddl_statement("CREATE TABLE count_distinct_set_mem (k INT, d DOUBLE);");
     for (size_t i = 0; i < kNumGroups; ++i) {
       csv_ << i << ", " << i << ".5\n";  // every group has one distinct value
     }
     csv_.close();
+    createTable();
+  }
+
+  // (Re)creates count_distinct_set_mem from csv_. A fragment_size of 0 keeps the default.
+  void createTable(const size_t fragment_size = 0) {
+    run_ddl_statement("DROP TABLE IF EXISTS count_distinct_set_mem;");
+    run_ddl_statement(
+        "CREATE TABLE count_distinct_set_mem (k INT, d DOUBLE)" +
+        (fragment_size ? " WITH (fragment_size = " + std::to_string(fragment_size) + ")"
+                       : std::string()) +
+        ";");
     run_ddl_statement("COPY count_distinct_set_mem FROM '" + csv_.path() +
                       "' WITH (header='false');");
   }
 
   void TearDown() override {
     if (resource_mgr_) {
-      resource_mgr_->set_resource(
-          ExecutorResourceMgr_Namespace::ResourceType::CPU_RESULT_MEM,
-          original_cpu_result_mem_);
+      setCpuResultMemLimit(original_cpu_result_mem_);
     }
     run_ddl_statement("DROP TABLE IF EXISTS count_distinct_set_mem;");
   }
@@ -574,10 +583,13 @@ class CountDistinctSetMemoryTest : public ::testing::Test {
         ExecutorResourceMgr_Namespace::ResourceType::CPU_RESULT_MEM, bytes);
   }
 
-  // COUNT(*) of the groups, and with `with_sum` also SUM(c) (BIGINT, so only for COUNT).
-  static std::string groupByQuery(const std::string& agg, const bool with_sum) {
-    return std::string("SELECT COUNT(*)") + (with_sum ? ", SUM(c)" : "") +
-           " FROM (SELECT k, " + agg + " AS c FROM count_distinct_set_mem GROUP BY k) x;";
+  // Builds SELECT COUNT(*), SUM(c) over `SELECT k, <agg> AS c ... GROUP BY k`: the number
+  // of groups and the sum of the per-group aggregate. SUM(c) keeps the aggregate in the
+  // plan (the planner drops one that nothing reads) and, for COUNT(DISTINCT), checks the
+  // values. c must be an integer because run() reads int64 values.
+  static std::string groupByQuery(const std::string& agg) {
+    return "SELECT COUNT(*), SUM(c) FROM (SELECT k, " + agg +
+           " AS c FROM count_distinct_set_mem GROUP BY k) x;";
   }
 
   // Runs on CPU: a set-based COUNT(DISTINCT) cannot run on GPU and is retried there
@@ -604,12 +616,12 @@ TEST_F(CountDistinctSetMemoryTest, RejectedWhenSetHeapExceedsLimit) {
   setCpuResultMemLimit(kLimitBetweenBufferAndSets);
 
   // Same group-by without a set-based aggregate needs only the output buffer.
-  const auto control = run(groupByQuery("MAX(d)", /*with_sum=*/false));
-  ASSERT_EQ(control.size(), size_t(1));
+  const auto control = run(groupByQuery("MAX(k)"));
+  ASSERT_EQ(control.size(), size_t(2));
   EXPECT_EQ(control[0], static_cast<int64_t>(kNumGroups));
 
   try {
-    run(groupByQuery("COUNT(DISTINCT d)", /*with_sum=*/true));
+    run(groupByQuery("COUNT(DISTINCT d)"));
     FAIL() << "Expected the query to be rejected for needing too much CPU result memory";
   } catch (const std::runtime_error& e) {
     EXPECT_NE(std::string(e.what()).find("CPU result memory"), std::string::npos)
@@ -623,7 +635,7 @@ TEST_F(CountDistinctSetMemoryTest, RejectedWhenSetHeapExceedsLimit) {
 
 TEST_F(CountDistinctSetMemoryTest, RunsWhenWithinLimit) {
   setCpuResultMemLimit(kLimitAboveBoth);
-  const auto result = run(groupByQuery("COUNT(DISTINCT d)", /*with_sum=*/true));
+  const auto result = run(groupByQuery("COUNT(DISTINCT d)"));
   ASSERT_EQ(result.size(), size_t(2));
   EXPECT_EQ(result[0], static_cast<int64_t>(kNumGroups));
   EXPECT_EQ(result[1], static_cast<int64_t>(kNumGroups));  // one distinct d per group
@@ -633,20 +645,12 @@ TEST_F(CountDistinctSetMemoryTest, RunsWhenWithinLimit) {
 // shrink the slot count. One slot's buffer plus sets still exceeds the limit, so the
 // query must be rejected with the message that explains why fewer slots cannot help.
 TEST_F(CountDistinctSetMemoryTest, RejectedWhenOneSlotExceedsLimit) {
-  run_ddl_statement("DROP TABLE IF EXISTS count_distinct_set_mem_frags;");
-  run_ddl_statement(
-      "CREATE TABLE count_distinct_set_mem_frags (k INT, d DOUBLE) WITH "
-      "(fragment_size = 50000);");
-  ScopeGuard drop_table = [] {
-    run_ddl_statement("DROP TABLE IF EXISTS count_distinct_set_mem_frags;");
-  };
-  run_ddl_statement("COPY count_distinct_set_mem_frags FROM '" + csv_.path() +
-                    "' WITH (header='false');");
+  // Four fragments of 50000 rows, so the step requests several CPU slots.
+  createTable(/*fragment_size=*/50000);
   setCpuResultMemLimit(kLimitBetweenBufferAndSets);
 
   try {
-    run("SELECT COUNT(*), SUM(c) FROM (SELECT k, COUNT(DISTINCT d) AS c FROM "
-        "count_distinct_set_mem_frags GROUP BY k) x;");
+    run(groupByQuery("COUNT(DISTINCT d)"));
     FAIL() << "Expected the query to be rejected for needing too much CPU result memory";
   } catch (const std::runtime_error& e) {
     EXPECT_NE(std::string(e.what()).find("even a single CPU slot needs"),

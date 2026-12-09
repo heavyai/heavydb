@@ -11,6 +11,11 @@ dev-tools/dev.sh test count-distinct-memory
 BUILD_DIR=<dir with bin/heavydb bin/initheavy bin/heavysql> scripts/ci/run_count_distinct_memory.sh
 ```
 
+It is a shell harness, not a gtest, because it needs to start and restart its own servers
+with different memory pools, sample the server process's RSS, kill it above a cap, and
+issue `KILL QUERY` from a second session. The deterministic parts of the same fixes are
+covered in C++ by `GroupByTest`, `RuntimeInterruptTest` and `ExecutorResourceMgrTest`.
+
 On a GPU runner the server runs in GPU mode, so the query is planned for GPU, cannot run
 there (set-based COUNT(DISTINCT)) and is retried on CPU; the run reports how many
 retries it saw. `GPU=0` forces CPU mode. Faster, deterministic coverage of the same fix lives in
