@@ -9,6 +9,8 @@
 
 #include "../Shared/DateTimeParser.h"
 
+#include "Fragmenter/AbstractFragmenter.h"
+#include "QueryEngine/RelAlgExecutor.h"
 #include "QueryEngine/ResultSet.h"
 #include "QueryEngine/TableFunctions/TableFunctionManager.h"
 #include "QueryRunner/QueryRunner.h"
@@ -652,6 +654,64 @@ TEST_F(TableFunctions, CursorIncludesLastUnevenFragment) {
     for (size_t i = 0; i < values.size(); ++i) {
       EXPECT_NEAR(1.1 * i, values[i], 1e-10);
     }
+  });
+}
+
+TEST_F(TableFunctions, PhysicalCursorIncludesAllFragments) {
+  ScopeGuard restore = [deferred = g_enable_deferred_lazy_fetch] {
+    g_enable_deferred_lazy_fetch = deferred;
+  };
+  g_enable_deferred_lazy_fetch = false;
+  run_ddl_statement("CREATE TABLE tf_physical_cursor(d DOUBLE) WITH (fragment_size=2);");
+  ScopeGuard drop = [] { run_ddl_statement("DROP TABLE tf_physical_cursor;"); };
+  run_multiple_agg("INSERT INTO tf_physical_cursor VALUES (11),(22),(33),(44),(55);",
+                   ExecutorDeviceType::CPU);
+  const auto catalog = QR::get()->getCatalog();
+  const auto td = catalog->getMetadataForTable("tf_physical_cursor");
+  ASSERT_TRUE(td && td->fragmenter);
+  const auto info = td->fragmenter->getFragmentsForQuery();
+  std::vector<size_t> sizes;
+  for (const auto& fragment : info.fragments) {
+    sizes.push_back(fragment.getNumTuples());
+  }
+  ASSERT_EQ((std::vector<size_t>{2, 2, 1}), sizes);
+
+  // SQL normally projects the cursor to a temporary. Feed the same UDTF a
+  // native scan without an intervening projection. The outer SQL-style
+  // projection consumes the returned values, not the physical cursor input.
+  const auto plan = std::string(R"({"rels":[
+    {"id":"0","relOp":"LogicalTableScan","fieldNames":["d"],"table":[")") +
+                    catalog->getCurrentDB().dbName +
+                    R"(","tf_physical_cursor"],"inputs":[]},
+    {"id":"1","relOp":"LogicalTableFunctionScan","invocation":{"op":"row_copier",
+     "operands":[{"op":"CAST","operands":[{"input":0}],"type":{"type":"CURSOR","nullable":false}},
+                 {"literal":1,"type":"DECIMAL","target_type":"INTEGER","scale":0,
+                  "precision":1,"type_scale":0,"type_precision":10}],
+     "type":[{"type":"DOUBLE","nullable":true,"name":"out0"}]},
+     "rowType":[{"type":"DOUBLE","nullable":true,"name":"out0"}]},
+    {"id":"2","relOp":"LogicalProject","fields":["twice"],
+     "exprs":[{"op":"+","operands":[{"input":0},{"input":0}],
+               "type":{"type":"DOUBLE","nullable":true}}]}]})";
+  check_fragment_fetch_modes([&](ExecutorDeviceType dt, bool) {
+    const auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+    RelAlgExecutor ra(executor.get(), plan, *QR::get()->getSession());
+    auto rows = ra.executeRelAlgQuery(CompilationOptions::defaults(dt),
+                                      QR::defaultExecutionOptionsForRunSQL(),
+                                      false,
+                                      false,
+                                      nullptr)
+                    .getRows();
+    ASSERT_EQ(dt, rows->getDeviceType());
+    ASSERT_EQ(5u, rows->rowCount());
+    std::vector<double> values;
+    for (size_t i = 0; i < 5; ++i) {
+      const auto row = rows->getNextRow(false, false);
+      ASSERT_EQ(1u, row.size());
+      values.push_back(TestHelpers::v<double>(row.front()));
+    }
+    EXPECT_TRUE(rows->getNextRow(false, false).empty());
+    std::sort(values.begin(), values.end());
+    EXPECT_EQ((std::vector<double>{22., 44., 66., 88., 110.}), values);
   });
 }
 

@@ -122,9 +122,6 @@ ResultSetPtr TableFunctionExecutionContext::execute(
   std::vector<const int8_t*> input_str_dict_proxy_ptrs;
   std::optional<size_t> input_num_rows;
   std::map<shared::TableKey, const TableFragments*> all_tables_fragments;
-  for (const auto& table_info : table_infos) {
-    all_tables_fragments.emplace(table_info.table_key, &table_info.info.fragments);
-  }
 
   int col_index = -1;
   // TODO: col_list_bufs are allocated on CPU memory, so UDTFs with column_list
@@ -170,6 +167,7 @@ ResultSetPtr TableFunctionExecutionContext::execute(
                                                 chunks_owner,
                                                 column_fetcher.columnarized_table_cache_);
       } else if (cd) {
+        all_tables_fragments.emplace(table_key, &fragments);
         col_buf = column_fetcher.getAllTableColumnFragments(table_key,
                                                             column_key.column_id,
                                                             all_tables_fragments,
@@ -774,8 +772,7 @@ ResultSetPtr TableFunctionExecutionContext::launchGpuCode(
       ExecutorDeviceType::GPU,
       (allocated_output_row_count == 0 ? 1 : allocated_output_row_count),
       std::vector<std::vector<const int8_t*>>{col_buf_ptrs},
-      ColumnBufferLayouts{std::vector<ColumnBufferLayout>(col_buf_ptrs.size(),
-                                                          ColumnBufferLayout::Fragment)},
+      ColumnBufferLayouts{},  // Default Fragment layout; UDTF outputs aren't lazy.
       std::vector<std::vector<uint64_t>>{{0}},  // frag offsets
       row_set_mem_owner_,
       device_allocator,

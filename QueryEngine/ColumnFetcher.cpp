@@ -825,7 +825,10 @@ std::pair<const int8_t*, size_t> ColumnFetcher::getOneColumnFragment(
       if (cached_result_it == frag_id_to_result.end() ||
           !has_column_buffer(cached_result_it->second, column_key.column_id)) {
         std::vector<size_t> selected_column_indices;
-        if (const auto result_set_column_cache = executor->activeResultSetColumnCache()) {
+        if (const auto result_set_column_cache =
+                temporary_table->hasDeferredLazyFetchChunks()
+                    ? executor->activeResultSetColumnCache()
+                    : nullptr) {
           if (const auto selection =
                   result_set_column_cache->getColumnSelection(temporary_table.get());
               selection &&
@@ -2855,7 +2858,9 @@ const int8_t* ColumnFetcher::getResultSetColumn(
       auto cached_result_it = frag_id_to_result.find(frag_id);
       if (cached_result_it == frag_id_to_result.end() ||
           !has_column_buffer(cached_result_it->second, col_id)) {
-        const auto selection_it = result_set_column_selections_.find(buffer.get());
+        const auto selection_it = buffer->hasDeferredLazyFetchChunks()
+                                      ? result_set_column_selections_.find(buffer.get())
+                                      : result_set_column_selections_.end();
         auto selected_column_indices = selection_it == result_set_column_selections_.end()
                                            ? std::vector<size_t>{}
                                            : selection_it->second;
