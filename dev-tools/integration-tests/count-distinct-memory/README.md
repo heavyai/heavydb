@@ -15,7 +15,7 @@ On a GPU runner the server runs in GPU mode, so the query is planned for GPU, ca
 there (set-based COUNT(DISTINCT)) and is retried on CPU; the run reports how many
 retries it saw. `GPU=0` forces CPU mode. Faster, deterministic coverage of the same fix lives in
 the in-process gtests `CountDistinctSetMemoryTest` (`Tests/GroupByTest.cpp`) and
-`Interrupt.StatusReturnsToKernelAfterEstimatorStep` (`Tests/RuntimeInterruptTest.cpp`); these
+`Interrupt.Status_Returns_To_Kernel_After_Estimator_Step` (`Tests/RuntimeInterruptTest.cpp`); these
 checks add what only a real server shows.
 
 | Check | Desired behaviour |

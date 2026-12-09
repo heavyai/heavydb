@@ -13,6 +13,10 @@
 #                RSS_CAP_MB safety cap: the harness SIGKILLs the server above this RSS,
 #                           and reports it as "oom-killed" (default 6000)
 
+# No -e / pipefail on purpose: this harness expects many commands to return non-zero
+# (kill -0 as a liveness probe, kill/wait on an already-finished query, grep misses, and
+# teardown that runs when nothing is left to stop), and a failure must not skip the
+# cleanup. Results are recorded per test instead. -u still catches unset variables.
 set -u
 
 : "${BUILD_DIR:?set BUILD_DIR to a build directory with bin/heavydb}"
