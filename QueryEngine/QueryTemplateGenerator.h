@@ -20,6 +20,7 @@ std::tuple<llvm::Function*, llvm::CallInst*> query_template(
     const bool is_estimate_query,
     const bool use_selected_rowids,
     const GpuSharedMemoryContext& gpu_smem_context,
+    const bool allow_scalar_shared_sum,
     const std::vector<TargetInfo>& target_infos);
 std::tuple<llvm::Function*, llvm::CallInst*> query_group_by_template(
     llvm::Module*,

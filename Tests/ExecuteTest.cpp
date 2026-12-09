@@ -14123,6 +14123,9 @@ TEST_F(Select, GpuSharedMemoryKeyedAndReductionPolicies) {
     EXPECT_EQ(shared, desc.isGpuSharedMemoryUsed());
     assertInt64RowSetEqual(rows, std::move(expected));
   };
+  const auto counts = "SELECT COUNT(v), COUNT_IF(v > 0) FROM " + table + " WHERE k < 3;";
+  const auto mixed =
+      "SELECT COUNT_IF(v > 0), SUM(v), COUNT(v) FROM " + table + " WHERE k < 3;";
   for (bool pipeline : {false, true}) {
     g_enable_result_reduction_pipeline = pipeline;
     for (bool keyed : {false, true}) {
@@ -14139,7 +14142,14 @@ TEST_F(Select, GpuSharedMemoryKeyedAndReductionPolicies) {
       check("SELECT COUNT(v) FROM " + table + " WHERE k < 3;", std::nullopt, true, {{3}});
       check(
           "SELECT SUM(v) FROM " + table + " WHERE k < 3;", std::nullopt, pipeline, {{8}});
+      check(counts, std::nullopt, true, {{3, 2}});
+      check(mixed, std::nullopt, pipeline, {{2, 8, 3}});
     }
+    const auto cpu_rows = run_multiple_agg(mixed, ExecutorDeviceType::CPU);
+    ASSERT_TRUE(cpu_rows);
+    EXPECT_EQ(ExecutorDeviceType::CPU, cpu_rows->getDeviceType());
+    EXPECT_FALSE(cpu_rows->getQueryMemDesc().isGpuSharedMemoryUsed());
+    assertInt64RowSetEqual(cpu_rows, {{2, 8, 3}});
   }
   // More rows than one CUDA block, with the same key in different blocks.
   g_enable_smem_grouped_non_count_agg = true;

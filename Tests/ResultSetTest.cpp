@@ -4900,7 +4900,8 @@ TEST(SharedMemoryPolicy, NonGroupedTemplateRetainsCountWriteback) {
   const SQLTypeInfo type{kBIGINT, false};
   for (bool allow_sum : {false, true}) {
     std::vector<TargetInfo> targets{
-        {true, kCOUNT, type, SQLTypeInfo(kNULLT), true, false}};
+        {true, kCOUNT, type, SQLTypeInfo(kNULLT), true, false},
+        {true, kCOUNT_IF, type, SQLTypeInfo(kBOOLEAN), true, false}};
     if (allow_sum) {
       targets.push_back({true, kSUM, type, type, true, false});
     }
@@ -4913,6 +4914,7 @@ TEST(SharedMemoryPolicy, NonGroupedTemplateRetainsCountWriteback) {
                                             false,
                                             false,
                                             GpuSharedMemoryContext(8 * targets.size()),
+                                            allow_sum,
                                             targets);
     ASSERT_NE(nullptr, row);
     EXPECT_EQ(15u, func->arg_size());
@@ -4925,7 +4927,7 @@ TEST(SharedMemoryPolicy, NonGroupedTemplateRetainsCountWriteback) {
       }
     }
     for (auto* name : {"agg_sum_shared", "write_back_non_grouped_agg"}) {
-      EXPECT_EQ(1, std::count(calls.begin(), calls.end(), name)) << name;
+      EXPECT_EQ(2, std::count(calls.begin(), calls.end(), name)) << name;
     }
     for (auto* name :
          {"agg_sum_skip_val_shared", "write_back_non_grouped_agg_sum_skip_val"}) {

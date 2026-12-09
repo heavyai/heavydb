@@ -265,6 +265,7 @@ std::tuple<llvm::Function*, llvm::CallInst*> query_template(
     const bool is_estimate_query,
     const bool use_selected_rowids,
     const GpuSharedMemoryContext& gpu_smem_context,
+    const bool allow_scalar_shared_sum,
     const std::vector<TargetInfo>& target_infos) {
   using namespace llvm;
 
@@ -478,6 +479,16 @@ std::tuple<llvm::Function*, llvm::CallInst*> query_template(
     if (gpu_smem_context.isSharedMemoryUsed()) {
       CHECK_EQ(target_infos.size(), aggr_col_count);
     }
+    // Without the reduction pipeline, shared-memory admission accepts COUNT
+    // and COUNT_IF only. Both use the same zero-initialized writeback.
+    const auto uses_shared_sum = [&](const size_t i) {
+      if (!allow_scalar_shared_sum ||
+          shared::is_any<kCOUNT, kCOUNT_IF>(target_infos[i].agg_kind)) {
+        return false;
+      }
+      CHECK(gpu_shared_memory::supports_non_grouped_sum(target_infos[i]));
+      return true;
+    };
     std::vector<PHINode*> result_vec;
     for (int64_t i = aggr_col_count - 1; i >= 0; --i) {
       auto result =
@@ -497,15 +508,14 @@ std::tuple<llvm::Function*, llvm::CallInst*> query_template(
             col_idx,
             "",
             bb_exit);
-        const auto& target_info = target_infos[i];
-        if (shared::is_any<kCOUNT, kCOUNT_IF>(target_info.agg_kind)) {
+        if (!uses_shared_sum(i)) {
           auto agg_func = mod->getFunction("agg_sum_shared");
           CHECK(agg_func);
           CallInst::Create(agg_func,
                            std::vector<llvm::Value*>{target_addr, result_vec[i]},
                            "",
                            bb_exit);
-        } else if (gpu_shared_memory::supports_non_grouped_sum(target_info)) {
+        } else {
           auto agg_func = mod->getFunction("agg_sum_skip_val_shared");
           CHECK(agg_func);
           CallInst::Create(
@@ -513,8 +523,6 @@ std::tuple<llvm::Function*, llvm::CallInst*> query_template(
               std::vector<llvm::Value*>{target_addr, result_vec[i], agg_init_val_vec[i]},
               "",
               bb_exit);
-        } else {
-          UNREACHABLE();
         }
       } else {
         auto out_gep = GetElementPtrInst::CreateInBounds(
@@ -546,7 +554,6 @@ std::tuple<llvm::Function*, llvm::CallInst*> query_template(
       // If there are more targets than threads we do not currently use shared memory
       // optimization. This can be relaxed if necessary
       for (size_t i = 0; i < aggr_col_count; i++) {
-        const auto& target_info = target_infos[i];
         auto out_gep =
             GetElementPtrInst::CreateInBounds(out->getType()->getPointerElementType(),
                                               out,
@@ -558,7 +565,7 @@ std::tuple<llvm::Function*, llvm::CallInst*> query_template(
                                                "gmem_output_buffer_" + std::to_string(i),
                                                false,
                                                bb_exit);
-        if (shared::is_any<kCOUNT, kCOUNT_IF>(target_info.agg_kind)) {
+        if (!uses_shared_sum(i)) {
           auto reduce_smem_to_gmem_func = mod->getFunction("write_back_non_grouped_agg");
           CHECK(reduce_smem_to_gmem_func);
           CallInst::Create(
@@ -567,7 +574,7 @@ std::tuple<llvm::Function*, llvm::CallInst*> query_template(
                   smem_output_buffer, gmem_output_buffer, ConstantInt::get(i32_type, i)},
               "",
               bb_exit);
-        } else if (gpu_shared_memory::supports_non_grouped_sum(target_info)) {
+        } else {
           auto reduce_smem_to_gmem_func =
               mod->getFunction("write_back_non_grouped_agg_sum_skip_val");
           CHECK(reduce_smem_to_gmem_func);
@@ -578,8 +585,6 @@ std::tuple<llvm::Function*, llvm::CallInst*> query_template(
                                                      agg_init_val_vec[i]},
                            "",
                            bb_exit);
-        } else {
-          UNREACHABLE();
         }
       }
     }

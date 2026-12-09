@@ -3591,7 +3591,8 @@ bool is_gpu_shared_mem_supported(const QueryMemoryDescriptor* query_mem_desc_ptr
                                  const CudaMgr_Namespace::CudaMgr* cuda_mgr,
                                  const ExecutorDeviceType device_type,
                                  const unsigned cuda_blocksize,
-                                 const unsigned num_blocks_per_mp) {
+                                 const unsigned num_blocks_per_mp,
+                                 const bool allow_scalar_sum) {
   if (device_type == ExecutorDeviceType::CPU) {
     return false;
   }
@@ -3624,16 +3625,14 @@ bool is_gpu_shared_mem_supported(const QueryMemoryDescriptor* query_mem_desc_ptr
     // reduction pipeline additionally permits exact, null-aware SUM reductions.
     const auto target_infos =
         target_exprs_to_infos(ra_exe_unit.target_exprs, *query_mem_desc_ptr);
-    if (std::find_if(target_infos.begin(), target_infos.end(), [](const TargetInfo& ti) {
-          return !gpu_shared_memory::supports_non_grouped_target(
-              ti, g_enable_result_reduction_pipeline);
-        }) == target_infos.end()) {
-      return true;
-    }
+    return std::all_of(target_infos.begin(), target_infos.end(), [&](const auto& ti) {
+      return gpu_shared_memory::supports_non_grouped_target(ti, allow_scalar_sum);
+    });
   }
   if (query_mem_desc_ptr->getQueryDescriptionType() ==
           QueryDescriptionType::GroupByPerfectHash &&
-      g_enable_smem_group_by && num_blocks_per_mp) {
+      g_enable_smem_group_by && num_blocks_per_mp &&
+      (query_mem_desc_ptr->hasKeylessHash() || g_enable_smem_keyed_group_by)) {
     // Fundamentally, we should use shared memory whenever the output buffer
     // is small enough so that we can fit it in the shared memory and yet expect
     // good occupancy.
@@ -3856,13 +3855,15 @@ Executor::compileWorkUnit(const std::vector<InputTableInfo>& query_infos,
   }
 
   const bool output_columnar = query_mem_desc->didOutputColumnar();
+  const bool allow_scalar_shared_sum = g_enable_result_reduction_pipeline;
   const bool gpu_shared_mem_optimization =
       is_gpu_shared_mem_supported(query_mem_desc.get(),
                                   ra_exe_unit,
                                   cuda_mgr,
                                   co.device_type,
                                   cuda_mgr ? this->blockSize() : 1,
-                                  cuda_mgr ? this->numBlocksPerMP() : 1) &&
+                                  cuda_mgr ? this->numBlocksPerMP() : 1,
+                                  allow_scalar_shared_sum) &&
       (query_mem_desc->getQueryDescriptionType() !=
            QueryDescriptionType::GroupByPerfectHash ||
        query_mem_desc->hasKeylessHash() ||
@@ -3981,6 +3982,7 @@ Executor::compileWorkUnit(const std::vector<InputTableInfo>& query_infos,
                                                           !!ra_exe_unit.estimator,
                                                           use_selected_rowids,
                                                           gpu_smem_context,
+                                                          allow_scalar_shared_sum,
                                                           target_infos);
   bind_pos_placeholders("pos_start", true, query_func, cgen_state_->module_);
   bind_pos_placeholders("group_buff_idx", false, query_func, cgen_state_->module_);
@@ -4165,13 +4167,12 @@ Executor::compileWorkUnit(const std::vector<InputTableInfo>& query_infos,
   if (gpu_smem_context.isSharedMemoryUsed()) {
     if (query_mem_desc->getQueryDescriptionType() ==
         QueryDescriptionType::GroupByPerfectHash) {
-      GpuSharedMemCodeBuilder gpu_smem_code(
-          cgen_state_->module_,
-          cgen_state_->context_,
-          *query_mem_desc,
-          target_exprs_to_infos(ra_exe_unit.target_exprs, *query_mem_desc),
-          plan_state_->init_agg_vals_,
-          executor_id_);
+      GpuSharedMemCodeBuilder gpu_smem_code(cgen_state_->module_,
+                                            cgen_state_->context_,
+                                            *query_mem_desc,
+                                            target_infos,
+                                            plan_state_->init_agg_vals_,
+                                            executor_id_);
       gpu_smem_code.codegen();
       gpu_smem_code.injectFunctionsInto(query_func);
 
