@@ -15,8 +15,14 @@ namespace {
 
 using PhysicalInputSet = std::unordered_set<PhysicalInput>;
 
+enum class GeoInputs { LogicalOnly, IncludeStorage };
+class RexPhysicalInputsVisitor;
+
 class RelAlgPhysicalInputsVisitor : public RelAlgVisitor<PhysicalInputSet> {
  public:
+  explicit RelAlgPhysicalInputsVisitor(const RexPhysicalInputsVisitor& rex_visitor)
+      : rex_visitor_(rex_visitor) {}
+
   PhysicalInputSet visitCompound(const RelCompound* compound) const override;
   PhysicalInputSet visitFilter(const RelFilter* filter) const override;
   PhysicalInputSet visitJoin(const RelJoin* join) const override;
@@ -27,10 +33,16 @@ class RelAlgPhysicalInputsVisitor : public RelAlgVisitor<PhysicalInputSet> {
  protected:
   PhysicalInputSet aggregateResult(const PhysicalInputSet& aggregate,
                                    const PhysicalInputSet& next_result) const override;
+
+ private:
+  const RexPhysicalInputsVisitor& rex_visitor_;
 };
 
 class RexPhysicalInputsVisitor : public RexVisitor<PhysicalInputSet> {
  public:
+  explicit RexPhysicalInputsVisitor(const GeoInputs geo_inputs)
+      : geo_inputs_(geo_inputs) {}
+
   PhysicalInputSet visitInput(const RexInput* input) const override {
     const auto source_ra = input->getSourceNode();
     const auto scan_ra = dynamic_cast<const RelScan*>(source_ra);
@@ -50,6 +62,9 @@ class RexPhysicalInputsVisitor : public RexVisitor<PhysicalInputSet> {
     CHECK_GT(table_id, 0);
     auto db_id = scan_ra->getCatalog().getDatabaseId();
     PhysicalInputSet inputs{{col_id, table_id, db_id}};
+    if (geo_inputs_ == GeoInputs::LogicalOnly) {
+      return inputs;
+    }
     const auto cd = scan_ra->getCatalog().getMetadataForColumnBySpi(table_id, col_id);
     if (cd && cd->columnType.get_physical_cols() > 0) {
       CHECK(cd->columnType.is_geometry());
@@ -65,7 +80,7 @@ class RexPhysicalInputsVisitor : public RexVisitor<PhysicalInputSet> {
   PhysicalInputSet visitSubQuery(const RexSubQuery* subquery) const override {
     const auto ra = subquery->getRelAlg();
     CHECK(ra);
-    RelAlgPhysicalInputsVisitor visitor;
+    RelAlgPhysicalInputsVisitor visitor(*this);
     return visitor.visit(ra);
   }
 
@@ -103,6 +118,9 @@ class RexPhysicalInputsVisitor : public RexVisitor<PhysicalInputSet> {
     result.insert(next_result.begin(), next_result.end());
     return result;
   }
+
+ private:
+  const GeoInputs geo_inputs_;
 };
 
 PhysicalInputSet RelAlgPhysicalInputsVisitor::visitCompound(
@@ -111,14 +129,12 @@ PhysicalInputSet RelAlgPhysicalInputsVisitor::visitCompound(
   for (size_t i = 0; i < compound->getScalarSourcesSize(); ++i) {
     const auto rex = compound->getScalarSource(i);
     CHECK(rex);
-    RexPhysicalInputsVisitor visitor;
-    const auto rex_phys_inputs = visitor.visit(rex);
+    const auto rex_phys_inputs = rex_visitor_.visit(rex);
     result.insert(rex_phys_inputs.begin(), rex_phys_inputs.end());
   }
   const auto filter = compound->getFilterExpr();
   if (filter) {
-    RexPhysicalInputsVisitor visitor;
-    const auto filter_phys_inputs = visitor.visit(filter);
+    const auto filter_phys_inputs = rex_visitor_.visit(filter);
     result.insert(filter_phys_inputs.begin(), filter_phys_inputs.end());
   }
   return result;
@@ -127,8 +143,7 @@ PhysicalInputSet RelAlgPhysicalInputsVisitor::visitCompound(
 PhysicalInputSet RelAlgPhysicalInputsVisitor::visitFilter(const RelFilter* filter) const {
   const auto condition = filter->getCondition();
   CHECK(condition);
-  RexPhysicalInputsVisitor visitor;
-  return visitor.visit(condition);
+  return rex_visitor_.visit(condition);
 }
 
 PhysicalInputSet RelAlgPhysicalInputsVisitor::visitJoin(const RelJoin* join) const {
@@ -136,24 +151,22 @@ PhysicalInputSet RelAlgPhysicalInputsVisitor::visitJoin(const RelJoin* join) con
   if (!condition) {
     return PhysicalInputSet{};
   }
-  RexPhysicalInputsVisitor visitor;
-  return visitor.visit(condition);
+  return rex_visitor_.visit(condition);
 }
 
 PhysicalInputSet RelAlgPhysicalInputsVisitor::visitLeftDeepInnerJoin(
     const RelLeftDeepInnerJoin* left_deep_inner_join) const {
   PhysicalInputSet result;
   const auto condition = left_deep_inner_join->getInnerCondition();
-  RexPhysicalInputsVisitor visitor;
   if (condition) {
-    result = visitor.visit(condition);
+    result = rex_visitor_.visit(condition);
   }
   CHECK_GE(left_deep_inner_join->inputCount(), size_t(2));
   for (size_t nesting_level = 1; nesting_level <= left_deep_inner_join->inputCount() - 1;
        ++nesting_level) {
     const auto outer_condition = left_deep_inner_join->getOuterCondition(nesting_level);
     if (outer_condition) {
-      const auto outer_result = visitor.visit(outer_condition);
+      const auto outer_result = rex_visitor_.visit(outer_condition);
       result.insert(outer_result.begin(), outer_result.end());
     }
   }
@@ -166,8 +179,7 @@ PhysicalInputSet RelAlgPhysicalInputsVisitor::visitProject(
   for (size_t i = 0; i < project->size(); ++i) {
     const auto rex = project->getProjectAt(i);
     CHECK(rex);
-    RexPhysicalInputsVisitor visitor;
-    const auto rex_phys_inputs = visitor.visit(rex);
+    const auto rex_phys_inputs = rex_visitor_.visit(rex);
     result.insert(rex_phys_inputs.begin(), rex_phys_inputs.end());
   }
   return result;
@@ -213,8 +225,13 @@ class RelAlgPhysicalTableInputsVisitor : public RelRexDagVisitor {
 }  // namespace
 
 std::unordered_set<PhysicalInput> get_physical_inputs(const RelAlgNode* ra) {
-  RelAlgPhysicalInputsVisitor phys_inputs_visitor;
-  return phys_inputs_visitor.visit(ra);
+  const RexPhysicalInputsVisitor visitor(GeoInputs::IncludeStorage);
+  return RelAlgPhysicalInputsVisitor(visitor).visit(ra);
+}
+
+std::unordered_set<PhysicalInput> get_logical_column_inputs(const RelAlgNode* ra) {
+  const RexPhysicalInputsVisitor visitor(GeoInputs::LogicalOnly);
+  return RelAlgPhysicalInputsVisitor(visitor).visit(ra);
 }
 
 std::unordered_set<shared::TableKey> get_physical_table_inputs(const RelAlgNode* ra) {

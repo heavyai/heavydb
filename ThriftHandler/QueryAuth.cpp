@@ -16,7 +16,7 @@ std::map<std::pair<std::string, std::string>, std::set<std::string>>
 get_column_set_from_rel_alg_dag(RelAlgDag* query_dag) {
   std::map<std::pair<std::string, std::string>, std::set<std::string>> columns_set;
   const auto& ra_node = query_dag->getRootNode();
-  for (const auto [col_id, table_id, db_id] : get_physical_inputs(&ra_node)) {
+  for (const auto [col_id, table_id, db_id] : get_logical_column_inputs(&ra_node)) {
     const auto catalog = Catalog_Namespace::SysCatalog::instance().getCatalog(db_id);
     CHECK(catalog);
     const auto table = catalog->getMetadataForTable(table_id, false);
