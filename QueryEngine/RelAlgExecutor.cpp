@@ -18,6 +18,7 @@
 #include "QueryEngine/ExpressionRewrite.h"
 #include "QueryEngine/ExtensionFunctionsBinding.h"
 #include "QueryEngine/ExternalExecutor.h"
+#include "QueryEngine/FilteredCountCacheKey.h"
 #include "QueryEngine/FragmentDispatchPolicy.h"
 #include "QueryEngine/FromTableReordering.h"
 #include "QueryEngine/GpuOomRetryPolicy.h"
@@ -6776,12 +6777,12 @@ bool RelAlgExecutor::hasDeletedRowInQuery(
       });
 }
 
-namespace {
 // An exact count sizes a projection; an estimate can instead be retried. Admit only
 // filters whose complete input is versioned and whose literals stringify losslessly.
-std::optional<CardinalityCacheKey> filtered_count_key(
+std::optional<CardinalityCacheKey> make_filtered_count_cache_key(
     const RelAlgExecutionUnit& unit,
     const RelAlgExecutionUnit& count_unit,
+    const std::vector<InputTableInfo>& input_tables_info,
     const CompilationOptions& co,
     const Executor* executor,
     const std::vector<size_t>& outer_fragment_indices) {
@@ -6793,7 +6794,8 @@ std::optional<CardinalityCacheKey> filtered_count_key(
   const auto& input = unit.input_descs.front();
   const auto table = input.getTableKey();
   if (input.getSourceType() != InputSourceType::TABLE || table.table_id <= 0 ||
-      table.db_id <= 0) {
+      table.db_id <= 0 || input_tables_info.size() != 1 ||
+      input_tables_info.front().table_key != table) {
     return std::nullopt;
   }
   const auto is_scan_column = [&](const Analyzer::Expr* expr) {
@@ -6839,9 +6841,27 @@ std::optional<CardinalityCacheKey> filtered_count_key(
     VLOG(1) << "Skip filtered count cache: cannot determine table epoch: " << e.what();
     return std::nullopt;
   }
+  // An append can checkpoint after this query captured its fragments. Keep the
+  // ordered extent actually counted; runs of consecutive full fragments are common.
+  const auto& fragments = input_tables_info.front().info.fragments;
+  for (size_t begin = 0; begin < fragments.size();) {
+    const auto& first = fragments[begin];
+    const auto rows = first.getPhysicalNumTuples();
+    auto end = begin + 1;
+    while (end < fragments.size() &&
+           fragments[end].physicalTableId == first.physicalTableId &&
+           fragments[end].getPhysicalNumTuples() == rows &&
+           fragments[end].fragmentId == int64_t{fragments[end - 1].fragmentId} + 1) {
+      ++end;
+    }
+    context << "|extent:" << first.physicalTableId << ':' << first.fragmentId << ':'
+            << rows << ':' << (end - begin);
+    begin = end;
+  }
   return CardinalityCacheKey{count_unit, context.str()};
 }
 
+namespace {
 std::string get_table_name_from_table_key(shared::TableKey const& table_key) {
   std::string table_name{""};
   if (table_key.db_id > 0) {
@@ -6862,17 +6882,19 @@ std::optional<size_t> RelAlgExecutor::getFilteredCountAll(
     const CompilationOptions& co,
     const ExecutionOptions& eo) {
   auto const input_tables_info = get_table_infos(ra_exe_unit, executor_);
+  // A single unfiltered scan fits its input bound. A product need not fit its
+  // largest input, even when filtered-count caching is disabled.
   if (is_projection(ra_exe_unit) && ra_exe_unit.input_descs.size() == size_t(1) &&
       input_tables_info.size() == size_t(1) && ra_exe_unit.simple_quals.empty() &&
       ra_exe_unit.quals.empty() && ra_exe_unit.join_quals.empty() &&
       !hasDeletedRowInQuery(input_tables_info)) {
-    auto const max_row_info = groups_approx_upper_bound(input_tables_info);
-    auto const num_rows = max_row_info.first;
-    auto const table_name = get_table_name_from_table_key(max_row_info.second);
+    const auto& input = input_tables_info.front();
+    const auto num_rows = std::max(input.info.getNumTuplesUpperBound(), size_t(1));
     VLOG(1) << "Short-circuiting filtered count query for the projection query "
                "containing input table "
-            << table_name << ": return its table cardinality " << num_rows << " instead";
-    return std::make_optional<size_t>(num_rows);
+            << get_table_name_from_table_key(input.table_key)
+            << ": return its table cardinality " << num_rows << " instead";
+    return num_rows;
   }
   const auto count =
       makeExpr<Analyzer::AggExpr>(SQLTypeInfo(g_bigint_count ? kBIGINT : kINT, false),
@@ -6883,8 +6905,12 @@ std::optional<size_t> RelAlgExecutor::getFilteredCountAll(
   const auto count_all_exe_unit = ra_exe_unit.createCountAllExecutionUnit(count.get());
   std::optional<CardinalityCacheKey> filtered_count_cache_key;
   if (g_enable_filtered_count_cache && !(eo.just_validate || eo.just_explain)) {
-    filtered_count_cache_key = filtered_count_key(
-        ra_exe_unit, count_all_exe_unit, co, executor_, eo.outer_fragment_indices);
+    filtered_count_cache_key = make_filtered_count_cache_key(ra_exe_unit,
+                                                             count_all_exe_unit,
+                                                             input_tables_info,
+                                                             co,
+                                                             executor_,
+                                                             eo.outer_fragment_indices);
   }
   if (filtered_count_cache_key) {
     const auto cached_filtered_count =

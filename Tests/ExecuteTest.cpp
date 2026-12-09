@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "QueryEngine/FilteredCountCacheKey.h"
 #include "QueryEngine/GpuOomRetryPolicy.h"
 #include "QueryEngine/GroupByAndAggregate.h"
 #include "QueryEngine/JoinHashTable/HashJoinFallback.h"
@@ -12988,6 +12989,90 @@ TEST_F(Select, FilteredCountCacheAgreement) {
   EXPECT_TRUE(exec->getCachedFilteredCount(key).first);
 }
 
+TEST_F(Select, FilteredCountCacheUsesCapturedScanExtent) {
+  SKIP_WITH_TEMP_TABLES();
+  constexpr auto cpu = ExecutorDeviceType::CPU;
+  ScopeGuard restore = [filtered = g_enable_filtered_count_cache] {
+    g_enable_filtered_count_cache = filtered;
+    Executor::clearCardinalityCache();
+    run_ddl_statement("DROP TABLE IF EXISTS count_extent;");
+  };
+  g_enable_filtered_count_cache = true;
+  Executor::clearCardinalityCache();
+  run_ddl_statement("DROP TABLE IF EXISTS count_extent;");
+  run_ddl_statement("CREATE TABLE count_extent (x INT) WITH (FRAGMENT_SIZE=2);");
+  run_multiple_agg("INSERT INTO count_extent VALUES (1),(2),(3);", cpu);
+
+  const auto exec = QR::get()->getExecutor();
+  auto& cat = QR::get()->getSession()->getCatalog();
+  const auto td = cat.getMetadataForTable("count_extent");
+  const auto cd = cat.getMetadataForColumn(td->tableId, "x");
+  const shared::TableKey table{cat.getDatabaseId(), td->tableId};
+  const auto snapshot = [&] {
+    return InputTableInfo{table, build_table_info(cat.getPhysicalTablesDescriptors(td))};
+  };
+  const auto before = snapshot();
+  ASSERT_EQ(size_t(2), before.info.fragments.size());
+  ASSERT_EQ(size_t(2), before.info.fragments[0].getPhysicalNumTuples());
+  ASSERT_EQ(size_t(1), before.info.fragments[1].getPhysicalNumTuples());
+  run_multiple_agg("INSERT INTO count_extent VALUES (4);", cpu);
+  const auto after = snapshot();
+  ASSERT_EQ(size_t(2), after.info.fragments.size());
+  ASSERT_EQ(size_t(2), after.info.fragments[0].getPhysicalNumTuples());
+  ASSERT_EQ(size_t(2), after.info.fragments[1].getPhysicalNumTuples());
+
+  const auto input =
+      std::make_shared<InputColDescriptor>(cd->columnId, table.table_id, table.db_id, 0);
+  const auto x = makeExpr<Analyzer::ColumnVar>(cd->columnType, input->getColumnKey(), 0);
+  Datum d{};
+  d.intval = 1;
+  const auto one = makeExpr<Analyzer::Constant>(SQLTypeInfo(kINT, true), false, d);
+  const auto pred = makeExpr<Analyzer::BinOper>(kBOOLEAN, kGT, kONE, x, one);
+  const RelAlgExecutionUnit unit{{input->getScanDesc()},
+                                 {input},
+                                 {pred},
+                                 {},
+                                 {},
+                                 {nullptr},
+                                 {x.get()},
+                                 nullptr,
+                                 SortInfo(),
+                                 0};
+  const auto count =
+      makeExpr<Analyzer::AggExpr>(SQLTypeInfo(g_bigint_count ? kBIGINT : kINT, false),
+                                  kCOUNT,
+                                  nullptr,
+                                  false,
+                                  nullptr);
+  const auto count_unit = unit.createCountAllExecutionUnit(count.get());
+  const auto key = [&](const InputTableInfo& captured) {
+    return make_filtered_count_cache_key(
+        unit, count_unit, {captured}, CompilationOptions::defaults(cpu), exec.get(), {});
+  };
+
+  // Both keys read the same post-INSERT epoch. Only their captured inputs differ.
+  const auto before_key = key(before);
+  const auto after_key = key(after);
+  ASSERT_TRUE(before_key && after_key);
+  exec->addToFilteredCountCache(*before_key, {2, {}});
+  ASSERT_TRUE(exec->getCachedFilteredCount(*before_key).first);
+  ASSERT_FALSE(exec->getCachedFilteredCount(*after_key).first);
+  exec->addToFilteredCountCache(*after_key, {3, {}});
+  const auto unchanged = key(snapshot());
+  ASSERT_TRUE(unchanged);
+  const auto hit = exec->getCachedFilteredCount(*unchanged);
+  ASSERT_TRUE(hit.first);
+  EXPECT_EQ(size_t(3), hit.second.count);
+
+  // Detached metadata only: equal total to 'before', different fragment extents.
+  auto redistributed = before;
+  redistributed.info.fragments[0].setPhysicalNumTuples(1);
+  redistributed.info.fragments[1].setPhysicalNumTuples(2);
+  const auto redistributed_key = key(redistributed);
+  ASSERT_TRUE(redistributed_key);
+  EXPECT_FALSE(exec->getCachedFilteredCount(*redistributed_key).first);
+}
+
 TEST_F(Select, FilteredCountCachePolicy) {
   SKIP_WITH_TEMP_TABLES();
   constexpr auto cpu = ExecutorDeviceType::CPU;
@@ -13060,6 +13145,88 @@ TEST_F(Select, FilteredCountCachePolicy) {
         "SELECT a.x FROM preflight_unversioned a CROSS JOIN preflight_unversioned b;",
         {2, 2, 3, 3});
   EXPECT_EQ(size_t(0), exec->getNumCachedFilteredCounts());
+}
+
+TEST_F(Select, EpochResetEvictsEstimatesWithFilteredCountCacheOff) {
+  SKIP_WITH_TEMP_TABLES();
+  constexpr auto cpu = ExecutorDeviceType::CPU;
+  const auto exec = QR::get()->getExecutor();
+  ScopeGuard restore = [filtered = g_enable_filtered_count_cache,
+                        estimator = g_use_estimator_result_cache,
+                        reuse = g_use_query_resultset_cache] {
+    g_enable_filtered_count_cache = filtered;
+    g_use_estimator_result_cache = estimator;
+    g_use_query_resultset_cache = reuse;
+    Executor::clearCardinalityCache();
+    run_ddl_statement("DROP TABLE IF EXISTS count_epoch_a;");
+    run_ddl_statement("DROP TABLE IF EXISTS count_epoch_b;");
+  };
+  g_enable_filtered_count_cache = false;
+  g_use_estimator_result_cache = true;
+  g_use_query_resultset_cache = false;
+  run_ddl_statement("DROP TABLE IF EXISTS count_epoch_a;");
+  run_ddl_statement("DROP TABLE IF EXISTS count_epoch_b;");
+  run_ddl_statement("CREATE TABLE count_epoch_a (x INT) WITH (MAX_ROLLBACK_EPOCHS=2);");
+  run_ddl_statement("CREATE TABLE count_epoch_b (x INT);");
+  run_multiple_agg("INSERT INTO count_epoch_a VALUES (1),(2);", cpu);
+  run_multiple_agg("INSERT INTO count_epoch_b VALUES (1),(2),(3);", cpu);
+
+  const auto product = run_multiple_agg(
+      "SELECT 10*a.x+b.x FROM count_epoch_a a CROSS JOIN count_epoch_b b;", cpu);
+  std::vector<int64_t> pairs;
+  for (auto row = product->getNextRow(false, false); !row.empty();
+       row = product->getNextRow(false, false)) {
+    pairs.push_back(v<int64_t>(row.front()));
+  }
+  std::sort(pairs.begin(), pairs.end());
+  EXPECT_EQ((std::vector<int64_t>{11, 12, 13, 21, 22, 23}), pairs);
+
+  auto& cat = QR::get()->getSession()->getCatalog();
+  const auto db = cat.getDatabaseId();
+  const auto a = cat.getMetadataForTable("count_epoch_a", false)->tableId;
+  const auto b = cat.getMetadataForTable("count_epoch_b", false)->tableId;
+  const auto key = [db](int table_id) {
+    const RelAlgExecutionUnit unit{{InputDescriptor(db, table_id, 0)},
+                                   {},
+                                   {},
+                                   {},
+                                   {},
+                                   {},
+                                   {},
+                                   nullptr,
+                                   SortInfo(),
+                                   0};
+    return CardinalityCacheKey{unit};
+  };
+  const auto affected = key(a);
+  const auto unrelated = key(b);
+  const auto epochs = cat.getTableEpochs(db, a);
+  ASSERT_EQ(size_t(1), epochs.size());
+  Executor::clearCardinalityCache();
+  exec->addToCardinalityCache(unrelated, 17);
+  for (bool batch : {false, true}) {
+    SCOPED_TRACE(batch ? "setTableEpochs" : "setTableEpoch");
+    run_multiple_agg("INSERT INTO count_epoch_a VALUES (9);", cpu);
+    exec->addToCardinalityCache(affected, 13);
+    ASSERT_EQ(std::make_pair(true, size_t(13)), exec->getCachedCardinality(affected));
+    ASSERT_EQ(std::make_pair(true, size_t(17)), exec->getCachedCardinality(unrelated));
+    {
+      // SQL ALTER clears caches before the catalog call; exercise the epoch RPC path.
+      auto schema_lock = lockmgr::TableSchemaLockMgr::getWriteLockForTable({db, a});
+      auto data_lock = lockmgr::TableDataLockMgr::getWriteLockForTable({db, a});
+      if (batch) {
+        cat.setTableEpochs(db, epochs);
+      } else {
+        cat.setTableEpoch(db, a, epochs.front().table_epoch);
+      }
+    }
+    EXPECT_FALSE(exec->getCachedCardinality(affected).first);
+    EXPECT_EQ(std::make_pair(true, size_t(17)), exec->getCachedCardinality(unrelated));
+    EXPECT_EQ(int64_t(3),
+              v<int64_t>(run_simple_agg("SELECT SUM(x) FROM count_epoch_a;", cpu)));
+  }
+  Executor::clearCardinalityCache();
+  EXPECT_FALSE(exec->getCachedCardinality(unrelated).first);
 }
 
 TEST_F(Select, GroupByCardinalityCacheInvalidation) {
