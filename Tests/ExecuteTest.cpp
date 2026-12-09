@@ -4590,21 +4590,26 @@ TEST_F(Select, SparseBaselineKeysKeepSmallDistinctBitmap) {
 TEST_F(Select, ApproxCountDistinctBigintRange) {
   SKIP_WITH_TEMP_TABLES();
   ScopeGuard restore = [force_exact = g_force_exact_count_for_approx_count_distinct,
+                        bigint_count = g_bigint_count,
                         retry = g_allow_cpu_retry,
                         step_retry = g_allow_query_step_cpu_retry,
                         reuse_result = g_use_query_resultset_cache] {
     g_force_exact_count_for_approx_count_distinct = force_exact;
+    g_bigint_count = bigint_count;
     g_allow_cpu_retry = retry;
     g_allow_query_step_cpu_retry = step_retry;
     g_use_query_resultset_cache = reuse_result;
   };
   g_force_exact_count_for_approx_count_distinct = false;
+  g_bigint_count = false;
   g_allow_cpu_retry = g_allow_query_step_cpu_retry = g_use_query_resultset_cache = false;
   const std::string table{"approx_distinct_bigint_range"};
   const auto drop = "DROP TABLE IF EXISTS " + table + ";";
   run_ddl_statement(drop);
   ScopeGuard cleanup = [&] { run_ddl_statement(drop); };
-  run_ddl_statement("CREATE TABLE " + table + " (wide_key BIGINT, narrow_key BIGINT);");
+  run_ddl_statement(
+      "CREATE TABLE " + table +
+      " (wide_key BIGINT, narrow_key BIGINT, tag INT) WITH (fragment_size=2);");
 
   const auto check_counts = [&](const int64_t wide,
                                 const int64_t narrow,
@@ -4630,7 +4635,7 @@ TEST_F(Select, ApproxCountDistinctBigintRange) {
                      << sql << " device=" << dt << " input rows=" << row_count);
         auto rows = run_multiple_agg(sql, dt);
         if (row_count != 0) {
-          // Empty tables may short-circuit; the one-row NULL-only phase cannot.
+          // Empty tables may short-circuit; the populated NULL-only phase cannot.
           const auto& qmd = rows->getQueryMemDesc();
           ASSERT_EQ(size_t{1}, qmd.getCountDistinctDescriptorsSize());
           const auto& desc = qmd.getCountDistinctDescriptor(0);
@@ -4640,33 +4645,98 @@ TEST_F(Select, ApproxCountDistinctBigintRange) {
           EXPECT_EQ(dt, desc.device_type);
           const auto register_bytes =
               dt == ExecutorDeviceType::GPU ? sizeof(int32_t) : 1u;
-          EXPECT_EQ(approximate ? (register_bytes << bits) : size_t{1},
+          EXPECT_EQ(approximate ? (register_bytes << bits) : size_t((bits + 7) / 8),
                     desc.bitmapSizeBytes());
-          if (row_count == 1) {
+          if (row_count == 2) {
             EXPECT_EQ(size_t{1}, desc.sub_bitmap_count);
           }
         }
+        EXPECT_EQ(kBIGINT, rows->getColType(0).get_type());
         const auto row = rows->getNextRow(true, true);
         ASSERT_EQ(size_t{1}, row.size());
         EXPECT_EQ(expected, v<int64_t>(row[0]));
       };
-      check_bitmap("wide_key", wide, true, g_hll_precision_bits);
-      check_bitmap("wide_key, 1", wide, true, 14);
-      const bool null_only = row_count == 1;
-      check_bitmap("narrow_key", narrow, null_only, null_only ? g_hll_precision_bits : 3);
+      const bool null_only = row_count == 2;
+      check_bitmap("wide_key", wide, !null_only, null_only ? 64 : g_hll_precision_bits);
+      check_bitmap("wide_key, 1", wide, !null_only, null_only ? 64 : 14);
+      check_bitmap("narrow_key", narrow, false, null_only ? 64 : 3);
+      if (null_only) {
+        const auto pair = QR::get()->runSelectQuery(
+            "SELECT APPROX_COUNT_DISTINCT(wide_key), APPROX_COUNT_DISTINCT(tag) FROM " +
+                table + ";",
+            dt,
+            true,
+            true,
+            false);
+        const auto& meta = pair->getTargetsMeta();
+        ASSERT_EQ(2u, meta.size());
+        EXPECT_EQ(kBIGINT, meta[0].get_type_info().get_type());
+        EXPECT_EQ(meta[0].get_type_info(), meta[1].get_type_info());
+        const auto pair_rows = pair->getRows();
+        EXPECT_EQ(kBIGINT, pair_rows->getColType(0).get_type());
+        EXPECT_EQ(pair_rows->getColType(0), pair_rows->getColType(1));
+        const auto counts = pair_rows->getNextRow(true, true);
+        ASSERT_EQ(2u, counts.size());
+        EXPECT_EQ(0, v<int64_t>(counts[0]));
+        EXPECT_EQ(2, v<int64_t>(counts[1]));
+        const auto groups =
+            run_multiple_agg("SELECT tag, APPROX_COUNT_DISTINCT(wide_key) FROM " + table +
+                                 " GROUP BY tag;",
+                             dt);
+        ASSERT_EQ(2u, groups->rowCount());
+        const auto& desc = groups->getQueryMemDesc().getCountDistinctDescriptor(1);
+        ASSERT_EQ(CountDistinctImplType::Bitmap, desc.impl_type_);
+        EXPECT_FALSE(desc.approximate);
+        EXPECT_EQ(dt, desc.device_type);
+        EXPECT_EQ(8u, desc.bitmapPaddedSizeBytes());
+        EXPECT_EQ(kBIGINT, groups->getColType(1).get_type());
+        std::set<int64_t> keys;
+        for (size_t i = 0; i < 2; ++i) {
+          const auto row = groups->getNextRow(true, true);
+          ASSERT_EQ(2u, row.size());
+          keys.insert(v<int64_t>(row[0]));
+          EXPECT_EQ(0, v<int64_t>(row[1]));
+        }
+        EXPECT_EQ((std::set<int64_t>{1, 2}), keys);
+      }
       check("APPROX_COUNT_DISTINCT(CAST(wide_key AS FLOAT))", wide, dt);
       check("COUNT(*) - APPROX_COUNT_DISTINCT(wide_key)", row_count - wide, dt);
     }
   };
   check_counts(0, 0, 0);
-  run_multiple_agg("INSERT INTO " + table + " VALUES (NULL, NULL);",
+  run_multiple_agg("INSERT INTO " + table + " VALUES (NULL, NULL, 1), (NULL, NULL, 2);",
                    ExecutorDeviceType::CPU);
-  check_counts(0, 0, 1);
-  run_multiple_agg("INSERT INTO " + table +
-                       " VALUES (-6000000000000000000, -1), (6000000000000000000, 0),"
-                       " (6000000000000000000, 1), (NULL, 1);",
-                   ExecutorDeviceType::CPU);
-  check_counts(2, 3, 5);
+  check_counts(0, 0, 2);
+  {
+    const auto cpu = ExecutorDeviceType::CPU;
+    const auto session = QR::get()->getSession();
+    const auto executor = QR::get()->getExecutor();
+    const auto sql = "SELECT APPROX_COUNT_DISTINCT(wide_key) FROM " + table + ";";
+    RelAlgExecutor leaf(executor.get(),
+                        QR::get()->getRelAlgDag(sql),
+                        *session,
+                        QR::create_query_state(session, sql));
+    ScopeGuard finish = [&] { leaf.cleanupPostExecution(); };
+    leaf.prepareLeafExecution(leaf.computeColRangesCache(),
+                              leaf.computeStringDictionaryGenerations(),
+                              leaf.computeTableGenerations());
+    RaExecutionSequence seq(std::make_unique<RaExecutionDesc>(&leaf.getRootRelAlgNode()));
+    const auto step = leaf.executeRelAlgQuerySingleStep(
+        seq, 0, CompilationOptions::defaults(cpu), ExecutionOptions::defaults(), nullptr);
+    const auto rows = step.result.getRows();
+    const auto& desc = rows->getQueryMemDesc().getCountDistinctDescriptor(0);
+    EXPECT_TRUE(desc.approximate);
+    EXPECT_EQ(g_hll_precision_bits, desc.bitmap_sz_bits);
+    const auto row = rows->getNextRow(true, true);
+    ASSERT_EQ(1u, row.size());
+    EXPECT_EQ(0, v<int64_t>(row.front()));
+  }
+  run_multiple_agg(
+      "INSERT INTO " + table +
+          " VALUES (-6000000000000000000, -1, 1), (6000000000000000000, 0, 2),"
+          " (6000000000000000000, 1, 1), (NULL, 1, 2);",
+      ExecutorDeviceType::CPU);
+  check_counts(2, 3, 6);
 }
 
 TEST_F(Select, ExactAndApproxDistinctOnEncodedDate) {

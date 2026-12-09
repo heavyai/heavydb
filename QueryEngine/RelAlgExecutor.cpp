@@ -1655,6 +1655,7 @@ QueryStepExecutionResult RelAlgExecutor::executeRelAlgQuerySingleStep(
   INJECT_TIMER(executeRelAlgQueryStep);
   auto eo = eo_in;
   eo.accepts_wide_decimal_result = false;
+  eo.allow_local_distinct_planning = false;
 
   auto exe_desc_ptr = seq.getDescriptor(step_idx);
   CHECK(exe_desc_ptr);
@@ -6089,11 +6090,31 @@ inline bool exe_unit_has_quals(const RelAlgExecutionUnit ra_exe_unit) {
            ra_exe_unit.simple_quals.empty());
 }
 
+bool is_empty_native_integer_column(const Analyzer::Expr* arg,
+                                    const ExpressionRange& range) {
+  if (!arg->get_type_info().is_integer() || range.getIntMin() != 0 ||
+      range.getIntMax() != -1) {
+    return false;
+  }
+  const auto* cv = dynamic_cast<const Analyzer::ColumnVar*>(arg);
+  if (!cv || dynamic_cast<const Analyzer::Var*>(cv)) {
+    return false;
+  }
+  const auto key = cv->getTableKey();
+  if (key.table_id <= 0 || key.db_id <= 0) {
+    return false;
+  }
+  const auto* td = Catalog_Namespace::get_metadata_for_table(key, false);
+  return td && td->storageType.empty() && !td->isView && !td->is_system_table &&
+         !td->isTemporaryTable() && !td->nShards && td->shard < 0;
+}
+
 RelAlgExecutionUnit decide_approx_count_distinct_implementation(
     const RelAlgExecutionUnit& ra_exe_unit_in,
     const std::vector<InputTableInfo>& table_infos,
     const Executor* executor,
     const ExecutorDeviceType device_type_in,
+    const bool allow_local_empty_bitmap,
     std::vector<std::shared_ptr<Analyzer::Expr>>& target_exprs_owned) {
   RelAlgExecutionUnit ra_exe_unit = ra_exe_unit_in;
   for (size_t i = 0; i < ra_exe_unit.target_exprs.size(); ++i) {
@@ -6125,8 +6146,15 @@ RelAlgExecutionUnit decide_approx_count_distinct_implementation(
       }
       // Use a consistent threshold for the precise count-distinct implementation.
       const auto device_type = device_type_in;
+      // An integer column with no non-NULL values has a canonical empty range.
+      // Its exact descriptor uses one 64-bit bitmap, unlike an unrepresentable span.
+      const bool empty_integer_column =
+          allow_local_empty_bitmap &&
+          is_empty_native_integer_column(arg.get(), arg_range);
       const auto bitmap_sz_bits =
-          count_distinct_bitmap_bits(arg_range.getIntMin(), arg_range.getIntMax());
+          empty_integer_column
+              ? int64_t{64}
+              : count_distinct_bitmap_bits(arg_range.getIntMin(), arg_range.getIntMax());
       if (!bitmap_sz_bits) {
         continue;
       }
@@ -6275,8 +6303,13 @@ ExecutionResult RelAlgExecutor::executeWorkUnit(
   CHECK(body);
   const auto table_infos = get_table_infos(work_unit.exe_unit, executor_);
 
-  auto ra_exe_unit = decide_approx_count_distinct_implementation(
-      work_unit.exe_unit, table_infos, executor_, co.device_type, target_exprs_owned_);
+  auto ra_exe_unit =
+      decide_approx_count_distinct_implementation(work_unit.exe_unit,
+                                                  table_infos,
+                                                  executor_,
+                                                  co.device_type,
+                                                  eo.allow_local_distinct_planning,
+                                                  target_exprs_owned_);
 
   // Register query hints after any execution-unit rewrites so join-input hints
   // participate in hash table construction.
@@ -7032,7 +7065,12 @@ ExecutionResult RelAlgExecutor::handleOutOfMemoryRetry(
         LOG(WARNING) << "Multifrag query ran out of memory, retrying with multifragment "
                         "kernels disabled.";
         auto ra_exe_unit = decide_approx_count_distinct_implementation(
-            ra_exe_unit_in, table_infos, executor_, co.device_type, target_exprs_owned_);
+            ra_exe_unit_in,
+            table_infos,
+            executor_,
+            co.device_type,
+            eo_no_multifrag.allow_local_distinct_planning,
+            target_exprs_owned_);
         if (can_use_projection_bump_allocator_retry) {
           LOG(WARNING) << "Using GPU projection bump allocator for kernel-per-fragment "
                           "OOM retry.";
@@ -7123,8 +7161,13 @@ ExecutionResult RelAlgExecutor::handleOutOfMemoryRetry(
   int iteration_ctr = -1;
   while (true) {
     iteration_ctr++;
-    auto ra_exe_unit = decide_approx_count_distinct_implementation(
-        ra_exe_unit_in, table_infos, executor_, co_cpu.device_type, target_exprs_owned_);
+    auto ra_exe_unit =
+        decide_approx_count_distinct_implementation(ra_exe_unit_in,
+                                                    table_infos,
+                                                    executor_,
+                                                    co_cpu.device_type,
+                                                    eo.allow_local_distinct_planning,
+                                                    target_exprs_owned_);
     try {
       result = {executor_->executeWorkUnit(max_groups_buffer_entry_guess,
                                            is_agg,

@@ -86,6 +86,9 @@ struct ExecutionOptions {
   // Raw multi-word results are local to the native result reader, not render or
   // distributed leaf buffers. This is an execution capability, not a SQL option.
   bool accepts_wide_decimal_result{true};
+  // Only complete local queries may plan DISTINCT using local row bounds and
+  // observed empty domains. Independently merged leaf layouts must agree.
+  bool allow_local_distinct_planning{false};
 
   static ExecutionOptions defaults() {
     return ExecutionOptions{/*output_columnar_hint=*/false,
