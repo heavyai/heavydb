@@ -5114,11 +5114,7 @@ ResultSetPtr Executor::reduceMultiDeviceResultSets(
     reduced_results->invalidateCachedRowCount();
   }
   if (results_per_device.size() == size_t(1) && !g_enable_result_reduction_pipeline) {
-    reduced_results->materializeDeviceColumnarCpuStorageIfNeeded();
-    reduced_results->clearDeviceColumnarBufferFragments();
-    reduced_results->clearDeviceRowwiseBufferFragments();
-    reduced_results->markDeviceColumnarCpuStorageValid();
-    reduced_results->invalidateCachedRowCount();
+    reduced_results->materializeAndReleaseDeviceFragments();
   }
   reduced_results->addCompilationQueueTime(compilation_queue_time);
   return reduced_results;
@@ -5824,7 +5820,7 @@ ResultSetPtr Executor::executeWorkUnitImpl(
               query_mem_desc_owned->getQueryDescriptionType() ==
               QueryDescriptionType::GroupByBaselineHash;
           const auto baseline_hash_append_plan =
-              baseline_hash_reduction
+              g_enable_result_reduction_pipeline && baseline_hash_reduction
                   ? get_baseline_groupby_append_plan(ra_exe_unit,
                                                      query_infos,
                                                      *query_mem_desc_owned,

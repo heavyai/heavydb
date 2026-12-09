@@ -740,6 +740,7 @@ class ResultSet {
   }
   void markDeviceColumnarFragmentsCoverCpuBaselineBoundaryRows() const;
   void materializeDeviceColumnarCpuStorageIfNeeded() const;
+  void materializeAndReleaseDeviceFragments();
   bool getDeviceColumnarBufferFragments(
       size_t column_idx,
       size_t elem_size,

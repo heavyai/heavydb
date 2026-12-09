@@ -4733,6 +4733,19 @@ void ResultSet::clearDeviceColumnarBufferFragments() {
   device_columnar_fragments_cover_cpu_baseline_boundary_rows_ = false;
 }
 
+void ResultSet::materializeAndReleaseDeviceFragments() {
+  const bool had_device_representation =
+      !device_columnar_cpu_storage_valid_.load(std::memory_order_acquire) ||
+      !device_columnar_fragments_.empty() || !device_rowwise_fragments_.empty();
+  materializeDeviceColumnarCpuStorageIfNeeded();
+  clearDeviceColumnarBufferFragments();
+  clearDeviceRowwiseBufferFragments();
+  // A lone host result hasn't gained or lost any rows.
+  if (had_device_representation) {
+    invalidateCachedRowCount();
+  }
+}
+
 void ResultSet::markDeviceColumnarFragmentsCoverLogicalRows() const {
   device_columnar_fragments_cover_logical_rows_ = true;
 }

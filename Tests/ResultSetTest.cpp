@@ -2062,6 +2062,33 @@ TEST(LazyFetch, UnsortedProjectionAcrossFragments) {
   }
 }
 
+TEST(Reduce, LoneHostGroupKeepsKnownEmptyCount) {
+  auto owner = std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(),
+                                                   Executor::UNITARY_EXECUTOR_ID);
+  for (const auto type : {QueryDescriptionType::GroupByPerfectHash,
+                          QueryDescriptionType::GroupByBaselineHash}) {
+    QueryMemoryDescriptor desc(type, 0, 3, false, {8});
+    desc.addColSlotInfo({std::make_tuple(int8_t{8}, int8_t{8})});
+    desc.setAllTargetGroupbyIndices({0});
+    desc.setEntryCount(4);
+    ResultSet result(make_dense_baseline_append_test_targets(),
+                     ExecutorDeviceType::CPU,
+                     desc,
+                     owner,
+                     0,
+                     0);
+    auto* buffer = result.allocateStorage({0})->getUnderlyingBuffer();
+    for (size_t i = 0; i < desc.getEntryCount(); ++i) {
+      write_key(EMPTY_KEY_64, buffer + i * desc.getRowSize(), 8);
+    }
+    ASSERT_FALSE(result.definitelyHasNoRows());
+    ASSERT_EQ(result.rowCount(), 0u);
+    result.materializeAndReleaseDeviceFragments();
+    // Unlike rowCount(), this does not rescan the group table.
+    EXPECT_TRUE(result.definitelyHasNoRows());
+  }
+}
+
 #ifdef HAVE_CUDA
 TEST(GpuGroupByCopyBack, SparseCompactAndDeferredDestinations) {
   if (skip_tests(ExecutorDeviceType::GPU)) {
@@ -2706,6 +2733,16 @@ TEST(DeviceColumnarFragments, ExactGroupByCoverageSuppliesRowCountMetadata) {
   ASSERT_EQ(fragment_info.size(), size_t(1));
   EXPECT_EQ(fragment_info.front().entry_count, entry_count);
   EXPECT_EQ(result.rowCount(), entry_count);
+
+  result.materializeAndReleaseDeviceFragments();
+  EXPECT_FALSE(result.getDeviceColumnarFragmentInfo(fragment_info));
+  ASSERT_EQ(result.rowCount(), entry_count);
+  for (const auto value : device_values) {
+    const auto row = result.getNextRow(false, false);
+    ASSERT_EQ(row.size(), 1u);
+    EXPECT_EQ(v<int64_t>(row.front()), value);
+  }
+  EXPECT_TRUE(result.getNextRow(false, false).empty());
 }
 
 TEST(DeviceRowwiseFragments, ProjectionMaterializesExactDensePrefixOnCpuDemand) {
