@@ -7710,29 +7710,15 @@ FetchResult Executor::fetchChunks(
         return chunk_prefetches;
       };
 
-  std::vector<InputChunkPrefetch> cpu_chunk_prefetches;
-  std::atomic<size_t> next_cpu_prefetch_idx{0};
-  std::vector<std::future<void>> cpu_prefetch_workers;
-  bool cpu_prefetch_started = false;
+  struct PrefetchWorkers {
+    std::vector<InputChunkPrefetch> requests;
+    std::atomic<size_t> next{0};
+    std::vector<std::shared_ptr<Chunk_NS::Chunk>> gpu_chunks;
+    std::mutex gpu_chunks_mutex;
+    std::vector<std::future<void>> workers;
 
-  std::vector<InputChunkPrefetch> gpu_chunk_prefetches;
-  std::atomic<size_t> next_gpu_prefetch_idx{0};
-  std::vector<std::shared_ptr<Chunk_NS::Chunk>> gpu_prefetch_chunk_holders;
-  std::mutex gpu_prefetch_chunk_holders_mutex;
-  std::vector<std::future<void>> gpu_prefetch_workers;
-  bool gpu_prefetch_started = false;
-
-  struct PrefetchWorkerJoiner {
-    std::vector<std::future<void>>& cpu_workers;
-    std::vector<std::future<void>>& gpu_workers;
-
-    ~PrefetchWorkerJoiner() {
-      wait(cpu_workers);
-      wait(gpu_workers);
-    }
-
-   private:
-    static void wait(std::vector<std::future<void>>& workers) noexcept {
+    // A launch, fetch or get() can throw while other workers still use this state.
+    ~PrefetchWorkers() {
       for (auto& worker : workers) {
         if (worker.valid()) {
           try {
@@ -7742,149 +7728,87 @@ FetchResult Executor::fetchChunks(
         }
       }
     }
-  } prefetch_worker_joiner{cpu_prefetch_workers, gpu_prefetch_workers};
-
-  if (g_enable_gpu_input_cpu_prefetch && !g_enable_gpu_input_prefetch &&
-      memory_level == Data_Namespace::GPU_LEVEL) {
-    cpu_chunk_prefetches =
-        collect_prefetchable_input_chunks(Data_Namespace::CPU_LEVEL, 0);
-    if (!cpu_chunk_prefetches.empty()) {
-      const size_t worker_count =
-          std::max<size_t>(1,
-                           std::min({cpu_chunk_prefetches.size(),
-                                     static_cast<size_t>(cpu_threads()),
-                                     size_t(32)}));
-      cpu_prefetch_started = true;
-      cpu_prefetch_workers.reserve(worker_count);
-      for (size_t worker_idx = 0; worker_idx < worker_count; ++worker_idx) {
-        cpu_prefetch_workers.push_back(std::async(std::launch::async, [&, this] {
-          while (true) {
-            const auto i = next_cpu_prefetch_idx.fetch_add(1);
-            if (i >= cpu_chunk_prefetches.size()) {
-              return;
-            }
-            if (allow_runtime_interrupt) {
-              bool isInterrupted = false;
-              {
-                heavyai::shared_lock<heavyai::shared_mutex> session_read_lock(
-                    executor_session_mutex_);
-                const auto query_session = getCurrentQuerySession(session_read_lock);
-                isInterrupted =
-                    checkIsQuerySessionInterrupted(query_session, session_read_lock);
-              }
-              if (isInterrupted) {
-                throw QueryExecutionError(ErrorCode::INTERRUPTED);
-              }
-            }
-            if (g_enable_dynamic_watchdog && interrupted_.load()) {
-              throw QueryExecutionError(ErrorCode::INTERRUPTED);
-            }
-
-            const auto& prefetch = cpu_chunk_prefetches[i];
-            Chunk_NS::Chunk::getChunk(prefetch.column_descriptor,
-                                      data_mgr_,
-                                      prefetch.chunk_key,
-                                      Data_Namespace::CPU_LEVEL,
-                                      0,
-                                      prefetch.num_bytes,
-                                      prefetch.num_elements);
-          }
-        }));
-      }
-    }
-  }
-
-  if (g_enable_gpu_input_prefetch && memory_level == Data_Namespace::GPU_LEVEL) {
-    gpu_chunk_prefetches =
-        collect_prefetchable_input_chunks(Data_Namespace::GPU_LEVEL, device_id);
-    if (!gpu_chunk_prefetches.empty()) {
-      gpu_prefetch_chunk_holders.reserve(gpu_chunk_prefetches.size());
-      if (g_enable_gpu_input_batched_prefetch) {
+  };
+  std::optional<PrefetchWorkers> prefetch_workers;
+  if (memory_level == Data_Namespace::GPU_LEVEL &&
+      (g_enable_gpu_input_prefetch || g_enable_gpu_input_cpu_prefetch)) {
+    const bool gpu_prefetch = g_enable_gpu_input_prefetch;
+    const auto level =
+        gpu_prefetch ? Data_Namespace::GPU_LEVEL : Data_Namespace::CPU_LEVEL;
+    const auto target_device_id = gpu_prefetch ? device_id : 0;
+    auto chunk_prefetches = collect_prefetchable_input_chunks(level, target_device_id);
+    if (!chunk_prefetches.empty()) {
+      if (gpu_prefetch && g_enable_gpu_input_batched_prefetch) {
         std::vector<Data_Namespace::BufferFetchRequest> requests;
-        requests.reserve(gpu_chunk_prefetches.size());
-        for (const auto& prefetch : gpu_chunk_prefetches) {
+        requests.reserve(chunk_prefetches.size());
+        for (const auto& prefetch : chunk_prefetches) {
           requests.push_back({prefetch.chunk_key, prefetch.num_bytes});
         }
         auto buffers =
             data_mgr_->getChunkBuffers(requests, Data_Namespace::GPU_LEVEL, device_id);
-        CHECK_EQ(buffers.size(), gpu_chunk_prefetches.size());
+        CHECK_EQ(buffers.size(), chunk_prefetches.size());
         for (size_t i = 0; i < buffers.size(); ++i) {
           auto chunk = Chunk_NS::Chunk::getChunk(
-              gpu_chunk_prefetches[i].column_descriptor, buffers[i], nullptr);
+              chunk_prefetches[i].column_descriptor, buffers[i], nullptr);
           chunks.push_back(std::move(chunk));
         }
       } else {
-        const size_t worker_count =
-            std::max<size_t>(1,
-                             std::min({gpu_chunk_prefetches.size(),
-                                       static_cast<size_t>(cpu_threads()),
-                                       g_gpu_input_prefetch_workers}));
-        gpu_prefetch_started = true;
-        gpu_prefetch_workers.reserve(worker_count);
+        auto& state = prefetch_workers.emplace();
+        state.requests = std::move(chunk_prefetches);
+        if (gpu_prefetch) {
+          state.gpu_chunks.reserve(state.requests.size());
+        }
+        const size_t worker_count = std::max<size_t>(
+            1,
+            std::min({state.requests.size(),
+                      static_cast<size_t>(cpu_threads()),
+                      gpu_prefetch ? g_gpu_input_prefetch_workers : size_t(32)}));
+        state.workers.reserve(worker_count);
         for (size_t worker_idx = 0; worker_idx < worker_count; ++worker_idx) {
-          gpu_prefetch_workers.push_back(std::async(std::launch::async, [&, this] {
-            while (true) {
-              const auto i = next_gpu_prefetch_idx.fetch_add(1);
-              if (i >= gpu_chunk_prefetches.size()) {
-                return;
-              }
-              if (allow_runtime_interrupt) {
-                bool isInterrupted = false;
-                {
-                  heavyai::shared_lock<heavyai::shared_mutex> session_read_lock(
-                      executor_session_mutex_);
-                  const auto query_session = getCurrentQuerySession(session_read_lock);
-                  isInterrupted =
-                      checkIsQuerySessionInterrupted(query_session, session_read_lock);
-                }
-                if (isInterrupted) {
-                  throw QueryExecutionError(ErrorCode::INTERRUPTED);
-                }
-              }
-              if (g_enable_dynamic_watchdog && interrupted_.load()) {
-                throw QueryExecutionError(ErrorCode::INTERRUPTED);
-              }
+          state.workers.push_back(std::async(
+              std::launch::async,
+              [this, &state, allow_runtime_interrupt, level, target_device_id] {
+                while (true) {
+                  const auto i = state.next.fetch_add(1);
+                  if (i >= state.requests.size()) {
+                    return;
+                  }
+                  if (allow_runtime_interrupt) {
+                    bool isInterrupted = false;
+                    {
+                      heavyai::shared_lock<heavyai::shared_mutex> session_read_lock(
+                          executor_session_mutex_);
+                      const auto query_session =
+                          getCurrentQuerySession(session_read_lock);
+                      isInterrupted = checkIsQuerySessionInterrupted(query_session,
+                                                                     session_read_lock);
+                    }
+                    if (isInterrupted) {
+                      throw QueryExecutionError(ErrorCode::INTERRUPTED);
+                    }
+                  }
+                  if (g_enable_dynamic_watchdog && interrupted_.load()) {
+                    throw QueryExecutionError(ErrorCode::INTERRUPTED);
+                  }
 
-              const auto& prefetch = gpu_chunk_prefetches[i];
-              auto chunk = Chunk_NS::Chunk::getChunk(prefetch.column_descriptor,
-                                                     data_mgr_,
-                                                     prefetch.chunk_key,
-                                                     Data_Namespace::GPU_LEVEL,
-                                                     device_id,
-                                                     prefetch.num_bytes,
-                                                     prefetch.num_elements);
-              std::lock_guard<std::mutex> lock(gpu_prefetch_chunk_holders_mutex);
-              gpu_prefetch_chunk_holders.push_back(std::move(chunk));
-            }
-          }));
+                  const auto& prefetch = state.requests[i];
+                  auto chunk = Chunk_NS::Chunk::getChunk(prefetch.column_descriptor,
+                                                         data_mgr_,
+                                                         prefetch.chunk_key,
+                                                         level,
+                                                         target_device_id,
+                                                         prefetch.num_bytes,
+                                                         prefetch.num_elements);
+                  if (level == Data_Namespace::GPU_LEVEL) {
+                    std::lock_guard<std::mutex> lock(state.gpu_chunks_mutex);
+                    state.gpu_chunks.push_back(std::move(chunk));
+                  }
+                }
+              }));
         }
       }
     }
   }
-  const auto wait_for_cpu_prefetches = [&]() {
-    if (!cpu_prefetch_started) {
-      return;
-    }
-    for (auto& worker : cpu_prefetch_workers) {
-      worker.get();
-    }
-    cpu_prefetch_workers.clear();
-    cpu_prefetch_started = false;
-  };
-
-  const auto wait_for_gpu_prefetches = [&]() {
-    if (!gpu_prefetch_started) {
-      return;
-    }
-    for (auto& worker : gpu_prefetch_workers) {
-      worker.get();
-    }
-    for (auto& chunk : gpu_prefetch_chunk_holders) {
-      chunks.push_back(std::move(chunk));
-    }
-    gpu_prefetch_workers.clear();
-    gpu_prefetch_started = false;
-  };
 
   std::vector<std::vector<const int8_t*>> all_frag_col_buffers;
   ColumnBufferLayouts all_frag_col_buffer_layouts;
@@ -8395,9 +8319,14 @@ FetchResult Executor::fetchChunks(
       }
     }
   }
-  {
-    wait_for_gpu_prefetches();
-    wait_for_cpu_prefetches();
+  if (prefetch_workers) {
+    for (auto& worker : prefetch_workers->workers) {
+      worker.get();
+    }
+    for (auto& chunk : prefetch_workers->gpu_chunks) {
+      chunks.push_back(std::move(chunk));
+    }
+    prefetch_workers.reset();
   }
   auto fragment_info = getAllFragmentInfo(ra_exe_unit,
                                           frag_ids_crossjoin,
