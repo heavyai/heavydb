@@ -122,33 +122,6 @@ bool setup() {
 
 }  // namespace
 
-TEST(GpuOomRetryPolicy, FragmentFailure) {
-  using heavyai::ErrorCode;
-  const auto oom = static_cast<int32_t>(ErrorCode::OUT_OF_GPU_MEM);
-  const auto host = static_cast<int32_t>(ErrorCode::OUT_OF_CPU_MEM);
-  const auto interrupt = static_cast<int32_t>(ErrorCode::INTERRUPTED);
-  const auto slots = static_cast<int32_t>(ErrorCode::OUT_OF_SLOTS);
-  for (bool cpu : {false, true}) {
-    for (bool step : {false, true}) {
-      for (auto code : {-17, slots, oom, host, interrupt}) {
-        const auto failure =
-            gpu_oom_retry::fragment_failure(oom, code, true, true, cpu, step);
-        const auto expected = code == -17 || code == slots ? oom : code;
-        EXPECT_EQ(expected, failure.error);
-        EXPECT_EQ(cpu && step && (expected == oom || expected == host),
-                  failure.restart_step_on_cpu);
-        const auto legacy =
-            gpu_oom_retry::fragment_failure(oom, code, false, false, cpu, step);
-        EXPECT_EQ(code, legacy.error);
-        EXPECT_FALSE(legacy.restart_step_on_cpu);
-        const auto unshrunk =
-            gpu_oom_retry::fragment_failure(oom, code, false, true, cpu, step);
-        EXPECT_EQ(code, unshrunk.error);
-      }
-    }
-  }
-}
-
 class LowGpuBufferMemory : public ::testing::Test {
  public:
   void SetUp() override {

@@ -9,12 +9,42 @@
 #include <thread>
 
 #include "../QueryEngine/ExecutorResourceMgr/ExecutorResourceMgr.h"
+#include "../QueryEngine/GpuOomRetryPolicy.h"
 #include "../QueryEngine/KernelLaunchPolicy.h"
 #include "../Shared/DebugTestHook.h"
 #include "../Shared/scope.h"
 #include "TestHelpers.h"
 
 using namespace ExecutorResourceMgr_Namespace;
+
+TEST(GpuOomRetryPolicy, FragmentFailure) {
+  using heavyai::ErrorCode;
+  const auto oom = static_cast<int32_t>(ErrorCode::OUT_OF_GPU_MEM);
+  const auto host = static_cast<int32_t>(ErrorCode::OUT_OF_CPU_MEM);
+  const auto interrupt = static_cast<int32_t>(ErrorCode::INTERRUPTED);
+  const auto slots = static_cast<int32_t>(ErrorCode::OUT_OF_SLOTS);
+  for (bool cpu : {false, true}) {
+    for (bool step : {false, true}) {
+      for (auto code : {-17, slots, oom, host, interrupt}) {
+        const auto failure =
+            gpu_oom_retry::fragment_failure(oom, code, true, true, cpu, step);
+        const auto expected = code == -17 || code == slots ? oom : code;
+        EXPECT_EQ(expected, failure.error);
+        EXPECT_EQ(cpu && step && (expected == oom || expected == host),
+                  failure.restart_step_on_cpu);
+        for (const bool reduced : {false, true}) {
+          const auto legacy =
+              gpu_oom_retry::fragment_failure(oom, code, reduced, false, cpu, step);
+          EXPECT_EQ(code, legacy.error);
+          EXPECT_FALSE(legacy.restart_step_on_cpu);
+        }
+        const auto unshrunk =
+            gpu_oom_retry::fragment_failure(oom, code, false, true, cpu, step);
+        EXPECT_EQ(code, unshrunk.error);
+      }
+    }
+  }
+}
 
 TEST(KernelLaunchPolicy, BatchesAndGrants) {
   const auto gpu = ExecutorDeviceType::GPU;
@@ -50,6 +80,23 @@ TEST(KernelLaunchPolicy, BatchesAndGrants) {
   const auto streaming = kernel_launch::slotRequest(5, 3, false, true);
   EXPECT_EQ(1u, streaming.min);
   EXPECT_EQ(3u, streaming.max);
+}
+
+TEST(KernelLaunchPolicy, NoBatchingUsesOriginalKernels) {
+  for (const bool pipeline : {false, true}) {
+    const auto policy =
+        kernel_launch::Policy::forDevice(ExecutorDeviceType::GPU, false, pipeline, 1);
+    std::vector<int> kernels{5, 3, 1};
+    const auto* const original = kernels.data();
+    size_t calls = 0;
+    kernel_launch::launchBatches(
+        std::move(kernels), policy.batch_limit, [&](auto&& batch) {
+          ++calls;
+          EXPECT_EQ(original, batch.data());
+          EXPECT_EQ((std::vector<int>{5, 3, 1}), batch);
+        });
+    EXPECT_EQ(1u, calls);
+  }
 }
 
 extern bool g_executor_resource_mgr_allow_auto_shrink_num_cpu_slot_for_groupby_query;

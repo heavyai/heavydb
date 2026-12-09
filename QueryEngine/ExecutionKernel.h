@@ -38,8 +38,6 @@ class SharedKernelContext {
 
   void clearResultConsumer();
 
-  bool hasResultConsumer();
-
   const std::vector<InputTableInfo>& getQueryInfos() const {
     return query_infos_;
   }

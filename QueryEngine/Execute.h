@@ -1067,6 +1067,7 @@ class Executor {
       const std::vector<InputDescriptor>& input_descs,
       const QueryMemoryDescriptor& query_mem_desc,
       const kernel_launch::Policy& policy,
+      const bool can_stream_kernel_results,
       const size_t available_cpus);
 
   std::vector<size_t> getTableFragmentIndices(

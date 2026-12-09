@@ -7120,10 +7120,9 @@ ExecutionResult RelAlgExecutor::handleOutOfMemoryRetry(
         }
         // The established retry path completes on CPU even after the fragment attempt.
       } catch (const QueryExecutionError& new_e) {
-        const bool retry_memory_exhausted =
-            new_e.hasErrorCode(ErrorCode::OUT_OF_GPU_MEM) ||
-            new_e.hasErrorCode(ErrorCode::OUT_OF_CPU_MEM);
-        if (enhanced && retry_memory_exhausted &&
+        if (enhanced &&
+            (new_e.hasErrorCode(ErrorCode::OUT_OF_GPU_MEM) ||
+             new_e.hasErrorCode(ErrorCode::OUT_OF_CPU_MEM)) &&
             is_groupby_execution_unit(ra_exe_unit_in) &&
             kernel_per_fragment_gpu_retry_shrinks <
                 max_kernel_per_fragment_gpu_retry_shrinks &&

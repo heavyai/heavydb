@@ -25,12 +25,15 @@ inline FragmentFailure fragment_failure(const int32_t initial_error,
                                         const bool allow_cpu,
                                         const bool allow_step_cpu) {
   using heavyai::ErrorCode;
+  if (!enhanced) {
+    return {fragment_error, false};
+  }
   const bool slots = fragment_error < 0 ||
                      fragment_error == static_cast<int32_t>(ErrorCode::OUT_OF_SLOTS);
-  const auto error = enhanced && reduced_guess && slots ? initial_error : fragment_error;
+  const auto error = reduced_guess && slots ? initial_error : fragment_error;
   const bool memory = error == static_cast<int32_t>(ErrorCode::OUT_OF_GPU_MEM) ||
                       error == static_cast<int32_t>(ErrorCode::OUT_OF_CPU_MEM);
-  return {error, enhanced && memory && allow_cpu && allow_step_cpu};
+  return {error, memory && allow_cpu && allow_step_cpu};
 }
 
 }  // namespace gpu_oom_retry

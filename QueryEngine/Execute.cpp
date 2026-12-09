@@ -5873,6 +5873,7 @@ ResultSetPtr Executor::executeWorkUnitImpl(
                                             ra_exe_unit.input_descs,
                                             *query_mem_desc_owned,
                                             policy,
+                                            async_result_reducer != nullptr,
                                             available_cpus);
               });
         } else {
@@ -6841,6 +6842,7 @@ void Executor::launchKernelsViaResourceMgr(
     const std::vector<InputDescriptor>& input_descs,
     const QueryMemoryDescriptor& query_mem_desc,
     const kernel_launch::Policy& policy,
+    const bool can_stream_kernel_results,
     const size_t available_cpus) {
   // CPU queries in general, plus some GPU queries, i.e. certain types of top-k sorts,
   // can generate more kernels than cores/GPU devices, so allow handle this for now
@@ -6850,7 +6852,6 @@ void Executor::launchKernelsViaResourceMgr(
       device_type == ExecutorDeviceType::GPU
           ? ExecutorResourceMgr_Namespace::ResourceType::GPU_SLOTS
           : ExecutorResourceMgr_Namespace::ResourceType::CPU_SLOTS;
-  const bool can_stream_kernel_results = shared_context.hasResultConsumer();
   auto const cap_slots =
       num_kernels > available_cpus && query_mem_desc.threadsCanReuseGroupByBuffers();
   const auto pool_slots =

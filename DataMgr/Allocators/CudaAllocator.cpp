@@ -120,14 +120,7 @@ Data_Namespace::AbstractBuffer* CudaAllocator::allocGpuAbstractBuffer(
     const size_t num_bytes,
     const int device_id) {
   CHECK(data_mgr);
-  Data_Namespace::AbstractBuffer* ab{nullptr};
-  try {
-    ab = data_mgr->alloc(Data_Namespace::GPU_LEVEL, device_id, num_bytes);
-  } catch (const std::exception& e) {
-    VLOG(1) << "DataMgr GPU allocation failed: device=GPU:" << device_id
-            << " bytes=" << num_bytes << " error=" << e.what();
-    throw;
-  }
+  auto* ab = data_mgr->alloc(Data_Namespace::GPU_LEVEL, device_id, num_bytes);
   CHECK_EQ(ab->getPinCount(), 1);
 #ifdef HAVE_CUDA
   auto cuda_mgr = data_mgr->getCudaMgr();

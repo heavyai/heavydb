@@ -231,11 +231,6 @@ void SharedKernelContext::clearResultConsumer() {
   result_consumer_ = nullptr;
 }
 
-bool SharedKernelContext::hasResultConsumer() {
-  std::lock_guard<std::mutex> lock(reduce_mutex_);
-  return static_cast<bool>(result_consumer_);
-}
-
 void ExecutionKernel::setDeferredSparseBaselineFilterBeforeCopy(
     std::vector<int64_t> preserved_keys) {
   apply_deferred_sparse_baseline_filter_before_copy_ = true;
