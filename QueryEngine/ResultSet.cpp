@@ -1645,6 +1645,13 @@ ResultSetPtr ResultSet::copyForCache() {
       [&](const ResultSetStorage* prev_storage) -> std::unique_ptr<ResultSetStorage> {
     const auto& prev_qmd = prev_storage->query_mem_desc_;
     const auto storage_size = prev_qmd.getBufferSizeBytes(device_type_);
+    if (prev_storage == storage_.get()) {
+      if (storage_size > storage_buffer_size_bytes_) {
+        throw std::length_error("Result cache copy exceeds primary host allocation");
+      }
+      // Record this allocation, not the producer's capacity or the appended extents.
+      copied_rs->storage_buffer_size_bytes_ = storage_size;
+    }
     auto buff = owner->allocate(storage_size, /*thread_idx=*/0);
     std::unique_ptr<ResultSetStorage> new_storage;
     new_storage.reset(new ResultSetStorage(
@@ -3002,8 +3009,16 @@ void ResultSet::sort(const std::list<Analyzer::OrderEntry>& order_entries,
   }
 #endif  // HAVE_CUDA
   if (query_mem_desc_.sortOnGpu() && appended_storage_.empty()) {
+    if (device_type == ExecutorDeviceType::CPU) {
+      radixSortOnCpu(order_entries);
+      return;
+    }
     try {
-      radixSortOnGpu(order_entries);
+      if (cuda_allocator_) {
+        radixSortOnGpu(order_entries, *cuda_allocator_);
+      } else {
+        radixSortHostCopyOnGpu(order_entries, executor);
+      }
     } catch (const OutOfMemory&) {
       LOG(WARNING) << "Out of GPU memory during sort, finish on CPU";
       radixSortOnCpu(order_entries);
@@ -4316,16 +4331,58 @@ PermutationView ResultSet::topPermutationImpl(
   return permutation;
 }
 
-void ResultSet::radixSortOnGpu(
-    const std::list<Analyzer::OrderEntry>& order_entries) const {
+void ResultSet::radixSortHostCopyOnGpu(
+    const std::list<Analyzer::OrderEntry>& order_entries,
+    const Executor* executor) const {
   auto timer = DEBUG_TIMER(__func__);
-  const int device_id{0};
+#ifdef HAVE_CUDA
+  auto* cuda_mgr =
+      executor && executor->getDataMgr() ? executor->getDataMgr()->getCudaMgr() : nullptr;
+  if (!cuda_mgr || !executor->isDevicesToUseInitialized()) {
+    throw std::runtime_error("GPU result sort requires a selected device");
+  }
+  const int device_id = *executor->getAvailableDevicesToProcessQuery().begin();
+  const auto& contexts = cuda_mgr->getDeviceContexts();
+  if (device_id < 0 || static_cast<size_t>(device_id) >= contexts.size()) {
+    throw std::runtime_error("GPU result sort requires an available device");
+  }
+  CudaMgr_Namespace::check_error(cuCtxPushCurrent(contexts[device_id]));
+  ScopeGuard restore_context = [] {
+    CUcontext popped{};
+    if (const auto status = cuCtxPopCurrent(&popped); status != CUDA_SUCCESS) {
+      LOG(ERROR) << "Could not restore CUDA context after GPU result sort: " << status;
+    }
+  };
+  const auto stream = getQueryEngineCudaStreamForDevice(device_id);
+  CudaAllocator scratch(executor->getDataMgr(), device_id, stream);
+  try {
+    radixSortOnGpu(order_entries, scratch);
+  } catch (...) {
+    // An exception can bypass a post-launch wait. Drain only this context's
+    // sort stream before freeing scratch or retrying with the host buffer.
+    CudaMgr_Namespace::check_error(cuStreamSynchronize(stream));
+    throw;
+  }
+#else
+  throw std::runtime_error("GPU result sort requires CUDA support");
+#endif
+}
+
+void ResultSet::radixSortOnGpu(const std::list<Analyzer::OrderEntry>& order_entries,
+                               CudaAllocator& allocator) const {
+  auto timer = DEBUG_TIMER(__func__);
+  const auto device_id = allocator.getDeviceId();
+  const auto cuda_stream = allocator.getCudaStream();
+  const auto bytes = query_mem_desc_.getBufferSizeBytes(ExecutorDeviceType::GPU);
+  if (bytes > storage_buffer_size_bytes_) {
+    throw std::length_error("GPU radix sort exceeds primary host allocation");
+  }
   CHECK_GT(block_size_, 0);
   CHECK_GT(grid_size_, 0);
   std::vector<int64_t*> group_by_buffers(block_size_);
   group_by_buffers[0] = reinterpret_cast<int64_t*>(storage_->getUnderlyingBuffer());
   auto dev_group_by_buffers =
-      create_dev_group_by_buffers(getCudaAllocator(),
+      create_dev_group_by_buffers(&allocator,
                                   group_by_buffers,
                                   query_mem_desc_,
                                   block_size_,
@@ -4338,24 +4395,20 @@ void ResultSet::radixSortOnGpu(
                                   /*use_bump_allocator=*/false,
                                   /*has_varlen_output=*/false,
                                   /*insitu_allocator*=*/nullptr);
-  inplace_sort_gpu(order_entries,
-                   query_mem_desc_,
-                   dev_group_by_buffers,
-                   getCudaAllocator(),
-                   getCudaStream());
-  copy_group_by_buffers_from_gpu(
-      *getCudaAllocator(),
-      group_by_buffers,
-      query_mem_desc_.getBufferSizeBytes(ExecutorDeviceType::GPU),
-      storage_buffer_size_bytes_,
-      dev_group_by_buffers.data,
-      query_mem_desc_,
-      block_size_,
-      grid_size_,
-      device_id,
-      getCudaStream(),
-      /*use_bump_allocator=*/false,
-      /*has_varlen_output=*/false);
+  inplace_sort_gpu(
+      order_entries, query_mem_desc_, dev_group_by_buffers, &allocator, cuda_stream);
+  copy_group_by_buffers_from_gpu(allocator,
+                                 group_by_buffers,
+                                 bytes,
+                                 storage_buffer_size_bytes_,
+                                 dev_group_by_buffers.data,
+                                 query_mem_desc_,
+                                 block_size_,
+                                 grid_size_,
+                                 device_id,
+                                 cuda_stream,
+                                 /*use_bump_allocator=*/false,
+                                 /*has_varlen_output=*/false);
 }
 
 void ResultSet::radixSortOnCpu(

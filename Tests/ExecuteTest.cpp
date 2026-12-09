@@ -31627,6 +31627,102 @@ TEST_F(Select, ResultsetRecyclingForSortQuery) {
   clearCache();
 }
 
+TEST_F(Select, CachedGpuGroupSortUsesCurrentExecution) {
+  const auto gpu = ExecutorDeviceType::GPU;
+  if (skip_tests(gpu) || g_use_temporary_tables) {
+    GTEST_SKIP() << "Requires a GPU and a persistent table for result recycling";
+  }
+  ScopeGuard restore = [recycle = g_enable_data_recycler,
+                        cache = g_use_query_resultset_cache,
+                        automatic = g_allow_auto_resultset_caching,
+                        pipeline = g_enable_result_reduction_pipeline,
+                        retry = g_allow_cpu_retry,
+                        step_retry = g_allow_query_step_cpu_retry] {
+    g_enable_data_recycler = recycle;
+    g_use_query_resultset_cache = cache;
+    g_allow_auto_resultset_caching = automatic;
+    g_enable_result_reduction_pipeline = pipeline;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step_retry;
+  };
+  g_enable_data_recycler = g_use_query_resultset_cache = true;
+  g_allow_auto_resultset_caching = g_enable_result_reduction_pipeline = false;
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = false;
+  const auto drop = [] {
+    run_ddl_statement("DROP TABLE IF EXISTS recycled_gpu_groups;");
+  };
+  drop();
+  run_ddl_statement("CREATE TABLE recycled_gpu_groups(k INT,v INT);");
+  ScopeGuard cleanup = drop;
+  const auto cpu = ExecutorDeviceType::CPU;
+  for (int first = 0; first < 20480; first += 512) {
+    std::ostringstream insert;
+    insert << "INSERT INTO recycled_gpu_groups VALUES ";
+    for (int k = first; k < first + 512; ++k) {
+      insert << (k == first ? "" : ",") << "(" << k << "," << k << ")";
+    }
+    run_multiple_agg(insert.str() + ";", cpu);
+  }
+  run_multiple_agg(
+      "INSERT INTO recycled_gpu_groups VALUES (7,7),(7,7),(7,7),"
+      "(3,3),(3,3),(9,9);",
+      cpu);
+  const auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+  const auto recycler = executor->getResultSetRecyclerHolder().getResultSetRecycler();
+  recycler->clearCache();
+  const std::string query =
+      "SELECT /*+ keep_result */ k,COUNT(*) AS c,SUM(v) FROM recycled_gpu_groups "
+      "GROUP BY k ORDER BY c DESC LIMIT 3;";
+  const auto check_rows = [&](const auto& result) {
+    ASSERT_EQ(gpu, result->getDeviceType());
+    ASSERT_TRUE(result->getQueryMemDesc().sortOnGpu());
+    ASSERT_EQ(3u, result->rowCount());
+    result->moveToBegin();
+    for (const auto& expected :
+         std::vector<std::vector<int64_t>>{{7, 4, 28}, {3, 3, 9}, {9, 2, 18}}) {
+      const auto row = result->getNextRow(false, false);
+      ASSERT_EQ(expected.size(), row.size());
+      for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_EQ(expected[i], v<int64_t>(row[i]));
+      }
+    }
+  };
+  check_rows(run_multiple_agg(query, gpu));
+
+  const auto host = DataRecyclerUtil::CPU_DEVICE_IDENTIFIER;
+  const auto item = CacheItemType::QUERY_RESULTSET;
+  ASSERT_EQ(1u, recycler->getCurrentNumCachedItems(item, host));
+  std::set<QueryPlanHash> visited;
+  const auto [key, stored, meta] =
+      recycler->getCachedResultSetWithoutCacheKey(visited, host);
+  ASSERT_TRUE(stored);
+  ASSERT_FALSE(stored->hasDeviceBufferOwnership());
+  const auto bytes = stored->getQueryMemDesc().getBufferSizeBytes(gpu);
+  ASSERT_GT(bytes, 0u);
+  ASSERT_EQ(bytes, stored->getStorageBufferSizeBytes());
+  // Inspect a private copy, not the cursor in the shared cache entry. A LIMIT
+  // applied to the stored order without sorting cannot produce the winning group.
+  {
+    const auto unsorted = stored->copyForCacheRetrieval();
+    ASSERT_TRUE(unsorted);
+    ASSERT_EQ(20480u, unsorted->rowCount());
+    unsorted->moveToBegin();
+    const auto first = unsorted->getNextRow(false, false);
+    ASSERT_EQ(3u, first.size());
+    ASSERT_NE(7, v<int64_t>(first[0]));
+  }
+  const auto metric = recycler->getCachedItemMetric(item, host, key);
+  ASSERT_TRUE(metric);
+  const auto refs = metric->getRefCount();
+  const auto hit = run_multiple_agg(query, gpu);
+  ASSERT_TRUE(hit->isCached());
+  EXPECT_GT(metric->getRefCount(), refs);
+  EXPECT_NE(hit.get(), stored.get());
+  EXPECT_EQ(bytes, hit->getStorageBufferSizeBytes());
+  EXPECT_FALSE(hit->hasDeviceBufferOwnership());
+  check_rows(hit);
+}
+
 TEST_F(Select, ChunkMetadataCacheFromSubQuery) {
   SKIP_WITH_TEMP_TABLES();
 

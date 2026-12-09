@@ -44,7 +44,8 @@ void sort_on_gpu(T* val_buff,
                  CUstream cuda_stream) {
   thrust::device_ptr<T> key_ptr(val_buff);
   thrust::device_ptr<int32_t> idx_ptr(idx_buff);
-  thrust::sequence(idx_ptr, idx_ptr + entry_count);
+  thrust::sequence(
+      thrust::cuda::par(alloc).on(cuda_stream), idx_ptr, idx_ptr + entry_count);
   if (desc) {
     thrust::sort_by_key(thrust::cuda::par(alloc).on(cuda_stream),
                         key_ptr,

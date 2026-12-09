@@ -928,7 +928,10 @@ class ResultSet {
 
   size_t advanceCursorToNextEntry() const;
 
-  void radixSortOnGpu(const std::list<Analyzer::OrderEntry>& order_entries) const;
+  void radixSortOnGpu(const std::list<Analyzer::OrderEntry>& order_entries,
+                      CudaAllocator& allocator) const;
+  void radixSortHostCopyOnGpu(const std::list<Analyzer::OrderEntry>& order_entries,
+                              const Executor* executor) const;
 
   void radixSortOnCpu(const std::list<Analyzer::OrderEntry>& order_entries) const;
 
