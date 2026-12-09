@@ -1532,8 +1532,10 @@ TEST(Sort, FullFloatAcrossAppendedStorages) {
 
 TEST(Sort, ParallelTopMergesSortedRanges) {
   ScopeGuard restore = [parallel_min = g_parallel_top_min,
+                        pipeline = g_enable_result_reduction_pipeline,
                         cpu_threads = g_cpu_threads_override] {
     g_parallel_top_min = parallel_min;
+    g_enable_result_reduction_pipeline = pipeline;
     g_cpu_threads_override = cpu_threads;
   };
   g_parallel_top_min = 0;
@@ -1546,7 +1548,9 @@ TEST(Sort, ParallelTopMergesSortedRanges) {
   };
   for (const bool columnar : {false, true}) {
     for (const size_t capacity : {size_t{7}, size_t{257}}) {
-      for (const unsigned workers : {1U, 3U, 64U}) {
+      for (const auto& [workers, pipeline] :
+           {std::pair{1U, false}, {3U, false}, {65U, false}, {3U, true}, {65U, true}}) {
+        g_enable_result_reduction_pipeline = pipeline;
         g_cpu_threads_override = workers;
         for (const bool appended : {false, true}) {
           // Sparse inputs include empty worker ranges, not just holes within a range.
@@ -1560,7 +1564,7 @@ TEST(Sort, ParallelTopMergesSortedRanges) {
                              << "capacity=" << capacity << " workers=" << workers
                              << " appended=" << appended << " shape=" << shape
                              << " descending=" << descending << " top_n=" << top_n
-                             << " columnar=" << columnar);
+                             << " columnar=" << columnar << " pipeline=" << pipeline);
                 auto owner = std::make_shared<RowSetMemoryOwner>(
                     Executor::getArenaBlockSize(), Executor::UNITARY_EXECUTOR_ID);
                 const auto make_result = [&](size_t entries, size_t offset) {

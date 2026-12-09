@@ -3194,12 +3194,11 @@ void ResultSet::parallelTop(const std::list<Analyzer::OrderEntry>& order_entries
                             const size_t top_n,
                             const size_t entry_count,
                             const Executor* executor) {
-  // The parallel-sort activation threshold is not a per-worker scan grain.
-  // Bound task count independently; the merge below visits only the final winners.
-  const auto nthreads = std::max(size_t{1},
-                                 std::min({static_cast<size_t>(cpu_threads()),
-                                           parallel_top_max_worker_count,
-                                           entry_count}));
+  const auto workers =
+      std::max(size_t{1}, std::min(static_cast<size_t>(cpu_threads()), entry_count));
+  const auto nthreads = g_enable_result_reduction_pipeline
+                            ? std::min(workers, parallel_top_max_worker_count)
+                            : workers;
 
   // Split permutation_ into nthreads subranges and initialize them
   permutation_.resize(entry_count);
@@ -3247,6 +3246,9 @@ void ResultSet::parallelTop(const std::list<Analyzer::OrderEntry>& order_entries
   {
     threading::task_group top_sort_threads;
     for (size_t i = 0; i < nthreads; ++i) {
+      if (permutation_views[i].empty()) {
+        continue;
+      }
       top_sort_threads.run([this,
                             &order_entries,
                             &permutation_views,
@@ -3262,6 +3264,26 @@ void ResultSet::parallelTop(const std::list<Analyzer::OrderEntry>& order_entries
       });
     }
     top_sort_threads.wait();
+  }
+
+  if (!g_enable_result_reduction_pipeline) {
+    // Compact local winners, then run the ordinary global Top-N. Sparse
+    // partitions can overlap their destination while moving to the left.
+    size_t count = 0;
+    for (const auto& view : permutation_views) {
+      if (!view.empty()) {
+        auto* dst = permutation_.data() + count;
+        if (dst != view.begin()) {
+          std::memmove(dst, view.begin(), view.size() * sizeof(PermutationIdx));
+        }
+        count += view.size();
+      }
+    }
+    PermutationView candidates(permutation_.data(), count);
+    const auto comparator = createComparator(order_entries, candidates, executor, false);
+    permutation_.resize(topPermutation(candidates, top_n, comparator.get()).size());
+    permutation_.shrink_to_fit();
+    return;
   }
 
   const auto candidate_count = std::accumulate(
