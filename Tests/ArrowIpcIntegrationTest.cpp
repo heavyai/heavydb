@@ -607,8 +607,8 @@ TEST_F(ArrowIpcBasic, IpcWireSparseDictionaryColumns) {
     EXPECT_NO_THROW(run_ddl_statement("DROP TABLE " + table + ";"));
   };
 
-  // Above 10000 result rows, these two 20001-entry dictionaries use parallel
-  // sparse builders; the intervening 6-entry dictionary is bulk copied.
+  // The two 20001-entry dictionaries use sparse builders (eligible for parallel
+  // setup with the pipeline enabled); the intervening 6-entry dictionary is bulk copied.
   std::vector<TColumn> input(4);
   for (auto& column : input) {
     column.nulls.assign(row_count + 1, false);
