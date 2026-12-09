@@ -1851,6 +1851,143 @@ TEST(LazyFetch, UnevenFragmentStartsIncludeTheFirstRow) {
   }
 }
 
+TEST(LazyFetch, DeferredPhysicalCoverageAfterTopN) {
+  const auto qr = QR::get();
+  const auto drop = [&] {
+    qr->runDDLStatement("DROP TABLE IF EXISTS lazy_topn_source;");
+  };
+  drop();
+  qr->runDDLStatement("CREATE TABLE lazy_topn_source(x BIGINT) WITH (fragment_size=1);");
+  ScopeGuard cleanup = drop;
+  qr->runSQL("INSERT INTO lazy_topn_source VALUES (17),(31),(73);",
+             ExecutorDeviceType::CPU);
+  const auto cat = qr->getCatalog();
+  const auto td = cat->getMetadataForTable("lazy_topn_source");
+  ASSERT_TRUE(td && td->fragmenter);
+  const auto cd = cat->getMetadataForColumn(td->tableId, "x");
+  ASSERT_TRUE(cd);
+  const auto info = td->fragmenter->getFragmentsForQuery();
+  ASSERT_EQ(3u, info.fragments.size());
+  auto& dm = cat->getDataMgr();
+  DeferredLazyFetchChunks chunks;
+  ChunkKey key;
+  for (const auto& fragment : info.fragments) {
+    ASSERT_EQ(1u, fragment.getNumTuples());
+    key = {cat->getCurrentDB().dbId, td->tableId, cd->columnId, fragment.fragmentId};
+    chunks.push_back(
+        {std::make_shared<DeferredLazyFetchChunk>(*cd, &dm, key, sizeof(int64_t), 1)});
+  }
+  auto* tail = dm.getChunkBuffer(key, Data_Namespace::CPU_LEVEL, 0, sizeof(int64_t));
+  ASSERT_TRUE(tail);
+  ScopeGuard unpin = [tail] { tail->unPin(); };
+
+  const auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+  auto owner = std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(),
+                                                   Executor::UNITARY_EXECUTOR_ID);
+  const auto& ti = cd->columnType;
+  const TargetInfo target{false, kMIN, ti, SQLTypeInfo(kNULLT), false, false};
+  TestQueryMemoryDescriptor desc(executor.get(), 3, QueryDescriptionType::Projection);
+  desc.setGroupColWidths({8});
+  desc.addColSlotInfo({{8, 8}});
+  desc.addColSlotInfo({{8, 8}});
+  ResultSet rows({target, target},
+                 {{false, -1, SQLTypeInfo(kNULLT)}, {true, 0, ti, LazyRowId::Global}},
+                 {{nullptr}, {nullptr}, {nullptr}},
+                 {},
+                 {{0, 0}, {1, 1}, {2, 2}},
+                 {1, 1},
+                 ExecutorDeviceType::CPU,
+                 0,
+                 -1,
+                 desc,
+                 owner,
+                 0,
+                 0);
+  rows.setDeferredLazyFetchChunks(chunks);
+  auto* buffer = rows.allocateStorage({0, 0})->getUnderlyingBuffer();
+  for (size_t i = 0; i < 3; ++i) {
+    auto* row = buffer + i * desc.getRowSize();
+    write_int(row, i, 8);
+    write_int(row + desc.getColOffInBytes(0), 10 + i, 8);
+    write_int(row + desc.getColOffInBytes(1), i, 8);
+  }
+  rows.sort({{1, true, false}}, 1, ExecutorDeviceType::CPU, executor.get());
+  ASSERT_EQ((Permutation{2}), rows.getPermutationBuffer());
+  const auto before = tail->getPinCount();
+  rows.materializeDeferredLazyFetchColumnsForAllRows({1});
+  // Check coverage independently of value decoding: the selected tail chunk
+  // must be retained before a reader can rely on the all-rows promise.
+  ASSERT_GT(tail->getPinCount(), before);
+  const auto row = rows.getRowAtNoTranslations(0);
+  ASSERT_EQ(2u, row.size());
+  EXPECT_EQ(int64_t{73}, v<int64_t>(row[1]));
+}
+
+TEST(LazyFetch, SortedTemporaryJoinAcrossFragments) {
+  const auto qr = QR::get();
+  ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline,
+                        deferred = g_enable_deferred_lazy_fetch,
+                        cache = g_use_query_resultset_cache,
+                        retry = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry] {
+    g_enable_result_reduction_pipeline = pipeline;
+    g_enable_deferred_lazy_fetch = deferred;
+    g_use_query_resultset_cache = cache;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step;
+  };
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = g_use_query_resultset_cache = false;
+  const auto drop = [&] {
+    qr->runDDLStatement("DROP TABLE IF EXISTS r9x_ss;");
+    qr->runDDLStatement("DROP TABLE IF EXISTS r9x_ssb;");
+  };
+  drop();
+  ScopeGuard cleanup = drop;
+  qr->runDDLStatement(
+      "CREATE TABLE r9x_ss (x INT, w INT, z INT) WITH (FRAGMENT_SIZE=2);");
+  qr->runDDLStatement("CREATE TABLE r9x_ssb (x INT, v INT);");
+  qr->runSQL(
+      "INSERT INTO r9x_ss VALUES (1,1001,1),(2,1002,0),(3,1003,1),"
+      "(4,1004,1),(5,1005,1),(6,1006,1);",
+      ExecutorDeviceType::CPU);
+  qr->runSQL(
+      "INSERT INTO r9x_ssb VALUES (1,7),(2,8),(3,9),(4,10),(5,11),(6,12),"
+      "(7,13),(8,14),(9,15),(10,16);",
+      ExecutorDeviceType::CPU);
+  using Pairs = std::vector<std::pair<int64_t, int64_t>>;
+  for (const auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    if (skip_tests(dt)) {
+      continue;
+    }
+    for (const bool pipeline : {false, true}) {
+      g_enable_result_reduction_pipeline = pipeline;
+      for (const bool deferred : {false, true}) {
+        g_enable_deferred_lazy_fetch = deferred;
+        SCOPED_TRACE(::testing::Message() << "device=" << dt << " pipeline=" << pipeline
+                                          << " deferred=" << deferred);
+        const auto check = [&](const std::string& order, const Pairs& expected) {
+          const auto rows = qr->runSQL(
+              "SELECT a.x, b.v FROM (SELECT x, w FROM r9x_ss "
+              "WHERE z > 0 ORDER BY " +
+                  order + ") a JOIN r9x_ssb b ON a.x = b.x;",
+              dt);
+          Pairs actual;
+          for (size_t i = 0; i < expected.size(); ++i) {
+            const auto row = rows->getNextRow(false, false);
+            ASSERT_EQ(2u, row.size());
+            actual.emplace_back(v<int64_t>(row[0]), v<int64_t>(row[1]));
+          }
+          EXPECT_TRUE(rows->getNextRow(false, false).empty());
+          std::sort(actual.begin(), actual.end());
+          EXPECT_EQ(expected, actual);
+        };
+        check("w LIMIT 4", {{1, 7}, {3, 9}, {4, 10}, {5, 11}});
+        check("w DESC LIMIT 2 OFFSET 1", {{4, 10}, {5, 11}});
+      }
+    }
+  }
+}
+
 TEST(LazyFetch, UnsortedProjectionAcrossFragments) {
   const auto qr = QR::get();
   ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline,

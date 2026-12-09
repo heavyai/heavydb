@@ -693,7 +693,11 @@ void ResultSet::materializeDeferredLazyFetchColumnsForRows(
       deferred_lazy_fetch_materialization_mutex_);
   const auto materializes_all_rows =
       row_selection == DeferredLazyFetchRowSelection::AllNonEmptyRows;
-  if (entryCount() == 0) {
+  // The all-rows bit is a promise about physical storage, including appended
+  // storages. A top-N permutation can select just a few entries from its tail.
+  const auto entry_count =
+      materializes_all_rows ? query_mem_desc_.getEntryCount() : entryCount();
+  if (entry_count == 0) {
     if (materializes_all_rows) {
       markDeferredLazyFetchColumnsMaterializedForAllRows(target_logical_indices);
     }
@@ -787,7 +791,6 @@ void ResultSet::materializeDeferredLazyFetchColumnsForRows(
         }
       };
 
-  const auto entry_count = entryCount();
   if (materializes_all_rows && entry_count >= auto_parallel_row_count_threshold) {
     const auto worker_count = std::max<size_t>(
         1, std::min({entry_count, static_cast<size_t>(cpu_threads()), size_t(32)}));
@@ -836,7 +839,7 @@ void ResultSet::materializeDeferredLazyFetchColumnsForRows(
                                    ? keep_first_
                                    : std::numeric_limits<size_t>::max();
     for (size_t logical_entry_idx = 0;
-         logical_entry_idx < entryCount() && rows_to_materialize > 0;
+         logical_entry_idx < entry_count && rows_to_materialize > 0;
          ++logical_entry_idx) {
       const auto entry_idx = select_output_rows && !permutation_.empty()
                                  ? permutation_[logical_entry_idx]
