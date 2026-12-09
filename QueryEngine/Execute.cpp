@@ -3305,9 +3305,26 @@ void Executor::launchKernelsViaResourceMgr(
   auto clock_begin = timer_start();
   const bool is_empty_request =
       resource_request_info.cpu_slots == 0UL && resource_request_info.gpu_slots == 0UL;
-  auto resource_handle =
-      is_empty_request ? nullptr
-                       : executor_resource_mgr_->request_resources(resource_request_info);
+  std::unique_ptr<ExecutorResourceMgr_Namespace::ExecutorResourceHandle> resource_handle;
+  if (!is_empty_request) {
+    try {
+      resource_handle = executor_resource_mgr_->request_resources(resource_request_info);
+    } catch (const ExecutorResourceMgr_Namespace::QueryNeedsTooMuchCpuResultMem& e) {
+      // The resource manager only knows sizes. If part of this query's host memory is
+      // per-group sets, say so, since that is what the user can act on.
+      if (count_distinct_set_heap_bytes > 0) {
+        std::string message{e.what()};
+        if (message.back() != '.') {
+          message += '.';
+        }
+        throw ExecutorResourceMgr_Namespace::QueryNeedsTooMuchCpuResultMem(
+            message +
+            " The query uses set-based COUNT(DISTINCT), which allocates memory for "
+            "every group; consider APPROX_COUNT_DISTINCT or fewer groups.");
+      }
+      throw;
+    }
+  }
   const auto num_cpu_threads =
       is_empty_request ? 0UL : resource_handle->get_resource_grant().cpu_slots;
   if (device_type == ExecutorDeviceType::GPU) {

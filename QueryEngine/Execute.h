@@ -144,6 +144,27 @@ class QuerySessionStatus {
   // 4) RUNNING_REDUCTION: a task is in the reduction phase
   QuerySessionStatus::QueryStatus query_status_;
 };
+
+// The name of a query status as SHOW QUERIES reports it.
+inline const char* to_string(const QuerySessionStatus::QueryStatus status) {
+  switch (status) {
+    case QuerySessionStatus::UNDEFINED:
+      return "UNDEFINED";
+    case QuerySessionStatus::PENDING_QUEUE:
+      return "PENDING_QUEUE";
+    case QuerySessionStatus::PENDING_EXECUTOR:
+      return "PENDING_EXECUTOR";
+    case QuerySessionStatus::RUNNING_QUERY_KERNEL:
+      return "RUNNING_QUERY_KERNEL";
+    case QuerySessionStatus::RUNNING_REDUCTION:
+      return "RUNNING_REDUCTION";
+    case QuerySessionStatus::RUNNING_IMPORTER:
+      return "RUNNING_IMPORTER";
+  }
+  UNREACHABLE();
+  return "UNDEFINED";
+}
+
 using QuerySessionMap =
     std::map<const QuerySessionId, std::map<std::string, QuerySessionStatus>>;
 

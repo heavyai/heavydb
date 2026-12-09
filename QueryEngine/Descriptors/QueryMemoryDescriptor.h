@@ -132,7 +132,8 @@ class QueryMemoryDescriptor {
       const bool output_columnar,
       const bool sort_on_gpu,
       const size_t thread_idx,
-      RenderInfo*) const;
+      RenderInfo*,
+      const bool allow_runtime_query_interrupt) const;
 
   static bool many_entries(const int64_t max_val,
                            const int64_t min_val,

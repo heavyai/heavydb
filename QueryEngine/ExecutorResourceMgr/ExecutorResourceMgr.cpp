@@ -146,22 +146,23 @@ std::unique_ptr<ExecutorResourceHandle> ExecutorResourceMgr::request_resources(
         VLOG(1) << e.getErrorMsg();
         // Even one slot's result memory exceeds what a query may be granted, so running
         // with fewer slots cannot help. Say what was asked for, what is available and
-        // what to change, rather than reporting the internal slot adjustment.
-        throw std::runtime_error(
+        // what one slot needs, rather than reporting the internal slot adjustment. What
+        // the user can change depends on the query, so callers that know it add a hint.
+        throw QueryNeedsTooMuchCpuResultMem(
             cpu_result_mem_exceeded_message(max_result_mem_bytes,
                                             request_info.cpu_result_mem) +
             ", and even a single CPU slot needs " +
             format_num_bytes(current_per_slot_res_buf_mem_bytes) +
-            " of it, so the query cannot run with fewer slots. Reduce the memory the "
-            "query needs (for example fewer GROUP BY groups, or a filter on the input; "
-            "set-based COUNT(DISTINCT) allocates memory for every group), or increase "
-            "cpu-buffer-mem-bytes or executor-per-query-max-cpu-result-mem-ratio.");
+            " of it, so the query cannot run with fewer slots.");
       }
       if (adjusted_cpu_slots == request_info.cpu_slots) {
         VLOG(1) << e.getErrorMsg();
-        throw std::runtime_error(
-            "Failed to adjust CPU slots for 'QueryNeedsTooMuchCpuResultMem' error: "
-            "adjusted CPU slots is equal to the original resource request");
+        // Retrying with the same number of slots would ask for the same memory again.
+        throw QueryNeedsTooMuchCpuResultMem(
+            cpu_result_mem_exceeded_message(max_result_mem_bytes,
+                                            request_info.cpu_result_mem) +
+            ", and reducing the number of CPU slots would not reduce what the query "
+            "requests.");
       }
 
       // Update the request with the new number of CPU slots
@@ -182,7 +183,7 @@ std::unique_ptr<ExecutorResourceHandle> ExecutorResourceMgr::request_resources(
                 << ") as it is below the request's minimum CPU slots ("
                 << request_info.min_cpu_slots << ") or minimum CPU result memory ("
                 << format_num_bytes(request_info.min_cpu_result_mem) << ")";
-        throw std::runtime_error(e.getErrorMsg());
+        throw QueryNeedsTooMuchCpuResultMem(e.getErrorMsg());
       }
 
       // Log the adjustment details
@@ -195,6 +196,11 @@ std::unique_ptr<ExecutorResourceHandle> ExecutorResourceMgr::request_resources(
 
       // Request resources with the updated request
       return request_resources(updated_request);
+    }
+    // Keep the type of a CPU result memory rejection, so that callers can recognize it
+    // and, knowing more about the query, explain what to change.
+    if (result_memory_error) {
+      throw QueryNeedsTooMuchCpuResultMem(e.getErrorMsg());
     }
     throw std::runtime_error(e.getErrorMsg());
   }

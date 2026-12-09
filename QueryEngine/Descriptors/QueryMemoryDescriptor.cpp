@@ -792,7 +792,8 @@ std::unique_ptr<QueryExecutionContext> QueryMemoryDescriptor::getQueryExecutionC
     const bool output_columnar,
     const bool sort_on_gpu,
     const size_t thread_idx,
-    RenderInfo* render_info) const {
+    RenderInfo* render_info,
+    const bool allow_runtime_query_interrupt) const {
   auto timer = DEBUG_TIMER(__func__);
   if (frag_offsets.empty()) {
     return nullptr;
@@ -812,7 +813,8 @@ std::unique_ptr<QueryExecutionContext> QueryMemoryDescriptor::getQueryExecutionC
                                 output_columnar,
                                 sort_on_gpu,
                                 thread_idx,
-                                render_info));
+                                render_info,
+                                allow_runtime_query_interrupt));
 }
 
 int8_t QueryMemoryDescriptor::pick_target_compact_width(
@@ -1198,14 +1200,7 @@ size_t QueryMemoryDescriptor::getCountDistinctSetHeapBytes(
                     [](const CountDistinctDescriptor& desc) {
                       return desc.impl_type_ == CountDistinctImplType::UnorderedSet;
                     });
-  // Saturate instead of overflowing; callers multiply this by the number of slots.
-  constexpr size_t kMaxBytes = size_t(1) << 50;
-  size_t bytes{0};
-  if (__builtin_mul_overflow(
-          set_targets * kCountDistinctSetHeapBytesPerEntry, entry_count_, &bytes)) {
-    return kMaxBytes;
-  }
-  return std::min(bytes, kMaxBytes);
+  return set_targets * kCountDistinctSetHeapBytesPerEntry * entry_count_;
 }
 
 void QueryMemoryDescriptor::setOutputColumnar(const bool val) {

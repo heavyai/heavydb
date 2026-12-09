@@ -26,11 +26,15 @@ class AggMode;
 
 class QueryMemoryInitializer {
  public:
-  // Called periodically by the group-by entry initialization loop; throws
+  // Called for every entry of the group-by entry initialization loop, but only checks
+  // every kInitAbortCheckInterval-th `bin`; throws
   // QueryExecutionError(ErrorCode::INTERRUPTED) if the current query's session was
-  // interrupted or if the task group this kernel runs in has been cancelled (a sibling
-  // kernel failed). Public so tests can exercise it directly.
-  static void throwIfInitShouldAbort(const Executor* executor);
+  // interrupted (only checked when the query allows runtime interrupts) or if the task
+  // group this kernel runs in has been cancelled (a sibling kernel failed). Public so
+  // tests can exercise it directly.
+  static void throwIfInitShouldAbort(const size_t bin,
+                                     const Executor* executor,
+                                     const bool allow_runtime_query_interrupt);
 
   using ModeIndexSet = robin_hood::unordered_set<size_t>;
   using QuantileParam = std::optional<double>;
@@ -60,7 +64,8 @@ class QueryMemoryInitializer {
                          std::shared_ptr<RowSetMemoryOwner> row_set_mem_owner,
                          DeviceAllocator* gpu_allocator,
                          const size_t thread_idx,
-                         const Executor* executor);
+                         const Executor* executor,
+                         const bool allow_runtime_query_interrupt);
 
   // Table functions execution constructor
   QueryMemoryInitializer(const TableFunctionExecutionUnit& exe_unit,
@@ -161,7 +166,8 @@ class QueryMemoryInitializer {
                          TargetAggOpsMetadata& agg_expr_metadata,
                          const ExecutorDeviceType device_type,
                          const bool output_columnar,
-                         const Executor* executor);
+                         const Executor* executor,
+                         const bool allow_runtime_query_interrupt);
 
   void initRowGroups(const QueryMemoryDescriptor& query_mem_desc,
                      int64_t* groups_buffer,
@@ -170,7 +176,8 @@ class QueryMemoryInitializer {
                      const int32_t groups_buffer_entry_count,
                      const size_t warp_size,
                      const Executor* executor,
-                     const RelAlgExecutionUnit& ra_exe_unit);
+                     const RelAlgExecutionUnit& ra_exe_unit,
+                     const bool allow_runtime_query_interrupt);
 
   void initColumnarGroups(const QueryMemoryDescriptor& query_mem_desc,
                           int64_t* groups_buffer,
