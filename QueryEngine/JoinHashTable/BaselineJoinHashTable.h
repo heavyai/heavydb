@@ -23,6 +23,7 @@
 #include "QueryEngine/Descriptors/RowSetMemoryOwner.h"
 #include "QueryEngine/InputMetadata.h"
 #include "QueryEngine/JoinHashTable/BaselineHashTable.h"
+#include "QueryEngine/JoinHashTable/DictionaryJoinMarker.h"
 #include "QueryEngine/JoinHashTable/HashJoin.h"
 #include "QueryEngine/JoinHashTable/Runtime/HashJoinRuntime.h"
 
@@ -250,6 +251,12 @@ class BaselineJoinHashTable : public HashJoin {
 
   std::vector<InnerOuter> inner_outer_pairs_;
   std::vector<InnerOuterStringOpInfos> inner_outer_string_op_infos_pairs_;
+  std::vector<DictionaryJoinMarker> dictionary_join_markers_;
+  struct QueryLocalDictionaryKey {
+    int32_t probe_empty_id{StringDictionary::INVALID_STR_ID};
+    std::unique_ptr<StringDictionaryProxy::IdMap> translation;
+  };
+  std::vector<QueryLocalDictionaryKey> query_local_dictionary_keys_;
   const std::set<int> device_ids_;
   RegisteredQueryHint query_hints_;
   mutable bool needs_dict_translation_;

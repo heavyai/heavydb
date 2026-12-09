@@ -30700,6 +30700,73 @@ TEST_F(Select, MaterializedDictionaryJoinKeysPreserveEmptyAndNull) {
   }
 }
 
+TEST_F(Select, StoredDictionaryJoinKeysPreserveEmptyAndNull) {
+  ScopeGuard restore = [retry = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry,
+                        limit = g_trivial_loop_join_threshold,
+                        cache = g_use_query_resultset_cache] {
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step;
+    g_trivial_loop_join_threshold = limit;
+    g_use_query_resultset_cache = cache;
+  };
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = g_use_query_resultset_cache = false;
+  g_trivial_loop_join_threshold = 0;
+  const std::string a = "stored_dict_join_a", b = "stored_dict_join_b";
+  const auto drop = [&] {
+    for (const auto& table : {a, b}) {
+      run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
+    }
+  };
+  drop();
+  ScopeGuard cleanup = drop;
+  for (const auto& table : {a, b}) {
+    run_ddl_statement("CREATE TABLE " + table +
+                      " (id INT NOT NULL,s TEXT NOT NULL ENCODING DICT(32),"
+                      "n TEXT ENCODING DICT(32),s8 TEXT NOT NULL ENCODING DICT(8),"
+                      "g INT);");
+  }
+  run_multiple_agg("INSERT INTO " + a +
+                       " VALUES (1,'',NULL,'',7),(2,'x','x','x',NULL),"
+                       "(3,'left','left','left',8);",
+                   ExecutorDeviceType::CPU);
+  run_multiple_agg(
+      "INSERT INTO " + b +
+          " VALUES "
+          "(10,'right','right','right',8),(11,'',NULL,'',7),(12,'x','x','x',NULL);",
+      ExecutorDeviceType::CPU);
+
+  for (const auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    SCOPED_TRACE(::testing::Message() << dt);
+    using Pairs = std::vector<std::vector<int64_t>>;
+    const auto check = [&](const std::string& join,
+                           const Pairs& expected,
+                           const std::string& hint = "") {
+      const auto sql = "SELECT " + hint + "l.id,r.id FROM " + a + " l " + join + ";";
+      SCOPED_TRACE(sql);
+      assertInt64RowSetEqual(run_multiple_agg_no_loop_join(sql, dt), expected);
+    };
+    const auto peer = "JOIN " + b + " r ON ";
+    // Pair (1,11) has two stored empty strings in s, but two SQL NULLs in n.
+    const Pairs paired_ids{{1, 11}, {2, 12}};
+    check(peer + "l.s=r.s", paired_ids);
+    check(peer + "l.s IS NOT DISTINCT FROM r.s", paired_ids);
+    check(peer + "l.s=r.s8", paired_ids);
+    const std::string baseline = "/*+ force_baseline_hash_join */ ";
+    check(peer + "l.s8=r.s", paired_ids, baseline);
+    // Empty text with g=7 must match; 'x' with two NULL integer keys must not.
+    check(peer + "l.s=r.s8 AND l.g=r.g", {{1, 11}}, baseline);
+    check(peer + "l.n=r.n", {{2, 12}});
+    check(peer + "l.n IS NOT DISTINCT FROM r.n", paired_ids);
+    check(peer + "l.s IS NOT DISTINCT FROM r.n", {{2, 12}});
+    check(peer + "l.n IS NOT DISTINCT FROM r.s", {{2, 12}});
+    check("JOIN " + a + " r ON l.s=r.s", {{1, 1}, {2, 2}, {3, 3}});
+    check("LEFT " + peer + "l.s=r.s",
+          {{1, 11}, {2, 12}, {3, inline_int_null_value<int32_t>()}});
+  }
+}
+
 TEST_F(Select, KeepResultDictionaryJoinKeysRespectQueryOwners) {
   SKIP_WITH_TEMP_TABLES();
   ScopeGuard restore = [recycle = g_enable_data_recycler,

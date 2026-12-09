@@ -32,6 +32,11 @@ std::unique_ptr<HashingSchemeRecycler> PerfectJoinHashTable::hash_table_layout_c
     std::make_unique<HashingSchemeRecycler>();
 
 namespace {
+bool uses_translated_slot(const DictionaryJoinMarker marker, const SQLOps op) {
+  return marker == DictionaryJoinMarker::MatchEmpty ||
+         (marker == DictionaryJoinMarker::Default && op == kBW_EQ);
+}
+
 std::pair<InnerOuter, InnerOuterStringOpInfos> get_cols(
     const Analyzer::BinOper* qual_bin_oper,
     const TemporaryTables* temporary_tables) {
@@ -217,6 +222,14 @@ std::shared_ptr<PerfectJoinHashTable> PerfectJoinHashTable::getInstance(
   const auto inner_col = cols.first;
   CHECK(inner_col);
   HashJoin::checkStringEncodingForHashJoin({cols}, executor, table_id_to_node_map);
+  const auto marker = dictionary_join_marker(
+      cols, inner_outer_string_op_infos, join_type, executor, table_id_to_node_map);
+  if (uses_logical_dictionary_empty(marker)) {
+    // The extra linear slot only represents a single marker. A materialized
+    // logical key can contain both SQL NULL and a valid empty-string ID.
+    throw TooManyHashEntries(
+        "Stored/logical dictionary keys require baseline hash layout");
+  }
   const auto& ti = inner_col->get_type_info();
   auto col_range =
       getExpressionRange(ti.is_string() ? cols.second : inner_col, query_infos, executor);
@@ -248,8 +261,9 @@ std::shared_ptr<PerfectJoinHashTable> PerfectJoinHashTable::getInstance(
           rhs_source_col_range.hasNulls());
     }
   }
-  auto bucketized_entry_count_info = get_bucketized_hash_entry_info(
-      ti, col_range, qual_bin_oper->get_optype() == kBW_EQ);
+  const auto translated_slot = uses_translated_slot(marker, qual_bin_oper->get_optype());
+  auto bucketized_entry_count_info =
+      get_bucketized_hash_entry_info(ti, col_range, translated_slot);
   auto bucketized_entry_count = bucketized_entry_count_info.getNormalizedHashEntryCount();
   size_t const rowid_size = sizeof(int32_t);
   auto const max_num_hash_entries =
@@ -281,9 +295,14 @@ std::shared_ptr<PerfectJoinHashTable> PerfectJoinHashTable::getInstance(
     throw TooManyHashEntries(oss.str());
   }
 
-  if (qual_bin_oper->get_optype() == kBW_EQ &&
-      col_range.getIntMax() >= std::numeric_limits<int64_t>::max()) {
+  if (translated_slot && col_range.getIntMax() >= std::numeric_limits<int64_t>::max()) {
     throw HashJoinFail("Cannot translate null value for kBW_EQ");
+  }
+  if (marker == DictionaryJoinMarker::MatchEmpty &&
+      memory_level == Data_Namespace::GPU_LEVEL && get_shard_count(cols, executor)) {
+    // Rows are routed by their physical key, not by the translated max+1.
+    // The baseline layout does not derive its slot's shard from that translation.
+    throw TooManyHashEntries("Sharded stored empty keys require baseline hash layout");
   }
   decltype(std::chrono::steady_clock::now()) ts1, ts2;
   if (VLOGGING(1)) {
@@ -312,6 +331,7 @@ std::shared_ptr<PerfectJoinHashTable> PerfectJoinHashTable::getInstance(
                                hashtable_build_dag_map,
                                table_id_to_node_map,
                                rowid_size,
+                               marker,
                                inner_outer_string_op_infos));
   try {
     join_hash_table->reify();
@@ -427,7 +447,7 @@ bool PerfectJoinHashTable::isOneToOneHashPossible(
   const auto& rhs_col_ti = inner_outer_pairs_.front().first->get_type_info();
   const auto max_unique_hash_input_entries =
       get_bucketized_hash_entry_info(
-          rhs_col_ti, rhs_source_col_range_, qual_bin_oper_->get_optype() == kBW_EQ)
+          rhs_col_ti, rhs_source_col_range_, usesTranslatedSlot())
           .getNormalizedHashEntryCount() +
       rhs_source_col_range_.hasNulls();
   for (const auto& kv : columns_per_device) {
@@ -513,10 +533,15 @@ void PerfectJoinHashTable::reify() {
   }
 
   // try to extract cache key for hash table and its relevant info
+  // A recycled buffer must agree about the extra slot, regardless of the
+  // spelling of the SQL comparison. Both cache-key builders include this op.
+  const auto buffer_op = marker_ == DictionaryJoinMarker::Default
+                             ? qual_bin_oper_->get_optype()
+                             : (usesTranslatedSlot() ? kBW_EQ : kEQ);
   auto hashtable_access_path_info =
       HashtableRecycler::getHashtableAccessPathInfo(inner_outer_pairs_,
                                                     {inner_outer_string_op_infos_},
-                                                    qual_bin_oper_->get_optype(),
+                                                    buffer_op,
                                                     join_type_,
                                                     hashtable_build_dag_map_,
                                                     device_ids_,
@@ -552,7 +577,7 @@ void PerfectJoinHashTable::reify() {
                                                       inner_outer_string_op_infos_,
                                                       chunk_key_per_device[device_id],
                                                       num_tuples,
-                                                      qual_bin_oper_->get_optype(),
+                                                      buffer_op,
                                                       join_type_};
       hashtable_cache_key_[device_id] = getAlternativeCacheKey(cache_key);
     }
@@ -634,7 +659,7 @@ void PerfectJoinHashTable::reify() {
       // update hash entry info if necessary
       if (!(col_range_ == copied_col_range)) {
         hash_entry_info_ = get_bucketized_hash_entry_info(
-            inner_col->get_type_info(), col_range_, isBitwiseEq());
+            inner_col->get_type_info(), col_range_, usesTranslatedSlot());
       }
     }
   }
@@ -798,7 +823,7 @@ ColumnsForDevice PerfectJoinHashTable::fetchColumnsForDevice(
                                                       0,
                                                       0,
                                                       inline_fixed_encoding_null_val(ti),
-                                                      isBitwiseEq(),
+                                                      usesTranslatedSlot(),
                                                       0,
                                                       get_join_column_type_kind(ti)});
   }
@@ -890,7 +915,7 @@ int PerfectJoinHashTable::initHashTableForDevice(
       if (hashtable_layout == HashType::OneToOne) {
         builder.initOneToOneHashTableOnCpu(join_column,
                                            col_range_,
-                                           isBitwiseEq(),
+                                           usesTranslatedSlot(),
                                            cols,
                                            str_proxy_translation_map_,
                                            join_type_,
@@ -902,7 +927,7 @@ int PerfectJoinHashTable::initHashTableForDevice(
       } else {
         builder.initOneToManyHashTableOnCpu(join_column,
                                             col_range_,
-                                            isBitwiseEq(),
+                                            usesTranslatedSlot(),
                                             cols,
                                             str_proxy_translation_map_,
                                             join_type_,
@@ -954,7 +979,7 @@ int PerfectJoinHashTable::initHashTableForDevice(
     builder.initHashTableOnGpu(chunk_key,
                                join_column,
                                col_range_,
-                               isBitwiseEq(),
+                               usesTranslatedSlot(),
                                cols,
                                join_type_,
                                hash_entry_info_,
@@ -1068,7 +1093,7 @@ std::vector<llvm::Value*> PerfectJoinHashTable::getHashJoinArgs(
       executor_->cgen_state_->llInt(col_range_.getIntMax())};
   if (shard_count) {
     const auto expected_hash_entry_count =
-        get_hash_entry_count(col_range_, isBitwiseEq());
+        get_hash_entry_count(col_range_, usesTranslatedSlot());
     const auto entry_count_per_shard =
         (expected_hash_entry_count + shard_count - 1) / shard_count;
     hash_join_idx_args.push_back(
@@ -1081,11 +1106,13 @@ std::vector<llvm::Value*> PerfectJoinHashTable::getHashJoinArgs(
   const bool special_date_bucketization_case = key_col_ti.get_type() == kDATE;
   // Even the non-null bucketized probe takes a sentinel before the bucket size.
   if (special_date_bucketization_case || !key_col_logical_ti.get_notnull() ||
-      isBitwiseEq()) {
-    hash_join_idx_args.push_back(executor_->cgen_state_->llInt(
-        inline_fixed_encoding_null_val(key_col_logical_ti)));
+      usesTranslatedSlot() || marker_ == DictionaryJoinMarker::RejectMixed) {
+    const auto null_val = marker_ == DictionaryJoinMarker::Default
+                              ? inline_fixed_encoding_null_val(key_col_logical_ti)
+                              : dictionary_join_probe_null(key_col);
+    hash_join_idx_args.push_back(executor_->cgen_state_->llInt(null_val));
   }
-  if (isBitwiseEq()) {
+  if (usesTranslatedSlot()) {
     if (special_date_bucketization_case) {
       hash_join_idx_args.push_back(executor_->cgen_state_->llInt(
           col_range_.getIntMax() / hash_entry_info_.bucket_normalization + 1));
@@ -1139,13 +1166,14 @@ HashJoinMatchingSet PerfectJoinHashTable::codegenMatchingSet(const CompilationOp
   const auto& key_col_ti = key_col->get_type_info();
 
   auto bucketize = (key_col_ti.get_type() == kDATE);
-  return HashJoin::codegenMatchingSet(hash_join_idx_args,
-                                      shard_count,
-                                      !key_col_ti.get_notnull(),
-                                      isBitwiseEq(),
-                                      sub_buff_size,
-                                      executor_,
-                                      bucketize);
+  return HashJoin::codegenMatchingSet(
+      hash_join_idx_args,
+      shard_count,
+      !key_col_ti.get_notnull() || marker_ == DictionaryJoinMarker::RejectMixed,
+      usesTranslatedSlot(),
+      sub_buff_size,
+      executor_,
+      bucketize);
 }
 
 size_t PerfectJoinHashTable::offsetBufferOff() const noexcept {
@@ -1316,14 +1344,15 @@ llvm::Value* PerfectJoinHashTable::codegenSlot(const CompilationOptions& co,
   std::string fname((key_col_ti.get_type() == kDATE) ? "bucketized_hash_join_idx"s
                                                      : "hash_join_idx"s);
 
-  if (isBitwiseEq()) {
+  if (usesTranslatedSlot()) {
     fname += "_bitwise";
   }
   if (shard_count) {
     fname += "_sharded";
   }
 
-  if (!isBitwiseEq() && !key_col_ti.get_notnull()) {
+  if (!usesTranslatedSlot() &&
+      (!key_col_ti.get_notnull() || marker_ == DictionaryJoinMarker::RejectMixed)) {
     fname += "_nullable";
   }
   return executor_->cgen_state_->emitCall(fname, hash_join_idx_args);
@@ -1358,4 +1387,8 @@ size_t PerfectJoinHashTable::shardCount() const {
 
 bool PerfectJoinHashTable::isBitwiseEq() const {
   return qual_bin_oper_->get_optype() == kBW_EQ;
+}
+
+bool PerfectJoinHashTable::usesTranslatedSlot() const {
+  return uses_translated_slot(marker_, qual_bin_oper_->get_optype());
 }

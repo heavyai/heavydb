@@ -13,12 +13,14 @@
 #include "QueryEngine/JoinHashTable/BaselineJoinHashTable.h"
 #include "QueryEngine/JoinHashTable/BitmapJoinHashTable.h"
 #include "QueryEngine/JoinHashTable/BoundingBoxIntersectJoinHashTable.h"
+#include "QueryEngine/JoinHashTable/DictionaryJoinMarker.h"
 #include "QueryEngine/JoinHashTable/HashJoinFallback.h"
 #include "QueryEngine/JoinHashTable/JoinColumnFetchPolicy.h"
 #include "QueryEngine/JoinHashTable/PerfectJoinHashTable.h"
 #include "QueryEngine/JoinHashTable/RankedBitmapJoinHashTable.h"
 #include "QueryEngine/RangeTableIndexVisitor.h"
 #include "QueryEngine/RelAlgDag.h"
+#include "QueryEngine/ResultSetDictionaryKey.h"
 #include "QueryEngine/RuntimeFunctions.h"
 #include "QueryEngine/ScalarExprVisitor.h"
 #include "QueryEngine/Visitors/CommonVisitors.h"
@@ -30,6 +32,133 @@ bool g_enable_bitmap_hashjoin{false};
 bool g_enable_hash_join_layout_fallback{false};
 bool g_enable_parallel_join_column_fetch{false};
 bool g_enable_ranked_bitmap_hashjoin{false};
+
+DictionaryJoinMarker dictionary_join_marker(
+    const InnerOuter& cols,
+    const InnerOuterStringOpInfos& string_ops,
+    JoinType join_type,
+    const Executor* executor,
+    const TableIdToNodeMap& table_id_to_node_map) {
+  if (!cols.first->get_type_info().is_dict_encoded_string() ||
+      !cols.second->get_type_info().is_dict_encoded_string() ||
+      !string_ops.first.empty() || !string_ops.second.empty() ||
+      (join_type != JoinType::INNER && join_type != JoinType::LEFT &&
+       join_type != JoinType::SEMI && join_type != JoinType::ANTI)) {
+    return DictionaryJoinMarker::Default;
+  }
+  const auto* probe = dynamic_cast<const Analyzer::ColumnVar*>(cols.second);
+  if (!probe) {
+    return DictionaryJoinMarker::Default;
+  }
+  // A dictionary label alone doesn't identify query-local IDs. Only use a
+  // materialized target with the owner and dictionary used by the join map.
+  const auto owned_temp_target =
+      [&](const Analyzer::ColumnVar* col) -> const TargetInfo* {
+    const auto& key = col->getColumnKey();
+    const auto* temps = executor->getTemporaryTables();
+    if (key.table_id >= 0 || key.column_id < 0 || !temps) {
+      return nullptr;
+    }
+    const auto it = temps->find(key.table_id);
+    if (it == temps->end() || !it->second || !it->second->getRowSetMemOwner() ||
+        it->second->getRowSetMemOwner() != executor->getRowSetMemoryOwner()) {
+      return nullptr;
+    }
+    const auto& targets = it->second->getTargetInfos();
+    const auto idx = static_cast<size_t>(key.column_id);
+    if (idx >= targets.size()) {
+      return nullptr;
+    }
+    const auto& published = targets[idx].sql_type;
+    const auto resolved =
+        HashJoin::getColumnTypeForJoin(col, temps, table_id_to_node_map, true);
+    if (!published.is_dict_encoded_string() || published.get_size() != sizeof(int32_t) ||
+        !resolved.is_dict_encoded_string() ||
+        published.getStringDictKey() != resolved.getStringDictKey()) {
+      return nullptr;
+    }
+    return &targets[idx];
+  };
+  enum class Source { Unknown, StoredEmpty, NullableColumn, LogicalTemporary };
+  const auto source = [&](const Analyzer::ColumnVar* col, bool build) {
+    const auto& type = col->get_type_info();
+    const auto& key = col->getColumnKey();
+    if (col->get_rte_idx() < 0 ||
+        (key.table_id < 0 && type.get_size() != type.get_logical_size())) {
+      return Source::Unknown;
+    }
+    // A LEFT build reads physical rows before it produces unmatched rows. On
+    // the probe an earlier LEFT may already have NULL-extended this column.
+    const bool can_be_stored =
+        type.get_notnull() || (build && join_type == JoinType::LEFT);
+    if (can_be_stored) {
+      auto stored_type = type;
+      stored_type.set_notnull(true);
+      const Analyzer::ColumnVar candidate(stored_type, key, col->get_rte_idx());
+      if (is_stored_notnull_dictionary_target(&candidate, executor)) {
+        return Source::StoredEmpty;
+      }
+    }
+    if (!type.get_notnull() && key.table_id < 0) {
+      const auto* target = owned_temp_target(col);
+      return target && !target->sql_type.get_notnull() &&
+                     !target->is_stored_notnull_dictionary
+                 ? Source::LogicalTemporary
+                 : Source::Unknown;
+    }
+    // In contrast, a nullable physical column uses its marker for SQL NULL.
+    if (type.get_notnull() || key.db_id <= 0 || key.table_id <= 0 || key.column_id <= 0) {
+      return Source::Unknown;
+    }
+    const auto catalog = Catalog_Namespace::SysCatalog::instance().getCatalog(key.db_id);
+    const auto* table =
+        catalog ? catalog->getMetadataForTable(key.table_id, false) : nullptr;
+    const auto* cd =
+        table ? catalog->getMetadataForColumn(key.table_id, key.column_id) : nullptr;
+    if (!cd || table->isView || table->is_system_table || cd->isVirtualCol ||
+        cd->columnType.get_notnull() || !cd->columnType.is_dict_encoded_string() ||
+        cd->columnType.getStringDictKey() != type.getStringDictKey() ||
+        cd->columnType.get_size() != type.get_size()) {
+      return Source::Unknown;
+    }
+    return Source::NullableColumn;
+  };
+  const auto inner = source(cols.first, true);
+  const auto outer = source(probe, false);
+  if (inner == Source::StoredEmpty && outer == Source::StoredEmpty) {
+    return DictionaryJoinMarker::MatchEmpty;
+  }
+  if ((inner == Source::StoredEmpty && outer == Source::NullableColumn) ||
+      (outer == Source::StoredEmpty && inner == Source::NullableColumn)) {
+    return DictionaryJoinMarker::RejectMixed;
+  }
+  if (inner == Source::StoredEmpty && outer == Source::LogicalTemporary &&
+      (cols.first->getColumnKey().table_id > 0 || owned_temp_target(cols.first))) {
+    return DictionaryJoinMarker::StoredBuildLogicalProbe;
+  }
+  if (inner == Source::LogicalTemporary && outer == Source::StoredEmpty &&
+      (probe->getColumnKey().table_id > 0 || owned_temp_target(probe))) {
+    return DictionaryJoinMarker::LogicalBuildStoredProbe;
+  }
+  return DictionaryJoinMarker::Default;
+}
+
+int64_t dictionary_join_probe_null(const Analyzer::Expr* outer) {
+  const auto* col = static_cast<const Analyzer::ColumnVar*>(outer);
+  const auto& type = col->get_type_info();
+  return col->getColumnKey().table_id > 0 && type.get_notnull()
+             ? inline_fixed_encoding_null_val(type)
+             : NULL_INT;
+}
+
+int32_t dictionary_join_probe_empty_id(const InnerOuter& cols,
+                                       const Executor* executor,
+                                       const TableIdToNodeMap& table_id_to_node_map) {
+  const auto type = HashJoin::getExpressionTypeForJoin(
+      cols.second, executor->getTemporaryTables(), table_id_to_node_map, true);
+  return executor->getStringDictionaryProxy(type.getStringDictKey(), true)
+      ->getOrAddTransientEmpty();
+}
 
 void ColumnsForDevice::setBucketInfo(
     const std::vector<double>& inverse_bucket_sizes_for_dimension,

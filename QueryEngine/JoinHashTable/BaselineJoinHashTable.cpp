@@ -73,6 +73,31 @@ std::shared_ptr<BaselineJoinHashTable> BaselineJoinHashTable::getInstance(
                                 query_hints,
                                 hashtable_build_dag_map,
                                 table_id_to_node_map));
+  for (size_t i = 0; i < inner_outer_cols.size(); ++i) {
+    if (!inner_outer_cols[i].first->get_type_info().is_dict_encoded_string()) {
+      continue;
+    }
+    const auto marker = dictionary_join_marker(inner_outer_cols[i],
+                                               col_pairs_string_op_infos[i],
+                                               join_type,
+                                               executor,
+                                               table_id_to_node_map);
+    if (marker != DictionaryJoinMarker::Default) {
+      auto& markers = join_hash_table->dictionary_join_markers_;
+      if (markers.empty()) {
+        markers.resize(inner_outer_cols.size(), DictionaryJoinMarker::Default);
+      }
+      markers[i] = marker;
+      if (uses_logical_dictionary_empty(marker)) {
+        auto& local_keys = join_hash_table->query_local_dictionary_keys_;
+        if (local_keys.empty()) {
+          local_keys.resize(inner_outer_cols.size());
+        }
+        local_keys[i].probe_empty_id = dictionary_join_probe_empty_id(
+            inner_outer_cols[i], executor, table_id_to_node_map);
+      }
+    }
+  }
   try {
     join_hash_table->reify(hash_type);
   } catch (const HashJoinFail& e) {
@@ -374,8 +399,20 @@ void BaselineJoinHashTable::reifyWithLayout(const HashType layout) {
     }
   }
 
-  // register a mapping between cache key and input tables of the hash table
-  const auto invalid_cache_key =
+  // The same SQL operator can now build different physical keys, component by
+  // component. Apply the policy to both plan-derived and fallback cache keys.
+  if (!dictionary_join_markers_.empty()) {
+    for (auto& entry : hashtable_cache_key_) {
+      if (entry.second != EMPTY_HASHED_PLAN_DAG_KEY) {
+        for (const auto marker : dictionary_join_markers_) {
+          boost::hash_combine(entry.second, static_cast<int>(marker));
+        }
+      }
+    }
+  }
+  // Equal transient IDs from different query owners need not name equal strings.
+  const bool invalid_cache_key =
+      !query_local_dictionary_keys_.empty() ||
       HashtableRecycler::isInvalidHashTableCacheKey(hashtable_cache_key_);
   if (!invalid_cache_key) {
     if (!shard_count) {
@@ -396,14 +433,35 @@ void BaselineJoinHashTable::reifyWithLayout(const HashType layout) {
   if (effective_memory_level == Data_Namespace::CPU_LEVEL) {
     std::unique_lock<std::mutex> str_proxy_translation_lock(str_proxy_translation_mutex_);
     if (str_proxy_translation_maps_.empty()) {
-      const auto composite_key_info =
+      auto composite_key_info =
           HashJoin::getCompositeKeyInfo(inner_outer_pairs_,
                                         executor_,
                                         inner_outer_string_op_infos_pairs_,
                                         &table_id_to_node_map_);
+      for (size_t i = 0; i < query_local_dictionary_keys_.size(); ++i) {
+        auto& local = query_local_dictionary_keys_[i];
+        const auto* src = static_cast<const StringDictionaryProxy*>(
+            composite_key_info.sd_inner_proxy_per_key[i]);
+        const auto* dst = static_cast<const StringDictionaryProxy*>(
+            composite_key_info.sd_outer_proxy_per_key[i]);
+        if (local.probe_empty_id == StringDictionary::INVALID_STR_ID || !src || !dst) {
+          continue;
+        }
+        // An earlier map for the same dictionaries may predate materialization
+        // or the new empty ID. Snapshot these keys after both domains are ready.
+        local.translation = std::make_unique<StringDictionaryProxy::IdMap>(
+            src->buildIntersectionTranslationMapToOtherProxy(dst, {}));
+        composite_key_info.sd_inner_proxy_per_key[i] = nullptr;
+        composite_key_info.sd_outer_proxy_per_key[i] = nullptr;
+      }
       str_proxy_translation_maps_ = HashJoin::translateCompositeStrDictProxies(
           composite_key_info, inner_outer_string_op_infos_pairs_, executor_);
       CHECK_EQ(str_proxy_translation_maps_.size(), inner_outer_pairs_.size());
+      for (size_t i = 0; i < query_local_dictionary_keys_.size(); ++i) {
+        if (const auto* map = query_local_dictionary_keys_[i].translation.get()) {
+          str_proxy_translation_maps_[i] = map;
+        }
+      }
     }
   }
 
@@ -666,12 +724,29 @@ ColumnsForDevice BaselineJoinHashTable::fetchColumnsForDevice(
                                               executor_,
                                               &column_cache_));
     const auto& ti = inner_col->get_type_info();
+    const auto marker = dictionary_join_markers_.empty()
+                            ? DictionaryJoinMarker::Default
+                            : dictionary_join_markers_[join_column_types.size()];
+    const auto physical_null = inline_fixed_encoding_null_val(ti);
+    // A stored empty is either the shared raw key or a value in the probe proxy.
+    // A logical build must skip SQL NULL, even for BW_EQ against a NOT NULL key.
+    const bool use_probe_empty = marker == DictionaryJoinMarker::StoredBuildLogicalProbe;
+    const bool match_marker = marker == DictionaryJoinMarker::MatchEmpty ||
+                              use_probe_empty ||
+                              (marker == DictionaryJoinMarker::Default && isBitwiseEq());
+    auto translated_null = physical_null;
+    if (use_probe_empty) {
+      translated_null =
+          query_local_dictionary_keys_[join_column_types.size()].probe_empty_id;
+    } else if (marker == DictionaryJoinMarker::MatchEmpty) {
+      translated_null = NULL_INT;
+    }
     join_column_types.emplace_back(JoinColumnTypeInfo{static_cast<size_t>(ti.get_size()),
                                                       0,
                                                       0,
-                                                      inline_fixed_encoding_null_val(ti),
-                                                      isBitwiseEq(),
-                                                      0,
+                                                      physical_null,
+                                                      match_marker,
+                                                      translated_null,
                                                       get_join_column_type_kind(ti)});
   }
   return {join_columns, join_column_types, chunks_owner, join_bucket_info, malloc_owner};
@@ -801,6 +876,7 @@ int BaselineJoinHashTable::initHashTableForDevice(
   decltype(std::chrono::steady_clock::now()) ts1, ts2;
   ts1 = std::chrono::steady_clock::now();
   auto allow_hashtable_recycling =
+      query_local_dictionary_keys_.empty() &&
       HashtableRecycler::isSafeToCacheHashtable(table_id_to_node_map_,
                                                 needs_dict_translation_,
                                                 inner_outer_string_op_infos_pairs_,
@@ -1072,8 +1148,24 @@ llvm::Value* BaselineJoinHashTable::codegenKey(const CompilationOptions& co) {
     }
     auto key_lv = HashJoin::codegenColOrStringOper(
         outer_col, inner_outer_string_op_infos_pairs_[i].second, code_generator, co);
-    const auto key_lv_ext =
-        LL_BUILDER.CreateSExt(key_lv, get_int_type(key_component_width * 8, LL_CONTEXT));
+    const auto key_type = get_int_type(key_component_width * 8, LL_CONTEXT);
+    auto key_lv_ext = LL_BUILDER.CreateSExt(key_lv, key_type);
+    if (!dictionary_join_markers_.empty() &&
+        dictionary_join_markers_[i] != DictionaryJoinMarker::Default &&
+        dictionary_join_markers_[i] != DictionaryJoinMarker::StoredBuildLogicalProbe) {
+      const auto marker = dictionary_join_probe_null(outer_col);
+      const auto lookup_key =
+          dictionary_join_markers_[i] == DictionaryJoinMarker::LogicalBuildStoredProbe
+              ? query_local_dictionary_keys_[i].probe_empty_id
+              : NULL_INT;
+      if (marker != lookup_key) {
+        // Change only the raw marker; e.g. a wide dictionary's 255 is a real ID.
+        const auto is_marker = LL_BUILDER.CreateICmpEQ(
+            key_lv_ext, llvm::ConstantInt::getSigned(key_type, marker));
+        key_lv_ext = LL_BUILDER.CreateSelect(
+            is_marker, llvm::ConstantInt::getSigned(key_type, lookup_key), key_lv_ext);
+      }
+    }
     LL_BUILDER.CreateStore(key_lv_ext, key_comp_dest_lv);
   }
   return key_buff_lv;

@@ -66,10 +66,17 @@ struct GenericKeyHandler {
          ++key_component_index) {
       const auto& join_column_iterator = join_column_iterators[key_component_index];
       int64_t elem = (*join_column_iterator).element;
-      if (should_skip_entries_ && elem == join_column_iterator.type_info->null_val &&
-          !join_column_iterator.type_info->uses_bw_eq) {
-        skip_entry = true;
-        break;
+      if (elem == join_column_iterator.type_info->null_val) {
+        if (should_skip_entries_ && !join_column_iterator.type_info->uses_bw_eq) {
+          skip_entry = true;
+          break;
+        }
+        // Neither an encoded empty nor a SQL NULL is an ID in the translation map.
+        key_scratch_buff[key_component_index] =
+            join_column_iterator.type_info->uses_bw_eq
+                ? join_column_iterator.type_info->translated_null_val
+                : elem;
+        continue;
       }
 #ifndef __CUDACC__
       // Translation map pts will already be set to nullptr if invalid
@@ -78,8 +85,7 @@ struct GenericKeyHandler {
             sd_inner_to_outer_translation_maps_[key_component_index];
         const auto sd_min_inner_elem = sd_min_inner_elems_[key_component_index];
         const auto sd_max_inner_elem = sd_max_inner_elems_[key_component_index];
-        if (sd_inner_to_outer_translation_map &&
-            elem != join_column_iterator.type_info->null_val) {
+        if (sd_inner_to_outer_translation_map) {
           if (elem < sd_min_inner_elem || elem >= sd_max_inner_elem) {
             skip_entry = true;
             break;
