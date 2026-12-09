@@ -868,6 +868,33 @@ TEST(StorageMetadata, SupportedWireTypesAndEncodingsRoundTrip) {
   EXPECT_EQ(kENCODING_FIXED, thrift_to_encoding(encoding_to_thrift(fixed)));
 }
 
+TEST(StorageMetadata, GeoWireSubtypeIsCheckedForSchemaAndPhysicalTypes) {
+  TTypeInfo wire;
+  wire.type = TDatumType::POINT;
+  wire.encoding = TEncodingType::NONE;
+  wire.scale = 4326;
+  for (const auto subtype : {kGEOMETRY, kGEOGRAPHY}) {
+    wire.precision = subtype;
+    EXPECT_EQ(subtype == kGEOMETRY ? "GEOMETRY(POINT, 4326)" : "GEOGRAPHY(POINT, 4326)",
+              thrift_to_name(wire));
+    const auto physical = type_info_from_thrift(wire);
+    EXPECT_EQ(kPOINT, physical.get_type());
+    EXPECT_EQ(subtype, physical.get_subtype());
+    EXPECT_EQ(4326, physical.get_output_srid());
+  }
+
+  // An in-range SQL enum is not necessarily a valid geospatial subtype.
+  for (const int32_t invalid : {static_cast<int32_t>(kINT), -1}) {
+    wire.precision = invalid;
+    EXPECT_THROW(thrift_to_name(wire), std::invalid_argument);
+    EXPECT_THROW(type_info_from_thrift(wire), std::invalid_argument);
+  }
+}
+
+TEST(StorageMetadata, UnsupportedSqlTypeThrowsOnWireConversion) {
+  EXPECT_THROW(type_to_thrift(SQLTypeInfo{}), std::invalid_argument);
+}
+
 TEST(ColSlotContext, EqualityRequiresMatchingVectorShapes) {
   ColSlotContext empty;
   ColSlotContext one_slot;
