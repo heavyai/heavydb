@@ -76,6 +76,13 @@
         </exclusion>
       </exclusions>
     </dependency>
+    <!-- javax.annotation.Nonnull/Nullable, used directly and by Immutables-generated
+         code; Guava stopped providing it transitively in 33.x. -->
+    <dependency>
+      <groupId>com.google.code.findbugs</groupId>
+      <artifactId>jsr305</artifactId>
+      <version>3.0.2</version>
+    </dependency>
     <dependency>
       <groupId>org.apache.calcite</groupId>
       <artifactId>calcite-core</artifactId>
