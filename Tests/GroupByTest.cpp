@@ -41,6 +41,7 @@ extern size_t kMaxNumElemsForBucketizedRange;
 extern size_t kWatchdogBaselineNumMaxGroups;
 extern bool g_trust_unenforced_table_constraints;
 extern bool g_enable_result_reduction_pipeline;
+extern bool g_enable_deferred_lazy_fetch;
 extern bool g_enable_cpu_sub_tasks;
 extern size_t g_cpu_sub_task_size;
 
@@ -256,6 +257,87 @@ TEST(ArrayComparison, OrderedQuantifiersPreserveOperandDirection) {
                               nullptr,
                               /*has_cardinality_estimation=*/false,
                               columns));
+}
+
+TEST(Projection, LikelihoodConsumesValueWithOrdinaryLazyFetch) {
+  constexpr auto cpu = ExecutorDeviceType::CPU;
+  auto* qr = QR::get();
+  ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline,
+                        deferred = g_enable_deferred_lazy_fetch] {
+    g_enable_result_reduction_pipeline = pipeline;
+    g_enable_deferred_lazy_fetch = deferred;
+  };
+  g_enable_result_reduction_pipeline = g_enable_deferred_lazy_fetch = false;
+  run_ddl_statement("DROP TABLE IF EXISTS projected_likelihood;");
+  run_ddl_statement("CREATE TABLE projected_likelihood (id INT NOT NULL, b BOOLEAN);");
+  ScopeGuard drop = [] {
+    run_ddl_statement("DROP TABLE projected_likelihood;");
+    Executor::nukeCacheOfExecutors();
+  };
+  qr->runSQL(
+      "INSERT INTO projected_likelihood VALUES "
+      "(10, TRUE), (20, FALSE), (30, NULL), (40, FALSE);",
+      cpu);
+
+  // SQL can simplify LIKELY(b) to b. Keep the wrapper in the actual work unit.
+  const auto exec = qr->getExecutor();
+  const auto cat = qr->getCatalog();
+  const auto td = cat->getMetadataForTable("projected_likelihood");
+  ASSERT_TRUE(td);
+  const auto table = td->tableId;
+  const auto db = cat->getDatabaseId();
+  const auto id = cat->getMetadataForColumn(table, "id");
+  const auto b = cat->getMetadataForColumn(table, "b");
+  ASSERT_TRUE(id && b);
+  exec->setupCaching({{id->columnId, table, db}, {b->columnId, table, db}},
+                     {{db, table}});
+  const auto cv = [&](const ColumnDescriptor* cd) {
+    return makeExpr<Analyzer::ColumnVar>(
+        cd->columnType, shared::ColumnKey{db, table, cd->columnId}, 0);
+  };
+  const auto key = cv(id);
+  const auto likely = makeExpr<Analyzer::LikelihoodExpr>(cv(b), 0.9375);
+  const RelAlgExecutionUnit unit{
+      {InputDescriptor(db, table, 0)},
+      {std::make_shared<InputColDescriptor>(id->columnId, table, db, 0),
+       std::make_shared<InputColDescriptor>(b->columnId, table, db, 0)},
+      {},
+      {},
+      {},
+      {nullptr},
+      {key.get(), likely.get()},
+      nullptr,
+      SortInfo(),
+      4};
+  exec->mockDeviceIdSelectionLogicToOnlyUseSingleDevice();
+  auto co = CompilationOptions::defaults(cpu);
+  co.allow_lazy_fetch = true;
+  size_t guess = 4;
+  ColumnCacheMap cache;
+  const auto result = exec->executeWorkUnit(guess,
+                                            /*is_agg=*/false,
+                                            get_table_infos(unit, exec.get()),
+                                            unit,
+                                            co,
+                                            ExecutionOptions::defaults(),
+                                            nullptr,
+                                            /*has_cardinality_estimation=*/false,
+                                            cache);
+  ASSERT_TRUE(result);
+  ASSERT_EQ(result->getLazyFetchInfo().size(), 2u);
+  EXPECT_TRUE(result->getLazyFetchInfo()[0].is_lazily_fetched);
+  EXPECT_FALSE(result->getLazyFetchInfo()[1].is_lazily_fetched);
+  EXPECT_FALSE(result->hasDeferredLazyFetchChunks());
+  std::vector<std::pair<int64_t, int64_t>> rows;
+  for (auto row = result->getNextRow(false, false); !row.empty();
+       row = result->getNextRow(false, false)) {
+    ASSERT_EQ(row.size(), 2u);
+    rows.emplace_back(v<int64_t>(row[0]), v<int64_t>(row[1]));
+  }
+  std::sort(rows.begin(), rows.end());
+  const decltype(rows) expected{
+      {10, 1}, {20, 0}, {30, inline_int_null_value<int8_t>()}, {40, 0}};
+  EXPECT_EQ(expected, rows);
 }
 
 class HighCardinalityStringEnv : public ::testing::Test {

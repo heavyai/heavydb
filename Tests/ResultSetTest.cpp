@@ -1229,12 +1229,23 @@ TEST(ColumnarResults, DirectLazyBooleanKeepsNullByte) {
     write_int(buffer + i * 8, i, 8);
     write_int(buffer + desc.getColOffInBytes(0) + i * 8, i, 8);
   }
-  ColumnarResults converted(owner, rows, 1, {ti}, Executor::UNITARY_EXECUTOR_ID, 0);
-  ASSERT_TRUE(converted.isDirectColumnarConversionPossible());
+  ASSERT_FALSE(rows.hasDeferredLazyFetchChunks());
   ASSERT_FALSE(rows.isZeroCopyColumnarConversionPossible(0));
-  ASSERT_EQ(converted.size(), source.size());
-  EXPECT_EQ(0,
-            std::memcmp(converted.getColumnBuffers()[0], source.data(), source.size()));
+  for (const bool selected_only : {false, true}) {
+    ColumnarResults converted(owner,
+                              rows,
+                              1,
+                              {ti},
+                              Executor::UNITARY_EXECUTOR_ID,
+                              0,
+                              false,
+                              ColumnarResults::RowOrderMode::Preserve,
+                              selected_only ? std::optional<size_t>{0} : std::nullopt);
+    ASSERT_TRUE(converted.isDirectColumnarConversionPossible());
+    ASSERT_EQ(converted.size(), source.size());
+    EXPECT_EQ(0,
+              std::memcmp(converted.getColumnBuffers()[0], source.data(), source.size()));
+  }
 }
 
 QueryMemoryDescriptor make_dense_baseline_append_test_descriptor(

@@ -1733,20 +1733,22 @@ void ColumnarResults::materializeAllLazyColumns(
     return;
   }
 
-  if (selected_column_idx_) {
-    if (!lazy_fetch_info[*selected_column_idx_].is_lazily_fetched) {
-      return;
-    }
-    rows.materializeDeferredLazyFetchColumnsForOutputRows({*selected_column_idx_});
-  } else {
-    std::vector<size_t> lazy_column_indices;
-    lazy_column_indices.reserve(num_columns);
-    for (size_t col_idx = 0; col_idx < num_columns; ++col_idx) {
-      if (lazy_fetch_info[col_idx].is_lazily_fetched) {
-        lazy_column_indices.push_back(col_idx);
+  if (selected_column_idx_ && !lazy_fetch_info[*selected_column_idx_].is_lazily_fetched) {
+    return;
+  }
+  if (rows.hasDeferredLazyFetchChunks()) {
+    if (selected_column_idx_) {
+      rows.materializeDeferredLazyFetchColumnsForOutputRows({*selected_column_idx_});
+    } else {
+      std::vector<size_t> lazy_column_indices;
+      lazy_column_indices.reserve(num_columns);
+      for (size_t col_idx = 0; col_idx < num_columns; ++col_idx) {
+        if (lazy_fetch_info[col_idx].is_lazily_fetched) {
+          lazy_column_indices.push_back(col_idx);
+        }
       }
+      rows.materializeDeferredLazyFetchColumnsForOutputRows(lazy_column_indices);
     }
-    rows.materializeDeferredLazyFetchColumnsForOutputRows(lazy_column_indices);
   }
 
   const size_t worker_count =
