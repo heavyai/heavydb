@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include <algorithm>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -212,6 +213,73 @@ TEST_P(UnionDictionaryTest, DefaultTemporaryRangeUsesObservedDictionaryIds) {
   ASSERT_EQ(ExpressionRangeType::Integer, range.getType());
   EXPECT_EQ(ids[1].second, range.getIntMin());
   EXPECT_EQ(ids[1].second, range.getIntMax());
+}
+
+TEST_P(UnionDictionaryTest, RawDictionaryGroupsCoverBothUnionArms) {
+  ScopeGuard restore = [saved = g_enable_result_reduction_pipeline] {
+    g_enable_result_reduction_pipeline = saved;
+  };
+  g_enable_result_reduction_pipeline = false;
+  for (const std::string table : {"ud_groups1", "ud_groups2"}) {
+    QR::get()->runDDLStatement("CREATE TABLE " + table +
+                               "(id INT,v TEXT NOT NULL ENCODING DICT(32)) "
+                               "WITH (fragment_size=2);");
+  }
+  ScopeGuard drop = [] {
+    QR::get()->runDDLStatement("DROP TABLE ud_groups2;");
+    QR::get()->runDDLStatement("DROP TABLE ud_groups1;");
+  };
+  query("INSERT INTO ud_groups1 VALUES (1,'x'),(1,'y'),(1,''),(1,'x');");
+  query("INSERT INTO ud_groups2 VALUES (2,'kb'),(2,'ka'),(2,'');");
+  const std::string arms = "SELECT v FROM ud_groups1 UNION ALL SELECT v FROM ud_groups2";
+  const auto rows = query(arms + ";");
+  ASSERT_EQ(7u, rows->rowCount());
+  ASSERT_EQ(1u, rows->colCount());
+  const auto ti = rows->getColType(0);
+  ASSERT_TRUE(ti.is_dict_encoded_string());
+
+  // Check the materialized input's key domain before using it to size a group.
+  InputTableInfo table{{0, -1}, {}};
+  auto& fragment = table.info.fragments.emplace_back();
+  fragment.resultSet = rows.get();
+  fragment.resultSetMutex = std::make_shared<std::mutex>();
+  const Analyzer::ColumnVar column(ti, {0, -1, 0}, 0);
+  const auto range = getExpressionRange(&column, {table}, QR::get()->getExecutor().get());
+  ASSERT_EQ(ExpressionRangeType::Integer, range.getType());
+  auto* proxy = rows->getStringDictionaryProxy(ti.getStringDictKey());
+  ASSERT_NE(nullptr, proxy);
+  rows->moveToBegin();
+  std::map<std::string, size_t> seen;
+  for (size_t i = 0; i < 7; ++i) {
+    const auto row = rows->getNextRow(false, false);
+    ASSERT_EQ(1u, row.size());
+    const auto id = TestHelpers::v<int64_t>(row.front());
+    if (id == inline_int_null_val(ti)) {
+      ASSERT_TRUE(range.hasNulls());
+      ASSERT_TRUE(rows->getTargetInfos().at(0).is_stored_notnull_dictionary);
+      ++seen[""];
+    } else {
+      ASSERT_GE(id, range.getIntMin());
+      ASSERT_LE(id, range.getIntMax());
+      ASSERT_TRUE(proxy->canDecodeStringId(id));
+      ++seen[proxy->getString(id)];
+    }
+  }
+  const decltype(seen) expected{{"", 2}, {"ka", 1}, {"kb", 1}, {"x", 2}, {"y", 1}};
+  ASSERT_EQ(expected, seen);
+
+  const auto groups =
+      query("SELECT u.v,COUNT(*) AS c FROM (" + arms + ") u GROUP BY u.v ORDER BY u.v;");
+  for (const auto& [want, count] : expected) {
+    const auto row = groups->getNextRow(true, false);
+    ASSERT_EQ(2u, row.size());
+    const auto text = TestHelpers::v<NullableString>(row[0]);
+    const auto* value = boost::get<std::string>(&text);
+    ASSERT_NE(nullptr, value);
+    EXPECT_EQ(want, *value);
+    EXPECT_EQ(static_cast<int64_t>(count), TestHelpers::v<int64_t>(row[1]));
+  }
+  EXPECT_TRUE(groups->getNextRow(true, false).empty());
 }
 
 TEST_P(UnionDictionaryTest, FinalProjectionOverRelatedTemporaryAggregates) {
