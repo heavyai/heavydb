@@ -127,13 +127,19 @@ void ForeignStorageMgr::fetchBuffer(const ChunkKey& chunk_key,
   // Use hints to prefetch other chunks in fragment into cache
   auto optional_keys = getOptionalChunkKeySetAndNormalizeCache(
       chunk_key, column_keys, getDataWrapper(chunk_key)->getNonCachedParallelismLevel());
+  // Keep shared ownership of allocated temp buffers for the duration of
+  // population so a concurrent clear of temp_chunk_buffer_map_ cannot free
+  // them in flight.
+  std::vector<std::shared_ptr<AbstractBuffer>> retained_temp_buffers;
   if (optional_keys.size()) {
-    optional_buffers = allocateTempBuffersForChunks(optional_keys);
+    optional_buffers =
+        allocateTempBuffersForChunks(optional_keys, retained_temp_buffers);
   }
 
   // Remove the original key as it will be replaced by the destination_buffer.
   column_keys.erase(chunk_key);
-  auto required_buffers = allocateTempBuffersForChunks(column_keys);
+  auto required_buffers =
+      allocateTempBuffersForChunks(column_keys, retained_temp_buffers);
   required_buffers[chunk_key] = destination_buffer;
   // populate will write directly to destination_buffer so no need to copy.
   getDataWrapper(chunk_key)->populateChunkBuffers(required_buffers, optional_buffers);
@@ -170,13 +176,16 @@ bool ForeignStorageMgr::fetchBufferIfTempBufferMapEntryExists(
     const ChunkKey& chunk_key,
     AbstractBuffer* destination_buffer,
     size_t num_bytes) {
-  AbstractBuffer* buffer{nullptr};
+  // Hold shared ownership of the temp buffer across the copy so a concurrent
+  // table clear cannot free it in flight.
+  std::shared_ptr<AbstractBuffer> buffer;
   {
     std::shared_lock temp_chunk_buffer_map_lock(temp_chunk_buffer_map_mutex_);
-    if (temp_chunk_buffer_map_.find(chunk_key) == temp_chunk_buffer_map_.end()) {
+    auto it = temp_chunk_buffer_map_.find(chunk_key);
+    if (it == temp_chunk_buffer_map_.end()) {
       return false;
     }
-    buffer = temp_chunk_buffer_map_[chunk_key].get();
+    buffer = it->second;
   }
   // For the index key, calls with size 0 get 1 added as
   // empty index buffers start with one entry
@@ -519,13 +528,16 @@ bool contains_fragment_key(const std::set<ChunkKey>& key_set,
 }
 
 ChunkToBufferMap ForeignStorageMgr::allocateTempBuffersForChunks(
-    const std::set<ChunkKey>& chunk_keys) {
+    const std::set<ChunkKey>& chunk_keys,
+    std::vector<std::shared_ptr<AbstractBuffer>>& retained_buffers) {
   ChunkToBufferMap chunk_buffer_map;
   std::lock_guard temp_chunk_buffer_map_lock(temp_chunk_buffer_map_mutex_);
   for (const auto& chunk_key : chunk_keys) {
-    temp_chunk_buffer_map_[chunk_key] = std::make_unique<ForeignStorageBuffer>();
-    chunk_buffer_map[chunk_key] = temp_chunk_buffer_map_[chunk_key].get();
+    auto buffer = std::make_shared<ForeignStorageBuffer>();
+    temp_chunk_buffer_map_[chunk_key] = buffer;
+    chunk_buffer_map[chunk_key] = buffer.get();
     chunk_buffer_map[chunk_key]->resetToEmpty();
+    retained_buffers.push_back(buffer);
   }
   return chunk_buffer_map;
 }
