@@ -10,6 +10,7 @@
 #include "Catalog/Catalog.h"
 #include "Catalog/DBObject.h"
 #include "QueryEngine/Execute.h"
+#include "QueryEngine/JoinHashTable/BoundingBoxTuning.h"
 #include "QueryEngine/QueryHint.h"
 #include "QueryEngine/RelAlgDagSerializer/Serializer.h"
 #include "QueryEngine/RelAlgExecutor.h"
@@ -1562,6 +1563,25 @@ TEST(QueryHint, Subquery) {
     const auto rel_alg_dag = QR::get()->getRelAlgDag(q3);
     EXPECT_TRUE(rel_alg_dag->getGlobalHints().isAnyQueryHintDelivered());
   }
+}
+
+TEST(QueryHint, BoundingBoxTunerBacktracksOnlyToAFittingCandidate) {
+  using bbox_tuning::Candidate;
+  using bbox_tuning::chooseCandidate;
+  using bbox_tuning::Estimate;
+  constexpr size_t budget = 128;
+
+  // Larger bins produce a denser table, but the previous estimate did not fit.
+  const Estimate too_large{160, 2};
+  const Estimate fits{128, 3};
+  EXPECT_EQ(Candidate::TryLargerBins, chooseCandidate(too_large, budget, nullptr));
+  EXPECT_EQ(Candidate::Current, chooseCandidate(fits, budget, &too_large));
+  EXPECT_EQ(Candidate::TryLargerBins, chooseCandidate({144, 3}, budget, &too_large));
+
+  // Refining an already fitting table can still roll back or improve it.
+  EXPECT_EQ(Candidate::Previous, chooseCandidate({112, 4}, budget, &fits));
+  EXPECT_EQ(Candidate::Previous, chooseCandidate({136, 2}, budget, &fits));
+  EXPECT_EQ(Candidate::Current, chooseCandidate({120, 2}, budget, &fits));
 }
 
 TEST(QueryHint, PointPolygonRejectsAnExplicitOneByteBudget) {

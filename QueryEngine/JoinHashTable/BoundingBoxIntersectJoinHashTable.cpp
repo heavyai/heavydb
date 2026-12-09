@@ -9,6 +9,7 @@
 #include "QueryEngine/DataRecycler/DataRecycler.h"
 #include "QueryEngine/Execute.h"
 #include "QueryEngine/ExpressionRewrite.h"
+#include "QueryEngine/JoinHashTable/BoundingBoxTuning.h"
 #include "QueryEngine/JoinHashTable/Builders/BaselineHashTableBuilder.h"
 #include "QueryEngine/JoinHashTable/HashJoin.h"
 #include "QueryEngine/JoinHashTable/PerfectJoinHashTable.h"
@@ -300,18 +301,23 @@ struct TuningState {
     crt_props = new_props;
     crt_step++;
 
-    if (hashTableTooBig() || keysPerBinIncreasing()) {
+    const bbox_tuning::Estimate previous{prev_props.hash_table_size,
+                                         prev_props.keys_per_bin};
+    const auto candidate =
+        bbox_tuning::chooseCandidate({crt_props.hash_table_size, crt_props.keys_per_bin},
+                                     bbox_intersect_max_table_size_bytes,
+                                     crt_step > 1 ? &previous : nullptr);
+    if (candidate != bbox_tuning::Candidate::Current) {
       if (hashTableTooBig()) {
         VLOG(1) << "Reached hash table size limit: "
                 << bbox_intersect_max_table_size_bytes << " with "
                 << crt_props.hash_table_size << " byte hash table, "
                 << crt_props.keys_per_bin << " keys per bin.";
-      } else if (keysPerBinIncreasing()) {
+      } else {
         VLOG(1) << "Keys per bin increasing from " << prev_props.keys_per_bin << " to "
                 << crt_props.keys_per_bin;
-        CHECK(previousIterationValid());
       }
-      if (previousIterationValid()) {
+      if (candidate == bbox_tuning::Candidate::Previous) {
         VLOG(1) << "Using previous threshold value " << chosen_bbox_intersect_threshold;
         crt_props = prev_props;
         return false;
@@ -377,14 +383,6 @@ struct TuningState {
 
   bool hashTableTooBig() const {
     return crt_props.hash_table_size > bbox_intersect_max_table_size_bytes;
-  }
-
-  bool keysPerBinIncreasing() const {
-    return crt_props.keys_per_bin > prev_props.keys_per_bin;
-  }
-
-  bool previousIterationValid() const {
-    return tuning_direction == TuningDirection::SMALLER && crt_step > 1;
   }
 
   bool keysPerBinUnderThreshold() const {
