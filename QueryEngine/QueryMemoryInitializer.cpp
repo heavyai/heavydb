@@ -32,26 +32,10 @@ struct AddNbytes {
   }
 };
 
-// Initializing the output buffer of a set-based COUNT(DISTINCT) allocates one heap object
-// per group-by entry, which can run for a long time and use a lot of memory for a
-// high-cardinality group by. The generated row loop's interrupt check is not active at
-// that point, so the init loop polls here every kInitAbortCheckInterval entries and gives
-// up if
-//  * this query's session was interrupted (KILL QUERY). Only the session's own interrupt
-//    state is consulted: the process-wide runtime interrupt flag that the row loop polls
-//    is shared by all executors and is also set for other sessions' kills, so using it
-//    here could abort an unrelated query's initialization, including a GPU query's or one
-//    that does not allow runtime interrupts. A session is only registered for interrupts
-//    if its query allows them, so this is a no-op for queries that do not.
-//  * a sibling kernel of the same launch has already failed (e.g. OUT_OF_CPU_MEM), which
-//    cancels the launch's task group; finishing this kernel's allocation would only add
-//    to the memory pressure and delay reporting the original error.
-// A kernel stopped for the second reason throws too, but the task group only keeps the
-// first exception, so the original error is what the query reports.
-// The second reason only exists with the TBB threading backend (ENABLE_TBB): the other
-// backends' task_group::cancel() does nothing, so nothing is ever cancelled there. Builds
-// without the TBB backend are not supported today, see
-// https://github.com/heavyai/heavydb/issues/1014.
+// How often, in group-by entries, the init loop checks whether it should abort. A power
+// of two so the test is a mask. A KILL QUERY stops the allocation within about 0.5 s with
+// this value (kill test and weekly harness), and the check is one mask test per entry,
+// cheap next to the allocation done for each entry.
 constexpr size_t kInitAbortCheckInterval = size_t(1) << 16;
 
 inline void check_total_bitmap_memory(const QueryMemoryDescriptor& query_mem_desc) {
@@ -636,9 +620,18 @@ void QueryMemoryInitializer::initGroupByBuffer(
   }
 }
 
-// Gated on the query's own allow_runtime_query_interrupt, like the kernel-time checks in
-// Execute.cpp, so that the init loop and the kernels agree on whether this query can be
-// interrupted. A session is only registered for interrupts when its query allows them.
+// Called for every entry of the group-by init loops. For a set-based COUNT(DISTINCT)
+// those loops allocate a heap object per entry and can run for a long time, and the
+// generated row loop's interrupt check is not active yet. Every kInitAbortCheckInterval
+// entries, stop if
+//  * this query's session was interrupted (KILL QUERY). Only the session's own interrupt
+//    state is read: the process-wide runtime interrupt flag is shared by all executors,
+//    so it could abort an unrelated query's initialization. Gated on the query's own
+//    allow_runtime_query_interrupt, like the kernel-time checks in Execute.cpp.
+//  * a sibling kernel of the same launch failed (e.g. OUT_OF_CPU_MEM) and cancelled the
+//    task group; finishing this allocation would only add memory pressure. The task group
+//    keeps the first exception, so the original error is what the query reports. This
+//    needs the TBB backend (see https://github.com/heavyai/heavydb/issues/1014).
 void QueryMemoryInitializer::throwIfInitShouldAbort(
     const size_t bin,
     const Executor* executor,
