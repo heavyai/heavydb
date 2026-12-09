@@ -2797,7 +2797,6 @@ void Executor::createErrorCheckControlFlow(
         auto& br_instr = bb_it->back();
         llvm::IRBuilder<> ir_builder(&br_instr);
         llvm::Value* err_lv = &*inst_it;
-        llvm::Value* err_lv_returned_from_row_func = nullptr;
         if (run_with_dynamic_watchdog) {
           CHECK(pos);
           llvm::Value* call_watchdog_lv = nullptr;
@@ -2989,33 +2988,25 @@ void Executor::createErrorCheckControlFlow(
             err_lv = unified_err_lv;
           }
         }
-        if (!err_lv_returned_from_row_func) {
-          err_lv_returned_from_row_func = err_lv;
-        }
-        if (device_type == ExecutorDeviceType::GPU && run_with_dynamic_watchdog) {
-          // let kernel execution finish as expected, regardless of the observed error,
-          // unless it is from the dynamic watchdog where all threads within that block
-          // return together.
-          err_lv =
-              ir_builder.CreateICmp(llvm::ICmpInst::ICMP_EQ,
-                                    err_lv,
-                                    cgen_state_->llInt(int32_t(ErrorCode::OUT_OF_TIME)));
-        } else {
-          err_lv = ir_builder.CreateICmp(llvm::ICmpInst::ICMP_NE,
-                                         err_lv,
-                                         cgen_state_->llInt(static_cast<int32_t>(0)));
-        }
+        auto has_error = ir_builder.CreateICmpNE(err_lv, cgen_state_->llInt(int32_t(0)));
         auto error_bb = llvm::BasicBlock::Create(
-            cgen_state_->context_, ".error_exit", query_func, new_bb);
-        const auto error_code_arg = get_arg_by_name(query_func, "error_code");
-        llvm::CallInst::Create(
-            cgen_state_->module_->getFunction("record_error_code"),
-            std::vector<llvm::Value*>{err_lv_returned_from_row_func, error_code_arg},
-            "",
-            error_bb);
-        llvm::ReturnInst::Create(cgen_state_->context_, error_bb);
+            cgen_state_->context_, ".record_error", query_func, new_bb);
+        llvm::IRBuilder<> error_builder(error_bb);
+        error_builder.CreateCall(cgen_state_->module_->getFunction("record_error_code"),
+                                 {err_lv, get_arg_by_name(query_func, "error_code")});
+        if (device_type == ExecutorDeviceType::GPU && run_with_dynamic_watchdog) {
+          // Record ordinary row errors, but keep the lane participating in the
+          // watchdog's barriers. Only a coordinated timeout can exit early.
+          auto exit_bb = llvm::BasicBlock::Create(
+              cgen_state_->context_, ".error_exit", query_func, new_bb);
+          auto timed_out = error_builder.CreateICmpEQ(
+              err_lv, cgen_state_->llInt(int32_t(ErrorCode::OUT_OF_TIME)));
+          error_builder.CreateCondBr(timed_out, exit_bb, new_bb);
+          error_builder.SetInsertPoint(exit_bb);
+        }
+        error_builder.CreateRetVoid();
         llvm::ReplaceInstWithInst(&br_instr,
-                                  llvm::BranchInst::Create(error_bb, new_bb, err_lv));
+                                  llvm::BranchInst::Create(error_bb, new_bb, has_error));
         done_splitting = true;
         break;
       }

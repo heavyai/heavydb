@@ -1379,6 +1379,14 @@ TEST(QueryHint, GpuTimeLimitPartialBlock) {
   const auto row = result->getNextRow(true, false);
   ASSERT_EQ(size_t(1), row.size());
   EXPECT_EQ(int64_t(37), TestHelpers::v<int64_t>(row.front()));
+  // Exercise an ordinary row error in a full block and in the last, partial block.
+  for (const auto zero_at : {128, 256}) {
+    const auto error_query =
+        "SELECT /*+ query_time_limit(10000), cuda_block_size(128) */ SUM(10 / (k - " +
+        std::to_string(zero_at) + ")) FROM wd_partial;";
+    SCOPED_TRACE(error_query);
+    EXPECT_TRUE(QR::get()->runSQLThrowingException(error_query, "Division by zero", gpu));
+  }
 }
 
 TEST(QueryHint, DynamicWatchdog) {
