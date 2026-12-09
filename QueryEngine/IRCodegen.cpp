@@ -1596,9 +1596,11 @@ std::shared_ptr<HashJoin> Executor::buildCurrentLevelHashTable(
       break;
     }
   }
-  if (!current_level_hash_table && !g_enable_hash_join_layout_fallback) {
-    // Same-input keys are rejected before codegen. Preserve the legacy error
-    // if no other key covers this level, without ever building that hash table.
+  if (!current_level_hash_table && !g_enable_hash_join_layout_fallback &&
+      current_level_join_conditions.type != JoinType::LEFT) {
+    // A same-input equality cannot drive a hash probe. A LEFT loop can still
+    // evaluate it as an ON predicate before null-extending unmatched rows.
+    // Leave loop admission to buildJoinLoops; retain the diagnostic elsewhere.
     const auto check_self_key = [level_idx](const Analyzer::BinOper& key) {
       const auto* lhs = dynamic_cast<const Analyzer::ColumnVar*>(key.get_left_operand());
       const auto* rhs = dynamic_cast<const Analyzer::ColumnVar*>(key.get_right_operand());

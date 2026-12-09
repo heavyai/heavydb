@@ -16079,6 +16079,54 @@ TEST_F(Select, Joins_Fragmented_SelfJoin_And_LoopJoin) {
   }
 }
 
+TEST_F(Select, LeftJoinEvaluatesSameInnerPredicate) {
+  const auto cpu = ExecutorDeviceType::CPU;
+  ScopeGuard restore = [fallback = g_enable_hash_join_layout_fallback,
+                        threshold = g_trivial_loop_join_threshold,
+                        cache = g_use_query_resultset_cache] {
+    g_enable_hash_join_layout_fallback = fallback;
+    g_trivial_loop_join_threshold = threshold;
+    g_use_query_resultset_cache = cache;
+  };
+  g_enable_hash_join_layout_fallback = g_use_query_resultset_cache = false;
+  g_trivial_loop_join_threshold = 1000;
+  const auto drop = [] {
+    run_ddl_statement("DROP TABLE IF EXISTS sj_left_probe;");
+    run_ddl_statement("DROP TABLE IF EXISTS sj_left_build;");
+  };
+  drop();
+  ScopeGuard cleanup = drop;
+  run_ddl_statement("CREATE TABLE sj_left_probe (k INT, d1 DOUBLE, d2 DOUBLE);");
+  run_ddl_statement("CREATE TABLE sj_left_build (k INT, d1 DOUBLE, d2 DOUBLE);");
+  run_multiple_agg(
+      "INSERT INTO sj_left_probe VALUES (1,1.0,1.5),(2,2.0,2.5),(3,3.0,3.5);", cpu);
+  run_multiple_agg(
+      "INSERT INTO sj_left_build VALUES (1,4.0,4.0),(2,5.0,5.5),(4,6.0,6.5);", cpu);
+
+  const std::string from = " FROM sj_left_probe a LEFT JOIN sj_left_build b ON ";
+  for (const auto& [on, matched] : std::vector<std::pair<std::string, int64_t>>{
+           {"b.d1=b.d2", 3}, {"a.k=b.k AND b.k=b.k", 2}}) {
+    SCOPED_TRACE(on);
+    const auto count = [&](const std::string& arg) {
+      return v<int64_t>(
+          run_multiple_agg_no_loop_join("SELECT COUNT(" + arg + ")" + from + on, cpu)
+              ->getNextRow(false, false)
+              .at(0));
+    };
+    EXPECT_EQ(int64_t(3), count("*"));
+    EXPECT_EQ(matched, count("b.k"));
+  }
+  // A permitted predicate is not permission for a nontrivial nested loop.
+  g_trivial_loop_join_threshold = 1;
+  try {
+    run_multiple_agg_no_loop_join("SELECT COUNT(*)" + from + "b.d1=b.d2", cpu);
+    FAIL() << "missing loop-admission error";
+  } catch (const std::runtime_error& e) {
+    EXPECT_NE(std::string::npos,
+              std::string(e.what()).find("Cannot fall back to loop join"));
+  }
+}
+
 TEST_F(Select, Joins_ImplicitJoins) {
   for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
     SKIP_NO_GPU();
