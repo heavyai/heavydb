@@ -6,6 +6,7 @@
 #include "TestHelpers.h"
 
 #include <gtest/gtest.h>
+#include <malloc.h>
 #include <algorithm>
 #include <atomic>
 #include <boost/filesystem.hpp>
@@ -13,19 +14,20 @@
 #include <exception>
 #include <fstream>
 #include <future>
-#include <malloc.h>
 #include <stdexcept>
+#ifdef ENABLE_TBB
 #include <tbb/task_group.h>
+#endif
 #include <thread>
 
 #include "Catalog/Catalog.h"
 #include "Geospatial/ColumnNames.h"
-#include "QueryEngine/QueryMemoryInitializer.h"
 #include "Geospatial/GDAL.h"
 #include "Logger/Logger.h"
 #include "QueryEngine/CompilationOptions.h"
 #include "QueryEngine/ErrorHandling.h"
 #include "QueryEngine/Execute.h"
+#include "QueryEngine/QueryMemoryInitializer.h"
 #include "QueryEngine/ResultSet.h"
 #include "QueryRunner/QueryRunner.h"
 #include "Shared/StringTransform.h"
@@ -94,6 +96,8 @@ int create_and_populate_table() {
     run_ddl_statement("DROP TABLE IF EXISTS t_small;");
     run_ddl_statement("DROP TABLE IF EXISTS t_geo");
     run_ddl_statement("DROP TABLE IF EXISTS t_gdal");
+    run_ddl_statement("DROP TABLE IF EXISTS t_status_phase;");
+    run_ddl_statement("DROP TABLE IF EXISTS t_cd_init_kill;");
     run_ddl_statement(
         "CREATE TABLE t_very_large_sharded (x int not null, y int not null, z int not "
         "null, SHARD KEY (x)) WITH (shard_count = 4);");
@@ -295,6 +299,35 @@ int create_and_populate_table() {
     run_ddl_statement(import_large_table_str);
     run_ddl_statement(import_very_large_table_str);
     run_ddl_statement(import_very_large_agg_table_str);
+
+    // Small fragments give the main step of the status test several kernels to run.
+    run_ddl_statement(
+        "CREATE TABLE t_status_phase (k BIGINT, d DOUBLE) "
+        "WITH (fragment_size = 100000);");
+    {
+      TestHelpers::TempFile csv;
+      for (size_t i = 0; i < 500000; ++i) {
+        // Unique keys spread over a wide range: baseline hash group by, which needs the
+        // cardinality estimation step.
+        csv << (static_cast<int64_t>(i) * 7919 + 1000000007) << "," << i << ".5\n";
+      }
+      csv.close();
+      run_ddl_statement("COPY t_status_phase FROM '" + csv.path() +
+                        "' WITH (header='false');");
+    }
+    // Keys 0 and 999999 give a 1M-entry perfect hash with only two real groups, and four
+    // fragments give the query four kernels.
+    run_ddl_statement(
+        "CREATE TABLE t_cd_init_kill (k INT, d DOUBLE) WITH (fragment_size = 1000);");
+    {
+      TestHelpers::TempFile csv;
+      for (size_t i = 0; i < 4000; ++i) {
+        csv << (i % 2 ? 999999 : 0) << "," << i << ".5\n";
+      }
+      csv.close();
+      run_ddl_statement("COPY t_cd_init_kill FROM '" + csv.path() +
+                        "' WITH (header='false');");
+    }
   } catch (...) {
     LOG(ERROR) << "Failed to (re-)create table";
     return -1;
@@ -311,6 +344,8 @@ int drop_table() {
     run_ddl_statement("DROP TABLE IF EXISTS t_large;");
     run_ddl_statement("DROP TABLE IF EXISTS t_medium;");
     run_ddl_statement("DROP TABLE IF EXISTS t_small;");
+    run_ddl_statement("DROP TABLE IF EXISTS t_status_phase;");
+    run_ddl_statement("DROP TABLE IF EXISTS t_cd_init_kill;");
     // keep interrupt_table_very_large.parquet
     boost::filesystem::remove("../../Tests/Import/datafiles/interrupt_table_small.csv");
     boost::filesystem::remove("../../Tests/Import/datafiles/interrupt_table_medium.csv");
@@ -1039,59 +1074,12 @@ TEST(Non_Kernel_Time_Interrupt, Interrupt_During_Reduction) {
   }
 }
 
-namespace {
-
-const char* query_status_name(const QuerySessionStatus::QueryStatus status) {
-  switch (status) {
-    case QuerySessionStatus::UNDEFINED:
-      return "UNDEFINED";
-    case QuerySessionStatus::PENDING_QUEUE:
-      return "PENDING_QUEUE";
-    case QuerySessionStatus::PENDING_EXECUTOR:
-      return "PENDING_EXECUTOR";
-    case QuerySessionStatus::RUNNING_QUERY_KERNEL:
-      return "RUNNING_QUERY_KERNEL";
-    case QuerySessionStatus::RUNNING_REDUCTION:
-      return "RUNNING_REDUCTION";
-    case QuerySessionStatus::RUNNING_IMPORTER:
-      return "RUNNING_IMPORTER";
-  }
-  return "?";
-}
-
-}  // namespace
-
 // A query with a wide-range, high-cardinality group by first runs a cardinality
 // estimation step and then the main step, and each step ends in RUNNING_REDUCTION. The
 // main step's kernels must be reported as RUNNING_QUERY_KERNEL again; if the status stays
 // RUNNING_REDUCTION, SHOW QUERIES shows the wrong phase for the whole step, and a
 // KILL QUERY is not routed to the executor running its kernels.
-TEST(Interrupt, StatusReturnsToKernelAfterEstimatorStep) {
-  constexpr size_t kNumRows = 500000;
-  run_ddl_statement("DROP TABLE IF EXISTS t_status_phase;");
-  // Small fragments give the main step several kernels to run.
-  run_ddl_statement(
-      "CREATE TABLE t_status_phase (k BIGINT, d DOUBLE) WITH (fragment_size = 100000);");
-  boost::filesystem::path csv_path =
-      boost::filesystem::temp_directory_path() / boost::filesystem::unique_path();
-  csv_path.replace_extension(boost::filesystem::path{".csv"});
-  ScopeGuard cleanup = [&csv_path] {
-    run_ddl_statement("DROP TABLE IF EXISTS t_status_phase;");
-    boost::system::error_code ec;
-    boost::filesystem::remove(csv_path, ec);
-  };
-  {
-    std::ofstream out(csv_path.string(), std::ios::trunc);
-    CHECK(out.is_open()) << csv_path.string();
-    for (size_t i = 0; i < kNumRows; ++i) {
-      // Unique keys spread over a wide range: baseline hash group by, which needs the
-      // cardinality estimation step.
-      out << (static_cast<int64_t>(i) * 7919 + 1000000007) << "," << i << ".5\n";
-    }
-  }
-  run_ddl_statement("COPY t_status_phase FROM '" + csv_path.string() +
-                    "' WITH (header='false');");
-
+TEST(Interrupt, Status_Returns_To_Kernel_After_Estimator_Step) {
   auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
   const std::string session = generate_random_string(32);
   QR::get()->addSessionId(session, ExecutorDeviceType::CPU);
@@ -1135,7 +1123,7 @@ TEST(Interrupt, StatusReturnsToKernelAfterEstimatorStep) {
 
   std::string trace;
   for (const auto status : seen) {
-    trace += std::string(trace.empty() ? "" : " -> ") + query_status_name(status);
+    trace += std::string(trace.empty() ? "" : " -> ") + to_string(status);
   }
   const auto first_reduction = std::find(
       seen.begin(), seen.end(), QuerySessionStatus::QueryStatus::RUNNING_REDUCTION);
@@ -1168,33 +1156,11 @@ size_t process_anon_rss_mb() {
 // group-by entry and target. The keys span the widest perfect hash range but only two
 // groups exist, so nearly all of the query's time and memory go to that initialization.
 // A KILL QUERY issued while it runs must stop the allocation, not let it run to the end.
-TEST(Interrupt, KillDuringCountDistinctSetInit) {
-  constexpr size_t kFragmentSize = 1000;
-  constexpr size_t kNumRows = 4 * kFragmentSize;  // 4 kernels
+TEST(Interrupt, Kill_During_CountDistinct_Set_Init) {
   constexpr size_t kKillAtGrowthMb = 300;
   // Each kernel allocates 1M entries x 4 sets (about 290 MB); without an abort check
   // in the init loop, growth after the kill is several hundred MB.
   constexpr size_t kMaxGrowthAfterKillMb = 300;
-  run_ddl_statement("DROP TABLE IF EXISTS t_cd_init_kill;");
-  run_ddl_statement("CREATE TABLE t_cd_init_kill (k INT, d DOUBLE) WITH (fragment_size = " +
-                    std::to_string(kFragmentSize) + ");");
-  boost::filesystem::path csv_path =
-      boost::filesystem::temp_directory_path() / boost::filesystem::unique_path();
-  csv_path.replace_extension(boost::filesystem::path{".csv"});
-  ScopeGuard cleanup = [&csv_path] {
-    run_ddl_statement("DROP TABLE IF EXISTS t_cd_init_kill;");
-    boost::system::error_code ec;
-    boost::filesystem::remove(csv_path, ec);
-  };
-  {
-    std::ofstream out(csv_path.string(), std::ios::trunc);
-    CHECK(out.is_open()) << csv_path.string();
-    for (size_t i = 0; i < kNumRows; ++i) {
-      out << (i % 2 ? 999999 : 0) << "," << i << ".5\n";
-    }
-  }
-  run_ddl_statement("COPY t_cd_init_kill FROM '" + csv_path.string() +
-                    "' WITH (header='false');");
 
   auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
   const std::string session = generate_random_string(32);
@@ -1246,27 +1212,28 @@ TEST(Interrupt, KillDuringCountDistinctSetInit) {
       << " MB)";
 }
 
+#ifdef ENABLE_TBB
 // The group-by entry initialization loop of a set-based COUNT(DISTINCT) polls
-// QueryMemoryInitializer::throwIfInitShouldAbort. Besides KILL QUERY, it must stop a kernel
-// whose task group was cancelled because a sibling kernel of the same launch failed (the
-// task group keeps only the first exception, so this one is dropped and the original
-// error is what the query reports).
-TEST(Interrupt, InitLoopAbortsWhenTaskGroupIsCancelled) {
+// QueryMemoryInitializer::throwIfInitShouldAbort. Besides KILL QUERY, it must stop a
+// kernel whose task group was cancelled because a sibling kernel of the same launch
+// failed (the task group keeps only the first exception, so this one is dropped and the
+// original error is what the query reports).
+TEST(Interrupt, Init_Loop_Aborts_When_Task_Group_Is_Cancelled) {
   // Outside any task group, and with no interrupted session, there is nothing to abort.
-  EXPECT_NO_THROW(QueryMemoryInitializer::throwIfInitShouldAbort(nullptr));
+  EXPECT_NO_THROW(QueryMemoryInitializer::throwIfInitShouldAbort(0, nullptr, true));
 
   tbb::task_group task_group;
   int threw_before_cancel = 0;
   int threw_interrupted_after_cancel = 0;
   task_group.run([&] {
     try {
-      QueryMemoryInitializer::throwIfInitShouldAbort(nullptr);
+      QueryMemoryInitializer::throwIfInitShouldAbort(0, nullptr, true);
     } catch (...) {
       ++threw_before_cancel;
     }
     task_group.cancel();  // what the launch does when a sibling kernel has failed
     try {
-      QueryMemoryInitializer::throwIfInitShouldAbort(nullptr);
+      QueryMemoryInitializer::throwIfInitShouldAbort(0, nullptr, true);
     } catch (const QueryExecutionError& e) {
       if (e.hasErrorCode(ErrorCode::INTERRUPTED)) {
         ++threw_interrupted_after_cancel;
@@ -1277,6 +1244,7 @@ TEST(Interrupt, InitLoopAbortsWhenTaskGroupIsCancelled) {
   EXPECT_EQ(threw_before_cancel, 0);
   EXPECT_EQ(threw_interrupted_after_cancel, 1);
 }
+#endif  // ENABLE_TBB
 
 int main(int argc, char* argv[]) {
   testing::InitGoogleTest(&argc, argv);

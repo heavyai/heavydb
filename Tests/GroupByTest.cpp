@@ -552,18 +552,11 @@ class CountDistinctSetMemoryTest : public ::testing::Test {
 
     run_ddl_statement("DROP TABLE IF EXISTS count_distinct_set_mem;");
     run_ddl_statement("CREATE TABLE count_distinct_set_mem (k INT, d DOUBLE);");
-    csv_path_ =
-        boost::filesystem::temp_directory_path() / boost::filesystem::unique_path();
-    csv_path_.replace_extension(boost::filesystem::path{".csv"});
-    {
-      std::fstream f(csv_path_.native(),
-                     std::ios::binary | std::ios::out | std::ios::trunc);
-      CHECK(f.is_open()) << csv_path_.string();
-      for (size_t i = 0; i < kNumGroups; ++i) {
-        f << i << ", " << i << ".5" << std::endl;  // every group has one distinct value
-      }
+    for (size_t i = 0; i < kNumGroups; ++i) {
+      csv_ << i << ", " << i << ".5\n";  // every group has one distinct value
     }
-    run_ddl_statement("COPY count_distinct_set_mem FROM '" + csv_path_.string() +
+    csv_.close();
+    run_ddl_statement("COPY count_distinct_set_mem FROM '" + csv_.path() +
                       "' WITH (header='false');");
   }
 
@@ -574,8 +567,6 @@ class CountDistinctSetMemoryTest : public ::testing::Test {
           original_cpu_result_mem_);
     }
     run_ddl_statement("DROP TABLE IF EXISTS count_distinct_set_mem;");
-    boost::system::error_code ec;
-    boost::filesystem::remove(csv_path_, ec);
   }
 
   void setCpuResultMemLimit(const size_t bytes) {
@@ -604,7 +595,7 @@ class CountDistinctSetMemoryTest : public ::testing::Test {
 
   decltype(Executor::executor_resource_mgr_) resource_mgr_;
   size_t original_cpu_result_mem_{0};
-  boost::filesystem::path csv_path_;
+  TestHelpers::TempFile csv_;  // removed when the fixture is destroyed
 };
 
 // The output buffer alone fits the limit, buffer plus per-group sets does not: the query
@@ -622,6 +613,10 @@ TEST_F(CountDistinctSetMemoryTest, RejectedWhenSetHeapExceedsLimit) {
     FAIL() << "Expected the query to be rejected for needing too much CPU result memory";
   } catch (const std::runtime_error& e) {
     EXPECT_NE(std::string(e.what()).find("CPU result memory"), std::string::npos)
+        << e.what();
+    // The resource manager only reports sizes; the executor adds what the user can act
+    // on.
+    EXPECT_NE(std::string(e.what()).find("set-based COUNT(DISTINCT)"), std::string::npos)
         << e.what();
   }
 }
@@ -645,7 +640,7 @@ TEST_F(CountDistinctSetMemoryTest, RejectedWhenOneSlotExceedsLimit) {
   ScopeGuard drop_table = [] {
     run_ddl_statement("DROP TABLE IF EXISTS count_distinct_set_mem_frags;");
   };
-  run_ddl_statement("COPY count_distinct_set_mem_frags FROM '" + csv_path_.string() +
+  run_ddl_statement("COPY count_distinct_set_mem_frags FROM '" + csv_.path() +
                     "' WITH (header='false');");
   setCpuResultMemLimit(kLimitBetweenBufferAndSets);
 
@@ -656,6 +651,8 @@ TEST_F(CountDistinctSetMemoryTest, RejectedWhenOneSlotExceedsLimit) {
   } catch (const std::runtime_error& e) {
     EXPECT_NE(std::string(e.what()).find("even a single CPU slot needs"),
               std::string::npos)
+        << e.what();
+    EXPECT_NE(std::string(e.what()).find("set-based COUNT(DISTINCT)"), std::string::npos)
         << e.what();
   }
 }
