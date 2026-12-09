@@ -747,6 +747,16 @@ TEST_F(CardinalityCacheSource, TemporaryProjectionWatchdogUsesLogicalSize) {
       } else {
         EXPECT_THROW(fragment_dispatch::check_work_unit_watchdog(unit, infos, cpu, 1),
                      WatchdogException);
+        auto boundary = unit;
+        boundary.query_hint.watchdog_max_projected_rows_per_device = 5;
+        EXPECT_NO_THROW(
+            fragment_dispatch::check_work_unit_watchdog(boundary, infos, cpu, 1));
+        boundary.query_hint.watchdog_max_projected_rows_per_device = 4;
+        EXPECT_THROW(fragment_dispatch::check_work_unit_watchdog(boundary, infos, cpu, 1),
+                     WatchdogException);
+        boundary.scan_limit = 4;
+        EXPECT_NO_THROW(
+            fragment_dispatch::check_work_unit_watchdog(boundary, infos, cpu, 1));
       }
       EXPECT_EQ(empty ? 0u : 4u, ti.getNumTuples());
     }
