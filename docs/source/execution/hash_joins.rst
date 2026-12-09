@@ -49,6 +49,23 @@ If this join uses a one-to-one perfect table with three four-byte slots for buil
 keys 1 and 3, twelve bytes fit exactly. A one-byte hint refuses that same table
 even after the twelve-byte query has warmed the cache.
 
+Scope of join hints
+-------------------
+
+A local hash-table hint in one subquery does not apply to a sibling subquery.
+For example, if two subqueries each join points to polygons with
+``ST_Contains``, putting ``/*+ bbox_intersect_no_cache */`` in just one
+subquery leaves the other join eligible to cache its bounding-box table.
+Use a ``g_`` hint, such as ``g_max_join_hashtable_size(N)``, to apply the
+setting throughout the query. An explicit global value takes precedence over a
+local value for the same setting.
+
+This scope does not depend on experimental query rewrites. When several binary
+joins become one left-deep join, a hash hint attached to an original join stays
+with that join level. The executor does not reorder the inputs of that
+left-deep join if doing so would detach a local hash hint from its owner.
+Without such a hint, ordinary input reordering remains eligible.
+
 =================
 Hash Join Buffers
 =================
