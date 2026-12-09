@@ -417,6 +417,17 @@ llvm::Value* HashJoin::codegenHashTableLoad(const size_t table_idx, Executor* ex
   return hash_ptr;
 }
 
+bool HashJoin::canAttemptRankedBitmap(const Analyzer::BinOper& condition,
+                                      const Data_Namespace::MemoryLevel memory_level,
+                                      const JoinType join_type,
+                                      const HashTableBuildDagMap& hashtable_build_dag_map,
+                                      const RegisteredQueryHint& query_hint) {
+  return g_enable_ranked_bitmap_hashjoin && memory_level == Data_Namespace::GPU_LEVEL &&
+         join_type == JoinType::INNER && !hashtable_build_dag_map.empty() &&
+         !query_hint.force_baseline_hash_join &&
+         !query_hint.force_one_to_many_hash_join && !condition.is_bbox_intersect_oper();
+}
+
 //! Make hash table from an in-flight SQL query's parse tree etc.
 std::shared_ptr<HashJoin> HashJoin::getInstance(
     const std::shared_ptr<Analyzer::BinOper> qual_bin_oper,
@@ -439,10 +450,6 @@ std::shared_ptr<HashJoin> HashJoin::getInstance(
     throw std::runtime_error(
         "Bounding box intersection disabled, attempting to fall back to loop join");
   }
-  const bool allow_ranked_bitmap_hashjoin =
-      g_enable_ranked_bitmap_hashjoin &&
-      memory_level == Data_Namespace::MemoryLevel::GPU_LEVEL &&
-      !hashtable_build_dag_map.empty();
   if (qual_bin_oper->is_bbox_intersect_oper()) {
     VLOG(1) << "Trying to build geo hash table:";
     join_hash_table =
@@ -474,9 +481,11 @@ std::shared_ptr<HashJoin> HashJoin::getInstance(
     } catch (const TooManyHashEntries&) {
     } catch (const JoinHashTableTooBig&) {
     }
-  } else if (allow_ranked_bitmap_hashjoin && join_type == JoinType::INNER &&
-             !query_hint.force_baseline_hash_join &&
-             !query_hint.force_one_to_many_hash_join) {
+  } else if (canAttemptRankedBitmap(*qual_bin_oper,
+                                    memory_level,
+                                    join_type,
+                                    hashtable_build_dag_map,
+                                    query_hint)) {
     try {
       join_hash_table = RankedBitmapJoinHashTable::getInstance(qual_bin_oper,
                                                                query_infos,

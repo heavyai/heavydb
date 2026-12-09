@@ -7830,8 +7830,10 @@ FetchResult Executor::fetchChunks(
   std::vector<std::shared_ptr<void>> fetch_owners;
   const bool allow_result_payload_peer_access =
       can_direct_peer_read_temporary_payloads(ra_exe_unit, memory_level);
+  const bool defer_gpu_lazy_fetch =
+      g_enable_deferred_lazy_fetch && memory_level == Data_Namespace::GPU_LEVEL;
   std::unordered_set<size_t> output_lazy_fetch_local_col_ids;
-  std::unordered_map<size_t, bool> output_lazy_fetch_requires_fragment;
+  std::unordered_set<size_t> deferred_output_requires_fragment;
   if (memory_level == Data_Namespace::GPU_LEVEL && plan_state_->allow_lazy_fetch_) {
     const auto lazy_fetch_info = getColLazyFetchInfo(
         ra_exe_unit.target_exprs, may_use_storage_local_lazy_fetch_rowid(ra_exe_unit));
@@ -7850,14 +7852,14 @@ FetchResult Executor::fetchChunks(
               static_cast<size_t>(info.local_col_id + physical_column_idx);
           CHECK_LT(local_col_id, plan_state_->global_to_local_col_ids_.size());
           output_lazy_fetch_local_col_ids.insert(local_col_id);
-          output_lazy_fetch_requires_fragment[local_col_id] =
-              output_lazy_fetch_requires_fragment[local_col_id] ||
-              info.row_id != LazyRowId::Global;
+          if (defer_gpu_lazy_fetch && info.row_id != LazyRowId::Global) {
+            deferred_output_requires_fragment.insert(local_col_id);
+          }
         }
       }
     }
   }
-  if (g_enable_deferred_lazy_fetch && memory_level == Data_Namespace::GPU_LEVEL) {
+  if (defer_gpu_lazy_fetch) {
     struct DeferredResultColumns {
       ResultSetPtr result_set;
       std::vector<size_t> target_logical_indices;
@@ -7897,14 +7899,18 @@ FetchResult Executor::fetchChunks(
   }
   std::unordered_map<size_t, DeferredLazyFetchChunkPtr>
       linearized_deferred_lazy_fetch_chunks;
+  const bool track_deferred_outputs =
+      defer_gpu_lazy_fetch && !output_lazy_fetch_local_col_ids.empty();
   {
     for (const auto& selected_frag_ids : frag_ids_crossjoin) {
       std::vector<const int8_t*> frag_col_buffers(
           plan_state_->global_to_local_col_ids_.size());
       std::vector<ColumnBufferLayout> frag_col_buffer_layouts(
           plan_state_->global_to_local_col_ids_.size(), ColumnBufferLayout::Fragment);
-      DeferredLazyFetchChunkFragment frag_deferred_lazy_fetch_chunks(
-          plan_state_->global_to_local_col_ids_.size());
+      if (track_deferred_outputs) {
+        // Keep the fragment ordinal even if this fragment yields no handles.
+        all_frag_deferred_lazy_fetch_chunks.emplace_back(frag_col_buffers.size());
+      }
       std::optional<std::vector<int64_t>> selected_dense_rowids;
       if (use_selected_dense_fetch && selected_frag_ids.size() == 1) {
         const auto& table_key = ra_exe_unit.input_descs.front().getTableKey();
@@ -7989,16 +7995,17 @@ FetchResult Executor::fetchChunks(
         if (!plan_state_->isColumnToFetch(tbl_col_key)) {
           const bool needed_for_lazy_output =
               output_lazy_fetch_local_col_ids.count(static_cast<size_t>(it->second));
-          const bool fetches_all_table_fragments =
-              col_id->getScanDesc().getSourceType() == InputSourceType::TABLE &&
-              needFetchAllFragments(
-                  *col_id, ra_exe_unit, selected_fragments, all_tables_fragments);
-          if (g_enable_deferred_lazy_fetch && memory_level == Data_Namespace::GPU_LEVEL &&
-              needed_for_lazy_output && cd &&
+          const bool deferred_source =
+              track_deferred_outputs && needed_for_lazy_output && cd &&
               col_id->getScanDesc().getSourceType() == InputSourceType::TABLE &&
               !cd->isVirtualCol && !cd->columnType.is_varlen() &&
               !cd->columnType.is_array() && !cd->columnType.is_geometry() &&
-              !cd->columnType.usesFlatBuffer() && cd->columnType.get_size() > 0) {
+              !cd->columnType.usesFlatBuffer() && cd->columnType.get_size() > 0;
+          const bool fetches_all_table_fragments =
+              deferred_source &&
+              needFetchAllFragments(
+                  *col_id, ra_exe_unit, selected_fragments, all_tables_fragments);
+          if (deferred_source) {
             auto& column_metadata = lazy_fetch_source_metadata[it->second];
             auto& seen_metadata = seen_lazy_fetch_source_metadata[it->second];
             const auto add_fragment_metadata = [&](const auto& source_fragment) {
@@ -8029,15 +8036,12 @@ FetchResult Executor::fetchChunks(
             continue;
           }
           const bool can_defer_lazy_fetch =
-              g_enable_deferred_lazy_fetch && memory_level == Data_Namespace::GPU_LEVEL &&
-              needed_for_lazy_output && cd &&
-              col_id->getScanDesc().getSourceType() == InputSourceType::TABLE &&
-              !cd->isVirtualCol && !cd->columnType.is_varlen() &&
-              !cd->columnType.is_array() && !cd->columnType.is_geometry() &&
-              !cd->columnType.usesFlatBuffer() && cd->columnType.get_size() > 0 &&
+              deferred_source &&
               (!fetches_all_table_fragments ||
-               !output_lazy_fetch_requires_fragment.at(static_cast<size_t>(it->second)));
+               !deferred_output_requires_fragment.count(static_cast<size_t>(it->second)));
           if (can_defer_lazy_fetch) {
+            auto& frag_deferred_lazy_fetch_chunks =
+                all_frag_deferred_lazy_fetch_chunks.back();
             frag_col_buffers[it->second] = nullptr;
             if (fetches_all_table_fragments) {
               frag_col_buffer_layouts[it->second] = ColumnBufferLayout::Linearized;
@@ -8313,8 +8317,6 @@ FetchResult Executor::fetchChunks(
       }
       all_frag_col_buffers.push_back(frag_col_buffers);
       all_frag_col_buffer_layouts.push_back(frag_col_buffer_layouts);
-      all_frag_deferred_lazy_fetch_chunks.push_back(
-          std::move(frag_deferred_lazy_fetch_chunks));
     }
   }
   if (prefetch_workers) {

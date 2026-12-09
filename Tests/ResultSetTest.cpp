@@ -1035,6 +1035,66 @@ TEST(ColumnarResults, DirectGroupCopyRequiresMatchingAppendedOrientations) {
   }
 }
 
+TEST(ColumnarResults, SegmentedCopyAtParallelThreshold) {
+  ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline,
+                        direct = g_enable_direct_columnarization] {
+    g_enable_result_reduction_pipeline = pipeline;
+    g_enable_direct_columnarization = direct;
+  };
+  g_enable_direct_columnarization = true;
+  constexpr size_t threshold = 8 * 1024 * 1024 / sizeof(int64_t);
+  const TargetInfo target{
+      false, kMIN, SQLTypeInfo(kBIGINT), SQLTypeInfo(kNULLT), false, false, false};
+  for (const auto count : {threshold - 1, threshold}) {
+    std::vector<int64_t> expected(count);
+    std::iota(expected.begin(), expected.end(), -static_cast<int64_t>(count / 2));
+    for (const bool pipeline : {false, true}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "entries=" << count << " pipeline=" << pipeline);
+      g_enable_result_reduction_pipeline = pipeline;
+      const auto make_segment = [&](std::vector<int64_t>& buffer,
+                                    const size_t start,
+                                    const size_t entries) {
+        QueryMemoryDescriptor desc(QueryDescriptionType::Projection, 0, 0, false, {8});
+        desc.setOutputColumnar(true);
+        desc.setEntryCount(entries);
+        desc.addColSlotInfo({{8, 8}});
+        buffer.resize(std::max<size_t>(
+            1, desc.getBufferSizeBytes(ExecutorDeviceType::CPU) / sizeof(int64_t)));
+        auto rows = std::make_unique<ResultSet>(std::vector<TargetInfo>{target},
+                                                ExecutorDeviceType::CPU,
+                                                desc,
+                                                nullptr,
+                                                0,
+                                                0);
+        auto* data = reinterpret_cast<int8_t*>(buffer.data());
+        rows->allocateStorage(data, {0});
+        if (entries) {
+          std::iota(buffer.begin(), buffer.begin() + entries, int64_t{0});
+          std::memcpy(data + desc.getColOffInBytes(0),
+                      expected.data() + start,
+                      entries * sizeof(int64_t));
+        }
+        return rows;
+      };
+      std::vector<int64_t> first, empty, last;
+      auto head = make_segment(first, 0, count / 3);
+      auto middle = make_segment(empty, count / 3, 0);
+      auto tail = make_segment(last, count / 3, count - count / 3);
+      head->append(*middle);
+      head->append(*tail);
+      std::vector<int64_t> output(count, INT64_MAX);
+      auto* dest = reinterpret_cast<int8_t*>(output.data());
+      const auto bytes = count * sizeof(int64_t);
+      EXPECT_THROW(head->copyColumnIntoBuffer(0, dest, bytes - 1), std::length_error);
+      EXPECT_TRUE(std::all_of(
+          output.begin(), output.end(), [](int64_t v) { return v == INT64_MAX; }));
+      head->copyColumnIntoBuffer(0, dest, bytes);
+      EXPECT_EQ(expected, output);
+    }
+  }
+}
+
 TEST(StorageMetadata, BoundedLayoutAndRangeLookup) {
   ColSlotContext slots;
   slots.addColumn({{1, 1}});
@@ -1076,6 +1136,24 @@ TEST(StorageMetadata, SupportedWireTypesAndEncodingsRoundTrip) {
   }
   const SQLTypeInfo fixed{kINT, 0, 0, false, kENCODING_FIXED, 16, kNULLT};
   EXPECT_EQ(kENCODING_FIXED, thrift_to_encoding(encoding_to_thrift(fixed)));
+}
+
+TEST(StorageMetadata, TemporaryColumnPhysicalTypeUsesIndexedMetadata) {
+  const SQLTypeInfo wide(kBIGINT, false);
+  const SQLTypeInfo integer(kINT, false);
+  const SQLTypeInfo encoded{kINT, 0, 0, false, kENCODING_FIXED, 16, kNULLT};
+  const std::vector<TargetInfo> targets{
+      {false, kMIN, wide, SQLTypeInfo(kNULLT), false, false},
+      {false, kMIN, integer, SQLTypeInfo(kNULLT), false, false}};
+  ResultSet rows(
+      targets, ExecutorDeviceType::CPU, QueryMemoryDescriptor(), nullptr, 0, 0);
+  EXPECT_EQ(integer, rows.getPhysicalColType(1));
+
+  rows.setTargetMetaInfo({{"a", wide}, {"b", integer, encoded}});
+  EXPECT_EQ(wide, rows.getPhysicalColType(0));
+  EXPECT_EQ(integer, rows.getColType(1));
+  EXPECT_EQ(kENCODING_FIXED, rows.getPhysicalColType(1).get_compression());
+  EXPECT_EQ(16, rows.getPhysicalColType(1).get_comp_param());
 }
 
 TEST(StorageMetadata, GeoWireSubtypeIsCheckedForSchemaAndPhysicalTypes) {

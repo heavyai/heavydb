@@ -284,12 +284,7 @@ inline const SQLTypeInfo get_column_type(const int col_id,
     return cd->columnType;
   }
   const auto& temp = get_temporary_table(temporary_tables, table_id);
-  const auto target_meta = temp->getTargetMetaInfo();
-  if (!target_meta.empty() && col_id >= 0 &&
-      static_cast<size_t>(col_id) < target_meta.size()) {
-    return target_meta[col_id].get_physical_type_info();
-  }
-  return temp->getColType(col_id);
+  return temp->getPhysicalColType(col_id);
 }
 
 class CompilationRetryNoLazyFetch : public std::runtime_error {

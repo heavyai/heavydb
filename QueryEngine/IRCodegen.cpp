@@ -96,27 +96,34 @@ HashQualRank rank_hash_join_qual(const std::shared_ptr<Analyzer::BinOper>& qual,
   }
 }
 
-std::vector<std::pair<std::shared_ptr<Analyzer::BinOper>, HashQualRank>>
-rank_hash_join_quals(const std::list<std::shared_ptr<Analyzer::Expr>>& join_quals,
-                     const std::vector<InputTableInfo>& query_infos,
-                     Executor* executor) {
+std::shared_ptr<Analyzer::BinOper> as_hash_join_qual(
+    const std::shared_ptr<Analyzer::Expr>& qual) {
+  auto key = std::dynamic_pointer_cast<Analyzer::BinOper>(qual);
+  if (!key || !IS_EQUIVALENCE(key->get_optype())) {
+    return nullptr;
+  }
+  return key;
+}
+
+template <typename TryQual>
+bool try_hash_join_quals(const std::list<std::shared_ptr<Analyzer::Expr>>& join_quals,
+                         const std::vector<InputTableInfo>& query_infos,
+                         Executor* executor,
+                         const TryQual& try_qual) {
+  if (!g_enable_ranked_bitmap_hashjoin) {
+    return std::any_of(join_quals.begin(), join_quals.end(), [&](const auto& qual) {
+      const auto key = as_hash_join_qual(qual);
+      return key && try_qual(key);
+    });
+  }
   std::vector<std::pair<std::shared_ptr<Analyzer::BinOper>, HashQualRank>> ranked_quals;
   size_t original_idx = 0;
   for (const auto& join_qual : join_quals) {
-    auto qual_bin_oper = std::dynamic_pointer_cast<Analyzer::BinOper>(join_qual);
-    if (!qual_bin_oper || !IS_EQUIVALENCE(qual_bin_oper->get_optype())) {
-      ++original_idx;
-      continue;
+    if (const auto key = as_hash_join_qual(join_qual)) {
+      ranked_quals.emplace_back(
+          key, rank_hash_join_qual(key, query_infos, executor, original_idx));
     }
-    ranked_quals.emplace_back(
-        qual_bin_oper,
-        g_enable_ranked_bitmap_hashjoin
-            ? rank_hash_join_qual(qual_bin_oper, query_infos, executor, original_idx)
-            : HashQualRank{});
     ++original_idx;
-  }
-  if (!g_enable_ranked_bitmap_hashjoin) {
-    return ranked_quals;
   }
   std::stable_sort(
       ranked_quals.begin(), ranked_quals.end(), [](const auto& lhs, const auto& rhs) {
@@ -130,7 +137,9 @@ rank_hash_join_quals(const std::list<std::shared_ptr<Analyzer::Expr>>& join_qual
         }
         return lhs_rank.original_idx < rhs_rank.original_idx;
       });
-  return ranked_quals;
+  return std::any_of(ranked_quals.begin(), ranked_quals.end(), [&](const auto& ranked) {
+    return try_qual(ranked.first);
+  });
 }
 
 std::list<std::shared_ptr<Analyzer::Expr>> decompose_multicol_equi_join(
@@ -1494,23 +1503,16 @@ std::shared_ptr<HashJoin> Executor::buildCurrentLevelHashTable(
   };
   std::shared_ptr<Analyzer::Expr> selected_hash_qual;
   bool has_equijoin_qual = false;
-  auto build_side_quals = current_level_join_conditions.quals;
-  build_side_quals.insert(build_side_quals.end(),
-                          ra_exe_unit.simple_quals.begin(),
-                          ra_exe_unit.simple_quals.end());
-  build_side_quals.insert(
-      build_side_quals.end(), ra_exe_unit.quals.begin(), ra_exe_unit.quals.end());
+  std::list<std::shared_ptr<Analyzer::Expr>> build_side_quals;
+  bool has_pushed_down_build_quals = false;
   const auto memory_level = co.device_type == ExecutorDeviceType::GPU
                                 ? MemoryLevel::GPU_LEVEL
                                 : MemoryLevel::CPU_LEVEL;
-  const auto ranked_hash_quals =
-      rank_hash_join_quals(current_level_join_conditions.quals, query_infos, this);
   const auto query_hint =
       current_level_join_conditions.query_hint || ra_exe_unit.query_hint;
   const bool try_component_keys =
       g_enable_hash_join_layout_fallback || g_enable_ranked_bitmap_hashjoin;
   auto try_hash_qual = [&](const std::shared_ptr<Analyzer::BinOper>& qual_bin_oper,
-                           const HashQualRank&,
                            const bool is_fallback_candidate) {
     // Let the actual builder enforce an explicit cap, even for a composite key.
     if (try_component_keys && !is_fallback_candidate &&
@@ -1531,10 +1533,24 @@ std::shared_ptr<HashJoin> Executor::buildCurrentLevelHashTable(
              ra_exe_unit.input_descs.at(level_idx + 1).getTableKey()));
     const auto hash_join_type =
         retain_anti_candidates ? JoinType::INNER : current_level_join_conditions.type;
+    const bool try_ranked =
+        HashJoin::canAttemptRankedBitmap(*qual_bin_oper,
+                                         memory_level,
+                                         hash_join_type,
+                                         ra_exe_unit.hash_table_build_plan_dag,
+                                         query_hint);
     const bool payload_free_unique_probe =
-        g_enable_ranked_bitmap_hashjoin && memory_level == MemoryLevel::GPU_LEVEL &&
+        try_ranked &&
         can_use_payload_free_unique_probe(
             ra_exe_unit, current_level_join_conditions, qual_bin_oper, this);
+    if (try_ranked && !payload_free_unique_probe && build_side_quals.empty()) {
+      build_side_quals = current_level_join_conditions.quals;
+      build_side_quals.insert(build_side_quals.end(),
+                              ra_exe_unit.simple_quals.begin(),
+                              ra_exe_unit.simple_quals.end());
+      build_side_quals.insert(
+          build_side_quals.end(), ra_exe_unit.quals.begin(), ra_exe_unit.quals.end());
+    }
     auto hash_table_or_error =
         buildHashTableForQualifier(qual_bin_oper,
                                    query_infos,
@@ -1558,10 +1574,14 @@ std::shared_ptr<HashJoin> Executor::buildCurrentLevelHashTable(
         plan_state_->join_info_.global_build_rowid_table_indices_.insert(
             static_cast<size_t>(build_side_rte_idx));
       }
-      for (const auto& build_side_qual : build_side_quals) {
-        if (current_level_hash_table->isBuildSideQualifierPushedDown(
-                build_side_qual.get())) {
-          plan_state_->hoisted_filters_.insert(build_side_qual);
+      has_pushed_down_build_quals =
+          try_ranked && current_level_hash_table->hasPushedDownBuildQualifiers();
+      if (has_pushed_down_build_quals) {
+        for (const auto& build_side_qual : build_side_quals) {
+          if (current_level_hash_table->isBuildSideQualifierPushedDown(
+                  build_side_qual.get())) {
+            plan_state_->hoisted_filters_.insert(build_side_qual);
+          }
         }
       }
       return true;
@@ -1570,29 +1590,24 @@ std::shared_ptr<HashJoin> Executor::buildCurrentLevelHashTable(
     }
     return false;
   };
-  for (const auto& [qual_bin_oper, qual_rank] : ranked_hash_quals) {
-    has_equijoin_qual = true;
-    if (try_hash_qual(qual_bin_oper, qual_rank, false)) {
-      break;
-    }
-    if (!try_component_keys) {
-      continue;
-    }
-    const auto decomposed_quals = decompose_multicol_equi_join(qual_bin_oper);
-    if (decomposed_quals.empty()) {
-      continue;
-    }
-    const auto ranked_decomposed_quals =
-        rank_hash_join_quals(decomposed_quals, query_infos, this);
-    for (const auto& [fallback_qual, fallback_rank] : ranked_decomposed_quals) {
-      if (try_hash_qual(fallback_qual, fallback_rank, true)) {
-        break;
-      }
-    }
-    if (current_level_hash_table) {
-      break;
-    }
-  }
+  try_hash_join_quals(
+      current_level_join_conditions.quals,
+      query_infos,
+      this,
+      [&](const auto& qual_bin_oper) {
+        has_equijoin_qual = true;
+        if (try_hash_qual(qual_bin_oper, false)) {
+          return true;
+        }
+        if (!try_component_keys) {
+          return false;
+        }
+        const auto decomposed_quals = decompose_multicol_equi_join(qual_bin_oper);
+        return try_hash_join_quals(
+            decomposed_quals, query_infos, this, [&](const auto& component) {
+              return try_hash_qual(component, true);
+            });
+      });
   if (!current_level_hash_table && !g_enable_hash_join_layout_fallback &&
       current_level_join_conditions.type != JoinType::LEFT) {
     // A same-input equality cannot drive a hash probe. A LEFT loop can still
@@ -1607,9 +1622,13 @@ std::shared_ptr<HashJoin> Executor::buildCurrentLevelHashTable(
             "both sides of the key reference the same inner input.");
       }
     };
-    for (const auto& ranked : ranked_hash_quals) {
-      check_self_key(*ranked.first);
-      for (const auto& component : decompose_multicol_equi_join(ranked.first)) {
+    for (const auto& qual : current_level_join_conditions.quals) {
+      const auto key = as_hash_join_qual(qual);
+      if (!key) {
+        continue;
+      }
+      check_self_key(*key);
+      for (const auto& component : decompose_multicol_equi_join(key)) {
         check_self_key(static_cast<const Analyzer::BinOper&>(*component));
       }
     }
@@ -1621,7 +1640,7 @@ std::shared_ptr<HashJoin> Executor::buildCurrentLevelHashTable(
     if (selected_hash_qual && selected_hash_qual.get() == join_qual.get()) {
       continue;
     }
-    if (current_level_hash_table &&
+    if (has_pushed_down_build_quals &&
         current_level_hash_table->isBuildSideQualifierPushedDown(join_qual.get())) {
       continue;
     }

@@ -3951,21 +3951,28 @@ Executor::compileWorkUnit(const std::vector<InputTableInfo>& query_infos,
 
   auto agg_fnames =
       get_agg_fnames(ra_exe_unit.target_exprs, !ra_exe_unit.groupby_exprs.empty());
+  const bool is_group_by{query_mem_desc->isGroupBy()};
   const auto target_infos =
-      target_exprs_to_infos(ra_exe_unit.target_exprs, *query_mem_desc);
+      gpu_smem_context.isSharedMemoryUsed()
+          ? target_exprs_to_infos(ra_exe_unit.target_exprs, *query_mem_desc)
+          : std::vector<TargetInfo>{};
 
   // A wide target's physical slots are updated together by one runtime call.
   // The non-grouped row signature, local accumulators and output columns still
   // need one pointer per physical slot, not one per aggregate function name.
   const bool has_wide_target =
-      std::any_of(target_infos.begin(), target_infos.end(), [](const auto& ti) {
-        return ti.wide_decimal_layout != WideDecimalLayout::None;
-      });
+      !is_group_by && !ra_exe_unit.estimator &&
+      agg_fnames.size() != query_mem_desc->getSlotCount() &&
+      std::any_of(ra_exe_unit.target_exprs.begin(),
+                  ra_exe_unit.target_exprs.end(),
+                  [](const auto expr) {
+                    return get_target_info(expr, g_bigint_count).wide_decimal_layout !=
+                           WideDecimalLayout::None;
+                  });
   const auto agg_slot_count = ra_exe_unit.estimator ? size_t(1)
                               : has_wide_target     ? query_mem_desc->getSlotCount()
                                                     : agg_fnames.size();
 
-  const bool is_group_by{query_mem_desc->isGroupBy()};
   const bool selected_dense_payload =
       can_use_gpu_selected_dense_aggregate_payload_fetch(ra_exe_unit, co);
   const bool use_selected_rowids = !is_group_by && selected_dense_payload;

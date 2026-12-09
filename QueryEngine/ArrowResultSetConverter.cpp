@@ -951,17 +951,21 @@ std::shared_ptr<arrow::RecordBatch> ArrowResultSetConverter::getArrowBatch(
   // Don't believe we ever output directly from a table function, but this
   // might be possible with a future query plan optimization
   // The direct column converter expects one physical slot per logical target.
-  bool has_wide = false;
-  for (size_t col = 0; !has_wide && col < results_->getTargetInfos().size(); ++col) {
-    has_wide = results_->hasWideDecimalColumn(col);
-  }
-  bool use_columnar_converter = !has_wide &&
+  const auto has_wide = [&] {
+    for (size_t col = 0; col < results_->getTargetInfos().size(); ++col) {
+      if (results_->hasWideDecimalColumn(col)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  bool use_columnar_converter = entry_count == results_->entryCount() &&
                                 results_->isDirectColumnarConversionPossible() &&
                                 (results_->getQueryMemDesc().getQueryDescriptionType() ==
                                      QueryDescriptionType::Projection ||
                                  results_->getQueryMemDesc().getQueryDescriptionType() ==
                                      QueryDescriptionType::TableFunction) &&
-                                entry_count == results_->entryCount();
+                                !has_wide();
   std::vector<bool> non_lazy_cols;
   if (use_columnar_converter) {
     auto timer = DEBUG_TIMER("columnar converter");

@@ -104,6 +104,10 @@ class RankedBitmapJoinHashTable : public HashJoin {
 
   std::string getHashJoinType() const override { return "RankedBitmap"; }
 
+  bool hasPushedDownBuildQualifiers() const noexcept override {
+    return !pushed_down_build_quals_.empty();
+  }
+
   bool isBuildSideQualifierPushedDown(const Analyzer::Expr* qual) const override;
 
   static HashtableRecycler* getHashTableCache();

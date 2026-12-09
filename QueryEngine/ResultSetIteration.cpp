@@ -1931,8 +1931,9 @@ void ResultSet::copyColumnIntoBuffer(const size_t column_idx,
   }
 
   constexpr size_t parallel_copy_threshold = 8 * 1024 * 1024;
-  const bool use_parallel_copy =
-      copy_segments.size() > 1 && out_buff_offset >= parallel_copy_threshold;
+  const bool use_parallel_copy = g_enable_result_reduction_pipeline &&
+                                 copy_segments.size() > 1 &&
+                                 out_buff_offset >= parallel_copy_threshold;
   if (!use_parallel_copy) {
     for (const auto& segment : copy_segments) {
       std::memcpy(segment.dst, segment.src, segment.size);

@@ -374,6 +374,12 @@ class ResultSet {
 
   SQLTypeInfo getColType(const size_t col_idx) const;
 
+  SQLTypeInfo getPhysicalColType(const size_t col_idx) const {
+    return col_idx < target_meta_info_.size()
+               ? target_meta_info_[col_idx].get_physical_type_info()
+               : getColType(col_idx);
+  }
+
   /**
    * @brief Returns the number of valid entries in the result set (i.e that will
    * be returned from the SQL query or inputted into the next query step)

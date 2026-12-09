@@ -187,6 +187,8 @@ class HashJoin {
 
   virtual bool usesBuildSideGlobalRowIds() const noexcept { return false; }
 
+  virtual bool hasPushedDownBuildQualifiers() const noexcept { return false; }
+
   virtual bool isBuildSideQualifierPushedDown(const Analyzer::Expr*) const {
     return false;
   }
@@ -214,6 +216,12 @@ class HashJoin {
       bool preserve_result_set_fragment_offsets = false,
       const std::map<std::pair<int, int>, size_t>* physical_fragment_rowid_offsets =
           nullptr);
+
+  static bool canAttemptRankedBitmap(const Analyzer::BinOper& condition,
+                                     Data_Namespace::MemoryLevel memory_level,
+                                     JoinType join_type,
+                                     const HashTableBuildDagMap& hashtable_build_dag_map,
+                                     const RegisteredQueryHint& query_hint);
 
   //! Make hash table from an in-flight SQL query's parse tree etc.
   static std::shared_ptr<HashJoin> getInstance(

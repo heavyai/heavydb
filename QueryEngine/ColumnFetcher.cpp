@@ -936,11 +936,12 @@ JoinColumn ColumnFetcher::makeJoinColumn(
     return offset_it->second;
   };
   const auto& column_key = hash_col.getColumnKey();
-  const auto cd = get_column_descriptor_maybe(column_key);
-  const bool use_batched_gpu_fetch =
-      g_enable_gpu_input_prefetch && g_enable_gpu_input_batched_prefetch &&
-      effective_mem_lvl == Data_Namespace::GPU_LEVEL && cd && !cd->columnType.is_varlen();
-  if (use_batched_gpu_fetch) {
+  const bool try_batched_gpu_fetch = g_enable_gpu_input_prefetch &&
+                                     g_enable_gpu_input_batched_prefetch &&
+                                     effective_mem_lvl == Data_Namespace::GPU_LEVEL;
+  const auto cd =
+      try_batched_gpu_fetch ? get_column_descriptor_maybe(column_key) : nullptr;
+  if (cd && !cd->columnType.is_varlen()) {
     CHECK(!cd->isVirtualCol);
     std::vector<Data_Namespace::BufferFetchRequest> requests;
     std::vector<size_t> fragment_row_counts;

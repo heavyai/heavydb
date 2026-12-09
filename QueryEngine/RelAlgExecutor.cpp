@@ -6587,14 +6587,21 @@ ExecutionResult RelAlgExecutor::executeWorkUnit(
       }
     }
   }
-  CardinalityCacheKey cache_key{
-      ra_exe_unit,
-      g_enable_result_reduction_pipeline
-          ? estimator_cache_context(co, executor_, eo.outer_fragment_indices)
-          : outer_fragment_cache_context(eo.outer_fragment_indices),
-      &temporary_table_source_info_};
+  std::optional<CardinalityCacheKey> cache_key;
+  if (g_use_estimator_result_cache) {
+    cache_key.emplace(
+        ra_exe_unit,
+        g_enable_result_reduction_pipeline
+            ? estimator_cache_context(co, executor_, eo.outer_fragment_indices)
+            : outer_fragment_cache_context(eo.outer_fragment_indices),
+        &temporary_table_source_info_);
+  }
+  const auto cached_estimate = [&] {
+    return cache_key ? executor_->getCachedCardinality(*cache_key)
+                     : Executor::CachedCardinality{};
+  };
   try {
-    auto cached_cardinality = executor_->getCachedCardinality(cache_key);
+    auto cached_cardinality = cached_estimate();
     auto card = cached_cardinality.second;
     if (cached_cardinality.first && card >= 0) {
       VLOG(1) << "Use cached cardinality for max_groups_buffer_entry_guess: " << card;
@@ -6623,7 +6630,7 @@ ExecutionResult RelAlgExecutor::executeWorkUnit(
     }
   } catch (const CardinalityEstimationRequired& e) {
     // check the cardinality cache
-    auto cached_cardinality = executor_->getCachedCardinality(cache_key);
+    auto cached_cardinality = cached_estimate();
     auto card = cached_cardinality.second;
     if (cached_cardinality.first && card >= 0) {
       VLOG(1) << "CardinalityEstimationRequired, Use cached cardinality for "
@@ -6659,7 +6666,9 @@ ExecutionResult RelAlgExecutor::executeWorkUnit(
                                              /*has_cardinality_estimation=*/true,
                                              /*has_ndv_estimation=*/false);
           speculative_group_bound_succeeded = true;
-          executor_->addToCardinalityCache(cache_key, *speculative_group_bound);
+          if (cache_key) {
+            executor_->addToCardinalityCache(*cache_key, *speculative_group_bound);
+          }
         } catch (const CardinalityEstimationRequired&) {
           // The largest slab-safe table was insufficient. Preserve the existing HLL
           // sizing and retry path rather than treating the speculative miss as fatal.
@@ -6684,8 +6693,8 @@ ExecutionResult RelAlgExecutor::executeWorkUnit(
                 << estimated_groups_buffer_entry_guess;
         result = execute_and_handle_errors(
             estimated_groups_buffer_entry_guess, true, /*has_ndv_estimation=*/true);
-        if (!(eo.just_validate || eo.just_explain)) {
-          executor_->addToCardinalityCache(cache_key,
+        if (cache_key && !(eo.just_validate || eo.just_explain)) {
+          executor_->addToCardinalityCache(*cache_key,
                                            estimated_groups_buffer_entry_guess);
         }
       }

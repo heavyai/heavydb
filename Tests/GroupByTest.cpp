@@ -951,6 +951,26 @@ class CardinalityCacheSource : public ::testing::Test {
   const size_t threshold_{g_big_group_threshold};
 };
 
+TEST_F(CardinalityCacheSource, DisabledEstimatorCacheLeavesEntriesUntouched) {
+  const std::string sql = "SELECT x, COUNT(*) FROM estimate_source GROUP BY x;";
+  const Groups expected{{2, 2}, {3, 1}, {7, 1}};
+  const auto cpu = ExecutorDeviceType::CPU;
+  g_use_estimator_result_cache = false;
+  EXPECT_EQ(expected, grouped(sql, cpu));
+  EXPECT_TRUE(keys().empty());
+
+  g_use_estimator_result_cache = true;
+  EXPECT_EQ(expected, grouped(sql, cpu));
+  const auto populated = keys();
+  ASSERT_FALSE(populated.empty());
+  g_use_estimator_result_cache = false;
+  EXPECT_EQ(expected, grouped(sql, cpu));
+  EXPECT_EQ(populated, keys());
+  g_use_estimator_result_cache = true;
+  EXPECT_EQ(expected, grouped(sql, cpu));
+  EXPECT_EQ(populated, keys());
+}
+
 TEST_F(CardinalityCacheSource, TemporaryProjectionWatchdogUsesLogicalSize) {
   const auto cpu = ExecutorDeviceType::CPU;
   const auto exec = QR::get()->getExecutor();
