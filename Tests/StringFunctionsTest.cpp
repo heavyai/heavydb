@@ -765,6 +765,31 @@ TEST_P(StringFunctionTest, RegexpSubstr2Args) {
        {"sue4tw@example.com"}});
 }
 
+TEST_P(StringFunctionTest, RegexpSubstrNoMatchIsNull) {
+  const std::string drop = "DROP TABLE IF EXISTS regexp_null_cases;";
+  sql(drop);
+  ScopeGuard cleanup = [&] { sql(drop); };
+  sql("CREATE TABLE regexp_null_cases(id INT NOT NULL,s TEXT NOT NULL ENCODING DICT(32),"
+      "n TEXT ENCODING DICT(32));");
+  sql("INSERT INTO regexp_null_cases VALUES (1,'ax',NULL),(2,'other','x');");
+
+  sqlAndCompareResult(
+      "SELECT COUNT(*),COUNT(REGEXP_SUBSTR(s,'never')),COUNT(REGEXP_MATCH(s,'never')),"
+      "COUNT(REGEXP_SUBSTR(s,'x')) FROM regexp_null_cases;",
+      {{i(2), i(0), i(0), i(1)}});
+  const std::string derived =
+      "(SELECT id,REGEXP_SUBSTR(s,'x') AS k,REGEXP_SUBSTR(n,'x') AS nk "
+      "FROM regexp_null_cases ORDER BY id LIMIT 2) p";
+  sqlAndCompareResult("SELECT id,k,k IS NULL,nk FROM " + derived + " ORDER BY id;",
+                      {{i(1), "x", False, Null}, {i(2), Null, True, "x"}});
+
+  const auto pairs =
+      "SELECT p.id,q.id FROM " + derived + ", regexp_null_cases q WHERE p.k ";
+  sqlAndCompareResult(pairs + "= q.n ORDER BY p.id,q.id;", {{i(1), i(2)}});
+  sqlAndCompareResult(pairs + "IS NOT DISTINCT FROM q.n ORDER BY p.id,q.id;",
+                      {{i(1), i(2)}, {i(2), i(1)}});
+}
+
 // 3rd arg is start position
 TEST_P(StringFunctionTest, RegexpSubstr3Args) {
   sqlAndCompareResult(

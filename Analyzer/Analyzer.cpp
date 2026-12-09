@@ -4542,7 +4542,7 @@ SQLTypeInfo StringOper::get_return_type(
   if (num_var_string_inputs > 1UL) {
     return SQLTypeInfo(kTEXT, kENCODING_DICT, 0, kNULLT);
   }
-  if (kind == SqlStringOpKind::JSON_VALUE) {
+  if (kind == SqlStringOpKind::JSON_VALUE || kind == SqlStringOpKind::REGEXP_SUBSTR) {
     return_ti.set_notnull(false);
     if (return_ti.is_dict_encoded_string()) {
       return_ti.set_size(sizeof(int32_t));
