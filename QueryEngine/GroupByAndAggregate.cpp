@@ -2041,6 +2041,10 @@ llvm::Value* GroupByAndAggregate::codegenWindowRowPointer(
   AUTOMATIC_IR_METADATA(executor_->cgen_state_.get());
   const auto window_func_context =
       WindowProjectNodeContext::getActiveWindowFunctionContext(executor_);
+  if (window_func_context && window_func_context->hasPrecomputedOutput()) {
+    // Precomputed extrema already use the input row's position.
+    return nullptr;
+  }
   if (window_func_context && window_function_is_aggregate(window_func->getKind())) {
     const int32_t row_size_quad = query_mem_desc.didOutputColumnar()
                                       ? 0

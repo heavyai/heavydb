@@ -27605,6 +27605,19 @@ TEST_F(Select, WindowExtremaUseSelectedDeviceOnPopulatedAndEmptyInput) {
           }
         }
       }
+      if (populated) {
+        for (const auto requested : {ExecutorDeviceType::CPU, gpu}) {
+          SCOPED_TRACE(::testing::Message() << "ranking pipeline=" << pipeline
+                                            << " request=" << ::toString(requested));
+          const auto rows = run_multiple_agg(
+              "SELECT x, RANK() OVER (PARTITION BY y ORDER BY x) "
+              "FROM window_extrema_device;",
+              requested);
+          ASSERT_EQ(pipeline ? requested : ExecutorDeviceType::CPU,
+                    rows->getDeviceType());
+          assertInt64RowSetEqual(rows, {{-7, 1}, {11, 2}, {-3, 1}});
+        }
+      }
     }
   }
 }

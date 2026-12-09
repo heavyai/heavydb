@@ -199,8 +199,7 @@ bool window_partition_extrema_input_type_supported(const SQLTypeInfo& ti) {
 }  // namespace
 
 bool WindowFunctionContext::canComputeRankingOnGpu() const {
-  if (!g_enable_result_reduction_pipeline || !forGpuExecution() || elem_count_ == 0 ||
-      window_func_->hasFraming() || window_func_->isMissingValueFillingFunction()) {
+  if (window_func_->hasFraming() || window_func_->isMissingValueFillingFunction()) {
     return false;
   }
   switch (window_func_->getKind()) {
@@ -239,8 +238,7 @@ bool WindowFunctionContext::canComputeRankingOnGpu() const {
 }
 
 bool WindowFunctionContext::canComputePartitionExtremaOnGpu() const {
-  if (!g_enable_result_reduction_pipeline || !forGpuExecution() || elem_count_ == 0 ||
-      window_func_->isMissingValueFillingFunction()) {
+  if (window_func_->isMissingValueFillingFunction()) {
     return false;
   }
   switch (window_func_->getKind()) {
@@ -747,6 +745,11 @@ void WindowFunctionContext::compute(
     CHECK(!gpu_exec_ctx_.output_gpu_);
     gpu_exec_ctx_.output_gpu_ =
         data_mgr_->alloc(MemoryLevel::GPU_LEVEL, device_id_, output_buf_sz);
+    if (g_enable_result_reduction_pipeline &&
+        ((canComputePartitionExtremaOnGpu() && computePartitionExtremaOnGpu()) ||
+         (canComputeRankingOnGpu() && computeRankingOnGpu()))) {
+      return;
+    }
   }
   const auto copy_output_to_gpu = [this, output_buf_sz] {
     if (device_type_ == ExecutorDeviceType::GPU) {
@@ -756,12 +759,6 @@ void WindowFunctionContext::compute(
                                       "WindowFunc_Output");
     }
   };
-  if (canComputePartitionExtremaOnGpu() && computePartitionExtremaOnGpu()) {
-    return;
-  }
-  if (canComputeRankingOnGpu() && computeRankingOnGpu()) {
-    return;
-  }
   // 3. determine window function's characteristics
   bool const is_agg_func = window_function_is_aggregate(window_func_->getKind());
   bool const use_aggregation_tree =

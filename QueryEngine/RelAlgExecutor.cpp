@@ -1543,9 +1543,6 @@ get_input_desc(const RA* ra_node,
 }
 
 bool is_gpu_window_function_kind_supported(const SqlWindowFunctionKind kind) {
-  if (!g_enable_result_reduction_pipeline) {
-    return false;
-  }
   switch (kind) {
     case SqlWindowFunctionKind::ROW_NUMBER:
     case SqlWindowFunctionKind::RANK:
@@ -1591,14 +1588,11 @@ class RexWindowFunctionGpuSupportVisitor
   RexWindowFunctionGpuSupport defaultResult() const override { return {}; }
 };
 
-bool project_has_gpu_supported_window_functions(const RelProject* project) {
-  if (!project || !project->hasWindowFunctionExpr()) {
-    return false;
-  }
+bool project_has_gpu_supported_window_functions(const RelProject& project) {
   const RexWindowFunctionGpuSupportVisitor visitor;
   RexWindowFunctionGpuSupport support;
-  for (size_t i = 0; i < project->size(); ++i) {
-    const auto next = visitor.visit(project->getProjectAt(i));
+  for (size_t i = 0; i < project.size(); ++i) {
+    const auto next = visitor.visit(project.getProjectAt(i));
     support.saw_window = support.saw_window || next.saw_window;
     support.supported = support.supported && next.supported;
   }
@@ -1624,7 +1618,8 @@ bool should_force_cpu_for_query_step(const RelAlgNode* root) {
   }
   const auto project = dynamic_cast<const RelProject*>(root);
   return project && project->hasWindowFunctionExpr() &&
-         !project_has_gpu_supported_window_functions(project);
+         (!g_enable_result_reduction_pipeline ||
+          !project_has_gpu_supported_window_functions(*project));
 }
 
 bool can_fuse_aggregate_input_project(const RelAggregate* aggregate,
@@ -1666,7 +1661,8 @@ QueryStepExecutionResult RelAlgExecutor::executeRelAlgQuerySingleStep(
   std::list<std::shared_ptr<const InputColDescriptor>> input_col_descs;
   executor_->clearDevicesToUse();
   auto co_copied = co;
-  if (should_force_cpu_for_query_step(body)) {
+  if (co_copied.device_type == ExecutorDeviceType::GPU &&
+      should_force_cpu_for_query_step(body)) {
     co_copied.device_type = ExecutorDeviceType::CPU;
   }
   if (!(dynamic_cast<const RelLogicalValues*>(body) ||
@@ -2446,7 +2442,8 @@ void RelAlgExecutor::executeRelAlgStep(const RaExecutionSequence& seq,
   // note that dist-mode determines device_ids before entering this function
   // i.e., RelAlgExecutor::executeRelAlgQuerySingleStep
   // in such case, `skip_device_id_selection` is set to true and we skip this process
-  if (should_force_cpu_for_query_step(body)) {
+  if (co_copied.device_type == ExecutorDeviceType::GPU &&
+      should_force_cpu_for_query_step(body)) {
     co_copied.device_type = ExecutorDeviceType::CPU;
   }
   if (!skip_device_id_selection) {

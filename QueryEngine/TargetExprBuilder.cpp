@@ -218,14 +218,10 @@ void TargetExprCodegen::codegen(
     value = LL_BUILDER.CreateSelect(
         LL_BUILDER.CreateICmpEQ(value, LL_INT(marker)), LL_INT(int32_t(NULL_INT)), value);
   }
-  const auto window_func_context =
-      window_func ? WindowProjectNodeContext::getActiveWindowFunctionContext(executor)
-                  : nullptr;
-  const auto window_row_ptr =
-      window_func && !(window_func_context && window_func_context->hasPrecomputedOutput())
-          ? group_by_and_agg->codegenWindowRowPointer(
-                window_func, query_mem_desc, co, diamond_codegen)
-          : nullptr;
+  const auto window_row_ptr = window_func
+                                  ? group_by_and_agg->codegenWindowRowPointer(
+                                        window_func, query_mem_desc, co, diamond_codegen)
+                                  : nullptr;
   if (window_row_ptr) {
     agg_out_ptr_w_idx =
         std::make_tuple(window_row_ptr, std::get<1>(agg_out_ptr_w_idx_in));

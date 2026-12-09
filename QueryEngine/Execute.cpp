@@ -1445,8 +1445,8 @@ std::pair<bool, ExecutorDeviceType> fixup_device_type_for_device_ids_selection(
   } else if (auto project = dynamic_cast<const RelProject*>(query_step_root_node)) {
     if (project->isDeleteViaSelect() || project->isUpdateViaSelect()) {
       chosen_device_type = ExecutorDeviceType::CPU;
-    } else if (project->hasWindowFunctionExpr() &&
-               chosen_device_type == ExecutorDeviceType::GPU) {
+    } else if (chosen_device_type == ExecutorDeviceType::GPU &&
+               project->hasWindowFunctionExpr()) {
       // RelAlgExecutor has already rejected window shapes that cannot execute on GPU.
       // Window execution currently supports one GPU, so select and remap fragments to
       // that device instead of independently overriding the resolved device type here.
