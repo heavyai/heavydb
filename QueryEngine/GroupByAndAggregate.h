@@ -89,7 +89,8 @@ class GroupByAndAggregate {
       const size_t max_groups_buffer_entry_count,
       const int8_t crt_min_byte_width,
       RenderInfo* render_info,
-      const bool output_columnar_hint);
+      const bool output_columnar_hint,
+      const bool allow_local_distinct_planning = false);
 
   std::unique_ptr<QueryMemoryDescriptor> initQueryMemoryDescriptorImpl(
       const bool allow_multifrag,
@@ -98,7 +99,8 @@ class GroupByAndAggregate {
       const bool sort_on_gpu_hint,
       RenderInfo* render_info,
       const bool must_use_baseline_sort,
-      const bool output_columnar_hint);
+      const bool output_columnar_hint,
+      const bool allow_local_distinct_planning);
 
   int64_t getShardedTopBucket(const ColRangeInfo& col_range_info,
                               const size_t shard_count) const;

@@ -3730,6 +3730,40 @@ std::string serialize_llvm_metadata_footnotes(llvm::Function* query_func,
   return llvm_ir;
 }
 #endif  // NDEBUG
+
+int64_t ndv_range_span(const ColRangeInfo& range) {
+  if (range.max < range.min) {
+    return 0;
+  }
+  const auto span = static_cast<uint64_t>(range.max) - static_cast<uint64_t>(range.min);
+  return std::min<uint64_t>(span, std::numeric_limits<int64_t>::max());
+}
+
+std::optional<size_t> exact_distinct_input_rows(
+    const RelAlgExecutionUnit& unit,
+    const std::vector<InputTableInfo>& inputs) {
+  if (unit.input_descs.size() != 1 || inputs.size() != 1 || !unit.join_quals.empty() ||
+      unit.union_all || unit.groupby_exprs.size() != 1 ||
+      inputs.front().table_key.table_id <= 0) {
+    return std::nullopt;
+  }
+  const auto key =
+      dynamic_cast<const Analyzer::ColumnVar*>(unit.groupby_exprs.front().get());
+  if (!key || dynamic_cast<const Analyzer::Var*>(key) || key->get_rte_idx() != 0 ||
+      key->getTableKey() != inputs.front().table_key ||
+      !std::any_of(unit.target_exprs.begin(), unit.target_exprs.end(), [](auto target) {
+        const auto agg = dynamic_cast<const Analyzer::AggExpr*>(target);
+        return agg && agg->get_aggtype() == kCOUNT && agg->get_is_distinct();
+      })) {
+    return std::nullopt;
+  }
+  const auto td = Catalog_Namespace::get_metadata_for_table(key->getTableKey());
+  if (!td || td->nShards || td->shard >= 0 || td->isTemporaryTable() ||
+      td->isForeignTable() || td->isView || td->is_system_table) {
+    return std::nullopt;
+  }
+  return inputs.front().info.getNumTuplesUpperBound();
+}
 }  // namespace
 
 std::tuple<CompilationResult, std::unique_ptr<QueryMemoryDescriptor>>
@@ -3781,19 +3815,36 @@ Executor::compileWorkUnit(const std::vector<InputTableInfo>& query_infos,
       has_cardinality_estimation ? std::optional<int64_t>(max_groups_buffer_entry_guess)
                                  : std::nullopt,
       eo.with_watchdog);
+  auto group_slots = max_groups_buffer_entry_guess;
+  if (eo.allow_local_distinct_planning && !render_info && !eo.just_explain &&
+      !eo.just_validate) {
+    const auto rows = exact_distinct_input_rows(ra_exe_unit, query_infos);
+    if (rows && (!has_cardinality_estimation || *rows < group_slots / 2)) {
+      const auto range = group_by_and_aggregate.getColRangeInfo();
+      if (range.hash_type_ == QueryDescriptionType::GroupByBaselineHash) {
+        if (!has_cardinality_estimation) {
+          // Size the final distinct states only after the ordinary NDV pass.
+          throw CardinalityEstimationRequired(ndv_range_span(range));
+        }
+        // A direct grouping column cannot produce more groups than input rows.
+        group_slots = std::max(size_t(1), 2 * *rows);
+      }
+    }
+  }
   auto query_mem_desc =
       group_by_and_aggregate.initQueryMemoryDescriptor(eo.allow_multifrag,
-                                                       max_groups_buffer_entry_guess,
+                                                       group_slots,
                                                        crt_min_byte_width,
                                                        render_info,
-                                                       eo.output_columnar_hint);
+                                                       eo.output_columnar_hint,
+                                                       eo.allow_local_distinct_planning);
 
   if (query_mem_desc->getQueryDescriptionType() ==
           QueryDescriptionType::GroupByBaselineHash &&
       !has_cardinality_estimation && (!render_info || !render_info->isInSitu()) &&
       !eo.just_explain) {
     const auto col_range_info = group_by_and_aggregate.getColRangeInfo();
-    throw CardinalityEstimationRequired(col_range_info.max - col_range_info.min);
+    throw CardinalityEstimationRequired(ndv_range_span(col_range_info));
   }
 
   const bool output_columnar = query_mem_desc->didOutputColumnar();

@@ -96,6 +96,7 @@ extern bool g_enable_executor_resource_mgr;
 extern bool g_is_test_env;
 
 extern int g_hll_precision_bits;
+extern int64_t g_bitmap_memory_limit;
 extern bool g_force_exact_count_for_approx_count_distinct;
 
 using QR = QueryRunner::QueryRunner;
@@ -4539,6 +4540,76 @@ TEST_F(Select, NarrowDistinctNullsAndProjectedLikelihood) {
   }
 }
 
+TEST_F(Select, DistinctTargetsShareOneBitmapBudget) {
+  SKIP_WITH_TEMP_TABLES();
+  ScopeGuard restore = [budget = g_bitmap_memory_limit,
+                        precision = g_hll_precision_bits,
+                        exact = g_force_exact_count_for_approx_count_distinct,
+                        cache = g_use_query_resultset_cache] {
+    g_bitmap_memory_limit = budget;
+    g_hll_precision_bits = precision;
+    g_force_exact_count_for_approx_count_distinct = exact;
+    g_use_query_resultset_cache = cache;
+  };
+  g_hll_precision_bits = 8;
+  g_force_exact_count_for_approx_count_distinct = g_use_query_resultset_cache = false;
+  const auto cpu = ExecutorDeviceType::CPU;
+  run_ddl_statement("DROP TABLE IF EXISTS distinct_budget_inputs;");
+  run_ddl_statement(
+      "CREATE TABLE distinct_budget_inputs (k INT NOT NULL, a INT, b INT, n INT, f "
+      "DOUBLE);");
+  ScopeGuard cleanup = [] { run_ddl_statement("DROP TABLE distinct_budget_inputs;"); };
+  run_multiple_agg(
+      "INSERT INTO distinct_budget_inputs VALUES "
+      "(0,0,0,NULL,1.5),(0,64,32,NULL,1.5),(15,64,32,NULL,1.5);",
+      cpu);
+
+  // Sixteen group slots; the CPU bitmaps occupy 9, 5, 8 (empty) and 256 (HLL)
+  // bytes per slot. Even the larger exact target fits individually at both caps.
+  constexpr int64_t total_bytes = 16 * (9 + 5 + 8 + 256);
+  for (const bool reverse : {false, true}) {
+    for (const int64_t spare_byte : {1, 0}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "reverse=" << reverse << " spare=" << spare_byte);
+      g_bitmap_memory_limit = total_bytes + spare_byte;
+      const std::string targets = reverse ? "COUNT(DISTINCT b),COUNT(DISTINCT a)"
+                                          : "COUNT(DISTINCT a),COUNT(DISTINCT b)";
+      const auto result =
+          run_multiple_agg("SELECT k," + targets +
+                               ",COUNT(DISTINCT n),APPROX_COUNT_DISTINCT(f) FROM "
+                               "distinct_budget_inputs GROUP BY k;",
+                           cpu);
+      const auto& qmd = result->getQueryMemDesc();
+      ASSERT_EQ(size_t{16}, qmd.getEntryCount());
+      ASSERT_EQ(size_t{5}, qmd.getCountDistinctDescriptorsSize());
+      const auto wide = qmd.getCountDistinctDescriptor(reverse ? 2 : 1);
+      EXPECT_EQ(spare_byte ? CountDistinctImplType::Bitmap
+                           : CountDistinctImplType::UnorderedSet,
+                wide.impl_type_);
+      if (wide.impl_type_ == CountDistinctImplType::Bitmap) {
+        EXPECT_EQ(size_t{9}, wide.bitmapPaddedSizeBytes());
+      }
+      EXPECT_EQ(size_t{5},
+                qmd.getCountDistinctDescriptor(reverse ? 1 : 2).bitmapPaddedSizeBytes());
+      EXPECT_EQ(size_t{8}, qmd.getCountDistinctDescriptor(3).bitmapPaddedSizeBytes());
+      EXPECT_TRUE(qmd.getCountDistinctDescriptor(4).approximate);
+      EXPECT_EQ(size_t{256}, qmd.getCountDistinctDescriptor(4).bitmapPaddedSizeBytes());
+
+      std::vector<std::vector<int64_t>> actual;
+      for (size_t i = 0; i < result->rowCount(); ++i) {
+        std::vector<int64_t> values;
+        for (const auto& col : result->getNextRow(false, false)) {
+          values.push_back(v<int64_t>(col));
+        }
+        actual.push_back(values);
+      }
+      std::sort(actual.begin(), actual.end());
+      EXPECT_EQ((std::vector<std::vector<int64_t>>{{0, 2, 2, 0, 1}, {15, 1, 1, 0, 1}}),
+                actual);
+    }
+  }
+}
+
 TEST_F(Select, SparseBaselineKeysKeepSmallDistinctBitmap) {
   SKIP_WITH_TEMP_TABLES();
   ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline,
@@ -4584,6 +4655,53 @@ TEST_F(Select, SparseBaselineKeysKeepSmallDistinctBitmap) {
                                                           {5000000000LL, 2}}),
                 rows);
     }
+  }
+}
+
+TEST_F(Select, SmallGroupedDistinctBoundsBaselineSlots) {
+  SKIP_WITH_TEMP_TABLES();
+  ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline,
+                        retry = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry,
+                        cache = g_use_query_resultset_cache] {
+    g_enable_result_reduction_pipeline = pipeline;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step;
+    g_use_query_resultset_cache = cache;
+  };
+  g_enable_result_reduction_pipeline = g_allow_cpu_retry = g_allow_query_step_cpu_retry =
+      g_use_query_resultset_cache = false;
+  run_ddl_statement("DROP TABLE IF EXISTS small_distinct_slots;");
+  run_ddl_statement("CREATE TABLE small_distinct_slots (k BIGINT, x INT, y INT);");
+  ScopeGuard drop = [] { run_ddl_statement("DROP TABLE small_distinct_slots;"); };
+  run_multiple_agg(
+      "INSERT INTO small_distinct_slots VALUES (0,0,0),(100000000000,31,63);",
+      ExecutorDeviceType::CPU);
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    const auto result = run_multiple_agg(
+        "SELECT k,COUNT(DISTINCT x),COUNT(DISTINCT y) FROM small_distinct_slots GROUP BY "
+        "k;",
+        dt);
+    ASSERT_EQ(dt, result->getDeviceType());
+    const auto& qmd = result->getQueryMemDesc();
+    ASSERT_EQ(QueryDescriptionType::GroupByBaselineHash, qmd.getQueryDescriptionType());
+    EXPECT_LE(qmd.getEntryCount(), 4u);
+    EXPECT_EQ(CountDistinctImplType::Bitmap,
+              qmd.getCountDistinctDescriptor(1).impl_type_);
+    EXPECT_EQ(CountDistinctImplType::Bitmap,
+              qmd.getCountDistinctDescriptor(2).impl_type_);
+    ASSERT_EQ(2u, result->rowCount());
+    std::vector<int64_t> keys;
+    for (size_t i = 0; i < 2; ++i) {
+      const auto row = result->getNextRow(false, false);
+      ASSERT_EQ(3u, row.size());
+      keys.push_back(v<int64_t>(row[0]));
+      EXPECT_EQ(1, v<int64_t>(row[1]));
+      EXPECT_EQ(1, v<int64_t>(row[2]));
+    }
+    std::sort(keys.begin(), keys.end());
+    EXPECT_EQ((std::vector<int64_t>{0, 100000000000LL}), keys);
   }
 }
 

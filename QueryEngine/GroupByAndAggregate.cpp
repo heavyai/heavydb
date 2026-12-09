@@ -37,9 +37,11 @@
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>  // strcat()
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <string_view>
 #include <thread>
 
@@ -843,6 +845,137 @@ KeylessInfo get_keyless_info(const RelAlgExecutionUnit& ra_exe_unit,
   };
 }
 
+constexpr size_t kCountDistinctSetWatchdogEntries{100000000};
+
+struct DistinctSetFallback {
+  bool sparse;
+  size_t max_entries;
+};
+
+DistinctSetFallback distinct_set_fallback(const Analyzer::AggExpr& agg,
+                                          const std::vector<InputTableInfo>& query_infos,
+                                          const int64_t raw_range,
+                                          const size_t slots) {
+  size_t largest_table{1}, max_entries{1};
+  std::set<const Analyzer::ColumnVar*,
+           bool (*)(const Analyzer::ColumnVar*, const Analyzer::ColumnVar*)>
+      columns(Analyzer::ColumnVar::colvar_comp);
+  agg.collect_column_var(columns, true);
+  std::set<std::pair<shared::TableKey, int>> scans;
+  for (const auto column : columns) {
+    if (!scans.emplace(column->getTableKey(), column->get_rte_idx()).second) {
+      continue;
+    }
+    const auto it = std::find_if(query_infos.begin(), query_infos.end(), [&](auto& info) {
+      return info.table_key == column->getTableKey();
+    });
+    if (it == query_infos.end()) {
+      max_entries = count_distinct_saturating_product(max_entries,
+                                                      std::numeric_limits<size_t>::max());
+    } else {
+      const auto rows = it->info.getNumTuplesUpperBound();
+      largest_table = std::max(largest_table, rows);
+      max_entries = count_distinct_saturating_product(max_entries, rows);
+    }
+  }
+  // Keep the existing range-to-cardinality and per-group sparsity heuristics.
+  return {
+      !raw_range ||
+          (slots &&
+           (std::ceil(std::log(raw_range)) - std::ceil(std::log(largest_table)) >= 2 ||
+            static_cast<size_t>(raw_range) >= largest_table / slots)),
+      max_entries};
+}
+
+void fit_combined_distinct_bitmaps(
+    CountDistinctDescriptors& descriptors,
+    const std::vector<std::optional<int64_t>>& exact_ranges,
+    const RelAlgExecutionUnit& unit,
+    const std::vector<InputTableInfo>& query_infos,
+    const size_t slots,
+    const size_t budget) {
+  if (!slots || !budget) {
+    return;
+  }
+  // The allocator requires total_bytes < budget. Divide first, so neither the
+  // sum of all padded descriptors nor its product with the slot count can wrap.
+  const auto capacity = (budget - 1) / slots;
+  auto remaining = capacity;
+  if (std::all_of(descriptors.begin(), descriptors.end(), [&](const auto& desc) {
+        if (desc.impl_type_ == CountDistinctImplType::Bitmap) {
+          const auto bytes = desc.bitmapPaddedSizeBytes();
+          if (bytes > remaining) {
+            return false;
+          }
+          remaining -= bytes;
+        }
+        return true;
+      })) {
+    return;
+  }
+
+  remaining = capacity;
+  std::vector<std::pair<size_t, size_t>> flexible;
+  for (size_t i = 0; i < descriptors.size(); ++i) {
+    if (descriptors[i].impl_type_ != CountDistinctImplType::Bitmap) {
+      continue;
+    }
+    const auto bytes = descriptors[i].bitmapPaddedSizeBytes();
+    if (exact_ranges[i]) {
+      const auto fallback = distinct_set_fallback(
+          *static_cast<const Analyzer::AggExpr*>(unit.target_exprs[i]),
+          query_infos,
+          *exact_ranges[i],
+          slots);
+      if (fallback.sparse && fallback.max_entries != std::numeric_limits<size_t>::max() &&
+          (!g_enable_watchdog ||
+           fallback.max_entries <= kCountDistinctSetWatchdogEntries)) {
+        flexible.emplace_back(bytes, i);
+        continue;
+      }
+    }
+    if (bytes > remaining) {
+      // Even the mandatory bitmaps cannot fit. Preserve normal retry/admission.
+      return;
+    }
+    remaining -= bytes;
+  }
+  // Retain the most bitmaps possible, independently of SELECT-list order.
+  std::sort(flexible.begin(), flexible.end());
+  for (const auto& [bytes, i] : flexible) {
+    if (bytes <= remaining) {
+      remaining -= bytes;
+    } else {
+      descriptors[i].impl_type_ = CountDistinctImplType::UnorderedSet;
+    }
+  }
+}
+
+bool can_plan_combined_distinct(const RelAlgExecutionUnit& unit,
+                                const std::vector<InputTableInfo>& infos) {
+  if (unit.use_bump_allocator || infos.size() != 1 || unit.input_descs.size() != 1 ||
+      !unit.join_quals.empty() || unit.union_all ||
+      unit.input_descs.front().getTableKey() != infos.front().table_key ||
+      count<IsCountDistinct>(unit.target_exprs) < 2) {
+    return false;
+  }
+  // Bound set growth by this scan's rows. In particular an UNNEST group key
+  // or target can expand the output independently of that bound.
+  for (const auto& key : unit.groupby_exprs) {
+    if (!dynamic_cast<const Analyzer::ColumnVar*>(key.get())) {
+      return false;
+    }
+  }
+  for (const auto target : unit.target_exprs) {
+    std::list<const Analyzer::Expr*> unnests;
+    target->find_expr(is_unnest, unnests);
+    if (!unnests.empty()) {
+      return false;
+    }
+  }
+  return true;
+}
+
 CountDistinctDescriptors init_count_distinct_descriptors(
     const RelAlgExecutionUnit& ra_exe_unit,
     const std::vector<InputTableInfo>& query_infos,
@@ -850,8 +983,16 @@ CountDistinctDescriptors init_count_distinct_descriptors(
     const ExecutorDeviceType device_type,
     Executor* executor,
     const size_t baseline_entries,
-    const size_t shard_count) {
+    const size_t shard_count,
+    const bool allow_local_distinct_planning) {
   CountDistinctDescriptors count_distinct_descriptors;
+  std::vector<std::optional<int64_t>> exact_ranges;
+  const bool plan_combined = allow_local_distinct_planning &&
+                             ra_exe_unit.target_exprs.size() > 1 &&
+                             can_plan_combined_distinct(ra_exe_unit, query_infos);
+  const auto combined_budget =
+      plan_combined ? count_distinct_bitmap_memory_budget_bytes(executor, device_type)
+                    : 0;
   for (size_t i = 0; i < ra_exe_unit.target_exprs.size(); i++) {
     const auto target_expr = ra_exe_unit.target_exprs[i];
     auto agg_info = get_target_info(target_expr, g_bigint_count);
@@ -939,7 +1080,9 @@ CountDistinctDescriptors init_count_distinct_descriptors(
         count_distinct_impl_type = CountDistinctImplType::Bitmap;
         if (shared::is_any<kCOUNT, kCOUNT_IF>(agg_info.agg_kind)) {
           const auto bitmap_memory_budget_bytes =
-              count_distinct_bitmap_memory_budget_bytes(executor, device_type);
+              plan_combined
+                  ? combined_budget
+                  : count_distinct_bitmap_memory_budget_bytes(executor, device_type);
           bitmap_sz_bits = count_distinct_bitmap_bits(
               arg_range_info.min, arg_range_info.max, arg_range_info.bucket);
           if (bitmap_sz_bits <= 0 || (use_resource_aware_groupby_limits(device_type)
@@ -959,72 +1102,32 @@ CountDistinctDescriptors init_count_distinct_descriptors(
                                                    device_type == ExecutorDeviceType::GPU,
                                                    maximum_num_groups,
                                                    bitmap_memory_budget_bytes)) {
-            const auto agg_expr_max_entry_count =
-                count_distinct_bitmap_bits(arg_range_info.min, arg_range_info.max);
-            size_t max_agg_expr_table_cardinality{1};
-            std::set<const Analyzer::ColumnVar*,
-                     bool (*)(const Analyzer::ColumnVar*, const Analyzer::ColumnVar*)>
-                colvar_set(Analyzer::ColumnVar::colvar_comp);
-            agg_expr->collect_column_var(colvar_set, true);
-            std::set<std::pair<shared::TableKey, int>> counted_scans;
-            for (const auto cv : colvar_set) {
-              if (!counted_scans.emplace(cv->getTableKey(), cv->get_rte_idx()).second) {
-                continue;
-              }
-              auto it =
-                  std::find_if(query_infos.begin(),
-                               query_infos.end(),
-                               [&](const auto& input_table_info) {
-                                 return input_table_info.table_key == cv->getTableKey();
-                               });
-              if (it == query_infos.end()) {
-                // The watchdog has no finite upper bound for this scan.
-                worst_case_num_groups = count_distinct_saturating_product(
-                    worst_case_num_groups, std::numeric_limits<size_t>::max());
-                continue;
-              }
-              const auto cur_table_cardinality = it->info.getNumTuplesUpperBound();
-              max_agg_expr_table_cardinality =
-                  std::max(max_agg_expr_table_cardinality, cur_table_cardinality);
-              worst_case_num_groups = count_distinct_saturating_product(
-                  worst_case_num_groups, cur_table_cardinality);
-            }
-            if (!agg_expr_max_entry_count) {
-              // Bucketing can make the bitmap representable without making the
-              // raw range representable. Do not admit an over-budget bitmap.
+            const auto fallback = distinct_set_fallback(
+                *agg_expr,
+                query_infos,
+                count_distinct_bitmap_bits(arg_range_info.min, arg_range_info.max),
+                maximum_num_groups);
+            worst_case_num_groups = fallback.max_entries;
+            if (fallback.sparse) {
               count_distinct_impl_type = CountDistinctImplType::UnorderedSet;
-            } else if (maximum_num_groups > 0) {
-              // a threshold related to a ratio of a range of agg expr (let's say R)
-              // and table cardinality (C), i.e., use unordered_set if the # bits to build
-              // a bitmap based on R is four times larger than that of C
-              const size_t unordered_set_threshold{2};
-              // When we detect OOM of bitmap-based approach we selectively switch it to
-              // hash set-based processing logic if one of the followings is satisfied:
-              // 1) the column range is too wide compared with the table cardinality, or
-              // 2) the column range is too wide compared with the avg of # unique values
-              // per group by entry
-              const auto bits_for_agg_entry = std::ceil(log(agg_expr_max_entry_count));
-              const auto bits_for_agg_table =
-                  std::ceil(log(max_agg_expr_table_cardinality));
-              const auto avg_num_unique_entries_per_group =
-                  max_agg_expr_table_cardinality / maximum_num_groups;
-              // case a) given a range of entry count of agg_expr and the maximum
-              // cardinality among source tables of the agg_expr , we try to detect the
-              // misleading case of too sparse column range , i.e., agg_expr has 1M column
-              // range but only has two tuples {1 and 1M} / case b) check whether
-              // using bitmap is really beneficial when considering uniform distribution
-              // of (unique) keys.
-              if ((bits_for_agg_entry - bits_for_agg_table) >= unordered_set_threshold ||
-                  static_cast<size_t>(agg_expr_max_entry_count) >=
-                      avg_num_unique_entries_per_group) {
-                count_distinct_impl_type = CountDistinctImplType::UnorderedSet;
-              } else {
-                throw std::runtime_error(
-                    "Consider using approx_count_distinct operator instead of "
-                    "count_distinct operator to lower the memory "
-                    "requirements");
-              }
+            } else if (maximum_num_groups) {
+              throw std::runtime_error(
+                  "Consider using approx_count_distinct operator instead of "
+                  "count_distinct operator to lower the memory "
+                  "requirements");
             }
+          }
+          const auto* column =
+              dynamic_cast<const Analyzer::ColumnVar*>(agg_expr->get_arg());
+          if (plan_combined &&
+              count_distinct_impl_type == CountDistinctImplType::Bitmap && column &&
+              column->get_rte_idx() == 0 &&
+              column->getTableKey() == query_infos.front().table_key) {
+            if (exact_ranges.empty()) {
+              exact_ranges.resize(ra_exe_unit.target_exprs.size());
+            }
+            exact_ranges[i] =
+                count_distinct_bitmap_bits(arg_range_info.min, arg_range_info.max);
           }
         }
       }
@@ -1033,7 +1136,7 @@ CountDistinctDescriptors init_count_distinct_descriptors(
           !(arg_ti.is_array() || arg_ti.is_geometry())) {
         count_distinct_impl_type = CountDistinctImplType::Bitmap;
       }
-      const size_t too_many_entries{100000000};
+      const auto too_many_entries = kCountDistinctSetWatchdogEntries;
       if (g_enable_watchdog && !(arg_range_info.isEmpty()) &&
           worst_case_num_groups > too_many_entries &&
           count_distinct_impl_type == CountDistinctImplType::UnorderedSet) {
@@ -1071,6 +1174,21 @@ CountDistinctDescriptors init_count_distinct_descriptors(
           CountDistinctImplType::Invalid, 0, 0, 0, false, device_type, 0});
     }
   }
+  if (!exact_ranges.empty() && std::count_if(count_distinct_descriptors.begin(),
+                                             count_distinct_descriptors.end(),
+                                             [](const auto& desc) {
+                                               return desc.impl_type_ ==
+                                                      CountDistinctImplType::Bitmap;
+                                             }) > 1) {
+    fit_combined_distinct_bitmaps(
+        count_distinct_descriptors,
+        exact_ranges,
+        ra_exe_unit,
+        query_infos,
+        group_by_range_info.countDistinctGroupSlots(
+            ra_exe_unit.groupby_exprs.size(), baseline_entries, shard_count),
+        combined_budget);
+  }
   return count_distinct_descriptors;
 }
 
@@ -1081,7 +1199,8 @@ std::unique_ptr<QueryMemoryDescriptor> GroupByAndAggregate::initQueryMemoryDescr
     const size_t max_groups_buffer_entry_count,
     const int8_t crt_min_byte_width,
     RenderInfo* render_info,
-    const bool output_columnar_hint) {
+    const bool output_columnar_hint,
+    const bool allow_local_distinct_planning) {
   const auto shard_count = device_type_ == ExecutorDeviceType::GPU
                                ? shard_count_for_top_groups(ra_exe_unit_)
                                : 0;
@@ -1102,7 +1221,8 @@ std::unique_ptr<QueryMemoryDescriptor> GroupByAndAggregate::initQueryMemoryDescr
                                                    sort_on_gpu_hint,
                                                    render_info,
                                                    must_use_baseline_sort,
-                                                   output_columnar_hint);
+                                                   output_columnar_hint,
+                                                   allow_local_distinct_planning);
     CHECK(query_mem_desc);
     if (query_mem_desc->sortOnGpu() &&
         (query_mem_desc->getBufferSizeBytes(device_type_) +
@@ -1143,7 +1263,8 @@ std::unique_ptr<QueryMemoryDescriptor> GroupByAndAggregate::initQueryMemoryDescr
     const bool sort_on_gpu_hint,
     RenderInfo* render_info,
     const bool must_use_baseline_sort,
-    const bool output_columnar_hint) {
+    const bool output_columnar_hint,
+    const bool allow_local_distinct_planning) {
   const bool is_group_by{!ra_exe_unit_.groupby_exprs.empty()};
 
   const bool threads_can_reuse_group_by_buffers =
@@ -1188,7 +1309,8 @@ std::unique_ptr<QueryMemoryDescriptor> GroupByAndAggregate::initQueryMemoryDescr
                                       device_type_,
                                       executor_,
                                       max_groups_buffer_entry_count,
-                                      shard_count);
+                                      shard_count,
+                                      allow_local_distinct_planning);
   auto approx_quantile_descriptors = initApproxQuantileDescriptors();
   auto init_query_mem_desc = [&](const bool streaming_top_n_hint) {
     return QueryMemoryDescriptor::init(executor_,
