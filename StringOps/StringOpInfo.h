@@ -17,6 +17,11 @@
 
 namespace StringOps_Namespace {
 
+inline bool isNullableCaseTransform(const SqlStringOpKind kind, const SQLTypeInfo& ti) {
+  return !ti.get_notnull() &&
+         (kind == SqlStringOpKind::UPPER || kind == SqlStringOpKind::LOWER);
+}
+
 using LiteralArgMap = std::map<size_t, std::pair<SQLTypes, Datum>>;
 
 struct StringOpInfo {

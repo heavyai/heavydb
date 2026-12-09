@@ -596,11 +596,103 @@ TEST_P(StringFunctionTest, SplitPart) {
       {{"803"}, {"803"}, {"614"}, {"614"}});
 }
 
+TEST_P(StringFunctionTest, SplitPartMissingIsNull) {
+  const std::string drop = "DROP TABLE IF EXISTS split_part_nulls;";
+  ScopeGuard cleanup = [&] { sql(drop); };
+  for (const int width : {32, 8}) {
+    SCOPED_TRACE(width);
+    sql(drop);
+    const auto enc = " ENCODING DICT(" + std::to_string(width) + ")";
+    sql("CREATE TABLE split_part_nulls(id INT NOT NULL, s TEXT NOT NULL" + enc +
+        ", n TEXT" + enc + ");");
+    sql("INSERT INTO split_part_nulls VALUES "
+        "(1,'a.b','a.b'),(2,'solo','solo'),(3,'c.d',NULL);");
+
+    TQueryResult counts;
+    sql(counts, "SELECT COUNT(SPLIT_PART(s,'.',3)) FROM split_part_nulls;");
+    ASSERT_EQ(size_t(1), counts.row_set.columns.size());
+    ASSERT_EQ(std::vector<int64_t>{0}, counts.row_set.columns.front().data.int_col);
+
+    const std::string source =
+        " FROM (SELECT id,SPLIT_PART(s,'.',2) AS x,SPLIT_PART(n,'.',2) AS y "
+        "FROM split_part_nulls) p";
+    sqlAndCompareResult("SELECT id,x,x IS NULL,y,y IS NULL" + source + " ORDER BY id;",
+                        {{i(1), "b", False, "b", False},
+                         {i(2), Null, True, Null, True},
+                         {i(3), "d", False, Null, True}});
+    sqlAndCompareResult("SELECT COUNT(*),COUNT(x),COUNT(y)" + source + ";",
+                        {{i(3), i(2), i(1)}});
+  }
+}
+
 TEST_P(StringFunctionTest, SplitPartNegativeIndex) {
   sqlAndCompareResult(
       "select split_part(us_phone_number, '-', -1) from "
       "string_function_test_people order by id asc;",
       {{"2144"}, {"8244"}, {"9814"}, {"2282"}});
+}
+
+TEST_P(StringFunctionTest, SplitPartPresentEmptyField) {
+  const std::string table = "split_part_fields";
+  const auto drop = "DROP TABLE IF EXISTS " + table + ";";
+  ScopeGuard cleanup = [&] { sql(drop); };
+  for (const int width : {32, 8}) {
+    SCOPED_TRACE(width);
+    sql(drop);
+    const auto enc = " ENCODING DICT(" + std::to_string(width) + ")";
+    sql("CREATE TABLE " + table + "(id INT NOT NULL,s TEXT NOT NULL" + enc + ",n TEXT" +
+        enc + ");");
+    sql("INSERT INTO " + table +
+        " VALUES (1,'a..b','a..b'),(2,'a.b','a.b'),(3,'x','x');");
+    if (width == 32) {
+      sqlAndCompareResult("SELECT UPPER(s),LOWER(n) FROM " + table + " WHERE id=2;",
+                          {{"A.B", "a.b"}});
+    }
+    const auto source = [&](int part, const std::string& tail = "") {
+      const auto args = ",'.'," + std::to_string(part) + ")";
+      return " FROM (SELECT id,SPLIT_PART(s" + args + " AS x,SPLIT_PART(n" + args +
+             " AS y FROM " + table + tail + ") p";
+    };
+    for (const int part : {2, -2}) {
+      const auto from = source(part);
+      TQueryResult counts;
+      sql(counts, "SELECT COUNT(x), COUNT(y)" + from + ";");
+      ASSERT_EQ(size_t(2), counts.row_set.columns.size());
+      for (const auto& col : counts.row_set.columns) {
+        ASSERT_EQ(std::vector<int64_t>{2}, col.data.int_col);
+      }
+      const std::string word = part > 0 ? "b" : "a";
+      sqlAndCompareResult("SELECT id,x,x IS NULL,y,y IS NULL" + from + " ORDER BY id;",
+                          {{i(1), "", False, "", False},
+                           {i(2), word, False, word, False},
+                           {i(3), Null, True, Null, True}});
+    }
+    sql("INSERT INTO " + table + " VALUES (4,'.q','.q'),(5,'q.','q.'),(6,'',NULL);");
+    sqlAndCompareResult(
+        "SELECT x,x IS NULL,y,y IS NULL" + source(1) + " WHERE id>=4 ORDER BY id;",
+        {{"", False, "", False}, {"q", False, "q", False}, {"", False, Null, True}});
+    sqlAndCompareResult("SELECT x,y" + source(2) + " WHERE id>=4 ORDER BY id;",
+                        {{"q", "q"}, {"", ""}, {Null, Null}});
+    sqlAndCompareResult("SELECT x,y" + source(-2) + " WHERE id>=4 ORDER BY id;",
+                        {{"", ""}, {"q", "q"}, {Null, Null}});
+    for (const auto tail : {" WHERE id<=3", " ORDER BY id LIMIT 3"}) {
+      const auto from = source(2, tail);
+      sqlAndCompareResult("SELECT COUNT(UPPER(x)),COUNT(LOWER(y))" + from + ";",
+                          {{i(2), i(2)}});
+      sqlAndCompareResult(
+          "SELECT id,UPPER(x),UPPER(x) IS NULL,LOWER(y),LOWER(y) IS NULL" + from +
+              " ORDER BY id;",
+          {{i(1), "", False, "", False},
+           {i(2), "B", False, "b", False},
+           {i(3), Null, True, Null, True}});
+    }
+    sqlAndCompareResult("SELECT LOWER(n) FROM " + table + " WHERE id>=5 ORDER BY id;",
+                        {{"q."}, {Null}});
+  }
+  sqlAndCompareResult(
+      "SELECT SPLIT_PART('','.',1) IS NULL, SPLIT_PART('a..b','.',2) IS NULL, "
+      "SPLIT_PART('x','.',2) IS NULL;",
+      {{False, False, True}});
 }
 
 TEST_P(StringFunctionTest, SplitPartNonDelimiterMatch) {
@@ -628,6 +720,10 @@ TEST_P(StringFunctionTest, SplitPartLiteral) {
 
 TEST_P(StringFunctionTest, SplitPartLiteralNegativeIndex) {
   sqlAndCompareResult("select split_part('192.168.0.1', '.', -1);", {{"1"}});
+  sqlAndCompareResult("SELECT SPLIT_PART('aaa','aa',2), SPLIT_PART('aaa','aa',-1);",
+                      {{"a", "a"}});
+  sqlAndCompareResult("SELECT SPLIT_PART('aaa','aa',-2), SPLIT_PART('aaa','aa',-3);",
+                      {{"", Null}});
 }
 
 TEST_P(StringFunctionTest, SplitPartLiteralNullIndex) {

@@ -335,9 +335,9 @@ llvm::Value* StringDictionaryTranslationMgr::codegen(
   CHECK_EQ(size_t(1), translation_map_handle_lvs.size());
 
   std::unique_ptr<CodeGenerator::NullCheckCodegen> nullcheck_codegen;
-  const bool json_input =
-      source_expr && StringOps_Namespace::hasJsonValue(string_op_infos_);
-  if (json_input && source_string_dict_key_.db_id > 0 &&
+  const bool needs_present_empty =
+      source_expr && StringOps_Namespace::needsPresentEmptyInput(string_op_infos_);
+  if (needs_present_empty && source_string_dict_key_.db_id > 0 &&
       is_stored_notnull_dictionary_target(source_expr, executor_)) {
     // Physical NOT NULL text and SQL NULL must not address the same map entry.
     const auto& ti = source_expr->get_type_info();
@@ -349,7 +349,8 @@ llvm::Value* StringDictionaryTranslationMgr::codegen(
     Datum d{};
     d.intval = proxy->getOrAddTransientEmpty();
     if (d.intval < minSourceStringId()) {
-      throw std::runtime_error("JSON input translation map is missing the empty text ID");
+      throw std::runtime_error(
+          "String input translation map is missing the empty text ID");
     }
     auto literal = makeExpr<Analyzer::Constant>(SQLTypeInfo(kINT), false, d);
     auto* empty = code_generator.codegen(literal.get(), true, co).front();
@@ -359,7 +360,7 @@ llvm::Value* StringDictionaryTranslationMgr::codegen(
                         empty,
                         input_str_id_lv);
   }
-  const bool is_nullable = json_input || !input_ti.get_notnull();
+  const bool is_nullable = needs_present_empty || !input_ti.get_notnull();
   const auto decoded_input_ti = SQLTypeInfo(kTEXT, is_nullable, kENCODING_DICT);
   if (add_nullcheck && is_nullable) {
     nullcheck_codegen = std::make_unique<CodeGenerator::NullCheckCodegen>(

@@ -489,13 +489,18 @@ struct SplitPart : public StringOp {
             const StringOpInfo& string_op_info)
       : StringOp(SqlStringOpKind::SPLIT_PART, var_str_optional_literal, string_op_info)
       , delimiter_(delimiter)
-      , split_part_(split_part == 0 ? 1UL : std::abs(split_part))
+      , split_part_(split_part < 0
+                        ? uint64_t{0} - static_cast<uint64_t>(split_part)
+                        : static_cast<uint64_t>(std::max<int64_t>(1, split_part)))
       , delimiter_length_(delimiter.size())
       , reverse_(split_part < 0) {}
 
   NullableStrType operator()(const std::string& str) const override;
 
-  // Make string_view version?
+  NullableStrType operator()() const override {
+    // Null literal arguments are filtered before this evaluator is constructed.
+    return operator()(getVarStringLiteral());
+  }
 
   const std::string delimiter_;
   const size_t split_part_;
@@ -803,7 +808,7 @@ std::pair<std::string, bool /* is null */> apply_string_op_to_literals(
 
 Datum apply_numeric_op_to_literals(const StringOpInfo& string_op_info);
 
-bool hasJsonValue(const std::vector<StringOpInfo>& infos);
+bool needsPresentEmptyInput(const std::vector<StringOpInfo>& infos);
 
 class StringOps {
  public:
@@ -812,7 +817,7 @@ class StringOps {
   StringOps(const std::vector<StringOpInfo>& string_op_infos)
       : string_ops_(genStringOpsFromOpInfos(string_op_infos))
       , num_ops_(string_op_infos.size())
-      , json_input_(hasJsonValue(string_op_infos)) {}
+      , needs_present_empty_input_(needsPresentEmptyInput(string_op_infos)) {}
 
   std::string operator()(const std::string& str) const;
   NullableStrType evalNullable(std::string_view str) const;
@@ -841,7 +846,7 @@ class StringOps {
 
   const std::vector<std::unique_ptr<const StringOp>> string_ops_;
   const size_t num_ops_;
-  const bool json_input_{false};
+  const bool needs_present_empty_input_{false};
 };
 
 }  // namespace StringOps_Namespace

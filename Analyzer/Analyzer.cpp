@@ -20,6 +20,7 @@
 #include "Shared/ScalableDecimalOps.h"
 #include "Shared/misc.h"
 #include "Shared/sqltypes.h"
+#include "StringOps/StringOpInfo.h"
 
 #include <algorithm>
 #include <cstring>
@@ -4542,11 +4543,16 @@ SQLTypeInfo StringOper::get_return_type(
   if (num_var_string_inputs > 1UL) {
     return SQLTypeInfo(kTEXT, kENCODING_DICT, 0, kNULLT);
   }
-  if (kind == SqlStringOpKind::JSON_VALUE || kind == SqlStringOpKind::REGEXP_SUBSTR) {
+  const bool can_introduce_null = kind == SqlStringOpKind::JSON_VALUE ||
+                                  kind == SqlStringOpKind::REGEXP_SUBSTR ||
+                                  kind == SqlStringOpKind::SPLIT_PART;
+  if (can_introduce_null) {
     return_ti.set_notnull(false);
-    if (return_ti.is_dict_encoded_string()) {
-      return_ti.set_size(sizeof(int32_t));
-    }
+  }
+  if (return_ti.is_dict_encoded_string() &&
+      (can_introduce_null ||
+       StringOps_Namespace::isNullableCaseTransform(kind, return_ti))) {
+    return_ti.set_size(sizeof(int32_t));
   }
   return return_ti;
 }

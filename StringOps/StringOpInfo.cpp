@@ -15,7 +15,13 @@ std::ostream& operator<<(std::ostream& stream, const StringOpInfo& string_op_inf
          << "operator: " << string_op_info.getOpKind()
          << "return_ti: " << toString(string_op_info.getReturnType().get_type())
          << " dim: " << string_op_info.getReturnType().get_dimension()
-         << " scale: " << string_op_info.getReturnType().get_scale() << ", literals: [";
+         << " scale: " << string_op_info.getReturnType().get_scale();
+  if (isNullableCaseTransform(string_op_info.getOpKind(),
+                              string_op_info.getReturnType())) {
+    // The query's translation-map key must distinguish the empty-aware map.
+    stream << ", nullable case";
+  }
+  stream << ", literals: [";
   bool first_elem = true;
   for (const auto& literal_arg : string_op_info.literal_arg_map_) {
     if (!first_elem) {

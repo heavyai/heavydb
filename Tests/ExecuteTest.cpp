@@ -30767,6 +30767,65 @@ TEST_F(Select, StoredDictionaryJoinKeysPreserveEmptyAndNull) {
   }
 }
 
+TEST_F(Select, MaterializedSplitPartJoinsStoredDictionaryKeys) {
+  ScopeGuard restore = [retry = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry,
+                        limit = g_trivial_loop_join_threshold,
+                        cache = g_use_query_resultset_cache] {
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step;
+    g_trivial_loop_join_threshold = limit;
+    g_use_query_resultset_cache = cache;
+  };
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = g_use_query_resultset_cache = false;
+  g_trivial_loop_join_threshold = 0;
+  const auto drop = [] {
+    run_ddl_statement("DROP TABLE IF EXISTS split_join_input;");
+    run_ddl_statement("DROP TABLE IF EXISTS split_join_stored;");
+  };
+  drop();
+  ScopeGuard cleanup = drop;
+  run_ddl_statement(
+      "CREATE TABLE split_join_input "
+      "(id INT NOT NULL,s TEXT NOT NULL ENCODING DICT(32));");
+  run_ddl_statement(
+      "CREATE TABLE split_join_stored "
+      "(id INT NOT NULL,s TEXT NOT NULL ENCODING DICT(32),geom POLYGON);");
+  run_multiple_agg("INSERT INTO split_join_input VALUES (1,'a..b'),(2,'a.x'),(3,'solo');",
+                   ExecutorDeviceType::CPU);
+  run_multiple_agg(
+      "INSERT INTO split_join_stored VALUES "
+      "(10,'','POLYGON((0 0,5 0,5 5,0 0))'),"
+      "(11,'x','POLYGON((0 0,2 0,2 2,0 0))');",
+      ExecutorDeviceType::CPU);
+  const std::string logical =
+      "(SELECT id,SPLIT_PART(s,'.',2) AS v FROM split_join_input "
+      "ORDER BY id DESC LIMIT 3) x";
+  const std::string stored = "split_join_stored p";
+  for (const auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    SCOPED_TRACE(::testing::Message() << dt);
+    const auto check = [&](const std::string& sql,
+                           const std::vector<std::vector<int64_t>>& expected) {
+      SCOPED_TRACE(sql);
+      assertInt64RowSetEqual(run_multiple_agg_no_loop_join(sql, dt), expected);
+    };
+    check("SELECT x.id FROM " + logical + " WHERE x.v IS NULL;", {{3}});
+    for (const std::string hint : {"", "/*+ force_baseline_hash_join */ "}) {
+      const auto select = "SELECT " + hint + "x.id,p.id FROM ";
+      for (const std::string op : {" = ", " IS NOT DISTINCT FROM "}) {
+        check(select + logical + " JOIN " + stored + " ON x.v" + op + "p.s;",
+              {{1, 10}, {2, 11}});
+        check(select + stored + " JOIN " + logical + " ON p.s" + op + "x.v;",
+              {{1, 10}, {2, 11}});
+      }
+    }
+    check("SELECT x.id,CAST(ST_XMax(p.geom) AS INT) FROM " + logical + " JOIN " + stored +
+              " ON x.v=p.s WHERE x.id=2;",
+          {{2, 2}});
+  }
+}
+
 TEST_F(Select, KeepResultDictionaryJoinKeysRespectQueryOwners) {
   SKIP_WITH_TEMP_TABLES();
   ScopeGuard restore = [recycle = g_enable_data_recycler,
