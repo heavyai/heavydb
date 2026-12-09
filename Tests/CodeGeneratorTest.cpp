@@ -23,6 +23,7 @@
 #include "QueryEngine/QueryIR.h"
 #include "QueryEngine/Visitors/TransientStringLiteralsVisitor.h"
 #include "Shared/DbObjectKeys.h"
+#include "Shared/scope.h"
 #include "TestHelpers.h"
 
 TEST(CodeGeneratorTest, WideDecimalLayoutRequiresMarkedProducer) {
@@ -158,6 +159,10 @@ TEST(CodeGeneratorTest, QuietGpuCompilationRetainsDiagnosticIR) {
 }
 
 TEST(CodeGeneratorTest, PendingStringLiteralFlushPreservesBulkIds) {
+  ScopeGuard restore = [like = g_enable_query_like_cache] {
+    g_enable_query_like_cache = like;
+  };
+  g_enable_query_like_cache = true;
   const shared::StringDictKey key{-1, 108};
   auto dictionary = std::make_shared<StringDictionary>(key, "", true, false, false);
   ASSERT_EQ(0, dictionary->getOrAdd("stored"));
@@ -200,6 +205,69 @@ TEST(CodeGeneratorTest, PendingStringLiteralFlushPreservesBulkIds) {
   EXPECT_LT(actual.getIdOfString(""), StringDictionary::INVALID_STR_ID);
   EXPECT_NE(inline_int_null_value<int32_t>(), actual.getIdOfString(""));
   EXPECT_EQ(2u, dictionary->storageEntryCount());
+}
+
+TEST(CodeGeneratorTest, LiteralBatchingRequiresAnOptIn) {
+  ScopeGuard restore = [like = g_enable_query_like_cache,
+                        lazy = g_enable_lazy_string_dictionary_hash_recovery] {
+    g_enable_query_like_cache = like;
+    g_enable_lazy_string_dictionary_hash_recovery = lazy;
+  };
+  namespace fs = boost::filesystem;
+  const auto path =
+      fs::temp_directory_path() / fs::unique_path("literal-batch-%%%%-%%%%");
+  ASSERT_TRUE(fs::create_directory(path));
+  ScopeGuard cleanup = [&] { fs::remove_all(path); };
+  const shared::StringDictKey key{-1, 109};
+  {
+    StringDictionary dictionary(key, path.string(), false, false, false);
+    for (int i = 0; i < 256; ++i) {
+      ASSERT_EQ(i, dictionary.getOrAdd("stored-" + std::to_string(i)));
+    }
+    ASSERT_TRUE(dictionary.checkpoint());
+  }
+  for (bool like : {false, true}) {
+    for (bool lazy : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "like=" << like << ", lazy=" << lazy);
+      g_enable_query_like_cache = like;
+      g_enable_lazy_string_dictionary_hash_recovery = lazy;
+      auto dictionary =
+          std::make_shared<StringDictionary>(key, path.string(), false, true, false);
+      StringDictionaryProxy proxy(dictionary, key, dictionary->storageEntryCount());
+      TransientStringLiteralsVisitor visitor(&proxy, nullptr);
+      const auto visit = [&](const char* text) {
+        Datum value{};
+        if (text) {
+          value.stringval = new std::string(text);  // Constant takes ownership.
+        }
+        const Analyzer::Constant literal(kTEXT, !text, value);
+        visitor.visitConstant(&literal);
+      };
+      visit("first");
+      visit("first");
+      visit(nullptr);
+      EXPECT_EQ(like || lazy ? 0u : 1u, proxy.transientEntryCount());
+      visit("");
+      EXPECT_EQ(2u, proxy.transientEntryCount());
+      visit("stored-17");
+      visit("second");
+      visitor.flushStringLiterals();
+      ASSERT_EQ(3u, proxy.transientEntryCount());
+      if (lazy) {
+        // The visitor's bounded batch can scan the cold dictionary. Only this
+        // subsequent scalar lookup should build the full lookup index.
+        const auto bytes = dictionary->computeCacheSize();
+        ASSERT_EQ(17, dictionary->getIdOfString(std::string_view("stored-17")));
+        EXPECT_GT(dictionary->computeCacheSize(), bytes);
+      }
+      EXPECT_EQ(17, proxy.getIdOfString("stored-17"));
+      for (const auto& [index, text] : std::vector<std::pair<unsigned, std::string>>{
+               {0, "first"}, {1, ""}, {2, "second"}}) {
+        EXPECT_EQ(StringDictionaryProxy::transientIndexToId(index),
+                  proxy.getIdOfString(text));
+      }
+    }
+  }
 }
 
 TEST(CodeGeneratorTest, IntegerConstant) {

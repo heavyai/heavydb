@@ -11,6 +11,8 @@
 #include "Shared/DbObjectKeys.h"
 #include "StringOps/StringOps.h"
 
+extern bool g_enable_query_like_cache;
+
 class TransientStringLiteralsVisitor : public ScalarExprVisitor<void*> {
  public:
   TransientStringLiteralsVisitor(StringDictionaryProxy* sdp, Executor* executor)
@@ -164,8 +166,14 @@ class TransientStringLiteralsVisitor : public ScalarExprVisitor<void*> {
       // register it in the proxy, in encounter order, before sizing groups.
       flushStringLiterals();
       sdp_->getOrAddTransientEmpty();
-    } else {
+    } else if (g_enable_query_like_cache ||
+               g_enable_lazy_string_dictionary_hash_recovery) {
       pending_string_literals_.push_back(text);
+    } else if (text.size() <= StringDictionary::MAX_STRLEN) {
+      sdp_->getOrAddTransient(text);
+    } else {
+      // Preserve bulk lookup's treatment of overlength literals.
+      sdp_->getOrAddTransientBulk({text});
     }
   }
 
