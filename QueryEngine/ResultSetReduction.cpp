@@ -14,6 +14,7 @@
 #include "Execute.h"
 #include "MurmurHash.h"
 #include "ResultSet.h"
+#include "ResultSetReductionHelpers.h"
 #include "ResultSetReductionInterpreter.h"
 #include "ResultSetReductionJIT.h"
 #include "RuntimeFunctions.h"
@@ -23,8 +24,13 @@
 #include "WideDecimalAggregate.h"
 
 #include <llvm/ExecutionEngine/GenericValue.h>
+#if ENABLE_TBB && !DISABLE_CONCURRENCY
+#include <tbb/parallel_reduce.h>
+#include <tbb/task_arena.h>
+#endif
 
 #include <algorithm>
+#include <cstring>
 #include <future>
 #include <numeric>
 
@@ -78,6 +84,138 @@ size_t get_row_qw_count(const QueryMemoryDescriptor& query_mem_desc) {
   const auto row_bytes = get_row_bytes(query_mem_desc);
   CHECK_EQ(size_t(0), row_bytes % 8);
   return row_bytes / 8;
+}
+
+size_t baseline_overlap_limit(const size_t capacity) {
+  return capacity - (capacity / 8 + (capacity % 8 != 0));
+}
+
+// Scan both completed row-wise kernel tables together. Equal complete keys
+// at the same occupied slot are distinct witnesses; displaced keys need not
+// match. Counting occupancy and these witnesses takes one pass, not three.
+template <typename Key>
+size_t rowwise_baseline_upper_bound(const ResultSetStorage& a,
+                                    const ResultSetStorage& b,
+                                    const size_t executor_id) {
+  const auto capacity = a.getEntryCount();
+  const auto& desc = a.getQueryMemDesc();
+  const auto stride = desc.getRowSize();
+  const auto tail = get_key_bytes_rowwise(desc) - sizeof(Key);
+  struct Counts {
+    size_t lhs, rhs, equal;
+  };
+  constexpr size_t block_size = 65536;
+  const size_t blocks = capacity / block_size + (capacity % block_size != 0);
+  const auto scan = [&](size_t begin, size_t end, Counts counts) {
+    ReductionInterruptScope scope(executor_id);
+    for (size_t block = begin; block < end; ++block) {
+      if (reduction_interrupted()) {
+        throw QueryExecutionError(ErrorCode::INTERRUPTED);
+      }
+      const auto start = block * block_size;
+      const auto n = std::min(block_size, capacity - start);
+      const auto* lhs = a.getUnderlyingBuffer() + start * stride;
+      const auto* rhs = b.getUnderlyingBuffer() + start * stride;
+      for (size_t j = 0; j < n; ++j, lhs += stride, rhs += stride) {
+        Key x, y;
+        std::memcpy(&x, lhs, sizeof(x));
+        std::memcpy(&y, rhs, sizeof(y));
+        counts.lhs += x != get_empty_key<Key>();
+        counts.rhs += y != get_empty_key<Key>();
+        if (x != get_empty_key<Key>() && x == y) {
+          const auto* l = lhs + sizeof(Key);
+          const auto* r = rhs + sizeof(Key);
+          counts.equal += !tail || (tail == sizeof(Key) ? !std::memcmp(l, r, sizeof(Key))
+                                                        : !std::memcmp(l, r, tail));
+        }
+      }
+    }
+    return counts;
+  };
+  const auto counts = [&] {
+#if ENABLE_TBB && !DISABLE_CONCURRENCY
+    const auto workers = std::min({blocks,
+                                   static_cast<size_t>(std::clamp(cpu_threads(), 1, 32)),
+                                   desc.getAvailableCpuThreads(),
+                                   b.getQueryMemDesc().getAvailableCpuThreads()});
+    if (workers > 1) {
+      using Range = tbb::blocked_range<size_t>;
+      tbb::task_arena arena(static_cast<int>(workers));
+      return arena.execute([&] {
+        return tbb::parallel_reduce(
+            Range(0, blocks),
+            Counts{},
+            [&](const Range& range, Counts acc) {
+              return scan(range.begin(), range.end(), acc);
+            },
+            [](Counts l, Counts r) {
+              return Counts{l.lhs + r.lhs, l.rhs + r.rhs, l.equal + r.equal};
+            });
+      });
+    }
+#endif
+    return scan(0, blocks, Counts{});
+  }();
+  if (counts.lhs > std::numeric_limits<size_t>::max() - counts.rhs) {
+    throw std::overflow_error("Baseline reduction row count overflow");
+  }
+  const auto sum = counts.lhs + counts.rhs;
+  const auto upper = sum - counts.equal;
+  // Preserve old admissions and the old growth size if the proof cannot
+  // guarantee headroom for an otherwise-growing merge.
+  return sum > capacity && upper <= baseline_overlap_limit(capacity) ? upper : sum;
+}
+
+template <typename BothOccupied>
+size_t prove_columnar_baseline_overlap(const ResultSetStorage& a,
+                                       const ResultSetStorage& b,
+                                       const size_t needed,
+                                       const size_t executor_id,
+                                       const BothOccupied& both_occupied) {
+  const auto& desc = a.getQueryMemDesc();
+  const auto capacity = a.getEntryCount();
+  const auto keys = desc.getGroupbyColCount();
+  if (!desc.didOutputColumnar() || !capacity || capacity != b.getEntryCount() ||
+      !(desc == b.getQueryMemDesc()) ||
+      !result_set_reduction::has_comparable_baseline_keys(desc) || needed > capacity) {
+    return 0;
+  }
+  // The parallel columnar inserter publishes the first key word separately
+  // from its tail. Do not extend its in-place use to a new class of merges.
+  if (use_multithreaded_reduction(capacity)) {
+    return 0;
+  }
+  const auto* lhs = a.getUnderlyingBuffer();
+  const auto* rhs = b.getUnderlyingBuffer();
+  const auto equal = [&](size_t i) {
+    if (!both_occupied(i)) {
+      return false;
+    }
+    for (size_t k = 0; k < keys; ++k) {
+      const auto off = key_offset_colwise(i, k, capacity);
+      if (reinterpret_cast<const int64_t*>(lhs)[off] !=
+          reinterpret_cast<const int64_t*>(rhs)[off]) {
+        return false;
+      }
+    }
+    return true;
+  };
+  ReductionInterruptScope scope(executor_id);
+  size_t matches = 0;
+  for (size_t i = 0; i < capacity; ++i) {
+    // Bound the extra work on disjoint tables. A missed overlap still grows
+    // the destination; the prefix is never extrapolated to unexamined slots.
+    if ((!matches && i == 256) || capacity - i < needed - matches) {
+      break;
+    }
+    if ((i & 0xffff) == 0 && reduction_interrupted()) {
+      throw QueryExecutionError(ErrorCode::INTERRUPTED);
+    }
+    if (equal(i) && ++matches == needed) {
+      return matches;
+    }
+  }
+  return 0;
 }
 
 std::vector<int64_t> make_key(const int64_t* buff,
@@ -1161,27 +1299,59 @@ ResultSet* ResultSetManager::reduce(std::vector<ResultSet*>& result_sets,
                                    !g_enable_partitioned_baseline_gpu_reduction;
     bool reusable = default_reduction &&
                     baseline_destination == BaselineDestination::ReuseKernelTableIfItFits;
+    const auto has_kernel_slots = [](const ResultSet* source) {
+      return !source->hasMultipleStorages() && !source->isTruncated() &&
+             source->isPermutationBufferEmpty() &&
+             !source->isBaselineHashDenseForReduction();
+    };
+    const auto first_capacity = first_result.getEntryCount();
     for (const auto source : result_sets) {
       const auto* storage = source->getStorage();
       CHECK(storage);
-      const auto capacity = storage->getEntryCount();
-      max_source_capacity = std::max(capacity, max_source_capacity);
-      const bool plain = !source->hasMultipleStorages() && !source->isTruncated() &&
-                         source->isPermutationBufferEmpty();
-      const bool kernel_slots = plain && !source->isBaselineHashDenseForReduction();
-      reusable = reusable && kernel_slots;
+      max_source_capacity = std::max(max_source_capacity, storage->getEntryCount());
+      reusable = reusable && has_kernel_slots(source);
+    }
+    const auto& desc = first_result.getQueryMemDesc();
+    const auto* second_storage =
+        reusable && result_sets.size() == 2 ? result_sets[1]->getStorage() : nullptr;
+    if (second_storage && first_capacity && !desc.didOutputColumnar() &&
+        first_capacity == second_storage->getEntryCount() &&
+        desc == second_storage->getQueryMemDesc() &&
+        result_set_reduction::has_comparable_baseline_keys(desc)) {
+      occupied = desc.getEffectiveKeyWidth() == 4
+                     ? rowwise_baseline_upper_bound<int32_t>(
+                           first_result, *second_storage, executor_id)
+                     : rowwise_baseline_upper_bound<int64_t>(
+                           first_result, *second_storage, executor_id);
+    } else {
       // Count physical entries, never a LIMIT/OFFSET-truncated logical row count.
-      size_t rows = capacity;
-      if (default_reduction && kernel_slots) {
-        rows = 0;
-        for (size_t i = 0; i < capacity; ++i) {
-          rows += !storage->isEmptyEntry(i);
+      for (const auto source : result_sets) {
+        const auto* storage = source->getStorage();
+        size_t rows = storage->getEntryCount();
+        if (default_reduction && has_kernel_slots(source)) {
+          rows = 0;
+          for (size_t i = 0; i < storage->getEntryCount(); ++i) {
+            rows += !storage->isEmptyEntry(i);
+          }
         }
+        if (rows > std::numeric_limits<size_t>::max() - occupied) {
+          throw std::overflow_error("Baseline reduction row count overflow");
+        }
+        occupied += rows;
       }
-      if (rows > std::numeric_limits<size_t>::max() - occupied) {
-        throw std::overflow_error("Baseline reduction row count overflow");
-      }
-      occupied += rows;
+    }
+    if (second_storage && desc.didOutputColumnar() && first_capacity &&
+        first_capacity == max_source_capacity && occupied > first_capacity) {
+      // Bound probe pressure: unlike already-admitted merges, a decision based
+      // on overlap must leave at least one eighth of the destination vacant.
+      occupied -= prove_columnar_baseline_overlap(
+          first_result,
+          *second_storage,
+          occupied - baseline_overlap_limit(first_capacity),
+          executor_id,
+          [&](size_t i) {
+            return !first_result.isEmptyEntry(i) && !second_storage->isEmptyEntry(i);
+          });
     }
     if (!reusable || max_source_capacity > first_result.getEntryCount() ||
         occupied > first_result.getEntryCount()) {

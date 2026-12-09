@@ -4306,12 +4306,32 @@ TEST(Reduce, BaselineKernelDestinationRequiresSpaceForTheUnion) {
     size_t rows_per_source;
     bool pipeline, partitioned, reuse;
     size_t final_capacity;
+    std::vector<size_t> colliding_right_keys{};
   };
-  const Case cases[]{{"Reuse", 1024, 1024, 2, false, false, true, 1024},
-                     {"Grow", 8, 8, 6, false, false, false, 24},
-                     {"LargerSource", 8, 32, 2, false, false, false, 32},
-                     {"Pipeline", 8, 8, 2, true, false, false, 32},
-                     {"Partitioned", 8, 8, 2, false, true, false, 32}};
+  const Case cases[]{
+      {"Reuse", 1024, 1024, 2, false, false, true, 1024},
+      {"Grow", 8, 8, 6, false, false, false, 24},
+      {"LargerSource", 8, 32, 2, false, false, false, 32},
+      {"Pipeline", 8, 8, 2, true, false, false, 32},
+      {"Partitioned", 8, 8, 2, false, true, false, 32},
+      {"Identical", 8, 8, 6, false, false, true, 8, {0, 1, 2, 3, 4, 5}},
+      {"OneNew", 8, 8, 6, false, false, true, 8, {0, 1, 2, 3, 4, 6}},
+      {"NoSpare", 8, 8, 6, false, false, false, 24, {0, 1, 2, 3, 6, 7}},
+      {"Reordered", 8, 8, 6, false, false, false, 24, {5, 4, 3, 2, 1, 0}},
+      {"Different", 8, 8, 6, false, false, false, 24, {6, 7, 8, 9, 10, 11}},
+      {"TwoSpare", 16, 16, 9, false, false, true, 16, {0, 1, 2, 3, 9, 10, 11, 12, 13}},
+      {"NearFull", 16, 16, 9, false, false, false, 36, {0, 1, 2, 9, 10, 11, 12, 13, 14}}};
+  // Every key has the same first component and home bin. Insertion order alone
+  // can change the slot of a shared key; neither a hash nor a prefix proves equality.
+  using Key = std::array<int64_t, 2>;
+  std::vector<Key> collisions;
+  for (int64_t suffix = 1; suffix <= 1024 && collisions.size() < 15; ++suffix) {
+    const Key pair{42, suffix};
+    if (key_hash(pair.data(), 2, 8) % 16 == 0) {
+      collisions.push_back(pair);
+    }
+  }
+  ASSERT_EQ(15u, collisions.size());
   for (auto columnar : {false, true}) {
     for (const auto& c : cases) {
       SCOPED_TRACE(::testing::Message() << c.name << " columnar=" << columnar);
@@ -4329,22 +4349,28 @@ TEST(Reduce, BaselineKernelDestinationRequiresSpaceForTheUnion) {
       };
       auto a = make_result(c.first_capacity);
       auto b = make_result(c.second_capacity);
-      std::map<int64_t, int64_t> expected;
-      auto insert = [&](ResultSet& result, int64_t k, int64_t count) {
-        int64_t keys[]{k, -k};
+      std::map<Key, int64_t> expected;
+      auto insert = [&](ResultSet& result, const Key& keys, int64_t count) {
         auto data =
             reinterpret_cast<int64_t*>(result.getStorage()->getUnderlyingBuffer());
         const auto capacity = result.entryCount();
-        auto slot = columnar ? get_group_value_columnar(data, capacity, keys, 2)
-                             : get_group_value(data, capacity, keys, 2, 8, 3);
+        auto slot = columnar ? get_group_value_columnar(data, capacity, keys.data(), 2)
+                             : get_group_value(data, capacity, keys.data(), 2, 8, 3);
         ASSERT_NE(nullptr, slot);
         *slot = count;
-        expected[k] += count;
+        expected[keys] += count;
       };
       const auto rows_per_source = c.rows_per_source;
       for (size_t i = 0; i < rows_per_source; ++i) {
-        insert(*a, i + 1, 10);
-        insert(*b, i + rows_per_source, 20);
+        if (c.colliding_right_keys.empty()) {
+          const auto x = static_cast<int64_t>(i + 1);
+          const auto y = static_cast<int64_t>(i + rows_per_source);
+          insert(*a, {x, -x}, 10);
+          insert(*b, {y, -y}, 20);
+        } else {
+          insert(*a, collisions[i], 10);
+          insert(*b, collisions[c.colliding_right_keys.at(i)], 20);
+        }
       }
       ASSERT_EQ(rows_per_source, a->rowCount());
       std::vector<ResultSet*> inputs{a.get(), b.get()};
@@ -4371,10 +4397,10 @@ TEST(Reduce, BaselineKernelDestinationRequiresSpaceForTheUnion) {
         if (key == EMPTY_KEY_64) {
           continue;
         }
-        ASSERT_EQ(-key, data[columnar ? i + n : 3 * i + 1]);
-        ASSERT_EQ(size_t{1}, expected.count(key));
-        EXPECT_EQ(expected.at(key), data[columnar ? i + 2 * n : 3 * i + 2]);
-        expected.erase(key);
+        const Key pair{key, data[columnar ? i + n : 3 * i + 1]};
+        ASSERT_EQ(size_t{1}, expected.count(pair));
+        EXPECT_EQ(expected.at(pair), data[columnar ? i + 2 * n : 3 * i + 2]);
+        expected.erase(pair);
       }
       EXPECT_TRUE(expected.empty());
       const auto allocated =
@@ -4386,6 +4412,110 @@ TEST(Reduce, BaselineKernelDestinationRequiresSpaceForTheUnion) {
           std::to_string(allocated));
     }
   }
+}
+
+TEST(Reduce, BaselineOverlapRequiresMatchingKeyAndSlotStrides) {
+  QueryMemoryDescriptor desc(
+      QueryDescriptionType::GroupByBaselineHash, 0, 0, false, {8, 4});
+  desc.setGroupColCompactWidth(8);
+  desc.addColSlotInfo({{4, 4}});
+  ASSERT_NE(desc.getRowSize(), get_row_bytes(desc));
+  EXPECT_FALSE(result_set_reduction::has_comparable_baseline_keys(desc));
+  desc.addColSlotInfo({{4, 4}});
+  ASSERT_EQ(desc.getRowSize(), get_row_bytes(desc));
+  EXPECT_TRUE(result_set_reduction::has_comparable_baseline_keys(desc));
+  desc.setOutputColumnar(true);
+  EXPECT_TRUE(result_set_reduction::has_comparable_baseline_keys(desc));
+  QueryMemoryDescriptor narrow_first(
+      QueryDescriptionType::GroupByBaselineHash, 0, 0, false, {4, 8});
+  narrow_first.setOutputColumnar(true);
+  ASSERT_EQ(size_t{8}, narrow_first.getEffectiveKeyWidth());
+  EXPECT_FALSE(result_set_reduction::has_comparable_baseline_keys(narrow_first));
+}
+
+TEST(Reduce, CompactBaselineOverlapKeepsDistinctBitmaps) {
+  const auto pipeline = g_enable_result_reduction_pipeline;
+  const auto partitioned = g_enable_partitioned_baseline_gpu_reduction;
+  ScopeGuard restore = [&] {
+    g_enable_result_reduction_pipeline = pipeline;
+    g_enable_partitioned_baseline_gpu_reduction = partitioned;
+  };
+  g_enable_result_reduction_pipeline = g_enable_partitioned_baseline_gpu_reduction =
+      false;
+  auto owner = std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(),
+                                                   Executor::UNITARY_EXECUTOR_ID);
+  const std::vector<TargetInfo> targets{
+      TargetInfo{true, kCOUNT, SQLTypeInfo(kBIGINT), SQLTypeInfo(kINT), true, true}};
+  const CountDistinctDescriptor bitmap{
+      CountDistinctImplType::Bitmap, 0, 1, 64, false, ExecutorDeviceType::CPU, 1};
+  QueryMemoryDescriptor layout(
+      QueryDescriptionType::GroupByBaselineHash, 0, 0, false, {4, 4, 4});
+  layout.setGroupColCompactWidth(4);
+  layout.setEntryCount(8);
+  layout.addColSlotInfo({{8, 8}});
+  auto wire = QueryMemoryDescriptor::toThrift(layout);
+  wire.count_distinct_descriptors = {
+      ThriftSerializers::count_distinct_descriptor_to_thrift(bitmap)};
+  const QueryMemoryDescriptor desc(wire);
+  ASSERT_EQ(24u, desc.getRowSize());  // 12 key bytes, 4 padding, 8 bitmap handle.
+  ASSERT_EQ(sizeof(uint64_t), bitmap.bitmapPaddedSizeBytes());
+
+  ResultSet a(targets, ExecutorDeviceType::CPU, desc, owner, 0, 0);
+  ResultSet b(targets, ExecutorDeviceType::CPU, desc, owner, 0, 0);
+  std::vector<ResultSet*> inputs{&a, &b};
+  std::map<int32_t, uint64_t> expected;
+  std::set<int64_t> handles;
+  for (auto* input : inputs) {
+    input->allocateStorage({0});
+    input->initializeStorage();
+    auto* data = reinterpret_cast<int64_t*>(input->getStorage()->getUnderlyingBuffer());
+    for (int32_t i = 0; i < 6; ++i) {
+      // Five common groups; the last groups differ only in the third key.
+      const int32_t suffix = i + (input == &b && i == 5);
+      alignas(int64_t) const std::array<int32_t, 3> key{17, -3, suffix};
+      auto* slot =
+          get_group_value(data, 8, reinterpret_cast<const int64_t*>(key.data()), 3, 4, 3);
+      ASSERT_NE(nullptr, slot);
+      ASSERT_EQ(2, (slot - data) % 3);
+      // Equal keys must compare equal even when padding and bitmap handles differ.
+      const int32_t padding = input == &a ? 7 : 9;
+      std::memcpy(
+          reinterpret_cast<int8_t*>(slot) - sizeof(padding), &padding, sizeof(padding));
+      auto* bits = owner->slowAllocateCountDistinctBuffer(sizeof(uint64_t));
+      const uint64_t mask = (uint64_t{1} << suffix) | (input == &a ? 0x100 : 0x200);
+      std::memcpy(bits, &mask, sizeof(mask));
+      *slot = reinterpret_cast<int64_t>(bits);
+      handles.insert(*slot);
+      expected[suffix] |= mask;
+    }
+  }
+  ResultSetManager manager;
+  auto* result =
+      manager.reduce(inputs,
+                     Executor::UNITARY_EXECUTOR_ID,
+                     ResultSetManager::BaselineDestination::ReuseKernelTableIfItFits);
+  ASSERT_EQ(&a, result);
+  ASSERT_EQ(7u, result->rowCount());
+  const auto* data = result->getStorage()->getUnderlyingBuffer();
+  for (size_t i = 0; i < result->entryCount(); ++i) {
+    const auto* row = data + i * desc.getRowSize();
+    std::array<int32_t, 3> key;
+    std::memcpy(key.data(), row, sizeof(key));
+    if (key[0] == EMPTY_KEY_32) {
+      continue;
+    }
+    ASSERT_EQ(17, key[0]);
+    ASSERT_EQ(-3, key[1]);
+    ASSERT_EQ(1u, expected.count(key[2]));
+    int64_t handle;
+    std::memcpy(&handle, row + 16, sizeof(handle));
+    ASSERT_EQ(1u, handles.count(handle));
+    uint64_t actual;
+    std::memcpy(&actual, reinterpret_cast<const void*>(handle), sizeof(actual));
+    EXPECT_EQ(expected.at(key[2]), actual);
+    expected.erase(key[2]);
+  }
+  EXPECT_TRUE(expected.empty());
 }
 
 TEST(Iterate, PerfectHashOneCol) {

@@ -14,6 +14,23 @@
 
 namespace result_set_reduction {
 
+inline bool has_comparable_baseline_keys(const QueryMemoryDescriptor& desc) {
+  if (desc.getQueryDescriptionType() != QueryDescriptionType::GroupByBaselineHash ||
+      desc.hasKeylessHash() || !desc.getGroupbyColCount()) {
+    return false;
+  }
+  const auto width = desc.getEffectiveKeyWidth();
+  if (!desc.didOutputColumnar()) {
+    return (width == 4 || width == 8) && get_row_bytes(desc) == desc.getRowSize();
+  }
+  // Columnar occupancy reads the first key at its declared width; kernel
+  // hashing compares a full word from each physically word-strided column.
+  return width == 8 && desc.groupColWidth(0) == 8 &&
+         std::none_of(desc.groupColWidthsBegin(), desc.groupColWidthsEnd(), [](auto w) {
+           return w > 8;
+         });
+}
+
 inline std::optional<DeviceBaselineHashReductionSlot::Op> baseline_gpu_reduction_op(
     const TargetInfo& target_info) {
   if (target_info.wide_decimal_layout != WideDecimalLayout::None ||
