@@ -5988,7 +5988,7 @@ std::vector<size_t> ResultSet::getSlotIndicesForTargetIndices() const {
 void ResultSet::setCudaAllocator(const Executor* executor, int device_id) {
   CHECK(device_type_ == ExecutorDeviceType::GPU);
   CHECK_EQ(device_id, device_id_);
-  cuda_allocator_ = executor->getCudaAllocatorShared(device_id);
+  cuda_allocator_ = executor->getCudaAllocatorShared(device_id_);
   CHECK(cuda_allocator_);
 }
 

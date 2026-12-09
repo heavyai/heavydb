@@ -1079,10 +1079,8 @@ const int8_t* ColumnFetcher::getOneTableColumnFragment(
         memory_level == Data_Namespace::CPU_LEVEL ? 0 : device_id,
         chunk_meta_it->second->numBytes,
         chunk_meta_it->second->numElements);
-    {
-      std::lock_guard<std::mutex> chunk_list_lock(chunk_list_mutex_);
-      chunk_holder.push_back(chunk);
-    }
+    std::lock_guard<std::mutex> chunk_list_lock(chunk_list_mutex_);
+    chunk_holder.push_back(chunk);
   }
   if (is_varlen) {
     CHECK_GT(table_key.table_id, 0);

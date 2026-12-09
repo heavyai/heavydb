@@ -2554,9 +2554,9 @@ ColumnarResults::initAllConversionFunctions(
     const ResultSet& rows,
     const std::vector<size_t>& slot_idx_per_target_idx,
     const std::vector<bool>& targets_to_skip) {
-  CHECK(isDirectColumnarConversionPossible());
-  CHECK(rows.getQueryDescriptionType() == QueryDescriptionType::GroupByPerfectHash ||
-        rows.getQueryDescriptionType() == QueryDescriptionType::GroupByBaselineHash);
+  CHECK(isDirectColumnarConversionPossible() &&
+        (rows.getQueryDescriptionType() == QueryDescriptionType::GroupByPerfectHash ||
+         rows.getQueryDescriptionType() == QueryDescriptionType::GroupByBaselineHash));
 
   const auto write_functions = initWriteFunctions(rows, targets_to_skip);
   if (rows.getQueryDescriptionType() == QueryDescriptionType::GroupByPerfectHash) {
@@ -2572,7 +2572,6 @@ ColumnarResults::initAllConversionFunctions(
               rows, slot_idx_per_target_idx, targets_to_skip));
     }
   } else {
-    CHECK_EQ(rows.getQueryDescriptionType(), QueryDescriptionType::GroupByBaselineHash);
     if (rows.didOutputColumnar()) {
       return std::make_tuple(
           std::move(write_functions),

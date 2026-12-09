@@ -1109,8 +1109,7 @@ std::vector<JoinLoop> Executor::buildJoinLoops(
           ra_exe_unit, level_idx, current_level_hash_table->getInnerTableId(), co);
       if (current_level_hash_table->getHashType() == HashType::OneToOne) {
         join_loops.emplace_back(
-            /*kind=*/
-            JoinLoopKind::Singleton,
+            /*kind=*/JoinLoopKind::Singleton,
             /*type=*/current_level_join_conditions.type,
             /*iteration_domain_codegen=*/
             [this, current_hash_table_idx, level_idx, current_level_hash_table, &co](
@@ -1170,8 +1169,7 @@ std::vector<JoinLoop> Executor::buildJoinLoops(
             /*nested_loop_join=*/false);
       } else {
         join_loops.emplace_back(
-            /*kind=*/
-            JoinLoopKind::Set,
+            /*kind=*/JoinLoopKind::Set,
             /*type=*/current_level_join_conditions.type,
             /*iteration_domain_codegen=*/
             [this, current_hash_table_idx, level_idx, current_level_hash_table, &co](
@@ -1229,8 +1227,7 @@ std::vector<JoinLoop> Executor::buildJoinLoops(
             return left_join_cond;
           };
       join_loops.emplace_back(
-          /*kind=*/
-          JoinLoopKind::UpperBound,
+          /*kind=*/JoinLoopKind::UpperBound,
           /*type=*/current_level_join_conditions.type,
           /*iteration_domain_codegen=*/
           [this, level_idx](const std::vector<llvm::Value*>& prev_iters) {
