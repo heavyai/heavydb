@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "DataMgr/ForeignStorage/ForeignStorageBuffer.h"
 #include "DataMgr/ForeignStorage/ForeignStorageCache.h"
 #include "DataMgr/ForeignStorage/ForeignStorageMgr.h"
 #include "DataMgr/PersistentStorageMgr/PersistentStorageMgr.h"
@@ -474,6 +475,68 @@ TEST_F(ForeignStorageCacheUnitTest, RecoverDeadPages) {
   chunk_wrapper.cacheMetadataThenChunk(chunk_key1);
   boost::filesystem::remove_all(cache_path_ + "/table_1_1");
   reinitializeCache(cache_, {cache_path_, DiskCacheLevel::fsi});
+}
+
+class TestableForeignStorageMgr : public ForeignStorageMgr {
+ public:
+  using ForeignStorageMgr::allocateTempBuffersForChunks;
+  using ForeignStorageMgr::clearTempChunkBufferMapEntriesForTable;
+  using ForeignStorageMgr::fetchBufferIfTempBufferMapEntryExists;
+  using ForeignStorageMgr::isChunkCached;
+};
+
+TEST(ForeignStorageMgrTempBuffers, FetchFromTempMapCopiesAndErases) {
+  TestableForeignStorageMgr mgr;
+  std::vector<std::shared_ptr<AbstractBuffer>> retained;
+  auto buffers = mgr.allocateTempBuffersForChunks({chunk_key1}, retained);
+  ASSERT_TRUE(mgr.isChunkCached(chunk_key1));
+
+  int32_t data[2] = {11, 22};
+  buffers[chunk_key1]->append(reinterpret_cast<int8_t*>(data), sizeof(data));
+
+  foreign_storage::ForeignStorageBuffer destination;
+  ASSERT_TRUE(
+      mgr.fetchBufferIfTempBufferMapEntryExists(chunk_key1, &destination, sizeof(data)));
+  ASSERT_EQ(destination.size(), sizeof(data));
+  int32_t copied[2];
+  destination.read(reinterpret_cast<int8_t*>(copied), sizeof(copied));
+  ASSERT_EQ(copied[0], 11);
+  ASSERT_EQ(copied[1], 22);
+  ASSERT_FALSE(mgr.isChunkCached(chunk_key1));
+}
+
+TEST(ForeignStorageMgrTempBuffers, RetainedBuffersSurviveTableClear) {
+  // Regression: fetchBufferIfTempBufferMapEntryExists and populateChunkBuffers
+  // held raw AbstractBuffer*'s into temp_chunk_buffer_map_ while
+  // removeTableRelatedDS could erase and free them mid-use. Temp buffers are now
+  // shared-owned; a retained handle must stay valid across a table clear.
+  TestableForeignStorageMgr mgr;
+  std::vector<std::shared_ptr<AbstractBuffer>> retained;
+  auto buffers = mgr.allocateTempBuffersForChunks({chunk_key1}, retained);
+  ASSERT_EQ(retained.size(), 1U);
+
+  int32_t data = 42;
+  auto* raw_buffer = buffers[chunk_key1];
+  raw_buffer->append(reinterpret_cast<int8_t*>(&data), sizeof(data));
+
+  mgr.clearTempChunkBufferMapEntriesForTable(table_prefix1);
+  ASSERT_FALSE(mgr.isChunkCached(chunk_key1));
+
+  // The raw pointer's shared owner still keeps the buffer alive and readable.
+  int32_t copied{0};
+  raw_buffer->read(reinterpret_cast<int8_t*>(&copied), sizeof(copied));
+  ASSERT_EQ(copied, 42);
+}
+
+TEST(ForeignStorageMgrTempBuffers, FetchMissAfterTableClear) {
+  TestableForeignStorageMgr mgr;
+  std::vector<std::shared_ptr<AbstractBuffer>> retained;
+  mgr.allocateTempBuffersForChunks({chunk_key1}, retained);
+  mgr.clearTempChunkBufferMapEntriesForTable(table_prefix1);
+
+  foreign_storage::ForeignStorageBuffer destination;
+  ASSERT_FALSE(mgr.fetchBufferIfTempBufferMapEntryExists(
+      chunk_key1, &destination, sizeof(int32_t)));
 }
 
 int main(int argc, char** argv) {
