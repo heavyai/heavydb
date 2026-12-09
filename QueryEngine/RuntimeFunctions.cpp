@@ -22,7 +22,6 @@
 #include "WideDecimalSumRuntime.h"
 #include "enums.h"
 
-#include <atomic>
 #include <cfloat>
 #include <cmath>
 #include <cstring>
@@ -2598,28 +2597,5 @@ extern "C" RUNTIME_EXPORT ALWAYS_INLINE DEVICE bool point_double_is_null(double*
 }
 
 extern "C" RUNTIME_EXPORT ALWAYS_INLINE DEVICE bool check_interrupt() {
-  if (check_interrupt_init(static_cast<unsigned>(INT_CHECK))) {
-    return true;
-  }
-  return false;
-}
-
-extern "C" RUNTIME_EXPORT bool check_interrupt_init(unsigned command) {
-  static std::atomic_bool runtime_interrupt_flag{false};
-
-  if (command == static_cast<unsigned>(INT_CHECK)) {
-    if (runtime_interrupt_flag.load()) {
-      return true;
-    }
-    return false;
-  }
-  if (command == static_cast<unsigned>(INT_ABORT)) {
-    runtime_interrupt_flag.store(true);
-    return false;
-  }
-  if (command == static_cast<unsigned>(INT_RESET)) {
-    runtime_interrupt_flag.store(false);
-    return false;
-  }
-  return false;
+  return check_interrupt_init(static_cast<unsigned>(INT_CHECK));
 }

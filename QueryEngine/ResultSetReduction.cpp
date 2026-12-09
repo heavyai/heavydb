@@ -33,6 +33,7 @@
 #include <cstring>
 #include <future>
 #include <numeric>
+#include <optional>
 
 extern bool g_enable_dynamic_watchdog;
 extern bool g_enable_result_reduction_pipeline;
@@ -50,20 +51,31 @@ bool reduction_interrupted() {
 
 class ReductionInterruptScope {
  public:
-  explicit ReductionInterruptScope(size_t executor_id)
-      : owner_(g_enable_non_kernel_time_query_interrupt &&
+  explicit ReductionInterruptScope(size_t executor_id,
+                                   const std::atomic_bool* unitary_watchdog = nullptr)
+      : owner_((g_enable_non_kernel_time_query_interrupt || g_enable_dynamic_watchdog) &&
                        executor_id != Executor::UNITARY_EXECUTOR_ID &&
                        executor_id != Executor::INVALID_EXECUTOR_ID
                    ? Executor::getExecutor(executor_id)
                    : nullptr)
       , previous_(reduction_executor) {
-    reduction_executor = owner_.get();
+    reduction_executor =
+        g_enable_non_kernel_time_query_interrupt ? owner_.get() : nullptr;
+    if (owner_ && g_enable_dynamic_watchdog) {
+      watchdog_scope_.emplace(owner_->reductionWatchdogBinding());
+    } else if (g_enable_dynamic_watchdog) {
+      // An unowned merge can run inline on an already-bound worker.
+      auto binding = CpuKernelInterruptScope::current();
+      binding.watchdog = unitary_watchdog;
+      watchdog_scope_.emplace(binding);
+    }
   }
   ~ReductionInterruptScope() { reduction_executor = previous_; }
 
  private:
   const std::shared_ptr<Executor> owner_;
   const Executor* previous_;
+  std::optional<CpuKernelInterruptScope> watchdog_scope_;
 };
 
 bool use_multithreaded_reduction(const size_t entry_count) {
@@ -298,6 +310,7 @@ inline int64_t get_component(const int8_t* group_by_buffer,
 }
 
 void run_reduction_code(const size_t executor_id,
+                        const std::atomic_bool* unitary_watchdog,
                         const ReductionCode& reduction_code,
                         int8_t* this_buff,
                         const int8_t* that_buff,
@@ -307,7 +320,7 @@ void run_reduction_code(const size_t executor_id,
                         const void* this_qmd,
                         const void* that_qmd,
                         const void* serialized_varlen_buffer) {
-  ReductionInterruptScope scope(executor_id);
+  ReductionInterruptScope scope(executor_id, unitary_watchdog);
   int err = 0;
   if (reduction_code.func_ptr) {
     err = reduction_code.func_ptr(this_buff,
@@ -376,7 +389,13 @@ void result_set::fill_empty_key(void* key_ptr,
 void ResultSetStorage::reduce(const ResultSetStorage& that,
                               const std::vector<std::string>& serialized_varlen_buffer,
                               const ReductionCode& reduction_code,
-                              const size_t executor_id) const {
+                              const size_t executor_id,
+                              const RowSetMemoryOwner* query_owner) const {
+  const auto flag = g_enable_dynamic_watchdog &&
+                            executor_id == Executor::UNITARY_EXECUTOR_ID && query_owner
+                        ? query_owner->getUnitaryReductionWatchdog()
+                        : nullptr;
+  const auto* unitary_watchdog = flag.get();
   auto entry_count = query_mem_desc_.getEntryCount();
   CHECK_GT(entry_count, size_t(0));
   if (query_mem_desc_.didOutputColumnar()) {
@@ -402,7 +421,7 @@ void ResultSetStorage::reduce(const ResultSetStorage& that,
   if (query_mem_desc_.getQueryDescriptionType() ==
       QueryDescriptionType::GroupByBaselineHash) {
     const auto reduce_columnar_range = [&](const size_t begin, const size_t end) {
-      ReductionInterruptScope scope(executor_id);
+      ReductionInterruptScope scope(executor_id, unitary_watchdog);
       for (size_t i = begin; i < end; ++i) {
         if (((i - begin) & 0xFFFF) == 0 && reduction_interrupted()) {
           throw QueryExecutionError(ErrorCode::INTERRUPTED);
@@ -428,11 +447,13 @@ void ResultSetStorage::reduce(const ResultSetStorage& that,
                         end_index,
                         that_entry_count,
                         executor_id,
+                        unitary_watchdog,
                         &reduce_columnar_range,
                         &reduction_code,
                         &that] {
                          if (reduction_code.ir_reduce_loop) {
                            run_reduction_code(executor_id,
+                                              unitary_watchdog,
                                               reduction_code,
                                               this_buff,
                                               that_buff,
@@ -456,6 +477,7 @@ void ResultSetStorage::reduce(const ResultSetStorage& that,
     } else {
       if (reduction_code.ir_reduce_loop) {
         run_reduction_code(executor_id,
+                           unitary_watchdog,
                            reduction_code,
                            this_buff,
                            that_buff,
@@ -487,6 +509,7 @@ void ResultSetStorage::reduce(const ResultSetStorage& that,
                                                    end_index,
                                                    &that,
                                                    &serialized_varlen_buffer,
+                                                   unitary_watchdog,
                                                    &executor_id] {
                                                     reduceEntriesNoCollisionsColWise(
                                                         this_buff,
@@ -495,7 +518,8 @@ void ResultSetStorage::reduce(const ResultSetStorage& that,
                                                         start_index,
                                                         end_index,
                                                         serialized_varlen_buffer,
-                                                        executor_id);
+                                                        executor_id,
+                                                        unitary_watchdog);
                                                   }));
       } else {
         reduction_threads.emplace_back(std::async(std::launch::async,
@@ -506,12 +530,14 @@ void ResultSetStorage::reduce(const ResultSetStorage& that,
                                                    end_index,
                                                    that_entry_count,
                                                    executor_id,
+                                                   unitary_watchdog,
                                                    &reduction_code,
                                                    &that,
                                                    &serialized_varlen_buffer] {
                                                     CHECK(reduction_code.ir_reduce_loop);
                                                     run_reduction_code(
                                                         executor_id,
+                                                        unitary_watchdog,
                                                         reduction_code,
                                                         this_buff,
                                                         that_buff,
@@ -538,10 +564,12 @@ void ResultSetStorage::reduce(const ResultSetStorage& that,
                                        0,
                                        query_mem_desc_.getEntryCount(),
                                        serialized_varlen_buffer,
-                                       executor_id);
+                                       executor_id,
+                                       unitary_watchdog);
     } else {
       CHECK(reduction_code.ir_reduce_loop);
       run_reduction_code(executor_id,
+                         unitary_watchdog,
                          reduction_code,
                          this_buff,
                          that_buff,
@@ -584,7 +612,8 @@ void ResultSetStorage::reduceEntriesNoCollisionsColWise(
     const size_t start_index,
     const size_t end_index,
     const std::vector<std::string>& serialized_varlen_buffer,
-    const size_t executor_id) const {
+    const size_t executor_id,
+    const std::atomic_bool* unitary_watchdog) const {
   // TODO(adb / saman): Support column wise output when serializing distributed agg
   // functions
   CHECK(serialized_varlen_buffer.empty());
@@ -593,8 +622,7 @@ void ResultSetStorage::reduceEntriesNoCollisionsColWise(
 
   auto this_crt_col_ptr = get_cols_ptr(this_buff, query_mem_desc_);
   auto that_crt_col_ptr = get_cols_ptr(that_buff, query_mem_desc_);
-  auto executor = Executor::getExecutor(executor_id);
-  CHECK(executor);
+  ReductionInterruptScope scope(executor_id, unitary_watchdog);
   size_t init_agg_val_idx = 0;
   for (size_t target_idx = 0; target_idx < targets_.size(); ++target_idx) {
     const auto& agg_info = targets_[target_idx];
@@ -612,8 +640,7 @@ void ResultSetStorage::reduceEntriesNoCollisionsColWise(
       // should better codify and store this information in the future
       two_slot_target = true;
     }
-    if (UNLIKELY(g_enable_non_kernel_time_query_interrupt &&
-                 executor->checkNonKernelTimeInterrupted())) {
+    if (UNLIKELY(reduction_interrupted())) {
       throw std::runtime_error(
           "Query execution was interrupted during result set reduction");
     }
@@ -1404,10 +1431,14 @@ ResultSet* ResultSetManager::reduce(std::vector<ResultSet*>& result_sets,
     const auto* source_storage = (*result_it)->getStorage();
     CHECK(source_storage);
     if (!serialized_varlen_buffer.empty()) {
-      result->reduce(
-          *source_storage, serialized_varlen_buffer[ctr++], reduction_code, executor_id);
+      result->reduce(*source_storage,
+                     serialized_varlen_buffer[ctr++],
+                     reduction_code,
+                     executor_id,
+                     row_set_mem_owner.get());
     } else {
-      result->reduce(*source_storage, {}, reduction_code, executor_id);
+      result->reduce(
+          *source_storage, {}, reduction_code, executor_id, row_set_mem_owner.get());
     }
   }
   // CPU reduction mutates the returned storage. Any retained device representation

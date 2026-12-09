@@ -924,6 +924,15 @@ ExecutionResult RelAlgExecutor::executeRelAlgQueryNoRetry(const CompilationOptio
 
   ScopeGuard finish_query = [this] { cleanupPostExecution(); };
   setupCaching(&ra);
+  // The local CTAS/ITAS SELECT uses executor zero. Its executor id alone is
+  // not proof that an unrelated reduction belongs to this submission.
+  std::shared_ptr<const std::atomic_bool> unitary_watchdog;
+  if (interruptable && g_enable_dynamic_watchdog &&
+      executor_->getExecutorId() == Executor::UNITARY_EXECUTOR_ID) {
+    unitary_watchdog =
+        executor_->registerUnitaryReductionWatchdog(query_session, query_submitted_time);
+    executor_->getRowSetMemoryOwner()->setUnitaryReductionWatchdog(unitary_watchdog);
+  }
 
   auto ed_seq = RaExecutionSequence(&ra, executor_, eo.just_validate);
 

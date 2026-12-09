@@ -1310,6 +1310,25 @@ TEST(QueryHint, GpuWatchdogInterruptSignalsRegisteredModule) {
   ASSERT_EQ(sizeof(uint32_t), size);
   ASSERT_EQ(CUDA_SUCCESS, cuModuleGetGlobal(&budget, &size, module, "dw_cycle_budget"));
   ASSERT_EQ(sizeof(uint64_t), size);
+  // A different executor can simultaneously have a module on the same GPU.
+  auto peer = Executor::getExecutor(2);
+  CUmodule other_module;
+  ASSERT_EQ(CUDA_SUCCESS, cuModuleLoadData(&other_module, ptx));
+  ScopeGuard unload_peer = [&] { EXPECT_EQ(CUDA_SUCCESS, cuModuleUnload(other_module)); };
+  CUdeviceptr peer_rt;
+  ASSERT_EQ(CUDA_SUCCESS,
+            cuModuleGetGlobal(&peer_rt, &size, other_module, "runtime_interrupt_flag"));
+  ASSERT_EQ(sizeof(uint32_t), size);
+  ASSERT_NE(rt, peer_rt);
+  const std::string peer_session = "hint-module-peer";
+  peer->enrollQuerySession(peer_session,
+                           "SELECT",
+                           "peer",
+                           peer->getExecutorId(),
+                           QuerySessionStatus::RUNNING_QUERY_KERNEL);
+  ScopeGuard clear_peer = [&] { peer->clearQuerySessionStatus(peer_session, "peer"); };
+  peer->registerGpuKernelInterrupt(other_module, 0, nullptr, true, 0);
+  ScopeGuard unregister_peer = [&] { peer->unregisterActiveModule(0); };
   const std::string session = "hint-module-owner", submission = "hint-module-submission";
   for (const bool watchdog : {true, false}) {
     SCOPED_TRACE(watchdog);
@@ -1338,6 +1357,9 @@ TEST(QueryHint, GpuWatchdogInterruptSignalsRegisteredModule) {
     EXPECT_EQ(static_cast<uint32_t>(watchdog), signalled);
     ASSERT_EQ(CUDA_SUCCESS, cuMemcpyDtoH(&signalled, rt, sizeof(signalled)));
     EXPECT_EQ(static_cast<uint32_t>(!watchdog), signalled);
+    ASSERT_EQ(CUDA_SUCCESS, cuMemcpyDtoH(&signalled, peer_rt, sizeof(signalled)));
+    EXPECT_EQ(0u, signalled);
+    EXPECT_FALSE(peer->checkNonKernelTimeInterrupted());
     EXPECT_FALSE(check_interrupt());
   }
 #else

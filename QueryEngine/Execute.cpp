@@ -4222,8 +4222,11 @@ class AsyncResultSetReducer {
           executor_id_, *reduced_result_, &compilation_queue_time_);
       reduction_code_ = std::make_unique<ReductionCode>(std::move(reduction_code));
     }
-    reduced_result_->getStorage()->reduce(
-        *item.result_set->getStorage(), {}, *reduction_code_, executor_id_);
+    reduced_result_->getStorage()->reduce(*item.result_set->getStorage(),
+                                          {},
+                                          *reduction_code_,
+                                          executor_id_,
+                                          reduced_result_->getRowSetMemOwner().get());
     reduced_result_->clearDeviceColumnarBufferFragments();
     reduced_result_->clearDeviceRowwiseBufferFragments();
     reduced_result_->markDeviceColumnarCpuStorageValid();
@@ -5105,8 +5108,11 @@ ResultSetPtr Executor::reduceMultiDeviceResultSets(
           reduction_source = std::move(compacted_source);
         }
       }
-      reduced_results->getStorage()->reduce(
-          *(reduction_source->getStorage()), {}, reduction_code, executor_id_);
+      reduced_results->getStorage()->reduce(*(reduction_source->getStorage()),
+                                            {},
+                                            reduction_code,
+                                            executor_id_,
+                                            row_set_mem_owner.get());
     }
     reduced_results->clearDeviceColumnarBufferFragments();
     reduced_results->clearDeviceRowwiseBufferFragments();
@@ -10293,7 +10299,38 @@ void Executor::setQuerySessionAsInterrupted(
   }
   if (queries_interrupt_flag_.find(query_session) != queries_interrupt_flag_.end()) {
     queries_interrupt_flag_[query_session] = true;
+    if (executor_id_ == UNITARY_EXECUTOR_ID) {
+      const auto it = queries_session_map_.find(query_session);
+      if (it != queries_session_map_.end()) {
+        for (const auto& entry : it->second) {
+          if (auto flag = entry.second.unitary_reduction_watchdog_.lock()) {
+            flag->store(true);
+          }
+        }
+      }
+    }
   }
+}
+
+std::shared_ptr<const std::atomic_bool> Executor::registerUnitaryReductionWatchdog(
+    const QuerySessionId& session,
+    const std::string& submitted) {
+  if (executor_id_ != UNITARY_EXECUTOR_ID || session.empty()) {
+    return {};
+  }
+  heavyai::unique_lock<heavyai::shared_mutex> lock(executor_session_mutex_);
+  const auto it = queries_session_map_.find(session);
+  if (it == queries_session_map_.end()) {
+    return {};
+  }
+  const auto query = it->second.find(submitted);
+  if (query == it->second.end() || query->second.getExecutorId() != executor_id_ ||
+      query->second.getQueryStatus() != QuerySessionStatus::RUNNING_QUERY_KERNEL) {
+    return {};
+  }
+  auto flag = std::make_shared<std::atomic_bool>(queries_interrupt_flag_.at(session));
+  query->second.unitary_reduction_watchdog_ = flag;
+  return flag;
 }
 
 bool Executor::checkIsQuerySessionInterrupted(

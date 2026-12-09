@@ -23,6 +23,7 @@
 #include "QueryEngine/InPlaceSort.h"
 #endif
 #include "QueryEngine/Descriptors/RowSetMemoryOwner.h"
+#include "QueryEngine/DynamicWatchdog.h"
 #include "QueryEngine/ErrorHandling.h"
 #include "QueryEngine/Execute.h"
 #include "QueryEngine/ExpressionRange.h"
@@ -54,6 +55,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <future>
 #include <map>
 #include <queue>
 #include <random>
@@ -92,6 +94,24 @@ bool skip_tests(const ExecutorDeviceType device_type) {
     LOG(WARNING) << "GPU not available, skipping GPU tests"; \
     continue;                                                \
   }
+
+static auto make_count_partial(const Executor& executor,
+                               const std::vector<TargetInfo>& targets,
+                               const QueryMemoryDescriptor& desc,
+                               const int64_t count,
+                               std::shared_ptr<RowSetMemoryOwner> owner = nullptr) {
+  if (!owner) {
+    owner = std::make_shared<RowSetMemoryOwner>(65536, executor.getExecutorId());
+  }
+  auto rs =
+      std::make_unique<ResultSet>(targets, ExecutorDeviceType::CPU, desc, owner, 0, 0);
+  auto storage = rs->allocateStorage();
+  rs->initializeStorage();
+  auto buf = storage->getUnderlyingBuffer();
+  *reinterpret_cast<int64_t*>(buf) = 7;
+  *reinterpret_cast<int64_t*>(buf + desc.getColOffInBytes(0)) = count;
+  return rs;
+}
 
 TEST(ReductionInterrupt, MarksOnlyTheAssignedSession) {
   auto target = Executor::getExecutor(1);
@@ -132,15 +152,7 @@ TEST(ReductionInterrupt, MarksOnlyTheAssignedSession) {
   desc.setHasKeylessHash(false);
   ASSERT_EQ(size_t(2 * sizeof(int64_t)), desc.getRowSize());
   const auto partial = [&](const auto& executor, const int64_t count) {
-    auto owner = std::make_shared<RowSetMemoryOwner>(65536, executor->getExecutorId());
-    auto rs =
-        std::make_unique<ResultSet>(targets, ExecutorDeviceType::CPU, desc, owner, 0, 0);
-    auto storage = rs->allocateStorage();
-    rs->initializeStorage();
-    auto bin = reinterpret_cast<int64_t*>(storage->getUnderlyingBuffer());
-    bin[0] = 7;
-    bin[1] = count;
-    return rs;
+    return make_count_partial(*executor, targets, desc, count);
   };
   auto a1 = partial(target, 2), a2 = partial(target, 3);
   auto b1 = partial(other, 2), b2 = partial(other, 3);
@@ -184,6 +196,204 @@ TEST(ReductionInterrupt, MarksOnlyTheAssignedSession) {
     EXPECT_TRUE(e.hasErrorCode(ErrorCode::INTERRUPTED));
   }
   EXPECT_EQ(1u, convert(*b2, other));
+}
+
+TEST(ReductionInterrupt, ConcurrentCpuKernelsPollTheirOwnSession) {
+  const auto a = Executor::getExecutor(1), b = Executor::getExecutor(2);
+  const std::string first = "cpu-owner-first", second = "cpu-owner-second",
+                    t = "submission";
+  ScopeGuard restore = [&, prior = g_enable_non_kernel_time_query_interrupt] {
+    a->clearQuerySessionStatus(first, t);
+    b->clearQuerySessionStatus(second, t);
+    g_enable_non_kernel_time_query_interrupt = prior;
+  };
+  g_enable_non_kernel_time_query_interrupt = true;
+  for (const auto& [executor, session] :
+       {std::make_pair(a, first), std::make_pair(b, second)}) {
+    executor->enrollQuerySession(session,
+                                 "SELECT",
+                                 t,
+                                 executor->getExecutorId(),
+                                 QuerySessionStatus::RUNNING_QUERY_KERNEL);
+  }
+  ASSERT_FALSE(check_interrupt());
+  dynamic_watchdog_init(10000);
+  const auto deadline = dynamic_watchdog_init(DW_DEADLINE);
+  ASSERT_NE(0u, deadline);
+  {
+    auto running_b = b->registerCpuKernelInterrupt(true, true);
+    const auto binding_b = CpuKernelInterruptScope::current();
+    std::async(std::launch::async, [&] {
+      {
+        auto running_a = a->registerCpuKernelInterrupt(true, true);
+        a->interrupt(first, first);
+        EXPECT_TRUE(check_interrupt());
+        EXPECT_EQ(0u, dynamic_watchdog_init(DW_DEADLINE));
+        // A parallel callback can run on a worker with another binding. Check
+        // the actual host poll ABI and restore the previous owner on return.
+        {
+          CpuKernelInterruptScope peer(binding_b);
+          EXPECT_FALSE(check_interrupt());
+          EXPECT_EQ(deadline, dynamic_watchdog_init(DW_DEADLINE));
+        }
+        EXPECT_TRUE(check_interrupt());
+        b->interrupt(second, second);
+      }
+      a->clearQuerySessionStatus(first, t);
+    }).get();
+    // The first session's cleanup cannot clear the second one's interrupt.
+    EXPECT_TRUE(check_interrupt());
+    EXPECT_EQ(0u, dynamic_watchdog_init(DW_DEADLINE));
+  }
+  EXPECT_FALSE(check_interrupt());
+  EXPECT_EQ(deadline, dynamic_watchdog_init(DW_DEADLINE));
+  // Native callers without a kernel binding retain their standalone API.
+  ScopeGuard reset = [] { check_interrupt_init(INT_RESET); };
+  check_interrupt_init(INT_ABORT);
+  EXPECT_TRUE(check_interrupt());
+}
+
+TEST(ReductionInterrupt, WatchdogCancellationSurvivesKernelOnOwningReduction) {
+  const auto a = Executor::getExecutor(1), b = Executor::getExecutor(2);
+  const std::string first = "watchdog-reduce-a", second = "watchdog-reduce-b",
+                    t = "submission";
+  ScopeGuard restore = [&,
+                        nonkernel = g_enable_non_kernel_time_query_interrupt,
+                        runtime = g_enable_runtime_query_interrupt,
+                        watchdog = g_enable_dynamic_watchdog] {
+    a->clearQuerySessionStatus(first, t);
+    b->clearQuerySessionStatus(second, t);
+    g_enable_non_kernel_time_query_interrupt = nonkernel;
+    g_enable_runtime_query_interrupt = runtime;
+    g_enable_dynamic_watchdog = watchdog;
+  };
+  g_enable_non_kernel_time_query_interrupt = g_enable_runtime_query_interrupt = false;
+  g_enable_dynamic_watchdog = true;
+  for (const auto& [executor, session] :
+       {std::make_pair(a, first), std::make_pair(b, second)}) {
+    executor->enrollQuerySession(session,
+                                 "SELECT",
+                                 t,
+                                 executor->getExecutorId(),
+                                 QuerySessionStatus::RUNNING_QUERY_KERNEL);
+  }
+  {
+    auto kernel = a->registerCpuKernelInterrupt(false, true);
+    a->interrupt(first, first);
+  }
+  a->updateQuerySessionStatus(first, t, QuerySessionStatus::RUNNING_REDUCTION);
+  b->updateQuerySessionStatus(second, t, QuerySessionStatus::RUNNING_REDUCTION);
+
+  const std::vector<TargetInfo> targets{
+      {true, kCOUNT, SQLTypeInfo(kBIGINT, false), SQLTypeInfo(kNULLT), true, false}};
+  auto desc = perfect_hash_one_col_desc(targets, 8, 7, 38, {8});
+  desc.setHasKeylessHash(false);
+  for (bool columnar : {false, true}) {
+    SCOPED_TRACE(columnar);
+    desc.setOutputColumnar(columnar);
+    auto ac = make_count_partial(*a, targets, desc, 2);
+    auto bc = make_count_partial(*b, targets, desc, 2);
+    auto a_src = make_count_partial(*a, targets, desc, 3);
+    auto b_src = make_count_partial(*b, targets, desc, 3);
+    ResultSetReductionJIT jit(desc, targets, ac->getTargetInitVals(), a->getExecutorId());
+    const auto code = jit.codegen();
+    ASSERT_EQ(!columnar, code.func_ptr != nullptr);
+    ASSERT_NE(0u, dynamic_watchdog_init(60000));  // No expiry during either merge.
+    std::async(std::launch::async, [&] {
+      try {
+        ac->getStorage()->reduce(*a_src->getStorage(), {}, code, a->getExecutorId());
+        FAIL() << "Cancelled owner's watchdog did not interrupt its reduction";
+      } catch (const std::runtime_error& e) {
+        EXPECT_STREQ(
+            "Query execution has exceeded the time limit or was interrupted "
+            "during result set reduction",
+            e.what());
+      }
+      bc->getStorage()->reduce(*b_src->getStorage(), {}, code, b->getExecutorId());
+    }).get();
+    const auto row = bc->getNextRow(false, false);
+    ASSERT_EQ(size_t(1), row.size());
+    EXPECT_EQ(int64_t(5), TestHelpers::v<int64_t>(row.front()));
+    EXPECT_TRUE(bc->getNextRow(false, false).empty());
+  }
+}
+
+TEST(ReductionInterrupt, UnitaryWatchdogNeedsTheNamedSubmissionsResultOwner) {
+  constexpr auto id = Executor::UNITARY_EXECUTOR_ID;
+  const auto ex = Executor::getExecutor(id);
+  const std::string session = "unitary-ctas", other = "unitary-other", t = "submission";
+  ScopeGuard restore = [&,
+                        watchdog = g_enable_dynamic_watchdog,
+                        nonkernel = g_enable_non_kernel_time_query_interrupt] {
+    ex->clearQuerySessionStatus(session, t);
+    ex->clearQuerySessionStatus(other, t);
+    g_enable_dynamic_watchdog = watchdog;
+    g_enable_non_kernel_time_query_interrupt = nonkernel;
+  };
+  g_enable_dynamic_watchdog = g_enable_non_kernel_time_query_interrupt = true;
+  ASSERT_FALSE(ex->registerUnitaryReductionWatchdog(session, t));
+  ex->enrollQuerySession(
+      session, "SELECT", t, id, QuerySessionStatus::RUNNING_QUERY_KERNEL);
+  ASSERT_FALSE(ex->registerUnitaryReductionWatchdog(session, "other submission"));
+  auto token = ex->registerUnitaryReductionWatchdog(session, t);
+  ASSERT_TRUE(token);
+  auto named = std::make_shared<RowSetMemoryOwner>(65536, id);
+  auto unowned = std::make_shared<RowSetMemoryOwner>(65536, id);
+  named->setUnitaryReductionWatchdog(token);
+  {
+    auto kernel = ex->registerCpuKernelInterrupt(true, true);
+    ex->interrupt(session, session);
+  }
+  ASSERT_TRUE(token->load());
+  ex->updateQuerySessionStatus(session, t, QuerySessionStatus::RUNNING_REDUCTION);
+  ex->enrollQuerySession(
+      other, "SELECT", t, id, QuerySessionStatus::RUNNING_QUERY_KERNEL);
+  ex->clearQuerySessionStatus(other, t);
+  ASSERT_FALSE(ex->checkNonKernelTimeInterrupted());
+  const std::vector<TargetInfo> targets{
+      {true, kCOUNT, SQLTypeInfo(kBIGINT, false), SQLTypeInfo(kNULLT), true, false}};
+  auto desc = perfect_hash_one_col_desc(targets, 8, 7, 38, {8});
+  desc.setHasKeylessHash(false);
+  for (bool columnar : {false, true}) {
+    SCOPED_TRACE(columnar);
+    desc.setOutputColumnar(columnar);
+    auto run = [&](const auto& owner, size_t reduce_id, bool expect_stop) {
+      auto dst = make_count_partial(*ex, targets, desc, 2, owner);
+      auto src = make_count_partial(*ex, targets, desc, 3, owner);
+      ResultSetReductionJIT jit(desc, targets, dst->getTargetInitVals(), id);
+      const auto code = jit.codegen();
+      ASSERT_EQ(!columnar, code.func_ptr != nullptr);
+      ASSERT_NE(0u, dynamic_watchdog_init(60000));
+      if (expect_stop) {
+        ResultSetManager manager;
+        std::vector<ResultSet*> inputs{dst.get(), src.get()};
+        try {
+          manager.reduce(inputs, reduce_id);
+          FAIL() << "Named cancelled submission completed a merge";
+        } catch (const std::runtime_error& e) {
+          EXPECT_STREQ(
+              "Query execution has exceeded the time limit or was interrupted "
+              "during result set reduction",
+              e.what());
+        }
+        return;
+      }
+      // Reuse the real native loop with no executor lookup for INVALID.
+      dst->getStorage()->reduce(*src->getStorage(), {}, code, reduce_id, owner.get());
+      const auto row = dst->getNextRow(false, false);
+      ASSERT_EQ(size_t(1), row.size());
+      EXPECT_EQ(int64_t(5), TestHelpers::v<int64_t>(row.front()));
+    };
+    std::async(std::launch::async, [&] {
+      run(named, id, true);
+      CpuKernelInterruptScope outer({nullptr, token.get()});
+      run(unowned, id, false);
+      run(named, Executor::INVALID_EXECUTOR_ID, false);
+      EXPECT_EQ(0u, dynamic_watchdog_init(DW_DEADLINE));
+    }).get();
+  }
+  token.reset();
+  EXPECT_FALSE(named->getUnitaryReductionWatchdog());
 }
 
 TEST(HashJoinSizing, SparseResultOccupancyIsNotSlotCapacity) {

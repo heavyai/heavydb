@@ -36,6 +36,7 @@
 #include "QueryEngine/CodeCache.h"
 #include "QueryEngine/CodeCacheAccessor.h"
 #include "QueryEngine/CompilationOptions.h"
+#include "QueryEngine/CpuKernelInterrupt.h"
 #include "QueryEngine/DateTimeUtils.h"
 #include "QueryEngine/Descriptors/QueryCompilationDescriptor.h"
 #include "QueryEngine/Descriptors/QueryFragmentDescriptor.h"
@@ -135,6 +136,8 @@ class QuerySessionStatus {
   void setExecutorId(const size_t executor_id) { executor_id_ = executor_id; }
 
  private:
+  friend class Executor;
+  std::weak_ptr<std::atomic_bool> unitary_reduction_watchdog_;
   const QuerySessionId query_session_;
   size_t executor_id_;
   const std::string query_str_;
@@ -727,7 +730,15 @@ class Executor {
   void interrupt(const QuerySessionId& query_session = "",
                  const QuerySessionId& interrupt_session = "");
   void resetInterrupt();
-  ScopeGuard registerCpuKernelInterrupt(bool runtime, bool watchdog);
+  CpuKernelInterruptScope registerCpuKernelInterrupt(bool runtime, bool watchdog);
+  std::shared_ptr<const std::atomic_bool> registerUnitaryReductionWatchdog(
+      const QuerySessionId& session,
+      const std::string& submitted);
+  CpuKernelInterruptScope::Binding reductionWatchdogBinding() const {
+    auto binding = CpuKernelInterruptScope::current();
+    binding.watchdog = &interrupted_;
+    return binding;
+  }
 
 #ifdef HAVE_CUDA
   void registerGpuKernelInterrupt(CUmodule module,
@@ -1659,10 +1670,6 @@ class Executor {
 
   std::mutex gpu_exec_mutex_[max_gpu_count];
   mutable std::mutex active_kernels_mutex_;
-  size_t active_cpu_runtime_kernels_{0};
-  size_t active_cpu_watchdog_kernels_{0};
-  bool signalled_cpu_runtime_{false};
-  bool signalled_cpu_watchdog_{false};
 #ifdef HAVE_CUDA
   struct ActiveGpuKernel {
     CUmodule module;

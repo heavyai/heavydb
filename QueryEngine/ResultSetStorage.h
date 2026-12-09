@@ -63,6 +63,7 @@
  */
 
 struct ReductionCode;
+class RowSetMemoryOwner;
 
 // Fragment: use the producing storage's fragment buffers (#924 convention).
 // StorageLocal: the target aliases projection key 0, which holds the raw scan
@@ -102,7 +103,8 @@ class ResultSetStorage {
   void reduce(const ResultSetStorage& that,
               const std::vector<std::string>& serialized_varlen_buffer,
               const ReductionCode& reduction_code,
-              const size_t executor_id) const;
+              const size_t executor_id,
+              const RowSetMemoryOwner* query_owner = nullptr) const;
 
   void rewriteAggregateBufferOffsets(
       const std::vector<std::string>& serialized_varlen_buffer) const;
@@ -155,7 +157,8 @@ class ResultSetStorage {
       const size_t start_index,
       const size_t end_index,
       const std::vector<std::string>& serialized_varlen_buffer,
-      const size_t executor_id) const;
+      const size_t executor_id,
+      const std::atomic_bool* unitary_watchdog) const;
 
   void copyKeyColWise(const size_t entry_idx,
                       int8_t* this_buff,

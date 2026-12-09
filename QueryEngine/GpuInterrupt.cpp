@@ -7,22 +7,13 @@
 #include "ErrorHandling.h"
 #include "Execute.h"
 
-ScopeGuard Executor::registerCpuKernelInterrupt(bool runtime, bool watchdog) {
-  if (!runtime && !watchdog) {
-    return [] {};
-  }
-  std::lock_guard<std::mutex> lock(active_kernels_mutex_);
-  if (interrupted_.load()) {
+CpuKernelInterruptScope Executor::registerCpuKernelInterrupt(bool runtime,
+                                                             bool watchdog) {
+  if ((runtime || watchdog) && interrupted_.load()) {
     throw QueryExecutionError(ErrorCode::INTERRUPTED);
   }
-  ScopeGuard unregister = [this, runtime, watchdog] {
-    std::lock_guard<std::mutex> lock(active_kernels_mutex_);
-    active_cpu_runtime_kernels_ -= runtime;
-    active_cpu_watchdog_kernels_ -= watchdog;
-  };
-  active_cpu_runtime_kernels_ += runtime;
-  active_cpu_watchdog_kernels_ += watchdog;
-  return unregister;
+  return CpuKernelInterruptScope(
+      {runtime ? &interrupted_ : nullptr, watchdog ? &interrupted_ : nullptr});
 }
 
 #ifdef HAVE_CUDA
@@ -119,16 +110,6 @@ void Executor::interrupt(const std::string& query_session,
   interrupted_.store(true);
   session_lock.unlock();
 
-  // The absence of a registered GPU module does not imply a CPU kernel: the
-  // query may still be fetching, reducing, or between launches.
-  if (active_cpu_runtime_kernels_) {
-    check_interrupt_init(static_cast<unsigned>(INT_ABORT));
-    signalled_cpu_runtime_ = true;
-  }
-  if (active_cpu_watchdog_kernels_) {
-    dynamic_watchdog_init(static_cast<unsigned>(DW_ABORT));
-    signalled_cpu_watchdog_ = true;
-  }
 #ifdef HAVE_CUDA
   if (gpu_active_kernel_module_.empty()) {
     return;
@@ -162,13 +143,5 @@ void Executor::interrupt(const std::string& query_session,
 
 void Executor::resetInterrupt() {
   std::lock_guard<std::mutex> lock(active_kernels_mutex_);
-  if (signalled_cpu_runtime_) {
-    check_interrupt_init(static_cast<unsigned>(INT_RESET));
-    signalled_cpu_runtime_ = false;
-  }
-  if (signalled_cpu_watchdog_) {
-    dynamic_watchdog_init(static_cast<unsigned>(DW_RESET));
-    signalled_cpu_watchdog_ = false;
-  }
   interrupted_.store(false);
 }
