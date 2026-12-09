@@ -7818,7 +7818,12 @@ FetchResult Executor::fetchChunks(
   LazyFetchSourceMetadata lazy_fetch_source_metadata;
   std::unordered_map<size_t, std::unordered_set<const ChunkMetadata*>>
       seen_lazy_fetch_source_metadata;
-  std::vector<std::optional<int64_t>> selected_dense_num_rows;
+  std::vector<int64_t> selected_dense_num_rows;
+  const bool use_selected_dense_fetch =
+      memory_level == Data_Namespace::GPU_LEVEL &&
+      plan_state_->hasSelectedDenseColumnsToFetch() &&
+      ra_exe_unit.input_descs.size() == 1 &&
+      ra_exe_unit.input_descs.front().getSourceType() == InputSourceType::TABLE;
   std::vector<std::shared_ptr<void>> fetch_owners;
   const bool allow_result_payload_peer_access =
       can_direct_peer_read_temporary_payloads(ra_exe_unit, memory_level);
@@ -7897,14 +7902,8 @@ FetchResult Executor::fetchChunks(
           plan_state_->global_to_local_col_ids_.size(), ColumnBufferLayout::Fragment);
       DeferredLazyFetchChunkFragment frag_deferred_lazy_fetch_chunks(
           plan_state_->global_to_local_col_ids_.size());
-      std::vector<const int64_t*> frag_selected_rowids;
       std::optional<std::vector<int64_t>> selected_dense_rowids;
-      const bool use_selected_dense_fetch =
-          memory_level == Data_Namespace::GPU_LEVEL &&
-          plan_state_->hasSelectedDenseColumnsToFetch() &&
-          ra_exe_unit.input_descs.size() == size_t(1) && selected_frag_ids.size() == 1 &&
-          ra_exe_unit.input_descs.front().getSourceType() == InputSourceType::TABLE;
-      if (use_selected_dense_fetch) {
+      if (use_selected_dense_fetch && selected_frag_ids.size() == 1) {
         const auto& table_key = ra_exe_unit.input_descs.front().getTableKey();
         const auto fragments_it = all_tables_fragments.find(table_key);
         CHECK(fragments_it != all_tables_fragments.end());
@@ -7937,9 +7936,8 @@ FetchResult Executor::fetchChunks(
                                          "Selected dense rowids");
           device_selected_rowids = reinterpret_cast<const int64_t*>(rowid_buffer);
         }
-        frag_selected_rowids.push_back(device_selected_rowids);
-      } else {
-        selected_dense_num_rows.push_back(std::nullopt);
+        // A selected fragment with no matches still has a row count and a null pointer.
+        all_frag_selected_rowids.push_back({device_selected_rowids});
       }
       for (const auto& col_id : col_global_ids) {
         CHECK(col_id);
@@ -8314,9 +8312,6 @@ FetchResult Executor::fetchChunks(
       all_frag_col_buffer_layouts.push_back(frag_col_buffer_layouts);
       all_frag_deferred_lazy_fetch_chunks.push_back(
           std::move(frag_deferred_lazy_fetch_chunks));
-      if (!frag_selected_rowids.empty()) {
-        all_frag_selected_rowids.push_back(frag_selected_rowids);
-      }
     }
   }
   if (prefetch_workers) {
@@ -8333,15 +8328,13 @@ FetchResult Executor::fetchChunks(
                                           ra_exe_unit.input_descs,
                                           selected_fragments,
                                           all_tables_fragments);
-  CHECK_EQ(fragment_info.num_rows.size(), selected_dense_num_rows.size());
-  for (size_t frag_idx = 0; frag_idx < selected_dense_num_rows.size(); ++frag_idx) {
-    if (selected_dense_num_rows[frag_idx]) {
-      CHECK_EQ(fragment_info.num_rows[frag_idx].size(), size_t(1));
-      fragment_info.num_rows[frag_idx][0] = *selected_dense_num_rows[frag_idx];
-    }
-  }
-  if (!all_frag_selected_rowids.empty()) {
+  if (!selected_dense_num_rows.empty()) {
     CHECK_EQ(all_frag_selected_rowids.size(), all_frag_col_buffers.size());
+    CHECK_EQ(fragment_info.num_rows.size(), selected_dense_num_rows.size());
+    for (size_t frag_idx = 0; frag_idx < selected_dense_num_rows.size(); ++frag_idx) {
+      CHECK_EQ(fragment_info.num_rows[frag_idx].size(), size_t(1));
+      fragment_info.num_rows[frag_idx][0] = selected_dense_num_rows[frag_idx];
+    }
   }
   if (!has_deferred_lazy_fetch_chunks) {
     all_frag_deferred_lazy_fetch_chunks.clear();

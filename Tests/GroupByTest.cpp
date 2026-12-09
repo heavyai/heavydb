@@ -42,6 +42,8 @@ extern size_t kWatchdogBaselineNumMaxGroups;
 extern bool g_trust_unenforced_table_constraints;
 extern bool g_enable_result_reduction_pipeline;
 extern bool g_enable_deferred_lazy_fetch;
+extern bool g_enable_gpu_selected_dense_aggregate_payload_fetch;
+extern bool g_enable_gpu_aggregate_payload_host_mapping;
 extern bool g_enable_cpu_sub_tasks;
 extern size_t g_cpu_sub_task_size;
 
@@ -177,6 +179,70 @@ TEST_F(SerialKernelCapacityTest, ProjectionUsesResourceCapacity) {
 TEST_F(SerialKernelCapacityTest, AggregateUsesResourceCapacity) {
   checkSerialCapacity(/*is_agg=*/true);
 }
+
+class SelectedDenseAggregate : public ::testing::TestWithParam<ExecutorDeviceType> {};
+
+TEST_P(SelectedDenseAggregate, FragmentRowCounts) {
+  const auto device = GetParam();
+  if (skip_tests(device)) {
+    GTEST_SKIP() << "GPU not available";
+  }
+  ScopeGuard restore = [dense = g_enable_gpu_selected_dense_aggregate_payload_fetch,
+                        mapped = g_enable_gpu_aggregate_payload_host_mapping,
+                        pipeline = g_enable_result_reduction_pipeline,
+                        cache = g_use_query_resultset_cache,
+                        retry = g_allow_cpu_retry,
+                        step_retry = g_allow_query_step_cpu_retry] {
+    g_enable_gpu_selected_dense_aggregate_payload_fetch = dense;
+    g_enable_gpu_aggregate_payload_host_mapping = mapped;
+    g_enable_result_reduction_pipeline = pipeline;
+    g_use_query_resultset_cache = cache;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step_retry;
+  };
+  g_enable_gpu_aggregate_payload_host_mapping = g_enable_result_reduction_pipeline =
+      false;
+  g_use_query_resultset_cache = g_allow_cpu_retry = g_allow_query_step_cpu_retry = false;
+  run_ddl_statement(
+      "CREATE TABLE dense_fragment_counts (k INT, v BIGINT) "
+      "WITH (FRAGMENT_SIZE=3);");
+  ScopeGuard drop = [] { run_ddl_statement("DROP TABLE dense_fragment_counts;"); };
+  // The middle fragment brackets k=1 but contains no match.
+  QR::get()->runSQL(
+      "INSERT INTO dense_fragment_counts VALUES "
+      "(0,90),(1,17),(2,600), (0,210),(2,310),(0,410), "
+      "(1,NULL),(2,910),(1,53);",
+      ExecutorDeviceType::CPU);
+  const std::string sql =
+      "SELECT COUNT(*), COUNT(v), SUM(v), MAX(v) "
+      "FROM dense_fragment_counts WHERE k=1;";
+  for (const bool dense : {false, true}) {
+    SCOPED_TRACE(dense);
+    g_enable_gpu_selected_dense_aggregate_payload_fetch = dense;
+    const auto explain = QR::get()->runSelectQuery(sql, device, true, false, true);
+    const auto ir_row = explain->getRows()->getNextRow(true, true);
+    ASSERT_EQ(1u, ir_row.size());
+    const auto ir = boost::get<std::string>(v<NullableString>(ir_row.front()));
+    EXPECT_EQ(dense && device == ExecutorDeviceType::GPU,
+              ir.find("%selected_rowid = load i64") != std::string::npos);
+    auto rows = QR::get()->runSQL(sql, device);
+    const auto row = rows->getNextRow(false, false);
+    ASSERT_EQ(4u, row.size());
+    EXPECT_EQ(3, v<int64_t>(row[0]));
+    EXPECT_EQ(2, v<int64_t>(row[1]));
+    EXPECT_EQ(70, v<int64_t>(row[2]));
+    EXPECT_EQ(53, v<int64_t>(row[3]));
+    EXPECT_TRUE(rows->getNextRow(false, false).empty());
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(Device,
+                         SelectedDenseAggregate,
+                         ::testing::Values(ExecutorDeviceType::CPU,
+                                           ExecutorDeviceType::GPU),
+                         [](const auto& p) {
+                           return p.param == ExecutorDeviceType::CPU ? "CPU" : "GPU";
+                         });
 
 TEST(ArrayComparison, OrderedQuantifiersPreserveOperandDirection) {
   constexpr auto cpu = ExecutorDeviceType::CPU;

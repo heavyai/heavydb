@@ -3443,13 +3443,15 @@ bool is_selected_dense_supported_simple_qual(const Analyzer::Expr* expr,
 bool can_use_gpu_selected_dense_aggregate_payload_fetch(
     const RelAlgExecutionUnit& ra_exe_unit,
     const CompilationOptions& co) {
+  if (!g_enable_gpu_selected_dense_aggregate_payload_fetch ||
+      g_enable_gpu_aggregate_payload_host_mapping ||
+      co.device_type != ExecutorDeviceType::GPU) {
+    return false;
+  }
   const bool has_groupby =
       ra_exe_unit.groupby_exprs.size() > 1 ||
       (ra_exe_unit.groupby_exprs.size() == 1 && ra_exe_unit.groupby_exprs.front());
-  if (!g_enable_gpu_selected_dense_aggregate_payload_fetch ||
-      g_enable_gpu_aggregate_payload_host_mapping ||
-      co.device_type != ExecutorDeviceType::GPU || ra_exe_unit.estimator ||
-      ra_exe_unit.input_descs.size() != 1 ||
+  if (ra_exe_unit.estimator || ra_exe_unit.input_descs.size() != 1 ||
       ra_exe_unit.input_descs.front().getSourceType() != InputSourceType::TABLE ||
       !ra_exe_unit.join_quals.empty() || has_groupby ||
       ra_exe_unit.simple_quals.empty()) {
@@ -3493,13 +3495,8 @@ bool can_use_gpu_selected_dense_aggregate_payload_fetch(
 }
 
 void mark_gpu_selected_dense_aggregate_payload_columns(
-    PlanState* plan_state,
-    const RelAlgExecutionUnit& ra_exe_unit,
-    const CompilationOptions& co) {
-  if (!plan_state ||
-      !can_use_gpu_selected_dense_aggregate_payload_fetch(ra_exe_unit, co)) {
-    return;
-  }
+    PlanState& plan_state,
+    const RelAlgExecutionUnit& ra_exe_unit) {
   const auto& table_key = ra_exe_unit.input_descs.front().getTableKey();
   auto predicate_colvars = make_colvar_set();
   collect_colvars(ra_exe_unit.simple_quals, predicate_colvars, true);
@@ -3523,7 +3520,7 @@ void mark_gpu_selected_dense_aggregate_payload_columns(
     if (predicate_columns.count(column_key)) {
       continue;
     }
-    plan_state->addColumnToFetchSelectedDense(column_key);
+    plan_state.addColumnToFetchSelectedDense(column_key);
   }
 }
 
@@ -3968,8 +3965,9 @@ Executor::compileWorkUnit(const std::vector<InputTableInfo>& query_infos,
                                                     : agg_fnames.size();
 
   const bool is_group_by{query_mem_desc->isGroupBy()};
-  const bool use_selected_rowids =
-      !is_group_by && can_use_gpu_selected_dense_aggregate_payload_fetch(ra_exe_unit, co);
+  const bool selected_dense_payload =
+      can_use_gpu_selected_dense_aggregate_payload_fetch(ra_exe_unit, co);
+  const bool use_selected_rowids = !is_group_by && selected_dense_payload;
   auto [query_func, row_func_call] = is_group_by
                                          ? query_group_by_template(cgen_state_->module_,
                                                                    co.hoist_literals,
@@ -4035,7 +4033,9 @@ Executor::compileWorkUnit(const std::vector<InputTableInfo>& query_infos,
       buildJoinLoops(body_execution_unit, co, eo, query_infos, column_cache);
 
   plan_state_->allocateLocalColumnIds(ra_exe_unit.input_col_descs);
-  mark_gpu_selected_dense_aggregate_payload_columns(plan_state_.get(), ra_exe_unit, co);
+  if (selected_dense_payload) {
+    mark_gpu_selected_dense_aggregate_payload_columns(*plan_state_, ra_exe_unit);
+  }
   mark_gpu_host_mapped_aggregate_payload_columns(plan_state_.get(), ra_exe_unit, co);
   if (g_enable_result_reduction_pipeline && co.device_type == ExecutorDeviceType::GPU &&
       !ra_exe_unit.join_quals.empty() && ra_exe_unit.input_descs.size() > 1) {
