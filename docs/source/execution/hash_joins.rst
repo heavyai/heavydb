@@ -26,6 +26,29 @@ While it takes time and memory for the hash table to be generated, this up-front
 
 A failed hash join can sometimes automatically fall back to a loop join, such as when there isn't enough memory for the hash table to be built.
 
+Choosing and limiting a hash table
+----------------------------------
+
+With ranked bitmap joins disabled (the default), hash-key candidates at a join
+level are tried in the order supplied by the planner. The first usable candidate
+wins; any remaining conditions still have to match. This is not a guarantee that
+the optimizer preserves the textual order of SQL predicates or joins.
+
+Use ``max_join_hashtable_size(N)`` to limit a join hash table to ``N`` bytes.
+The limit is checked per device, not against the sum of all devices' allocations.
+It applies to a freshly built table and to a reusable table from an earlier
+query. For a perfect hash table the charge is its logical layout size, not the
+GPU allocator's rounded reservation. For example:
+
+.. code-block:: sql
+
+  SELECT /*+ max_join_hashtable_size(12) */ COUNT(*)
+  FROM cap_left a JOIN cap_right b ON a.k = b.k;
+
+If this join uses a one-to-one perfect table with three four-byte slots for build
+keys 1 and 3, twelve bytes fit exactly. A one-byte hint refuses that same table
+even after the twelve-byte query has warmed the cache.
+
 =================
 Hash Join Buffers
 =================

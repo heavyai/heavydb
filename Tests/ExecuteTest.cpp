@@ -14524,6 +14524,10 @@ TEST_F(Select, JoinHashSizeHintOnColdAndReusedTables) {
     for (const bool recycle : {false, true}) {
       SCOPED_TRACE(::testing::Message() << dt << " recycle=" << recycle);
       g_use_hashtable_cache = recycle;
+      const bool check_cpu_hit = dt == ExecutorDeviceType::CPU && recycle;
+      if (check_cpu_hit) {
+        QR::get()->clearCpuMemory();
+      }
       // A perfect one-to-one table for build keys 1 and 3 needs three 4-byte slots.
       const auto rows = count("max_join_hashtable_size(12)", dt);
       ASSERT_EQ(dt, rows->getDeviceType());
@@ -14531,7 +14535,23 @@ TEST_F(Select, JoinHashSizeHintOnColdAndReusedTables) {
       const auto row = rows->getNextRow(true, true);
       ASSERT_EQ(1u, row.size());
       EXPECT_EQ(1, v<int64_t>(row[0]));
+      std::shared_ptr<CacheItemMetric> metric;
+      size_t hits_before = 0;
+      if (check_cpu_hit) {
+        constexpr auto type = CacheItemType::PERFECT_HT;
+        constexpr auto device = DataRecyclerUtil::CPU_DEVICE_IDENTIFIER;
+        std::set<QueryPlanHash> visited;
+        const auto cached =
+            QR::get()->getCachedHashtableWithoutCacheKey(visited, type, device);
+        ASSERT_TRUE(std::get<1>(cached));
+        metric = QR::get()->getCacheItemMetric(std::get<0>(cached), type, device);
+        ASSERT_TRUE(metric);
+        hits_before = metric->getRefCount();
+      }
       EXPECT_THROW(count("max_join_hashtable_size(1)", dt), JoinHashTableTooBig);
+      if (metric) {
+        EXPECT_GT(metric->getRefCount(), hits_before);
+      }
       EXPECT_THROW(count("g_max_join_hashtable_size(1)", dt), JoinHashTableTooBig);
     }
   }
