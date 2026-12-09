@@ -171,6 +171,23 @@ std::string CachingFileMgr::getTableFileMgrPath(int32_t db_id, int32_t tb_id) co
 
 void CachingFileMgr::closeRemovePhysical() {
   {
+    // Detach pinned buffers before closing files: their retained FileInfo handles
+    // keep the files they need open past removal. Lock order is chunk index
+    // before files (same as deleteBufferUnlocked).
+    heavyai::unique_lock<heavyai::shared_mutex> chunk_write_lock(chunkIndexMutex_);
+    heavyai::shared_lock<heavyai::shared_mutex> files_read_lock(files_rw_mutex_);
+    for (auto it = chunkIndex_.begin(); it != chunkIndex_.end();) {
+      auto* buffer = it->second;
+      auto [db_id, tb_id] = get_table_prefix(it->first);
+      if (buffer->detachForDelete(
+              files_, num_reader_threads_, epoch(db_id, tb_id), false)) {
+        it = chunkIndex_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  {
     heavyai::unique_lock<heavyai::shared_mutex> write_lock(files_rw_mutex_);
     closePhysicalUnlocked();
   }
@@ -466,36 +483,71 @@ std::vector<ChunkKey> CachingFileMgr::getKeysForTable(int32_t db_id,
 FileInfo* CachingFileMgr::evictMetadataPages() {
   // Locks should already be in place before calling this method.
   FileInfo* file_info{nullptr};
-  auto key_to_evict = evict_chunk_or_fail(table_evict_alg_);
-  auto [db_id, tb_id] = get_table_prefix(key_to_evict);
-  const auto keys = getKeysForTable(db_id, tb_id);
-  for (const auto& key : keys) {
-    auto chunk_it = chunkIndex_.find(key);
-    CHECK(chunk_it != chunkIndex_.end());
-    auto& buf = chunk_it->second;
-    if (!file_info) {
-      // Return the FileInfo for the first file we are freeing a page from so that the
-      // caller does not have to search for a FileInfo guaranteed to have at least one
-      // free page.
-      CHECK(buf->getMetadataPage().pageVersions.size() > 0);
-      file_info =
-          getFileInfoForFileId(buf->getMetadataPage().pageVersions.front().page.fileId);
+  std::set<ChunkKey> skipped_table_keys;
+  while (!file_info) {
+    auto key_to_evict = evict_chunk_or_fail(table_evict_alg_);
+    auto [db_id, tb_id] = get_table_prefix(key_to_evict);
+    {
+      // getPageMutex_ is held by the caller, so the chunk index mutex cannot be
+      // taken here without inverting the chunk-index -> getPage lock order used
+      // by writeDirtyBuffers -> writeMetadata -> requestFreePage. The pin checks
+      // below are atomic under each buffer's pin_mutex_.
+      const auto keys = getKeysForTable(db_id, tb_id);
+      for (const auto& key : keys) {
+        auto chunk_it = chunkIndex_.find(key);
+        if (chunk_it == chunkIndex_.end()) {
+          // Removed by a concurrent delete between getKeysForTable and lookup.
+          continue;
+        }
+        auto& buf = chunk_it->second;
+        if (buf->getPinCount() > 0) {
+          // Buffer in use: detach still drops the index entry, but its pages are
+          // reclaimed asynchronously at unPin and cannot back this eviction.
+          deleteBufferUnlocked(chunk_it);
+          continue;
+        }
+        if (!file_info) {
+          // Return the FileInfo for the first file we are freeing a page from so that
+          // the caller does not have to search for a FileInfo guaranteed to have at
+          // least one free page.
+          CHECK(buf->getMetadataPage().pageVersions.size() > 0);
+          file_info = getFileInfoForFileId(
+              buf->getMetadataPage().pageVersions.front().page.fileId);
+        }
+        // We erase all pages and entries for the chunk, as without metadata all other
+        // entries are useless.
+        deleteBufferUnlocked(chunk_it);
+      }
     }
-    // We erase all pages and entries for the chunk, as without metadata all other
-    // entries are useless.
-    deleteBufferUnlocked(chunk_it);
+    if (!file_info) {
+      // Every buffer for this table is in use; requeue it and try another table.
+      CHECK(skipped_table_keys.insert(key_to_evict).second)
+          << "Disk cache could not evict a metadata page: all eviction candidates are "
+             "in use.";
+      table_evict_alg_.touchChunk(key_to_evict);
+      continue;
+    }
+    // Serialized datawrappers require metadata to be in the cache.
+    deleteWrapperFile(db_id, tb_id);
   }
-  // Serialized datawrappers require metadata to be in the cache.
-  deleteWrapperFile(db_id, tb_id);
   CHECK(file_info) << "FileInfo with freed page not found";
   return file_info;
 }
 
 FileInfo* CachingFileMgr::evictPages() {
   FileInfo* file_info{nullptr};
-  FileBuffer* buf{nullptr};
+  std::set<ChunkKey> skipped_keys;
   while (!file_info) {
-    buf = chunkIndex_.at(evict_chunk_or_fail(chunk_evict_alg_));
+    // See evictMetadataPages for why the chunk index mutex is not taken here:
+    // getPageMutex_ is already held and the pin check in freeChunkPages is
+    // atomic under the buffer's pin_mutex_.
+    auto key_to_evict = evict_chunk_or_fail(chunk_evict_alg_);
+    auto chunk_it = chunkIndex_.find(key_to_evict);
+    if (chunk_it == chunkIndex_.end()) {
+      // Already removed from the index by a concurrent delete.
+      continue;
+    }
+    auto* buf = chunk_it->second;
     CHECK(buf);
     if (!buf->hasDataPages()) {
       // This buffer contains no chunk data (metadata only, uninitialized, size == 0,
@@ -509,12 +561,19 @@ FileInfo* CachingFileMgr::evictPages() {
     // caller does not have to search for a FileInfo guaranteed to have at least one free
     // page.
     CHECK(buf->getMultiPage().front().pageVersions.size() > 0);
-    file_info = getFileInfoForFileId(
+    auto* candidate_file_info = getFileInfoForFileId(
         buf->getMultiPage().front().pageVersions.front().page.fileId);
+    if (buf->freeChunkPages() == 0) {
+      // The buffer is pinned: its pages cannot be reclaimed. Requeue it and try the
+      // next candidate; fail only when every candidate is in use.
+      CHECK(skipped_keys.insert(key_to_evict).second)
+          << "Disk cache could not evict a data page: all eviction candidates are in "
+             "use.";
+      touchKey(key_to_evict);
+      continue;
+    }
+    file_info = candidate_file_info;
   }
-  auto pages_freed = buf->freeChunkPages();
-  CHECK(pages_freed > 0) << "failed to evict a page";
-  CHECK(file_info) << "FileInfo with freed page not found";
   return file_info;
 }
 
@@ -698,7 +757,9 @@ std::optional<FileBuffer*> CachingFileMgr::getBufferIfExists(const ChunkKey& key
   if (chunk_it == chunkIndex_.end()) {
     return {};
   }
-  return getBufferUnlocked(key);
+  auto* buffer = getBufferUnlocked(key);
+  buffer->pin();
+  return buffer;
 }
 
 ChunkKeyToChunkMap::iterator CachingFileMgr::deleteBufferUnlocked(

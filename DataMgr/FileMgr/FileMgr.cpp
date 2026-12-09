@@ -141,9 +141,14 @@ FileMgr::FileMgr(const size_t page_size, const size_t metadata_page_size)
     , metadata_page_size_(metadata_page_size) {}
 
 FileMgr::~FileMgr() {
-  // free memory used by FileInfo objects
-  for (auto chunkIt = chunkIndex_.begin(); chunkIt != chunkIndex_.end(); ++chunkIt) {
-    delete chunkIt->second;
+  // Buffers still pinned by an external owner are detached instead of freed so
+  // their last unPin reclaims them. Unpinned buffers are deleted here.
+  for (auto chunk_it = chunkIndex_.begin(); chunk_it != chunkIndex_.end();) {
+    auto* buffer = chunk_it->second;
+    if (!buffer->detachForDelete(files_, num_reader_threads_, epoch(), false)) {
+      delete buffer;
+    }
+    chunk_it = chunkIndex_.erase(chunk_it);
   }
 
   files_.clear();
@@ -1451,7 +1456,7 @@ void FileMgr::openExistingFilesFromManifest(const std::vector<FileMetadata>& dat
   heavyai::unique_lock<heavyai::shared_mutex> write_lock(files_rw_mutex_);
   for (const auto& data_file : data_files) {
     FILE* f = open(data_file.file_path);
-    auto file_info = std::make_unique<FileInfo>(this,
+    auto file_info = std::make_shared<FileInfo>(this,
                                                 data_file.file_id,
                                                 f,
                                                 data_file.page_size,
@@ -1595,6 +1600,11 @@ void FileMgr::init(const std::string& dataPathToConvertFrom,
 
 void FileMgr::closePhysicalUnlocked() {
   for (const auto& [idx, file_info] : files_) {
+    if (file_info.use_count() > 1) {
+      // Retained by a detached buffer; its file is closed when the last
+      // reference is released.
+      continue;
+    }
     if (file_info->f) {
       close(file_info->f);
       file_info->f = nullptr;
@@ -1613,11 +1623,31 @@ void FileMgr::closePhysicalUnlocked() {
 }
 
 void FileMgr::closeRemovePhysical() {
-  heavyai::unique_lock<heavyai::shared_mutex> write_lock(files_rw_mutex_);
   auto path = getFileMgrBasePath();
   readOnlyCheck("rename file", path);
 
-  closePhysicalUnlocked();
+  {
+    // Detach pinned buffers before closing files: their retained FileInfo
+    // handles keep the files they need open past the rename. Lock order is
+    // chunk index before files (same as deleteBufferUnlocked).
+    heavyai::unique_lock<heavyai::shared_mutex> chunk_index_write_lock(chunkIndexMutex_);
+    heavyai::shared_lock<heavyai::shared_mutex> files_read_lock(files_rw_mutex_);
+    for (auto it = chunkIndex_.begin(); it != chunkIndex_.end();) {
+      auto* buffer = it->second;
+      auto [db_id, tb_id] = get_table_prefix(it->first);
+      if (buffer->detachForDelete(
+              files_, num_reader_threads_, epoch(db_id, tb_id), false)) {
+        it = chunkIndex_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+
+  {
+    heavyai::unique_lock<heavyai::shared_mutex> write_lock(files_rw_mutex_);
+    closePhysicalUnlocked();
+  }
   /* rename for later deletion the directory containing table related data */
   File_Namespace::renameForDelete(path);
 }
@@ -1951,10 +1981,20 @@ void FileMgr::deleteBuffer(const ChunkKey& key, const bool purge) {
 ChunkKeyToChunkMap::iterator FileMgr::deleteBufferUnlocked(
     const ChunkKeyToChunkMap::iterator chunk_it,
     const bool purge) {
-  if (purge) {
-    chunk_it->second->freePages();
+  auto* buffer = chunk_it->second;
+  auto [db_id, tb_id] = get_table_prefix(chunk_it->first);
+  // Reads the file map under a shared files lock: detachForDelete snapshots shared
+  // FileInfo handles out of it while createFileInfo may be mutating it elsewhere.
+  heavyai::shared_lock<heavyai::shared_mutex> files_read_lock(files_rw_mutex_);
+  if (buffer->detachForDelete(files_, num_reader_threads_, epoch(db_id, tb_id), purge)) {
+    // Pinned: drop the index entry immediately so a recreated key resolves to a
+    // fresh buffer. The detached buffer frees itself on its last unPin.
+    return chunkIndex_.erase(chunk_it);
   }
-  delete chunk_it->second;
+  if (purge) {
+    buffer->freePages();
+  }
+  delete buffer;
   return chunkIndex_.erase(chunk_it);
 }
 
@@ -1978,7 +2018,9 @@ void FileMgr::deleteBuffersWithPrefix(const ChunkKey& keyPrefix, const bool purg
 
 FileBuffer* FileMgr::getBuffer(const ChunkKey& key, const size_t num_bytes) {
   heavyai::shared_lock<heavyai::shared_mutex> chunk_index_read_lock(chunkIndexMutex_);
-  return getBufferUnlocked(key, num_bytes);
+  auto* buffer = getBufferUnlocked(key, num_bytes);
+  buffer->pin();
+  return buffer;
 }
 
 FileBuffer* FileMgr::getBufferUnlocked(const ChunkKey& key,
@@ -2005,6 +2047,7 @@ void FileMgr::fetchBuffer(const ChunkKey& key,
                << ")";
   }
   chunk->copyTo(destBuffer, numBytes);
+  chunk->unPin();
 }
 
 FileBuffer* FileMgr::putBuffer(const ChunkKey& key,
@@ -2189,7 +2232,7 @@ FileInfo* FileMgr::openExistingFile(const std::string& path,
                                     const size_t numPages,
                                     std::vector<HeaderInfo>& headerVec) {
   FILE* f = open(path);
-  auto file_info = std::make_unique<FileInfo>(this,
+  auto file_info = std::make_shared<FileInfo>(this,
                                               fileId,
                                               f,
                                               pageSize,
@@ -2223,7 +2266,7 @@ FileInfo* FileMgr::createFileInfo(const size_t pageSize, const size_t numPages) 
 
   // instantiate a new FileInfo for the newly created file
   int32_t fileId = nextFileId_++;
-  auto fInfo = std::make_unique<FileInfo>(this,
+  auto fInfo = std::make_shared<FileInfo>(this,
                                           fileId,
                                           f,
                                           pageSize,

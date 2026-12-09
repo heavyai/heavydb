@@ -145,7 +145,128 @@ FileBuffer::~FileBuffer() {
   // NOP
 }
 
+int FileBuffer::pin() {
+  std::lock_guard<std::recursive_mutex> lock(pin_mutex_);
+  CHECK(!pending_delete_ || pin_count_ > 0)
+      << "Attempted to pin a FileBuffer that is pending deletion";
+  return ++pin_count_;
+}
+
+int FileBuffer::unPin() {
+  bool delete_self{false};
+  int new_count;
+  {
+    std::lock_guard<std::recursive_mutex> lock(pin_mutex_);
+    CHECK_GT(pin_count_, 0);
+    new_count = --pin_count_;
+    delete_self = pending_delete_ && (pin_count_ == 0);
+  }
+  if (delete_self) {
+    reclaimDetachedBuffer();
+  }
+  return new_count;
+}
+
+int FileBuffer::getPinCount() {
+  std::lock_guard<std::recursive_mutex> lock(pin_mutex_);
+  return pin_count_;
+}
+
+void FileBuffer::unPinAndFreeChunkPages() {
+  bool reclaim{false};
+  {
+    std::lock_guard<std::recursive_mutex> lock(pin_mutex_);
+    CHECK_GT(pin_count_, 0);
+    reclaim = pending_delete_ && (pin_count_ == 1);
+    if (!reclaim) {
+      --pin_count_;
+      if (pin_count_ == 0) {
+        // Pages are only reclaimable while unpinned, so free them here while
+        // pin_mutex_ is held rather than in a separate unguarded call.
+        freeChunkPages();
+      }
+    }
+  }
+  if (reclaim) {
+    // reclaimDetachedBuffer frees all pages and deletes this object.
+    unPin();
+  }
+}
+
+bool FileBuffer::isDetached() const {
+  std::lock_guard<std::recursive_mutex> lock(pin_mutex_);
+  return detached_;
+}
+
+bool FileBuffer::detachForDelete(
+    const std::map<int32_t, std::shared_ptr<FileInfo>>& file_infos,
+    const size_t num_reader_threads,
+    const int32_t epoch,
+    const bool purge) {
+  std::lock_guard<std::recursive_mutex> lock(pin_mutex_);
+  CHECK(!detached_);
+  if (pin_count_ == 0) {
+    return false;
+  }
+  // Retain the FileInfo handles for every page this buffer references so that it
+  // remains readable after its index entry is gone and its manager is destroyed.
+  auto retain_file = [this, &file_infos](const int32_t file_id) {
+    if (file_id >= 0) {
+      auto it = file_infos.find(file_id);
+      if (it != file_infos.end()) {
+        retained_file_infos_.emplace(it->first, it->second);
+      }
+    }
+  };
+  for (const auto& epoched_page : metadataPages_.pageVersions) {
+    retain_file(epoched_page.page.fileId);
+  }
+  for (const auto& multi_page : multiPages_) {
+    for (const auto& epoched_page : multi_page.pageVersions) {
+      retain_file(epoched_page.page.fileId);
+    }
+  }
+  retained_num_reader_threads_ = num_reader_threads;
+  retained_epoch_ = epoch;
+  detached_ = true;
+  pending_delete_ = true;
+  purge_on_release_ = purge;
+  return true;
+}
+
+void FileBuffer::reclaimDetachedBuffer() {
+  CHECK(detached_);
+  CHECK(pending_delete_);
+  if (purge_on_release_) {
+    freePages();
+  }
+  delete this;
+}
+
+std::shared_ptr<FileInfo> FileBuffer::getSharedFileInfoForFileId(
+    const int32_t file_id) const {
+  std::lock_guard<std::recursive_mutex> lock(pin_mutex_);
+  if (detached_) {
+    auto it = retained_file_infos_.find(file_id);
+    CHECK(it != retained_file_infos_.end())
+        << "Detached FileBuffer is missing retained FileInfo for file " << file_id;
+    return it->second;
+  }
+  return fm_->getSharedFileInfoForFileId(file_id);
+}
+
+FILE* FileBuffer::getFileForFileId(const int32_t file_id) const {
+  return getSharedFileInfoForFileId(file_id)->f;
+}
+
+size_t FileBuffer::getNumReaderThreads() const {
+  std::lock_guard<std::recursive_mutex> lock(pin_mutex_);
+  return detached_ ? retained_num_reader_threads_ : fm_->getNumReaderThreads();
+}
+
 void FileBuffer::reserve(const size_t numBytes) {
+  std::lock_guard<std::recursive_mutex> lock(pin_mutex_);
+  CHECK(!detached_) << "Cannot reserve on a detached FileBuffer";
   checkMetadataWriteAllowed();
   if (isStorageCompressed()) {
     // Compressed payloads are replaced atomically after recompression. Reserving by
@@ -757,12 +878,36 @@ void FileBuffer::freePage(const Page& page) {
 }
 
 void FileBuffer::freePage(const Page& page, const bool isRolloff) {
+  std::lock_guard<std::recursive_mutex> lock(pin_mutex_);
+  if (detached_) {
+    // The owning FileMgr may be gone, so mark the page free directly on the
+    // retained file handle instead of routing through FileMgr::free_page.
+    auto file_info = getSharedFileInfoForFileId(page.fileId);
+    CHECK(file_info);
+    int32_t epoch_freed_page[2] = {
+        isRolloff ? ROLLOFF_CONTINGENT : DELETE_CONTINGENT, retained_epoch_};
+    {
+      std::lock_guard<std::shared_mutex> io_lock(file_info->readWriteMutex_);
+      file_info->isDirty = true;
+      File_Namespace::write(file_info->f,
+                            page.pageNum * file_info->pageSize + sizeof(int32_t),
+                            sizeof(epoch_freed_page),
+                            reinterpret_cast<const int8_t*>(epoch_freed_page));
+    }
+    file_info->freePageDeferred(page.pageNum);
+    return;
+  }
   FileInfo* fileInfo = fm_->getFileInfoForFileId(page.fileId);
   CHECK(fileInfo);
   fileInfo->freePage(page.pageNum, isRolloff, getFileMgrEpoch());
 }
 
 size_t FileBuffer::freeMetadataPages() {
+  std::lock_guard<std::recursive_mutex> lock(pin_mutex_);
+  if (pin_count_ > 0) {
+    // Pages of a buffer in use cannot be reclaimed.
+    return 0;
+  }
   size_t num_pages_freed = metadataPages_.pageVersions.size();
   for (auto metaPageIt = metadataPages_.pageVersions.begin();
        metaPageIt != metadataPages_.pageVersions.end();
@@ -776,6 +921,11 @@ size_t FileBuffer::freeMetadataPages() {
 }
 
 size_t FileBuffer::freeChunkPages() {
+  std::lock_guard<std::recursive_mutex> lock(pin_mutex_);
+  if (pin_count_ > 0) {
+    // Pages of a buffer in use cannot be reclaimed.
+    return 0;
+  }
   size_t num_pages_freed = multiPages_.size();
   for (auto multiPageIt = multiPages_.begin(); multiPageIt != multiPages_.end();
        ++multiPageIt) {
@@ -804,6 +954,12 @@ void FileBuffer::freePagesBeforeEpochForMultiPage(MultiPage& multiPage,
 }
 
 void FileBuffer::freePagesBeforeEpoch(const int32_t targetEpoch) {
+  std::lock_guard<std::recursive_mutex> lock(pin_mutex_);
+  if (pin_count_ > 0 || detached_) {
+    // Version pages of a buffer in use cannot be reclaimed, and a detached
+    // buffer may not touch its former FileMgr.
+    return;
+  }
   // This method is only safe to be called within a checkpoint, after the sync and epoch
   // increment where a failure at any point32_t in the process would lead to a safe
   // rollback
@@ -835,7 +991,6 @@ void FileBuffer::freePagesBeforeEpoch(const int32_t targetEpoch) {
 }
 
 struct readThreadDS {
-  FileMgr* t_fm;       // ptr to FileMgr
   size_t t_startPage;  // start page for the thread
   size_t t_endPage;    // last page for the thread
   int8_t* t_curPtr;    // pointer to the current location of the target for the thread
@@ -859,7 +1014,8 @@ static size_t readForThread(FileBuffer* fileBuffer, const readThreadDS threadDS)
     CHECK((*threadDS.multiPages)[pageNum].pageSize == fileBuffer->pageSize());
     Page page = (*threadDS.multiPages)[pageNum].current().page;
 
-    FileInfo* fileInfo = threadDS.t_fm->getFileInfoForFileId(page.fileId);
+    auto file_info = fileBuffer->getSharedFileInfoForFileId(page.fileId);
+    FileInfo* fileInfo = file_info.get();
     CHECK(fileInfo);
 
     // Read the page into the destination (dst) buffer at its
@@ -943,7 +1099,7 @@ std::vector<FileBufferReadSpan> FileBuffer::getPhysicalReadSpans(
     const auto& multi_page = multiPages_[logical_page];
     CHECK_EQ(multi_page.pageSize, pageSize_);
     Page page = multi_page.current().page;
-    auto file_info = fm_->getFileInfoForFileId(page.fileId);
+    auto file_info = getSharedFileInfoForFileId(page.fileId).get();
     CHECK(file_info);
 
     FileBufferReadSpan next_span;
@@ -999,7 +1155,7 @@ void FileBuffer::read(int8_t* const dst,
     LOG(FATAL) << "Unsupported Buffer type";
   }
   if (numBytes != 0) {
-    readWithReaderThreads(dst, numBytes, offset, fm_->getNumReaderThreads());
+    readWithReaderThreads(dst, numBytes, offset, getNumReaderThreads());
   }
 }
 
@@ -1098,7 +1254,6 @@ void FileBuffer::readPhysicalWithReaderThreads(int8_t* const dst,
 
   /* set threadDS for the first thread */
   readThreadDS threadDS;
-  threadDS.t_fm = fm_;
   threadDS.t_startPage = offset / pageDataSize_;
   if (numExtraPages > 0) {
     threadDS.t_endPage = threadDS.t_startPage + numPagesPerThread + 1;
@@ -1129,7 +1284,6 @@ void FileBuffer::readPhysicalWithReaderThreads(int8_t* const dst,
           std::async(std::launch::async, readForThread, this, threadDSArr[i]));
 
       // calculate elements of threadDS
-      threadDS.t_fm = fm_;
       threadDS.t_isFirstPage = false;
       threadDS.t_curPtr += bytesLeftForThread;
       threadDS.t_startPage +=
@@ -1354,10 +1508,12 @@ void FileBuffer::copyPage(Page& srcPage,
                           Page& destPage,
                           const size_t numBytes,
                           const size_t offset) {
+  std::lock_guard<std::recursive_mutex> lock(pin_mutex_);
+  CHECK(!detached_) << "Cannot copy pages on a detached FileBuffer";
   CHECK_LE(offset, pageDataSize_);
   CHECK_LE(numBytes, pageDataSize_ - offset);
-  FileInfo* srcFileInfo = fm_->getFileInfoForFileId(srcPage.fileId);
-  FileInfo* destFileInfo = fm_->getFileInfoForFileId(destPage.fileId);
+  FileInfo* srcFileInfo = getSharedFileInfoForFileId(srcPage.fileId).get();
+  FileInfo* destFileInfo = getSharedFileInfoForFileId(destPage.fileId).get();
 
   int8_t* buffer = reinterpret_cast<int8_t*>(checked_malloc(numBytes));
   ScopeGuard guard = [&buffer] { free(buffer); };
@@ -1384,6 +1540,8 @@ void FileBuffer::copyPage(Page& srcPage,
 }
 
 Page FileBuffer::addNewMultiPage(const int32_t epoch) {
+  std::lock_guard<std::recursive_mutex> lock(pin_mutex_);
+  CHECK(!detached_) << "Cannot allocate pages on a detached FileBuffer";
   Page page = fm_->requestFreePage(pageSize_, false);
   MultiPage multiPage(pageSize_);
   multiPage.push(page, epoch);
@@ -1404,7 +1562,7 @@ void FileBuffer::writeHeader(Page& page,
   std::copy(chunkKey_.begin(), chunkKey_.end(), header.begin() + 1);
   header[intHeaderSize - 2] = pageId;
   header[intHeaderSize - 1] = epoch;
-  FileInfo* fileInfo = fm_->getFileInfoForFileId(page.fileId);
+  FileInfo* fileInfo = getSharedFileInfoForFileId(page.fileId).get();
   size_t pageSize = writeMetadata ? metadataPageSize_ : pageSize_;
   fileInfo->write(
       checked_page_offset(page.pageNum, pageSize, 0, "FileBuffer header offset overflow"),
@@ -1418,7 +1576,7 @@ void FileBuffer::readMetadata(const Page& page) {
                              show_chunk(chunkKey_));
   }
   std::vector<int8_t> payload(metadataPageSize_ - reservedHeaderSize_);
-  auto* file_info = fm_->getFileInfoForFileId(page.fileId);
+  auto* file_info = getSharedFileInfoForFileId(page.fileId).get();
   CHECK(file_info);
   const auto payload_offset = checked_size_add(
       checked_size_multiply(
@@ -1449,7 +1607,9 @@ void FileBuffer::readMetadataPayload(FILE* f, const size_t payload_capacity) {
     throw std::invalid_argument("Cannot read FileBuffer metadata from a null stream.");
   }
   const auto metadata_error = [this](const std::string& detail) {
-    return std::runtime_error(detail + " for " + fm_->describeSelf());
+    return std::runtime_error(detail + " for " +
+                              (detached_ ? std::string("detached FileBuffer")
+                                         : fm_->describeSelf()));
   };
   const auto payload_start = ftell(f);
   if (payload_start < 0) {
@@ -1778,7 +1938,12 @@ void FileBuffer::writeMetadata(const int32_t epoch) {
 }
 
 void FileBuffer::writeMetadata(const int32_t epoch, bool sidecar_only) {
-  if (sidecar_only) {
+  std::lock_guard<std::recursive_mutex> lock(pin_mutex_);
+  CHECK(!detached_) << "Cannot write metadata on a detached FileBuffer";
+  // A pinned buffer is in active use: its existing metadata pages must not be
+  // freed out from under the holder. Fall through to page-based metadata so the
+  // conversion defers until the buffer is unpinned.
+  if (sidecar_only && pin_count_ == 0) {
     freeMetadataPages();
     metadataSidecarOnly_ = true;
     initial_sidecar_metadata_ = false;
@@ -1811,7 +1976,7 @@ void FileBuffer::writeMetadata(const int32_t epoch, bool sidecar_only) {
   }
   Page page = fm_->requestFreePage(metadataPageSize_, true);
   writeHeader(page, -1, epoch, true);
-  auto* file_info = fm_->getFileInfoForFileId(page.fileId);
+  auto* file_info = getSharedFileInfoForFileId(page.fileId).get();
   CHECK(file_info);
   const auto payload_offset = checked_size_add(
       checked_size_multiply(
@@ -2284,7 +2449,7 @@ void FileBuffer::finalizePendingStorageCompression(const int32_t epoch) {
   std::vector<int8_t> logical_payload(size_);
   if (!logical_payload.empty()) {
     readPhysicalWithReaderThreads(
-        logical_payload.data(), logical_payload.size(), 0, fm_->getNumReaderThreads());
+        logical_payload.data(), logical_payload.size(), 0, getNumReaderThreads());
     writeCompressedPayload(logical_payload.data(),
                            logical_payload.size(),
                            epoch,
@@ -2306,6 +2471,8 @@ void FileBuffer::append(int8_t* src,
                         const size_t numBytes,
                         const MemoryLevel srcBufferType,
                         const int32_t deviceId) {
+  std::lock_guard<std::recursive_mutex> lock(pin_mutex_);
+  CHECK(!detached_) << "Cannot append to a detached FileBuffer";
   CHECK(srcBufferType == CPU_LEVEL) << "Unsupported Buffer type";
   checkMetadataWriteAllowed();
   if (numBytes > std::numeric_limits<size_t>::max() - size_) {
@@ -2350,7 +2517,7 @@ void FileBuffer::append(int8_t* src,
       page = multiPages_[pageNum].current().page;
     }
     CHECK(page.fileId >= 0);  // make sure page was initialized
-    FileInfo* fileInfo = fm_->getFileInfoForFileId(page.fileId);
+    FileInfo* fileInfo = getSharedFileInfoForFileId(page.fileId).get();
     size_t bytesWritten;
     if (pageNum == startPage) {
       bytesWritten = fileInfo->write(
@@ -2382,6 +2549,8 @@ void FileBuffer::write(int8_t* src,
                        const size_t offset,
                        const MemoryLevel srcBufferType,
                        const int32_t deviceId) {
+  std::lock_guard<std::recursive_mutex> lock(pin_mutex_);
+  CHECK(!detached_) << "Cannot write to a detached FileBuffer";
   CHECK(srcBufferType == CPU_LEVEL) << "Unsupported Buffer type";
   checkMetadataWriteAllowed();
   if (numBytes > std::numeric_limits<size_t>::max() - offset) {
@@ -2472,7 +2641,7 @@ void FileBuffer::write(int8_t* src,
       page = multiPages_[pageNum].current().page;
     }
     CHECK(page.fileId >= 0);  // make sure page was initialized
-    FileInfo* fileInfo = fm_->getFileInfoForFileId(page.fileId);
+    FileInfo* fileInfo = getSharedFileInfoForFileId(page.fileId).get();
     size_t bytesWritten;
     if (pageNum == startPage) {
       bytesWritten = fileInfo->write(
@@ -2505,6 +2674,10 @@ void FileBuffer::write(int8_t* src,
 }
 
 int32_t FileBuffer::getFileMgrEpoch() {
+  std::lock_guard<std::recursive_mutex> lock(pin_mutex_);
+  if (detached_) {
+    return retained_epoch_;
+  }
   auto [db_id, tb_id] = get_table_prefix(chunkKey_);
   return fm_->epoch(db_id, tb_id);
 }

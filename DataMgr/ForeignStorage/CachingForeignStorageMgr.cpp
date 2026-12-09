@@ -16,6 +16,7 @@
 #include "ParquetDataWrapper.h"
 #endif
 #include "Shared/misc.h"
+#include "Shared/scope.h"
 
 namespace foreign_storage {
 
@@ -44,14 +45,20 @@ void CachingForeignStorageMgr::populateChunkBuffersSafely(
     // clear any partially loaded but failed chunks (there may be some
     // fully-loaded chunks as well but they will be cleared conservatively
     // anyways)
-    for (const auto& [chunk_key, buffer] : required_buffers) {
+    // anyways). Buffers are pinned by the caller; unPinAndFreeChunkPages
+    // releases each pin and frees its pages atomically (a pinned buffer's
+    // pages cannot be reclaimed, and the buffer itself may be reclaimed by the
+    // unPin). The entry is nulled so the caller does not release it again.
+    for (auto& [chunk_key, buffer] : required_buffers) {
       if (auto file_buffer = dynamic_cast<File_Namespace::FileBuffer*>(buffer)) {
-        file_buffer->freeChunkPages();
+        file_buffer->unPinAndFreeChunkPages();
+        buffer = nullptr;
       }
     }
-    for (const auto& [chunk_key, buffer] : optional_buffers) {
+    for (auto& [chunk_key, buffer] : optional_buffers) {
       if (auto file_buffer = dynamic_cast<File_Namespace::FileBuffer*>(buffer)) {
-        file_buffer->freeChunkPages();
+        file_buffer->unPinAndFreeChunkPages();
+        buffer = nullptr;
       }
     }
 
@@ -82,6 +89,7 @@ void CachingForeignStorageMgr::fetchBuffer(const ChunkKey& chunk_key,
 
   AbstractBuffer* buffer = disk_cache_->getCachedChunkIfExists(chunk_key);
   if (buffer) {
+    ScopeGuard unpin_cached([buffer] { buffer->unPin(); });
     chunk_size_validator.validateChunkSize(buffer);
     buffer->copyTo(destination_buffer, num_bytes);
     return;
@@ -107,6 +115,21 @@ void CachingForeignStorageMgr::fetchBuffer(const ChunkKey& chunk_key,
     auto optional_buffers = disk_cache_->getChunkBuffersForCaching(optional_set);
     auto required_buffers = disk_cache_->getChunkBuffersForCaching(column_keys);
     CHECK(required_buffers.find(chunk_key) != required_buffers.end());
+    // Buffers returned by getChunkBuffersForCaching are pinned; the pins keep them
+    // alive through population and the copy below. On populate failure the pins
+    // are consumed (entries nulled) inside populateChunkBuffersSafely.
+    ScopeGuard unpin_buffers([&required_buffers, &optional_buffers] {
+      for (auto& [key, buffer] : required_buffers) {
+        if (buffer) {
+          buffer->unPin();
+        }
+      }
+      for (auto& [key, buffer] : optional_buffers) {
+        if (buffer) {
+          buffer->unPin();
+        }
+      }
+    });
     populateChunkBuffersSafely(data_wrapper, required_buffers, optional_buffers);
 
     AbstractBuffer* buffer = required_buffers.at(chunk_key);
@@ -307,6 +330,18 @@ void CachingForeignStorageMgr::refreshChunksInCacheByFragment(
         if (chunk_keys_in_fragment.size() > 0) {
           auto required_buffers =
               disk_cache_->getChunkBuffersForCaching(chunk_keys_in_fragment);
+          ScopeGuard unpin_buffers([&required_buffers, &optional_buffers] {
+            for (auto& [key, buffer] : required_buffers) {
+              if (buffer) {
+                buffer->unPin();
+              }
+            }
+            for (auto& [key, buffer] : optional_buffers) {
+              if (buffer) {
+                buffer->unPin();
+              }
+            }
+          });
           populateChunkBuffersSafely(
               *getDataWrapper(table_key), required_buffers, optional_buffers);
           chunk_keys_in_fragment.clear();
@@ -328,7 +363,9 @@ void CachingForeignStorageMgr::refreshChunksInCacheByFragment(
         fragment_id = chunk_key[CHUNK_KEY_FRAGMENT_IDX];
       }
       // Key may have been cached during scan
-      if (disk_cache_->getCachedChunkIfExists(chunk_key) == nullptr) {
+      if (auto cached = disk_cache_->getCachedChunkIfExists(chunk_key)) {
+        cached->unPin();
+      } else {
         auto column_keys = get_column_key_set(chunk_key);
         chunk_keys_in_fragment.insert(column_keys.begin(), column_keys.end());
         chunk_keys_to_be_cached.insert(column_keys.begin(), column_keys.end());
@@ -338,6 +375,18 @@ void CachingForeignStorageMgr::refreshChunksInCacheByFragment(
   if (chunk_keys_in_fragment.size() > 0) {
     auto required_buffers =
         disk_cache_->getChunkBuffersForCaching(chunk_keys_in_fragment);
+    ScopeGuard unpin_buffers([&required_buffers, &optional_buffers] {
+      for (auto& [key, buffer] : required_buffers) {
+        if (buffer) {
+          buffer->unPin();
+        }
+      }
+      for (auto& [key, buffer] : optional_buffers) {
+        if (buffer) {
+          buffer->unPin();
+        }
+      }
+    });
     populateChunkBuffersSafely(
         *getDataWrapper(table_key), required_buffers, optional_buffers);
   }
@@ -439,7 +488,12 @@ size_t CachingForeignStorageMgr::getBufferSize(const ChunkKey& key) const {
 }
 
 bool CachingForeignStorageMgr::isChunkCached(const ChunkKey& chunk_key) const {
-  return disk_cache_->getCachedChunkIfExists(chunk_key) != nullptr;
+  auto cached = disk_cache_->getCachedChunkIfExists(chunk_key);
+  if (cached) {
+    cached->unPin();
+    return true;
+  }
+  return false;
 }
 
 void CachingForeignStorageMgr::evictChunkFromCache(const ChunkKey& chunk_key) {

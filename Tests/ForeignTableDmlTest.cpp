@@ -7361,9 +7361,9 @@ class RefreshForeignTableTest : public ForeignTableTest {
   }
 
   bool isChunkAndMetadataCached(const ChunkKey& chunk_key) {
-    if (cache->getCachedChunkIfExists(chunk_key) != nullptr &&
-        cache->isMetadataCached(chunk_key)) {
-      return true;
+    if (auto* cached = cache->getCachedChunkIfExists(chunk_key)) {
+      cached->unPin();
+      return cache->isMetadataCached(chunk_key);
     }
     return false;
   }
@@ -7398,9 +7398,9 @@ class RefreshTests : public ForeignTableTest, public TempDirManager {
   }
 
   bool isChunkAndMetadataCached(const ChunkKey& chunk_key) {
-    if (cache_->getCachedChunkIfExists(chunk_key) != nullptr &&
-        cache_->isMetadataCached(chunk_key)) {
-      return true;
+    if (auto* cached = cache_->getCachedChunkIfExists(chunk_key)) {
+      cached->unPin();
+      return cache_->isMetadataCached(chunk_key);
     }
     return false;
   }
@@ -7717,7 +7717,9 @@ class RefreshParamTests : public RefreshTests,
   void assertExpectedCacheStatePostScan(ChunkKey& chunk_key) {
     bool cache_on_scan = (wrapper_type_ == "csv" || is_regex(wrapper_type_));
     if (cache_on_scan) {
-      ASSERT_NE(cache_->getCachedChunkIfExists(chunk_key), nullptr);
+      auto* cached = cache_->getCachedChunkIfExists(chunk_key);
+      ASSERT_NE(cached, nullptr);
+      cached->unPin();
     } else {
       ASSERT_EQ(cache_->getCachedChunkIfExists(chunk_key), nullptr);
     }

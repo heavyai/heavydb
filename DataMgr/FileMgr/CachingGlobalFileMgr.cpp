@@ -85,7 +85,14 @@ void CachingGlobalFileMgr::fetchBuffer(const ChunkKey& chunk_key,
     CHECK(has_table_prefix(chunk_key));
     auto [db, table_id] = get_table_prefix(chunk_key);
     auto file_mgr = GlobalFileMgr::findFileMgr(db, table_id);
-    if (file_mgr && file_mgr->getBuffer(chunk_key)->isDirty()) {
+    bool storage_buffer_dirty{false};
+    if (file_mgr) {
+      // getBuffer returns a pinned buffer; release the pin after the check.
+      auto* storage_buffer = file_mgr->getBuffer(chunk_key);
+      storage_buffer_dirty = storage_buffer->isDirty();
+      storage_buffer->unPin();
+    }
+    if (storage_buffer_dirty) {
       // It is possible for the fragmenter to write data to a FileBuffer and then attempt
       // to fetch that bufer without checkpointing. In that case the cache will not have
       // been updated and the cached buffer will be out of date, so we need to fetch the
@@ -95,6 +102,7 @@ void CachingGlobalFileMgr::fetchBuffer(const ChunkKey& chunk_key,
       AbstractBuffer* buffer = disk_cache_->getCachedChunkIfExists(chunk_key);
       if (buffer) {
         buffer->copyTo(destination_buffer, num_bytes);
+        buffer->unPin();
       } else {
         GlobalFileMgr::fetchBuffer(chunk_key, destination_buffer, num_bytes);
         disk_cache_->putBuffer(chunk_key, destination_buffer, num_bytes);
@@ -120,11 +128,17 @@ void CachingGlobalFileMgr::checkpoint() {
   {
     heavyai::shared_lock<heavyai::shared_mutex> read_lock(cached_chunk_keys_mutex_);
     for (const auto& key : cached_chunk_keys_) {
-      if (isChunkPrefixCacheable(key) && GlobalFileMgr::getBuffer(key)->isDirty()) {
-        tables_to_checkpoint.emplace(get_table_prefix(key));
-        foreign_storage::ForeignStorageBuffer temp_buf;
-        GlobalFileMgr::fetchBuffer(key, &temp_buf, 0);
-        disk_cache_->putBuffer(key, &temp_buf);
+      if (isChunkPrefixCacheable(key)) {
+        // getBuffer returns a pinned buffer; release the pin after the check.
+        auto* buffer = GlobalFileMgr::getBuffer(key);
+        auto is_dirty = buffer->isDirty();
+        buffer->unPin();
+        if (is_dirty) {
+          tables_to_checkpoint.emplace(get_table_prefix(key));
+          foreign_storage::ForeignStorageBuffer temp_buf;
+          GlobalFileMgr::fetchBuffer(key, &temp_buf, 0);
+          disk_cache_->putBuffer(key, &temp_buf);
+        }
       }
     }
   }
@@ -147,7 +161,11 @@ void CachingGlobalFileMgr::checkpoint(const int db_id, const int tb_id) {
       for (auto&& chunk_key_it = cached_chunk_keys_.lower_bound(chunk_prefix);
            chunk_key_it != end_it;
            ++chunk_key_it) {
-        if (GlobalFileMgr::getBuffer(*chunk_key_it)->isDirty()) {
+        // getBuffer returns a pinned buffer; release the pin after the check.
+        auto* buffer = GlobalFileMgr::getBuffer(*chunk_key_it);
+        auto is_dirty = buffer->isDirty();
+        buffer->unPin();
+        if (is_dirty) {
           need_checkpoint = true;
           foreign_storage::ForeignStorageBuffer temp_buf;
           GlobalFileMgr::fetchBuffer(*chunk_key_it, &temp_buf, 0);
