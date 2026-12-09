@@ -962,14 +962,84 @@ TEST_P(BufferMgrTest, DeleteBuffersWithPrefixPinnedBuffer) {
   EXPECT_TRUE(buffer_mgr_->isBufferOnDevice(test_chunk_key_));
   EXPECT_TRUE(buffer_mgr_->isBufferOnDevice(test_chunk_key_2_));
   buffer_mgr_->deleteBuffersWithPrefix({1, 1, 1});
-  EXPECT_TRUE(buffer_mgr_->isBufferOnDevice(test_chunk_key_));
-  EXPECT_TRUE(buffer_mgr_->isBufferOnDevice(test_chunk_key_2_));
+  EXPECT_FALSE(buffer_mgr_->isBufferOnDevice(test_chunk_key_));
+  EXPECT_FALSE(buffer_mgr_->isBufferOnDevice(test_chunk_key_2_));
 
   assertSegmentCount(3);
   assertSegmentAttributes(0, 0, Buffer_Namespace::USED);
   assertSegmentAttributes(0, 1, Buffer_Namespace::USED);
   assertSegmentAttributes(0, 2, Buffer_Namespace::FREE);
-  assertExpectedBufferMgrAttributes(2 * test_buffer_size_, max_slab_size_, 2);
+  assertExpectedBufferMgrAttributes(2 * test_buffer_size_, max_slab_size_, 0);
+}
+
+TEST_P(BufferMgrTest, DeleteBuffersWithPrefixPinnedBufferReserveDoesNotReindex) {
+  buffer_mgr_ = createBufferMgr();
+  auto old_buffer =
+      buffer_mgr_->createBuffer(test_chunk_key_, page_size_, test_buffer_size_);
+  buffer_mgr_->createBuffer(test_chunk_key_2_, page_size_, 300);
+
+  buffer_mgr_->deleteBuffersWithPrefix({1, 1, 1});
+  old_buffer->reserve(3 * test_buffer_size_);
+
+  EXPECT_FALSE(buffer_mgr_->isBufferOnDevice(test_chunk_key_));
+  EXPECT_FALSE(buffer_mgr_->isBufferOnDevice(test_chunk_key_2_));
+
+  const auto& source_content = mock_parent_mgr_.buffer_content_;
+  auto new_buffer = buffer_mgr_->getBuffer(test_chunk_key_, source_content.size());
+  EXPECT_NE(new_buffer, old_buffer);
+  std::vector<int8_t> read_content(new_buffer->size());
+  new_buffer->read(read_content.data(), new_buffer->size());
+  EXPECT_EQ(read_content, source_content);
+  assertExpectedBufferMgrAttributes(610, 1000, 1, 2);
+}
+
+TEST_P(BufferMgrTest, DeleteBuffersWithPrefixPinnedBufferClearSlabs) {
+  buffer_mgr_ = createBufferMgr();
+  auto buffer =
+      buffer_mgr_->createBuffer(test_chunk_key_, page_size_, test_buffer_size_);
+
+  buffer_mgr_->deleteBuffersWithPrefix({1, 1, 1});
+  buffer->unPin();
+  buffer_mgr_->clearSlabs();
+
+  assertExpectedBufferMgrAttributes(0, 0, 0);
+}
+
+TEST_P(BufferMgrTest, DeleteBuffersWithPrefixPinnedBufferAllowsRecreate) {
+  buffer_mgr_ = createBufferMgr();
+  auto old_buffer =
+      buffer_mgr_->createBuffer(test_chunk_key_, page_size_, test_buffer_size_);
+  std::vector<int8_t> stale_content{9, 9, 9, 9};
+  old_buffer->append(stale_content.data(), stale_content.size());
+
+  buffer_mgr_->deleteBuffersWithPrefix({1, 1, 1});
+  std::vector<int8_t> retained_content(old_buffer->size());
+  old_buffer->read(retained_content.data(), retained_content.size());
+  EXPECT_EQ(retained_content, stale_content);
+
+  const auto& source_content = mock_parent_mgr_.buffer_content_;
+  auto new_buffer = buffer_mgr_->getBuffer(test_chunk_key_, source_content.size());
+
+  EXPECT_NE(new_buffer, old_buffer);
+  std::vector<int8_t> read_content(new_buffer->size());
+  new_buffer->read(read_content.data(), new_buffer->size());
+  EXPECT_EQ(read_content, source_content);
+  assertParentMethodCalledWithParams(
+      ParentMgrMethod::kFetchBuffer,
+      {{test_chunk_key_, new_buffer, source_content.size()}});
+  assertSegmentCount(3);
+  assertExpectedBufferMgrAttributes(
+      test_buffer_size_ + page_size_, max_slab_size_, 1);
+
+  old_buffer->unPin();
+  buffer_mgr_->createBuffer(
+      test_chunk_key_2_, page_size_, max_slab_size_ - test_buffer_size_ - page_size_);
+  buffer_mgr_->createBuffer(test_chunk_key_3_, page_size_, 490);
+  buffer_mgr_->createBuffer({1, 1, 1, 4}, page_size_, page_size_);
+  buffer_mgr_->createBuffer({1, 1, 1, 5}, page_size_, test_buffer_size_);
+
+  EXPECT_TRUE(buffer_mgr_->isBufferOnDevice(test_chunk_key_));
+  assertExpectedBufferMgrAttributes(1000, 1000, 5, 2);
 }
 
 TEST_P(BufferMgrTest, DeleteBuffersWithPrefixNoMatchingPrefix) {

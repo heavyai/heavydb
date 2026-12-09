@@ -101,6 +101,25 @@ void BufferMgr::reinit() {
 
 void BufferMgr::clear() {
   clearChunks();
+  // Segments detached by deleteBuffersWithPrefix are not in the chunk index, so
+  // their buffers are not freed by clearChunks. Callers hold slab_mutex_.
+  for (auto& segment_list : slab_segments_) {
+    for (auto& seg : segment_list) {
+      if (seg.pending_delete && seg.getBuffer()) {
+        delete seg.getBuffer();
+        seg.setBuffer(nullptr);
+      }
+    }
+  }
+  {
+    std::lock_guard<std::mutex> unsized_segs_lock(unsized_segs_mutex_);
+    for (auto& seg : unsized_segs_) {
+      if (seg.pending_delete && seg.getBuffer()) {
+        delete seg.getBuffer();
+        seg.setBuffer(nullptr);
+      }
+    }
+  }
   clearSlabContainers();
   clearUnsizedSegments();
   clearEpoch();
@@ -157,7 +176,8 @@ BufferList::iterator BufferMgr::evict(BufferList::iterator& evict_start,
       CHECK(evict_it->getBuffer()->getPinCount() < 1);
     }
     num_pages += evict_it->num_pages;
-    if (evict_it->mem_status == USED && evict_it->chunk_key.size() > 0) {
+    if (evict_it->mem_status == USED && evict_it->chunk_key.size() > 0 &&
+        !evict_it->pending_delete) {
       eraseChunkSegment(evict_it->chunk_key);
     }
     if (evict_it->getBuffer() != nullptr) {
@@ -223,6 +243,7 @@ BufferList::iterator BufferMgr::reserveBuffer(
   // Below should be in copy constructor for BufferSeg?
   new_seg_it->setBuffer(seg_it->getBuffer());
   new_seg_it->chunk_key = seg_it->chunk_key;
+  new_seg_it->pending_delete = seg_it->pending_delete;
   int8_t* old_mem = new_seg_it->getBuffer()->mem_;
   new_seg_it->getBuffer()->mem_ =
       slabs_[new_seg_it->slab_num] + new_seg_it->start_page * page_size_;
@@ -239,7 +260,7 @@ BufferList::iterator BufferMgr::reserveBuffer(
   // Decrement pin count to reverse effect above
   removeSegment(seg_it);
 
-  {
+  if (!new_seg_it->pending_delete) {
     std::unique_lock<std::shared_mutex> chunk_index_lock(chunk_index_mutex_);
     chunk_index_[new_seg_it->chunk_key] = new_seg_it;
   }
@@ -493,7 +514,10 @@ void BufferMgr::clearSlabs() {
     std::shared_lock<std::shared_mutex> slab_lock(slab_mutex_);
     for (auto& segment_list : slab_segments_) {
       for (auto& segment : segment_list) {
-        if (segment.mem_status != FREE) {
+        // Pending-delete segments are not in the chunk index; their chunk_key
+        // may already resolve to a newer generation, so they are handled in
+        // the dedicated sweep below rather than by key.
+        if (segment.mem_status != FREE && !segment.pending_delete) {
           used_chunk_keys.emplace_back(segment.chunk_key);
         }
       }
@@ -511,6 +535,28 @@ void BufferMgr::clearSlabs() {
         deleteBufferUnlocked(chunk_key);
       } else {
         pinned_exists = true;
+      }
+    }
+  }
+
+  {
+    // Segments detached by deleteBuffersWithPrefix are not in the chunk index and
+    // are invisible to the key-based pass above. Reclaim any whose buffers are
+    // no longer pinned; pinned ones keep the slabs alive below.
+    std::unique_lock<std::shared_mutex> slab_lock(slab_mutex_);
+    for (auto& segment_list : slab_segments_) {
+      for (auto seg_it = segment_list.begin(); seg_it != segment_list.end();
+           ++seg_it) {
+        if (seg_it->mem_status != FREE && seg_it->pending_delete) {
+          auto* buffer = seg_it->getBuffer();
+          if (buffer && buffer->getPinCount() >= 1) {
+            pinned_exists = true;
+          } else {
+            delete buffer;
+            seg_it->setBuffer(nullptr);
+            removeSegment(seg_it);
+          }
+        }
       }
     }
   }
@@ -642,6 +688,11 @@ bool BufferMgr::isBufferOnDevice(const ChunkKey& key) {
 void BufferMgr::deleteBuffer(const ChunkKey& key, const bool) {
   std::shared_lock<std::shared_mutex> clear_slabs_global_lock(clear_slabs_global_mutex_);
   std::lock_guard<std::mutex> chunk_lock(getChunkMutex(key));
+  if (!getChunkSegment(key).has_value()) {
+    // The key was already detached (e.g. by deleteBuffersWithPrefix while the
+    // buffer was pinned); the surviving segment is reclaimed lazily.
+    return;
+  }
   deleteBufferUnlocked(key);
 }
 
@@ -688,6 +739,11 @@ void BufferMgr::deleteBuffersWithPrefix(const ChunkKey& key_prefix, const bool) 
       CHECK(buffer) << show_chunk(chunk_key);
       if (buffer->getPinCount() == 0) {
         deleteBufferUnlocked(chunk_key);
+      } else {
+        // Keep the buffer alive for its current user, but remove its chunk key so a
+        // future chunk with the same key cannot resolve stale contents.
+        buffer_it.value()->pending_delete = true;
+        eraseChunkSegment(chunk_key);
       }
     }
   }
@@ -720,6 +776,9 @@ void BufferMgr::removeSegment(BufferList::iterator& seg_it) {
     seg_it->mem_status = FREE;
     // seg_it->pinCount = 0;
     seg_it->setBuffer(nullptr);
+    // The pending-delete marker belongs to the old generation this segment
+    // represented; it must not leak into the next use of this segment.
+    seg_it->pending_delete = false;
   }
 }
 
@@ -839,6 +898,12 @@ AbstractBuffer* BufferMgr::getBuffer(const ChunkKey& key, const size_t num_bytes
       deleteBufferUnlocked(key);  // buffer failed to load, ensure it is cleaned up
       LOG(WARNING) << "Get chunk - Could not load chunk " << key_to_string(key)
                    << " from foreign storage. Error was " << error.what();
+      throw;
+    } catch (const OutOfMemory&) {
+      // Allocation failure during the fetch is a transient condition like the
+      // OutOfMemory createBufferUnlocked() can throw above; clean up and let the
+      // caller handle it rather than aborting the process.
+      deleteBufferUnlocked(key);
       throw;
     } catch (const std::exception& error) {
       LOG(FATAL) << "Get chunk - Could not find chunk " << key_to_string(key)
@@ -968,6 +1033,12 @@ void BufferMgr::fetchBuffer(const ChunkKey& key,
       LOG(WARNING) << "Could not fetch parent chunk " << key_to_string(key)
                    << " from foreign storage. Error was " << error.what();
       throw;
+    } catch (const OutOfMemory&) {
+      // Allocation failure during the fetch is a transient condition like the
+      // OutOfMemory createBufferUnlocked() can throw above; clean up and let the
+      // caller handle it rather than aborting the process.
+      deleteBufferUnlocked(key);
+      throw;
     } catch (std::runtime_error& error) {
       LOG(FATAL) << "Could not fetch parent buffer " << key_to_string(key)
                  << " error: " << error.what();
@@ -993,6 +1064,11 @@ void BufferMgr::fetchBuffer(const ChunkKey& key,
         buffer->unPin();
         LOG(WARNING) << "Could not fetch parent chunk " << key_to_string(key)
                      << " from foreign storage. Error was " << error.what();
+        throw;
+      } catch (const OutOfMemory&) {
+        // Allocation failure during the fetch is a transient condition; release
+        // the pin taken above and let the caller handle it rather than aborting.
+        buffer->unPin();
         throw;
       } catch (std::runtime_error& error) {
         LOG(FATAL) << "Could not fetch parent buffer " << key_to_string(key)
