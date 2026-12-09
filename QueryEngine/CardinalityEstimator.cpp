@@ -174,6 +174,9 @@ ResultSetPtr reduce_estimator_results(
   CHECK(result_set);
   auto estimator_buffer = result_set->getHostEstimatorBuffer();
   CHECK(estimator_buffer);
+  if (results_per_device.size() == 1) {
+    return result_set;
+  }
   auto executor = Executor::getExecutor(executor_id);
   CHECK(executor);
   const auto check_interrupted = [&executor] {
@@ -183,70 +186,46 @@ ResultSetPtr reduce_estimator_results(
   };
   const auto buffer_size = ra_exe_unit.estimator->getBufferSize();
   CHECK_GT(buffer_size, size_t(0));
-  std::vector<const int8_t*> source_buffers;
-  source_buffers.reserve(results_per_device.size() - 1);
-  for (size_t i = 1; i < results_per_device.size(); ++i) {
-    const auto& next_result_set = results_per_device[i].first;
-    const auto other_estimator_buffer = next_result_set->getHostEstimatorBuffer();
-    CHECK(other_estimator_buffer);
-    source_buffers.push_back(other_estimator_buffer);
-  }
-  if (source_buffers.empty()) {
-    return std::move(result_set);
-  }
-
-  using namespace threading;
-  if (const auto hll_estimator =
-          dynamic_cast<const Analyzer::HllNDVEstimator*>(ra_exe_unit.estimator.get())) {
-    const auto register_count = size_t{1} << hll_estimator->kPrecisionBits;
-    CHECK_EQ(buffer_size, register_count * sizeof(int32_t));
-    auto estimator_registers = reinterpret_cast<int32_t*>(estimator_buffer);
-    std::vector<const int32_t*> source_registers;
-    source_registers.reserve(source_buffers.size());
-    for (const auto source_buffer : source_buffers) {
-      source_registers.push_back(reinterpret_cast<const int32_t*>(source_buffer));
-    }
-    constexpr size_t kEstimatorReductionGrainRegisters = 16 * 1024;
-    parallel_for(
-        blocked_range<size_t>(0, register_count, kEstimatorReductionGrainRegisters),
-        [&](const blocked_range<size_t>& range) {
-          for (const auto source_register_buffer : source_registers) {
-            check_interrupted();
-            for (size_t off = range.begin(); off < range.end(); ++off) {
-              estimator_registers[off] =
-                  std::max(estimator_registers[off], source_register_buffer[off]);
-            }
-          }
-        });
-    return std::move(result_set);
-  }
-
-  const auto word_count = buffer_size / sizeof(uint64_t);
-  auto estimator_words = reinterpret_cast<uint64_t*>(estimator_buffer);
-  std::vector<const uint64_t*> source_words;
-  source_words.reserve(source_buffers.size());
-  for (const auto source_buffer : source_buffers) {
-    source_words.push_back(reinterpret_cast<const uint64_t*>(source_buffer));
-  }
-  constexpr size_t kEstimatorReductionGrainWords = 64 * 1024;
-  parallel_for(blocked_range<size_t>(0, word_count, kEstimatorReductionGrainWords),
-               [&](const blocked_range<size_t>& range) {
-                 for (const auto source_word_buffer : source_words) {
-                   check_interrupted();
-                   for (size_t off = range.begin(); off < range.end(); ++off) {
-                     estimator_words[off] |= source_word_buffer[off];
-                   }
-                 }
-               });
-
-  const auto tail_begin = word_count * sizeof(uint64_t);
-  if (tail_begin < buffer_size) {
-    check_interrupted();
-    for (const auto source_buffer : source_buffers) {
-      for (size_t off = tail_begin; off < buffer_size; ++off) {
-        estimator_buffer[off] |= source_buffer[off];
+  if (!dynamic_cast<const Analyzer::HllNDVEstimator*>(ra_exe_unit.estimator.get())) {
+    // Linear estimators share a bitmap layout. Poll even within a single large bitmap.
+    constexpr size_t kBytesPerInterruptCheck = 512 * 1024;
+    for (size_t i = 1; i < results_per_device.size(); ++i) {
+      const auto* src = results_per_device[i].first->getHostEstimatorBuffer();
+      CHECK(src);
+      for (size_t begin = 0; begin < buffer_size;) {
+        check_interrupted();
+        const auto end = begin + std::min(kBytesPerInterruptCheck, buffer_size - begin);
+        for (size_t off = begin; off < end; ++off) {
+          estimator_buffer[off] |= src[off];
+        }
+        begin = end;
       }
     }
+    return result_set;
   }
-  return std::move(result_set);
+
+  constexpr size_t register_count = size_t{1}
+                                    << Analyzer::HllNDVEstimator::kPrecisionBits;
+  CHECK_EQ(buffer_size, register_count * sizeof(int32_t));
+  auto* registers = reinterpret_cast<int32_t*>(estimator_buffer);
+  std::vector<const int32_t*> sources;
+  sources.reserve(results_per_device.size() - 1);
+  for (size_t i = 1; i < results_per_device.size(); ++i) {
+    const auto* src = results_per_device[i].first->getHostEstimatorBuffer();
+    CHECK(src);
+    sources.push_back(reinterpret_cast<const int32_t*>(src));
+  }
+  using namespace threading;
+  constexpr size_t kEstimatorReductionGrainRegisters = 16 * 1024;
+  parallel_for(
+      blocked_range<size_t>(0, register_count, kEstimatorReductionGrainRegisters),
+      [&](const blocked_range<size_t>& range) {
+        for (const auto* src : sources) {
+          check_interrupted();
+          for (size_t off = range.begin(); off < range.end(); ++off) {
+            registers[off] = std::max(registers[off], src[off]);
+          }
+        }
+      });
+  return result_set;
 }

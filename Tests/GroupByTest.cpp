@@ -10,6 +10,7 @@
 #include <fstream>
 #include <sstream>
 
+#include "../QueryEngine/CardinalityEstimator.h"
 #include "../QueryEngine/Descriptors/QueryFragmentDescriptor.h"
 #include "../QueryEngine/ErrorHandling.h"
 #include "../QueryEngine/Execute.h"
@@ -31,6 +32,7 @@
 
 extern bool g_is_test_env;
 extern bool g_enable_watchdog;
+extern bool g_enable_non_kernel_time_query_interrupt;
 extern bool g_use_query_resultset_cache;
 extern bool g_use_estimator_result_cache;
 extern bool g_allow_cpu_retry;
@@ -702,6 +704,100 @@ TEST_F(HighCardinalityStringEnv, BaselineNoFilters) {
     auto row = result->getNextRow(false, false);
     EXPECT_EQ(row.size(), size_t(1));
     EXPECT_EQ(v<int64_t>(row[0]), 1);
+  }
+}
+
+namespace {
+
+ResultSetPtr estimator_partial(const RelAlgExecutionUnit& unit) {
+  return std::make_shared<ResultSet>(
+      unit.estimator, ExecutorDeviceType::CPU, 0, nullptr, nullptr);
+}
+
+template <typename Element>
+void check_estimator_merge(const RelAlgExecutionUnit& unit,
+                           const int expected_first,
+                           const int expected_last) {
+  const auto executor_id = Executor::UNITARY_EXECUTOR_ID;
+  std::vector<std::pair<ResultSetPtr, std::vector<size_t>>> partials;
+  EXPECT_FALSE(reduce_estimator_results(unit, partials, executor_id));
+  auto first = estimator_partial(unit);
+  partials.emplace_back(first, std::vector<size_t>{});
+  ASSERT_EQ(first, reduce_estimator_results(unit, partials, executor_id));
+  EXPECT_EQ(1u, first->getNDVEstimator());
+
+  const auto last = unit.estimator->getBufferSize() / sizeof(Element) - 1;
+  const auto set_ends = [last](const ResultSetPtr& result, Element front, Element back) {
+    auto* data = reinterpret_cast<Element*>(result->getHostEstimatorBuffer());
+    data[0] = front;
+    data[last] = back;
+  };
+  set_ends(first, 1, 0);
+  for (const auto& ends : {std::pair{2, 8}, std::pair{4, 2}}) {
+    auto next = estimator_partial(unit);
+    set_ends(next, ends.first, ends.second);
+    partials.emplace_back(next, std::vector<size_t>{});
+  }
+  ASSERT_EQ(first, reduce_estimator_results(unit, partials, executor_id));
+  const auto* merged = reinterpret_cast<const Element*>(first->getHostEstimatorBuffer());
+  EXPECT_EQ(expected_first, merged[0]);
+  EXPECT_EQ(expected_last, merged[last]);
+}
+
+}  // namespace
+
+TEST(EstimatorReduction, MergesPartialsByRepresentation) {
+  ScopeGuard restore = [prior = g_enable_result_reduction_pipeline] {
+    g_enable_result_reduction_pipeline = prior;
+  };
+  const auto key = makeExpr<Analyzer::ColumnVar>(
+      SQLTypeInfo(kINT, true), shared::ColumnKey{1, 1, 1}, 0);
+  const RelAlgExecutionUnit source{{}, {}, {}, {}, {}, {key}, {}, nullptr, SortInfo(), 0};
+  g_enable_result_reduction_pipeline = false;
+  const auto linear = source.createNdvExecutionUnit(1);
+  ASSERT_EQ(1024u * 1024u, linear.estimator->getBufferSize());
+  EXPECT_EQ(linear.estimator->getBufferSize(),
+            linear.estimator->getRuntimeFunctionParameter());
+  check_estimator_merge<int8_t>(linear, 7, 10);
+  const auto large = source.createNdvExecutionUnit(std::numeric_limits<int64_t>::max());
+  EXPECT_TRUE(dynamic_cast<const Analyzer::LargeNDVEstimator*>(large.estimator.get()));
+
+  g_enable_result_reduction_pipeline = true;
+  const auto hll = source.createNdvExecutionUnit(1);
+  ASSERT_TRUE(dynamic_cast<const Analyzer::HllNDVEstimator*>(hll.estimator.get()));
+  EXPECT_EQ(Analyzer::HllNDVEstimator::kPrecisionBits,
+            hll.estimator->getRuntimeFunctionParameter());
+  check_estimator_merge<int32_t>(hll, 4, 8);
+}
+
+TEST(EstimatorReduction, BitmapMergeObservesSessionCancellation) {
+  const auto executor = Executor::getExecutor(1);
+  const std::string session = "bitmap-estimator-reduction", submission = "submission";
+  ScopeGuard restore = [&, prior = g_enable_non_kernel_time_query_interrupt] {
+    executor->clearQuerySessionStatus(session, submission);
+    g_enable_non_kernel_time_query_interrupt = prior;
+  };
+  g_enable_non_kernel_time_query_interrupt = true;
+  executor->enrollQuerySession(session,
+                               "SELECT",
+                               submission,
+                               executor->getExecutorId(),
+                               QuerySessionStatus::RUNNING_QUERY_KERNEL);
+  executor->updateQuerySessionStatus(
+      session, submission, QuerySessionStatus::RUNNING_REDUCTION);
+  executor->interrupt(session, session);
+  ASSERT_TRUE(executor->checkNonKernelTimeInterrupted());
+
+  const auto estimator =
+      makeExpr<Analyzer::NDVEstimator>(std::list<std::shared_ptr<Analyzer::Expr>>{});
+  const RelAlgExecutionUnit unit{{}, {}, {}, {}, {}, {}, {}, estimator, SortInfo(), 0};
+  std::vector<std::pair<ResultSetPtr, std::vector<size_t>>> partials{
+      {estimator_partial(unit), {}}, {estimator_partial(unit), {}}};
+  try {
+    reduce_estimator_results(unit, partials, executor->getExecutorId());
+    FAIL() << "Expected interrupted estimator reduction";
+  } catch (const QueryExecutionError& e) {
+    EXPECT_TRUE(e.hasErrorCode(ErrorCode::INTERRUPTED));
   }
 }
 
