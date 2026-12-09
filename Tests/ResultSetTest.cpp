@@ -160,6 +160,30 @@ TEST(ReductionInterrupt, MarksOnlyTheAssignedSession) {
   ASSERT_EQ(size_t(1), row.size());
   EXPECT_EQ(int64_t(5), TestHelpers::v<int64_t>(row.front()));
   EXPECT_TRUE(b1->getNextRow(false, false).empty());
+
+  ScopeGuard restore_direct = [direct = g_enable_direct_columnarization] {
+    g_enable_direct_columnarization = direct;
+  };
+  g_enable_direct_columnarization = false;
+  const auto convert = [&](const ResultSet& rows, const auto& executor) {
+    return ColumnarResults(rows.getRowSetMemOwner(),
+                           rows,
+                           targets.size(),
+                           {targets.front().sql_type},
+                           executor->getExecutorId(),
+                           0,
+                           true,
+                           ColumnarResults::RowOrderMode::Unordered)
+        .size();
+  };
+  ASSERT_GT(a2->entryCount(), a2->rowCount());
+  try {
+    convert(*a2, target);
+    FAIL() << "Cancelled parallel column conversion succeeded";
+  } catch (const QueryExecutionError& e) {
+    EXPECT_TRUE(e.hasErrorCode(ErrorCode::INTERRUPTED));
+  }
+  EXPECT_EQ(1u, convert(*b2, other));
 }
 
 TEST(HashJoinSizing, SparseResultOccupancyIsNotSlotCapacity) {

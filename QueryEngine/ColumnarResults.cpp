@@ -26,7 +26,8 @@
 
 namespace {
 
-void finish_compaction_workers(std::vector<threading::future<void>>& workers) {
+template <typename Future>
+void finish_compaction_workers(std::vector<Future>& workers) {
   // Other workers can still reference the caller's buffers after one fails.
   std::exception_ptr first_error;
   for (auto& worker : workers) {
@@ -824,18 +825,7 @@ void ColumnarResults::materializeAllColumnsThroughIteration(const ResultSet& row
       for (size_t interval_idx = 0; interval_idx < intervals.size(); ++interval_idx) {
         conversion_threads.push_back(threading::async(do_work, interval_idx));
       }
-      try {
-        for (auto& child : conversion_threads) {
-          child.get();
-        }
-      } catch (QueryExecutionError& e) {
-        if (e.hasErrorCode(ErrorCode::INTERRUPTED)) {
-          throw QueryExecutionError(ErrorCode::INTERRUPTED);
-        }
-        throw;
-      } catch (...) {
-        throw;
-      }
+      finish_compaction_workers(conversion_threads);
       rows.setCachedRowCount(num_rows_);
       return;
     }
@@ -878,18 +868,7 @@ void ColumnarResults::materializeAllColumnsThroughIteration(const ResultSet& row
             interval.begin,
             interval.end));
       }
-      try {
-        for (auto& child : conversion_threads) {
-          child.get();
-        }
-      } catch (QueryExecutionError& e) {
-        if (e.hasErrorCode(ErrorCode::INTERRUPTED)) {
-          throw QueryExecutionError(ErrorCode::INTERRUPTED);
-        }
-        throw;
-      } catch (...) {
-        throw;
-      }
+      finish_compaction_workers(conversion_threads);
       num_rows_ = row_idx.load();
       CHECK_EQ(num_rows_, logical_row_count);
       rows.setCachedRowCount(num_rows_);
@@ -914,18 +893,7 @@ void ColumnarResults::materializeAllColumnsThroughIteration(const ResultSet& row
             }
           }));
     }
-    try {
-      for (auto& child : count_threads) {
-        child.get();
-      }
-    } catch (QueryExecutionError& e) {
-      if (e.hasErrorCode(ErrorCode::INTERRUPTED)) {
-        throw QueryExecutionError(ErrorCode::INTERRUPTED);
-      }
-      throw;
-    } catch (...) {
-      throw;
-    }
+    finish_compaction_workers(count_threads);
     const auto row_offsets =
         select_output_rows(row_indices, rows.drop_first_, rows.getLimit(), num_rows_);
 
@@ -958,18 +926,7 @@ void ColumnarResults::materializeAllColumnsThroughIteration(const ResultSet& row
       conversion_threads.push_back(threading::async(do_work, interval_idx));
     }
 
-    try {
-      for (auto& child : conversion_threads) {
-        child.get();
-      }
-    } catch (QueryExecutionError& e) {
-      if (e.hasErrorCode(ErrorCode::INTERRUPTED)) {
-        throw QueryExecutionError(ErrorCode::INTERRUPTED);
-      }
-      throw e;
-    } catch (...) {
-      throw;
-    }
+    finish_compaction_workers(conversion_threads);
 
     rows.setCachedRowCount(num_rows_);
     return;
@@ -1830,18 +1787,7 @@ void ColumnarResults::materializeAllLazyColumns(
       conversion_threads.push_back(
           std::async(std::launch::async, do_work, interval.begin, interval.end));
     }
-    try {
-      for (auto& child : conversion_threads) {
-        child.wait();
-      }
-    } catch (QueryExecutionError& e) {
-      if (e.hasErrorCode(ErrorCode::INTERRUPTED)) {
-        throw QueryExecutionError(ErrorCode::INTERRUPTED);
-      }
-      throw;
-    } catch (...) {
-      throw;
-    }
+    finish_compaction_workers(conversion_threads);
   } else {
     // Use the faster logic for non-flat buffers
     const auto do_work = [this, &rows, &lazy_fetch_info, num_columns](const size_t start,
@@ -1911,18 +1857,7 @@ void ColumnarResults::materializeAllLazyColumns(
       conversion_threads.push_back(
           std::async(std::launch::async, do_work, interval.begin, interval.end));
     }
-    try {
-      for (auto& child : conversion_threads) {
-        child.wait();
-      }
-    } catch (QueryExecutionError& e) {
-      if (e.hasErrorCode(ErrorCode::INTERRUPTED)) {
-        throw QueryExecutionError(ErrorCode::INTERRUPTED);
-      }
-      throw;
-    } catch (...) {
-      throw;
-    }
+    finish_compaction_workers(conversion_threads);
   }
 }
 
@@ -2018,18 +1953,7 @@ void ColumnarResults::locateAndCountEntries(const ResultSet& rows,
         threading::async(locate_and_count_func, start_entry, end_entry, thread_idx));
   }
 
-  try {
-    for (auto& child : conversion_threads) {
-      child.wait();
-    }
-  } catch (QueryExecutionError& e) {
-    if (e.hasErrorCode(ErrorCode::INTERRUPTED)) {
-      throw QueryExecutionError(ErrorCode::INTERRUPTED);
-    }
-    throw e;
-  } catch (...) {
-    throw;
-  }
+  finish_compaction_workers(conversion_threads);
 }
 
 /**
