@@ -1406,6 +1406,23 @@ std::vector<Catalog*> SysCatalog::getCatalogsForAllDbs() {
   return catalogs;
 }
 
+size_t SysCatalog::getDictionaryCacheSize() const {
+  std::vector<std::shared_ptr<Catalog>> catalogs;
+  {
+    sys_read_lock read_lock(this);
+    catalogs.reserve(cat_map_.size());
+    for (const auto& entry : cat_map_) {
+      catalogs.push_back(entry.second);
+    }
+  }
+  // Count only resident catalogs, without holding the sys lock or opening a cold DB.
+  size_t bytes{0};
+  for (const auto& catalog : catalogs) {
+    bytes += catalog->getTotalMemorySizeForDictionariesForDatabase();
+  }
+  return bytes;
+}
+
 namespace {  // anonymous namespace
 
 auto append_with_commas = [](string& s, const string& t) {

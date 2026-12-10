@@ -402,6 +402,7 @@ class SysCatalog : private CommonFileOperations {
   std::unordered_map<std::string, std::vector<std::string>> getGranteesOfSharedDashboards(
       const std::vector<std::string>& dashboard_ids);
   std::vector<Catalog*> getCatalogsForAllDbs();
+  size_t getDictionaryCacheSize() const;
 
   std::shared_ptr<Catalog> getCatalog(const std::string& dbName);
   std::shared_ptr<Catalog> getCatalog(const int32_t db_id);

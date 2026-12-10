@@ -3368,10 +3368,7 @@ CacheMemoryUsage get_cache_size() {
   cmu.compiled_gpu_code = QueryEngine::getInstance()->gpu_code_accessor->getCacheSize();
 
   // 4. String Dictionary
-  cmu.string_dictionary = 0;
-  for (const auto& cat : SysCatalog::instance().getCatalogsForAllDbs()) {
-    cmu.string_dictionary += cat->getTotalMemorySizeForDictionariesForDatabase();
-  }
+  cmu.string_dictionary = SysCatalog::instance().getDictionaryCacheSize();
   return cmu;
 }
 
