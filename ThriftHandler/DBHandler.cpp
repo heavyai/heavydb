@@ -7687,19 +7687,13 @@ ExecutionResult DBHandler::getQueries(
                                                   session_read_lock);
     }
     // if there exists query info fired from this session we report it to user
-    const std::string getQueryStatusStr[] = {"UNDEFINED",
-                                             "PENDING_QUEUE",
-                                             "PENDING_EXECUTOR",
-                                             "RUNNING_QUERY_KERNEL",
-                                             "RUNNING_REDUCTION",
-                                             "RUNNING_IMPORTER"};
     bool is_table_import_session = false;
     for (QuerySessionStatus& query_info : query_infos) {
       logical_values.emplace_back(RelLogicalValues::RowValues{});
       logical_values.back().emplace_back(
           genLiteralStr(query_session_ptr->get_public_session_id()));
       auto query_status = query_info.getQueryStatus();
-      logical_values.back().emplace_back(genLiteralStr(getQueryStatusStr[query_status]));
+      logical_values.back().emplace_back(genLiteralStr(to_string(query_status)));
       if (query_status == QuerySessionStatus::QueryStatus::RUNNING_IMPORTER) {
         is_table_import_session = true;
       }
@@ -7750,17 +7744,11 @@ void DBHandler::get_queries_info(std::vector<TQueryInfo>& _return,
                                                   session_read_lock);
     }
     // if there exists query info fired from this session we report it to user
-    const std::string getQueryStatusStr[] = {"UNDEFINED",
-                                             "PENDING_QUEUE",
-                                             "PENDING_EXECUTOR",
-                                             "RUNNING_QUERY_KERNEL",
-                                             "RUNNING_REDUCTION",
-                                             "RUNNING_IMPORTER"};
     TQueryInfo info;
     for (QuerySessionStatus& query_info : query_infos) {
       info.query_session_id = query_session_ptr->get_session_id();
       info.query_public_session_id = query_session_ptr->get_public_session_id();
-      info.current_status = getQueryStatusStr[query_info.getQueryStatus()];
+      info.current_status = to_string(query_info.getQueryStatus());
       info.query_str = query_info.getQueryStr();
       info.executor_id = query_info.getExecutorId();
       info.submitted = query_info.getQuerySubmittedTime();

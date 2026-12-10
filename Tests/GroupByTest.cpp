@@ -523,6 +523,144 @@ TEST_F(BigCardinalityThresholdTest, EmptyFilters) {
   }
 }
 
+// A set-based COUNT(DISTINCT) (here over a DOUBLE, which has no value range) allocates
+// one heap-allocated set per group-by entry while each kernel initializes its output
+// buffer. That heap is not part of the output buffer, so the Executor Resource Manager
+// has to budget it separately; otherwise it admits queries whose real host memory use is
+// a multiple of what it grants and nothing bounds it.
+class CountDistinctSetMemoryTest : public ::testing::Test {
+ protected:
+  static constexpr size_t kNumGroups = 200000;
+
+  // Derived from the query shape, 200000 groups with one perfect-hash entry each (the
+  // sizes can be read from Execute.cpp's VLOG(1) of the per-kernel request):
+  //  - output buffer: about 16 bytes per entry, 3.2 MB
+  //  - set heap: kCountDistinctSetHeapBytesPerEntry (80 bytes) per entry, 16 MB
+  // So the buffer alone needs 3.2 MB and buffer plus sets 19.2 MB. 9 MB admits the first
+  // but not the second, with about 2x margin on both sides; 256 MB is far above both.
+  static constexpr size_t kLimitBetweenBufferAndSets = 9 * 1000 * 1000;
+  static constexpr size_t kLimitAboveBoth = 256 * 1000 * 1000;
+
+  void SetUp() override {
+    resource_mgr_ = Executor::executor_resource_mgr_;
+    if (!resource_mgr_) {
+      GTEST_SKIP() << "ExecutorResourceMgr is disabled";
+    }
+    original_cpu_result_mem_ =
+        resource_mgr_
+            ->get_resource_info(
+                ExecutorResourceMgr_Namespace::ResourceType::CPU_RESULT_MEM)
+            .second;
+
+    for (size_t i = 0; i < kNumGroups; ++i) {
+      csv_ << i << ", " << i << ".5\n";  // every group has one distinct value
+    }
+    csv_.close();
+    createTable();
+  }
+
+  // (Re)creates count_distinct_set_mem from csv_. A fragment_size of 0 keeps the default.
+  void createTable(const size_t fragment_size = 0) {
+    run_ddl_statement("DROP TABLE IF EXISTS count_distinct_set_mem;");
+    run_ddl_statement(
+        "CREATE TABLE count_distinct_set_mem (k INT, d DOUBLE)" +
+        (fragment_size ? " WITH (fragment_size = " + std::to_string(fragment_size) + ")"
+                       : std::string()) +
+        ";");
+    run_ddl_statement("COPY count_distinct_set_mem FROM '" + csv_.path() +
+                      "' WITH (header='false');");
+  }
+
+  void TearDown() override {
+    if (resource_mgr_) {
+      setCpuResultMemLimit(original_cpu_result_mem_);
+    }
+    run_ddl_statement("DROP TABLE IF EXISTS count_distinct_set_mem;");
+  }
+
+  void setCpuResultMemLimit(const size_t bytes) {
+    resource_mgr_->set_resource(
+        ExecutorResourceMgr_Namespace::ResourceType::CPU_RESULT_MEM, bytes);
+  }
+
+  // Builds SELECT COUNT(*), SUM(c) over `SELECT k, <agg> AS c ... GROUP BY k`: the number
+  // of groups and the sum of the per-group aggregate. SUM(c) keeps the aggregate in the
+  // plan (the planner drops one that nothing reads) and, for COUNT(DISTINCT), checks the
+  // values. c must be an integer because run() reads int64 values.
+  static std::string groupByQuery(const std::string& agg) {
+    return "SELECT COUNT(*), SUM(c) FROM (SELECT k, " + agg +
+           " AS c FROM count_distinct_set_mem GROUP BY k) x;";
+  }
+
+  // Runs on CPU: a set-based COUNT(DISTINCT) cannot run on GPU and is retried there
+  // anyway.
+  static std::vector<int64_t> run(const std::string& sql) {
+    const auto rows = QR::get()->runSQL(sql, ExecutorDeviceType::CPU);
+    CHECK_EQ(size_t(1), rows->rowCount());
+    const auto row = rows->getNextRow(false, false);
+    std::vector<int64_t> values;
+    for (const auto& value : row) {
+      values.push_back(v<int64_t>(value));
+    }
+    return values;
+  }
+
+  decltype(Executor::executor_resource_mgr_) resource_mgr_;
+  size_t original_cpu_result_mem_{0};
+  TestHelpers::TempFile csv_;  // removed when the fixture is destroyed
+};
+
+// The output buffer alone fits the limit, buffer plus per-group sets does not: the query
+// must be rejected up front rather than admitted and left to exhaust host memory.
+TEST_F(CountDistinctSetMemoryTest, RejectedWhenSetHeapExceedsLimit) {
+  setCpuResultMemLimit(kLimitBetweenBufferAndSets);
+
+  // Same group-by without a set-based aggregate needs only the output buffer.
+  const auto control = run(groupByQuery("MAX(k)"));
+  ASSERT_EQ(control.size(), size_t(2));
+  EXPECT_EQ(control[0], static_cast<int64_t>(kNumGroups));
+
+  try {
+    run(groupByQuery("COUNT(DISTINCT d)"));
+    FAIL() << "Expected the query to be rejected for needing too much CPU result memory";
+  } catch (const std::runtime_error& e) {
+    EXPECT_NE(std::string(e.what()).find("CPU result memory"), std::string::npos)
+        << e.what();
+    // The resource manager only reports sizes; the executor adds what the user can act
+    // on.
+    EXPECT_NE(std::string(e.what()).find("set-based COUNT(DISTINCT)"), std::string::npos)
+        << e.what();
+  }
+}
+
+TEST_F(CountDistinctSetMemoryTest, RunsWhenWithinLimit) {
+  setCpuResultMemLimit(kLimitAboveBoth);
+  const auto result = run(groupByQuery("COUNT(DISTINCT d)"));
+  ASSERT_EQ(result.size(), size_t(2));
+  EXPECT_EQ(result[0], static_cast<int64_t>(kNumGroups));
+  EXPECT_EQ(result[1], static_cast<int64_t>(kNumGroups));  // one distinct d per group
+}
+
+// With several fragments the step requests several CPU slots, so the ERM first tries to
+// shrink the slot count. One slot's buffer plus sets still exceeds the limit, so the
+// query must be rejected with the message that explains why fewer slots cannot help.
+TEST_F(CountDistinctSetMemoryTest, RejectedWhenOneSlotExceedsLimit) {
+  // Four fragments of 50000 rows, so the step requests several CPU slots.
+  createTable(/*fragment_size=*/50000);
+  setCpuResultMemLimit(kLimitBetweenBufferAndSets);
+
+  try {
+    run(groupByQuery("COUNT(DISTINCT d)"));
+    FAIL() << "Expected the query to be rejected for needing too much CPU result memory";
+  } catch (const std::runtime_error& e) {
+    EXPECT_NE(std::string(e.what()).find("even a single CPU slot needs"),
+              std::string::npos)
+        << e.what();
+    EXPECT_NE(std::string(e.what()).find("set-based COUNT(DISTINCT)"), std::string::npos)
+        << e.what();
+  }
+}
+
 int main(int argc, char** argv) {
   g_is_test_env = true;
 
