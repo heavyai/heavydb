@@ -6610,6 +6610,9 @@ void Catalog::resetTableEpochFloor(const int logicalTableId) const {
 }
 
 void Catalog::eraseDbMetadata() {
+  // Pin the table descriptors and take catalog locks before Calcite's publication lock.
+  cat_write_lock write_lock(this);
+  cat_sqlite_lock sqlite_lock(this);
   const auto tables = getAllTableMetadata();
   calciteMgr_->publishTableMetadata(currentDB_.dbName, "", [&] {
     for (const auto table : tables) {
