@@ -4,8 +4,15 @@
  */
 
 #include <gtest/gtest.h>
+#include <boost/filesystem/operations.hpp>
+#include <boost/log/core.hpp>
+#include <boost/log/expressions/message.hpp>
+#include <boost/log/sinks/basic_sink_backend.hpp>
+#include <boost/log/sinks/sync_frontend.hpp>
+#include <boost/make_shared.hpp>
 #include <boost/process.hpp>
 #include <future>
+#include <string_view>
 #include <thread>
 #include <tuple>
 
@@ -17,13 +24,63 @@
 #include "DBHandlerTestHelpers.h"
 #include "Fragmenter/AbstractFragmenter.h"
 #include "LockMgr/LockMgr.h"
-#include "LogCaptureTestHelper.h"
 #include "Shared/heavyai_path.h"
 #include "TestHelpers.h"
 
 using namespace TestHelpers;
 
 extern float g_vacuum_min_selectivity;
+
+namespace logger {
+extern Severity g_min_active_severity;
+}
+
+namespace {
+constexpr std::string_view kMetadataRefresh = "Time to updateMetadata ";
+
+class MetadataRefreshBackend : public boost::log::sinks::basic_sink_backend<
+                                   boost::log::sinks::synchronized_feeding> {
+ public:
+  void consume(const boost::log::record_view& record) {
+    auto message = record[boost::log::expressions::smessage];
+    if (message && message.get().find(kMetadataRefresh) != std::string::npos) {
+      pending_ += message.get();
+      pending_ += '\n';
+    }
+  }
+
+  bool takeContains(std::string_view needle) {
+    const bool found = pending_.find(needle) != std::string::npos;
+    pending_.clear();
+    return found;
+  }
+
+ private:
+  std::string pending_;
+};
+
+class MetadataRefreshLog {
+ public:
+  MetadataRefreshLog() {
+    sink_->set_filter([](const boost::log::attribute_value_set& attrs) {
+      return attrs["Severity"].extract<logger::Severity>() == logger::INFO;
+    });
+    boost::log::core::get()->add_sink(sink_);
+  }
+  ~MetadataRefreshLog() { boost::log::core::get()->remove_sink(sink_); }
+
+  testing::AssertionResult contains(std::string_view needle) {
+    if (sink_->locked_backend()->takeContains(needle)) {
+      return testing::AssertionSuccess();
+    }
+    return testing::AssertionFailure() << "No metadata refresh matching: " << needle;
+  }
+
+ private:
+  using Sink = boost::log::sinks::synchronous_sink<MetadataRefreshBackend>;
+  boost::shared_ptr<Sink> sink_{boost::make_shared<Sink>()};
+};
+}  // namespace
 
 TEST(StatisticsLockTest, SampleExcludesWriterOnlyWhileHeld) {
   TempFile file;
@@ -86,7 +143,9 @@ class TableStatisticsTest : public DBHandlerTestFixture,
     EXPECT_EQ(count, details.num_rows);
   }
 
-  void expectDeferredRefresh(LogCapture& log, int64_t count, int64_t physical_count) {
+  void expectDeferredRefresh(MetadataRefreshLog& log,
+                             int64_t count,
+                             int64_t physical_count) {
     // The mutation must not perform a metadata RPC under its locks.
     EXPECT_FALSE(log.contains(kMetadataRefresh));
     if (!system_parameters_.enable_experimental_query_rewrites) {
@@ -102,11 +161,11 @@ class TableStatisticsTest : public DBHandlerTestFixture,
     EXPECT_FALSE(log.contains(kMetadataRefresh));
   }
 
-  void expectDeferredRefresh(LogCapture& log, int64_t count) {
+  void expectDeferredRefresh(MetadataRefreshLog& log, int64_t count) {
     expectDeferredRefresh(log, count, count);
   }
 
-  void expectNoRefresh(LogCapture& log, int64_t count, int64_t physical_count) {
+  void expectNoRefresh(MetadataRefreshLog& log, int64_t count, int64_t physical_count) {
     EXPECT_FALSE(log.contains(kMetadataRefresh));
     expectVisibleRows(count);
     EXPECT_FALSE(log.contains(kMetadataRefresh));
@@ -117,9 +176,6 @@ class TableStatisticsTest : public DBHandlerTestFixture,
     expectPhysicalRows(physical_count);
   }
 
-  // Observe the real Calcite invalidation rather than only a fresh native count.
-  static constexpr const char* kMetadataRefresh = "Time to updateMetadata ";
-
  private:
   bool previous_rewrites_{};
   float previous_vacuum_selectivity_{};
@@ -127,7 +183,7 @@ class TableStatisticsTest : public DBHandlerTestFixture,
 
 TEST_P(TableStatisticsTest, TruncateInvalidatesBeforeNextRewrite) {
   system_parameters_.enable_experimental_query_rewrites = std::get<1>(GetParam());
-  LogCapture log;
+  MetadataRefreshLog log;
   sql("TRUNCATE TABLE statistics_maintenance;");
   expectDeferredRefresh(log, 0);
 
@@ -140,12 +196,12 @@ TEST_P(TableStatisticsTest, MaxRowsInvalidatesOnlyAfterRemovingFragments) {
     GTEST_SKIP();  // Exercise a populated physical fragmenter.
   system_parameters_.enable_experimental_query_rewrites = std::get<1>(GetParam());
   {
-    LogCapture log;
+    MetadataRefreshLog log;
     sql("ALTER TABLE statistics_maintenance SET MAX_ROWS = 7;");
     expectNoRefresh(log, 6, 6);
   }
   system_parameters_.enable_experimental_query_rewrites = std::get<1>(GetParam());
-  LogCapture log;
+  MetadataRefreshLog log;
   sql("ALTER TABLE statistics_maintenance SET MAX_ROWS = 4;");
   expectDeferredRefresh(log, 2);
 }
@@ -156,7 +212,7 @@ TEST_P(TableStatisticsTest, VacuumInvalidatesOnlyWhenPhysicalCountChanges) {
   expectPhysicalRows(6);  // Deleted slots still contribute to the estimate.
 
   system_parameters_.enable_experimental_query_rewrites = std::get<1>(GetParam());
-  LogCapture log;
+  MetadataRefreshLog log;
   sql("OPTIMIZE TABLE statistics_maintenance WITH (VACUUM='true');");
   expectDeferredRefresh(log, 4);
 
@@ -171,7 +227,7 @@ TEST_P(TableStatisticsTest, FixedWidthUpdateDoesNotInvalidateRowCount) {
   for (const auto* predicate : {"id > 0", "id < 0"}) {
     SCOPED_TRACE(predicate);
     system_parameters_.enable_experimental_query_rewrites = std::get<1>(GetParam());
-    LogCapture log;
+    MetadataRefreshLog log;
     sql(std::string("UPDATE statistics_maintenance SET val = id * 10 WHERE ") +
         predicate + ";");
     expectNoRefresh(log, 6, 6);
@@ -190,7 +246,7 @@ TEST_P(TableStatisticsTest, DeleteWithoutVacuumDoesNotInvalidateRowCount) {
   for (const auto* predicate : {"id <= 2", "id < 0"}) {
     SCOPED_TRACE(predicate);
     system_parameters_.enable_experimental_query_rewrites = std::get<1>(GetParam());
-    LogCapture log;
+    MetadataRefreshLog log;
     sql(std::string("DELETE FROM statistics_maintenance WHERE ") + predicate + ";");
     expectNoRefresh(log, 4, 6);
     sqlAndCompareResult("SELECT id FROM statistics_maintenance ORDER BY id;",
@@ -203,7 +259,7 @@ TEST_P(TableStatisticsTest, VariableWidthUpdateInvalidatesAppendedRows) {
   sql("ALTER TABLE statistics_maintenance ADD COLUMN label TEXT ENCODING NONE;");
   expectVisibleRows(6);
   system_parameters_.enable_experimental_query_rewrites = std::get<1>(GetParam());
-  LogCapture log;
+  MetadataRefreshLog log;
   sql("UPDATE statistics_maintenance SET label = 'updated' WHERE id <= 2;");
   // Replacement rows are appended; the two deleted versions remain until vacuum.
   expectDeferredRefresh(log, 6, 8);
@@ -216,7 +272,7 @@ TEST_P(TableStatisticsTest, VariableWidthUpdateInvalidatesAppendedRows) {
 TEST_P(TableStatisticsTest, DeleteWithAutomaticVacuumInvalidatesRowCount) {
   g_vacuum_min_selectivity = 0.0;
   system_parameters_.enable_experimental_query_rewrites = std::get<1>(GetParam());
-  LogCapture log;
+  MetadataRefreshLog log;
   sql("DELETE FROM statistics_maintenance WHERE id <= 2;");
   expectDeferredRefresh(log, 4);
   sqlAndCompareResult("SELECT id FROM statistics_maintenance ORDER BY id;",
@@ -230,7 +286,7 @@ TEST_P(TableStatisticsTest, CopyInvalidatesBeforeNextRewrite) {
   file.close();
 
   system_parameters_.enable_experimental_query_rewrites = std::get<1>(GetParam());
-  LogCapture log;
+  MetadataRefreshLog log;
   sql("COPY statistics_maintenance FROM '" + file.path() + "' WITH (header='false');");
   expectDeferredRefresh(log, 10);
   sqlAndCompareResult(
@@ -247,8 +303,8 @@ TEST_P(TableStatisticsTest, InsertSelectInvalidatesDestinationBeforeNextRewrite)
   sqlAndCompareResult("SELECT COUNT(*) FROM statistics_source;", {{i(4)}});
 
   system_parameters_.enable_experimental_query_rewrites = std::get<1>(GetParam());
-  LogCapture log;
-  LogCapture source_log;
+  MetadataRefreshLog log;
+  MetadataRefreshLog source_log;
   sql("INSERT INTO statistics_maintenance SELECT id FROM statistics_source;");
   expectDeferredRefresh(log, 10);
   EXPECT_FALSE(source_log.contains("(ms), catalog=\"" +
@@ -268,7 +324,7 @@ TEST_P(TableStatisticsTest, PeerDataReloadDefersRowCountRefresh) {
   const ChunkKey key{catalog.getDatabaseId(), physical->tableId};
 
   system_parameters_.enable_experimental_query_rewrites = std::get<1>(GetParam());
-  LogCapture log;
+  MetadataRefreshLog log;
   {
     auto lock = lockmgr::TableDataLockMgr::getWriteLockForTable(key);
     // Model a reader whose fragmenter predates the rows already on disk.
@@ -315,7 +371,7 @@ TEST_P(TableStatisticsTest, PlannerDefersRowCountWhileWriterOwnsTable) {
     EXPECT_FALSE(shards.back()->fragmenter);
     expectPhysicalRows(6);
 
-    LogCapture log;
+    MetadataRefreshLog log;
     expectVisibleRows(6);
     EXPECT_TRUE(log.contains(kMetadataRefresh));
   }
@@ -367,7 +423,7 @@ TEST_P(TableStatisticsTest, FailedCopyRollsBackBeforeDeferredRefresh) {
   handler->get_table_epochs(saved_epochs, session, db_id, table_id);
 
   system_parameters_.enable_experimental_query_rewrites = std::get<1>(GetParam());
-  LogCapture log;
+  MetadataRefreshLog log;
   TQueryResult result;
   sql(result,
       "COPY statistics_maintenance FROM '" + file.path() +
@@ -416,7 +472,7 @@ TEST_P(TableStatisticsTest, EpochRollbackInvalidatesBeforeNextRewrite) {
     expectPhysicalRows(10);
 
     system_parameters_.enable_experimental_query_rewrites = std::get<1>(GetParam());
-    LogCapture log;
+    MetadataRefreshLog log;
     switch (api) {
       case EpochApi::Batch:
         handler->set_table_epochs(session, db_id, epochs);
@@ -457,7 +513,7 @@ TEST_P(TableStatisticsTest, FailedEpochBatchRetainsSuccessfulShardInvalidation) 
   expectPhysicalRows(10);
 
   system_parameters_.enable_experimental_query_rewrites = std::get<1>(GetParam());
-  LogCapture log;
+  MetadataRefreshLog log;
   EXPECT_THROW(handler->set_table_epochs(session, db_id, epochs), std::runtime_error);
   if (sharded) {
     // The insert added one row per shard; only the first shard was rolled back.
@@ -580,12 +636,17 @@ INSTANTIATE_TEST_SUITE_P(NativeTables,
 }  // namespace
 
 int main(int argc, char** argv) {
-  // INFO is needed for the metadata-RPC assertions, without changing logging
-  // thresholds while the fixture's worker threads are running.
   logger::LogOptions log_options(argv[0]);
   log_options.max_files_ = 0;
+  log_options.set_options();
   log_options.parse_command_line(argc, argv);
-  log_options.severity_clog_ = logger::Severity::INFO;
+  if (!log_options.max_files_) {
+    // The system catalog resolves this directory even when no file sink is installed.
+    boost::filesystem::create_directories(log_options.full_log_dir());
+  }
+  // Admit INFO to the test capture without lowering the console or file thresholds.
+  // Set this once, before starting any workers.
+  logger::g_min_active_severity = logger::INFO;
   logger::init(log_options);
   testing::InitGoogleTest(&argc, argv);
   testing::AddGlobalTestEnvironment(new DBHandlerTestEnvironment);
