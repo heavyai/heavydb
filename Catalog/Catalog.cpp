@@ -2684,16 +2684,23 @@ void Catalog::getDictionary(const ColumnDescriptor& cd,
 }
 
 size_t Catalog::getTotalMemorySizeForDictionariesForDatabase() const {
-  size_t ret{0};
-  for (auto const& kv : dictDescriptorMapByRef_) {
-    if (kv.first.dbId == currentDB_.dbId) {
-      auto dictionary = kv.second.get()->stringDict.get();
-      if (dictionary) {
-        ret += dictionary->computeCacheSize();
+  std::vector<std::shared_ptr<StringDictionary>> dictionaries;
+  {
+    cat_read_lock read_lock(this);
+    for (const auto& [ref, descriptor] : dictDescriptorMapByRef_) {
+      if (ref.dbId == currentDB_.dbId) {
+        std::lock_guard dict_lock(*descriptor->string_dict_mutex);
+        if (descriptor->stringDict) {
+          dictionaries.push_back(descriptor->stringDict);
+        }
       }
     }
   }
-  return ret;
+  size_t bytes{0};
+  for (const auto& dictionary : dictionaries) {
+    bytes += dictionary->computeCacheSize();
+  }
+  return bytes;
 }
 
 void Catalog::alterColumnTypeTransactional(const ColumnDescriptor& cd) {
@@ -4848,7 +4855,8 @@ void Catalog::refreshDictionaryCachesForTableUnlocked(const TableDescriptor& td)
         if (auto dict_it = dictDescriptorMapByRef_.find(dict_ref);
             dict_it != dictDescriptorMapByRef_.end()) {
           // getMetadataForDict() will only reload if the stringDict is null.
-          dict_it->second->stringDict = nullptr;
+          std::lock_guard dict_lock(*dict_it->second->string_dict_mutex);
+          dict_it->second->stringDict.reset();
         }
         getMetadataForDict(dict_id, true);
       }

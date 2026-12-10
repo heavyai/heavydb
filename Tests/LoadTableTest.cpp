@@ -186,6 +186,54 @@ TEST_F(LoadTableTest, ConcurrentDictionaryLoadsPreserveRows) {
                        {i(4), "beta", "right"}});
 }
 
+TEST_F(LoadTableTest, DictionaryTelemetryCountsOnlyResidentOwners) {
+  sql("CREATE TABLE telemetry_owner(s TEXT ENCODING DICT(32))");
+  ScopeGuard drop = [&] { sql("DROP TABLE IF EXISTS telemetry_owner"); };
+  auto& catalog = getCatalog();
+  const auto* table = catalog.getMetadataForTable("telemetry_owner", false);
+  ASSERT_TRUE(table);
+  const int table_id = table->tableId;
+  const auto* column = catalog.getMetadataForColumn(table_id, "s");
+  ASSERT_TRUE(column);
+  const int dict_id = column->columnType.get_comp_param();
+  ASSERT_TRUE(catalog.getMetadataForDict(dict_id, false));
+  const auto resident = [&] {
+    const auto* descriptor = catalog.getMetadataForDict(dict_id, false);
+    std::lock_guard lock(*descriptor->string_dict_mutex);
+    return descriptor->stringDict;
+  };
+  const auto bytes = [] {
+    return Catalog_Namespace::SysCatalog::instance().getDictionaryCacheSize();
+  };
+  const auto cold = bytes();
+  ASSERT_FALSE(resident());  // Sampling must not load the dictionary.
+
+  sql("INSERT INTO telemetry_owner VALUES ('retained')");
+  const auto old = resident();
+  ASSERT_TRUE(old);
+  EXPECT_EQ(cold + old->computeCacheSize(), bytes());
+  {
+    auto lock = lockmgr::TableDataLockMgr::getWriteLockForTable(
+        ChunkKey{catalog.getDatabaseId(), table_id});
+    catalog.invalidateCachesForTable(table_id);
+  }
+  const auto current = resident();
+  ASSERT_TRUE(current);
+  ASSERT_NE(old, current);
+  const auto reloaded = bytes();
+  EXPECT_EQ(cold + current->computeCacheSize(), reloaded);
+
+  const std::vector<std::string> expected{"retained"};
+  const auto old_size = old->computeCacheSize();
+  EXPECT_EQ(expected, old->copyStrings());
+  EXPECT_GT(old->computeCacheSize(), old_size);
+  EXPECT_EQ(reloaded, bytes());
+  const auto current_size = current->computeCacheSize();
+  EXPECT_EQ(expected, current->copyStrings());
+  ASSERT_GT(current->computeCacheSize(), current_size);
+  EXPECT_EQ(reloaded + (current->computeCacheSize() - current_size), bytes());
+}
+
 TEST_F(LoadTableTest, AllColumns) {
   auto* handler = getDbHandlerAndSessionId().first;
   auto& session = getDbHandlerAndSessionId().second;
