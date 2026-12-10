@@ -766,7 +766,7 @@ function install_gdal_and_pdal() {
     check_artifact_cleanup tiff-$TIFF_VERSION.tar.gz tiff-$TIFF_VERSION
 
     # proj (for geotiff, gdal)
-    download https://download.osgeo.org/proj/proj-${PROJ_VERSION}.tar.gz
+    download https://github.com/OSGeo/PROJ/releases/download/${PROJ_VERSION}/proj-${PROJ_VERSION}.tar.gz
     tar xzvf proj-${PROJ_VERSION}.tar.gz
     mkdir proj-${PROJ_VERSION}/build
     ( cd proj-${PROJ_VERSION}/build
@@ -899,7 +899,7 @@ function install_gdal_and_pdal() {
 GEOS_VERSION=3.11.1
 
 function install_geos() {
-    download https://download.osgeo.org/geos/geos-${GEOS_VERSION}.tar.bz2
+    download https://github.com/libgeos/geos/releases/download/${GEOS_VERSION}/geos-${GEOS_VERSION}.tar.bz2
     tar xvf geos-${GEOS_VERSION}.tar.bz2
     pushd geos-${GEOS_VERSION}
     mkdir build
