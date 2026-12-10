@@ -725,7 +725,7 @@ function install_gdal_and_pdal() {
     check_artifact_cleanup v$WEBP_VERSION.tar.gz libwebp-$WEBP_VERSION
 
     # tiff (for proj, geotiff, gdal)
-    download http://download.osgeo.org/libtiff/tiff-${TIFF_VERSION}.tar.gz
+    download https://ftp.osuosl.org/pub/blfs/conglomeration/tiff/tiff-${TIFF_VERSION}.tar.gz
     extract tiff-$TIFF_VERSION.tar.gz
     mkdir tiff-$TIFF_VERSION/build2
     ( cd tiff-$TIFF_VERSION/build2
