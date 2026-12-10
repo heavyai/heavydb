@@ -4230,7 +4230,7 @@ Executor::compileWorkUnit(const std::vector<InputTableInfo>& query_infos,
 #endif
 
   auto const device_str = co.device_type == ExecutorDeviceType::CPU ? "CPU:\n" : "GPU:\n";
-  const auto capture_ir = [&](const bool requested) {
+  const auto capture_ir = [&, query_func = query_func](const bool requested) {
     return capture_query_ir(co.device_type,
                             requested,
                             multifrag_query_func,
