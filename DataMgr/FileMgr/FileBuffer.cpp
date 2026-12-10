@@ -248,14 +248,19 @@ void FileBuffer::reclaimDetachedBuffer() {
 
 std::shared_ptr<FileInfo> FileBuffer::getSharedFileInfoForFileId(
     const int32_t file_id) const {
-  std::lock_guard<std::recursive_mutex> lock(pin_mutex_);
-  if (detached_) {
-    auto it = retained_file_infos_.find(file_id);
-    CHECK(it != retained_file_infos_.end())
-        << "Detached FileBuffer is missing retained FileInfo for file " << file_id;
-    return it->second;
+  // The pin_mutex_ lock only protects the retained_file_infos_ lookup for
+  // detached buffers; detachForDelete snapshots into it without ever removing
+  // entries from fm_->files_, so a non-detached lookup is valid without the
+  // lock. This must not block: compressed read paths run on reader threads
+  // that acquire it while a checkpoint holds pin_mutex_ across writeMetadata.
+  if (!detached_.load(std::memory_order_acquire)) {
+    return fm_->getSharedFileInfoForFileId(file_id);
   }
-  return fm_->getSharedFileInfoForFileId(file_id);
+  std::lock_guard<std::recursive_mutex> lock(pin_mutex_);
+  auto it = retained_file_infos_.find(file_id);
+  CHECK(it != retained_file_infos_.end())
+      << "Detached FileBuffer is missing retained FileInfo for file " << file_id;
+  return it->second;
 }
 
 FILE* FileBuffer::getFileForFileId(const int32_t file_id) const {
