@@ -15492,7 +15492,10 @@ TEST_F(Select, SelectedFixedColumnsFromVarlenRowwiseProjectionFeedGpuJoin) {
       table_name +
       " base ON filtered.k = base.k WHERE base.k BETWEEN 3 AND 7 "
       "ORDER BY score, filtered.label;";
-  const auto rows = run_multiple_agg(query, dt);
+  const auto saved_threshold = g_trivial_loop_join_threshold;
+  ScopeGuard restore_threshold = [&] { g_trivial_loop_join_threshold = saved_threshold; };
+  g_trivial_loop_join_threshold = 0;
+  const auto rows = run_multiple_agg_no_loop_join(query, dt);
   ASSERT_TRUE(rows);
   ASSERT_EQ(rows->rowCount(), size_t(4));
   rows->moveToBegin();

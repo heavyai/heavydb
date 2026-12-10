@@ -4,6 +4,7 @@
  */
 
 #include "InputMetadata.h"
+#include "ErrorHandling.h"
 #include "Execute.h"
 #ifdef HAVE_CUDA
 #include "DeviceColumnarFragmentStats.h"
@@ -129,9 +130,10 @@ bool compute_device_fragment_stats(
 
 namespace {
 std::optional<ChunkMetadataMap> synthesize_device_columnar_metadata(
-    const ResultSet* rows) {
-  if (!rows || rows->colCount() == 0 || rows->areAnyColumnsLazyFetched() ||
-      rows->isTruncated()) {
+    const ResultSet* rows,
+    std::optional<size_t> only_column = std::nullopt) {
+  if (!rows || rows->colCount() == 0 ||
+      (!only_column && rows->areAnyColumnsLazyFetched()) || rows->isTruncated()) {
     return std::nullopt;
   }
 
@@ -143,8 +145,10 @@ std::optional<ChunkMetadataMap> synthesize_device_columnar_metadata(
   };
 
   std::vector<ColumnDeviceFragments> columns;
-  columns.reserve(rows->colCount());
-  for (size_t col_idx = 0; col_idx < rows->colCount(); ++col_idx) {
+  const auto first = only_column.value_or(0);
+  const auto end = only_column ? first + 1 : rows->colCount();
+  columns.reserve(end - first);
+  for (size_t col_idx = first; col_idx < end; ++col_idx) {
     const auto col_ti = rows->getColType(col_idx);
     const auto logical_ti = get_logical_type_info(col_ti);
     if (!uses_int_meta(col_ti) && !logical_ti.is_fp()) {
@@ -168,7 +172,7 @@ std::optional<ChunkMetadataMap> synthesize_device_columnar_metadata(
   ChunkMetadataMap metadata_map;
   for (size_t col_idx = 0; col_idx < columns.size(); ++col_idx) {
     const auto& column = columns[col_idx];
-    auto encoder = Encoder::Create(nullptr, column.col_ti);
+    std::unique_ptr<Encoder> encoder(Encoder::Create(nullptr, column.col_ti));
     CHECK(encoder);
     bool saw_nulls = false;
     bool saw_values = false;
@@ -227,7 +231,7 @@ std::optional<ChunkMetadataMap> synthesize_device_columnar_metadata(
     if (!saw_values) {
       chunk_metadata->chunkStats.has_nulls = saw_nulls;
     }
-    const auto it_ok = metadata_map.emplace(col_idx, chunk_metadata);
+    const auto it_ok = metadata_map.emplace(first + col_idx, chunk_metadata);
     CHECK(it_ok.second);
   }
 
@@ -624,7 +628,9 @@ std::shared_ptr<ChunkMetadata> synthesize_lazy_fetch_source_column_metadata(
     auto result_type = column_type;
     source_type.set_notnull(false);
     result_type.set_notnull(false);
-    if (source_type != result_type) {
+    if (source_type != result_type ||
+        (column_type.is_integer() &&
+         metadata->sqlType.get_type() != column_type.get_type())) {
       return nullptr;
     }
     if (!metadata->numElements) {
@@ -836,6 +842,55 @@ bool can_synthesize_fragment_bounds(const ResultSet& rows) {
     }
   }
   return true;
+}
+
+std::shared_ptr<ChunkMetadata> synthesize_integer_projection_bounds(
+    const ResultSet& rows,
+    const size_t col,
+    const Executor* executor) {
+  if (rows.getQueryDescriptionType() != QueryDescriptionType::Projection ||
+      !rows.hasStorage() || col >= rows.colCount()) {
+    return nullptr;
+  }
+  const auto ti = rows.getColType(col);
+  if (!ti.is_integer() || ti.get_compression() != kENCODING_NONE) {
+    return nullptr;
+  }
+  // Source bounds from a single lazy producer also cover its filtered rows.
+  if (!rows.hasMultipleStorages()) {
+    if (auto m = synthesize_lazy_fetch_source_column_metadata(&rows, col)) {
+      m->chunkStats.has_nulls |= !ti.get_notnull();
+      return m;
+    }
+  }
+#ifdef HAVE_CUDA
+  if (auto m = synthesize_device_columnar_metadata(&rows, col)) {
+    return m->at(col);
+  }
+#endif
+  // A permutation is honored. Including entries discarded by OFFSET/LIMIT is
+  // conservative for a bound. Do not decode any other target or move the cursor.
+  std::vector<bool> skip(rows.colCount(), true);
+  skip[col] = false;
+  rows.materializeDeferredLazyFetchColumnsForAllRows({col});
+  std::unique_ptr<Encoder> encoder(Encoder::Create(nullptr, ti));
+  const auto null_val = inline_int_null_val(ti);
+  for (size_t i = 0, n = rows.entryCount(); i < n; ++i) {
+    if ((i & 0x3ff) == 0 && g_enable_non_kernel_time_query_interrupt &&
+        executor->checkNonKernelTimeInterrupted()) {
+      throw QueryExecutionError(ErrorCode::INTERRUPTED);
+    }
+    const auto row = rows.getRowAtNoTranslations(i, skip);
+    if (!row.empty()) {
+      const auto scalar = boost::get<ScalarTargetValue>(&row[col]);
+      const auto value = scalar ? boost::get<int64_t>(scalar) : nullptr;
+      if (!value) {
+        return nullptr;
+      }
+      encoder->updateStats(*value, *value == null_val);
+    }
+  }
+  return std::make_shared<ChunkMetadata>(encoder->getMetadata(ti));
 }
 
 ChunkMetadataMap synthesize_metadata(const ResultSet* rows) {

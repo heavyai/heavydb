@@ -40,6 +40,10 @@ class InputTableInfoCache {
 
 ChunkMetadataMap synthesize_metadata(const ResultSet* rows);
 bool can_synthesize_fragment_bounds(const ResultSet& rows);
+std::shared_ptr<ChunkMetadata> synthesize_integer_projection_bounds(
+    const ResultSet& rows,
+    size_t col,
+    const Executor* executor);
 bool materialized_baseline_fits_row_limit(const InputTableInfo& input, size_t limit);
 
 size_t get_frag_count_of_table(const shared::TableKey& table_key, Executor* executor);
