@@ -161,14 +161,15 @@ struct BoundingBoxIntersectJoinSupportedFunction {
                                                     ST_CCONTAINS_POLYGON_POINT_sv,
                                                     ST_CCONTAINS_MULTIPOLYGON_POINT_sv};
 
-  static constexpr std::array<std::string_view, 6>
+  static constexpr std::array<std::string_view, 7>
       ST_INTERSECTS_FORCE_TABLE_REORDERING_TARGET_FUNC{
           ST_INTERSECTS_POINT_POLYGON_sv,
           ST_INTERSECTS_POINT_MULTIPOLYGON_sv,
           ST_INTERSECTS_POLYGON_POINT_sv,
           ST_INTERSECTS_MULTIPOLYGON_POINT_sv,
           ST_CINTERSECTS_POLYGON_POINT_sv,
-          ST_CINTERSECTS_MULTIPOLYGON_POINT_sv};
+          ST_CINTERSECTS_MULTIPOLYGON_POINT_sv,
+          ST_APPROX_OVERLAPS_MULTIPOLYGON_POINT_sv};
 
   static bool is_bbox_intersect_supported_func(std::string_view target_func_name) {
     return std::any_of(

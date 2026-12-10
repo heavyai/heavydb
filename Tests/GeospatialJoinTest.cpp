@@ -555,6 +555,94 @@ TEST_F(GeospatialJoinTest, InnerJoinPolyPointContains) {
   });
 }
 
+TEST_F(GeospatialJoinTest, InnerJoinPolyPointApproxOverlapsReordered) {
+  // ST_Approx_Overlaps is a poly-point bbox join candidate but was not in the
+  // forced-reordering function lists: listing the poly table first left the
+  // point on the hash-build side, so the bbox rewrite bailed out and the join
+  // failed with "No equijoin expression found" for non-trivial tables.
+  // does_intersect_a (3 rows) is listed first and is larger than
+  // does_intersect_b (2 rows), forcing the reordering code path.
+  ASSERT_EQ(static_cast<int64_t>(3),
+            v<int64_t>(execSQL("SELECT COUNT(*) FROM does_intersect_a",
+                               ExecutorDeviceType::CPU)));
+  ASSERT_EQ(static_cast<int64_t>(2),
+            v<int64_t>(execSQL("SELECT COUNT(*) FROM does_intersect_b",
+                               ExecutorDeviceType::CPU)));
+  ScopeGuard reset = [orig = g_from_table_reordering] { g_from_table_reordering = orig; };
+  g_from_table_reordering = true;
+  // ST_Approx_Overlaps has no generic runtime implementation; it can only
+  // execute through the bbox hash-join rewrite, so only the enabled scenario
+  // is meaningful.
+  executeAllScenarios(
+      [](const ExecutionContext ctx) -> void {
+        // poly table listed first and larger: reordering must build over poly
+        auto q =
+            "SELECT count(*) from does_intersect_a a, does_intersect_b b WHERE "
+            "ST_Approx_Overlaps(a.mpoly, b.pt);";
+        ASSERT_EQ(static_cast<int64_t>(3), v<int64_t>(execSQL(q, ctx.device_type)));
+        // canonical order must keep working too
+        q = "SELECT count(*) from does_intersect_b b, does_intersect_a a WHERE "
+            "ST_Approx_Overlaps(a.mpoly, b.pt);";
+        ASSERT_EQ(static_cast<int64_t>(3), v<int64_t>(execSQL(q, ctx.device_type)));
+      },
+      {true});
+}
+
+TEST_F(GeospatialJoinTest, InnerJoinPolyPointContainsEqualCardinality) {
+  // Equal table cardinalities defeat the strict first_listed > last_listed
+  // check in should_force_table_reordering: a poly-first contains join then
+  // kept the invalid rte order and failed to find a hash join.
+  ASSERT_EQ(static_cast<int64_t>(3),
+            v<int64_t>(execSQL("SELECT COUNT(*) FROM does_intersect_a",
+                               ExecutorDeviceType::CPU)));
+  ASSERT_EQ(static_cast<int64_t>(3),
+            v<int64_t>(execSQL("SELECT COUNT(*) FROM does_not_intersect_a",
+                               ExecutorDeviceType::CPU)));
+  ScopeGuard reset = [orig = g_from_table_reordering] { g_from_table_reordering = orig; };
+  g_from_table_reordering = true;
+  executeAllScenarios([](const ExecutionContext ctx) -> void {
+    for (std::string geometry : {"poly", "mpoly"}) {
+      for (std::string func : {"ST_Contains", "ST_Intersects"}) {
+        auto q = "SELECT count(*) from does_not_intersect_a n, does_intersect_a a "
+                 "WHERE " +
+                 func + "(n." + geometry + ", a.pt);";
+        // disjoint fixture: result is 0 but the join must still hash-build
+        ASSERT_EQ(static_cast<int64_t>(0), v<int64_t>(execSQL(q, ctx.device_type)));
+      }
+    }
+  });
+}
+
+TEST_F(GeospatialJoinTest, InnerJoinGeoInputSwapBackstop) {
+  // With table reordering disabled, a poly-first FROM order leaves the poly
+  // column on the probe side. The bbox-intersect rewrite must then swap the
+  // join input order itself so the hash build still lands on the poly inner.
+  // does_intersect_a (3 rows) listed first and larger than does_intersect_b
+  // (2 rows) maximizes the chance the previous code failed outright.
+  ASSERT_EQ(static_cast<int64_t>(3),
+            v<int64_t>(execSQL("SELECT COUNT(*) FROM does_intersect_a",
+                               ExecutorDeviceType::CPU)));
+  ASSERT_EQ(static_cast<int64_t>(2),
+            v<int64_t>(execSQL("SELECT COUNT(*) FROM does_intersect_b",
+                               ExecutorDeviceType::CPU)));
+  ScopeGuard reset = [orig = g_from_table_reordering] { g_from_table_reordering = orig; };
+  g_from_table_reordering = false;
+  executeAllScenarios(
+      [](const ExecutionContext ctx) -> void {
+        // poly_point target: point arg (rte1) follows poly arg (rte0)
+        for (std::string func : {"ST_Contains", "ST_Intersects", "ST_Approx_Overlaps"}) {
+          auto q = "SELECT count(*) from does_intersect_a a, does_intersect_b b WHERE " +
+                   func + "(a.mpoly, b.pt);";
+          ASSERT_EQ(static_cast<int64_t>(3), v<int64_t>(execSQL(q, ctx.device_type)));
+        }
+        // point_poly target: same invalid input order through the other branch
+        auto q = "SELECT count(*) from does_intersect_a a, does_intersect_b b WHERE "
+                 "ST_Intersects(b.pt, a.mpoly);";
+        ASSERT_EQ(static_cast<int64_t>(3), v<int64_t>(execSQL(q, ctx.device_type)));
+      },
+      {true});
+}
+
 TEST_F(GeospatialJoinTest, SkipHashtableCaching) {
   const auto enable_bbox_intersect_hashjoin_state = g_enable_bbox_intersect_hashjoin;
   const auto enable_hashjoin_many_to_many_state = g_enable_hashjoin_many_to_many;
