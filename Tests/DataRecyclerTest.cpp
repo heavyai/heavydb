@@ -179,7 +179,9 @@ int drop_table() {
 
 int create_and_populate_table() {
   try {
-    drop_table();
+    if (const auto err = drop_table()) {
+      return err;
+    }
     const auto table_ddl = "(x int, y int, z text encoding dict);";
     auto create_table_ddl = [&table_ddl](const std::string& tbl_name) {
       return "CREATE TABLE " + tbl_name + table_ddl;
@@ -3249,12 +3251,17 @@ int main(int argc, char* argv[]) {
 
   int err{0};
   try {
-    err = drop_table();
     err = create_and_populate_table();
-    err = RUN_ALL_TESTS();
-    err = drop_table();
+    if (!err) {
+      err = RUN_ALL_TESTS();
+    }
+    const auto cleanup_err = drop_table();
+    if (!err) {
+      err = cleanup_err;
+    }
   } catch (const std::exception& e) {
     LOG(ERROR) << e.what();
+    err = 1;
   }
   g_is_test_env = false;
   QR::reset();
