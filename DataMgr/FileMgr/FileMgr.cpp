@@ -1896,11 +1896,11 @@ void FileMgr::checkpointMetadata(std::optional<TableMetadataPolicy> target) {
   }
 }
 
+// Caller holds checkpoint_mutex_ (checkpointMetadata is the only caller):
+// writeDirtyBuffers no longer holds the index lock across metadata writes, so
+// whole-checkpoint serialization keeps two racing checkpoints from writing
+// the same buffer's metadata twice at a shared epoch.
 void FileMgr::checkpointMetadataImpl(std::optional<TableMetadataPolicy> target) {
-  // Serializes whole checkpointMetadataImpl calls: writeDirtyBuffers no longer
-  // holds the index lock across metadata writes, so without this two racing
-  // checkpoints could write the same buffer's metadata twice at a shared epoch.
-  std::lock_guard<std::mutex> checkpoint_lock(checkpoint_mutex_);
   VLOG(2) << "Checkpointing " << describeSelf() << " epoch: " << epoch();
   // Never replace a pending manifest that is still the only durable record of
   // the preceding committed epoch.
