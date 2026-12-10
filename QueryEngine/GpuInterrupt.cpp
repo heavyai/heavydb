@@ -125,8 +125,9 @@ void Executor::interrupt(const std::string& query_session,
       }
     };
     const uint32_t abort = 1;
+    const auto module = kernel.module;
     const auto signal = [&](const char* name) {
-      const auto flag = module_global(kernel.module, name, sizeof(abort));
+      const auto flag = module_global(module, name, sizeof(abort));
       checkCudaErrors(cuMemcpyHtoDAsync(flag, &abort, sizeof(abort), stream));
     };
     if (kernel.watchdog) {
