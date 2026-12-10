@@ -21116,6 +21116,11 @@ TEST_F(Select, AggregationOnAsymmetricShards) {
           " (id INTEGER, num INTEGER, ts TIMESTAMP(0), SHARD KEY (id)) WITH "
           "(SHARD_COUNT=" +
           p.second + ");");
+      ScopeGuard drop_table = [&p] {
+        if (!g_keep_test_data) {
+          EXPECT_NO_THROW(run_ddl_statement("DROP TABLE IF EXISTS " + p.first + ";"));
+        }
+      };
       run_ddl_statement("COPY " + p.first +
                         " FROM '../../Tests/Import/datafiles/shard_asymmetric_test.csv' "
                         "WITH (header='true');");
