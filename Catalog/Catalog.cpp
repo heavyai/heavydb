@@ -4876,6 +4876,10 @@ void Catalog::invalidateCachesForTable(const int table_id) {
     fragmenter_mutex = td->mutex_;
   }
 
+  // The table lock spans the reload. Invalidate by the fragmenter's physical key
+  // before taking its mutex: dropping cached owners can call back into storage.
+  Executor::clearExternalCachesForTable(false, {getDatabaseId(), table_id}, table_key);
+
   // Keep metadata readers from repopulating the fragmenter from the old file manager.
   // Storage calls back into the catalog, so do not hold the catalog lock across I/O.
   std::unique_lock fragmenter_lock(*fragmenter_mutex);
@@ -4886,7 +4890,6 @@ void Catalog::invalidateCachesForTable(const int table_id) {
     auto td = getMutableMetadataForTableUnlocked(table_id);
     CHECK(td);
     CHECK(td->mutex_ == fragmenter_mutex);
-    Executor::clearExternalCaches(false, td, getDatabaseId());
     refreshDictionaryCachesForTableUnlocked(*td);
     is_foreign = dynamic_cast<foreign_storage::ForeignTable*>(td) != nullptr;
     refresh_statistics = !td->isView && !td->isForeignTable();
