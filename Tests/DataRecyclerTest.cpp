@@ -5,6 +5,7 @@
 
 #include "TestHelpers.h"
 
+#include "LockMgr/LockMgr.h"
 #include "Logger/Logger.h"
 #include "QueryEngine/CompilationOptions.h"
 #include "QueryEngine/DataRecycler/HashtableRecycler.h"
@@ -2654,6 +2655,27 @@ TEST(DataRecycler, Lazy_Cache_Invalidation) {
     QR::get()->runSQL(gen_perfect_hash_query("tf2", "tf3"), dt);
     // perfect hashtable cache has two items: tf1 and tf2
     EXPECT_EQ(static_cast<size_t>(2),
+              QR::get()->getNumberOfCachedItem(QueryRunner::CacheItemStatus::CLEAN_ONLY,
+                                               CacheItemType::PERFECT_HT));
+
+    // A table reload must invalidate tf1 without discarding the warm tf2 hash table.
+    {
+      auto& cat = QR::get()->getSession()->getCatalog();
+      const auto id = cat.getTableId("tf1");
+      ASSERT_TRUE(id.has_value());
+      auto lock =
+          lockmgr::TableDataLockMgr::getWriteLockForTable({cat.getDatabaseId(), *id});
+      cat.invalidateCachesForTable(*id);
+    }
+    EXPECT_EQ(size_t(1),
+              QR::get()->getNumberOfCachedItem(QueryRunner::CacheItemStatus::CLEAN_ONLY,
+                                               CacheItemType::PERFECT_HT));
+    EXPECT_EQ(size_t(1),
+              QR::get()->getNumberOfCachedItem(QueryRunner::CacheItemStatus::DIRTY_ONLY,
+                                               CacheItemType::PERFECT_HT));
+    EXPECT_EQ(int64_t(2),
+              v<int64_t>(run_simple_query(gen_perfect_hash_query("tf1", "tf2"), dt)));
+    EXPECT_EQ(size_t(2),
               QR::get()->getNumberOfCachedItem(QueryRunner::CacheItemStatus::CLEAN_ONLY,
                                                CacheItemType::PERFECT_HT));
 
