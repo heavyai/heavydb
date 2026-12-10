@@ -897,6 +897,77 @@ TEST(TemporaryColumnRange, UsesProducerTypeAndRequiresCompleteBounds) {
   EXPECT_EQ(ExpressionRangeType::Invalid, range(wide_type, {fp_meta}).getType());
 }
 
+TEST(TemporaryColumnRange, MixedProjectionHonorsNullabilityAndInterruptPolicy) {
+  const auto executor = Executor::getExecutor(1);
+  const SQLTypeInfo nullable_key(kINT, false), required_key(kINT, true);
+  const std::vector<TargetInfo> targets{
+      {false, kMIN, SQLTypeInfo(kTEXT, false), SQLTypeInfo(kNULLT), false, false},
+      {false, kMIN, nullable_key, SQLTypeInfo(kNULLT), false, false},
+      {false, kMIN, required_key, SQLTypeInfo(kNULLT), false, false}};
+  const std::array<int32_t, 3> keys{-7, 9, INT32_MIN};
+  const std::string label = "payload";
+  QueryMemoryDescriptor desc(QueryDescriptionType::Projection, 0, 0, false, {8});
+  desc.setEntryCount(keys.size());
+  desc.addColSlotInfo({{8, 8}, {8, 8}});
+  desc.addColSlotInfo({{4, 8}});
+  desc.addColSlotInfo({{4, 8}});
+  auto owner = std::make_shared<RowSetMemoryOwner>(65536, executor->getExecutorId());
+  ResultSet rows(targets, ExecutorDeviceType::CPU, desc, owner, 0, 0);
+  auto* buffer = rows.allocateStorage({0, 0, 0, 0})->getUnderlyingBuffer();
+  for (size_t i = 0; i < keys.size(); ++i) {
+    auto* row = buffer + i * desc.getRowSize();
+    write_int(row, i, 8);
+    write_int(row + desc.getColOffInBytes(0), reinterpret_cast<int64_t>(label.data()), 8);
+    write_int(row + desc.getColOffInBytes(1), label.size(), 8);
+    write_int(row + desc.getColOffInBytes(2), keys[i], 8);
+    write_int(row + desc.getColOffInBytes(3), keys[i], 8);
+  }
+  ASSERT_EQ(keys.size(), rows.rowCount());
+  ASSERT_FALSE(can_synthesize_fragment_bounds(rows));
+  std::vector<InputTableInfo> inputs{{{0, -1}, {}}};
+  auto& fragment = inputs.front().info.fragments.emplace_back();
+  fragment.resultSet = &rows;
+  fragment.resultSetMutex = std::make_shared<std::mutex>();
+  fragment.setPhysicalNumTuples(keys.size());
+  const auto range = [&](int col) {
+    const Analyzer::ColumnVar key(rows.getColType(col), {0, -1, col}, 0);
+    return getLeafColumnRange(&key, inputs, executor.get(), false);
+  };
+  // INT32_MIN cannot safely be discarded as a NULL from a NOT NULL key.
+  EXPECT_EQ(ExpressionRangeType::Invalid, range(2).getType());
+
+  const std::string session = "mixed-key-range", submitted = "submission";
+  ScopeGuard restore = [&,
+                        runtime = g_enable_runtime_query_interrupt,
+                        nonkernel = g_enable_non_kernel_time_query_interrupt] {
+    executor->clearQuerySessionStatus(session, submitted);
+    g_enable_runtime_query_interrupt = runtime;
+    g_enable_non_kernel_time_query_interrupt = nonkernel;
+  };
+  g_enable_runtime_query_interrupt = true;
+  g_enable_non_kernel_time_query_interrupt = false;
+  executor->enrollQuerySession(session,
+                               "SELECT",
+                               submitted,
+                               executor->getExecutorId(),
+                               QuerySessionStatus::RUNNING_QUERY_KERNEL);
+  executor->interrupt(session, session);
+  ASSERT_TRUE(executor->checkNonKernelTimeInterrupted());
+  const auto bounds = range(1);
+  ASSERT_EQ(ExpressionRangeType::Integer, bounds.getType());
+  EXPECT_EQ(-7, bounds.getIntMin());
+  EXPECT_EQ(9, bounds.getIntMax());
+  EXPECT_TRUE(bounds.hasNulls());
+  g_enable_non_kernel_time_query_interrupt = true;
+  try {
+    range(1);
+    FAIL() << "Expected the marked session to interrupt the key scan";
+  } catch (const QueryExecutionError& e) {
+    EXPECT_TRUE(e.hasErrorCode(ErrorCode::INTERRUPTED));
+  }
+  EXPECT_FALSE(fragment.hasValidChunkMetadataMap());
+}
+
 TEST(ResultSet, RowwiseProjectionBufferSizeUsesFragmentCount) {
   constexpr size_t descriptor_entries = 99;
   QueryMemoryDescriptor desc(
