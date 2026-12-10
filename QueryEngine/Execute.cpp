@@ -5871,12 +5871,13 @@ ResultSetPtr Executor::executeWorkUnitImpl(
                                              g_enable_result_reduction_pipeline,
                                              eo.max_gpu_kernel_concurrency);
         if (g_enable_executor_resource_mgr) {
+          const auto& input_descs = ra_exe_unit.input_descs;
           kernel_launch::launchBatches(
               std::move(kernels), policy.batch_limit, [&](auto&& batch) {
                 launchKernelsViaResourceMgr(shared_context,
                                             std::move(batch),
                                             device,
-                                            ra_exe_unit.input_descs,
+                                            input_descs,
                                             *query_mem_desc_owned,
                                             policy,
                                             async_result_reducer != nullptr,
