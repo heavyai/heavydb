@@ -613,6 +613,36 @@ TEST_F(GeospatialJoinTest, InnerJoinPolyPointContainsEqualCardinality) {
   });
 }
 
+TEST_F(GeospatialJoinTest, InnerJoinGeoInputSwapBackstop) {
+  // With table reordering disabled, a poly-first FROM order leaves the poly
+  // column on the probe side. The bbox-intersect rewrite must then swap the
+  // join input order itself so the hash build still lands on the poly inner.
+  // does_intersect_a (3 rows) listed first and larger than does_intersect_b
+  // (2 rows) maximizes the chance the previous code failed outright.
+  ASSERT_EQ(static_cast<int64_t>(3),
+            v<int64_t>(execSQL("SELECT COUNT(*) FROM does_intersect_a",
+                               ExecutorDeviceType::CPU)));
+  ASSERT_EQ(static_cast<int64_t>(2),
+            v<int64_t>(execSQL("SELECT COUNT(*) FROM does_intersect_b",
+                               ExecutorDeviceType::CPU)));
+  ScopeGuard reset = [orig = g_from_table_reordering] { g_from_table_reordering = orig; };
+  g_from_table_reordering = false;
+  executeAllScenarios(
+      [](const ExecutionContext ctx) -> void {
+        // poly_point target: point arg (rte1) follows poly arg (rte0)
+        for (std::string func : {"ST_Contains", "ST_Intersects", "ST_Approx_Overlaps"}) {
+          auto q = "SELECT count(*) from does_intersect_a a, does_intersect_b b WHERE " +
+                   func + "(a.mpoly, b.pt);";
+          ASSERT_EQ(static_cast<int64_t>(3), v<int64_t>(execSQL(q, ctx.device_type)));
+        }
+        // point_poly target: same invalid input order through the other branch
+        auto q = "SELECT count(*) from does_intersect_a a, does_intersect_b b WHERE "
+                 "ST_Intersects(b.pt, a.mpoly);";
+        ASSERT_EQ(static_cast<int64_t>(3), v<int64_t>(execSQL(q, ctx.device_type)));
+      },
+      {true});
+}
+
 TEST_F(GeospatialJoinTest, SkipHashtableCaching) {
   const auto enable_bbox_intersect_hashjoin_state = g_enable_bbox_intersect_hashjoin;
   const auto enable_hashjoin_many_to_many_state = g_enable_hashjoin_many_to_many;
