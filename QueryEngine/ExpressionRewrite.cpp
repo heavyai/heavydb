@@ -966,6 +966,7 @@ translate_bounding_box_intersect_with_reordering(
     std::vector<size_t>& input_permutation,
     std::list<std::shared_ptr<const InputColDescriptor>>& input_col_desc,
     const BoundingBoxIntersectJoinRewriteType rewrite_type,
+    const JoinType join_type,
     Executor const* executor) {
   auto collect_table_cardinality = [&executor](const Analyzer::Expr* lhs,
                                                const Analyzer::Expr* rhs) {
@@ -994,6 +995,85 @@ translate_bounding_box_intersect_with_reordering(
                           has_invalid_rte_idx);
   };
   bool swap_args = false;
+  // Backstop for geo join quals whose required hash-build side did not land on
+  // the inner input — e.g. table reordering was disabled or could not handle
+  // the case. Swaps the rte indices of the two join inputs along with the
+  // associated input metadata so that the build side becomes inner, mirroring
+  // the range-join swap below. Restricted to two-input inner joins between
+  // different tables: rte indices distinguish self-join scans but the
+  // bookkeeping is keyed by table, and swapping outer/inner is only valid for
+  // inner joins. The quals' column vars are retargeted uniformly afterwards by
+  // rebind_join_condition_column_vars.
+  auto swap_join_input_order = [&](const Analyzer::Expr* probe_side_expr,
+                                   const Analyzer::Expr* build_side_expr) -> bool {
+    if (join_type != JoinType::INNER || input_descs.size() != 2) {
+      return false;
+    }
+    std::set<int> probe_rte_set;
+    probe_side_expr->collect_rte_idx(probe_rte_set);
+    std::set<int> build_rte_set;
+    build_side_expr->collect_rte_idx(build_rte_set);
+    if (probe_rte_set.size() != 1 || build_rte_set.size() != 1) {
+      return false;
+    }
+    const auto probe_rte_idx = *probe_rte_set.begin();
+    const auto build_rte_idx = *build_rte_set.begin();
+    if (probe_rte_idx <= build_rte_idx) {
+      return false;
+    }
+    using ColvarSet =
+        std::set<const Analyzer::ColumnVar*,
+                 bool (*)(const Analyzer::ColumnVar*, const Analyzer::ColumnVar*)>;
+    ColvarSet probe_cvs(Analyzer::ColumnVar::colvar_comp);
+    probe_side_expr->collect_column_var(probe_cvs, /*include_agg=*/true);
+    ColvarSet build_cvs(Analyzer::ColumnVar::colvar_comp);
+    build_side_expr->collect_column_var(build_cvs, /*include_agg=*/true);
+    if (probe_cvs.empty() || build_cvs.empty()) {
+      return false;
+    }
+    const auto probe_col_key = (*probe_cvs.begin())->getColumnKey();
+    const auto build_col_key = (*build_cvs.begin())->getColumnKey();
+    if (probe_col_key.db_id == build_col_key.db_id &&
+        probe_col_key.table_id == build_col_key.table_id) {
+      return false;
+    }
+    const auto input_desc_has_table = [&input_descs](shared::ColumnKey const& key) {
+      return std::any_of(input_descs.begin(),
+                         input_descs.end(),
+                         [&key](const InputDescriptor& desc) {
+                           auto const tbl_key = desc.getTableKey();
+                           return tbl_key.db_id == key.db_id &&
+                                  tbl_key.table_id == key.table_id;
+                         });
+    };
+    if (!input_desc_has_table(probe_col_key) || !input_desc_has_table(build_col_key)) {
+      return false;
+    }
+    update_input_to_nest_lv(input_to_nest_level, probe_col_key, build_rte_idx);
+    update_input_to_nest_lv(input_to_nest_level, build_col_key, probe_rte_idx);
+    auto const probe_input_desc_idx =
+        update_input_desc(input_descs, probe_col_key, build_rte_idx);
+    CHECK_GE(probe_input_desc_idx, 0);
+    auto const build_input_desc_idx =
+        update_input_desc(input_descs, build_col_key, probe_rte_idx);
+    CHECK_GE(build_input_desc_idx, 0);
+    CHECK(update_input_col_desc(input_col_desc, probe_col_key, build_rte_idx));
+    CHECK(update_input_col_desc(input_col_desc, build_col_key, probe_rte_idx));
+    if (!input_permutation.empty()) {
+      auto probe_itr = std::find(
+          input_permutation.begin(), input_permutation.end(), probe_rte_idx);
+      CHECK(probe_itr != input_permutation.end());
+      auto build_itr = std::find(
+          input_permutation.begin(), input_permutation.end(), build_rte_idx);
+      CHECK(build_itr != input_permutation.end());
+      std::swap(*probe_itr, *build_itr);
+    }
+    std::swap(input_descs[probe_input_desc_idx], input_descs[build_input_desc_idx]);
+    swap_args = true;
+    VLOG(1) << "Swapped join input order to place the bounding-box hash build "
+               "on the inner input";
+    return true;
+  };
   auto convert_to_range_join_oper =
       [&](std::string_view func_name,
           const std::shared_ptr<Analyzer::Expr> expr,
@@ -1230,6 +1310,12 @@ translate_bounding_box_intersect_with_reordering(
       auto poly_cv = func_oper->getOwnArg(poly_arg_idx);
       CHECK_EQ(point_cv->get_type_info().get_type(), kPOINT);
       CHECK_EQ(poly_cv->get_type_info().get_type(), kARRAY);
+      if (has_invalid_join_col_order(point_cv.get(), poly_cv.get()).first) {
+        // Try to recover by swapping the input order. If the swap does not apply
+        // (outer join, self join, or more than two inputs) fall through and emit
+        // the join qual as before.
+        swap_join_input_order(point_cv.get(), poly_cv.get());
+      }
       auto rewritten_lhs = deep_copy_visitor.visit(point_cv.get());
       CHECK(rewritten_lhs);
       auto rewritten_rhs = deep_copy_visitor.visit(poly_cv.get());
@@ -1246,11 +1332,9 @@ translate_bounding_box_intersect_with_reordering(
       // to use bbox_intersect in this case, poly column must have its rte == 1
       // lhs is the point col_var
       auto lhs = func_oper->getOwnArg(2);
-      auto rewritten_lhs = deep_copy_visitor.visit(lhs.get());
-      CHECK(rewritten_lhs);
-      const auto& lhs_ti = rewritten_lhs->get_type_info();
+      const auto& lhs_ti = lhs->get_type_info();
 
-      if (!lhs_ti.is_geometry() && !is_constructed_point(rewritten_lhs.get())) {
+      if (!lhs_ti.is_geometry() && !is_constructed_point(lhs.get())) {
         // TODO(adb): If ST_Contains is passed geospatial literals instead of columns,
         // the function will be expanded during translation rather than during code
         // generation. While this scenario does not make sense for the bbox_intersect, we
@@ -1269,10 +1353,9 @@ translate_bounding_box_intersect_with_reordering(
 
       // rhs is coordinates of the poly col
       auto rhs = func_oper->getOwnArg(1);
-      auto rewritten_rhs = deep_copy_visitor.visit(rhs.get());
-      CHECK(rewritten_rhs);
 
-      if (has_invalid_join_col_order(lhs.get(), rhs.get()).first) {
+      if (has_invalid_join_col_order(lhs.get(), rhs.get()).first &&
+          !swap_join_input_order(lhs.get(), rhs.get())) {
         LOG(INFO) << "Unable to rewrite " << func_name
                   << " to bounding box intersection conjunction. Cannot build hash table "
                      "over LHS type. "
@@ -1280,6 +1363,11 @@ translate_bounding_box_intersect_with_reordering(
                   << func_oper->toString();
         return BoundingBoxIntersectJoinTranslationResult::createEmptyResult();
       }
+
+      auto rewritten_lhs = deep_copy_visitor.visit(lhs.get());
+      CHECK(rewritten_lhs);
+      auto rewritten_rhs = deep_copy_visitor.visit(rhs.get());
+      CHECK(rewritten_rhs);
 
       VLOG(1) << "Rewriting " << func_name
               << " to use bounding box intersection with lhs as "
@@ -1371,6 +1459,7 @@ BoundingBoxIntersectJoinTranslationInfo convert_bbox_intersect_join(
                                                              input_permutation,
                                                              input_col_desc,
                                                              rewrite_type,
+                                                             join_condition_in.type,
                                                              executor);
       }
       if (translation_res.converted_bbox_intersect_join_info) {
