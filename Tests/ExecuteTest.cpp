@@ -71,7 +71,6 @@ using namespace TestHelpers;
 
 extern bool g_enable_smem_group_by;
 extern bool g_enable_smem_keyed_group_by;
-extern bool g_enable_data_mgr_global_lock;
 extern size_t g_compression_limit_bytes;
 extern bool g_allow_cpu_retry;
 extern bool g_allow_query_step_cpu_retry;
@@ -19206,21 +19205,7 @@ TEST_F(Select, NativeStorageRewriteRetainsValuesAndPublishedEpoch) {
   ASSERT_NO_FATAL_FAILURE(check(true));
   run_ddl_statement("ALTER TABLE " + table + " SET (STORAGE_COMPRESSION='NONE');");
   const auto before_plain_rewrite = cat.getTableEpoch(db_id, id);
-  {
-    const auto saved_limit = data_mgr.getMaxNumRows();
-    const auto saved_lock = g_enable_data_mgr_global_lock;
-    ScopeGuard restore_limits = [&] {
-      g_enable_data_mgr_global_lock = saved_lock;
-      if (!saved_limit) {
-        data_mgr.setMaxNumRows(std::nullopt);
-      }
-    };
-    if (!saved_limit) {
-      data_mgr.setMaxNumRows(std::numeric_limits<int64_t>::max());
-    }
-    g_enable_data_mgr_global_lock = true;
-    run_ddl_statement("OPTIMIZE TABLE " + table + " WITH (STORAGE_COMPRESSION='NONE');");
-  }
+  run_ddl_statement("OPTIMIZE TABLE " + table + " WITH (STORAGE_COMPRESSION='NONE');");
   ASSERT_EQ(before_plain_rewrite + 1, cat.getTableEpoch(db_id, id));
   ASSERT_NO_FATAL_FAILURE(check(false));
   // Reopen a retained, successfully published version (no fault injection).
