@@ -86,7 +86,7 @@ bool should_force_table_reordering(shared::TableKey const& inner_arg_key,
   size_t first_listed_card = table_infos[first_listed_idx].info.getNumTuples();
   size_t last_listed_idx = std::max(inner_idx, outer_idx);
   size_t last_listed_card = table_infos[last_listed_idx].info.getNumTuples();
-  if (first_listed_card > last_listed_card) {
+  if (first_listed_card >= last_listed_card) {
     if (inner_arg_key == table_infos[first_listed_idx].table_key) {
       // case 1
       return inner_poly_outer_pt_pair &&
