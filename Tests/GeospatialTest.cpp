@@ -1599,6 +1599,65 @@ TEST_P(GeoSpatialTestTablesFixture, LLVMOptimization) {
   }
 }
 
+TEST_P(GeoSpatialTestTablesFixture, CompressedCoordsLiteralPoint) {
+  // Literal point args are admitted to the compressed-coords fast path
+  // (ST_cContains / ST_cIntersects) the same way column args are: the
+  // literal is GEOINT-compressed at translate time and hoisted-literal
+  // codegen marshals its buffer/size like a column's.
+  SKIP_ALL_ON_AGGREGATOR();
+  if (!g_enable_geo_ops_on_uncompressed_coords) {
+    return;
+  }
+
+  ScopeGuard reset_explain_type = [] {
+    QR::get()->setExplainType(ExecutorExplainType::Default);
+  };
+  QR::get()->setExplainType(ExecutorExplainType::Optimized);
+
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+
+    auto get_explain_result = [](const std::string& query, const ExecutorDeviceType dt) {
+      const auto query_explain_result =
+          QR::get()->runSelectQuery(query,
+                                    dt,
+                                    /*hoist_literals=*/true,
+                                    /*allow_loop_joins=*/false,
+                                    /*just_explain=*/true);
+      const auto explain_result = query_explain_result->getRows();
+      EXPECT_EQ(size_t(1), explain_result->rowCount());
+      const auto crt_row = explain_result->getNextRow(true, true);
+      EXPECT_EQ(size_t(1), crt_row.size());
+      return boost::get<std::string>(v<NullableString>(crt_row[0]));
+    };
+
+    const std::string contains_lit =
+        "SELECT COUNT(*) FROM geospatial_test WHERE ST_Contains(gpoly4326, "
+        "ST_GeomFromText('POINT(0.1 0.1)', 4326));";
+    const std::string within_lit =
+        "SELECT COUNT(*) FROM geospatial_test WHERE "
+        "ST_Within(ST_GeomFromText('POINT(0.1 0.1)', 4326), gpoly4326);";
+    const std::string intersects_lit =
+        "SELECT COUNT(*) FROM geospatial_test WHERE ST_Intersects(gpoly4326, "
+        "ST_GeomFromText('POINT(0.1 0.1)', 4326));";
+
+    EXPECT_NE(get_explain_result(contains_lit, dt).find("ST_cContains_Polygon_Point"),
+              std::string::npos);
+    EXPECT_NE(get_explain_result(within_lit, dt).find("ST_cContains_Polygon_Point"),
+              std::string::npos);
+    EXPECT_NE(
+        get_explain_result(intersects_lit, dt).find("ST_cIntersects_Polygon_Point"),
+        std::string::npos);
+
+    EXPECT_EQ(static_cast<int64_t>(g_num_rows),
+              v<int64_t>(run_simple_agg(contains_lit, dt)));
+    EXPECT_EQ(static_cast<int64_t>(g_num_rows),
+              v<int64_t>(run_simple_agg(within_lit, dt)));
+    EXPECT_EQ(static_cast<int64_t>(g_num_rows),
+              v<int64_t>(run_simple_agg(intersects_lit, dt)));
+  }
+}
+
 TEST_P(GeoSpatialTestTablesFixture, AsText) {
   for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
     SKIP_NO_GPU();
