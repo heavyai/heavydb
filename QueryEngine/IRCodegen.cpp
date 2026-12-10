@@ -1975,11 +1975,12 @@ Executor::GroupColLLVMValue Executor::groupByColumnCodegen(
   CHECK_GE(col_width, sizeof(int32_t));
   CodeGenerator code_generator(this);
   auto group_key = code_generator.codegen(group_by_col, true, co).front();
-  const auto& ti = group_by_col->get_type_info();
-  if (ti.is_dict_encoded_string() && ti.get_size() < ti.get_logical_size() &&
+  // The projection estimator uses a null expression for the input row position.
+  const auto* ti = group_by_col ? &group_by_col->get_type_info() : nullptr;
+  if (ti && ti->is_dict_encoded_string() && ti->get_size() < ti->get_logical_size() &&
       is_native_notnull_dictionary_column(group_by_col)) {
     // The native value uses a width-specific marker; group slots use logical IDs.
-    const auto physical = static_cast<int32_t>(inline_fixed_encoding_null_val(ti));
+    const auto physical = static_cast<int32_t>(inline_fixed_encoding_null_val(*ti));
     group_key = cgen_state_->ir_builder_.CreateSelect(
         cgen_state_->ir_builder_.CreateICmpEQ(group_key, cgen_state_->llInt(physical)),
         cgen_state_->llInt(static_cast<int32_t>(NULL_INT)),
