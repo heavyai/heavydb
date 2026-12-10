@@ -305,7 +305,7 @@ if(ENABLE_CUDA)
   # Exercise the host-side jump queue with a private driver double, without GPUs.
   add_executable(JumpBufferQueueTest JumpBufferQueueTest.cpp ../CudaMgr/JumpBufferTransferMgr.cpp)
   target_link_libraries(JumpBufferQueueTest gtest Logger Shared)
-  add_test(NAME JumpBufferQueueTest COMMAND JumpBufferQueueTest)
+  add_test(JumpBufferQueueTest JumpBufferQueueTest ${TEST_ARGS})
   set_tests_properties(JumpBufferQueueTest PROPERTIES TIMEOUT 60)
   list(APPEND SANITY_TEST_PROGRAMS JumpBufferQueueTest)
 
@@ -355,7 +355,7 @@ list(APPEND SANITY_TEST_PROGRAMS DateTimeUtilsTest)
 add_executable(WideDecimalTest Shared/WideDecimalTest.cpp
                                ${CMAKE_SOURCE_DIR}/QueryEngine/WideDecimalAverage.cpp)
 target_link_libraries(WideDecimalTest gtest)
-add_test(NAME WideDecimalTest COMMAND WideDecimalTest)
+add_test(WideDecimalTest WideDecimalTest ${TEST_ARGS})
 list(APPEND SANITY_TEST_PROGRAMS WideDecimalTest)
 
 ##########
@@ -984,7 +984,7 @@ target_link_libraries(FinalizedDecimalArrowTest gtest ${Arrow_LIBRARIES} ${URIPA
 if(ZSTD_LIBRARY)
   target_link_libraries(FinalizedDecimalArrowTest ${ZSTD_LIBRARY})
 endif()
-add_test(FinalizedDecimalArrowTest FinalizedDecimalArrowTest)
+add_test(FinalizedDecimalArrowTest FinalizedDecimalArrowTest ${TEST_ARGS})
 list(APPEND SANITY_TEST_PROGRAMS FinalizedDecimalArrowTest)
 
 add_executable(ArrowIpcIntegrationTest ArrowIpcIntegrationTest.cpp)
