@@ -299,6 +299,20 @@ TEST_F(MediumGpuBufferMemory, OutOfSlots) {
   }
 }
 
+TEST_F(MediumGpuBufferMemory, WithinSlotBudget) {
+  const auto rows =
+      run_multiple_agg("SELECT x FROM test WHERE x IN (3, 35);", ExecutorDeviceType::GPU);
+  ASSERT_EQ(ExecutorDeviceType::GPU, rows->getDeviceType());
+  std::vector<int64_t> values;
+  for (auto row = rows->getNextRow(false, false); !row.empty();
+       row = rows->getNextRow(false, false)) {
+    ASSERT_EQ(size_t(1), row.size());
+    values.push_back(TestHelpers::v<int64_t>(row.front()));
+  }
+  std::sort(values.begin(), values.end());
+  EXPECT_EQ((std::vector<int64_t>{3, 35}), values);
+}
+
 int main(int argc, char** argv) {
   testing::InitGoogleTest(&argc, argv);
 
