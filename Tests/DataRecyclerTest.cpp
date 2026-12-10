@@ -26,6 +26,7 @@
 extern bool g_is_test_env;
 extern bool g_enable_table_functions;
 extern bool g_enable_dev_table_functions;
+extern bool g_enable_result_reduction_pipeline;
 
 using QR = QueryRunner::QueryRunner;
 using namespace TestHelpers;
@@ -2133,17 +2134,32 @@ TEST(DataRecycler, TemporaryBuildEligibilityUsesProducingNode) {
                        std::nullopt,
                        0,
                        values);
-  const shared::TableKey build{7, -17};
-  const auto eligible = [&](const TableIdToNodeMap& nodes, bool translate = false) {
-    return HashtableRecycler::isSafeToCacheHashtable(nodes, translate, {}, build);
+  const auto eligible = [](int db_id,
+                           const TableIdToNodeMap& nodes,
+                           bool translate = false) {
+    return HashtableRecycler::isSafeToCacheHashtable(nodes, translate, {}, {db_id, -17});
   };
 
-  // Internal plans may register the producer in database 0. A database-specific
-  // entry takes precedence. Passing this check does not cache the row-ID buffer.
-  EXPECT_TRUE(eligible({{{0, 17}, values.get()}}));
-  EXPECT_FALSE(eligible({{{0, 17}, values.get()}}, true));
-  EXPECT_FALSE(eligible({{{0, 17}, values.get()}, {{7, 17}, &sorted}}));
-  EXPECT_FALSE(eligible({{{8, 17}, values.get()}}));
+  ScopeGuard restore = [saved = g_enable_result_reduction_pipeline] {
+    g_enable_result_reduction_pipeline = saved;
+  };
+  const TableIdToNodeMap db_zero{{{0, 17}, values.get()}};
+  for (const bool pipeline : {false, true}) {
+    SCOPED_TRACE(::testing::Message() << "pipeline=" << pipeline);
+    g_enable_result_reduction_pipeline = pipeline;
+    // An exact database match needs no opt-in. Only the pipeline searches
+    // database zero after a miss. Eligibility alone does not cache a row-ID buffer.
+    EXPECT_TRUE(eligible(0, db_zero));
+    EXPECT_EQ(pipeline, eligible(7, db_zero));
+    EXPECT_FALSE(eligible(7, db_zero, true));
+    EXPECT_FALSE(eligible(7, {{{0, 17}, &sorted}}));
+    EXPECT_FALSE(eligible(7, {{{8, 17}, values.get()}}));
+
+    // The exact producer wins in both directions; translation still vetoes it.
+    EXPECT_TRUE(eligible(7, {{{7, 17}, values.get()}, {{0, 17}, &sorted}}));
+    EXPECT_FALSE(eligible(7, {{{7, 17}, &sorted}, {{0, 17}, values.get()}}));
+    EXPECT_FALSE(eligible(7, {{{7, 17}, values.get()}}, true));
+  }
 }
 
 TEST(DataRecycler, Empty_Hashtable) {
