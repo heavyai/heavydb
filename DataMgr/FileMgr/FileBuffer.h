@@ -14,6 +14,7 @@
 #include "DataMgr/AbstractBuffer.h"
 #include "DataMgr/FileMgr/Page.h"
 
+#include <atomic>
 #include <cstdio>
 #include <iostream>
 #include <limits>
@@ -136,6 +137,22 @@ class FileBuffer : public AbstractBuffer {
   int pin() override;
   int unPin() override;
   int getPinCount() override;
+
+  /**
+   * @brief try_lock on pin_mutex_. Code holding chunkIndexMutex_ (any mode)
+   * must never block on pin_mutex_: a pin_mutex_ holder inside requestFreePage
+   * waits on chunkIndexMutex_, so a blocking pin acquire under the index would
+   * invert the lock order. Under-index callers use this and skip or release
+   * the index and retry when it returns an unowned lock.
+   */
+  std::unique_lock<std::recursive_mutex> tryLockPinMutex() {
+    return std::unique_lock<std::recursive_mutex>(pin_mutex_, std::try_to_lock);
+  }
+  /// Blocking pin_mutex_ acquisition — only for callers NOT holding
+  /// chunkIndexMutex_ (see tryLockPinMutex).
+  std::unique_lock<std::recursive_mutex> lockPinMutex() {
+    return std::unique_lock<std::recursive_mutex>(pin_mutex_);
+  }
 
   /**
    * @brief Releases one pin and frees this buffer's chunk pages if the released
@@ -342,9 +359,17 @@ class FileBuffer : public AbstractBuffer {
   FileMgr* fm_;  // a reference to FileMgr is needed for writing to new pages in available
                  // files
   mutable std::recursive_mutex pin_mutex_;
-  int32_t pin_count_{0};
-  bool detached_{false};
-  bool pending_delete_{false};
+  // pin_count_ is atomic so that pin/unPin/getPinCount are lock-free: a reader
+  // holding chunkIndexMutex_ shared must never block on pin_mutex_, and the
+  // detach handoff (pending_delete_ set under the index, count reaching zero
+  // outside it) is a seq_cst flag/counter protocol.
+  std::atomic<int32_t> pin_count_{0};
+  std::atomic<bool> detached_{false};
+  std::atomic<bool> pending_delete_{false};
+  // Set once by whichever side of the detach/unPin handshake observes the
+  // terminal state (pending_delete_ && pin_count_ == 0); the loser backs off,
+  // so the buffer is freed exactly once.
+  std::atomic<bool> reclaim_started_{false};
   bool purge_on_release_{false};
   std::map<int32_t, std::shared_ptr<FileInfo>> retained_file_infos_;
   size_t retained_num_reader_threads_{0};

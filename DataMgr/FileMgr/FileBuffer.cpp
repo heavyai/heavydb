@@ -146,29 +146,29 @@ FileBuffer::~FileBuffer() {
 }
 
 int FileBuffer::pin() {
-  std::lock_guard<std::recursive_mutex> lock(pin_mutex_);
-  CHECK(!pending_delete_ || pin_count_ > 0)
+  // Lock-free: pins are taken while holding chunkIndexMutex_ shared, which
+  // must never block on pin_mutex_ (a pin_mutex_ holder waits on the index in
+  // requestFreePage). Under the index read lock an entry cannot be detached,
+  // so the pending_delete_ check cannot race a detach.
+  const auto new_count = ++pin_count_;
+  CHECK(!pending_delete_ || new_count > 1)
       << "Attempted to pin a FileBuffer that is pending deletion";
-  return ++pin_count_;
+  return new_count;
 }
 
 int FileBuffer::unPin() {
-  bool delete_self{false};
-  int new_count;
-  {
-    std::lock_guard<std::recursive_mutex> lock(pin_mutex_);
-    CHECK_GT(pin_count_, 0);
-    new_count = --pin_count_;
-    delete_self = pending_delete_ && (pin_count_ == 0);
-  }
-  if (delete_self) {
+  // The decrement and the pending_delete_ load are both seq_cst: whichever of
+  // unPin-observes-flag and detachForDelete-observes-count-zero comes last in
+  // the total order performs the reclaim exactly once.
+  const auto new_count = --pin_count_;
+  CHECK_GE(new_count, 0);
+  if (new_count == 0 && pending_delete_ && !reclaim_started_.exchange(true)) {
     reclaimDetachedBuffer();
   }
   return new_count;
 }
 
 int FileBuffer::getPinCount() {
-  std::lock_guard<std::recursive_mutex> lock(pin_mutex_);
   return pin_count_;
 }
 
@@ -194,7 +194,6 @@ void FileBuffer::unPinAndFreeChunkPages() {
 }
 
 bool FileBuffer::isDetached() const {
-  std::lock_guard<std::recursive_mutex> lock(pin_mutex_);
   return detached_;
 }
 
@@ -228,10 +227,14 @@ bool FileBuffer::detachForDelete(
   }
   retained_num_reader_threads_ = num_reader_threads;
   retained_epoch_ = epoch;
-  detached_ = true;
-  pending_delete_ = true;
   purge_on_release_ = purge;
-  return true;
+  detached_ = true;
+  // pending_delete_ is the release-store that publishes detached_ and the
+  // retained state to unpining threads. The count is re-read after it: a pin
+  // released between the count check above and this store sees pending_delete_
+  // and claims the reclaim itself, in which case the exchange below loses.
+  pending_delete_ = true;
+  return pin_count_ > 0 || reclaim_started_.exchange(true);
 }
 
 void FileBuffer::reclaimDetachedBuffer() {

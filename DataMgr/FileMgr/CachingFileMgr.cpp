@@ -12,6 +12,7 @@
 #include "DataMgr/FileMgr/CachingFileMgr.h"
 #include <boost/filesystem.hpp>
 #include <fstream>
+#include <thread>
 #include "Shared/misc.h"
 
 namespace bf = boost::filesystem;
@@ -30,14 +31,10 @@ size_t size_of_dir(const std::string& dir) {
 }
 
 ChunkKey evict_chunk_or_fail(LRUEvictionAlgorithm& alg) {
-  ChunkKey ret;
-  try {
-    ret = alg.evictNextChunk();
-  } catch (const NoEntryFoundException& e) {
-    LOG(FATAL) << "Disk cache needs to evict data to make space, but no data found in "
-                  "eviction queue.";
-  }
-  return ret;
+  // NoEntryFoundException is propagated to the caller: an empty eviction queue
+  // is a capacity signal (everything in use or nothing cached), not a process
+  // invariant — callers like writeWrapperFile handle it as an ordinary error.
+  return alg.evictNextChunk();
 }
 
 }  // namespace
@@ -45,6 +42,10 @@ ChunkKey evict_chunk_or_fail(LRUEvictionAlgorithm& alg) {
 namespace File_Namespace {
 
 std::string CachingFileMgr::dump() const {
+  std::optional<heavyai::shared_lock<heavyai::TrackedSharedMutex>> read_lock;
+  if (!chunkIndexMutex_.thread_holds()) {
+    read_lock.emplace(chunkIndexMutex_);
+  }
   std::stringstream ss;
   ss << "Dump Cache:\n";
   for (const auto& [key, buf] : chunkIndex_) {
@@ -173,18 +174,48 @@ void CachingFileMgr::closeRemovePhysical() {
   {
     // Detach pinned buffers before closing files: their retained FileInfo handles
     // keep the files they need open past removal. Lock order is chunk index
-    // before files (same as deleteBufferUnlocked).
-    heavyai::unique_lock<heavyai::shared_mutex> chunk_write_lock(chunkIndexMutex_);
-    heavyai::shared_lock<heavyai::shared_mutex> files_read_lock(files_rw_mutex_);
-    for (auto it = chunkIndex_.begin(); it != chunkIndex_.end();) {
-      auto* buffer = it->second;
-      auto [db_id, tb_id] = get_table_prefix(it->first);
-      if (buffer->detachForDelete(
-              files_, num_reader_threads_, epoch(db_id, tb_id), false)) {
-        it = chunkIndex_.erase(it);
-      } else {
-        ++it;
+    // before files (same as deleteBufferUnlocked). pin_mutex_ is try-locked
+    // while the index lock is held; busy buffers are retried after the index
+    // lock is dropped so their pin holders can finish.
+    bool warned = false;
+    while (true) {
+      bool all_detached = true;
+      {
+        heavyai::unique_lock<heavyai::TrackedSharedMutex> chunk_write_lock(
+            chunkIndexMutex_);
+        if (!warned) {
+          for (const auto& [key, buffer] : chunkIndex_) {
+            if (buffer->getPinCount() > 0) {
+              // A leaked pin blocks eviction, rolloff, and sidecar conversion
+              // of its buffer for as long as it lives — surface it loudly.
+              LOG(WARNING) << "CachingFileMgr closing with pinned buffer (leaked pin): "
+                           << show_chunk(key);
+            }
+          }
+          warned = true;
+        }
+        heavyai::shared_lock<heavyai::shared_mutex> files_read_lock(files_rw_mutex_);
+        for (auto it = chunkIndex_.begin(); it != chunkIndex_.end();) {
+          auto* buffer = it->second;
+          auto pin_lock = buffer->tryLockPinMutex();
+          if (!pin_lock.owns_lock()) {
+            all_detached = false;
+            ++it;
+            continue;
+          }
+          auto [db_id, tb_id] = get_table_prefix(it->first);
+          if (buffer->detachForDelete(
+                  files_, num_reader_threads_, epoch(db_id, tb_id), false)) {
+            it = chunkIndex_.erase(it);
+          } else {
+            ++it;
+          }
+        }
       }
+      if (all_detached) {
+        break;
+      }
+      std::this_thread::yield();
     }
   }
   {
@@ -199,7 +230,7 @@ void CachingFileMgr::closeRemovePhysical() {
 }
 
 size_t CachingFileMgr::getChunkSpaceReservedByTable(int32_t db_id, int32_t tb_id) const {
-  heavyai::shared_lock<heavyai::shared_mutex> read_lock(chunkIndexMutex_);
+  heavyai::shared_lock<heavyai::TrackedSharedMutex> read_lock(chunkIndexMutex_);
   size_t space_used = 0;
   ChunkKey min_table_key{db_id, tb_id};
   ChunkKey max_table_key{db_id, tb_id, std::numeric_limits<int32_t>::max()};
@@ -214,7 +245,7 @@ size_t CachingFileMgr::getChunkSpaceReservedByTable(int32_t db_id, int32_t tb_id
 
 size_t CachingFileMgr::getMetadataSpaceReservedByTable(int32_t db_id,
                                                        int32_t tb_id) const {
-  heavyai::shared_lock<heavyai::shared_mutex> read_lock(chunkIndexMutex_);
+  heavyai::shared_lock<heavyai::TrackedSharedMutex> read_lock(chunkIndexMutex_);
   size_t space_used = 0;
   ChunkKey min_table_key{db_id, tb_id};
   ChunkKey max_table_key{db_id, tb_id, std::numeric_limits<int32_t>::max()};
@@ -250,6 +281,7 @@ std::string CachingFileMgr::describeSelf() const {
 
 // Similar to FileMgr::checkpoint() but only writes a subset of buffers.
 void CachingFileMgr::checkpoint(const int32_t db_id, const int32_t tb_id) {
+  std::lock_guard<std::mutex> checkpoint_lock(checkpoint_mutex_);
   {
     heavyai::shared_lock<heavyai::shared_mutex> read_lock(table_dirs_mutex_);
     CHECK(table_dirs_.find({db_id, tb_id}) != table_dirs_.end()) << "No data for table";
@@ -340,13 +372,32 @@ void CachingFileMgr::removeTableFileMgr(int32_t db_id, int32_t tb_id) {
 }
 
 void CachingFileMgr::removeTableBuffers(int32_t db_id, int32_t tb_id) {
-  // Free associated FileBuffers and clear buffer entries.
-  heavyai::unique_lock<heavyai::shared_mutex> write_lock(chunkIndexMutex_);
-  ChunkKey min_table_key{db_id, tb_id};
+  // Free associated FileBuffers and clear buffer entries. Entries whose pin
+  // scope is busy are retried after dropping the index lock (pin holders may
+  // be waiting on the index, so it must not block on pin_mutex_).
+  ChunkKey next_key{db_id, tb_id};
   ChunkKey max_table_key{db_id, tb_id, std::numeric_limits<int32_t>::max()};
-  for (auto it = chunkIndex_.lower_bound(min_table_key);
-       it != chunkIndex_.upper_bound(max_table_key);) {
-    it = deleteBufferUnlocked(it);
+  while (true) {
+    {
+      heavyai::unique_lock<heavyai::TrackedSharedMutex> write_lock(chunkIndexMutex_);
+      bool all_done = true;
+      for (auto it = chunkIndex_.lower_bound(next_key);
+           it != chunkIndex_.upper_bound(max_table_key);) {
+        if (auto erased_it = deleteBufferUnlocked(it)) {
+          it = *erased_it;
+        } else {
+          if (all_done) {
+            next_key = it->first;  // resume at the first busy entry
+          }
+          all_done = false;
+          ++it;
+        }
+      }
+      if (all_done) {
+        return;
+      }
+    }
+    std::this_thread::yield();
   }
 }
 
@@ -384,33 +435,67 @@ bool CachingFileMgr::updatePageIfDeleted(FileInfo* file_info,
 }
 
 void CachingFileMgr::writeDirtyBuffers(int32_t db_id, int32_t tb_id) {
-  heavyai::unique_lock<heavyai::shared_mutex> chunk_index_write_lock(chunkIndexMutex_);
+  // Same snapshot pattern as FileMgr::writeDirtyBuffers: the index lock is
+  // dropped before metadata writes because writeMetadata takes pin_mutex_ and
+  // requestFreePage inside it needs the index lock.
+  // pin_mutex_ (not a pin) guards each buffer's lifetime across the index-lock
+  // release — see FileMgr::writeDirtyBuffers.
+  struct DirtyBuf {
+    ChunkKey key;
+    FileBuffer* buf;
+    std::unique_lock<std::recursive_mutex> pin_lock;
+  };
+  std::vector<DirtyBuf> dirty_bufs;
   ChunkKey min_table_key{db_id, tb_id};
   ChunkKey max_table_key{db_id, tb_id, std::numeric_limits<int32_t>::max()};
-
-  for (auto chunk_it = chunkIndex_.lower_bound(min_table_key);
-       chunk_it != chunkIndex_.upper_bound(max_table_key);
-       ++chunk_it) {
-    if (auto [key, buf] = *chunk_it; buf->isDirty()) {
+  {
+    heavyai::unique_lock<heavyai::TrackedSharedMutex> chunk_index_write_lock(
+        chunkIndexMutex_);
+    for (auto chunk_it = chunkIndex_.lower_bound(min_table_key);
+         chunk_it != chunkIndex_.upper_bound(max_table_key);
+         ++chunk_it) {
+      if (auto [key, buf] = *chunk_it; buf->isDirty()) {
+        auto pin_lock = buf->tryLockPinMutex();
+        if (pin_lock.owns_lock()) {
+          dirty_bufs.push_back(DirtyBuf{key, buf, std::move(pin_lock)});
+        }
+      }
+    }
+  }
+  for (auto& dirty : dirty_bufs) {
+    // Re-check inside the pin scope: a concurrent checkpoint may have already
+    // written this buffer's metadata at the same epoch.
+    if (dirty.buf->isDirty()) {
       // Free previous versions first so we only have one metadata version.
-      buf->freeMetadataPages();
-      buf->writeMetadata(epoch(db_id, tb_id));
-      buf->clearDirtyBits();
-      touchKey(key);
+      dirty.buf->freeMetadataPages();
+      dirty.buf->writeMetadata(epoch(db_id, tb_id));
+      dirty.buf->clearDirtyBits();
+    }
+    dirty.pin_lock.unlock();
+    {
+      heavyai::unique_lock<heavyai::TrackedSharedMutex> chunk_index_write_lock(
+          chunkIndexMutex_);
+      touchKey(dirty.key);
     }
   }
 }
 
 void CachingFileMgr::deleteBufferIfExists(const ChunkKey& key) {
-  heavyai::unique_lock<heavyai::shared_mutex> chunk_index_write_lock(chunkIndexMutex_);
-  auto chunk_it = chunkIndex_.find(key);
-  if (chunk_it != chunkIndex_.end()) {
-    deleteBufferUnlocked(chunk_it);
+  while (true) {
+    {
+      heavyai::unique_lock<heavyai::TrackedSharedMutex> chunk_index_write_lock(
+          chunkIndexMutex_);
+      auto chunk_it = chunkIndex_.find(key);
+      if (chunk_it == chunkIndex_.end() || deleteBufferUnlocked(chunk_it)) {
+        return;
+      }
+    }
+    std::this_thread::yield();
   }
 }
 
 size_t CachingFileMgr::getNumDataChunks() const {
-  heavyai::shared_lock<heavyai::shared_mutex> read_lock(chunkIndexMutex_);
+  heavyai::shared_lock<heavyai::TrackedSharedMutex> read_lock(chunkIndexMutex_);
   size_t num_chunks = 0;
   for (auto [key, buf] : chunkIndex_) {
     if (buf->hasDataPages()) {
@@ -429,46 +514,83 @@ void CachingFileMgr::deleteCacheIfTooLarge() {
 }
 
 Page CachingFileMgr::requestFreePage(size_t pageSize, const bool isMetadata) {
-  std::lock_guard<std::mutex> lock(getPageMutex_);
-  int32_t pageNum = -1;
-  // Splits files into metadata and regular data by size.
-  auto candidateFiles = fileIndex_.equal_range(pageSize);
-  // Check if there is a free page in an existing file.
-  for (auto fileIt = candidateFiles.first; fileIt != candidateFiles.second; ++fileIt) {
-    FileInfo* fileInfo = getFileInfoForFileId(fileIt->second);
-    pageNum = fileInfo->getFreePage();
-    if (pageNum != -1) {
-      return (Page(fileInfo->fileId, pageNum));
-    }
-  }
+  while (true) {
+    {
+      std::lock_guard<std::mutex> lock(getPageMutex_);
+      int32_t pageNum = -1;
+      // Splits files into metadata and regular data by size.
+      auto candidateFiles = fileIndex_.equal_range(pageSize);
+      // Check if there is a free page in an existing file.
+      for (auto fileIt = candidateFiles.first; fileIt != candidateFiles.second;
+           ++fileIt) {
+        FileInfo* fileInfo = getFileInfoForFileId(fileIt->second);
+        pageNum = fileInfo->getFreePage();
+        if (pageNum != -1) {
+          return (Page(fileInfo->fileId, pageNum));
+        }
+      }
 
-  // Try to add a new file if there is free space available.
-  FileInfo* fileInfo = nullptr;
-  if (isMetadata) {
-    if (getMaxMetaFiles() > getNumMetaFiles()) {
-      fileInfo = createFileInfo(pageSize, num_pages_per_metadata_file_);
-    }
-  } else {
-    if (getMaxDataFiles() > getNumDataFiles()) {
-      fileInfo = createFileInfo(pageSize, num_pages_per_data_file_);
-    }
-  }
+      // Try to add a new file if there is free space available.
+      FileInfo* fileInfo = nullptr;
+      if (isMetadata) {
+        if (getMaxMetaFiles() > getNumMetaFiles()) {
+          fileInfo = createFileInfo(pageSize, num_pages_per_metadata_file_);
+        }
+      } else {
+        if (getMaxDataFiles() > getNumDataFiles()) {
+          fileInfo = createFileInfo(pageSize, num_pages_per_data_file_);
+        }
+      }
 
-  if (!fileInfo) {
-    // We were not able to create a new file, so we try to evict space.
-    // Eviction will return the first file it evicted a page from (a file now guaranteed
-    // to have a free page).
-    fileInfo = isMetadata ? evictMetadataPages() : evictPages();
-  }
-  CHECK(fileInfo);
+      if (fileInfo) {
+        pageNum = fileInfo->getFreePage();
+        CHECK(pageNum != -1);
+        return (Page(fileInfo->fileId, pageNum));
+      }
+    }
 
-  pageNum = fileInfo->getFreePage();
-  CHECK(pageNum != -1);
-  return (Page(fileInfo->fileId, pageNum));
+    // No page could be allocated, so evict one. Eviction mutates chunkIndex_ and
+    // must be serialized under chunkIndexMutex_, which this code previously did
+    // not hold at all (racing concurrent lookups' find/pin on the erased
+    // entries). getPageMutex_ was released above so the index lock can be taken
+    // in the chunkIndexMutex_ -> getPageMutex_ order used by writeDirtyBuffers
+    // -> writeMetadata -> requestFreePage. When the calling thread already
+    // holds the index lock (that path), the eviction runs under the caller's
+    // lock and is already serialized.
+    CHECK(!chunkIndexMutex_.thread_holds_shared())
+        << "Eviction mutates the chunk index and cannot run under a shared hold";
+    const bool caller_holds_index = chunkIndexMutex_.thread_holds_unique();
+    std::optional<heavyai::unique_lock<heavyai::TrackedSharedMutex>> index_lock;
+    if (!caller_holds_index) {
+      // The calling thread may hold pin_mutex_ (reserve/write/writeMetadata
+      // call requestFreePage inside the pin scope) while eviction under the
+      // index lock waits on getPageMutex_ — which this thread also holds on
+      // the re-acquire below. A blocking index acquire would close a
+      // pin -> index vs index -> getPage cycle, so only try_lock is used:
+      // index holders never block on pin_mutex_, so it always drains.
+      heavyai::unique_lock<heavyai::TrackedSharedMutex> index_try_lock(
+          chunkIndexMutex_, std::defer_lock);
+      while (!index_try_lock.try_lock()) {
+        std::this_thread::yield();
+      }
+      index_lock.emplace(std::move(index_try_lock));
+    }
+    std::lock_guard<std::mutex> page_lock(getPageMutex_);
+    if (isMetadata) {
+      evictMetadataPages();
+    } else {
+      evictPages();
+    }
+    // A freed page now exists. The loop's next pass claims it (or evicts again
+    // if a concurrent requester claimed it first).
+  }
 }
 
 std::vector<ChunkKey> CachingFileMgr::getKeysForTable(int32_t db_id,
                                                       int32_t tb_id) const {
+  // Only called from evictMetadataPages, which always runs with
+  // chunkIndexMutex_ held uniquely (its own or a caller's).
+  CHECK(chunkIndexMutex_.thread_holds_unique());
   std::vector<ChunkKey> keys;
   ChunkKey min_table_key{db_id, tb_id};
   ChunkKey max_table_key{db_id, tb_id, std::numeric_limits<int32_t>::max()};
@@ -481,17 +603,16 @@ std::vector<ChunkKey> CachingFileMgr::getKeysForTable(int32_t db_id,
 }
 
 FileInfo* CachingFileMgr::evictMetadataPages() {
-  // Locks should already be in place before calling this method.
+  // Requires chunkIndexMutex_ held uniquely (own or a caller's — callers that
+  // lack it go through the evict branch of requestFreePage, which takes it) and
+  // getPageMutex_ held.
+  CHECK(chunkIndexMutex_.thread_holds_unique());
   FileInfo* file_info{nullptr};
   std::set<ChunkKey> skipped_table_keys;
   while (!file_info) {
     auto key_to_evict = evict_chunk_or_fail(table_evict_alg_);
     auto [db_id, tb_id] = get_table_prefix(key_to_evict);
     {
-      // getPageMutex_ is held by the caller, so the chunk index mutex cannot be
-      // taken here without inverting the chunk-index -> getPage lock order used
-      // by writeDirtyBuffers -> writeMetadata -> requestFreePage. The pin checks
-      // below are atomic under each buffer's pin_mutex_.
       const auto keys = getKeysForTable(db_id, tb_id);
       for (const auto& key : keys) {
         auto chunk_it = chunkIndex_.find(key);
@@ -500,6 +621,13 @@ FileInfo* CachingFileMgr::evictMetadataPages() {
           continue;
         }
         auto& buf = chunk_it->second;
+        // pin_mutex_ is try-locked because the index lock is held: a blocking
+        // acquire would invert the pin -> index order. A busy entry is left in
+        // place; the rest of the table still evicts.
+        auto pin_lock = buf->tryLockPinMutex();
+        if (!pin_lock.owns_lock()) {
+          continue;
+        }
         if (buf->getPinCount() > 0) {
           // Buffer in use: detach still drops the index entry, but its pages are
           // reclaimed asynchronously at unPin and cannot back this eviction.
@@ -521,9 +649,14 @@ FileInfo* CachingFileMgr::evictMetadataPages() {
     }
     if (!file_info) {
       // Every buffer for this table is in use; requeue it and try another table.
-      CHECK(skipped_table_keys.insert(key_to_evict).second)
-          << "Disk cache could not evict a metadata page: all eviction candidates are "
-             "in use.";
+      if (!skipped_table_keys.insert(key_to_evict).second) {
+        // The queue wrapped back to an already-attempted table: every
+        // candidate's buffers are pinned or pin-busy. Report exhaustion the
+        // same way evict_chunk_or_fail does for an empty queue.
+        throw std::runtime_error(
+            "Disk cache could not evict a metadata page: all eviction candidates "
+            "are in use.");
+      }
       table_evict_alg_.touchChunk(key_to_evict);
       continue;
     }
@@ -535,12 +668,12 @@ FileInfo* CachingFileMgr::evictMetadataPages() {
 }
 
 FileInfo* CachingFileMgr::evictPages() {
+  // Same locking contract as evictMetadataPages: chunkIndexMutex_ uniquely held
+  // (own or a caller's) and getPageMutex_ held.
+  CHECK(chunkIndexMutex_.thread_holds_unique());
   FileInfo* file_info{nullptr};
   std::set<ChunkKey> skipped_keys;
   while (!file_info) {
-    // See evictMetadataPages for why the chunk index mutex is not taken here:
-    // getPageMutex_ is already held and the pin check in freeChunkPages is
-    // atomic under the buffer's pin_mutex_.
     auto key_to_evict = evict_chunk_or_fail(chunk_evict_alg_);
     auto chunk_it = chunkIndex_.find(key_to_evict);
     if (chunk_it == chunkIndex_.end()) {
@@ -563,12 +696,18 @@ FileInfo* CachingFileMgr::evictPages() {
     CHECK(buf->getMultiPage().front().pageVersions.size() > 0);
     auto* candidate_file_info = getFileInfoForFileId(
         buf->getMultiPage().front().pageVersions.front().page.fileId);
-    if (buf->freeChunkPages() == 0) {
-      // The buffer is pinned: its pages cannot be reclaimed. Requeue it and try the
-      // next candidate; fail only when every candidate is in use.
-      CHECK(skipped_keys.insert(key_to_evict).second)
-          << "Disk cache could not evict a data page: all eviction candidates are in "
-             "use.";
+    // pin_mutex_ is try-locked because the index lock is held: a blocking
+    // acquire would invert the pin -> index order used by requestFreePage's
+    // callers. A busy or pinned buffer keeps its entry and is requeued.
+    auto pin_lock = buf->tryLockPinMutex();
+    if (!pin_lock.owns_lock() || buf->freeChunkPages() == 0) {
+      // The buffer is pinned or its pin scope is busy: its pages cannot be
+      // reclaimed. Requeue it and try the next candidate; fail only when every
+      // candidate is in use (the queue wrapped back to a skipped key).
+      if (!skipped_keys.insert(key_to_evict).second) {
+        // Same exhaustion contract as evict_chunk_or_fail.
+        throw NoEntryFoundException();
+      }
       touchKey(key_to_evict);
       continue;
     }
@@ -583,7 +722,9 @@ void CachingFileMgr::touchKey(const ChunkKey& key) const {
 }
 
 void CachingFileMgr::removeKey(const ChunkKey& key) const {
-  // chunkIndex lock should already be acquired.
+  // Callers must hold chunkIndexMutex_ uniquely (directly or via a caller's
+  // lock — e.g. evict paths invoked from requestFreePage's evict branch).
+  CHECK(chunkIndexMutex_.thread_holds_unique());
   chunk_evict_alg_.removeChunk(key);
   auto [db_id, tb_id] = get_table_prefix(key);
   ChunkKey table_key{db_id, tb_id};
@@ -631,7 +772,7 @@ size_t CachingFileMgr::getNumMetaFiles() const {
 
 std::vector<ChunkKey> CachingFileMgr::getChunkKeysForPrefix(
     const ChunkKey& prefix) const {
-  heavyai::shared_lock<heavyai::shared_mutex> read_lock(chunkIndexMutex_);
+  heavyai::shared_lock<heavyai::TrackedSharedMutex> read_lock(chunkIndexMutex_);
   std::vector<ChunkKey> chunks;
   for (auto [key, buf] : chunkIndex_) {
     if (in_same_table(key, prefix)) {
@@ -645,19 +786,35 @@ std::vector<ChunkKey> CachingFileMgr::getChunkKeysForPrefix(
 }
 
 void CachingFileMgr::removeChunkKeepMetadata(const ChunkKey& key) {
-  if (isBufferOnDevice(key)) {
-    auto chunkIt = chunkIndex_.find(key);
-    CHECK(chunkIt != chunkIndex_.end());
+  // Mutates the buffer under the index entry, so the index lock must be held
+  // uniquely. A shared hold cannot be upgraded (self-deadlock), so a caller
+  // holding the index read-locked violates the contract.
+  CHECK(!chunkIndexMutex_.thread_holds_shared())
+      << "removeChunkKeepMetadata mutates the chunk index and cannot run under "
+         "a shared hold";
+  std::optional<heavyai::unique_lock<heavyai::TrackedSharedMutex>> index_lock;
+  if (!chunkIndexMutex_.thread_holds_unique()) {
+    index_lock.emplace(chunkIndexMutex_);
+  }
+  auto chunkIt = chunkIndex_.find(key);
+  if (chunkIt != chunkIndex_.end()) {
     auto& buf = chunkIt->second;
     if (buf->hasDataPages()) {
-      buf->freeChunkPages();
-      chunk_evict_alg_.removeChunk(key);
+      // Try-lock only: the index lock is held, so a blocking pin_mutex_
+      // acquire would invert the pin -> index order. A buffer whose pin scope
+      // is busy is left alone — a writer is actively mutating it, so its data
+      // is current anyway and it remains evictable later.
+      auto pin_lock = buf->tryLockPinMutex();
+      if (pin_lock.owns_lock()) {
+        buf->freeChunkPages();
+        chunk_evict_alg_.removeChunk(key);
+      }
     }
   }
 }
 
 size_t CachingFileMgr::getNumChunksWithMetadata() const {
-  heavyai::shared_lock<heavyai::shared_mutex> read_lock(chunkIndexMutex_);
+  heavyai::shared_lock<heavyai::TrackedSharedMutex> read_lock(chunkIndexMutex_);
   size_t sum = 0;
   for (const auto& [key, buf] : chunkIndex_) {
     if (buf->hasEncoder()) {
@@ -668,7 +825,7 @@ size_t CachingFileMgr::getNumChunksWithMetadata() const {
 }
 
 std::string CachingFileMgr::dumpKeysWithMetadata() const {
-  heavyai::shared_lock<heavyai::shared_mutex> read_lock(chunkIndexMutex_);
+  heavyai::shared_lock<heavyai::TrackedSharedMutex> read_lock(chunkIndexMutex_);
   std::string ret_string = "CFM keys with metadata:\n";
   for (const auto& [key, buf] : chunkIndex_) {
     if (buf->hasEncoder()) {
@@ -679,7 +836,7 @@ std::string CachingFileMgr::dumpKeysWithMetadata() const {
 }
 
 std::string CachingFileMgr::dumpKeysWithChunkData() const {
-  heavyai::shared_lock<heavyai::shared_mutex> read_lock(chunkIndexMutex_);
+  heavyai::shared_lock<heavyai::TrackedSharedMutex> read_lock(chunkIndexMutex_);
   std::string ret_string = "CFM keys with chunk data:\n";
   for (const auto& [key, buf] : chunkIndex_) {
     if (buf->hasDataPages()) {
@@ -712,7 +869,17 @@ void CachingFileMgr::writeWrapperFile(const std::string& doc, int32_t db, int32_
   CHECK_LE(wrapper_size, getMaxWrapperSize())
       << "Wrapper is too big to fit into the cache";
   while (wrapper_size > getAvailableWrapperSpace()) {
-    evictMetadataPages();
+    heavyai::unique_lock<heavyai::TrackedSharedMutex> index_lock(chunkIndexMutex_);
+    std::lock_guard<std::mutex> page_lock(getPageMutex_);
+    try {
+      evictMetadataPages();
+    } catch (const NoEntryFoundException&) {
+      // Evicting a table that has no wrapper file frees no wrapper space, so
+      // the loop can drain the eviction queue entirely. Fail the write instead
+      // of aborting.
+      throw std::runtime_error(
+          "Could not evict enough table metadata to make space for the wrapper file.");
+    }
   }
   heavyai::shared_lock<heavyai::shared_mutex> read_lock(table_dirs_mutex_);
   table_dirs_.at({db, tb})->writeWrapperFile(doc);
@@ -752,7 +919,7 @@ void CachingFileMgr::setMaxSizes() {
 }
 
 std::optional<FileBuffer*> CachingFileMgr::getBufferIfExists(const ChunkKey& key) {
-  heavyai::shared_lock<heavyai::shared_mutex> chunk_index_read_lock(chunkIndexMutex_);
+  heavyai::shared_lock<heavyai::TrackedSharedMutex> chunk_index_read_lock(chunkIndexMutex_);
   auto chunk_it = chunkIndex_.find(key);
   if (chunk_it == chunkIndex_.end()) {
     return {};
@@ -762,11 +929,15 @@ std::optional<FileBuffer*> CachingFileMgr::getBufferIfExists(const ChunkKey& key
   return buffer;
 }
 
-ChunkKeyToChunkMap::iterator CachingFileMgr::deleteBufferUnlocked(
+std::optional<ChunkKeyToChunkMap::iterator> CachingFileMgr::deleteBufferUnlocked(
     const ChunkKeyToChunkMap::iterator chunk_it,
     const bool purge) {
-  removeKey(chunk_it->first);
-  return FileMgr::deleteBufferUnlocked(chunk_it, purge);
+  const auto key = chunk_it->first;
+  auto result = FileMgr::deleteBufferUnlocked(chunk_it, purge);
+  if (result) {
+    removeKey(key);
+  }
+  return result;
 }
 
 void CachingFileMgr::getChunkMetadataVecForKeyPrefix(
@@ -789,7 +960,7 @@ void CachingFileMgr::free_page(std::pair<FileInfo*, int32_t>&& page) {
 }
 
 std::set<ChunkKey> CachingFileMgr::getKeysWithMetadata() const {
-  heavyai::shared_lock<heavyai::shared_mutex> read_lock(chunkIndexMutex_);
+  heavyai::shared_lock<heavyai::TrackedSharedMutex> read_lock(chunkIndexMutex_);
   std::set<ChunkKey> ret;
   for (const auto& [key, buf] : chunkIndex_) {
     if (buf->hasEncoder()) {

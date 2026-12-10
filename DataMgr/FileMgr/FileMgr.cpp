@@ -797,7 +797,7 @@ void FileMgr::setDataAndMetadataFileStats(StorageStats& storage_stats) const {
 }
 
 uint32_t FileMgr::getFragmentCount() const {
-  heavyai::shared_lock<heavyai::shared_mutex> chunk_index_read_lock(chunkIndexMutex_);
+  heavyai::shared_lock<heavyai::TrackedSharedMutex> chunk_index_read_lock(chunkIndexMutex_);
   std::set<int32_t> fragment_ids;
   for (const auto& [chunk_key, file_buffer] : chunkIndex_) {
     fragment_ids.emplace(chunk_key[CHUNK_KEY_FRAGMENT_IDX]);
@@ -1284,7 +1284,7 @@ bool FileMgr::writeFileBufferMetadataManifest(const std::vector<FileMetadata>& d
   write_manifest_file_metadata(
       manifest_file, data_files, ManifestFileIdentity::LegacyMtime);
 
-  heavyai::shared_lock<heavyai::shared_mutex> chunk_index_read_lock(chunkIndexMutex_);
+  heavyai::shared_lock<heavyai::TrackedSharedMutex> chunk_index_read_lock(chunkIndexMutex_);
   const uint64_t record_count = chunkIndex_.size();
   write_pod(manifest_file, record_count);
   for (const auto& [chunk_key, buffer] : chunkIndex_) {
@@ -1399,14 +1399,14 @@ bool FileMgr::publishPendingFileBufferMetadataManifest() const {
 }
 
 bool FileMgr::hasSidecarOnlyFileBufferMetadata() const {
-  heavyai::shared_lock<heavyai::shared_mutex> chunk_index_read_lock(chunkIndexMutex_);
+  heavyai::shared_lock<heavyai::TrackedSharedMutex> chunk_index_read_lock(chunkIndexMutex_);
   return std::any_of(chunkIndex_.begin(), chunkIndex_.end(), [](const auto& entry) {
     return entry.second->usesMetadataSidecarOnly();
   });
 }
 
 bool FileMgr::willUseSidecarOnlyFileBufferMetadata() const {
-  heavyai::shared_lock<heavyai::shared_mutex> chunk_index_read_lock(chunkIndexMutex_);
+  heavyai::shared_lock<heavyai::TrackedSharedMutex> chunk_index_read_lock(chunkIndexMutex_);
   return std::any_of(chunkIndex_.begin(), chunkIndex_.end(), [](const auto& entry) {
     return entry.second->canWriteMetadataSidecarOnly();
   });
@@ -1420,7 +1420,7 @@ bool FileMgr::hasGdeflateStorageForRollback() const {
   if (checkpoint_has_gdeflate_.load()) {
     return true;
   }
-  heavyai::shared_lock<heavyai::shared_mutex> lock(chunkIndexMutex_);
+  heavyai::shared_lock<heavyai::TrackedSharedMutex> lock(chunkIndexMutex_);
   return std::any_of(chunkIndex_.begin(), chunkIndex_.end(), [](const auto& entry) {
     const auto& buf = *entry.second;
     return buf.isGdeflateStorageCompressed() ||
@@ -1629,18 +1629,48 @@ void FileMgr::closeRemovePhysical() {
   {
     // Detach pinned buffers before closing files: their retained FileInfo
     // handles keep the files they need open past the rename. Lock order is
-    // chunk index before files (same as deleteBufferUnlocked).
-    heavyai::unique_lock<heavyai::shared_mutex> chunk_index_write_lock(chunkIndexMutex_);
-    heavyai::shared_lock<heavyai::shared_mutex> files_read_lock(files_rw_mutex_);
-    for (auto it = chunkIndex_.begin(); it != chunkIndex_.end();) {
-      auto* buffer = it->second;
-      auto [db_id, tb_id] = get_table_prefix(it->first);
-      if (buffer->detachForDelete(
-              files_, num_reader_threads_, epoch(db_id, tb_id), false)) {
-        it = chunkIndex_.erase(it);
-      } else {
-        ++it;
+    // chunk index before files (same as deleteBufferUnlocked). pin_mutex_ is
+    // try-locked while the index lock is held; busy buffers are retried after
+    // the index lock is dropped so their pin holders can finish.
+    bool warned = false;
+    while (true) {
+      bool all_detached = true;
+      {
+        heavyai::unique_lock<heavyai::TrackedSharedMutex> chunk_index_write_lock(
+            chunkIndexMutex_);
+        if (!warned) {
+          for (const auto& [key, buffer] : chunkIndex_) {
+            if (buffer->getPinCount() > 0) {
+              // A leaked pin blocks eviction, rolloff, and sidecar conversion of its
+              // buffer for as long as it lives — surface it loudly.
+              LOG(WARNING) << "FileMgr closing with pinned buffer (leaked pin): "
+                           << show_chunk(key);
+            }
+          }
+          warned = true;
+        }
+        heavyai::shared_lock<heavyai::shared_mutex> files_read_lock(files_rw_mutex_);
+        for (auto it = chunkIndex_.begin(); it != chunkIndex_.end();) {
+          auto* buffer = it->second;
+          auto pin_lock = buffer->tryLockPinMutex();
+          if (!pin_lock.owns_lock()) {
+            all_detached = false;
+            ++it;
+            continue;
+          }
+          auto [db_id, tb_id] = get_table_prefix(it->first);
+          if (buffer->detachForDelete(
+                  files_, num_reader_threads_, epoch(db_id, tb_id), false)) {
+            it = chunkIndex_.erase(it);
+          } else {
+            ++it;
+          }
+        }
       }
+      if (all_detached) {
+        break;
+      }
+      std::this_thread::yield();
     }
   }
 
@@ -1737,7 +1767,7 @@ void FileMgr::writeAndSyncEpochToDisk() {
 }
 
 void FileMgr::freePagesBeforeEpoch(const int32_t min_epoch) {
-  heavyai::shared_lock<heavyai::shared_mutex> chunk_index_read_lock(chunkIndexMutex_);
+  heavyai::shared_lock<heavyai::TrackedSharedMutex> chunk_index_read_lock(chunkIndexMutex_);
   freePagesBeforeEpochUnlocked(min_epoch, chunkIndex_.begin(), chunkIndex_.end());
 }
 
@@ -1746,7 +1776,13 @@ void FileMgr::freePagesBeforeEpochUnlocked(
     const ChunkKeyToChunkMap::iterator lower_bound,
     const ChunkKeyToChunkMap::iterator upper_bound) {
   for (auto chunkIt = lower_bound; chunkIt != upper_bound; ++chunkIt) {
-    chunkIt->second->freePagesBeforeEpoch(min_epoch);
+    // The index lock is held (read or write mode), so pin_mutex_ can only be
+    // try-acquired. A busy buffer is skipped — rolloff is a watermark and the
+    // next checkpoint reclaims its old pages.
+    auto pin_lock = chunkIt->second->tryLockPinMutex();
+    if (pin_lock.owns_lock()) {
+      chunkIt->second->freePagesBeforeEpoch(min_epoch);
+    }
   }
 }
 
@@ -1817,7 +1853,7 @@ void FileMgr::preflightMetadataRewrite(TableMetadataPolicy target) const {
           "Checkpoint pending page changes before rewriting table metadata.");
     }
   }
-  heavyai::shared_lock<heavyai::shared_mutex> lock(chunkIndexMutex_);
+  heavyai::shared_lock<heavyai::TrackedSharedMutex> lock(chunkIndexMutex_);
   for (const auto& [key, buf] : chunkIndex_) {
     if (buf->isDirty() || buf->pendingStorageCompressionConfig_ ||
         buf->initial_sidecar_metadata_ ||
@@ -1861,6 +1897,10 @@ void FileMgr::checkpointMetadata(std::optional<TableMetadataPolicy> target) {
 }
 
 void FileMgr::checkpointMetadataImpl(std::optional<TableMetadataPolicy> target) {
+  // Serializes whole checkpointMetadataImpl calls: writeDirtyBuffers no longer
+  // holds the index lock across metadata writes, so without this two racing
+  // checkpoints could write the same buffer's metadata twice at a shared epoch.
+  std::lock_guard<std::mutex> checkpoint_lock(checkpoint_mutex_);
   VLOG(2) << "Checkpointing " << describeSelf() << " epoch: " << epoch();
   // Never replace a pending manifest that is still the only durable record of
   // the preceding committed epoch.
@@ -1911,7 +1951,7 @@ void FileMgr::checkpointMetadataImpl(std::optional<TableMetadataPolicy> target) 
 FileBuffer* FileMgr::createBuffer(const ChunkKey& key,
                                   const size_t page_size,
                                   const size_t num_bytes) {
-  heavyai::unique_lock<heavyai::shared_mutex> chunkIndexWriteLock(chunkIndexMutex_);
+  heavyai::unique_lock<heavyai::TrackedSharedMutex> chunkIndexWriteLock(chunkIndexMutex_);
   CHECK(chunkIndex_.find(key) == chunkIndex_.end())
       << "Chunk already exists: " + show_chunk(key);
   return createBufferUnlocked(key, page_size, num_bytes);
@@ -1950,7 +1990,7 @@ FileBuffer* FileMgr::createBufferFromHeaders(
     const std::vector<HeaderInfo>::const_iterator& headerStartIt,
     const std::vector<HeaderInfo>::const_iterator& headerEndIt,
     const std::vector<int8_t>* metadataPayload) {
-  heavyai::unique_lock<heavyai::shared_mutex> chunkIndexWriteLock(chunkIndexMutex_);
+  heavyai::unique_lock<heavyai::TrackedSharedMutex> chunkIndexWriteLock(chunkIndexMutex_);
   CHECK(chunkIndex_.find(key) == chunkIndex_.end())
       << "Chunk already exists for key: " << show_chunk(key);
   std::unique_ptr<FileBuffer> buf(
@@ -1964,60 +2004,121 @@ FileBuffer* FileMgr::createBufferFromHeaders(
 }
 
 bool FileMgr::isBufferOnDevice(const ChunkKey& key) {
-  heavyai::shared_lock<heavyai::shared_mutex> chunkIndexReadLock(chunkIndexMutex_);
+  heavyai::shared_lock<heavyai::TrackedSharedMutex> chunkIndexReadLock(chunkIndexMutex_);
   return chunkIndex_.find(key) != chunkIndex_.end();
 }
 
-void FileMgr::deleteBuffer(const ChunkKey& key, const bool purge) {
-  heavyai::unique_lock<heavyai::shared_mutex> chunkIndexWriteLock(chunkIndexMutex_);
-  if (purge) {
-    checkMetadataWritable();
+std::vector<ChunkKey> FileMgr::getPinnedBufferKeys() const {
+  heavyai::shared_lock<heavyai::TrackedSharedMutex> chunk_index_read_lock(
+      chunkIndexMutex_);
+  std::vector<ChunkKey> pinned_keys;
+  for (const auto& [key, buffer] : chunkIndex_) {
+    if (buffer->getPinCount() > 0) {
+      pinned_keys.push_back(key);
+    }
   }
-  auto chunk_it = chunkIndex_.find(key);
-  CHECK(chunk_it != chunkIndex_.end()) << "Chunk does not exist: " << show_chunk(key);
-  deleteBufferUnlocked(chunk_it, purge);
+  return pinned_keys;
 }
 
-ChunkKeyToChunkMap::iterator FileMgr::deleteBufferUnlocked(
+void FileMgr::deleteBuffer(const ChunkKey& key, const bool purge) {
+  while (true) {
+    {
+      heavyai::unique_lock<heavyai::TrackedSharedMutex> chunkIndexWriteLock(
+          chunkIndexMutex_);
+      if (purge) {
+        checkMetadataWritable();
+      }
+      auto chunk_it = chunkIndex_.find(key);
+      CHECK(chunk_it != chunkIndex_.end())
+          << "Chunk does not exist: " << show_chunk(key);
+      if (auto erased_it = deleteBufferUnlocked(chunk_it, purge)) {
+        return;
+      }
+    }
+    // The buffer's pin scope was busy: release the index lock before retrying
+    // so the pin holder — which may be waiting on the index — can finish.
+    std::this_thread::yield();
+  }
+}
+
+std::optional<ChunkKeyToChunkMap::iterator> FileMgr::deleteBufferUnlocked(
     const ChunkKeyToChunkMap::iterator chunk_it,
     const bool purge) {
   auto* buffer = chunk_it->second;
+  // pin_mutex_ is try-locked because the index lock is held by the caller: a
+  // blocking acquire would invert the pin -> index order used by
+  // requestFreePage's callers. nullopt means busy — retry or skip.
+  auto pin_lock = buffer->tryLockPinMutex();
+  if (!pin_lock.owns_lock()) {
+    return std::nullopt;
+  }
   auto [db_id, tb_id] = get_table_prefix(chunk_it->first);
   // Reads the file map under a shared files lock: detachForDelete snapshots shared
   // FileInfo handles out of it while createFileInfo may be mutating it elsewhere.
   heavyai::shared_lock<heavyai::shared_mutex> files_read_lock(files_rw_mutex_);
-  if (buffer->detachForDelete(files_, num_reader_threads_, epoch(db_id, tb_id), purge)) {
-    // Pinned: drop the index entry immediately so a recreated key resolves to a
-    // fresh buffer. The detached buffer frees itself on its last unPin.
-    return chunkIndex_.erase(chunk_it);
+  const bool detached =
+      buffer->detachForDelete(files_, num_reader_threads_, epoch(db_id, tb_id), purge);
+  // Pinned or not, drop the index entry now so a recreated key resolves to a
+  // fresh buffer; a detached buffer frees itself on its last unPin.
+  auto erased_it = chunkIndex_.erase(chunk_it);
+  if (!detached) {
+    // The entry is gone, so no index path can reach the buffer; release the
+    // pin scope before deleting so pin_lock's destructor never unlocks a dead
+    // mutex.
+    pin_lock.unlock();
+    if (purge) {
+      buffer->freePages();
+    }
+    delete buffer;
   }
-  if (purge) {
-    buffer->freePages();
-  }
-  delete buffer;
-  return chunkIndex_.erase(chunk_it);
+  return erased_it;
 }
 
 void FileMgr::deleteBuffersWithPrefix(const ChunkKey& keyPrefix, const bool purge) {
-  heavyai::unique_lock<heavyai::shared_mutex> chunkIndexWriteLock(chunkIndexMutex_);
-  if (purge) {
-    checkMetadataWritable();
+  // Keys whose buffer pin scope was busy are collected and retried after
+  // releasing the index lock — blocking on pin_mutex_ under the index would
+  // invert the pin -> index order.
+  std::vector<ChunkKey> busy_keys;
+  {
+    heavyai::unique_lock<heavyai::TrackedSharedMutex> chunkIndexWriteLock(
+        chunkIndexMutex_);
+    if (purge) {
+      checkMetadataWritable();
+    }
+    auto chunkIt = chunkIndex_.lower_bound(keyPrefix);
+    if (chunkIt == chunkIndex_.end()) {
+      return;  // should we throw?
+    }
+    while (chunkIt != chunkIndex_.end() &&
+           std::search(chunkIt->first.begin(),
+                       chunkIt->first.begin() + keyPrefix.size(),
+                       keyPrefix.begin(),
+                       keyPrefix.end()) != chunkIt->first.begin() + keyPrefix.size()) {
+      if (auto erased_it = deleteBufferUnlocked(chunkIt, purge)) {
+        chunkIt = *erased_it;
+      } else {
+        busy_keys.push_back(chunkIt->first);
+        ++chunkIt;
+      }
+    }
   }
-  auto chunkIt = chunkIndex_.lower_bound(keyPrefix);
-  if (chunkIt == chunkIndex_.end()) {
-    return;  // should we throw?
-  }
-  while (chunkIt != chunkIndex_.end() &&
-         std::search(chunkIt->first.begin(),
-                     chunkIt->first.begin() + keyPrefix.size(),
-                     keyPrefix.begin(),
-                     keyPrefix.end()) != chunkIt->first.begin() + keyPrefix.size()) {
-    deleteBufferUnlocked(chunkIt++, purge);
+  while (!busy_keys.empty()) {
+    std::this_thread::yield();
+    heavyai::unique_lock<heavyai::TrackedSharedMutex> chunkIndexWriteLock(
+        chunkIndexMutex_);
+    for (auto key_it = busy_keys.begin(); key_it != busy_keys.end();) {
+      auto chunk_it = chunkIndex_.find(*key_it);
+      if (chunk_it == chunkIndex_.end() || deleteBufferUnlocked(chunk_it, purge)) {
+        key_it = busy_keys.erase(key_it);
+      } else {
+        ++key_it;
+      }
+    }
   }
 }
 
 FileBuffer* FileMgr::getBuffer(const ChunkKey& key, const size_t num_bytes) {
-  heavyai::shared_lock<heavyai::shared_mutex> chunk_index_read_lock(chunkIndexMutex_);
+  heavyai::shared_lock<heavyai::TrackedSharedMutex> chunk_index_read_lock(chunkIndexMutex_);
   auto* buffer = getBufferUnlocked(key, num_bytes);
   buffer->pin();
   return buffer;
@@ -2290,7 +2391,7 @@ FILE* FileMgr::getFileForFileId(const int32_t fileId) {
 }
 
 bool FileMgr::hasChunkMetadataForKeyPrefix(const ChunkKey& key_prefix) {
-  heavyai::shared_lock<heavyai::shared_mutex> chunk_index_read_lock(chunkIndexMutex_);
+  heavyai::shared_lock<heavyai::TrackedSharedMutex> chunk_index_read_lock(chunkIndexMutex_);
   auto chunk_it = chunkIndex_.lower_bound(key_prefix);
   if (chunk_it == chunkIndex_.end()) {
     return false;
@@ -2303,7 +2404,7 @@ bool FileMgr::hasChunkMetadataForKeyPrefix(const ChunkKey& key_prefix) {
 
 void FileMgr::getChunkMetadataVecForKeyPrefix(ChunkMetadataVector& chunkMetadataVec,
                                               const ChunkKey& keyPrefix) {
-  heavyai::unique_lock<heavyai::shared_mutex> chunkIndexWriteLock(chunkIndexMutex_);
+  heavyai::unique_lock<heavyai::TrackedSharedMutex> chunkIndexWriteLock(chunkIndexMutex_);
   auto chunkIt = chunkIndex_.lower_bound(keyPrefix);
   if (chunkIt == chunkIndex_.end()) {
     return;  // throw?
@@ -2333,7 +2434,7 @@ StorageRewriteStats FileMgr::rewriteStoragePayloadsWithPrefix(
   };
 
   StorageRewriteStats total;
-  heavyai::unique_lock<heavyai::shared_mutex> chunk_index_write_lock(chunkIndexMutex_);
+  heavyai::unique_lock<heavyai::TrackedSharedMutex> chunk_index_write_lock(chunkIndexMutex_);
   auto chunk_it = chunkIndex_.lower_bound(keyPrefix);
   if (compression_config.enabled &&
       boost::iequals(compression_config.codec, "gdeflate")) {
@@ -2368,7 +2469,7 @@ StorageRewriteStats FileMgr::rewriteStoragePayloadsWithPrefix(
 }
 
 size_t FileMgr::getNumUsedMetadataPagesForChunkKey(const ChunkKey& chunkKey) const {
-  heavyai::shared_lock<heavyai::shared_mutex> read_lock(chunkIndexMutex_);
+  heavyai::shared_lock<heavyai::TrackedSharedMutex> read_lock(chunkIndexMutex_);
   const auto& chunkIt = chunkIndex_.find(chunkKey);
   if (chunkIt != chunkIndex_.end()) {
     return chunkIt->second->numMetadataPages();
@@ -3004,7 +3105,7 @@ bool FileMgr::updatePageIfDeleted(FileInfo* file_info,
 
 FileBuffer* FileMgr::getOrCreateBuffer(const ChunkKey& key) {
   FileBuffer* buf;
-  heavyai::unique_lock<heavyai::shared_mutex> chunkIndexWriteLock(chunkIndexMutex_);
+  heavyai::unique_lock<heavyai::TrackedSharedMutex> chunkIndexWriteLock(chunkIndexMutex_);
   auto chunk_it = chunkIndex_.find(key);
   if (chunk_it == chunkIndex_.end()) {
     buf = createBufferUnlocked(key);
@@ -3015,10 +3116,33 @@ FileBuffer* FileMgr::getOrCreateBuffer(const ChunkKey& key) {
 }
 
 bool FileMgr::writeDirtyBuffers(std::optional<TableMetadataPolicy> target) {
-  heavyai::unique_lock<heavyai::shared_mutex> chunk_index_write_lock(chunkIndexMutex_);
+  // Snapshot candidate buffers under the index lock, then write their metadata
+  // after releasing it: writeMetadata reaches requestFreePage, which needs the
+  // index lock — holding the index across the write would deadlock against a
+  // writer holding pin_mutex_ and waiting on the index. pin_mutex_ (not a pin)
+  // guards each buffer's lifetime across the release: deleters and evictors
+  // can only try-lock it, so a held pin scope keeps the buffer alive and
+  // serializes the metadata write against its writers — without tripping
+  // freePages' pin_count_ guard.
   const bool check_gdeflate = may_have_gdeflate_.load();
   bool writes_gdeflate = false;
-  for (auto [key, buf] : chunkIndex_) {
+  std::vector<std::unique_lock<std::recursive_mutex>> dirty_locks;
+  std::vector<FileBuffer*> dirty_bufs;
+  {
+    heavyai::unique_lock<heavyai::TrackedSharedMutex> chunk_index_write_lock(
+        chunkIndexMutex_);
+    for (auto [key, buf] : chunkIndex_) {
+      if (buf->pendingStorageCompressionConfig_ || buf->isDirty() || target) {
+        auto pin_lock = buf->tryLockPinMutex();
+        if (pin_lock.owns_lock()) {
+          dirty_locks.push_back(std::move(pin_lock));
+          dirty_bufs.push_back(buf);
+        }
+      }
+    }
+  }
+  for (size_t i = 0; i < dirty_bufs.size(); ++i) {
+    auto* buf = dirty_bufs[i];
     if (buf->pendingStorageCompressionConfig_) {
       buf->finalizePendingStorageCompression(epoch());
     }
@@ -3037,12 +3161,13 @@ bool FileMgr::writeDirtyBuffers(std::optional<TableMetadataPolicy> target) {
     if (check_gdeflate && !writes_gdeflate && buf->isGdeflateStorageCompressed()) {
       writes_gdeflate = true;
     }
+    dirty_locks[i].unlock();
   }
   return writes_gdeflate;
 }
 
 size_t FileMgr::getNumChunks() {
-  heavyai::shared_lock<heavyai::shared_mutex> read_lock(chunkIndexMutex_);
+  heavyai::shared_lock<heavyai::TrackedSharedMutex> read_lock(chunkIndexMutex_);
   return chunkIndex_.size();
 }
 
