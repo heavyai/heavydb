@@ -132,7 +132,8 @@ class QueryMemoryDescriptor {
       const bool output_columnar,
       const bool sort_on_gpu,
       const size_t thread_idx,
-      RenderInfo*) const;
+      RenderInfo*,
+      const bool allow_runtime_query_interrupt) const;
 
   static bool many_entries(const int64_t max_val,
                            const int64_t min_val,
@@ -314,6 +315,15 @@ class QueryMemoryDescriptor {
   size_t getBufferSizeBytes(const ExecutorDeviceType device_type) const;
   size_t getBufferSizeBytes(const ExecutorDeviceType device_type,
                             const size_t override_entry_count) const;
+
+  // Host heap, in addition to getBufferSizeBytes(), that one kernel allocates for the
+  // set-based COUNT(DISTINCT) implementation: one heap-allocated set per group-by entry,
+  // created while the output buffer is initialized. It is not part of the output buffer,
+  // so callers that budget per-kernel result memory (e.g. the Executor Resource Manager)
+  // must add it. Zero when no target uses the set-based implementation.
+  // TODO: MODE (AggMode) and APPROX_QUANTILE (TDigest) also allocate one heap object per
+  // group-by entry in the same initialization loop and are not budgeted yet.
+  size_t getCountDistinctSetHeapBytes(const ExecutorDeviceType device_type) const;
 
   const ColSlotContext& getColSlotContext() const { return col_slot_context_; }
 

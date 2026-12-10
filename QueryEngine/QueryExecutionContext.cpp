@@ -40,7 +40,8 @@ QueryExecutionContext::QueryExecutionContext(
     const bool output_columnar,
     const bool sort_on_gpu,
     const size_t thread_idx,
-    RenderInfo* render_info)
+    RenderInfo* render_info,
+    const bool allow_runtime_query_interrupt)
     : query_mem_desc_(query_mem_desc)
     , executor_(executor)
     , device_type_(device_type)
@@ -55,23 +56,25 @@ QueryExecutionContext::QueryExecutionContext(
   auto render_allocator_map = render_info && render_info->isInSitu()
                                   ? render_info->render_allocator_map_ptr.get()
                                   : nullptr;
-  query_buffers_ = std::make_unique<QueryMemoryInitializer>(ra_exe_unit,
-                                                            query_mem_desc,
-                                                            device_id,
-                                                            device_type,
-                                                            dispatch_mode,
-                                                            output_columnar,
-                                                            sort_on_gpu,
-                                                            outer_table_key,
-                                                            num_rows,
-                                                            col_buffers,
-                                                            frag_offsets,
-                                                            render_allocator_map,
-                                                            render_info,
-                                                            row_set_mem_owner,
-                                                            device_allocator_,
-                                                            thread_idx,
-                                                            executor);
+  query_buffers_ =
+      std::make_unique<QueryMemoryInitializer>(ra_exe_unit,
+                                               query_mem_desc,
+                                               device_id,
+                                               device_type,
+                                               dispatch_mode,
+                                               output_columnar,
+                                               sort_on_gpu,
+                                               outer_table_key,
+                                               num_rows,
+                                               col_buffers,
+                                               frag_offsets,
+                                               render_allocator_map,
+                                               render_info,
+                                               row_set_mem_owner,
+                                               device_allocator_,
+                                               thread_idx,
+                                               executor,
+                                               allow_runtime_query_interrupt);
 }
 
 ResultSetPtr QueryExecutionContext::groupBufferToDeinterleavedResults(

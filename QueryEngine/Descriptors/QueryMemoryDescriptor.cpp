@@ -792,7 +792,8 @@ std::unique_ptr<QueryExecutionContext> QueryMemoryDescriptor::getQueryExecutionC
     const bool output_columnar,
     const bool sort_on_gpu,
     const size_t thread_idx,
-    RenderInfo* render_info) const {
+    RenderInfo* render_info,
+    const bool allow_runtime_query_interrupt) const {
   auto timer = DEBUG_TIMER(__func__);
   if (frag_offsets.empty()) {
     return nullptr;
@@ -812,7 +813,8 @@ std::unique_ptr<QueryExecutionContext> QueryMemoryDescriptor::getQueryExecutionC
                                 output_columnar,
                                 sort_on_gpu,
                                 thread_idx,
-                                render_info));
+                                render_info,
+                                allow_runtime_query_interrupt));
 }
 
 int8_t QueryMemoryDescriptor::pick_target_compact_width(
@@ -1183,6 +1185,22 @@ size_t QueryMemoryDescriptor::getBufferSizeBytes(const ExecutorDeviceType device
 size_t QueryMemoryDescriptor::getBufferSizeBytes(
     const ExecutorDeviceType device_type) const {
   return getBufferSizeBytes(device_type, entry_count_);
+}
+
+size_t QueryMemoryDescriptor::getCountDistinctSetHeapBytes(
+    const ExecutorDeviceType device_type) const {
+  // The sets are only created for group-by output on CPU; a GPU step with a set-based
+  // COUNT(DISTINCT) is retried on CPU (QueryMustRunOnCpu), where it is budgeted anew.
+  if (device_type != ExecutorDeviceType::CPU || !isGroupBy()) {
+    return 0;
+  }
+  const size_t set_targets =
+      std::count_if(count_distinct_descriptors_.begin(),
+                    count_distinct_descriptors_.end(),
+                    [](const CountDistinctDescriptor& desc) {
+                      return desc.impl_type_ == CountDistinctImplType::UnorderedSet;
+                    });
+  return set_targets * kCountDistinctSetHeapBytesPerEntry * entry_count_;
 }
 
 void QueryMemoryDescriptor::setOutputColumnar(const bool val) {

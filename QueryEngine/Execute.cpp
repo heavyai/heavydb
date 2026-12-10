@@ -2226,6 +2226,14 @@ ResultSetPtr Executor::executeWorkUnitImpl(
       column_fetcher.freeLinearizedBuf();
       column_fetcher.freeTemporaryCpuLinearizedIdxBuf();
     };
+    if (!eo.just_validate && !eo.just_explain) {
+      // A query can run several steps (e.g. a cardinality estimation step followed by
+      // the main step), and each one ends in RUNNING_REDUCTION. Set the status before
+      // compiling, which also builds the step's join hash tables, so that SHOW QUERIES
+      // and KILL QUERY see this step as running for all of it.
+      updateCurrentQuerySessionStatus(
+          eo, ra_exe_unit.query_state, QuerySessionStatus::RUNNING_QUERY_KERNEL);
+    }
     auto query_comp_desc_owned = std::make_unique<QueryCompilationDescriptor>();
     std::unique_ptr<QueryMemoryDescriptor> query_mem_desc_owned;
     if (eo.executor_type == ExecutorType::Native) {
@@ -2316,26 +2324,9 @@ ResultSetPtr Executor::executeWorkUnitImpl(
       }
     }
     if (is_agg) {
-      if (eo.allow_runtime_query_interrupt && ra_exe_unit.query_state) {
-        // update query status to let user know we are now in the reduction phase
-        std::string curRunningSession{""};
-        std::string curRunningQuerySubmittedTime{""};
-        bool sessionEnrolled = false;
-        {
-          heavyai::shared_lock<heavyai::shared_mutex> session_read_lock(
-              executor_session_mutex_);
-          curRunningSession = getCurrentQuerySession(session_read_lock);
-          curRunningQuerySubmittedTime = ra_exe_unit.query_state->getQuerySubmittedTime();
-          sessionEnrolled =
-              checkIsQuerySessionEnrolled(curRunningSession, session_read_lock);
-        }
-        if (!curRunningSession.empty() && !curRunningQuerySubmittedTime.empty() &&
-            sessionEnrolled) {
-          updateQuerySessionStatus(curRunningSession,
-                                   curRunningQuerySubmittedTime,
-                                   QuerySessionStatus::RUNNING_REDUCTION);
-        }
-      }
+      // update query status to let user know we are now in the reduction phase
+      updateCurrentQuerySessionStatus(
+          eo, ra_exe_unit.query_state, QuerySessionStatus::RUNNING_REDUCTION);
       try {
         if (eo.estimate_output_cardinality) {
           for (const auto& result : shared_context.getFragmentResults()) {
@@ -3232,8 +3223,26 @@ void Executor::launchKernelsViaResourceMgr(
                                  : ExecutorResourceMgr_Namespace::ResourceType::CPU_SLOTS)
                          .second)
           : num_kernels;
+  // The per-group sets of a set-based COUNT(DISTINCT) are heap allocated while each
+  // kernel initializes its output buffer, so they are not part of the buffer size. Budget
+  // them here, otherwise the ERM admits as many slots as the buffers alone allow and the
+  // sets exhaust host memory outside any configured limit. If the request does not fit,
+  // the ERM reduces the slot count or rejects the query with
+  // QueryNeedsTooMuchCpuResultMem.
+  // As for the output buffers themselves, the grant covers the time the kernels launch
+  // and run: it is released when this function returns, while the sets stay allocated in
+  // the RowSetMemoryOwner until the query's results are released. So this bounds what
+  // concurrent launches can allocate, not the memory that earlier steps or queries still
+  // hold.
+  const size_t count_distinct_set_heap_bytes =
+      query_mem_desc.getCountDistinctSetHeapBytes(device_type);
   const size_t cpu_result_mem_bytes_per_kernel =
-      query_mem_desc.getBufferSizeBytes(device_type);
+      query_mem_desc.getBufferSizeBytes(device_type) + count_distinct_set_heap_bytes;
+  if (count_distinct_set_heap_bytes) {
+    VLOG(1) << "Per-kernel CPU result memory includes "
+            << format_num_bytes(count_distinct_set_heap_bytes)
+            << " of set-based COUNT(DISTINCT) sets";
+  }
 
   std::vector<std::pair<int32_t, FragmentsList>> kernel_fragments_list;
   kernel_fragments_list.reserve(num_kernels);
@@ -3290,9 +3299,26 @@ void Executor::launchKernelsViaResourceMgr(
   auto clock_begin = timer_start();
   const bool is_empty_request =
       resource_request_info.cpu_slots == 0UL && resource_request_info.gpu_slots == 0UL;
-  auto resource_handle =
-      is_empty_request ? nullptr
-                       : executor_resource_mgr_->request_resources(resource_request_info);
+  std::unique_ptr<ExecutorResourceMgr_Namespace::ExecutorResourceHandle> resource_handle;
+  if (!is_empty_request) {
+    try {
+      resource_handle = executor_resource_mgr_->request_resources(resource_request_info);
+    } catch (const ExecutorResourceMgr_Namespace::QueryNeedsTooMuchCpuResultMem& e) {
+      // The resource manager only knows sizes. If part of this query's host memory is
+      // per-group sets, say so, since that is what the user can act on.
+      if (count_distinct_set_heap_bytes > 0) {
+        std::string message{e.what()};
+        if (message.back() != '.') {
+          message += '.';
+        }
+        throw ExecutorResourceMgr_Namespace::QueryNeedsTooMuchCpuResultMem(
+            message +
+            " The query uses set-based COUNT(DISTINCT), which allocates memory for "
+            "every group; consider APPROX_COUNT_DISTINCT or fewer groups.");
+      }
+      throw;
+    }
+  }
   const auto num_cpu_threads =
       is_empty_request ? 0UL : resource_handle->get_resource_grant().cpu_slots;
   if (device_type == ExecutorDeviceType::GPU) {
@@ -5163,6 +5189,31 @@ void Executor::updateQuerySessionStatus(
   }
   updateQuerySessionStatusWithLock(
       query_session, submitted_time_str, new_query_status, session_write_lock);
+}
+
+void Executor::updateCurrentQuerySessionStatus(
+    const ExecutionOptions& eo,
+    const std::shared_ptr<const query_state::QueryState>& query_state,
+    const QuerySessionStatus::QueryStatus new_query_status) {
+  if (!eo.allow_runtime_query_interrupt || !query_state) {
+    return;
+  }
+  std::string cur_running_session;
+  std::string cur_running_query_submitted_time;
+  bool session_enrolled = false;
+  {
+    heavyai::shared_lock<heavyai::shared_mutex> session_read_lock(
+        executor_session_mutex_);
+    cur_running_session = getCurrentQuerySession(session_read_lock);
+    cur_running_query_submitted_time = query_state->getQuerySubmittedTime();
+    session_enrolled =
+        checkIsQuerySessionEnrolled(cur_running_session, session_read_lock);
+  }
+  if (!cur_running_session.empty() && !cur_running_query_submitted_time.empty() &&
+      session_enrolled) {
+    updateQuerySessionStatus(
+        cur_running_session, cur_running_query_submitted_time, new_query_status);
+  }
 }
 
 void Executor::enrollQuerySession(

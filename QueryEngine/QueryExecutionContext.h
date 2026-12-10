@@ -67,7 +67,8 @@ class QueryExecutionContext : boost::noncopyable {
                         const bool output_columnar,
                         const bool sort_on_gpu,
                         const size_t thread_idx,
-                        RenderInfo*);
+                        RenderInfo*,
+                        const bool allow_runtime_query_interrupt);
 
   ResultSetPtr getRowSet(const RelAlgExecutionUnit& ra_exe_unit,
                          const QueryMemoryDescriptor& query_mem_desc) const;

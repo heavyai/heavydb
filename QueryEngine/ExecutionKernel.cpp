@@ -389,7 +389,8 @@ void ExecutionKernel::runImpl(Executor* executor,
           compilation_result.output_columnar,
           query_mem_desc.sortOnGpu(),
           thread_idx,
-          do_render ? render_info_ : nullptr);
+          do_render ? render_info_ : nullptr,
+          eo.allow_runtime_query_interrupt);
     } catch (const OutOfHostMemory& e) {
       throw QueryExecutionError(ErrorCode::OUT_OF_CPU_MEM);
     }
@@ -535,7 +536,8 @@ void KernelSubtask::runImpl(Executor* executor) {
           kernel_.query_mem_desc.sortOnGpu(),
           // TODO: use TBB thread id to choose allocator
           thread_idx_,
-          do_render ? kernel_.render_info_ : nullptr);
+          do_render ? kernel_.render_info_ : nullptr,
+          kernel_.eo.allow_runtime_query_interrupt);
     } catch (const OutOfHostMemory& e) {
       throw QueryExecutionError(ErrorCode::OUT_OF_CPU_MEM);
     }

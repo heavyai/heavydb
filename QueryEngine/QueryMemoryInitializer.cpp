@@ -4,14 +4,20 @@
  */
 
 #include "QueryMemoryInitializer.h"
+#include "ErrorHandling.h"
 #include "Execute.h"
 #include "GpuInitGroups.h"
 #include "Logger/Logger.h"
 #include "OutputBufferInitialization.h"
 #include "QueryEngine/QueryEngine.h"
 #include "Shared/checked_alloc.h"
+#include "Shared/likely.h"
 #include "StreamingTopN.h"
 #include "Utils/FlatBuffer.h"
+
+#ifdef ENABLE_TBB
+#include <tbb/task_group.h>
+#endif
 
 // 8 GB, the limit of perfect hash group by under normal conditions
 int64_t g_bitmap_memory_limit{8LL * 1000 * 1000 * 1000};
@@ -25,6 +31,12 @@ struct AddNbytes {
            entry_count * quantile::TDigest::nbytes(aqd.buffer_size, aqd.centroids_size);
   }
 };
+
+// How often, in group-by entries, the init loop checks whether it should abort. A power
+// of two so the test is a mask. A KILL QUERY stops the allocation within about 0.5 s with
+// this value (kill test and weekly harness), and the check is one mask test per entry,
+// cheap next to the allocation done for each entry.
+constexpr size_t kInitAbortCheckInterval = size_t(1) << 16;
 
 inline void check_total_bitmap_memory(const QueryMemoryDescriptor& query_mem_desc) {
   const size_t groups_buffer_entry_count = query_mem_desc.getEntryCount();
@@ -227,7 +239,8 @@ QueryMemoryInitializer::QueryMemoryInitializer(
     std::shared_ptr<RowSetMemoryOwner> row_set_mem_owner,
     DeviceAllocator* device_allocator,
     const size_t thread_idx,
-    const Executor* executor)
+    const Executor* executor,
+    const bool allow_runtime_query_interrupt)
     : num_rows_(num_rows)
     , row_set_mem_owner_(row_set_mem_owner)
     , init_agg_vals_(executor->plan_state_->init_agg_vals_)
@@ -350,7 +363,8 @@ QueryMemoryInitializer::QueryMemoryInitializer(
                       agg_op_metadata,
                       device_type,
                       output_columnar,
-                      executor);
+                      executor,
+                      allow_runtime_query_interrupt);
   }
 
   if (query_mem_desc.interleavedBins(device_type)) {
@@ -418,7 +432,8 @@ QueryMemoryInitializer::QueryMemoryInitializer(
                             agg_op_metadata,
                             device_type,
                             output_columnar,
-                            executor);
+                            executor,
+                            allow_runtime_query_interrupt);
         }
       }
     }
@@ -570,7 +585,8 @@ void QueryMemoryInitializer::initGroupByBuffer(
     TargetAggOpsMetadata& agg_op_metadata,
     const ExecutorDeviceType device_type,
     const bool output_columnar,
-    const Executor* executor) {
+    const Executor* executor,
+    const bool allow_runtime_query_interrupt) {
   if (output_columnar) {
     initColumnarGroups(query_mem_desc, buffer, init_agg_vals_, executor, ra_exe_unit);
   } else {
@@ -599,8 +615,41 @@ void QueryMemoryInitializer::initGroupByBuffer(
                   actual_entry_count,
                   warp_size,
                   executor,
-                  ra_exe_unit);
+                  ra_exe_unit,
+                  allow_runtime_query_interrupt);
   }
+}
+
+// Called for every entry of the group-by init loops. For a set-based COUNT(DISTINCT)
+// those loops allocate a heap object per entry and can run for a long time, and the
+// generated row loop's interrupt check is not active yet. Every kInitAbortCheckInterval
+// entries, stop if
+//  * this query's session was interrupted (KILL QUERY). Only the session's own interrupt
+//    state is read: the process-wide runtime interrupt flag is shared by all executors,
+//    so it could abort an unrelated query's initialization. Gated on the query's own
+//    allow_runtime_query_interrupt, like the kernel-time checks in Execute.cpp.
+//  * a sibling kernel of the same launch failed (e.g. OUT_OF_CPU_MEM) and cancelled the
+//    task group; finishing this allocation would only add memory pressure. The task group
+//    keeps the first exception, so the original error is what the query reports. This
+//    needs the TBB backend (see https://github.com/heavyai/heavydb/issues/1014).
+void QueryMemoryInitializer::throwIfInitShouldAbort(
+    const size_t bin,
+    const Executor* executor,
+    const bool allow_runtime_query_interrupt) {
+  // kInitAbortCheckInterval is a power of two, so the mask is `bin % interval`.
+  if (LIKELY((bin & (kInitAbortCheckInterval - 1)) != 0)) {
+    return;
+  }
+  if (allow_runtime_query_interrupt && executor &&
+      executor->checkNonKernelTimeInterrupted()) {
+    throw QueryExecutionError(ErrorCode::INTERRUPTED);
+  }
+#ifdef ENABLE_TBB
+  // threading::task_group is a tbb::task_group only when ENABLE_TBB is set.
+  if (tbb::is_current_task_group_canceling()) {
+    throw QueryExecutionError(ErrorCode::INTERRUPTED);
+  }
+#endif
 }
 
 void QueryMemoryInitializer::initRowGroups(const QueryMemoryDescriptor& query_mem_desc,
@@ -610,7 +659,8 @@ void QueryMemoryInitializer::initRowGroups(const QueryMemoryDescriptor& query_me
                                            const int32_t groups_buffer_entry_count,
                                            const size_t warp_size,
                                            const Executor* executor,
-                                           const RelAlgExecutionUnit& ra_exe_unit) {
+                                           const RelAlgExecutionUnit& ra_exe_unit,
+                                           const bool allow_runtime_query_interrupt) {
   const size_t key_count{query_mem_desc.getGroupbyColCount()};
   const size_t row_size{query_mem_desc.getRowSize()};
   const size_t col_base_off{query_mem_desc.getColOffInBytes(0)};
@@ -667,6 +717,7 @@ void QueryMemoryInitializer::initRowGroups(const QueryMemoryDescriptor& query_me
       for (size_t warp_idx = 0; warp_idx < warp_size; ++warp_idx) {
         for (size_t bin = 0; bin < static_cast<size_t>(groups_buffer_entry_count);
              ++bin, buffer_ptr += row_size) {
+          throwIfInitShouldAbort(bin, executor, allow_runtime_query_interrupt);
           initColumnsPerRow(query_mem_desc_fixedup,
                             &buffer_ptr[col_base_off],
                             init_vals,
@@ -678,6 +729,7 @@ void QueryMemoryInitializer::initRowGroups(const QueryMemoryDescriptor& query_me
 
     for (size_t bin = 0; bin < static_cast<size_t>(groups_buffer_entry_count);
          ++bin, buffer_ptr += row_size) {
+      throwIfInitShouldAbort(bin, executor, allow_runtime_query_interrupt);
       result_set::fill_empty_key(
           buffer_ptr, key_count, query_mem_desc.getEffectiveKeyWidth());
       initColumnsPerRow(
