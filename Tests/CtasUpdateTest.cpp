@@ -3686,46 +3686,45 @@ class CtasTableTest : public DBHandlerTestFixture,
 
   void SetUp() override {
     DBHandlerTestFixture::SetUp();
-    // Default connection string outside of thrift
-    ASSERT_NO_THROW(sql("drop table if exists test_table;"));
-    ASSERT_NO_THROW(sql("drop table if exists ctas_test;"));
-    ASSERT_NO_THROW(sql("drop table if exists ctas_test_empty;"));
-    ASSERT_NO_THROW(sql("drop table if exists ctas_test_full;"));
-    createTestTable();
+    dropFixtureTables();
   }
 
   void TearDown() override {
-    ASSERT_NO_THROW(sql("drop table if exists test_table;"));
-    ASSERT_NO_THROW(sql("drop table if exists ctas_test;"));
-    ASSERT_NO_THROW(sql("drop table if exists ctas_test_empty;"));
-    ASSERT_NO_THROW(sql("drop table if exists ctas_test_full;"));
+    dropFixtureTables();
     DBHandlerTestFixture::TearDown();
   }
 
-  void createTestTable() {
-    try {
-      sql("CREATE TABLE test(x int not null, w tinyint, y int, z smallint, t bigint, b "
-          "boolean, f "
-          "float, ff float, fn float, d "
-          "double, dn double, str varchar(10), null_str text, fixed_str text, "
-          "fixed_null_str text, real_str text, "
-          "shared_dict "
-          "text, m timestamp(0), m_3 timestamp(3), m_6 timestamp(6), m_9 timestamp(9), n "
-          "time(0), o date, o1 date, o2 date, "
-          "fx int, dd decimal(10, 2), dd_notnull decimal(10, 2) not "
-          "null, ss "
-          "text, u int, ofd int, ufd int not null, ofq bigint, ufq bigint not null, "
-          "smallint_nulls smallint, bn boolean not null);");
-    } catch (...) {
-      LOG(ERROR) << "Failed to (re-)create table 'test'";
-      return;
+  void dropFixtureTables() {
+    for (const auto* name : {"ctas_test",
+                             "ctas_test_full",
+                             "empty_ctas_test",
+                             "ctas_fixture_source",
+                             "test_table"}) {
+      sql(std::string("DROP TABLE IF EXISTS ") + name);
     }
+  }
+
+  void createTestTable() {
+    sql("CREATE TABLE ctas_fixture_source(x int not null, w tinyint, y int, z smallint, "
+        "t bigint, b "
+        "boolean, f "
+        "float, ff float, fn float, d "
+        "double, dn double, str varchar(10), null_str text, fixed_str text, "
+        "fixed_null_str text, real_str text, "
+        "shared_dict "
+        "text, m timestamp(0), m_3 timestamp(3), m_6 timestamp(6), m_9 timestamp(9), n "
+        "time(0), o date, o1 date, o2 date, "
+        "fx int, dd decimal(10, 2), dd_notnull decimal(10, 2) not "
+        "null, ss "
+        "text, u int, ofd int, ufd int not null, ofq bigint, ufq bigint not null, "
+        "smallint_nulls smallint, bn boolean not null);");
 
     CHECK_EQ(g_num_rows % 2, size_t(0));
 
     for (size_t i = 0; i < g_num_rows; ++i) {
       const std::string insert_query{
-          "INSERT INTO test VALUES(7, -8, 42, 101, 1001, 't', 1.1, 1.1, null, 2.2, null, "
+          "INSERT INTO ctas_fixture_source VALUES(7, -8, 42, 101, 1001, 't', 1.1, 1.1, "
+          "null, 2.2, null, "
           "'foo', null, 'foo', null, "
           "'real_foo', 'foo',"
           "'2014-12-13 22:23:15', '2014-12-13 22:23:15.323', '1999-07-11 "
@@ -3740,7 +3739,8 @@ class CtasTableTest : public DBHandlerTestFixture,
     }
     for (size_t i = 0; i < g_num_rows / 2; ++i) {
       const std::string insert_query{
-          "INSERT INTO test VALUES(8, -7, 43, -78, 1002, 'f', 1.2, 101.2, -101.2, 2.4, "
+          "INSERT INTO ctas_fixture_source VALUES(8, -7, 43, -78, 1002, 'f', 1.2, 101.2, "
+          "-101.2, 2.4, "
           "-2002.4, 'bar', null, 'bar', null, "
           "'real_bar', NULL, '2014-12-13 22:23:15', '2014-12-13 22:23:15.323', "
           "'2014-12-13 "
@@ -3754,7 +3754,8 @@ class CtasTableTest : public DBHandlerTestFixture,
     }
     for (size_t i = 0; i < g_num_rows / 2; ++i) {
       const std::string insert_query{
-          "INSERT INTO test VALUES(7, -7, 43, 102, 1002, null, 1.3, 1000.3, -1000.3, "
+          "INSERT INTO ctas_fixture_source VALUES(7, -7, 43, 102, 1002, null, 1.3, "
+          "1000.3, -1000.3, "
           "2.6, "
           "-220.6, 'baz', null, null, null, "
           "'real_baz', 'baz', '2014-12-14 22:23:15', '2014-12-14 22:23:15.750', "
@@ -3766,58 +3767,6 @@ class CtasTableTest : public DBHandlerTestFixture,
           "-1, 1, -9223372036854775808, 1, 't');"};
       sql(insert_query);
     }
-  }
-
-  int create_as_select() {
-    try {
-      const std::string drop_ctas_test{"DROP TABLE IF EXISTS ctas_test;"};
-      sql(drop_ctas_test);
-      // g_sqlite_comparator.query(drop_ctas_test);
-      const std::string create_ctas_test{
-          "CREATE TABLE ctas_test AS SELECT x, f, d, str, fixed_str FROM test WHERE x "
-          "> "
-          "7;"};
-      sql(create_ctas_test);
-      // g_sqlite_comparator.query(create_ctas_test);
-    } catch (...) {
-      LOG(ERROR) << "Failed to (re-)create table 'ctas_test'";
-      return -1;
-    }
-    return 0;
-  }
-
-  int create_as_select_full() {
-    try {
-      const std::string drop_ctas_test{"DROP TABLE IF EXISTS ctas_test_full;"};
-      sql(drop_ctas_test);
-      // g_sqlite_comparator.query(drop_ctas_test);
-      const std::string create_ctas_test{
-          "CREATE TABLE ctas_test_full AS SELECT * FROM test;"};
-      sql(create_ctas_test);
-      // g_sqlite_comparator.query(create_ctas_test);
-    } catch (...) {
-      LOG(ERROR) << "Failed to (re-)create table 'ctas_test_full'";
-      return -1;
-    }
-    return 0;
-  }
-
-  int create_as_select_empty() {
-    try {
-      const std::string drop_ctas_test{"DROP TABLE IF EXISTS empty_ctas_test;"};
-      sql(drop_ctas_test);
-      // g_sqlite_comparator.query(drop_ctas_test);
-      const std::string create_ctas_test{
-          "CREATE TABLE empty_ctas_test AS SELECT x, f, d, str, fixed_str FROM test "
-          "WHERE "
-          "x > 8;"};
-      sql(create_ctas_test);
-      // g_sqlite_comparator.query(create_ctas_test);
-    } catch (...) {
-      LOG(ERROR) << "Failed to (re-)create table 'empty_ctas_test'";
-      return -1;
-    }
-    return 0;
   }
 };
 
@@ -3848,33 +3797,25 @@ TEST_F(CtasTableTest, CreateTableAsSelect) {
 
   createTestTable();
 
-  // XYZZY once for GPU, once for CPU
-  // for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
-  //    SKIP_NO_GPU(); /// uses "dt"
-
-  int err{0};
-  if (!err && !g_use_temporary_tables) {
-    (err = create_as_select());
-  }
-  if (!err && !g_use_temporary_tables) {
-    (err = create_as_select_full());
-  }
-  if (!err && !g_use_temporary_tables) {
-    (err = create_as_select_empty());
-  }
+  sql("CREATE TABLE ctas_test AS SELECT x, f, d, str, fixed_str "
+      "FROM ctas_fixture_source WHERE x > 7;");
+  sql("CREATE TABLE ctas_test_full AS SELECT * FROM ctas_fixture_source;");
+  sql("CREATE TABLE empty_ctas_test AS SELECT x, f, d, str, fixed_str "
+      "FROM ctas_fixture_source WHERE x > 8;");
+  sqlAndCompareResult("SELECT COUNT(*) FROM ctas_test;", {{i(5)}});
+  sqlAndCompareResult("SELECT COUNT(*) FROM ctas_test_full;", {{i(20)}});
+  sqlAndCompareResult("SELECT COUNT(*) FROM empty_ctas_test;", {{i(0)}});
 
   sql("SELECT fixed_str, COUNT(*) FROM ctas_test GROUP BY fixed_str;");
   sql("SELECT x, COUNT(*) FROM ctas_test GROUP BY x;");
   sql("SELECT f, COUNT(*) FROM ctas_test GROUP BY f;");
   sql("SELECT d, COUNT(*) FROM ctas_test GROUP BY d;");
-  sql("SELECT COUNT(*) FROM empty_ctas_test;");
   sql("SELECT x, w, y, z, b, f, ff, d, fx FROM ctas_test_full ORDER BY x, w, y, z, "
       "b, f, ff, d, fx;");
   sql("SELECT count(dn), count(fn), count(null_str) FROM ctas_test_full;");
   sql("SELECT str, count(*) FROM ctas_test_full GROUP BY str ORDER BY 2;");
   sql("SELECT m, m_3, m_6, m_9, n, o, o1, o2 FROM ctas_test_full ORDER BY m, m_3, m_6, "
       "m_9, n, o, o1, o2;");
-  // }
 }
 
 TEST_F(CtasTableTest, CreateOrReplaceCtasTable) {
