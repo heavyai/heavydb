@@ -23,13 +23,17 @@
 #include "QueryEngine/Descriptors/RowSetMemoryOwner.h"
 #include "QueryEngine/InputMetadata.h"
 #include "QueryEngine/JoinHashTable/BaselineHashTable.h"
+#include "QueryEngine/JoinHashTable/DictionaryJoinMarker.h"
 #include "QueryEngine/JoinHashTable/HashJoin.h"
 #include "QueryEngine/JoinHashTable/Runtime/HashJoinRuntime.h"
 
 class Executor;
 
-using StrProxyTranslationMapsPtrsAndOffsets =
-    std::pair<std::vector<const int32_t*>, std::vector<int32_t>>;
+struct StrProxyTranslationMapsPtrsAndOffsets {
+  std::vector<const int32_t*> maps;
+  std::vector<int32_t> min_inner_elems;
+  std::vector<int32_t> max_inner_elems;
+};
 
 // Representation for a hash table using the baseline layout: an open-addressing
 // hash with a fill rate of 50%. It is used for equi-joins on multiple columns and
@@ -247,6 +251,12 @@ class BaselineJoinHashTable : public HashJoin {
 
   std::vector<InnerOuter> inner_outer_pairs_;
   std::vector<InnerOuterStringOpInfos> inner_outer_string_op_infos_pairs_;
+  std::vector<DictionaryJoinMarker> dictionary_join_markers_;
+  struct QueryLocalDictionaryKey {
+    int32_t probe_empty_id{StringDictionary::INVALID_STR_ID};
+    std::unique_ptr<StringDictionaryProxy::IdMap> translation;
+  };
+  std::vector<QueryLocalDictionaryKey> query_local_dictionary_keys_;
   const std::set<int> device_ids_;
   RegisteredQueryHint query_hints_;
   mutable bool needs_dict_translation_;

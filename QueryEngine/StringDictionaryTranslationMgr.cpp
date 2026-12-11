@@ -18,6 +18,7 @@
 #include "GpuMemUtils.h"
 #endif  // HAVE_CUDA
 #include "Parser/ParserNode.h"
+#include "ResultSetDictionaryKey.h"
 #include "RuntimeFunctions.h"
 #include "Shared/StringTransform.h"
 #include "Shared/checked_alloc.h"
@@ -29,6 +30,8 @@
 
 #include <algorithm>
 
+extern bool g_enable_result_reduction_pipeline;
+
 bool one_or_more_string_ops_is_null(
     const std::vector<StringOps_Namespace::StringOpInfo>& string_op_infos) {
   for (const auto& string_op_info : string_op_infos) {
@@ -38,6 +41,37 @@ bool one_or_more_string_ops_is_null(
   }
   return false;
 }
+
+namespace {
+#ifdef HAVE_CUDA
+auto upload_translation_buffer(Data_Namespace::DataMgr* data_mgr,
+                               CUstream stream,
+                               const int8_t* src,
+                               size_t num_bytes,
+                               int device_id,
+                               std::string_view tag) {
+  auto buffer = std::shared_ptr<Data_Namespace::AbstractBuffer>(
+      CudaAllocator::allocGpuAbstractBuffer(data_mgr, num_bytes, device_id),
+      [data_mgr](auto* owned_buffer) noexcept {
+        try {
+          data_mgr->free(owned_buffer);
+        } catch (const std::exception& e) {
+          LOG(ERROR) << "Failed to release string translation GPU buffer: " << e.what();
+        } catch (...) {
+          LOG(ERROR) << "Failed to release string translation GPU buffer";
+        }
+      });
+  copy_to_nvidia_gpu(data_mgr,
+                     stream,
+                     reinterpret_cast<CUdeviceptr>(buffer->getMemoryPtr()),
+                     src,
+                     num_bytes,
+                     device_id,
+                     tag);
+  return buffer;
+}
+#endif
+}  // namespace
 
 StringDictionaryTranslationMgr::StringDictionaryTranslationMgr(
     const shared::StringDictKey& source_string_dict_key,
@@ -110,13 +144,6 @@ StringDictionaryTranslationMgr::StringDictionaryTranslationMgr(
   }
 }
 
-StringDictionaryTranslationMgr::~StringDictionaryTranslationMgr() {
-  CHECK(data_mgr_);
-  for (auto const& kv : device_buffers_) {
-    data_mgr_->free(kv.second);
-  }
-}
-
 void StringDictionaryTranslationMgr::buildTranslationMap() {
   if (dest_type_is_string_) {
     host_translation_map_ = executor_->getStringProxyTranslationMap(
@@ -141,21 +168,30 @@ void StringDictionaryTranslationMgr::createKernelBuffers() {
 #ifdef HAVE_CUDA
   if (memory_level_ == Data_Namespace::GPU_LEVEL) {
     const size_t translation_map_size_bytes = mapSize();
+    const auto row_set_mem_owner =
+        g_enable_result_reduction_pipeline ? executor_->getRowSetMemoryOwner() : nullptr;
+    const auto* host_data = data();
     for (auto device_id : device_ids_) {
-      device_buffers_.emplace(device_id,
-                              CudaAllocator::allocGpuAbstractBuffer(
-                                  data_mgr_, translation_map_size_bytes, device_id));
-      auto device_buffer =
-          reinterpret_cast<int8_t*>(device_buffers_[device_id]->getMemoryPtr());
       auto cuda_stream = executor_->getCudaStream(device_id);
-      copy_to_nvidia_gpu(data_mgr_,
-                         cuda_stream,
-                         reinterpret_cast<CUdeviceptr>(device_buffer),
-                         data(),
-                         translation_map_size_bytes,
-                         device_id,
-                         "Dictionary translation buffer");
-      kernel_translation_maps_.emplace(device_id, device_buffer);
+      auto upload = [&] {
+        return upload_translation_buffer(data_mgr_,
+                                         cuda_stream,
+                                         host_data,
+                                         translation_map_size_bytes,
+                                         device_id,
+                                         "Dictionary translation buffer");
+      };
+
+      Data_Namespace::AbstractBuffer* abstract_buffer{nullptr};
+      if (row_set_mem_owner) {
+        abstract_buffer = row_set_mem_owner->getOrAddStringProxyTranslationDeviceBuffer(
+            host_data, device_id, translation_map_size_bytes, upload);
+      } else {
+        abstract_buffer =
+            device_buffers_.emplace(device_id, upload()).first->second.get();
+      }
+      kernel_translation_maps_.emplace(
+          device_id, reinterpret_cast<int8_t*>(abstract_buffer->getMemoryPtr()));
     }
 
     if (source_string_dict_key_.db_id < 0) {
@@ -168,18 +204,13 @@ void StringDictionaryTranslationMgr::createKernelBuffers() {
       for (auto device_id : device_ids_) {
         source_sd_to_temp_sd_translation_map_device_buffer_.emplace(
             device_id,
-            CudaAllocator::allocGpuAbstractBuffer(data_mgr_, buf_size, device_id));
-        auto device_buffer = reinterpret_cast<int8_t*>(
-            source_sd_to_temp_sd_translation_map_device_buffer_[device_id]
-                ->getMemoryPtr());
-        auto cuda_stream = executor_->getCudaStream(device_id);
-        copy_to_nvidia_gpu(data_mgr_,
-                           cuda_stream,
-                           reinterpret_cast<CUdeviceptr>(device_buffer),
-                           source_sd_to_temp_sd_translation_map_,
-                           buf_size,
-                           device_id,
-                           "Dictionary source_id to temp_id translation buffer");
+            upload_translation_buffer(
+                data_mgr_,
+                executor_->getCudaStream(device_id),
+                reinterpret_cast<const int8_t*>(source_sd_to_temp_sd_translation_map_),
+                buf_size,
+                device_id,
+                "Dictionary source_id to temp_id translation buffer"));
       }
     }
   }
@@ -233,10 +264,12 @@ StringDictionaryTranslationMgr::getTranslationMappedConstants() const {
   return constants_owned;
 }
 
-llvm::Value* StringDictionaryTranslationMgr::codegen(llvm::Value* input_str_id_lv,
-                                                     const SQLTypeInfo& input_ti,
-                                                     const bool add_nullcheck,
-                                                     const CompilationOptions& co) const {
+llvm::Value* StringDictionaryTranslationMgr::codegen(
+    llvm::Value* input_str_id_lv,
+    const SQLTypeInfo& input_ti,
+    const bool add_nullcheck,
+    const CompilationOptions& co,
+    const Analyzer::Expr* source_expr) const {
   CHECK(kernel_translation_maps_.size() == device_ids_.size() || has_null_string_op_);
   if (!co.hoist_literals && kernel_translation_maps_.size() > 1UL) {
     // Currently the only way to have multiple kernel translation maps is
@@ -302,7 +335,32 @@ llvm::Value* StringDictionaryTranslationMgr::codegen(llvm::Value* input_str_id_l
   CHECK_EQ(size_t(1), translation_map_handle_lvs.size());
 
   std::unique_ptr<CodeGenerator::NullCheckCodegen> nullcheck_codegen;
-  const bool is_nullable = !input_ti.get_notnull();
+  const bool needs_present_empty =
+      source_expr && StringOps_Namespace::needsPresentEmptyInput(string_op_infos_);
+  if (needs_present_empty && source_string_dict_key_.db_id > 0 &&
+      is_stored_notnull_dictionary_target(source_expr, executor_)) {
+    // Physical NOT NULL text and SQL NULL must not address the same map entry.
+    const auto& ti = source_expr->get_type_info();
+    const auto* col = dynamic_cast<const Analyzer::ColumnVar*>(source_expr);
+    const auto marker = col->getColumnKey().table_id > 0
+                            ? static_cast<int32_t>(inline_fixed_encoding_null_val(ti))
+                            : static_cast<int32_t>(NULL_INT);
+    auto* proxy = executor_->getStringDictionaryProxy(source_string_dict_key_, true);
+    Datum d{};
+    d.intval = proxy->getOrAddTransientEmpty();
+    if (d.intval < minSourceStringId()) {
+      throw std::runtime_error(
+          "String input translation map is missing the empty text ID");
+    }
+    auto literal = makeExpr<Analyzer::Constant>(SQLTypeInfo(kINT), false, d);
+    auto* empty = code_generator.codegen(literal.get(), true, co).front();
+    auto& ir = cgen_state_ptr->ir_builder_;
+    input_str_id_lv =
+        ir.CreateSelect(ir.CreateICmpEQ(input_str_id_lv, cgen_state_ptr->llInt(marker)),
+                        empty,
+                        input_str_id_lv);
+  }
+  const bool is_nullable = needs_present_empty || !input_ti.get_notnull();
   const auto decoded_input_ti = SQLTypeInfo(kTEXT, is_nullable, kENCODING_DICT);
   if (add_nullcheck && is_nullable) {
     nullcheck_codegen = std::make_unique<CodeGenerator::NullCheckCodegen>(

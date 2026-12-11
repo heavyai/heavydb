@@ -9,6 +9,8 @@
 #include "Execute.h"
 #include "WindowContext.h"
 
+extern bool g_enable_result_reduction_pipeline;
+
 // Code generation routines and helpers for working with column expressions.
 
 namespace {
@@ -181,26 +183,31 @@ std::vector<llvm::Value*> CodeGenerator::codegenColVar(const Analyzer::ColumnVar
     }
     return codegen(hash_join_lhs.get(), fetch_column, co);
   }
+  const auto& col_ti = col_var->get_type_info();
+  const InputColDescriptor col_desc(column_key.column_id,
+                                    column_key.table_id,
+                                    column_key.db_id,
+                                    col_var->get_rte_idx());
   auto pos_arg = posArg(col_var);
   if (window_func_context) {
     pos_arg = codegenWindowPosition(window_func_context, pos_arg);
   }
   auto col_byte_stream = colByteStream(col_var, fetch_column, hoist_literals);
+  // A plain projection may request lazy fetch after another expression has already
+  // required this column. Its decoding must still match the plan-wide input layout.
+  if (update_query_plan && plan_state_->isColumnToFetch(column_key) &&
+      plan_state_->canUseSegmentedColumnFetch(col_desc, col_ti, co.device_type)) {
+    plan_state_->addColumnToFetchSegmented(col_desc);
+  }
+  const bool use_segmented_column_fetch =
+      plan_state_->isColumnToFetchSegmented(col_desc) && !col_ti.is_varlen() &&
+      !col_ti.usesFlatBuffer() && col_ti.get_size() > 0;
   if (plan_state_->isLazyFetchColumn(col_var)) {
     if (update_query_plan) {
       plan_state_->addColumnToNotFetch(col_var->getColumnKey());
     }
-    if (rte_idx > 0) {
-      const auto offset = cgen_state_->frag_offsets_[rte_idx];
-      if (offset) {
-        return {cgen_state_->ir_builder_.CreateAdd(pos_arg, offset)};
-      } else {
-        return {pos_arg};
-      }
-    }
-    return {pos_arg};
+    return {codegenLazyFetchRowId(col_var, pos_arg)};
   }
-  const auto& col_ti = col_var->get_type_info();
   if (col_ti.is_string() && col_ti.get_compression() == kENCODING_NONE) {
     const auto varlen_str_column_lvs =
         codegenVariableLengthStringColVar(col_byte_stream, pos_arg);
@@ -221,8 +228,24 @@ std::vector<llvm::Value*> CodeGenerator::codegenColVar(const Analyzer::ColumnVar
     return {codegenFixedLengthColVarInWindow(
         col_var, col_byte_stream, pos_arg, co, window_func_context)};
   }
+  llvm::Value* decode_byte_stream = col_byte_stream;
+  llvm::Value* decode_pos = pos_arg;
+  if (fetch_column &&
+      plan_state_->isColumnToFetchSelectedDense(col_var->getColumnKey())) {
+    auto* dense_pos = get_arg_by_name(cgen_state_->row_func_, "dense_pos");
+    CHECK(dense_pos->getType()->isIntegerTy(64));
+    decode_pos = dense_pos;
+  }
+  if (use_segmented_column_fetch) {
+    decode_byte_stream = cgen_state_->emitCall(
+        "segmented_column_ptr",
+        {col_byte_stream,
+         cgen_state_->castToTypeIn(pos_arg, 64),
+         cgen_state_->llInt(static_cast<int64_t>(col_ti.get_size()))});
+    decode_pos = cgen_state_->llInt(int64_t(0));
+  }
   const auto fixed_length_column_lv =
-      codegenFixedLengthColVar(col_var, col_byte_stream, pos_arg);
+      codegenFixedLengthColVar(col_var, decode_byte_stream, decode_pos);
   auto it_ok = cgen_state_->fetch_cache_.insert(
       std::make_pair(col_var_hash, std::vector<llvm::Value*>{fixed_length_column_lv}));
   return {it_ok.first->second};
@@ -232,6 +255,10 @@ llvm::Value* CodeGenerator::codegenWindowPosition(
     const WindowFunctionContext* window_func_context,
     llvm::Value* pos_arg) {
   AUTOMATIC_IR_METADATA(cgen_state_);
+  if (window_func_context->elementCount() == 0) {
+    // Empty windows have no position buffer. The row loop will not execute.
+    return pos_arg;
+  }
   const auto window_position = cgen_state_->emitCall(
       "row_number_window_func",
       {cgen_state_->llInt(reinterpret_cast<const int64_t>(window_func_context->output())),
@@ -420,6 +447,36 @@ llvm::Value* CodeGenerator::codegenRowId(const Analyzer::ColumnVar* col_var,
   return rowid_lv;
 }
 
+llvm::Value* CodeGenerator::codegenLazyFetchRowId(const Analyzer::ColumnVar* col_var,
+                                                  llvm::Value* pos_arg) {
+  AUTOMATIC_IR_METADATA(cgen_state_);
+  const int rte_idx = adjusted_range_table_index(col_var);
+  CHECK_LT(static_cast<size_t>(rte_idx), cgen_state_->frag_offsets_.size());
+
+  const auto offset_lv = cgen_state_->frag_offsets_[rte_idx];
+  if (!g_enable_result_reduction_pipeline) {
+    return rte_idx > 0 && offset_lv
+               ? cgen_state_->ir_builder_.CreateAdd(pos_arg, offset_lv)
+               : pos_arg;
+  }
+  if (offset_lv) {
+    return cgen_state_->ir_builder_.CreateAdd(pos_arg, offset_lv);
+  }
+
+  if (rte_idx <= 0) {
+    return pos_arg;
+  }
+
+  auto frag_off_ptr = get_arg_by_name(cgen_state_->row_func_, "frag_row_off");
+  auto input_off_ptr = cgen_state_->ir_builder_.CreateGEP(
+      frag_off_ptr->getType()->getScalarType()->getPointerElementType(),
+      frag_off_ptr,
+      cgen_state_->llInt(int32_t(rte_idx)));
+  auto rowid_offset_lv = cgen_state_->ir_builder_.CreateLoad(
+      input_off_ptr->getType()->getPointerElementType(), input_off_ptr);
+  return cgen_state_->ir_builder_.CreateAdd(pos_arg, rowid_offset_lv);
+}
+
 namespace {
 
 SQLTypes get_phys_int_type(const size_t byte_sz) {
@@ -489,6 +546,20 @@ llvm::Value* CodeGenerator::foundOuterJoinMatch(const size_t nesting_level) cons
   return cgen_state_->outer_join_match_found_per_level_[nesting_level - 1];
 }
 
+llvm::Value* CodeGenerator::replaceStoredEmptyText(llvm::Value* value,
+                                                   int32_t storage_sentinel,
+                                                   int32_t empty_id,
+                                                   const CompilationOptions& co) {
+  CHECK(value->getType()->isIntegerTy(32));
+  Datum id{};
+  id.intval = empty_id;
+  const auto literal = makeExpr<Analyzer::Constant>(SQLTypeInfo(kINT), false, id);
+  auto* empty_lv = codegen(literal.get(), true, co).front();
+  auto& ir = cgen_state_->ir_builder_;
+  return ir.CreateSelect(
+      ir.CreateICmpEQ(value, cgen_state_->llInt(storage_sentinel)), empty_lv, value);
+}
+
 std::vector<llvm::Value*> CodeGenerator::codegenOuterJoinNullPlaceholder(
     const Analyzer::ColumnVar* col_var,
     const bool fetch_column,
@@ -512,7 +583,16 @@ std::vector<llvm::Value*> CodeGenerator::codegenOuterJoinNullPlaceholder(
       cgen_state_->context_, "back_from_outer_join", cgen_state_->current_func_);
   cgen_state_->ir_builder_.SetInsertPoint(outer_join_args_bb);
   Executor::FetchCacheAnchor anchor(cgen_state_);
-  const auto orig_lvs = codegenColVar(col_var, fetch_column, true, co);
+  const auto empty_id = !col_var->get_type_info().get_notnull()
+                            ? executor()->getStoredEmptyTextId(col_var)
+                            : std::nullopt;
+  if (empty_id) {
+    plan_state_->addColumnToFetch(col_var->getColumnKey());
+  }
+  auto orig_lvs = codegenColVar(col_var, fetch_column || empty_id.has_value(), true, co);
+  if (empty_id) {
+    orig_lvs.front() = replaceStoredEmptyText(orig_lvs.front(), NULL_INT, *empty_id, co);
+  }
   // sometimes col_var used in the join qual needs to cast its column to sync with
   // the target join column's type which generates a code with a new bb like cast_bb
   // if so, we need to keep that bb to correctly construct phi_bb

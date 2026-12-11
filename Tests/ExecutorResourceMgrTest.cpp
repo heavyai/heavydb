@@ -9,11 +9,105 @@
 #include <thread>
 
 #include "../QueryEngine/ExecutorResourceMgr/ExecutorResourceMgr.h"
+#include "../QueryEngine/GpuOomRetryPolicy.h"
+#include "../QueryEngine/KernelLaunchPolicy.h"
 #include "../Shared/DebugTestHook.h"
 #include "../Shared/scope.h"
 #include "TestHelpers.h"
 
 using namespace ExecutorResourceMgr_Namespace;
+
+TEST(KernelResultMemory, CombinedBufferAndSetByteCountDoesNotWrap) {
+  constexpr size_t max = std::numeric_limits<size_t>::max();
+  EXPECT_EQ(0u, kernel_result_memory_bytes(0, max, 1));
+  EXPECT_EQ(max, kernel_result_memory_bytes(1, max - 7, 7));
+  EXPECT_THROW(kernel_result_memory_bytes(1, max - 6, 7), QueryNeedsTooMuchCpuResultMem);
+  EXPECT_EQ(max - 1, kernel_result_memory_bytes(2, max / 2 - 7, 7));
+  EXPECT_THROW(kernel_result_memory_bytes(2, max / 2 - 6, 7),
+               QueryNeedsTooMuchCpuResultMem);
+}
+
+TEST(GpuOomRetryPolicy, FragmentFailure) {
+  using heavyai::ErrorCode;
+  const auto oom = static_cast<int32_t>(ErrorCode::OUT_OF_GPU_MEM);
+  const auto host = static_cast<int32_t>(ErrorCode::OUT_OF_CPU_MEM);
+  const auto interrupt = static_cast<int32_t>(ErrorCode::INTERRUPTED);
+  const auto slots = static_cast<int32_t>(ErrorCode::OUT_OF_SLOTS);
+  for (bool cpu : {false, true}) {
+    for (bool step : {false, true}) {
+      for (auto code : {-17, slots, oom, host, interrupt}) {
+        const auto failure =
+            gpu_oom_retry::fragment_failure(oom, code, true, true, cpu, step);
+        const auto expected = code == -17 || code == slots ? oom : code;
+        EXPECT_EQ(expected, failure.error);
+        EXPECT_EQ(cpu && step && (expected == oom || expected == host),
+                  failure.restart_step_on_cpu);
+        for (const bool reduced : {false, true}) {
+          const auto legacy =
+              gpu_oom_retry::fragment_failure(oom, code, reduced, false, cpu, step);
+          EXPECT_EQ(code, legacy.error);
+          EXPECT_FALSE(legacy.restart_step_on_cpu);
+        }
+        const auto unshrunk =
+            gpu_oom_retry::fragment_failure(oom, code, false, true, cpu, step);
+        EXPECT_EQ(code, unshrunk.error);
+      }
+    }
+  }
+}
+
+TEST(KernelLaunchPolicy, BatchesAndGrants) {
+  const auto gpu = ExecutorDeviceType::GPU;
+  const auto cpu = ExecutorDeviceType::CPU;
+  const auto batches = [](const kernel_launch::Policy& policy) {
+    std::vector<std::vector<int>> out;
+    kernel_launch::launchBatches(
+        std::vector<int>{0, 1, 2, 3, 4}, policy.batch_limit, [&](auto&& batch) {
+          out.emplace_back(std::move(batch));
+        });
+    return out;
+  };
+  using Batches = std::vector<std::vector<int>>;
+  for (const bool pipeline : {false, true}) {
+    for (const bool retry : {false, true}) {
+      const auto policy = kernel_launch::Policy::forDevice(gpu, retry, pipeline, 2);
+      EXPECT_EQ(retry ? (Batches{{0, 1}, {2, 3}, {4}}) : (Batches{{0, 1, 2, 3, 4}}),
+                batches(policy));
+      EXPECT_EQ(pipeline || retry ? 2u : 0u, policy.launchThreads(0, 2));
+      const auto cpu_policy = kernel_launch::Policy::forDevice(cpu, retry, pipeline, 2);
+      EXPECT_EQ((Batches{{0, 1, 2, 3, 4}}), batches(cpu_policy));
+      EXPECT_EQ(3u, cpu_policy.launchThreads(3, 0));
+    }
+  }
+  EXPECT_EQ((Batches{{0, 1, 2, 3, 4}}),
+            batches(kernel_launch::Policy::forDevice(gpu, true, false, 0)));
+  const auto fixed = kernel_launch::slotRequest(5, 3, false, false);
+  EXPECT_EQ(5u, fixed.min);
+  EXPECT_EQ(5u, fixed.max);
+  const auto reusable = kernel_launch::slotRequest(5, 3, true, false);
+  EXPECT_EQ(3u, reusable.min);
+  EXPECT_EQ(3u, reusable.max);
+  const auto streaming = kernel_launch::slotRequest(5, 3, false, true);
+  EXPECT_EQ(1u, streaming.min);
+  EXPECT_EQ(3u, streaming.max);
+}
+
+TEST(KernelLaunchPolicy, NoBatchingUsesOriginalKernels) {
+  for (const bool pipeline : {false, true}) {
+    const auto policy =
+        kernel_launch::Policy::forDevice(ExecutorDeviceType::GPU, false, pipeline, 1);
+    std::vector<int> kernels{5, 3, 1};
+    const auto* const original = kernels.data();
+    size_t calls = 0;
+    kernel_launch::launchBatches(
+        std::move(kernels), policy.batch_limit, [&](auto&& batch) {
+          ++calls;
+          EXPECT_EQ(original, batch.data());
+          EXPECT_EQ((std::vector<int>{5, 3, 1}), batch);
+        });
+    EXPECT_EQ(1u, calls);
+  }
+}
 
 extern bool g_executor_resource_mgr_allow_auto_shrink_num_cpu_slot_for_groupby_query;
 
@@ -1706,8 +1800,8 @@ TEST(ExecutorResourceMgr, PoolBackedCpuResultMemUsesResultMemRatio) {
     executor_resource_mgr->request_resources(gen_request(900000));
     ASSERT_TRUE(false) << "Expected the request to be rejected.";
   } catch (std::runtime_error const& e) {
-    ASSERT_TRUE(std::string(e.what()).find(
-                    QUERY_NEEDS_TOO_MUCH_CPU_RESULT_MEM_ERR_MSG) != std::string::npos)
+    ASSERT_TRUE(std::string(e.what()).find(QUERY_NEEDS_TOO_MUCH_CPU_RESULT_MEM_ERR_MSG) !=
+                std::string::npos)
         << e.what();
   }
 }

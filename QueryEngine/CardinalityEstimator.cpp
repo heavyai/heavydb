@@ -6,10 +6,16 @@
 #include "CardinalityEstimator.h"
 #include "ErrorHandling.h"
 #include "ExpressionRewrite.h"
+#include "HyperLogLog.h"
+#include "QueryEngine/GpuOomRetryPolicy.h"
 #include "RelAlgExecutor.h"
+#include "Shared/threading.h"
+
+#include <algorithm>
 
 int64_t g_large_ndv_threshold = 10000000;
 size_t g_large_ndv_multiplier = 256;
+extern bool g_enable_result_reduction_pipeline;
 
 namespace Analyzer {
 
@@ -22,6 +28,13 @@ size_t LargeNDVEstimator::getBufferSize() const {
 size_t ResultSet::getNDVEstimator() const {
   CHECK(dynamic_cast<const Analyzer::NDVEstimator*>(estimator_.get()));
   CHECK(host_estimator_buffer_);
+  if (const auto hll_estimator =
+          dynamic_cast<const Analyzer::HllNDVEstimator*>(estimator_.get())) {
+    // Preserve the one-slot empty-input contract used by the linear estimator.
+    return std::max(size_t{1},
+                    hll_size(reinterpret_cast<const int32_t*>(host_estimator_buffer_),
+                             hll_estimator->kPrecisionBits));
+  }
   auto bits_set = bitmap_set_size(host_estimator_buffer_, estimator_->getBufferSize());
   if (bits_set == 0) {
     // empty result set, return 1 for a groups buffer size of 1
@@ -64,26 +77,48 @@ size_t RelAlgExecutor::getNDVEstimation(const WorkUnit& work_unit,
     }
     return estimator_result->getNDVEstimator();
   } catch (const QueryExecutionError& e) {
-    if (e.hasErrorCode(ErrorCode::OUT_OF_TIME)) {
-      throw std::runtime_error("Cardinality estimation query ran out of time");
-    }
-    if (e.hasErrorCode(ErrorCode::INTERRUPTED)) {
-      throw std::runtime_error("Cardinality estimation query has been interrupted");
-    }
-    if (e.hasErrorCode(ErrorCode::OUT_OF_GPU_MEM)) {
+    return handle_ndv_estimation_error(e, g_enable_gpu_oom_retry_policy);
+  }
+}
+
+size_t handle_ndv_estimation_error(const QueryExecutionError& e,
+                                   const bool enhanced_retry) {
+  if (e.hasErrorCode(ErrorCode::OUT_OF_TIME)) {
+    throw std::runtime_error("Cardinality estimation query ran out of time");
+  }
+  if (e.hasErrorCode(ErrorCode::INTERRUPTED)) {
+    throw std::runtime_error("Cardinality estimation query has been interrupted");
+  }
+  if (e.hasErrorCode(ErrorCode::OUT_OF_GPU_MEM)) {
+    if (!enhanced_retry) {
       throw QueryMustRunOnCpu(e.what());
     }
-    throw std::runtime_error("Failed to run the cardinality estimation query: " +
-                             getErrorMessageFromCode(e.getErrorCode()));
+    LOG(WARNING) << "Cardinality estimation query ran out of GPU memory; falling "
+                    "back to approximate group-by buffer sizing.";
+    return 0;
   }
-  UNREACHABLE();
-  return 0;
+  if (enhanced_retry && e.hasErrorCode(ErrorCode::OVERFLOW_OR_UNDERFLOW)) {
+    LOG(WARNING) << "Cardinality estimation query overflowed; falling back to "
+                    "approximate group-by buffer sizing.";
+    return 0;
+  }
+  throw std::runtime_error("Failed to run the cardinality estimation query: " +
+                           RelAlgExecutor::getErrorMessageFromCode(e.getErrorCode()));
 }
 
 RelAlgExecutionUnit RelAlgExecutionUnit::createNdvExecutionUnit(
     const int64_t range) const {
   const bool use_large_estimator =
       range > g_large_ndv_threshold || groupby_exprs.size() > 1;
+  const auto estimator =
+      g_enable_result_reduction_pipeline
+          ? std::static_pointer_cast<Analyzer::Estimator>(
+                makeExpr<Analyzer::HllNDVEstimator>(groupby_exprs))
+          : (use_large_estimator
+                 ? std::static_pointer_cast<Analyzer::Estimator>(
+                       makeExpr<Analyzer::LargeNDVEstimator>(groupby_exprs))
+                 : std::static_pointer_cast<Analyzer::Estimator>(
+                       makeExpr<Analyzer::NDVEstimator>(groupby_exprs)));
   return {input_descs,
           input_col_descs,
           simple_quals,
@@ -91,8 +126,7 @@ RelAlgExecutionUnit RelAlgExecutionUnit::createNdvExecutionUnit(
           join_quals,
           {},
           {},
-          use_large_estimator ? makeExpr<Analyzer::LargeNDVEstimator>(groupby_exprs)
-                              : makeExpr<Analyzer::NDVEstimator>(groupby_exprs),
+          estimator,
           SortInfo(),
           0,
           query_hint,
@@ -130,7 +164,8 @@ RelAlgExecutionUnit RelAlgExecutionUnit::createCountAllExecutionUnit(
 
 ResultSetPtr reduce_estimator_results(
     const RelAlgExecutionUnit& ra_exe_unit,
-    std::vector<std::pair<ResultSetPtr, std::vector<size_t>>>& results_per_device) {
+    std::vector<std::pair<ResultSetPtr, std::vector<size_t>>>& results_per_device,
+    const size_t executor_id) {
   if (results_per_device.empty()) {
     return nullptr;
   }
@@ -139,12 +174,58 @@ ResultSetPtr reduce_estimator_results(
   CHECK(result_set);
   auto estimator_buffer = result_set->getHostEstimatorBuffer();
   CHECK(estimator_buffer);
-  for (size_t i = 1; i < results_per_device.size(); ++i) {
-    const auto& next_result_set = results_per_device[i].first;
-    const auto other_estimator_buffer = next_result_set->getHostEstimatorBuffer();
-    for (size_t off = 0; off < ra_exe_unit.estimator->getBufferSize(); ++off) {
-      estimator_buffer[off] |= other_estimator_buffer[off];
-    }
+  if (results_per_device.size() == 1) {
+    return result_set;
   }
-  return std::move(result_set);
+  auto executor = Executor::getExecutor(executor_id);
+  CHECK(executor);
+  const auto check_interrupted = [&executor] {
+    if (UNLIKELY(executor->checkNonKernelTimeInterrupted())) {
+      throw QueryExecutionError(ErrorCode::INTERRUPTED);
+    }
+  };
+  const auto buffer_size = ra_exe_unit.estimator->getBufferSize();
+  CHECK_GT(buffer_size, size_t(0));
+  if (!dynamic_cast<const Analyzer::HllNDVEstimator*>(ra_exe_unit.estimator.get())) {
+    // Linear estimators share a bitmap layout. Poll even within a single large bitmap.
+    constexpr size_t kBytesPerInterruptCheck = 512 * 1024;
+    for (size_t i = 1; i < results_per_device.size(); ++i) {
+      const auto* src = results_per_device[i].first->getHostEstimatorBuffer();
+      CHECK(src);
+      for (size_t begin = 0; begin < buffer_size;) {
+        check_interrupted();
+        const auto end = begin + std::min(kBytesPerInterruptCheck, buffer_size - begin);
+        for (size_t off = begin; off < end; ++off) {
+          estimator_buffer[off] |= src[off];
+        }
+        begin = end;
+      }
+    }
+    return result_set;
+  }
+
+  constexpr size_t register_count = size_t{1}
+                                    << Analyzer::HllNDVEstimator::kPrecisionBits;
+  CHECK_EQ(buffer_size, register_count * sizeof(int32_t));
+  auto* registers = reinterpret_cast<int32_t*>(estimator_buffer);
+  std::vector<const int32_t*> sources;
+  sources.reserve(results_per_device.size() - 1);
+  for (size_t i = 1; i < results_per_device.size(); ++i) {
+    const auto* src = results_per_device[i].first->getHostEstimatorBuffer();
+    CHECK(src);
+    sources.push_back(reinterpret_cast<const int32_t*>(src));
+  }
+  using namespace threading;
+  constexpr size_t kEstimatorReductionGrainRegisters = 16 * 1024;
+  parallel_for(
+      blocked_range<size_t>(0, register_count, kEstimatorReductionGrainRegisters),
+      [&](const blocked_range<size_t>& range) {
+        for (const auto* src : sources) {
+          check_interrupted();
+          for (size_t off = range.begin(); off < range.end(); ++off) {
+            registers[off] = std::max(registers[off], src[off]);
+          }
+        }
+      });
+  return result_set;
 }

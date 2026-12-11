@@ -11,6 +11,25 @@
 
 namespace ExecutorResourceMgr_Namespace {
 
+// Size only the requested number of live kernel result buffers and their set heaps.
+inline size_t kernel_result_memory_bytes(const size_t slots,
+                                         const size_t buffer_bytes,
+                                         const size_t set_heap_bytes) {
+  if (!slots) {
+    return 0;
+  }
+  size_t per_slot, total;
+  if (__builtin_add_overflow(buffer_bytes, set_heap_bytes, &per_slot) ||
+      __builtin_mul_overflow(slots, per_slot, &total)) {
+    throw QueryNeedsTooMuchCpuResultMem(
+        set_heap_bytes ? "The CPU result memory required for set-based COUNT(DISTINCT) "
+                         "exceeds the addressable byte count."
+                       : "The requested CPU result memory exceeds the addressable byte "
+                         "count.");
+  }
+  return total;
+}
+
 /**
  * @brief Specifies all `DataMgr` chunks needed for a query step/request,
  * along with their sizes in bytes. It also keeps track of other metadata

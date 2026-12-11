@@ -37,7 +37,8 @@ struct TCountDistinctDescriptor {
   3: i64 bitmap_sz_bits,
   4: bool approximate,
   5: common.TDeviceType device_type,
-  6: i64 sub_bitmap_count
+  6: i64 sub_bitmap_count,
+  7: optional i64 bucket_size
 }
 
 typedef list<TCountDistinctDescriptor> TCountDistinctDescriptors

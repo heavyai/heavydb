@@ -8,6 +8,7 @@
 #include "Analyzer/Analyzer.h"
 #include "Logger/Logger.h"
 #include "QueryEngine/ColumnFetcher.h"
+#include "QueryEngine/Descriptors/InputDescriptors.h"
 #include "QueryEngine/GpuMemUtils.h"
 #include "QueryEngine/QueryEngine.h"
 #include "QueryEngine/TableFunctions/TableFunctionCompilationContext.h"
@@ -15,6 +16,9 @@
 #include "QueryEngine/Utils/FlatBuffer.h"
 #include "Shared/funcannotations.h"
 #include "Shared/scope.h"
+
+extern bool g_enable_result_reduction_pipeline;
+extern bool g_enable_deferred_lazy_fetch;
 
 namespace {
 
@@ -117,6 +121,7 @@ ResultSetPtr TableFunctionExecutionContext::execute(
   std::vector<int64_t> col_sizes;
   std::vector<const int8_t*> input_str_dict_proxy_ptrs;
   std::optional<size_t> input_num_rows;
+  std::map<shared::TableKey, const TableFragments*> all_tables_fragments;
 
   int col_index = -1;
   // TODO: col_list_bufs are allocated on CPU memory, so UDTFs with column_list
@@ -137,23 +142,62 @@ ResultSetPtr TableFunctionExecutionContext::execute(
             return table_info.table_key == table_key;
           });
       CHECK(table_info_it != table_infos.end());
-      auto [col_buf, buf_elem_count] = ColumnFetcher::getOneColumnFragment(
-          executor,
-          *col_var,
-          table_info_it->info.fragments.front(),
-          device_type == ExecutorDeviceType::CPU ? Data_Namespace::MemoryLevel::CPU_LEVEL
-                                                 : Data_Namespace::MemoryLevel::GPU_LEVEL,
-          device_id,
-          device_allocator,
-          /*thread_idx=*/0,
-          chunks_owner,
-          column_fetcher.columnarized_table_cache_);
+      const auto memory_level = device_type == ExecutorDeviceType::CPU
+                                    ? Data_Namespace::MemoryLevel::CPU_LEVEL
+                                    : Data_Namespace::MemoryLevel::GPU_LEVEL;
+      const auto& column_key = col_var->getColumnKey();
+      const int8_t* col_buf{nullptr};
+      size_t buf_elem_count{0};
+      const auto cd = get_column_descriptor_maybe(column_key);
+      const auto& fragments = table_info_it->info.fragments;
+      if (!g_enable_result_reduction_pipeline && !g_enable_deferred_lazy_fetch &&
+          fragments.size() == 1 &&
+          (cd ? (!cd->columnType.is_varlen() &&
+                 cd->columnType.get_compression() == kENCODING_NONE)
+              : fragments.front().resultSet &&
+                    !fragments.front().resultSet->hasDeferredLazyFetchChunks())) {
+        std::tie(col_buf, buf_elem_count) =
+            ColumnFetcher::getOneColumnFragment(executor,
+                                                *col_var,
+                                                fragments.front(),
+                                                memory_level,
+                                                device_id,
+                                                device_allocator,
+                                                0,
+                                                chunks_owner,
+                                                column_fetcher.columnarized_table_cache_);
+      } else if (cd) {
+        all_tables_fragments.emplace(table_key, &fragments);
+        col_buf = column_fetcher.getAllTableColumnFragments(table_key,
+                                                            column_key.column_id,
+                                                            all_tables_fragments,
+                                                            memory_level,
+                                                            device_id,
+                                                            device_allocator,
+                                                            /*thread_idx=*/0);
+        for (const auto& fragment : table_info_it->info.fragments) {
+          buf_elem_count += fragment.getNumTuples();
+        }
+      } else {
+        const InputColDescriptor col_desc(column_key.column_id,
+                                          column_key.table_id,
+                                          column_key.db_id,
+                                          /*nest_level=*/0);
+        col_buf = column_fetcher.getResultSetColumn(&col_desc,
+                                                    memory_level,
+                                                    device_id,
+                                                    device_allocator,
+                                                    /*thread_idx=*/0,
+                                                    /*frag_id=*/-1);
+        for (const auto& fragment : table_info_it->info.fragments) {
+          buf_elem_count += fragment.getNumTuples();
+        }
+      }
       // We use the number of entries in the first column to be the number of rows to base
       // the output off of (optionally depending on the sizing parameter)
       if (!input_num_rows) {
         input_num_rows = (buf_elem_count > 0 ? buf_elem_count : 1);
       }
-
       int8_t* input_str_dict_proxy_ptr = nullptr;
       if (ti.is_subtype_dict_encoded_string()) {
         const auto input_string_dictionary_proxy = executor->getStringDictionaryProxy(
@@ -496,6 +540,9 @@ ResultSetPtr TableFunctionExecutionContext::launchCpuCode(
     std::vector<int8_t*>& output_str_dict_proxy_ptrs,
     Executor* executor) {
   auto timer = DEBUG_TIMER(__func__);
+  auto active_kernel = executor->registerCpuKernelInterrupt(
+      g_enable_runtime_query_interrupt || g_enable_non_kernel_time_query_interrupt,
+      false);
   int64_t output_row_count = 0;
 
   // If TableFunctionManager must be a singleton but it has been
@@ -725,6 +772,7 @@ ResultSetPtr TableFunctionExecutionContext::launchGpuCode(
       ExecutorDeviceType::GPU,
       (allocated_output_row_count == 0 ? 1 : allocated_output_row_count),
       std::vector<std::vector<const int8_t*>>{col_buf_ptrs},
+      ColumnBufferLayouts{},  // Default Fragment layout; UDTF outputs aren't lazy.
       std::vector<std::vector<uint64_t>>{{0}},  // frag offsets
       row_set_mem_owner_,
       device_allocator,

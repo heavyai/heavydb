@@ -32,10 +32,13 @@ import org.apache.calcite.rel.hint.RelHint;
 import org.apache.calcite.rel.RelVisitor;
 import org.apache.calcite.rel.RelWriter;
 import org.apache.calcite.rel.core.AggregateCall;
+import org.apache.calcite.rel.core.Join;
+import org.apache.calcite.rel.core.JoinRelType;
 import org.apache.calcite.rel.core.TableModify;
 import org.apache.calcite.rel.core.TableModify.Operation;
 import org.apache.calcite.rel.externalize.HeavyDBRelWriterImpl;
 import org.apache.calcite.rel.logical.LogicalAggregate;
+import org.apache.calcite.rel.logical.LogicalFilter;
 import org.apache.calcite.rel.logical.LogicalProject;
 import org.apache.calcite.rel.logical.LogicalTableModify;
 import org.apache.calcite.util.ImmutableBitSet;
@@ -1307,7 +1310,50 @@ public final class HeavyDBParser {
     return rr;
   }
 
-  private RelRoot replaceIsTrue(final RelDataTypeFactory typeFactory, RelRoot root) {
+  private static RexNode collapseGuardedJoinKeys(RexNode expr, Join join) {
+    if (!(expr instanceof RexCall)) {
+      return expr;
+    }
+    final RexCall call = (RexCall) expr;
+    if (call.getKind() == SqlKind.AND) {
+      final List<RexNode> operands = new ArrayList<>();
+      for (RexNode operand : call.getOperands()) {
+        operands.add(collapseGuardedJoinKeys(operand, join));
+      }
+      return operands.equals(call.getOperands()) ? call
+              : join.getCluster().getRexBuilder().makeCall(call.getOperator(), operands);
+    }
+    // Limit the recursive Calcite matcher to the guarded OR at a positive
+    // conjunct. Never use a rewritten descendant of a nonmatching expression.
+    if (call.getKind() != SqlKind.OR || call.getOperands().size() != 2
+            || call.getOperands().stream().noneMatch(op -> op.getKind() == SqlKind.IS_TRUE)) {
+      return expr;
+    }
+    final RexCall key = RelOptUtil.collapseExpandedIsNotDistinctFromExpr(
+            call, join.getCluster().getRexBuilder());
+    if (key.getKind() != SqlKind.IS_NOT_DISTINCT_FROM
+            || !key.getOperands().stream().allMatch(op
+                    -> op instanceof RexInputRef && SqlTypeUtil.inCharFamily(op.getType()))) {
+      return expr;
+    }
+    final int leftFields = join.getLeft().getRowType().getFieldCount();
+    final int a = ((RexInputRef) key.getOperands().get(0)).getIndex();
+    final int b = ((RexInputRef) key.getOperands().get(1)).getIndex();
+    if ((a < leftFields) == (b < leftFields)) {
+      return expr;
+    }
+    // With one NOT NULL input there is no both-NULL match. In this positive
+    // filter only, FALSE and UNKNOWN both discard the row. Ordinary equality
+    // also avoids matching a nullable SQL NULL to a stored empty marker.
+    if (key.getOperands().get(0).getType().isNullable()
+            != key.getOperands().get(1).getType().isNullable()) {
+      return join.getCluster().getRexBuilder().makeCall(
+              SqlStdOperatorTable.EQUALS, key.getOperands());
+    }
+    return key;
+  }
+
+  static RelRoot replaceIsTrue(final RelDataTypeFactory typeFactory, RelRoot root) {
     final RexShuttle callShuttle = new RexShuttle() {
       RexBuilder builder = new HeavyDBRexBuilder(typeFactory);
 
@@ -1340,6 +1386,22 @@ public final class HeavyDBParser {
     };
 
     RelNode node = root.rel.accept(new RelShuttleImpl() {
+      @Override
+      public RelNode visit(LogicalFilter filter) {
+        if (filter.getInput() instanceof Join) {
+          final Join join = (Join) filter.getInput();
+          if (join.getJoinType() == JoinRelType.INNER) {
+            // SQL-to-Rel guards nullable equality with IS TRUE. Recover the join
+            // key before the generic truth lowering hides it from the executor.
+            final RexNode condition = collapseGuardedJoinKeys(filter.getCondition(), join);
+            if (condition != filter.getCondition()) {
+              filter = filter.copy(filter.getTraitSet(), join, condition);
+            }
+          }
+        }
+        return super.visit(filter);
+      }
+
       @Override
       protected RelNode visitChild(RelNode parent, int i, RelNode child) {
         RelNode node = super.visitChild(parent, i, child);

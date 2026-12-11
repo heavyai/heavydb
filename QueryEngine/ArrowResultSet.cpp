@@ -4,6 +4,7 @@
  */
 
 #include "QueryEngine/ArrowResultSet.h"
+#include "QueryEngine/ArrowDecimalTarget.h"
 
 #include <arrow/api.h>
 #include <arrow/io/memory.h>
@@ -28,6 +29,11 @@ SQLTypeInfo type_from_arrow_field(const arrow::Field& field) {
       return SQLTypeInfo(kFLOAT, !field.nullable());
     case arrow::Type::DOUBLE:
       return SQLTypeInfo(kDOUBLE, !field.nullable());
+    case arrow::Type::DECIMAL128: {
+      const auto& decimal = static_cast<const arrow::Decimal128Type&>(*field.type());
+      return SQLTypeInfo(
+          kDECIMAL, decimal.precision(), decimal.scale(), !field.nullable());
+    }
     case arrow::Type::DICTIONARY:
       return SQLTypeInfo(kTEXT, !field.nullable(), kENCODING_DICT);
     case arrow::Type::TIMESTAMP: {
@@ -128,7 +134,8 @@ std::vector<std::string> ArrowResultSet::getDictionaryStrings(
   return dictionary_strings;
 }
 
-std::vector<TargetValue> ArrowResultSet::getRowAt(const size_t index) const {
+std::vector<TargetValue> ArrowResultSet::getRowAt(const size_t index,
+                                                  const bool decimal_to_double) const {
   if (index >= rowCount()) {
     return {};
   }
@@ -139,6 +146,34 @@ std::vector<TargetValue> ArrowResultSet::getRowAt(const size_t index) const {
     const auto& column = *columns_[i];
     const auto& column_typeinfo = getColType(i);
     switch (column_typeinfo.get_type()) {
+      case kDECIMAL: {
+        const auto& array = static_cast<const arrow::Decimal128Array&>(column);
+        const auto value = result_set::readArrowDecimal(array, index);
+        const auto layout = rows_->getTargetInfos().at(i).wide_decimal_layout;
+        if (layout != WideDecimalLayout::None) {
+          if (decimal_to_double) {
+            row.emplace_back(value.coefficient ? result_set::presentDecimalAsDouble(
+                                                     *value.coefficient, value.scale)
+                                               : NULL_DOUBLE);
+          } else {
+            row.emplace_back(value);
+          }
+        } else {
+          int64_t coefficient = inline_int_null_val(column_typeinfo);
+          if (value.coefficient) {
+            ARROW_THROW_NOT_OK(result_set::decimalCoefficient(*value.coefficient)
+                                   .ToInteger(&coefficient));
+          }
+          if (decimal_to_double) {
+            row.emplace_back(value.coefficient ? static_cast<double>(coefficient) /
+                                                     exp_to_scale(value.scale)
+                                               : NULL_DOUBLE);
+          } else {
+            row.emplace_back(coefficient);
+          }
+        }
+        break;
+      }
       case kTINYINT: {
         CHECK_EQ(arrow::Type::INT8, column.type_id());
         appendValue<int64_t, arrow::Int8Array>(
@@ -226,7 +261,7 @@ std::vector<TargetValue> ArrowResultSet::getNextRow(const bool translate_strings
     return {};
   }
   CHECK_LT(crt_row_idx_, rowCount());
-  auto row = getRowAt(crt_row_idx_);
+  auto row = getRowAt(crt_row_idx_, decimal_to_double);
   ++crt_row_idx_;
   return row;
 }

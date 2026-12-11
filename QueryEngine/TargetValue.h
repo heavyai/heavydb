@@ -15,6 +15,7 @@
 #include <boost/optional.hpp>
 #include <boost/variant.hpp>
 #include "Logger/Logger.h"
+#include "QueryEngine/FinalizedDecimalTarget.h"
 
 #include <Shared/sqltypes.h>
 
@@ -180,7 +181,10 @@ using GeoTargetValuePtr = boost::variant<GeoPointTargetValuePtr,
                                          GeoMultiLineStringTargetValuePtr,
                                          GeoPolyTargetValuePtr,
                                          GeoMultiPolyTargetValuePtr>;
-using TargetValue = boost::
-    variant<ScalarTargetValue, ArrayTargetValue, GeoTargetValue, GeoTargetValuePtr>;
+using TargetValue = boost::variant<ScalarTargetValue,
+                                   ArrayTargetValue,
+                                   GeoTargetValue,
+                                   GeoTargetValuePtr,
+                                   result_set::FinalizedDecimalTarget>;
 
 #endif  // QUERYENGINE_TARGETVALUE_H

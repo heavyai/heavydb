@@ -4,7 +4,82 @@
  */
 
 #include "TargetValueConvertersFactories.h"
+#include "Shared/SqlTypesLayout.h"
 #include "TargetValueConvertersImpl.h"
+
+namespace {
+// InsertData holds logical i64 elements even for FIXED columns. The fixed
+// encoder expects its *physical* minimum as NULL in that input buffer.
+class FinalizedDecimalInsertConverter final
+    : public NumericValueConverter<int64_t, int64_t> {
+ public:
+  FinalizedDecimalInsertConverter(const ColumnDescriptor* target,
+                                  size_t num_rows,
+                                  uint64_t max_coefficient,
+                                  int64_t physical_null)
+      : NumericValueConverter(target,
+                              num_rows,
+                              physical_null,
+                              INT64_MIN,
+                              !target->columnType.get_notnull())
+      , max_coefficient_(max_coefficient) {}
+
+  void convertToColumnarFormat(size_t row, const TargetValue* value) override {
+    const auto* exact = boost::get<result_set::FinalizedDecimalTarget>(value);
+    if (!exact || exact->scale != column_descriptor_->columnType.get_scale()) {
+      throw std::runtime_error("Finalized DECIMAL does not match the INSERT source");
+    }
+    if (!exact->coefficient) {
+      if (!do_null_check_) {
+        throw std::runtime_error("Cannot insert NULL into a NOT NULL DECIMAL column");
+      }
+      column_data_.get()[row] = null_value_;
+      return;
+    }
+    const auto lo = exact->coefficient->words[0];
+    const auto hi = exact->coefficient->words[1];
+    if (!hi && lo <= max_coefficient_) {
+      column_data_.get()[row] = static_cast<int64_t>(lo);
+    } else if (hi == UINT64_MAX && lo >= uint64_t(0) - max_coefficient_) {
+      column_data_.get()[row] = -static_cast<int64_t>(uint64_t(0) - lo);
+    } else {
+      throw std::runtime_error("DECIMAL value is out of range for INSERT column " +
+                               column_descriptor_->columnName);
+    }
+  }
+
+ private:
+  const uint64_t max_coefficient_;
+};
+}  // namespace
+
+std::unique_ptr<TargetValueConverter>
+TargetValueConverterFactory::createForFinalizedDecimal(const ColumnDescriptor* target,
+                                                       const SQLTypeInfo& source,
+                                                       size_t num_rows) {
+  const auto& dest = target->columnType;
+  if (!source.is_decimal() || !dest.is_decimal() || dest.get_precision() < 1 ||
+      dest.get_precision() > sql_constants::kMaxNumericPrecision ||
+      dest.get_scale() < 0 || dest.get_scale() > dest.get_precision() ||
+      source.get_scale() != dest.get_scale()) {
+    throw std::runtime_error(
+        "INSERT of a finalized DECIMAL requires a persisted DECIMAL column at the same "
+        "scale");
+  }
+  const auto bytes = dest.get_size();
+  const bool plain = dest.get_compression() == kENCODING_NONE && bytes == 8;
+  const bool fixed = dest.get_compression() == kENCODING_FIXED &&
+                     ((bytes == 2 && dest.get_precision() <= 4) ||
+                      (bytes == 4 && dest.get_precision() <= 9)) &&
+                     dest.get_comp_param() == bytes * 8;
+  if (!plain && !fixed) {
+    throw std::runtime_error("Unsupported DECIMAL encoding for INSERT");
+  }
+  const uint64_t physical_max = (uint64_t(1) << (bytes * 8 - 1)) - 1;
+  const uint64_t sql_max = exp_to_scale(dest.get_precision()) - 1;
+  return std::make_unique<FinalizedDecimalInsertConverter>(
+      target, num_rows, sql_max, -int64_t(physical_max) - 1);
+}
 
 template <typename SOURCE_TYPE, typename TARGET_TYPE>
 struct NumericConverterFactory {

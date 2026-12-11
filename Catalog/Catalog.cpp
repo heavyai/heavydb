@@ -4152,6 +4152,7 @@ void Catalog::setTableEpoch(const int db_id, const int table_id, int new_epoch) 
     // having to repopulate data on error
     removeChunks(table_id);
     dataMgr_->getGlobalFileMgr()->setFileMgrParams(db_id, table_id, file_mgr_params);
+    Executor::invalidateCardinalityCacheForTable({db_id, getLogicalTableId(table_id)});
     markTableStatisticsDirty(table_id);
   }
 }
@@ -4397,6 +4398,8 @@ void Catalog::setTableEpochs(const int32_t db_id,
     file_mgr_params.epoch = table_epoch_info.table_epoch;
     dataMgr_->getGlobalFileMgr()->setFileMgrParams(
         db_id, table_epoch_info.table_id, file_mgr_params);
+    Executor::invalidateCardinalityCacheForTable(
+        {db_id, getLogicalTableId(table_epoch_info.table_id)});
     // Keep successful shard resets dirty even if a later epoch is rejected.
     markTableStatisticsDirty(table_epoch_info.table_id);
     LOG(INFO) << "Set table epoch for db id: " << db_id
@@ -4501,6 +4504,17 @@ const ColumnDescriptor* get_foreign_col(
   return cat.getMetadataForColumn(td->tableId, foreign_col_name);
 }
 
+void copy_shared_dictionary_type(SQLTypeInfo& target, const SQLTypeInfo& source) {
+  const bool scalar_text =
+      target.is_dict_encoded_string() && source.is_dict_encoded_string();
+  const bool notnull = target.get_notnull();
+  target = source;
+  if (scalar_text) {
+    // Sharing a dictionary does not share the source column's NULL constraint.
+    target.set_notnull(notnull);
+  }
+}
+
 }  // namespace
 
 void Catalog::addReferenceToForeignDict(ColumnDescriptor& referencing_column,
@@ -4509,7 +4523,7 @@ void Catalog::addReferenceToForeignDict(ColumnDescriptor& referencing_column,
   cat_write_lock write_lock(this);
   const auto foreign_ref_col = get_foreign_col(*this, shared_dict_def);
   CHECK(foreign_ref_col);
-  referencing_column.columnType = foreign_ref_col->columnType;
+  copy_shared_dictionary_type(referencing_column.columnType, foreign_ref_col->columnType);
   const int dict_id = referencing_column.columnType.get_comp_param();
   const DictRef dict_ref(currentDB_.dbId, dict_id);
   const auto dictIt = dictDescriptorMapByRef_.find(dict_ref);
@@ -4549,7 +4563,7 @@ bool Catalog::setColumnSharedDictionary(
               return !ref_column.compare(it.columnName);
             });
         CHECK(colIt != cdd.end());
-        cd.columnType = colIt->columnType;
+        copy_shared_dictionary_type(cd.columnType, colIt->columnType);
 
         const int dict_id = colIt->columnType.get_comp_param();
         CHECK_GE(dict_id, 1);

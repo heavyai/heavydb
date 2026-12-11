@@ -185,7 +185,7 @@ std::unordered_map<int, void*> ScalarCodeGenerator::generateNativeGPUCode(
   gpu_target.cuda_mgr = cuda_mgr_.get();
   gpu_target.cgen_state = cgen_state_;
   gpu_target.row_func_not_inlined = false;
-  auto compile_start = timer_start();
+  const auto compile_start = CodeGenerator::startGpuCompileTimerWithoutDiskCache();
   gpu_compilation_context_ =
       CodeGenerator::generateNativeGPUCode(executor,
                                            func,
@@ -194,6 +194,7 @@ std::unordered_map<int, void*> ScalarCodeGenerator::generateNativeGPUCode(
                                            /*is_gpu_smem_used=*/false,
                                            co,
                                            gpu_target,
+                                           CodeCacheKey{},
                                            compile_start);
   return gpu_compilation_context_->getNativeFunctionPointers();
 }

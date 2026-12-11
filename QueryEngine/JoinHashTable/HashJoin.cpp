@@ -11,17 +11,154 @@
 #include "QueryEngine/Execute.h"
 #include "QueryEngine/ExpressionRewrite.h"
 #include "QueryEngine/JoinHashTable/BaselineJoinHashTable.h"
+#include "QueryEngine/JoinHashTable/BitmapJoinHashTable.h"
 #include "QueryEngine/JoinHashTable/BoundingBoxIntersectJoinHashTable.h"
+#include "QueryEngine/JoinHashTable/DictionaryJoinMarker.h"
+#include "QueryEngine/JoinHashTable/HashJoinFallback.h"
+#include "QueryEngine/JoinHashTable/JoinColumnFetchPolicy.h"
 #include "QueryEngine/JoinHashTable/PerfectJoinHashTable.h"
+#include "QueryEngine/JoinHashTable/RankedBitmapJoinHashTable.h"
 #include "QueryEngine/RangeTableIndexVisitor.h"
+#include "QueryEngine/RelAlgDag.h"
+#include "QueryEngine/ResultSetDictionaryKey.h"
 #include "QueryEngine/RuntimeFunctions.h"
 #include "QueryEngine/ScalarExprVisitor.h"
 #include "QueryEngine/Visitors/CommonVisitors.h"
 
 #include <sstream>
-
 extern bool g_enable_bbox_intersect_hashjoin;
 extern size_t g_ratio_num_hash_entry_to_num_tuple_switch_to_baseline;
+bool g_enable_bitmap_hashjoin{false};
+bool g_enable_hash_join_layout_fallback{false};
+bool g_enable_parallel_join_column_fetch{false};
+bool g_enable_ranked_bitmap_hashjoin{false};
+
+DictionaryJoinMarker dictionary_join_marker(
+    const InnerOuter& cols,
+    const InnerOuterStringOpInfos& string_ops,
+    JoinType join_type,
+    const Executor* executor,
+    const TableIdToNodeMap& table_id_to_node_map) {
+  if (!cols.first->get_type_info().is_dict_encoded_string() ||
+      !cols.second->get_type_info().is_dict_encoded_string() ||
+      !string_ops.first.empty() || !string_ops.second.empty() ||
+      (join_type != JoinType::INNER && join_type != JoinType::LEFT &&
+       join_type != JoinType::SEMI && join_type != JoinType::ANTI)) {
+    return DictionaryJoinMarker::Default;
+  }
+  const auto* probe = dynamic_cast<const Analyzer::ColumnVar*>(cols.second);
+  if (!probe) {
+    return DictionaryJoinMarker::Default;
+  }
+  // A dictionary label alone doesn't identify query-local IDs. Only use a
+  // materialized target with the owner and dictionary used by the join map.
+  const auto owned_temp_target =
+      [&](const Analyzer::ColumnVar* col) -> const TargetInfo* {
+    const auto& key = col->getColumnKey();
+    const auto* temps = executor->getTemporaryTables();
+    if (key.table_id >= 0 || key.column_id < 0 || !temps) {
+      return nullptr;
+    }
+    const auto it = temps->find(key.table_id);
+    if (it == temps->end() || !it->second || !it->second->getRowSetMemOwner() ||
+        it->second->getRowSetMemOwner() != executor->getRowSetMemoryOwner()) {
+      return nullptr;
+    }
+    const auto& targets = it->second->getTargetInfos();
+    const auto idx = static_cast<size_t>(key.column_id);
+    if (idx >= targets.size()) {
+      return nullptr;
+    }
+    const auto& published = targets[idx].sql_type;
+    const auto resolved =
+        HashJoin::getColumnTypeForJoin(col, temps, table_id_to_node_map, true);
+    if (!published.is_dict_encoded_string() || published.get_size() != sizeof(int32_t) ||
+        !resolved.is_dict_encoded_string() ||
+        published.getStringDictKey() != resolved.getStringDictKey()) {
+      return nullptr;
+    }
+    return &targets[idx];
+  };
+  enum class Source { Unknown, StoredEmpty, NullableColumn, LogicalTemporary };
+  const auto source = [&](const Analyzer::ColumnVar* col, bool build) {
+    const auto& type = col->get_type_info();
+    const auto& key = col->getColumnKey();
+    if (col->get_rte_idx() < 0 ||
+        (key.table_id < 0 && type.get_size() != type.get_logical_size())) {
+      return Source::Unknown;
+    }
+    // A LEFT build reads physical rows before it produces unmatched rows. On
+    // the probe an earlier LEFT may already have NULL-extended this column.
+    const bool can_be_stored =
+        type.get_notnull() || (build && join_type == JoinType::LEFT);
+    if (can_be_stored) {
+      auto stored_type = type;
+      stored_type.set_notnull(true);
+      const Analyzer::ColumnVar candidate(stored_type, key, col->get_rte_idx());
+      if (is_stored_notnull_dictionary_target(&candidate, executor)) {
+        return Source::StoredEmpty;
+      }
+    }
+    if (!type.get_notnull() && key.table_id < 0) {
+      const auto* target = owned_temp_target(col);
+      return target && !target->sql_type.get_notnull() &&
+                     !target->is_stored_notnull_dictionary
+                 ? Source::LogicalTemporary
+                 : Source::Unknown;
+    }
+    // In contrast, a nullable physical column uses its marker for SQL NULL.
+    if (type.get_notnull() || key.db_id <= 0 || key.table_id <= 0 || key.column_id <= 0) {
+      return Source::Unknown;
+    }
+    const auto catalog = Catalog_Namespace::SysCatalog::instance().getCatalog(key.db_id);
+    const auto* table =
+        catalog ? catalog->getMetadataForTable(key.table_id, false) : nullptr;
+    const auto* cd =
+        table ? catalog->getMetadataForColumn(key.table_id, key.column_id) : nullptr;
+    if (!cd || table->isView || table->is_system_table || cd->isVirtualCol ||
+        cd->columnType.get_notnull() || !cd->columnType.is_dict_encoded_string() ||
+        cd->columnType.getStringDictKey() != type.getStringDictKey() ||
+        cd->columnType.get_size() != type.get_size()) {
+      return Source::Unknown;
+    }
+    return Source::NullableColumn;
+  };
+  const auto inner = source(cols.first, true);
+  const auto outer = source(probe, false);
+  if (inner == Source::StoredEmpty && outer == Source::StoredEmpty) {
+    return DictionaryJoinMarker::MatchEmpty;
+  }
+  if ((inner == Source::StoredEmpty && outer == Source::NullableColumn) ||
+      (outer == Source::StoredEmpty && inner == Source::NullableColumn)) {
+    return DictionaryJoinMarker::RejectMixed;
+  }
+  if (inner == Source::StoredEmpty && outer == Source::LogicalTemporary &&
+      (cols.first->getColumnKey().table_id > 0 || owned_temp_target(cols.first))) {
+    return DictionaryJoinMarker::StoredBuildLogicalProbe;
+  }
+  if (inner == Source::LogicalTemporary && outer == Source::StoredEmpty &&
+      (probe->getColumnKey().table_id > 0 || owned_temp_target(probe))) {
+    return DictionaryJoinMarker::LogicalBuildStoredProbe;
+  }
+  return DictionaryJoinMarker::Default;
+}
+
+int64_t dictionary_join_probe_null(const Analyzer::Expr* outer) {
+  const auto* col = static_cast<const Analyzer::ColumnVar*>(outer);
+  const auto& type = col->get_type_info();
+  return col->getColumnKey().table_id > 0 && type.get_notnull()
+             ? inline_fixed_encoding_null_val(type)
+             : NULL_INT;
+}
+
+int32_t dictionary_join_probe_empty_id(const InnerOuter& cols,
+                                       const Executor* executor,
+                                       const TableIdToNodeMap& table_id_to_node_map) {
+  const auto type = HashJoin::getExpressionTypeForJoin(
+      cols.second, executor->getTemporaryTables(), table_id_to_node_map, true);
+  return executor->getStringDictionaryProxy(type.getStringDictKey(), true)
+      ->getOrAddTransientEmpty();
+}
 
 void ColumnsForDevice::setBucketInfo(
     const std::vector<double>& inverse_bucket_sizes_for_dimension,
@@ -55,20 +192,29 @@ JoinColumn HashJoin::fetchJoinColumn(
     DeviceAllocator* dev_buff_owner,
     std::vector<std::shared_ptr<void>>& malloc_owner,
     Executor* executor,
-    ColumnCacheMap* column_cache) {
+    ColumnCacheMap* column_cache,
+    const bool preserve_result_set_fragment_offsets,
+    const std::map<std::pair<int, int>, size_t>* physical_fragment_rowid_offsets) {
   static std::mutex fragment_fetch_mutex;
-  std::lock_guard<std::mutex> fragment_fetch_lock(fragment_fetch_mutex);
+  std::unique_lock<std::mutex> fetch_lock(fragment_fetch_mutex, std::defer_lock);
+  if (!can_fetch_join_columns_in_parallel(hash_col->getTableKey(),
+                                          effective_memory_level)) {
+    fetch_lock.lock();
+  }
   try {
-    JoinColumn join_column = ColumnFetcher::makeJoinColumn(executor,
-                                                           *hash_col,
-                                                           fragment_info,
-                                                           effective_memory_level,
-                                                           device_id,
-                                                           dev_buff_owner,
-                                                           /*thread_idx=*/0,
-                                                           chunks_owner,
-                                                           malloc_owner,
-                                                           *column_cache);
+    JoinColumn join_column =
+        ColumnFetcher::makeJoinColumn(executor,
+                                      *hash_col,
+                                      fragment_info,
+                                      effective_memory_level,
+                                      device_id,
+                                      dev_buff_owner,
+                                      /*thread_idx=*/0,
+                                      chunks_owner,
+                                      malloc_owner,
+                                      *column_cache,
+                                      preserve_result_set_fragment_offsets,
+                                      physical_fragment_rowid_offsets);
     if (effective_memory_level == Data_Namespace::GPU_LEVEL) {
       CHECK(dev_buff_owner);
       auto device_col_chunks_buff = dev_buff_owner->alloc(join_column.col_chunks_buff_sz);
@@ -271,6 +417,17 @@ llvm::Value* HashJoin::codegenHashTableLoad(const size_t table_idx, Executor* ex
   return hash_ptr;
 }
 
+bool HashJoin::canAttemptRankedBitmap(const Analyzer::BinOper& condition,
+                                      const Data_Namespace::MemoryLevel memory_level,
+                                      const JoinType join_type,
+                                      const HashTableBuildDagMap& hashtable_build_dag_map,
+                                      const RegisteredQueryHint& query_hint) {
+  return g_enable_ranked_bitmap_hashjoin && memory_level == Data_Namespace::GPU_LEVEL &&
+         join_type == JoinType::INNER && !hashtable_build_dag_map.empty() &&
+         !query_hint.force_baseline_hash_join &&
+         !query_hint.force_one_to_many_hash_join && !condition.is_bbox_intersect_oper();
+}
+
 //! Make hash table from an in-flight SQL query's parse tree etc.
 std::shared_ptr<HashJoin> HashJoin::getInstance(
     const std::shared_ptr<Analyzer::BinOper> qual_bin_oper,
@@ -283,7 +440,9 @@ std::shared_ptr<HashJoin> HashJoin::getInstance(
     Executor* executor,
     const HashTableBuildDagMap& hashtable_build_dag_map,
     const RegisteredQueryHint& query_hint,
-    const TableIdToNodeMap& table_id_to_node_map) {
+    const TableIdToNodeMap& table_id_to_node_map,
+    const std::list<std::shared_ptr<Analyzer::Expr>>& build_side_quals,
+    const bool payload_free_unique_probe) {
   auto timer = DEBUG_TIMER(__func__);
   std::shared_ptr<HashJoin> join_hash_table;
   CHECK_GT(device_ids.size(), 0u);
@@ -304,6 +463,56 @@ std::shared_ptr<HashJoin> HashJoin::getInstance(
                                                        hashtable_build_dag_map,
                                                        query_hint,
                                                        table_id_to_node_map);
+  } else if (g_enable_bitmap_hashjoin &&
+             (join_type == JoinType::SEMI || join_type == JoinType::ANTI)) {
+    try {
+      join_hash_table = BitmapJoinHashTable::getInstance(qual_bin_oper,
+                                                         query_infos,
+                                                         memory_level,
+                                                         join_type,
+                                                         device_ids,
+                                                         column_cache,
+                                                         executor,
+                                                         hashtable_build_dag_map,
+                                                         table_id_to_node_map);
+    } catch (const HashJoinOutOfMemory&) {
+      throw;
+    } catch (const HashJoinFail&) {
+    } catch (const TooManyHashEntries&) {
+    } catch (const JoinHashTableTooBig&) {
+    }
+  } else if (canAttemptRankedBitmap(*qual_bin_oper,
+                                    memory_level,
+                                    join_type,
+                                    hashtable_build_dag_map,
+                                    query_hint)) {
+    try {
+      join_hash_table = RankedBitmapJoinHashTable::getInstance(qual_bin_oper,
+                                                               query_infos,
+                                                               memory_level,
+                                                               join_type,
+                                                               device_ids,
+                                                               column_cache,
+                                                               executor,
+                                                               hashtable_build_dag_map,
+                                                               table_id_to_node_map,
+                                                               query_hint,
+                                                               build_side_quals,
+                                                               payload_free_unique_probe);
+    } catch (const HashJoinOutOfMemory&) {
+      throw;
+    } catch (const HashJoinFail&) {
+    } catch (const TooManyHashEntries&) {
+    } catch (const JoinHashTableTooBig&) {
+      if (query_hint.isHintRegistered(QueryHint::kMaxJoinHashTableSize)) {
+        throw;
+      }
+    }
+  }
+
+  if (join_hash_table) {
+    // Bitmap membership tables are exact and need no payload. Other hash-table layouts
+    // continue through the existing perfect/baseline selection below.
   } else if (dynamic_cast<const Analyzer::ExpressionTuple*>(
                  qual_bin_oper->get_left_operand()) ||
              query_hint.force_baseline_hash_join) {
@@ -324,6 +533,26 @@ std::shared_ptr<HashJoin> HashJoin::getInstance(
                                                          query_hint,
                                                          table_id_to_node_map);
   } else {
+    const auto build_baseline_hash_table = [&](const std::exception& reason) {
+      VLOG(1) << "Building a perfect join hash table fails: " << reason.what();
+      VLOG(1) << "Trying to re-build keyed join hash table";
+      const auto join_quals = coalesce_singleton_equi_join(qual_bin_oper);
+      CHECK_EQ(join_quals.size(), size_t(1));
+      const auto join_qual =
+          std::dynamic_pointer_cast<Analyzer::BinOper>(join_quals.front());
+      CHECK(join_qual);
+      return BaselineJoinHashTable::getInstance(join_qual,
+                                                query_infos,
+                                                memory_level,
+                                                join_type,
+                                                preferred_hash_type,
+                                                device_ids,
+                                                column_cache,
+                                                executor,
+                                                hashtable_build_dag_map,
+                                                query_hint,
+                                                table_id_to_node_map);
+    };
     try {
       VLOG(1) << "Trying to build perfect hash table:";
       join_hash_table = PerfectJoinHashTable::getInstance(qual_bin_oper,
@@ -337,29 +566,36 @@ std::shared_ptr<HashJoin> HashJoin::getInstance(
                                                           hashtable_build_dag_map,
                                                           query_hint,
                                                           table_id_to_node_map);
-    } catch (JoinHashTableTooBig& e) {
-      throw e;
-    } catch (TooManyHashEntries& e) {
-      const auto join_quals = coalesce_singleton_equi_join(qual_bin_oper);
-      CHECK_EQ(join_quals.size(), size_t(1));
-      const auto join_qual =
-          std::dynamic_pointer_cast<Analyzer::BinOper>(join_quals.front());
-      VLOG(1) << "Building a perfect join hash table fails: " << e.what();
-      VLOG(1) << "Trying to re-build keyed join hash table";
-      join_hash_table = BaselineJoinHashTable::getInstance(join_qual,
-                                                           query_infos,
-                                                           memory_level,
-                                                           join_type,
-                                                           preferred_hash_type,
-                                                           device_ids,
-                                                           column_cache,
-                                                           executor,
-                                                           hashtable_build_dag_map,
-                                                           query_hint,
-                                                           table_id_to_node_map);
+    } catch (const std::exception& e) {
+      if (!hash_join::retryPerfectAsBaseline(
+              e,
+              g_enable_hash_join_layout_fallback,
+              query_hint.isHintRegistered(QueryHint::kMaxJoinHashTableSize))) {
+        throw;
+      }
+      join_hash_table = build_baseline_hash_table(e);
     }
   }
   CHECK(join_hash_table);
+  if (query_hint.isHintRegistered(QueryHint::kMaxJoinHashTableSize)) {
+    const auto device_type = memory_level == Data_Namespace::MemoryLevel::GPU_LEVEL
+                                 ? ExecutorDeviceType::GPU
+                                 : ExecutorDeviceType::CPU;
+    // A recycled table must fit the same logical byte limit as a freshly built
+    // one. A perfect table's GPU allocation can reserve a full allocator page.
+    std::shared_lock<std::shared_mutex> lock(join_hash_table->hash_tables_mutex_);
+    for (const auto& entry : join_hash_table->hash_tables_for_device_) {
+      const auto& table = entry.second;
+      CHECK(table);
+      const auto* perfect = dynamic_cast<const PerfectHashTable*>(table.get());
+      const auto hash_table_size =
+          perfect ? perfect->getHashTableEntryInfo().computeHashTableSize()
+                  : table->getHashTableBufferSize(device_type);
+      if (hash_table_size > query_hint.max_join_hash_table_size) {
+        throw JoinHashTableTooBig(hash_table_size, query_hint.max_join_hash_table_size);
+      }
+    }
+  }
   if (VLOGGING(2)) {
     if (join_hash_table->getMemoryLevel() == Data_Namespace::MemoryLevel::GPU_LEVEL) {
       for (auto const device_id : device_ids) {
@@ -382,15 +618,24 @@ std::shared_ptr<HashJoin> HashJoin::getInstance(
 std::pair<const StringDictionaryProxy*, StringDictionaryProxy*>
 HashJoin::getStrDictProxies(const InnerOuter& cols,
                             const Executor* executor,
-                            const bool has_string_ops) {
+                            const bool has_string_ops,
+                            const TableIdToNodeMap* table_id_to_node_map) {
   const auto inner_col = cols.first;
   CHECK(inner_col);
-  const auto inner_ti = inner_col->get_type_info();
-  const auto outer_col = dynamic_cast<const Analyzer::ColumnVar*>(cols.second);
+  const auto outer_col = getHashJoinColumn<Analyzer::ColumnVar>(cols.second);
   std::pair<const StringDictionaryProxy*, StringDictionaryProxy*>
       inner_outer_str_dict_proxies{nullptr, nullptr};
+  const auto inner_ti =
+      table_id_to_node_map
+          ? getColumnTypeForJoin(
+                inner_col, executor->getTemporaryTables(), *table_id_to_node_map, true)
+          : inner_col->get_type_info();
   if (inner_ti.is_string() && outer_col) {
-    const auto& outer_ti = outer_col->get_type_info();
+    const auto outer_ti =
+        table_id_to_node_map
+            ? getColumnTypeForJoin(
+                  outer_col, executor->getTemporaryTables(), *table_id_to_node_map, true)
+            : outer_col->get_type_info();
     CHECK(outer_ti.is_string());
     inner_outer_str_dict_proxies.first =
         executor->getStringDictionaryProxy(inner_ti.getStringDictKey(), true);
@@ -413,11 +658,12 @@ const StringDictionaryProxy::IdMap* HashJoin::translateInnerToOuterStrDictProxie
     const InnerOuter& cols,
     const InnerOuterStringOpInfos& inner_outer_string_op_infos,
     ExpressionRange& col_range,
-    const Executor* executor) {
+    const Executor* executor,
+    const TableIdToNodeMap* table_id_to_node_map) {
   const bool has_string_ops = inner_outer_string_op_infos.first.size() ||
                               inner_outer_string_op_infos.second.size();
   const auto inner_outer_proxies =
-      HashJoin::getStrDictProxies(cols, executor, has_string_ops);
+      HashJoin::getStrDictProxies(cols, executor, has_string_ops, table_id_to_node_map);
   const bool translate_dictionary =
       inner_outer_proxies.first && inner_outer_proxies.second;
   if (translate_dictionary) {
@@ -459,7 +705,8 @@ std::vector<int> HashJoin::collectFragmentIds(
 CompositeKeyInfo HashJoin::getCompositeKeyInfo(
     const std::vector<InnerOuter>& inner_outer_pairs,
     const Executor* executor,
-    const std::vector<InnerOuterStringOpInfos>& inner_outer_string_op_infos_pairs) {
+    const std::vector<InnerOuterStringOpInfos>& inner_outer_string_op_infos_pairs,
+    const TableIdToNodeMap* table_id_to_node_map) {
   CHECK(executor);
   std::vector<const void*> sd_inner_proxy_per_key;
   std::vector<void*> sd_outer_proxy_per_key;
@@ -472,8 +719,16 @@ CompositeKeyInfo HashJoin::getCompositeKeyInfo(
   for (const auto& inner_outer_pair : inner_outer_pairs) {
     const auto inner_col = inner_outer_pair.first;
     const auto outer_col = inner_outer_pair.second;
-    const auto& inner_ti = inner_col->get_type_info();
-    const auto& outer_ti = outer_col->get_type_info();
+    const auto inner_ti =
+        table_id_to_node_map
+            ? getColumnTypeForJoin(
+                  inner_col, executor->getTemporaryTables(), *table_id_to_node_map, true)
+            : inner_col->get_type_info();
+    const auto outer_ti =
+        table_id_to_node_map
+            ? getExpressionTypeForJoin(
+                  outer_col, executor->getTemporaryTables(), *table_id_to_node_map, true)
+            : outer_col->get_type_info();
     if (inner_ti.is_string() && outer_ti.is_string() &&
         inner_ti.is_dict_encoded_string() != outer_ti.is_dict_encoded_string()) {
       throw std::runtime_error(
@@ -759,10 +1014,274 @@ template <typename T>
 const T* HashJoin::getHashJoinColumn(const Analyzer::Expr* expr) {
   auto* target_expr = expr;
   if (auto cast_expr = dynamic_cast<const Analyzer::UOper*>(expr)) {
+    if (cast_expr->get_optype() != kCAST ||
+        cast_expr->get_operand()->get_type_info().is_decimal()) {
+      return nullptr;
+    }
     target_expr = cast_expr->get_operand();
   }
   CHECK(target_expr);
   return dynamic_cast<const T*>(target_expr);
+}
+
+namespace {
+
+bool output_resolves_to_scan_column(const RelAlgNode* node, unsigned index) {
+  for (size_t depth = 0; node && depth < 64; ++depth) {
+    if (dynamic_cast<const RelScan*>(node)) {
+      return true;
+    }
+    if (dynamic_cast<const RelLogicalValues*>(node) ||
+        dynamic_cast<const RelTableFunction*>(node) ||
+        dynamic_cast<const RelLogicalUnion*>(node)) {
+      return false;
+    }
+    if (const auto aggregate = dynamic_cast<const RelAggregate*>(node)) {
+      if (index >= aggregate->getGroupByCount()) {
+        return false;
+      }
+      const auto input_output = get_node_output(aggregate->getInput(0));
+      if (index >= input_output.size()) {
+        return false;
+      }
+      node = input_output[index].getSourceNode();
+      index = input_output[index].getIndex();
+      continue;
+    }
+    if (const auto project = dynamic_cast<const RelProject*>(node)) {
+      if (index >= project->size()) {
+        return false;
+      }
+      const auto input = dynamic_cast<const RexInput*>(project->getProjectAt(index));
+      if (!input) {
+        return false;
+      }
+      node = input->getSourceNode();
+      index = input->getIndex();
+      continue;
+    }
+    if (const auto compound = dynamic_cast<const RelCompound*>(node)) {
+      if (compound->isAggregate()) {
+        if (index >= compound->size()) {
+          return false;
+        }
+        const auto groupby_ref =
+            dynamic_cast<const RexRef*>(compound->getTargetExpr(index));
+        if (!groupby_ref || groupby_ref->getIndex() == 0 ||
+            groupby_ref->getIndex() > compound->getGroupByCount()) {
+          return false;
+        }
+        index = groupby_ref->getIndex() - 1;
+      }
+      if (index >= compound->getScalarSourcesSize()) {
+        return false;
+      }
+      const auto input = dynamic_cast<const RexInput*>(compound->getScalarSource(index));
+      if (!input) {
+        return false;
+      }
+      node = input->getSourceNode();
+      index = input->getIndex();
+      continue;
+    }
+    if (const auto filter = dynamic_cast<const RelFilter*>(node)) {
+      const auto input_node = filter->getInput(0);
+      const auto input_output = get_node_output(input_node);
+      if (index >= input_output.size()) {
+        return false;
+      }
+      node = input_output[index].getSourceNode();
+      index = input_output[index].getIndex();
+      continue;
+    }
+    if (const auto sort = dynamic_cast<const RelSort*>(node)) {
+      const auto input_node = sort->getInput(0);
+      const auto input_output = get_node_output(input_node);
+      if (index >= input_output.size()) {
+        return false;
+      }
+      node = input_output[index].getSourceNode();
+      index = input_output[index].getIndex();
+      continue;
+    }
+    const auto output = get_node_output(node);
+    if (index >= output.size()) {
+      return false;
+    }
+    const auto& ref = output[index];
+    if (ref.getSourceNode() == node && ref.getIndex() == index) {
+      return false;
+    }
+    node = ref.getSourceNode();
+    index = ref.getIndex();
+  }
+  return false;
+}
+
+bool temporary_string_column_is_hash_safe(const Analyzer::ColumnVar* column,
+                                          const Executor* executor,
+                                          const TableIdToNodeMap& table_id_to_node_map) {
+  CHECK(column);
+  const auto& column_key = column->getColumnKey();
+  if (column_key.table_id >= 0) {
+    return true;
+  }
+  if (column_key.column_id < 0) {
+    return false;
+  }
+  // Transient ids in a materialized expression belong to its query's proxies.
+  // A cached result from another owner can only use the scan-column fallback.
+  const auto* temps = executor->getTemporaryTables();
+  if (temps) {
+    const auto it = temps->find(column_key.table_id);
+    const auto result = it == temps->end() ? nullptr : it->second;
+    if (result && result->getRowSetMemOwner() &&
+        result->getRowSetMemOwner() == executor->getRowSetMemoryOwner() &&
+        static_cast<size_t>(column_key.column_id) < result->colCount() &&
+        result->getColType(column_key.column_id).is_dict_encoded_string()) {
+      return true;
+    }
+  }
+  const auto source_node =
+      get_temporary_table_source_node(column->getTableKey(), table_id_to_node_map);
+  if (!source_node) {
+    return false;
+  }
+  return output_resolves_to_scan_column(source_node, column_key.column_id);
+}
+
+const Analyzer::ColumnVar* column_var_for_hash_join_expr(const Analyzer::Expr* expr) {
+  if (const auto cast = dynamic_cast<const Analyzer::UOper*>(expr)) {
+    if (cast->get_optype() != kCAST ||
+        cast->get_operand()->get_type_info().is_decimal()) {
+      return nullptr;
+    }
+    expr = cast->get_operand();
+  }
+  return dynamic_cast<const Analyzer::ColumnVar*>(expr);
+}
+
+std::optional<SQLTypeInfo> get_temp_column_type_for_join(
+    const Analyzer::ColumnVar* column,
+    const TemporaryTables* temporary_tables,
+    const TableIdToNodeMap& table_id_to_node_map,
+    const bool logical_type) {
+  CHECK(column);
+  const auto& column_key = column->getColumnKey();
+  if (column_key.table_id >= 0 || column_key.column_id < 0) {
+    return std::nullopt;
+  }
+
+  const auto source_node =
+      get_temporary_table_source_node(column->getTableKey(), table_id_to_node_map);
+  if (source_node) {
+    const auto& output_meta = source_node->getOutputMetainfo();
+    if (static_cast<size_t>(column_key.column_id) < output_meta.size()) {
+      const auto& target_meta = output_meta[column_key.column_id];
+      return logical_type ? target_meta.get_type_info()
+                          : target_meta.get_physical_type_info();
+    }
+  }
+
+  if (temporary_tables) {
+    const auto& temp = get_temporary_table(temporary_tables, column_key.table_id);
+    const auto target_meta = temp->getTargetMetaInfo();
+    if (!target_meta.empty() &&
+        static_cast<size_t>(column_key.column_id) < target_meta.size()) {
+      const auto& col_meta = target_meta[column_key.column_id];
+      return logical_type ? col_meta.get_type_info() : col_meta.get_physical_type_info();
+    }
+  }
+
+  return std::nullopt;
+}
+
+}  // namespace
+
+SQLTypeInfo HashJoin::getColumnTypeForJoin(const Analyzer::ColumnVar* column,
+                                           const TemporaryTables* temporary_tables,
+                                           const TableIdToNodeMap& table_id_to_node_map,
+                                           const bool logical_type) {
+  CHECK(column);
+  const auto& column_key = column->getColumnKey();
+  if (const auto temp_ti = get_temp_column_type_for_join(
+          column, temporary_tables, table_id_to_node_map, logical_type)) {
+    return *temp_ti;
+  }
+  if (const auto cd = get_column_descriptor_maybe(column_key)) {
+    CHECK_EQ(column_key.column_id, cd->columnId);
+    CHECK_EQ(column_key.table_id, cd->tableId);
+    return cd->columnType;
+  }
+  if (column_key.table_id < 0 && temporary_tables) {
+    const auto& temp = get_temporary_table(temporary_tables, column_key.table_id);
+    return temp->getColType(column_key.column_id);
+  }
+  return column->get_type_info();
+}
+
+SQLTypeInfo HashJoin::getExpressionTypeForJoin(
+    const Analyzer::Expr* expr,
+    const TemporaryTables* temporary_tables,
+    const TableIdToNodeMap& table_id_to_node_map,
+    const bool logical_type) {
+  CHECK(expr);
+  if (const auto column = getHashJoinColumn<Analyzer::ColumnVar>(expr)) {
+    return getColumnTypeForJoin(
+        column, temporary_tables, table_id_to_node_map, logical_type);
+  }
+  return expr->get_type_info();
+}
+
+void HashJoin::checkStringEncodingForHashJoin(
+    const std::vector<InnerOuter>& inner_outer_pairs,
+    const Executor* executor,
+    const TableIdToNodeMap& table_id_to_node_map) {
+  const auto* temporary_tables = executor->getTemporaryTables();
+  for (const auto& inner_outer : inner_outer_pairs) {
+    const auto inner_ti = getColumnTypeForJoin(
+        inner_outer.first, temporary_tables, table_id_to_node_map, true);
+    const auto outer_ti = getExpressionTypeForJoin(
+        inner_outer.second, temporary_tables, table_id_to_node_map, true);
+    if (!inner_ti.is_string() && !outer_ti.is_string()) {
+      continue;
+    }
+    if (!inner_ti.is_string() || !outer_ti.is_string()) {
+      throw HashJoinFail(
+          "Cannot use hash join for mixed string and non-string join keys");
+    }
+    if (inner_ti.get_compression() != outer_ti.get_compression()) {
+      throw HashJoinFail(
+          "Cannot use hash join for string columns with different encodings");
+    }
+    if (inner_ti.get_compression() != kENCODING_DICT) {
+      throw HashJoinFail("Cannot use hash join for none-encoded string columns");
+    }
+    if (inner_ti.getStringDictKey() == outer_ti.getStringDictKey()) {
+      continue;
+    }
+    const auto outer_col = column_var_for_hash_join_expr(inner_outer.second);
+    if (!temporary_string_column_is_hash_safe(
+            inner_outer.first, executor, table_id_to_node_map) ||
+        !outer_col ||
+        !temporary_string_column_is_hash_safe(
+            outer_col, executor, table_id_to_node_map)) {
+      throw HashJoinFail(
+          "Cannot use hash join for temporary string expressions with transient "
+          "dictionary ids");
+    }
+  }
+}
+
+void HashJoin::checkDistinctInputs(const Analyzer::ColumnVar* lhs,
+                                   const Analyzer::Expr* rhs) {
+  const auto* rhs_col = dynamic_cast<const Analyzer::ColumnVar*>(rhs);
+  if (lhs && rhs_col && lhs->getTableKey() == rhs_col->getTableKey() &&
+      lhs->get_rte_idx() == rhs_col->get_rte_idx()) {
+    throw HashJoinFail(
+        "Cannot use hash join for given expression (both sides use the same range "
+        "table entry)");
+  }
 }
 
 std::pair<InnerOuter, InnerOuterStringOpInfos> HashJoin::normalizeColumnPair(
@@ -849,6 +1368,12 @@ std::pair<InnerOuter, InnerOuterStringOpInfos> HashJoin::normalizeColumnPair(
         "Cannot use hash join for given expression (both lhs and rhs are invalid)",
         InnerQualDecision::UNKNOWN);
   }
+  // Do not turn a same-input expression into a plain probe by stripping its
+  // cast or string operation. A loop must evaluate the original expression.
+  const bool unwrapped_pair = lhs_col && rhs_col && (lhs != lhs_col || rhs != rhs_col);
+  if (g_enable_hash_join_layout_fallback || is_bbox_intersect || unwrapped_pair) {
+    checkDistinctInputs(lhs_col, rhs_col);
+  }
 
   const Analyzer::ColumnVar* inner_col{nullptr};
   const Analyzer::ColumnVar* outer_col{nullptr};
@@ -910,6 +1435,18 @@ std::pair<InnerOuter, InnerOuterStringOpInfos> HashJoin::normalizeColumnPair(
   if ((inner_col_real_ti.is_decimal() || outer_col_ti.is_decimal()) &&
       (lhs_cast || rhs_cast)) {
     throw HashJoinFail("Cannot use hash join for given expression (cast from decimal)");
+  }
+  if (inner_col_real_ti.is_string() || outer_col_ti.is_string()) {
+    if (!inner_col_real_ti.is_string() || !outer_col_ti.is_string()) {
+      throw HashJoinFail(
+          "Cannot use hash join for given expression (mixed string and "
+          "non-string types)");
+    }
+    if (inner_col_real_ti.get_compression() != outer_col_ti.get_compression()) {
+      throw HashJoinFail(
+          "Cannot use hash join for string columns with different "
+          "encodings");
+    }
   }
   if (is_bbox_intersect) {
     if (!inner_col_real_ti.is_array()) {

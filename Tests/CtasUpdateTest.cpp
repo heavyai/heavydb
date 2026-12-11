@@ -10,6 +10,8 @@
 #include "DBHandlerTestHelpers.h"
 #include "LockMgr/LockMgr.h"
 #include "QueryEngine/ErrorHandling.h"
+#include "Shared/ScalableDecimalOps.h"
+#include "Shared/scope.h"
 #include "TestHelpers.h"
 
 // uncomment to run full test suite
@@ -2536,6 +2538,122 @@ class Select : public DBHandlerTestFixture {
   void TearDown() override { DBHandlerTestFixture::TearDown(); }
 };
 
+class WideDecimalItas : public DBHandlerTestFixture {
+ protected:
+  void TearDown() override {
+    sql("DROP TABLE IF EXISTS wide_decimal_itas_dst;");
+    sql("DROP TABLE IF EXISTS wide_decimal_itas_src;");
+    DBHandlerTestFixture::TearDown();
+  }
+};
+
+TEST_F(WideDecimalItas, PersistsFittingProductsAndSumsAtDestinationScale) {
+  sql("DROP TABLE IF EXISTS wide_decimal_itas_src;");
+  sql("DROP TABLE IF EXISTS wide_decimal_itas_dst;");
+  // The ordinary product has the destination's precision and scale. The opt-in
+  // product has wider metadata, but every non-NULL value still fits FIXED(32).
+  sql(g_enable_scalable_decimal_ops
+          ? "CREATE TABLE wide_decimal_itas_src(g INT,a DECIMAL(15,2),b DECIMAL(15,3));"
+          : "CREATE TABLE wide_decimal_itas_src(g INT,a DECIMAL(4,2),b DECIMAL(5,3));");
+  sql("CREATE TABLE wide_decimal_itas_dst(g INT, v DECIMAL(9,5) ENCODING FIXED(32));");
+  sql("INSERT INTO wide_decimal_itas_src VALUES(1,2.00,0.150),(1,3.00,0.100),"
+      "(2,-2.00,0.150),(3,NULL,0.150);");
+  sql("INSERT INTO wide_decimal_itas_dst SELECT g,a*b FROM wide_decimal_itas_src;");
+  sqlAndCompareResult("SELECT COUNT(*) FROM wide_decimal_itas_dst;", {{i(4)}});
+  sqlAndCompareResult("SELECT g FROM wide_decimal_itas_dst WHERE v=0.30000 ORDER BY g;",
+                      {{i(1)}, {i(1)}});
+  sqlAndCompareResult("SELECT g FROM wide_decimal_itas_dst WHERE v=-0.30000;", {{i(2)}});
+  sqlAndCompareResult("SELECT g FROM wide_decimal_itas_dst WHERE v IS NULL;", {{i(3)}});
+  sql("TRUNCATE TABLE wide_decimal_itas_dst;");
+  sql("INSERT INTO wide_decimal_itas_dst SELECT g,SUM(a*b) FROM wide_decimal_itas_src "
+      "GROUP BY g;");
+  sqlAndCompareResult("SELECT g FROM wide_decimal_itas_dst WHERE v=0.60000;", {{i(1)}});
+  sqlAndCompareResult("SELECT g FROM wide_decimal_itas_dst WHERE v=-0.30000;", {{i(2)}});
+  sqlAndCompareResult("SELECT g FROM wide_decimal_itas_dst WHERE v IS NULL;", {{i(3)}});
+  sqlAndCompareResult("SELECT COUNT(*) FROM wide_decimal_itas_dst;", {{i(3)}});
+}
+
+TEST_F(Select, CtasCaseStoresEmptyTextAtDestinationWidth) {
+  for (const int bits : {8, 16}) {
+    SCOPED_TRACE(bits);
+    sql("DROP TABLE IF EXISTS case_width_dst;");
+    sql("DROP TABLE IF EXISTS case_width_src;");
+    sql("CREATE TABLE case_width_src(id INT, s TEXT NOT NULL ENCODING DICT(" +
+        std::to_string(bits) + "));");
+    sql("INSERT INTO case_width_src VALUES(1,'anchor'),(2,''),(3,'unused');");
+    sql("CREATE TABLE case_width_dst AS SELECT id, "
+        "CASE WHEN id=3 THEN CAST(NULL AS TEXT) ELSE s END AS v FROM case_width_src "
+        "WITH (use_shared_dictionaries='true');");
+    // Nullable dictionary storage encodes both empty text and SQL NULL with its
+    // physical sentinel. Neither may narrow to ID zero ('anchor').
+    sqlAndCompareResult("SELECT id,v FROM case_width_dst ORDER BY id;",
+                        {{i(1), std::string("anchor")}, {i(2), Null}, {i(3), Null}});
+    sql("DROP TABLE case_width_dst;");
+    sql("DROP TABLE case_width_src;");
+  }
+}
+
+TEST_F(Select, CtasDistinctPreservesSharedDictionaryEmptyText) {
+  auto drop_tables = [] {
+    sql("DROP TABLE IF EXISTS ctas_distinct_dst;");
+    sql("DROP TABLE IF EXISTS ctas_distinct_src;");
+  };
+  for (const auto bits : {8, 16, 32}) {
+    SCOPED_TRACE(bits);
+    drop_tables();
+    sql("CREATE TABLE ctas_distinct_src(id INT NOT NULL, s TEXT NOT NULL ENCODING DICT(" +
+        std::to_string(bits) + "));");
+    sql("INSERT INTO ctas_distinct_src VALUES(1,'b'),(2,''),(3,'a'),(4,''),(2,'');");
+    sql("CREATE TABLE ctas_distinct_dst AS (SELECT DISTINCT id,s FROM ctas_distinct_src)"
+        " WITH (use_shared_dictionaries='true');");
+    sqlAndCompareResult("SELECT id,s FROM ctas_distinct_dst ORDER BY id;",
+                        {{i(1), std::string("b")},
+                         {i(2), std::string("")},
+                         {i(3), std::string("a")},
+                         {i(4), std::string("")}});
+  }
+  drop_tables();
+}
+
+TEST_F(Select, CtasPreservesNullableExpressionWithSharedDictionary) {
+  const auto drop = [] {
+    sql("DROP TABLE IF EXISTS ctas_nullable_shared;");
+    sql("DROP TABLE IF EXISTS ctas_nullable_independent;");
+    sql("DROP TABLE IF EXISTS ctas_nullable_src;");
+  };
+  drop();
+  ScopeGuard cleanup = [&] { drop(); };
+  sql("CREATE TABLE ctas_nullable_src(id INT, s TEXT NOT NULL ENCODING DICT(16));");
+  sql("INSERT INTO ctas_nullable_src VALUES (1,'a'),(2,'b');");
+  auto& cat = getCatalog();
+  const auto column = [&](const std::string& table, const std::string& name) {
+    const auto* td = cat.getMetadataForTable(table, false);
+    return td ? cat.getMetadataForColumn(td->tableId, name) : nullptr;
+  };
+  const auto* source = column("ctas_nullable_src", "s");
+  ASSERT_TRUE(source);
+  ASSERT_TRUE(source->columnType.get_notnull());
+  const int source_dict_id = source->columnType.get_comp_param();
+  for (const bool shared : {true, false}) {
+    const std::string target =
+        shared ? "ctas_nullable_shared" : "ctas_nullable_independent";
+    SCOPED_TRACE(target);
+    sql("CREATE TABLE " + target +
+        " AS SELECT id, CASE WHEN id=2 THEN CAST(NULL AS TEXT) ELSE s END AS v "
+        "FROM ctas_nullable_src" +
+        (shared ? ";" : " WITH (USE_SHARED_DICTIONARIES='FALSE');"));
+    const auto* dest = column(target, "v");
+    ASSERT_TRUE(dest);
+    EXPECT_FALSE(dest->columnType.get_notnull());
+    EXPECT_EQ(shared, dest->columnType.get_comp_param() == source_dict_id);
+    if (shared) {
+      EXPECT_EQ(2, dest->columnType.get_size());
+    }
+    sqlAndCompareResult("SELECT COUNT(*), COUNT(v) FROM " + target + ";", {{i(2), i(1)}});
+    sqlAndCompareResult("SELECT id FROM " + target + " WHERE v IS NULL;", {{i(2)}});
+  }
+}
+
 TEST_F(Select, CtasItasValidation) {
   auto drop_table = []() {
     sql("DROP TABLE IF EXISTS CTAS_ITAS_VALIDATION_1;");
@@ -3836,7 +3954,12 @@ INSTANTIATE_TEST_SUITE_P(
 int main(int argc, char* argv[]) {
   TestHelpers::init_logger_stderr_only(argc, argv);
   testing::InitGoogleTest(&argc, argv);
-  DBHandlerTestFixture::initTestArgs(argc, argv);
+  po::options_description desc("Options");
+  desc.add_options()(
+      "enable-scalable-decimal-ops",
+      po::value<bool>(&g_enable_scalable_decimal_ops)->implicit_value(true),
+      "Enable scalable decimal operations before Calcite starts");
+  DBHandlerTestFixture::initTestArgs(argc, argv, desc);
 
   int err{0};
   try {

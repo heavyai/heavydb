@@ -6,6 +6,8 @@
 #include "ResultSetReductionJIT.h"
 #include "ResultSetReductionCodegen.h"
 #include "ResultSetReductionInterpreterStubs.h"
+#include "WideDecimalAggregate.h"
+#include "enums.h"
 
 #include "CodeGenerator.h"
 #include "DynamicWatchdog.h"
@@ -28,8 +30,6 @@ namespace {
 
 // Error code to be returned when the watchdog timer triggers during the reduction.
 const int32_t WATCHDOG_ERROR{-1};
-// Error code to be returned when the interrupt is triggered during the reduction.
-const int32_t INTERRUPT_ERROR{10};
 // Use the interpreter, not the JIT, for a number of entries lower than the threshold.
 const size_t INTERP_THRESHOLD{25};
 
@@ -312,8 +312,8 @@ std::unique_ptr<Function> setup_reduce_one_entry_idx(ReductionCode* reduction_co
   return create_function("reduce_one_entry_idx",
                          {{"this_buff", Type::Int8Ptr},
                           {"that_buff", Type::Int8Ptr},
-                          {"that_entry_idx", Type::Int32},
-                          {"that_entry_count", Type::Int32},
+                          {"that_entry_idx", Type::Int64},
+                          {"that_entry_count", Type::Int64},
                           {"this_qmd_handle", Type::VoidPtr},
                           {"that_qmd_handle", Type::VoidPtr},
                           {"serialized_varlen_buffer", Type::VoidPtr}},
@@ -327,9 +327,9 @@ std::unique_ptr<Function> setup_reduce_loop(ReductionCode* reduction_code) {
   return create_function("reduce_loop",
                          {{"this_buff", Type::Int8Ptr},
                           {"that_buff", Type::Int8Ptr},
-                          {"start_index", Type::Int32},
-                          {"end_index", Type::Int32},
-                          {"that_entry_count", Type::Int32},
+                          {"start_index", Type::Int64},
+                          {"end_index", Type::Int64},
+                          {"that_entry_count", Type::Int64},
                           {"this_qmd_handle", Type::VoidPtr},
                           {"that_qmd_handle", Type::VoidPtr},
                           {"serialized_varlen_buffer", Type::VoidPtr}},
@@ -412,7 +412,12 @@ extern "C" RUNTIME_EXPORT void serialized_varlen_buffer_sample(
       *reinterpret_cast<const std::vector<std::string>*>(serialized_varlen_buffer_handle);
   if (!serialized_varlen_buffer.empty()) {
     const auto rhs_proj_col = *reinterpret_cast<const int64_t*>(that_ptr1);
+    if (rhs_proj_col == -1) {
+      return;
+    }
+    CHECK_GE(rhs_proj_col, 0);
     CHECK_LT(static_cast<size_t>(rhs_proj_col), serialized_varlen_buffer.size());
+    CHECK_GT(length_to_elems, 0);
     const auto& varlen_bytes_str = serialized_varlen_buffer[rhs_proj_col];
     const auto str_ptr = reinterpret_cast<const int8_t*>(varlen_bytes_str.c_str());
     *reinterpret_cast<int64_t*>(this_ptr1) = reinterpret_cast<const int64_t>(str_ptr);
@@ -480,9 +485,9 @@ extern "C" RUNTIME_EXPORT void get_group_value_reduction_rt(
     const uint32_t key_count,
     const void* this_qmd_handle,
     const int8_t* that_buff,
-    const uint32_t that_entry_idx,
-    const uint32_t that_entry_count,
-    const uint32_t row_size_bytes,
+    const uint64_t that_entry_idx,
+    const uint64_t that_entry_count,
+    const uint64_t row_size_bytes,
     int64_t** buff_out,
     uint8_t* empty) {
   const auto& this_qmd = *reinterpret_cast<const QueryMemoryDescriptor*>(this_qmd_handle);
@@ -502,19 +507,7 @@ extern "C" RUNTIME_EXPORT void get_group_value_reduction_rt(
 }
 
 extern "C" RUNTIME_EXPORT uint8_t check_watchdog_rt(const size_t sample_seed) {
-  if (UNLIKELY(g_enable_dynamic_watchdog && (sample_seed & 0x3F) == 0 &&
-               dynamic_watchdog())) {
-    return true;
-  }
-  return false;
-}
-
-extern "C" uint8_t check_interrupt_rt(const size_t sample_seed) {
-  // this func is called iff we enable runtime query interrupt
-  if (UNLIKELY((sample_seed & 0xFFFF) == 0 && check_interrupt())) {
-    return true;
-  }
-  return false;
+  return (sample_seed & 0x3F) == 0 && g_enable_dynamic_watchdog && dynamic_watchdog();
 }
 
 ResultSetReductionJIT::ResultSetReductionJIT(const QueryMemoryDescriptor& query_mem_desc,
@@ -636,6 +629,15 @@ void ResultSetReductionJIT::isEmpty(const ReductionCode& reduction_code) const {
   auto ir_is_empty = reduction_code.ir_is_empty.get();
   CHECK(is_aggregate_query(query_mem_desc_.getQueryDescriptionType()));
   CHECK(!query_mem_desc_.didOutputColumnar());
+  if (query_mem_desc_.getQueryDescriptionType() ==
+      QueryDescriptionType::NonGroupedAggregate) {
+    // There is always one partial, including for empty input. Its first
+    // physical word is aggregate data, not a hash key or occupancy marker.
+    // Reduction IR has integer literals, but no interpreter/JIT i1 literal.
+    const auto zero = ir_is_empty->addConstant<ConstantInt>(0, Type::Int32);
+    ir_is_empty->add<Ret>(ir_is_empty->add<ICmp>(ICmp::Predicate::NE, zero, zero, ""));
+    return;
+  }
   Value* key{nullptr};
   Value* empty_key_val{nullptr};
   const auto keys_ptr = ir_is_empty->arg(0);
@@ -723,6 +725,26 @@ void ResultSetReductionJIT::reduceOneEntryTargetsNoCollisions(
        ++target_logical_idx) {
     const auto& target_info = targets_[target_logical_idx];
     const auto& slots_for_col = col_slot_context.getSlotsForCol(target_logical_idx);
+    if (is_wide_decimal_aggregate(target_info.wide_decimal_layout)) {
+      const auto n = wide_decimal_slot_count(target_info.wide_decimal_layout);
+      CHECK_EQ(n, slots_for_col.size());
+      for (const auto slot : slots_for_col) {
+        CHECK_EQ(query_mem_desc_.getPaddedSlotWidthBytes(slot), sizeof(int64_t));
+      }
+      ir_reduce_one_entry->add<Call>(
+          wide_decimal_aggregate::merge_name(target_info.wide_decimal_layout) +
+              "_row_shared",
+          std::vector<const Value*>{this_targets_ptr, that_targets_ptr},
+          "");
+      const auto off =
+          ir_reduce_one_entry->addConstant<ConstantInt>(n * sizeof(int64_t), Type::Int32);
+      this_targets_ptr = ir_reduce_one_entry->add<GetElementPtr>(
+          this_targets_ptr, off, "after_wide_sum_dst");
+      that_targets_ptr = ir_reduce_one_entry->add<GetElementPtr>(
+          that_targets_ptr, off, "after_wide_sum_src");
+      init_agg_val_idx += n;
+      continue;
+    }
     Value* this_ptr2{nullptr};
     Value* that_ptr2{nullptr};
 
@@ -868,8 +890,11 @@ void ResultSetReductionJIT::reduceOneEntryNoCollisionsIdx(
   const auto serialized_varlen_buffer_arg = ir_reduce_one_entry_idx->arg(6);
   const auto row_bytes = ir_reduce_one_entry_idx->addConstant<ConstantInt>(
       get_row_bytes(query_mem_desc_), Type::Int64);
-  const auto entry_idx_64 = ir_reduce_one_entry_idx->add<Cast>(
-      Cast::CastOp::SExt, entry_idx, Type::Int64, "entry_idx_64");
+  const auto entry_idx_64 =
+      entry_idx->type() == Type::Int64
+          ? entry_idx
+          : ir_reduce_one_entry_idx->add<Cast>(
+                Cast::CastOp::SExt, entry_idx, Type::Int64, "entry_idx_64");
   const auto row_off_in_bytes = ir_reduce_one_entry_idx->add<BinaryOperator>(
       BinaryOperator::BinaryOp::Mul, entry_idx_64, row_bytes, "row_off_in_bytes");
   const auto this_row_ptr = ir_reduce_one_entry_idx->add<GetElementPtr>(
@@ -903,8 +928,11 @@ void ResultSetReductionJIT::reduceOneEntryBaselineIdx(
   const auto serialized_varlen_buffer_arg = ir_reduce_one_entry_idx->arg(6);
   const auto row_bytes = ir_reduce_one_entry_idx->addConstant<ConstantInt>(
       get_row_bytes(query_mem_desc_), Type::Int64);
-  const auto that_entry_idx_64 = ir_reduce_one_entry_idx->add<Cast>(
-      Cast::CastOp::SExt, that_entry_idx, Type::Int64, "that_entry_idx_64");
+  const auto that_entry_idx_64 =
+      that_entry_idx->type() == Type::Int64
+          ? that_entry_idx
+          : ir_reduce_one_entry_idx->add<Cast>(
+                Cast::CastOp::SExt, that_entry_idx, Type::Int64, "that_entry_idx_64");
   const auto that_row_off_in_bytes =
       ir_reduce_one_entry_idx->add<BinaryOperator>(BinaryOperator::BinaryOp::Mul,
                                                    that_entry_idx_64,
@@ -986,11 +1014,10 @@ void generate_loop_body(For* for_loop,
   const auto that_entry_idx = for_loop->add<BinaryOperator>(
       BinaryOperator::BinaryOp::Add, for_loop->iter(), start_index, "that_entry_idx");
   const auto sample_seed =
-      for_loop->add<Cast>(Cast::CastOp::SExt, that_entry_idx, Type::Int64, "");
-  if (g_enable_dynamic_watchdog || g_enable_non_kernel_time_query_interrupt) {
-    const auto checker_rt_name =
-        g_enable_dynamic_watchdog ? "check_watchdog_rt" : "check_interrupt_rt";
-    const auto error_code = g_enable_dynamic_watchdog ? WATCHDOG_ERROR : INTERRUPT_ERROR;
+      that_entry_idx->type() == Type::Int64
+          ? that_entry_idx
+          : for_loop->add<Cast>(Cast::CastOp::SExt, that_entry_idx, Type::Int64, "");
+  const auto add_checker = [&](const char* checker_rt_name, int error_code) {
     const auto checker_triggered = for_loop->add<ExternalCall>(
         checker_rt_name, Type::Int8, std::vector<const Value*>{sample_seed}, "");
     const auto interrupt_triggered_bool =
@@ -1002,6 +1029,13 @@ void generate_loop_body(For* for_loop,
         interrupt_triggered_bool,
         ir_reduce_loop->addConstant<ConstantInt>(error_code, Type::Int32),
         "");
+  };
+  if (g_enable_non_kernel_time_query_interrupt) {
+    add_checker("check_interrupt_rt",
+                static_cast<int32_t>(heavyai::ErrorCode::INTERRUPTED));
+  }
+  if (g_enable_dynamic_watchdog) {
+    add_checker("check_watchdog_rt", WATCHDOG_ERROR);
   }
   const auto reduce_rc =
       for_loop->add<Call>(ir_reduce_one_entry_idx,
@@ -1067,6 +1101,17 @@ void ResultSetReductionJIT::reduceOneSlot(Value* this_ptr1,
   const bool float_argument_input = takes_float_argument(target_info);
   const auto chosen_bytes = result_set::get_width_for_slot(
       target_slot_idx, float_argument_input, query_mem_desc_);
+  if (is_wide_decimal_aggregate(target_info.wide_decimal_layout)) {
+    // Baseline row buffers are indexed in 64-bit slots. The perfect-hash
+    // emitter advances its byte pointers separately above.
+    CHECK_EQ(chosen_bytes, sizeof(int64_t));
+    ir_reduce_one_entry->add<Call>(
+        wide_decimal_aggregate::merge_name(target_info.wide_decimal_layout) +
+            "_row_shared",
+        std::vector<const Value*>{this_ptr1, that_ptr1},
+        "");
+    return;
+  }
   CHECK_LT(init_agg_val_idx, target_init_vals_.size());
   auto init_val = target_init_vals_[init_agg_val_idx];
   if (target_info.is_agg &&
@@ -1316,7 +1361,8 @@ std::string ResultSetReductionJIT::cacheKey() const {
   const auto targets_key = boost::algorithm::join(targets_strings, ", ");
   std::ostringstream oss;
   oss << query_mem_desc_.reductionKey() << "|" << target_init_vals_key << "|"
-      << targets_key;
+      << targets_key << "|dynamic_watchdog=" << g_enable_dynamic_watchdog
+      << "|non_kernel_interrupt=" << g_enable_non_kernel_time_query_interrupt;
   return oss.str();
 }
 
@@ -1324,6 +1370,10 @@ ReductionCode GpuReductionHelperJIT::codegen() const {
   const auto hash_type = query_mem_desc_.getQueryDescriptionType();
   auto reduction_code = setup_functions_ir(hash_type);
   CHECK(hash_type == QueryDescriptionType::GroupByPerfectHash);
+  if (!query_mem_desc_.hasKeylessHash()) {
+    CHECK_EQ(query_mem_desc_.getEffectiveKeyWidth(), sizeof(int64_t));
+    reduction_code.shared_group_key_count = query_mem_desc_.getGroupbyColCount();
+  }
   isEmpty(reduction_code);
   reduceOneEntryNoCollisions(reduction_code);
   reduceOneEntryNoCollisionsIdx(reduction_code);
@@ -1334,6 +1384,7 @@ ReductionCode GpuReductionHelperJIT::codegen() const {
   // CHECK(executor->thread_id_ == logger::thread_id());  // do we need compilation mutex?
   cgen_state->set_module_shallow_copy(executor->get_rt_module());
   reduction_code.module = cgen_state->module_;
+  reduction_code.module->setTargetTriple("nvptx64-nvidia-cuda");
 
   AUTOMATIC_IR_METADATA(cgen_state);
   auto ir_is_empty = create_llvm_function(reduction_code.ir_is_empty.get(), cgen_state);

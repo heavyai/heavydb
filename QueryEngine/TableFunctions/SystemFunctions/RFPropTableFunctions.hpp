@@ -19,6 +19,7 @@
 #include <tbb/parallel_sort.h>
 #include <boost/timer/timer.hpp>
 
+#include "QueryEngine/CpuKernelInterrupt.h"
 #include "QueryEngine/TableFunctions/SystemFunctions/GeoRasterTableFunctions.hpp"
 #include "QueryEngine/TableFunctions/SystemFunctions/Shared/TableFunctionsCommon.hpp"
 #include "QueryEngine/heavydbTypes.h"
@@ -1234,7 +1235,9 @@ TEMPLATE_NOINLINE int32_t tf_rf_prop_max_signal__cpu_template(
     tbb::parallel_for(
         tbb::blocked_range<int64_t>(
             partition_info.first_valid_element, num_rf_sources, tbb_loop_grain_size),
-        [&](const tbb::blocked_range<int64_t>& r) {
+        [&, owner = CpuKernelInterruptScope::current()](
+            const tbb::blocked_range<int64_t>& r) {
+          CpuKernelInterruptScope bind(owner);
           std::vector<T1> local_max_signal_dbms(num_local_bins, numeric_min_sentinel);
           std::vector<S> local_max_signal_dbms_source_ids(num_local_bins,
                                                           integer_null_sentinel);
@@ -1769,7 +1772,9 @@ TEMPLATE_NOINLINE int32_t tf_rf_prop_max_signal__cpu_template(
     tbb::parallel_for(
         tbb::blocked_range<int64_t>(
             partition_info.first_valid_element, num_rf_sources, tbb_loop_grain_size),
-        [&](const tbb::blocked_range<int64_t>& r) {
+        [&, owner = CpuKernelInterruptScope::current()](
+            const tbb::blocked_range<int64_t>& r) {
+          CpuKernelInterruptScope bind(owner);
           std::vector<T1> local_max_signal_dbms(num_local_bins, numeric_min_sentinel);
           std::vector<S> local_max_signal_dbms_source_ids(num_local_bins,
                                                           integer_null_sentinel);

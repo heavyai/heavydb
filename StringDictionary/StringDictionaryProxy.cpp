@@ -194,6 +194,12 @@ int32_t StringDictionaryProxy::getOrAddTransient(std::string_view const sv) {
   return getOrAddTransientImpl<std::string_view const>(sv);
 }
 
+int32_t StringDictionaryProxy::getOrAddTransientEmpty() {
+  // Empty text cannot have a persisted ID. Do not recover the storage hash to look it up.
+  std::lock_guard<std::shared_mutex> lock(rw_mutex_);
+  return getOrAddTransientUnlocked(std::string_view{});
+}
+
 int32_t StringDictionaryProxy::getIdOfString(const std::string& str) const {
   std::shared_lock<std::shared_mutex> read_lock(rw_mutex_);
   auto const str_id = getIdOfStringFromClient(str);
@@ -386,7 +392,20 @@ StringDictionaryProxy::buildIntersectionTranslationMapToOtherProxyUnlocked(
   size_t num_transient_strings_not_translated = 0UL;
   if (num_transient_entries) {
     std::vector<std::string> transient_lookup_strings(num_transient_entries);
-    if (string_ops.size()) {
+    std::vector<std::pair<size_t, int32_t>> empty_results;
+    if (string_ops.canReturnEmptyString()) {
+      const auto empty_id =
+          dest_proxy->lookupTransientStringUnlocked(std::string_view(""));
+      for (size_t idx = 0; idx < num_transient_entries; ++idx) {
+        auto result = string_ops.evalNullable(
+            *transient_string_vec_[num_transient_entries - idx - 1]);
+        if (result.str.empty()) {
+          empty_results.emplace_back(
+              idx, result.is_null ? inline_int_null_value<int32_t>() : empty_id);
+        }
+        transient_lookup_strings[idx] = std::move(result.str);
+      }
+    } else if (string_ops.size()) {
       std::transform(transient_string_vec_.cbegin(),
                      transient_string_vec_.cend(),
                      transient_lookup_strings.rbegin(),
@@ -396,6 +415,13 @@ StringDictionaryProxy::buildIntersectionTranslationMapToOtherProxyUnlocked(
                      transient_string_vec_.cend(),
                      transient_lookup_strings.rbegin(),
                      [](std::string const* ptr) { return *ptr; });
+      // An existing transient empty string is a value, not the storage NULL marker.
+      const auto empty_id = lookupTransientStringUnlocked(std::string_view{});
+      if (empty_id != StringDictionary::INVALID_STR_ID) {
+        empty_results.emplace_back(
+            empty_id - id_map.domainStart(),
+            dest_proxy->lookupTransientStringUnlocked(std::string_view{}));
+      }
     }
 
     // This lookup may have a different snapshot of
@@ -410,6 +436,12 @@ StringDictionaryProxy::buildIntersectionTranslationMapToOtherProxyUnlocked(
 
     num_transient_strings_not_translated =
         dest_proxy->getTransientBulkImpl(transient_lookup_strings, id_map.data(), false);
+    for (const auto& [idx, id] : empty_results) {
+      num_transient_strings_not_translated -=
+          id_map.data()[idx] == StringDictionary::INVALID_STR_ID;
+      id_map.data()[idx] = id;
+      num_transient_strings_not_translated += id == StringDictionary::INVALID_STR_ID;
+    }
   }
 
   // Now map strings in dictionary
@@ -512,12 +544,19 @@ StringDictionaryProxy::IdMap StringDictionaryProxy::buildUnionTranslationMapToOt
     std::unordered_set<std::string> initial_transient_strings;
     initial_transient_strings.reserve(initial_transient_count);
     std::vector<std::string> transformed_transient_strings;
+    std::vector<std::pair<size_t, int32_t>> empty_results;
     transformed_transient_strings.reserve(initial_transient_count);
     for (size_t transient_idx = 0; transient_idx < initial_transient_count;
          ++transient_idx) {
       const auto& transient_string = *transient_string_vec_[transient_idx];
       initial_transient_strings.insert(transient_string);
-      transformed_transient_strings.push_back(string_ops(transient_string));
+      auto result = string_ops.evalNullable(transient_string);
+      if (string_ops.canReturnEmptyString() && result.str.empty()) {
+        empty_results.emplace_back(transient_idx,
+                                   result.is_null ? inline_int_null_value<int32_t>()
+                                                  : StringDictionary::INVALID_STR_ID);
+      }
+      transformed_transient_strings.push_back(std::move(result.str));
     }
 
     size_t num_untranslated_strings{0};
@@ -536,6 +575,9 @@ StringDictionaryProxy::IdMap StringDictionaryProxy::buildUnionTranslationMapToOt
         std::vector<int32_t> persisted_transient_ids(initial_transient_count);
         string_dict_->getBulk(
             transformed_transient_strings, persisted_transient_ids.data(), generation_);
+        for (const auto& [idx, id] : empty_results) {
+          persisted_transient_ids[idx] = id;
+        }
         for (size_t transient_idx = 0; transient_idx < initial_transient_count;
              ++transient_idx) {
           const auto& transformed_string = transformed_transient_strings[transient_idx];
@@ -623,6 +665,7 @@ StringDictionaryProxy::IdMap StringDictionaryProxy::buildUnionTranslationMapToOt
             string_dict_->getStringsForRange(0, map_domain_end, string_ops, mask_functor);
 
         tbb::concurrent_unordered_set<std::string> unique_strings;
+        const bool can_return_empty = string_ops.canReturnEmptyString();
 
         tbb::parallel_for(tbb::blocked_range<int32_t>(0, map_domain_end),
                           [&](const tbb::blocked_range<int32_t>& range) {
@@ -631,7 +674,8 @@ StringDictionaryProxy::IdMap StringDictionaryProxy::buildUnionTranslationMapToOt
                                  ++source_string_id) {
                               const auto& processed_string =
                                   processed_strings[source_string_id];
-                              if (!processed_string.empty()) {
+                              if (!processed_string.empty() ||
+                                  (can_return_empty && mask_functor(source_string_id))) {
                                 unique_strings.insert(processed_string);
                               }
                             }
@@ -656,7 +700,7 @@ StringDictionaryProxy::IdMap StringDictionaryProxy::buildUnionTranslationMapToOt
                      ++source_string_id) {
                   if (id_map[source_string_id] == StringDictionary::INVALID_STR_ID) {
                     const auto& processed_string = processed_strings[source_string_id];
-                    if (!processed_string.empty()) {
+                    if (!processed_string.empty() || can_return_empty) {
                       id_map[source_string_id] =
                           dest_proxy->lookupTransientStringUnlocked(processed_string);
                     }
@@ -864,6 +908,26 @@ size_t StringDictionaryProxy::storageEntryCount() const {
   return num_storage_entries;
 }
 
+std::pair<const char*, size_t> StringDictionaryProxy::getStringBytesIfVisible(
+    const int32_t id) const noexcept {
+  if (id >= 0) {
+    if (generation_ >= 0 && id >= generation_) {
+      return {nullptr, 0};
+    }
+    return string_dict_->getStringBytesIfPresent(id);
+  }
+  if (id == inline_int_null_value<int32_t>() || id == StringDictionary::INVALID_STR_ID) {
+    return {nullptr, 0};
+  }
+  const auto index = transientIdToIndex(id);
+  std::shared_lock<std::shared_mutex> lock(rw_mutex_);
+  if (index >= transient_string_vec_.size()) {
+    return {nullptr, 0};
+  }
+  const auto* value = transient_string_vec_[index];
+  return {value->data(), value->size()};
+}
+
 size_t StringDictionaryProxy::transientEntryCountUnlocked() const {
   // CHECK_LE(num_storage_entries,
   // static_cast<size_t>(std::numeric_limits<int32_t>::max()));
@@ -989,33 +1053,20 @@ size_t StringDictionaryProxy::getTransientBulkImpl(
     return num_strings_not_found;
   }
   // StringDictionary::getBulk returns the number of strings not found
-  if (string_dict_->getBulk(strings, string_ids, generation_) == 0UL) {
+  const auto missing = string_dict_->getBulk(strings, string_ids, generation_);
+  if (!missing) {
     return 0UL;
   }
-
-  // If here, dictionary could not find at least 1 target string,
-  // now look these up in the transient dictionary
-  // transientLookupBulk returns the number of strings not found
-  return transientLookupBulk(strings, string_ids, take_read_lock);
-}
-
-template <typename String>
-size_t StringDictionaryProxy::transientLookupBulk(
-    const std::vector<String>& lookup_strings,
-    int32_t* string_ids,
-    const bool take_read_lock) const {
-  const size_t num_strings = lookup_strings.size();
   auto read_lock = take_read_lock ? std::shared_lock<std::shared_mutex>(rw_mutex_)
                                   : std::shared_lock<std::shared_mutex>();
-
-  if (num_strings == static_cast<size_t>(0) || transient_str_to_int_.empty()) {
-    return 0UL;
+  if (transient_str_to_int_.empty()) {
+    return missing;
   }
   constexpr size_t tbb_parallel_threshold{20000};
   if (num_strings < tbb_parallel_threshold) {
-    return transientLookupBulkUnlocked(lookup_strings, string_ids);
+    return transientLookupBulkUnlocked(strings, string_ids);
   } else {
-    return transientLookupBulkParallelUnlocked(lookup_strings, string_ids);
+    return transientLookupBulkParallelUnlocked(strings, string_ids);
   }
 }
 

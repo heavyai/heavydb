@@ -21,6 +21,7 @@
 #include "QueryEngine/Descriptors/RowSetMemoryOwner.h"
 #include "QueryEngine/ExpressionRange.h"
 #include "QueryEngine/InputMetadata.h"
+#include "QueryEngine/JoinHashTable/DictionaryJoinMarker.h"
 #include "QueryEngine/JoinHashTable/HashJoin.h"
 #include "QueryEngine/JoinHashTable/PerfectHashTable.h"
 
@@ -175,8 +176,10 @@ class PerfectJoinHashTable : public HashJoin {
                        const HashTableBuildDagMap& hashtable_build_dag_map,
                        const TableIdToNodeMap& table_id_to_node_map,
                        const size_t rowid_size,
+                       const DictionaryJoinMarker marker,
                        const InnerOuterStringOpInfos& inner_outer_string_op_infos = {})
       : qual_bin_oper_(qual_bin_oper)
+      , marker_(marker)
       , join_type_(join_type)
       , col_var_(std::dynamic_pointer_cast<Analyzer::ColumnVar>(col_var->deep_copy()))
       , query_infos_(query_infos)
@@ -227,6 +230,8 @@ class PerfectJoinHashTable : public HashJoin {
 
   bool isBitwiseEq() const override;
 
+  bool usesTranslatedSlot() const;
+
   size_t getComponentBufferSize() const noexcept override;
 
   void copyCpuHashTableToGpu(std::shared_ptr<PerfectHashTable>& cpu_hash_table,
@@ -260,6 +265,7 @@ class PerfectJoinHashTable : public HashJoin {
   }
 
   std::shared_ptr<Analyzer::BinOper> qual_bin_oper_;
+  const DictionaryJoinMarker marker_;
   const JoinType join_type_;
   std::shared_ptr<Analyzer::ColumnVar> col_var_;
   const std::vector<InputTableInfo>& query_infos_;
@@ -292,7 +298,8 @@ class PerfectJoinHashTable : public HashJoin {
 bool needs_dictionary_translation(
     const InnerOuter& inner_outer_col_pair,
     const InnerOuterStringOpInfos& inner_outer_string_op_infos,
-    const Executor* executor);
+    const Executor* executor,
+    const TableIdToNodeMap& table_id_to_node_map);
 
 inline Data_Namespace::MemoryLevel get_effective_memory_level(
     const Data_Namespace::MemoryLevel memory_level,
@@ -312,6 +319,14 @@ std::vector<Fragmenter_Namespace::FragmentInfo> only_shards_for_device(
 const InputTableInfo& get_inner_query_info(
     const shared::TableKey& inner_table_key,
     const std::vector<InputTableInfo>& query_infos);
+
+size_t get_hash_join_table_num_tuples(const Fragmenter_Namespace::TableInfo& table_info);
+
+size_t get_hash_join_fragment_num_tuples(
+    const Fragmenter_Namespace::TableInfo& table_info);
+
+size_t get_hash_join_table_slot_count(const Fragmenter_Namespace::TableInfo& table_info,
+                                      const Data_Namespace::MemoryLevel memory_level);
 
 size_t get_entries_per_device(const size_t total_entries,
                               const size_t shard_count,

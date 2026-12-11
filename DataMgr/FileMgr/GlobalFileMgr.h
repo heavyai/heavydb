@@ -141,9 +141,6 @@ class GlobalFileMgr : public AbstractBufferMgr {  // implements
   void prepareTableStorageRewrite(const int32_t db_id,
                                   const int32_t table_id,
                                   const int32_t max_rollback_epochs);
-  StorageRewriteStats rewriteStoragePayloadsWithPrefix(
-      const ChunkKey& key_prefix,
-      const NativeStorageCompressionConfig& compression_config);
 
   static constexpr int32_t db_version_{2};
 

@@ -16,6 +16,7 @@
 #include "Catalog/ColumnDescriptor.h"
 #include "CudaMgr/CudaMgr.h"
 #include "DataMgr/Allocators/ArenaAllocator.h"
+#include "DataMgr/Allocators/CudaAllocator.h"
 #include "DataMgr/Chunk/Chunk.h"
 #include "DataMgr/DataMgr.h"
 #include "TestHelpers.h"
@@ -122,6 +123,27 @@ TEST_F(DataMgrTest, CpuAndGpuMemPoolSizeNotMultipleOfPageSize) {
   sys_params.cpu_buffer_mem_bytes = (page_size * 3) + 1;
   sys_params.gpu_buffer_mem_bytes = (page_size * 3) + 1;
   resetDataMgr(sys_params);
+}
+
+TEST_F(DataMgrTest, KernelParameterAllocationsStayAlignedOnOddPages) {
+#ifdef HAVE_CUDA
+  SystemParameters params;
+  params.buffer_page_size = 11;
+  params.min_gpu_slab_size = params.max_gpu_slab_size = params.default_gpu_slab_size =
+      4096;
+  params.gpu_buffer_mem_bytes = 4096;
+  resetDataMgr(params);
+  if (!data_mgr_->getCudaMgr() || data_mgr_->getCudaMgr()->getDeviceCount() == 0) {
+    GTEST_SKIP() << "requires native GPU";
+  }
+  CudaAllocator allocator(data_mgr_.get(), 0, nullptr);
+  ASSERT_NE(nullptr, allocator.alloc(1));
+  auto* params_block = allocator.alloc(3 * sizeof(int64_t));
+  ASSERT_NE(nullptr, params_block);
+  EXPECT_EQ(0u, reinterpret_cast<uintptr_t>(params_block) % alignof(int64_t));
+#else
+  GTEST_SKIP() << "requires CUDA";
+#endif
 }
 
 int main(int argc, char** argv) {

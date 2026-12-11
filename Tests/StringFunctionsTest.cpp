@@ -596,11 +596,103 @@ TEST_P(StringFunctionTest, SplitPart) {
       {{"803"}, {"803"}, {"614"}, {"614"}});
 }
 
+TEST_P(StringFunctionTest, SplitPartMissingIsNull) {
+  const std::string drop = "DROP TABLE IF EXISTS split_part_nulls;";
+  ScopeGuard cleanup = [&] { sql(drop); };
+  for (const int width : {32, 8}) {
+    SCOPED_TRACE(width);
+    sql(drop);
+    const auto enc = " ENCODING DICT(" + std::to_string(width) + ")";
+    sql("CREATE TABLE split_part_nulls(id INT NOT NULL, s TEXT NOT NULL" + enc +
+        ", n TEXT" + enc + ");");
+    sql("INSERT INTO split_part_nulls VALUES "
+        "(1,'a.b','a.b'),(2,'solo','solo'),(3,'c.d',NULL);");
+
+    TQueryResult counts;
+    sql(counts, "SELECT COUNT(SPLIT_PART(s,'.',3)) FROM split_part_nulls;");
+    ASSERT_EQ(size_t(1), counts.row_set.columns.size());
+    ASSERT_EQ(std::vector<int64_t>{0}, counts.row_set.columns.front().data.int_col);
+
+    const std::string source =
+        " FROM (SELECT id,SPLIT_PART(s,'.',2) AS x,SPLIT_PART(n,'.',2) AS y "
+        "FROM split_part_nulls) p";
+    sqlAndCompareResult("SELECT id,x,x IS NULL,y,y IS NULL" + source + " ORDER BY id;",
+                        {{i(1), "b", False, "b", False},
+                         {i(2), Null, True, Null, True},
+                         {i(3), "d", False, Null, True}});
+    sqlAndCompareResult("SELECT COUNT(*),COUNT(x),COUNT(y)" + source + ";",
+                        {{i(3), i(2), i(1)}});
+  }
+}
+
 TEST_P(StringFunctionTest, SplitPartNegativeIndex) {
   sqlAndCompareResult(
       "select split_part(us_phone_number, '-', -1) from "
       "string_function_test_people order by id asc;",
       {{"2144"}, {"8244"}, {"9814"}, {"2282"}});
+}
+
+TEST_P(StringFunctionTest, SplitPartPresentEmptyField) {
+  const std::string table = "split_part_fields";
+  const auto drop = "DROP TABLE IF EXISTS " + table + ";";
+  ScopeGuard cleanup = [&] { sql(drop); };
+  for (const int width : {32, 8}) {
+    SCOPED_TRACE(width);
+    sql(drop);
+    const auto enc = " ENCODING DICT(" + std::to_string(width) + ")";
+    sql("CREATE TABLE " + table + "(id INT NOT NULL,s TEXT NOT NULL" + enc + ",n TEXT" +
+        enc + ");");
+    sql("INSERT INTO " + table +
+        " VALUES (1,'a..b','a..b'),(2,'a.b','a.b'),(3,'x','x');");
+    if (width == 32) {
+      sqlAndCompareResult("SELECT UPPER(s),LOWER(n) FROM " + table + " WHERE id=2;",
+                          {{"A.B", "a.b"}});
+    }
+    const auto source = [&](int part, const std::string& tail = "") {
+      const auto args = ",'.'," + std::to_string(part) + ")";
+      return " FROM (SELECT id,SPLIT_PART(s" + args + " AS x,SPLIT_PART(n" + args +
+             " AS y FROM " + table + tail + ") p";
+    };
+    for (const int part : {2, -2}) {
+      const auto from = source(part);
+      TQueryResult counts;
+      sql(counts, "SELECT COUNT(x), COUNT(y)" + from + ";");
+      ASSERT_EQ(size_t(2), counts.row_set.columns.size());
+      for (const auto& col : counts.row_set.columns) {
+        ASSERT_EQ(std::vector<int64_t>{2}, col.data.int_col);
+      }
+      const std::string word = part > 0 ? "b" : "a";
+      sqlAndCompareResult("SELECT id,x,x IS NULL,y,y IS NULL" + from + " ORDER BY id;",
+                          {{i(1), "", False, "", False},
+                           {i(2), word, False, word, False},
+                           {i(3), Null, True, Null, True}});
+    }
+    sql("INSERT INTO " + table + " VALUES (4,'.q','.q'),(5,'q.','q.'),(6,'',NULL);");
+    sqlAndCompareResult(
+        "SELECT x,x IS NULL,y,y IS NULL" + source(1) + " WHERE id>=4 ORDER BY id;",
+        {{"", False, "", False}, {"q", False, "q", False}, {"", False, Null, True}});
+    sqlAndCompareResult("SELECT x,y" + source(2) + " WHERE id>=4 ORDER BY id;",
+                        {{"q", "q"}, {"", ""}, {Null, Null}});
+    sqlAndCompareResult("SELECT x,y" + source(-2) + " WHERE id>=4 ORDER BY id;",
+                        {{"", ""}, {"q", "q"}, {Null, Null}});
+    for (const auto tail : {" WHERE id<=3", " ORDER BY id LIMIT 3"}) {
+      const auto from = source(2, tail);
+      sqlAndCompareResult("SELECT COUNT(UPPER(x)),COUNT(LOWER(y))" + from + ";",
+                          {{i(2), i(2)}});
+      sqlAndCompareResult(
+          "SELECT id,UPPER(x),UPPER(x) IS NULL,LOWER(y),LOWER(y) IS NULL" + from +
+              " ORDER BY id;",
+          {{i(1), "", False, "", False},
+           {i(2), "B", False, "b", False},
+           {i(3), Null, True, Null, True}});
+    }
+    sqlAndCompareResult("SELECT LOWER(n) FROM " + table + " WHERE id>=5 ORDER BY id;",
+                        {{"q."}, {Null}});
+  }
+  sqlAndCompareResult(
+      "SELECT SPLIT_PART('','.',1) IS NULL, SPLIT_PART('a..b','.',2) IS NULL, "
+      "SPLIT_PART('x','.',2) IS NULL;",
+      {{False, False, True}});
 }
 
 TEST_P(StringFunctionTest, SplitPartNonDelimiterMatch) {
@@ -628,6 +720,10 @@ TEST_P(StringFunctionTest, SplitPartLiteral) {
 
 TEST_P(StringFunctionTest, SplitPartLiteralNegativeIndex) {
   sqlAndCompareResult("select split_part('192.168.0.1', '.', -1);", {{"1"}});
+  sqlAndCompareResult("SELECT SPLIT_PART('aaa','aa',2), SPLIT_PART('aaa','aa',-1);",
+                      {{"a", "a"}});
+  sqlAndCompareResult("SELECT SPLIT_PART('aaa','aa',-2), SPLIT_PART('aaa','aa',-3);",
+                      {{"", Null}});
 }
 
 TEST_P(StringFunctionTest, SplitPartLiteralNullIndex) {
@@ -765,6 +861,31 @@ TEST_P(StringFunctionTest, RegexpSubstr2Args) {
        {"sue4tw@example.com"}});
 }
 
+TEST_P(StringFunctionTest, RegexpSubstrNoMatchIsNull) {
+  const std::string drop = "DROP TABLE IF EXISTS regexp_null_cases;";
+  sql(drop);
+  ScopeGuard cleanup = [&] { sql(drop); };
+  sql("CREATE TABLE regexp_null_cases(id INT NOT NULL,s TEXT NOT NULL ENCODING DICT(32),"
+      "n TEXT ENCODING DICT(32));");
+  sql("INSERT INTO regexp_null_cases VALUES (1,'ax',NULL),(2,'other','x');");
+
+  sqlAndCompareResult(
+      "SELECT COUNT(*),COUNT(REGEXP_SUBSTR(s,'never')),COUNT(REGEXP_MATCH(s,'never')),"
+      "COUNT(REGEXP_SUBSTR(s,'x')) FROM regexp_null_cases;",
+      {{i(2), i(0), i(0), i(1)}});
+  const std::string derived =
+      "(SELECT id,REGEXP_SUBSTR(s,'x') AS k,REGEXP_SUBSTR(n,'x') AS nk "
+      "FROM regexp_null_cases ORDER BY id LIMIT 2) p";
+  sqlAndCompareResult("SELECT id,k,k IS NULL,nk FROM " + derived + " ORDER BY id;",
+                      {{i(1), "x", False, Null}, {i(2), Null, True, "x"}});
+
+  const auto pairs =
+      "SELECT p.id,q.id FROM " + derived + ", regexp_null_cases q WHERE p.k ";
+  sqlAndCompareResult(pairs + "= q.n ORDER BY p.id,q.id;", {{i(1), i(2)}});
+  sqlAndCompareResult(pairs + "IS NOT DISTINCT FROM q.n ORDER BY p.id,q.id;",
+                      {{i(1), i(2)}, {i(2), i(1)}});
+}
+
 // 3rd arg is start position
 TEST_P(StringFunctionTest, RegexpSubstr3Args) {
   sqlAndCompareResult(
@@ -788,6 +909,28 @@ TEST_P(StringFunctionTest, RegexpSubstr4Args) {
        {"john_banks@mapd.com"},
        {"JOHN.WILSON@geops.net"},
        {"sue.smith@example.com"}});
+}
+
+TEST_P(StringFunctionTest, RegexpSubstrNegativeOccurrenceCaptures) {
+  const std::string drop = "DROP TABLE IF EXISTS regexp_capture_cases;";
+  sql(drop);
+  ScopeGuard cleanup = [&] { sql(drop); };
+  sql("CREATE TABLE regexp_capture_cases(id INT NOT NULL,s TEXT ENCODING DICT(32));");
+  sql("INSERT INTO regexp_capture_cases VALUES (1,'A1 B C333'),(2,'D44'),(3,NULL);");
+
+  const std::string prefix = "REGEXP_SUBSTR(s,'([A-Z])([0-9]+)?',1,";
+  const auto capture = [&](int occurrence, int group) {
+    return prefix + std::to_string(occurrence) + ",'ce'," + std::to_string(group) + ")";
+  };
+  sqlAndCompareResult("SELECT " + capture(-1, 2) + "," + capture(-2, 1) + "," +
+                          capture(-3, 1) + "," + capture(-4, 1) + "," + capture(-2, 2) +
+                          "," + capture(1, 2) + "," + prefix +
+                          "-1) FROM regexp_capture_cases ORDER BY id;",
+                      {{"333", "B", "A", Null, Null, "1", "C333"},
+                       {"44", Null, Null, Null, Null, "44", "D44"},
+                       {Null, Null, Null, Null, Null, Null, Null}});
+  sqlAndCompareResult("SELECT REGEXP_MATCH('Q7 R88','([A-Z])([0-9]+)',1,-2,'ce',2);",
+                      {{"7"}});
 }
 
 // 5th arg is regex params, 6th is sub-match index if 'e' is specified as regex param
@@ -968,6 +1111,38 @@ TEST_P(StringFunctionTest, JsonValue) {
       "select json_value(json_data_none, '$.factoids.gdp_per_cap_2015_2020[7]') "
       "from string_function_test_countries;",
       {{Null}, {Null}, {Null}, {Null}});
+}
+
+TEST_P(StringFunctionTest, JsonValueDistinguishesEmptyFromNull) {
+  const std::string table = "json_value_nulls";
+  const auto drop = "DROP TABLE IF EXISTS " + table + ";";
+  sql(drop);
+  ScopeGuard cleanup = [&] { sql(drop); };
+  sql("CREATE TABLE " + table +
+      " (i INT, d TEXT NOT NULL ENCODING DICT(8), s TEXT ENCODING NONE, "
+      "r TEXT ENCODING DICT(8));");
+  sql("INSERT INTO " + table +
+      R"( VALUES (1,'{"k":""}','{"k":""}','{"k":"v"}'),(2,'{}','{}','{}'),)"
+      R"((3,'{"k":null}','{"k":null}',NULL),(4,'{"k":"v"}','{"k":"v"}','{"k":""}'),)"
+      R"((5,'','',NULL);)");
+  for (const std::string col : {"d", "s"}) {
+    const auto value = "JSON_VALUE(" + col + ", '$.k')";
+    sqlAndCompareResult(
+        "SELECT " + value + ", " + value + " IS NULL FROM " + table + " ORDER BY i;",
+        {{"", False}, {Null, True}, {Null, True}, {"v", False}, {Null, True}});
+  }
+  sqlAndCompareResult(R"(SELECT JSON_VALUE('{"k":""}','$.k') IS NULL;)", {{False}});
+  sqlAndCompareResult(
+      "SELECT JSON_VALUE(TRIM(d),'$.k'), JSON_VALUE('{\"k\":\"v\"}' || d,'$.k') FROM " +
+          table + " WHERE i=5;",
+      {{Null, "v"}});
+  sqlAndCompareResult("SELECT JSON_VALUE(r.d,'$.k') FROM " + table + " l LEFT JOIN " +
+                          table + " r ON l.i = r.i ORDER BY l.i;",
+                      {{""}, {Null}, {Null}, {"v"}, {Null}});
+  sqlAndCompareResult(
+      "SELECT l.i,r.i FROM " + table + " l JOIN " + table +
+          " r ON JSON_VALUE(l.d,'$.k')=JSON_VALUE(r.r,'$.k') ORDER BY l.i;",
+      {{i(1), i(4)}, {i(4), i(1)}});
 }
 
 TEST_P(StringFunctionTest, JsonValueParseMode) {
@@ -1724,6 +1899,52 @@ TEST_P(StringFunctionTest, CaseStatement) {
   EXPECT_ANY_THROW(
       sql("select upper(case when name like 'United%' then 'The ' || name "
           "else name end) from string_function_test_countries order by id asc;"));
+}
+
+TEST_P(StringFunctionTest, CaseDictionaryEmptyAndNull) {
+  for (const int width : {8, 32}) {
+    SCOPED_TRACE(width);
+    const auto table = "case_dict_null_" + std::to_string(width);
+    const auto drop = "DROP TABLE IF EXISTS " + table + ";";
+    sql(drop);
+    ScopeGuard cleanup = [&] { sql(drop); };
+    const auto encoding = " ENCODING DICT(" + std::to_string(width) + ")";
+    sql("CREATE TABLE " + table + " (id INT NOT NULL, s TEXT NOT NULL" + encoding +
+        ", n TEXT" + encoding + ");");
+    sql("INSERT INTO " + table +
+        " VALUES (1,'',NULL),(2,'','ok'),(3,'kept','ok'),(4,'ignored',NULL);");
+
+    const auto source =
+        " FROM (SELECT id, s, CASE WHEN id < 4 THEN s ELSE NULL END AS x, "
+        "CASE WHEN id = 4 THEN NULL ELSE s END AS y, "
+        "CASE WHEN id < 4 THEN n ELSE NULL END AS z FROM " +
+        table + ") q";
+    sqlAndCompareResult("SELECT x, x IS NULL, y, y IS NULL, z IS NULL, s, s IS NULL" +
+                            source + " ORDER BY id;",
+                        {{"", False, "", False, True, "", False},
+                         {"", False, "", False, False, "", False},
+                         {"kept", False, "kept", False, False, "kept", False},
+                         {Null, True, Null, True, True, "ignored", False}});
+    sqlAndCompareResult("SELECT x = s, s <> y" + source + " ORDER BY id;",
+                        {{True, False}, {True, False}, {True, False}, {Null, Null}});
+    sqlAndCompareResult(
+        "SELECT id, v = s, s <> v, v IS NULL FROM "
+        "(SELECT id, s, CASE WHEN id = 4 THEN CAST(NULL AS TEXT) ELSE s END AS v FROM " +
+            table + " ORDER BY id DESC LIMIT 3) q ORDER BY id;",
+        {{i(2), True, False, False},
+         {i(3), True, False, False},
+         {i(4), Null, Null, True}});
+    sqlAndCompareResult(
+        "SELECT x, COUNT(*), COUNT(x)" + source + " GROUP BY x ORDER BY MIN(id);",
+        {{"", i(2), i(2)}, {"kept", i(1), i(1)}, {Null, i(1), i(0)}});
+
+    // Consume a stored group key across a LIMIT, not just a base column.
+    sqlAndCompareResult(
+        "SELECT COUNT(CASE WHEN first_id = 1 THEN s ELSE NULL END) FROM "
+        "(SELECT s, MIN(id) AS first_id FROM " +
+            table + " GROUP BY s ORDER BY first_id LIMIT 2) g;",
+        {{i(1)}});
+  }
 }
 
 TEST_P(StringFunctionTest, GroupBy) {

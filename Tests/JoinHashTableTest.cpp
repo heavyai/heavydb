@@ -7,14 +7,20 @@
 #include "Catalog/DBObject.h"
 #include "DataMgr/DataMgr.h"
 #include "Logger/Logger.h"
+#include "QueryEngine/ColumnFetcher.h"
+#include "QueryEngine/DataRecycler/HashtableRecycler.h"
 #include "QueryEngine/Execute.h"
 #include "QueryEngine/ExtensionFunctionsWhitelist.h"
 #include "QueryEngine/ExternalCacheInvalidators.h"
 #include "QueryEngine/JoinHashTable/BoundingBoxIntersectJoinHashTable.h"
 #include "QueryEngine/JoinHashTable/Builders/BaselineHashTableBuilder.h"
+#include "QueryEngine/JoinHashTable/Builders/PerfectHashTableBuilder.h"
+#include "QueryEngine/JoinHashTable/JoinColumnFetchPolicy.h"
 #include "QueryEngine/JoinHashTable/Runtime/HashJoinRuntime.h"
+#include "QueryEngine/RelAlgDag.h"
 #include "QueryEngine/ResultSet.h"
 #include "QueryRunner/QueryRunner.h"
+#include "Shared/scope.h"
 #include "Shared/thread_count.h"
 #include "TestHelpers.h"
 
@@ -43,6 +49,14 @@ using namespace TestHelpers;
 
 using QR = QueryRunner::QueryRunner;
 
+extern bool g_allow_cpu_retry;
+extern bool g_allow_query_step_cpu_retry;
+extern bool g_enable_result_reduction_pipeline;
+extern bool g_from_table_reordering;
+extern unsigned g_trivial_loop_join_threshold;
+extern bool g_use_hashtable_cache;
+extern bool g_use_query_resultset_cache;
+
 namespace {
 ExecutorDeviceType g_device_type;
 }
@@ -50,6 +64,28 @@ ExecutorDeviceType g_device_type;
 class Build : public TestHelpers::TbbPrivateServerKiller {};
 class MultiFragmentTest : public TestHelpers::TbbPrivateServerKiller {};
 class Other : public TestHelpers::TbbPrivateServerKiller {};
+
+TEST_F(Build, TemporaryProducerCacheLookupFollowsPipelinePolicy) {
+  ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline] {
+    g_enable_result_reduction_pipeline = pipeline;
+  };
+  const auto source = std::make_shared<RelLogicalValues>();
+  const RelSort sorted({}, 1, 0, source);
+  const shared::TableKey temp{3, -7};
+  const auto safe = [&](const TableIdToNodeMap& producers, bool translate = false) {
+    return HashtableRecycler::isSafeToCacheHashtable(producers, translate, {}, temp);
+  };
+  for (bool pipeline : {false, true}) {
+    g_enable_result_reduction_pipeline = pipeline;
+    SCOPED_TRACE(pipeline);
+    EXPECT_TRUE(safe({{{3, 7}, source.get()}}));
+    EXPECT_FALSE(safe({}));
+    EXPECT_EQ(pipeline, safe({{{0, 7}, source.get()}}));
+    EXPECT_FALSE(safe({{{0, 7}, &sorted}}));
+    EXPECT_FALSE(safe({{{3, 7}, &sorted}, {{0, 7}, source.get()}}));
+    EXPECT_FALSE(safe({{{3, 7}, source.get()}}, true));
+  }
+}
 
 template <typename Key>
 void checkEmptyBaselineSlots(Executor* executor, const bool gpu) {
@@ -123,6 +159,109 @@ TEST_F(Build, EmptyBaselineTableInitializesAllocatedSlots) {
   checkEmptyBaselineSlots<int64_t>(executor.get(), false);
 }
 
+TEST_F(Build, PerfectFillRespectsKeyRangeAndDictionaryDomain) {
+  const auto check_fill = [](std::array<int32_t, 3> keys, const int32_t* translation) {
+    std::array<int32_t, 4> storage{{91, -1, -1, 92}};
+    const JoinChunk chunk{reinterpret_cast<const int8_t*>(keys.data()), keys.size(), 0};
+    const JoinColumn column{reinterpret_cast<const int8_t*>(&chunk),
+                            sizeof(chunk),
+                            1,
+                            keys.size(),
+                            sizeof(int32_t)};
+    const JoinColumnTypeInfo type{
+        sizeof(int32_t), 4, 5, inline_int_null_value<int32_t>(), false, 0, Signed};
+    OneToOnePerfectJoinHashTableFillFuncArgs args{
+        storage.data() + 1, nullptr, -1, false, column, type, translation, 1, 2, 1};
+    EXPECT_EQ(0, fill_hash_join_buff(args, 0, 1));
+    EXPECT_EQ((std::array<int32_t, 4>{91, -1, 1, 92}), storage);
+  };
+  check_fill({3, 5, 6}, nullptr);
+  // Only ID 1 is in the declared translation domain [1,2). Its neighbors
+  // have backing storage too, so an erroneous lookup is visible in the result.
+  const std::array<int32_t, 3> map{{4, 5, 4}};
+  check_fill({0, 1, 2}, map.data() + 1);
+}
+
+TEST_F(Build, EmptyPerfectBuildInitializesItsNonemptyKeyRange) {
+  auto exec = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+  const Analyzer::ColumnVar key(SQLTypeInfo(kINT, false), shared::ColumnKey{1, 1, 1}, 0);
+  const auto range = ExpressionRange::makeIntRange(4, 6, 0, false);
+  for (const auto layout : {HashType::OneToOne, HashType::OneToMany}) {
+    PerfectJoinHashTableBuilder builder;
+    const PerfectHashTableEntryInfo info(3, 0, sizeof(int32_t), layout);
+    if (layout == HashType::OneToOne) {
+      builder.initOneToOneHashTableOnCpu({},
+                                         range,
+                                         false,
+                                         {&key, &key},
+                                         nullptr,
+                                         JoinType::INNER,
+                                         {3, 1},
+                                         info,
+                                         -1,
+                                         exec.get());
+    } else {
+      builder.initOneToManyHashTableOnCpu({},
+                                          range,
+                                          false,
+                                          {&key, &key},
+                                          nullptr,
+                                          JoinType::INNER,
+                                          {3, 1},
+                                          info,
+                                          -1,
+                                          exec.get());
+    }
+    auto table = builder.getHashTable();
+    const auto* slots = reinterpret_cast<const int32_t*>(table->getCpuBuffer());
+    ASSERT_TRUE(slots);
+    for (size_t i = 0; i < 3; ++i) {
+      EXPECT_EQ(-1, slots[i]);
+    }
+  }
+}
+
+TEST_F(Build, RankedPayloadReservesTheEmptyRowId) {
+  constexpr size_t invalid = UINT32_MAX;
+  const int32_t key{1};
+  const uint32_t bitmap{1}, rank{0}, offset{0};
+  const JoinColumnTypeInfo type{
+      sizeof(key), key, key, inline_int_null_value<int32_t>(), false, 0, Signed};
+  const auto filter = make_empty_join_column_filter();
+  for (const size_t row : {invalid - 1, invalid, invalid + 1}) {
+    SCOPED_TRACE(row);
+    const JoinChunk chunk{reinterpret_cast<const int8_t*>(&key), 1, row};
+    const JoinColumn col{
+        reinterpret_cast<const int8_t*>(&chunk), sizeof(chunk), 1, 1, sizeof(key)};
+    uint32_t payload = UINT32_MAX, count = 0;
+    uint64_t segment = reinterpret_cast<uint64_t>(&payload);
+    const auto check = [&](const char* layout, int result, bool many = false) {
+      SCOPED_TRACE(layout);
+      EXPECT_EQ(row < invalid ? 0 : -1, result);
+      EXPECT_EQ(row < invalid ? static_cast<uint32_t>(row) : UINT32_MAX, payload);
+      EXPECT_EQ(many && row < invalid ? 1u : 0u, count);
+      payload = UINT32_MAX;
+      count = 0;
+    };
+    check("one-to-one",
+          fill_ranked_bitmap_payload(
+              &payload, &bitmap, &rank, col, type, filter, 1, 1, 1, 1, 0, 1));
+    check("unique",
+          fill_ranked_bitmap_payload_unique(
+              &payload, &bitmap, &rank, col, type, 1, 1, 1, 1, 0, 1));
+    check("segmented",
+          fill_ranked_bitmap_payload_segmented(
+              &segment, 1, &bitmap, &rank, col, type, filter, 1, 1, 1, 1, 0, 1));
+    check("unique segmented",
+          fill_ranked_bitmap_payload_unique_segmented(
+              &segment, 1, &bitmap, &rank, col, type, 1, 1, 1, 1, 0, 1));
+    check("one-to-many segmented",
+          fill_ranked_bitmap_payload_one_to_many_segmented(
+              &segment, 1, &count, &offset, &bitmap, &rank, col, type, 1, 1, 1, 1, 0, 1),
+          true);
+  }
+}
+
 #ifdef HAVE_CUDA
 TEST_F(Build, EmptyGpuBaselineTableInitializesAllocatedSlots) {
   if (!QR::get()->gpusPresent()) {
@@ -144,7 +283,7 @@ TEST_F(Build, PerfectOneToOneNullSlotBoundary) {
     const std::array<int32_t, 4> keys{{min_key, min_key + 1, null_value, null_value}};
     for (const bool duplicate_null : {false, true}) {
       const size_t count = duplicate_null ? 4 : 3;
-      const JoinChunk chunk{reinterpret_cast<const int8_t*>(keys.data()), count};
+      const JoinChunk chunk{reinterpret_cast<const int8_t*>(keys.data()), count, 0};
       const JoinColumn column{reinterpret_cast<const int8_t*>(&chunk),
                               sizeof(chunk),
                               1,
@@ -166,12 +305,91 @@ TEST_F(Build, PerfectOneToOneNullSlotBoundary) {
                        << " semi=" << semi << " guard=" << guard);
           std::array<int32_t, 5> buffer{{guard, -1, -1, -1, guard}};
           const OneToOnePerfectJoinHashTableFillFuncArgs args{
-              buffer.data() + 1, nullptr, -1, semi, column, type_info, nullptr, 0, 1};
+              buffer.data() + 1, nullptr, -1, semi, column, type_info, nullptr, 0, 0, 1};
           EXPECT_EQ(duplicate_null && !semi ? -1 : 0,
                     fill_hash_join_buff_bitwise_eq(args, 0, 1));
           EXPECT_EQ((std::array<int32_t, 5>{{guard, 0, 1, 2, guard}}), buffer);
         }
       }
+    }
+  }
+}
+
+TEST_F(MultiFragmentTest, LinearizedIteratorBelongsToFetchingKernel) {
+  const auto cpu = ExecutorDeviceType::CPU;
+  QR::get()->runDDLStatement("DROP TABLE IF EXISTS iter_owners;");
+  QR::get()->runDDLStatement(
+      "CREATE TABLE iter_owners (s TEXT ENCODING NONE, a INT[]) WITH (fragment_size=2);");
+  ScopeGuard drop = [] { QR::get()->runDDLStatement("DROP TABLE iter_owners;"); };
+  QR::get()->runMultipleStatements(
+      "INSERT INTO iter_owners VALUES ('one', ARRAY[1]);"
+      "INSERT INTO iter_owners VALUES ('two', ARRAY[2]);"
+      "INSERT INTO iter_owners VALUES ('three', ARRAY[3,4]);",
+      cpu);
+
+  const auto cat = QR::get()->getCatalog();
+  const auto td = cat->getMetadataForTable("iter_owners");
+  ASSERT_TRUE(td);
+  const auto info = td->fragmenter->getFragmentsForQuery();
+  ASSERT_EQ(2u, info.fragments.size());
+  const shared::TableKey key{cat->getDatabaseId(), td->tableId};
+  const std::map<shared::TableKey, const TableFragments*> fragments{
+      {key, &info.fragments}};
+  const auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+  ColumnCacheMap cache;
+  ColumnFetcher fetcher(executor.get(), cache);
+  ScopeGuard release = [&] {
+    fetcher.freeLinearizedBuf();
+    fetcher.freeTemporaryCpuLinearizedIdxBuf();
+  };
+  for (const auto name : {"s", "a"}) {
+    SCOPED_TRACE(name);
+    const auto cd = cat->getMetadataForColumn(td->tableId, name);
+    ASSERT_TRUE(cd);
+    std::array<std::list<std::shared_ptr<Chunk_NS::Chunk>>, 3> chunks;
+    std::array<std::list<ChunkIter>, 3> iters;
+    for (size_t kernel = 0; kernel < iters.size(); ++kernel) {
+      const auto ptr = fetcher.linearizeColumnFragments(key,
+                                                        cd->columnId,
+                                                        fragments,
+                                                        chunks[kernel],
+                                                        iters[kernel],
+                                                        Data_Namespace::CPU_LEVEL,
+                                                        0,
+                                                        nullptr,
+                                                        kernel);
+      ASSERT_EQ(1u, iters[kernel].size());
+      auto& iter = iters[kernel].back();
+      ASSERT_EQ(ptr, reinterpret_cast<const int8_t*>(&iter));
+      EXPECT_EQ(iter.start_pos, iter.current_pos);
+      if (kernel == 0) {
+        // A caller's cursor must not become the cached starting position.
+        iter.current_pos = iter.end_pos;
+      }
+    }
+    auto& first = iters[0].back();
+    auto& second = iters[1].back();
+    ASSERT_NE(&first, &second);
+    EXPECT_EQ(first.start_pos, second.start_pos);
+    EXPECT_EQ(first.second_buf, second.second_buf);
+    ASSERT_EQ(3u, second.num_elems);
+    bool end{};
+    if (cd->columnType.is_array()) {
+      ArrayDatum value;
+      ChunkIter_get_nth(&second, 2, &value, &end);
+      ASSERT_FALSE(end);
+      ASSERT_FALSE(value.is_null);
+      ASSERT_EQ(2 * sizeof(int32_t), value.length);
+      std::array<int32_t, 2> actual;
+      std::memcpy(actual.data(), value.pointer, value.length);
+      EXPECT_EQ((std::array<int32_t, 2>{3, 4}), actual);
+    } else {
+      VarlenDatum value;
+      ChunkIter_get_nth(&second, 2, false, &value, &end);
+      ASSERT_FALSE(end);
+      ASSERT_FALSE(value.is_null);
+      EXPECT_EQ("three",
+                std::string(reinterpret_cast<char*>(value.pointer), value.length));
     }
   }
 }
@@ -1175,6 +1393,87 @@ TEST_F(MultiFragmentTest, KeyedOneToMany) {
       drop table if exists table3;
       drop table if exists table4;
     )");
+  }
+}
+
+TEST(JoinColumnFetch, PhysicalAndGroupedBuilds) {
+  ScopeGuard restore = [parallel = g_enable_parallel_join_column_fetch,
+                        pipeline = g_enable_result_reduction_pipeline,
+                        reorder = g_from_table_reordering,
+                        threshold = g_trivial_loop_join_threshold,
+                        ht_cache = g_use_hashtable_cache,
+                        rs_cache = g_use_query_resultset_cache,
+                        retry = g_allow_cpu_retry,
+                        step_retry = g_allow_query_step_cpu_retry] {
+    g_enable_parallel_join_column_fetch = parallel;
+    g_enable_result_reduction_pipeline = pipeline;
+    g_from_table_reordering = reorder;
+    g_trivial_loop_join_threshold = threshold;
+    g_use_hashtable_cache = ht_cache;
+    g_use_query_resultset_cache = rs_cache;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step_retry;
+  };
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = false;
+  g_use_query_resultset_cache = g_use_hashtable_cache = false;
+  g_from_table_reordering = false;
+  g_trivial_loop_join_threshold = 1;
+
+  const auto qr = QR::get();
+  auto drop = [&] {
+    qr->runDDLStatement("DROP TABLE IF EXISTS jcf_left;");
+    qr->runDDLStatement("DROP TABLE IF EXISTS jcf_right;");
+  };
+  drop();
+  ScopeGuard cleanup = drop;
+  for (const std::string name : {"jcf_left", "jcf_right"}) {
+    qr->runDDLStatement("CREATE TABLE " + name +
+                        "(k INT, x INT, v INT) WITH (fragment_size=2);");
+  }
+  qr->runSQL(
+      "INSERT INTO jcf_left VALUES "
+      "(1,4,10),(1,5,20),(2,4,30),(9,9,40),(1,4,50),(2,6,60);",
+      ExecutorDeviceType::CPU);
+  qr->runSQL("INSERT INTO jcf_right VALUES (1,4,2),(1,4,3),(1,5,7),(2,4,11),(2,7,13);",
+             ExecutorDeviceType::CPU);
+  using Rows = std::multiset<std::pair<int64_t, int64_t>>;
+  for (const auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    for (bool pipeline : {false, true}) {
+      g_enable_result_reduction_pipeline = pipeline;
+      for (bool parallel : {false, true}) {
+        g_enable_parallel_join_column_fetch = parallel;
+        EXPECT_EQ(parallel,
+                  can_fetch_join_columns_in_parallel({1, 1}, Data_Namespace::GPU_LEVEL));
+        EXPECT_FALSE(
+            can_fetch_join_columns_in_parallel({1, -1}, Data_Namespace::GPU_LEVEL));
+        EXPECT_FALSE(
+            can_fetch_join_columns_in_parallel({1, 1}, Data_Namespace::CPU_LEVEL));
+        for (const bool grouped : {false, true}) {
+          SCOPED_TRACE(::testing::Message()
+                       << dt << " pipeline=" << pipeline << " parallel=" << parallel
+                       << " grouped=" << grouped);
+          const std::string build =
+              grouped ? "(SELECT k,x,SUM(v) v FROM jcf_right GROUP BY k,x)" : "jcf_right";
+          const auto rs = qr->runSQL("SELECT l.v,r.v FROM jcf_left l JOIN " + build +
+                                         " r ON l.k=r.k AND l.x=r.x;",
+                                     dt,
+                                     true,
+                                     false);
+          ASSERT_EQ(dt, rs->getDeviceType());
+          Rows actual;
+          for (size_t i = 0; i < rs->rowCount(); ++i) {
+            const auto row = rs->getNextRow(true, false);
+            ASSERT_EQ(2u, row.size());
+            actual.emplace(v<int64_t>(row[0]), v<int64_t>(row[1]));
+          }
+          const Rows expected =
+              grouped ? Rows{{10, 5}, {20, 7}, {30, 11}, {50, 5}}
+                      : Rows{{10, 2}, {10, 3}, {20, 7}, {30, 11}, {50, 2}, {50, 3}};
+          EXPECT_EQ(expected, actual);
+        }
+      }
+    }
   }
 }
 

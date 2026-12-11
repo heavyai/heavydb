@@ -28,6 +28,7 @@ using namespace std::string_literals;
 #include "Shared/Compressor.h"
 #include "Shared/Encryption.h"
 #include "Shared/MathUtils.h"
+#include "Shared/ScalableDecimalOps.h"
 #include "Shared/SysDefinitions.h"
 #include "StringDictionary/StringDictionary.h"
 #include "Utils/DdlUtils.h"
@@ -37,6 +38,7 @@ bool g_enable_thrift_logs{false};
 extern bool g_use_table_device_offset;
 extern float g_fraction_code_cache_to_evict;
 extern bool g_cache_string_hash;
+extern bool g_enable_query_like_cache;
 extern bool g_enable_idp_temporary_users;
 extern bool g_enable_left_join_filter_hoisting;
 extern int64_t g_large_ndv_threshold;
@@ -109,6 +111,13 @@ void CommandLineOptions::fillOptions() {
                          ->default_value(allow_loop_joins)
                          ->implicit_value(true),
                      "Enable loop joins.");
+  desc.add_options()(
+      "enable-scalable-decimal-ops",
+      po::value<bool>(&g_enable_scalable_decimal_ops)
+          ->default_value(false)
+          ->implicit_value(true),
+      "Use wide exact arithmetic for supported native DECIMAL products and their "
+      "aggregates (SUM, MIN, MAX, AVG). AVG returns DOUBLE after division.");
   desc.add_options()("bigint-count",
                      po::value<bool>(&g_bigint_count)
                          ->default_value(g_bigint_count)
@@ -879,6 +888,12 @@ void CommandLineOptions::fillOptions() {
           ->default_value(false)
           ->implicit_value(true),
       "Use deduplicated string-operation translation and tight output ID ranges.");
+  desc.add_options()(
+      "enable-query-like-cache",
+      po::value<bool>(&g_enable_query_like_cache)
+          ->default_value(false)
+          ->implicit_value(true),
+      "Reuse dictionary LIKE and ILIKE match lists within a query result owner.");
 #ifdef __linux__
   desc.add_options()("enable-stringdict-mremap-growth",
                      po::value<bool>(&g_enable_stringdict_mremap_growth)
@@ -1725,6 +1740,9 @@ void CommandLineOptions::validate() {
   }
   // add all parameters to be displayed on startup
   LOG(INFO) << "HeavyDB started with data directory at '" << base_path << "'";
+  LOG(INFO) << " Scalable DECIMAL operations are "
+            << (g_enable_scalable_decimal_ops ? "enabled" : "disabled")
+            << " (--enable-scalable-decimal-ops)";
 
   g_read_only = read_only;
   LOG(INFO) << " Server read-only mode is " << read_only << " (--read-only)";

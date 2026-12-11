@@ -7,15 +7,93 @@
 
 #include <boost/filesystem/operations.hpp>
 
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <iterator>
 #include <sstream>
 
 #include "Logger/Logger.h"
 #include "Shared/heavyai_path.h"
+#include "Shared/measure.h"
+
+unsigned int g_cuda_jit_max_parallel_threads{1};
 
 #ifdef HAVE_CUDA
 
+#include <tbb/blocked_range.h>
+#include <tbb/parallel_for.h>
+#include <tbb/task_arena.h>
+
+void GpuCompilationContext::createGpuDeviceCompilationContextForDevices(
+    std::set<int> const& device_ids,
+    CudaMgr_Namespace::CudaMgr const* cuda_mgr,
+    bool parallel_load) {
+  const auto load_context = [&](const int device_id) {
+    // A persistent-cache hit contains a fully linked CUBIN. Loading it needs no JIT
+    // options, whose output buffers belong to CubinResult and cannot be shared by
+    // concurrent cuModuleLoadDataEx calls.
+    const unsigned int num_options =
+        parallel_load ? 0U : static_cast<unsigned int>(cubin_result_.option_keys.size());
+    auto* option_keys = parallel_load ? nullptr : cubin_result_.option_keys.data();
+    auto* option_values = parallel_load ? nullptr : cubin_result_.option_values.data();
+    return std::make_unique<GpuDeviceCompilationContext>(cubin_result_.moduleImage(),
+                                                         cubin_result_.moduleSize(),
+                                                         function_name_,
+                                                         device_id,
+                                                         cuda_mgr,
+                                                         num_options,
+                                                         option_keys,
+                                                         option_values);
+  };
+  const auto missing = [&](const int id) { return !contexts_per_device_.count(id); };
+  const auto first = std::find_if(device_ids.begin(), device_ids.end(), missing);
+  if (first == device_ids.end()) {
+    return;
+  }
+  const auto second = std::find_if(std::next(first), device_ids.end(), missing);
+  if (second == device_ids.end()) {
+    contexts_per_device_.emplace(*first, load_context(*first));
+  } else {
+    // Stage multi-device loads so a failure does not partly update a cached context.
+    std::vector<int> missing_device_ids{*first};
+    std::copy_if(
+        second, device_ids.end(), std::back_inserter(missing_device_ids), missing);
+    std::vector<std::unique_ptr<GpuDeviceCompilationContext>> new_contexts(
+        missing_device_ids.size());
+    const auto load_range = [&](const tbb::blocked_range<size_t>& range) {
+      for (size_t i = range.begin(); i != range.end(); ++i) {
+        new_contexts[i] = load_context(missing_device_ids[i]);
+      }
+    };
+    const tbb::blocked_range<size_t> range(0, missing_device_ids.size(), size_t{1});
+    if (parallel_load) {
+      tbb::task_arena load_arena(static_cast<int>(missing_device_ids.size()));
+      load_arena.execute([&] { tbb::parallel_for(range, load_range); });
+    } else {
+      load_range(range);
+    }
+    for (size_t index = 0; index < missing_device_ids.size(); ++index) {
+      contexts_per_device_.emplace(missing_device_ids[index],
+                                   std::move(new_contexts[index]));
+    }
+  }
+  if (!cu_link_state_destroyed_ && cubin_result_.hasLinkState() &&
+      contexts_per_device_.size() == static_cast<size_t>(cuda_mgr->getDeviceCount())) {
+    // All GPUs have this module; we do not need to retain the linker state anymore.
+    checkCudaErrors(cuLinkDestroy(cubin_result_.link_state));
+    // A fresh nonpersistent module borrowed its image from this link state.
+    cubin_result_.cubin = nullptr;
+    cu_link_state_destroyed_ = true;
+  }
+}
+
 CubinResult::CubinResult()
-    : cubin(nullptr), link_state(CUlinkState{}), cubin_size(0u), jit_wall_time_idx(0u) {
+    : cubin(nullptr)
+    , link_state(CUlinkState{})
+    , cubin_size(0u)
+    , link_state_valid(false)
+    , jit_wall_time_idx(0u) {
   constexpr size_t JIT_LOG_SIZE = 8192u;
   static_assert(0u < JIT_LOG_SIZE);
   info_log.resize(JIT_LOG_SIZE - 1u);  // minus 1 for null terminator
@@ -41,7 +119,31 @@ CubinResult::CubinResult()
       jit_wall_time_idx = i;
     }
   }
+#if CUDA_VERSION >= 13000
+  if (g_cuda_jit_max_parallel_threads != 1) {
+    option_keys.push_back(CU_JIT_SPLIT_COMPILE);
+    option_values.push_back(
+        reinterpret_cast<void*>(static_cast<uintptr_t>(g_cuda_jit_max_parallel_threads)));
+  }
+#endif
   CHECK_EQ(CU_JIT_WALL_TIME, option_keys[jit_wall_time_idx]) << jit_wall_time_idx;
+}
+
+CubinResult CubinResult::fromCubinBytes(std::vector<int8_t> bytes) {
+  CubinResult result;
+  result.cubin_storage = std::move(bytes);
+  result.cubin = result.cubin_storage.data();
+  result.cubin_size = result.cubin_storage.size();
+  result.link_state_valid = false;
+  return result;
+}
+
+const void* CubinResult::moduleImage() const {
+  return cubin_storage.empty() ? cubin : cubin_storage.data();
+}
+
+size_t CubinResult::moduleSize() const {
+  return cubin_storage.empty() ? cubin_size : cubin_storage.size();
 }
 
 namespace {
@@ -80,6 +182,7 @@ void nvidia_jit_warmup() {
                                cubin_result.option_values.data(),
                                &cubin_result.link_state))
       << ": " << cubin_result.error_log.c_str();
+  cubin_result.link_state_valid = true;
   VLOG(1) << "CUDA JIT time to create link: " << cubin_result.jitWallTime();
   boost::filesystem::path gpu_rt_path = get_gpu_rt_path();
   boost::filesystem::path cuda_table_functions_path = get_cuda_table_functions_path();
@@ -133,6 +236,7 @@ CubinResult ptx_to_cubin(const std::string& ptx,
                                cubin_result.option_values.data(),
                                &cubin_result.link_state))
       << ": " << cubin_result.error_log.c_str();
+  cubin_result.link_state_valid = true;
   VLOG(1) << "CUDA JIT time to create link: " << cubin_result.jitWallTime();
 
   boost::filesystem::path gpu_rt_path = get_gpu_rt_path();
@@ -205,7 +309,13 @@ GpuDeviceCompilationContext::GpuDeviceCompilationContext(const void* image,
   CHECK(module_);
   auto const load_module_ms = timer_stop(timer);
   timer = timer_start();
-  checkCudaErrors(cuModuleGetFunction(&kernel_, module_, kernel_name_.c_str()));
+  const auto function_status =
+      cuModuleGetFunction(&kernel_, module_, kernel_name_.c_str());
+  if (function_status != CUDA_SUCCESS) {
+    cuda_mgr_->unloadGpuModuleData(&module_, device_id_);
+    module_ = nullptr;
+    CudaMgr_Namespace::check_error(function_status);
+  }
   auto const get_module_ms = timer_stop(timer);
   VLOG(1) << "GPU device compilation context initialized, device: " << device_id_
           << ", load module: " << load_module_ms << "ms, init. kernel: " << get_module_ms

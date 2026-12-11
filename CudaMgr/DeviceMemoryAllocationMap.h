@@ -8,6 +8,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 
 #include "Shared/uuid.h"
@@ -23,6 +24,11 @@ class DeviceMemoryAllocationMap {
     heavyai::UUID device_uuid;
     int device_num = -1;
     bool is_slab = false;
+  };
+  struct Extent {
+    int device_num;
+    uint64_t remaining_bytes;
+    int checkedDevice(uint64_t bytes) const;
   };
   using Map = std::map<DevicePtr, Allocation>;
   using MapChangedCBID = uint32_t;
@@ -42,7 +48,8 @@ class DeviceMemoryAllocationMap {
                      const bool is_slab);
   Allocation removeAllocation(const DevicePtr device_ptr);
   std::pair<DevicePtr, Allocation> getAllocation(const DevicePtr device_ptr);
-  bool containsAllocation(const DevicePtr device_ptr, const uint64_t size) const;
+  // At the end of an allocation, only the empty span is covered.
+  std::optional<Extent> findAllocationExtent(DevicePtr ptr) const;
 
   const MapChangedCBID registerMapChangedCB(MapChangedCB cb);
   void unregisterMapChangedCB(const MapChangedCBID cbid);

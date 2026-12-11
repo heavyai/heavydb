@@ -6433,6 +6433,7 @@ std::vector<PushedDownFilterInfo> DBHandler::execute_rel_alg(
       g_running_query_interrupt_freq,
       g_pending_query_interrupt_freq,
       g_optimize_cuda_block_and_grid_sizes};
+  eo.allow_local_distinct_planning = !g_multi_instance;
   auto execution_time_ms =
       _return.getExecutionTime() + measure<>::execution([&]() {
         _return = ra_executor.executeRelAlgQuery(
