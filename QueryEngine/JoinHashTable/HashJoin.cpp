@@ -912,14 +912,20 @@ std::pair<InnerOuter, InnerOuterStringOpInfos> HashJoin::normalizeColumnPair(
     throw HashJoinFail("Cannot use hash join for given expression (cast from decimal)");
   }
   if (is_bbox_intersect) {
-    if (!inner_col_real_ti.is_array()) {
+    // Temp-table columns have no catalog descriptor; the expr's declared
+    // TI is authoritative (a synthesized bounds part of a flatbuffer geo
+    // column resolves its ColumnKey to the parent geo column).
+    const auto& effective_inner_col_ti = column_key.table_id < 0
+                                             ? inner_col->get_type_info()
+                                             : inner_col_real_ti;
+    if (!effective_inner_col_ti.is_array()) {
       throw HashJoinFail(
           "Bounding box intersection only supported for inner columns with array type");
     }
     auto is_bounds_array = [](const auto ti) {
       return ti.is_fixlen_array() && ti.get_size() == 32;
     };
-    if (!is_bounds_array(inner_col_real_ti)) {
+    if (!is_bounds_array(effective_inner_col_ti)) {
       throw HashJoinFail(
           "Bounding box intersection only supported for 4-element double fixed length "
           "arrays");
