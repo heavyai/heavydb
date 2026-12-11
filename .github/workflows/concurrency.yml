@@ -153,7 +153,10 @@ jobs:
       DATA: chaos
       NO_ASLR: "true"
       SERVER_WAIT: "45"
-      SERVER_FLAGS: "--verbose --allowed-import-paths='[\"..\"]' --enable-seconds-refresh-interval"
+      # The default 5s Calcite timeout is far too short for a TSAN server hit by
+      # dozens of simultaneous queries (system_tables: ~60 threads all failed with
+      # THRIFT_EAGAIN 6s after the start barrier), so raise it to 2 minutes.
+      SERVER_FLAGS: "--verbose --allowed-import-paths='[\"..\"]' --enable-seconds-refresh-interval --calcite-service-timeout=120000"
       TSAN_OPTIONS: "suppressions=/workspace/config/tsan.suppressions:second_deadlock_stack=true:detect_deadlocks=true:history_size=7:halt_on_error=0"
       CLIENT_CMD: >-
         java -Dfile.encoding=UTF-8
