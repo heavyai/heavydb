@@ -1,0 +1,2 @@
+# Only needed for `run_benchmark.py run ... --client thrift` (SQL over the server port).
+heavyai
