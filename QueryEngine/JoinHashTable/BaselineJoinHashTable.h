@@ -252,6 +252,9 @@ class BaselineJoinHashTable : public HashJoin {
   std::vector<InnerOuter> inner_outer_pairs_;
   std::vector<InnerOuterStringOpInfos> inner_outer_string_op_infos_pairs_;
   std::vector<DictionaryJoinMarker> dictionary_join_markers_;
+  // Empty on the ordinary path. Each nonzero width defines that key's common
+  // integer domain (including its NULL), independently of other tuple keys.
+  std::vector<int> mixed_integer_key_widths_;
   struct QueryLocalDictionaryKey {
     int32_t probe_empty_id{StringDictionary::INVALID_STR_ID};
     std::unique_ptr<StringDictionaryProxy::IdMap> translation;
