@@ -33,10 +33,9 @@ class TransientStringLiteralsVisitor : public ScalarExprVisitor<void*> {
       return;
     }
     const auto& first = pending_string_literals_.front();
-    // Bulk lookup checks length and can avoid recovering the stored hash table.
+    // Bulk lookup can avoid recovering the stored hash table.
     if (pending_string_literals_.size() == 1 &&
-        !g_enable_lazy_string_dictionary_hash_recovery &&
-        first.size() <= StringDictionary::MAX_STRLEN) {
+        !g_enable_lazy_string_dictionary_hash_recovery) {
       sdp_->getOrAddTransient(first);
     } else {
       sdp_->getOrAddTransientBulk(pending_string_literals_);
@@ -166,14 +165,15 @@ class TransientStringLiteralsVisitor : public ScalarExprVisitor<void*> {
       // register it in the proxy, in encounter order, before sizing groups.
       flushStringLiterals();
       sdp_->getOrAddTransientEmpty();
+    } else if (text.size() > StringDictionary::MAX_STRLEN) {
+      // Too long for storage, but valid in the query proxy. Preserve encounter order.
+      flushStringLiterals();
+      sdp_->getOrAddTransient(text);
     } else if (g_enable_query_like_cache ||
                g_enable_lazy_string_dictionary_hash_recovery) {
       pending_string_literals_.push_back(text);
-    } else if (text.size() <= StringDictionary::MAX_STRLEN) {
-      sdp_->getOrAddTransient(text);
     } else {
-      // Preserve bulk lookup's treatment of overlength literals.
-      sdp_->getOrAddTransientBulk({text});
+      sdp_->getOrAddTransient(text);
     }
   }
 
