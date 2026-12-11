@@ -10988,6 +10988,20 @@ TEST_F(Select, ArrayUnnest) {
   }
 }
 
+TEST_F(Select, UnnestNestedInTargetRejected) {
+  // UNNEST anywhere inside a projection target (not just at top level) is
+  // rejected cleanly by the target-expression guard instead of aborting the
+  // server inside LLVM codegen. As a GROUP BY key it remains supported.
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    EXPECT_THROW(
+        run_multiple_agg("SELECT UNNEST(arr_i16) + 1 FROM array_test;", dt),
+        std::runtime_error);
+    EXPECT_THROW(run_multiple_agg("SELECT UNNEST(arr_i16) FROM array_test;", dt),
+                 std::runtime_error);
+  }
+}
+
 TEST_F(Select, ArrayIndex) {
   for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
     SKIP_NO_GPU();
