@@ -20611,6 +20611,71 @@ TEST_F(Select, Joins_Fragmented_SelfJoin_And_LoopJoin) {
   }
 }
 
+TEST_F(Select, InnerJoinEvaluatesSameInputDoublePredicate) {
+  ScopeGuard restore = [fallback = g_enable_hash_join_layout_fallback,
+                        threshold = g_trivial_loop_join_threshold,
+                        cache = g_use_query_resultset_cache,
+                        whole = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry] {
+    g_enable_hash_join_layout_fallback = fallback;
+    g_trivial_loop_join_threshold = threshold;
+    g_use_query_resultset_cache = cache;
+    g_allow_cpu_retry = whole;
+    g_allow_query_step_cpu_retry = step;
+  };
+  g_use_query_resultset_cache = g_allow_cpu_retry = g_allow_query_step_cpu_retry = false;
+  const auto drop = [] {
+    run_ddl_statement("DROP TABLE IF EXISTS sj_a;");
+    run_ddl_statement("DROP TABLE IF EXISTS sj_b;");
+  };
+  drop();
+  ScopeGuard cleanup = drop;
+  run_ddl_statement("CREATE TABLE sj_a (k INT, d1 DOUBLE, d2 DOUBLE);");
+  run_ddl_statement("CREATE TABLE sj_b (k INT, d1 DOUBLE, d2 DOUBLE, k2 INT);");
+  const auto cpu = ExecutorDeviceType::CPU;
+  run_multiple_agg("INSERT INTO sj_a VALUES (1,1.0,1.5),(2,2.0,2.5),(3,3.0,3.5);", cpu);
+  run_multiple_agg(
+      "INSERT INTO sj_b VALUES (1,4.0,4.0,1),(2,5.0,5.5,8),(4,NULL,NULL,NULL);", cpu);
+
+  const std::string explicit_join = "SELECT COUNT(*) FROM sj_a JOIN sj_b ON ";
+  const std::string same_input = explicit_join + "sj_b.d1 = sj_b.d2;";
+  const std::string comma = "SELECT COUNT(*) FROM sj_a, sj_b WHERE sj_b.d1 = sj_b.d2;";
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    const auto count = [&](const std::string& sql) {
+      return v<int64_t>(
+          run_multiple_agg_no_loop_join(sql, dt)->getNextRow(false, false).at(0));
+    };
+    const auto expect_error = [&](const std::string& sql, const std::string& message) {
+      try {
+        count(sql);
+        FAIL() << "expected: " << message << " for " << sql;
+      } catch (const std::runtime_error& e) {
+        EXPECT_NE(std::string::npos, std::string(e.what()).find(message)) << e.what();
+      }
+    };
+    for (bool fallback : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "fallback=" << fallback << " device=" << dt);
+      g_enable_hash_join_layout_fallback = fallback;
+      g_trivial_loop_join_threshold = 1000;
+      EXPECT_EQ(int64_t(3), count(same_input));
+      EXPECT_EQ(int64_t(3), count(comma));
+      // No right rows match. The NULL comparison must not drop any left rows.
+      const std::string unmatched =
+          " FROM sj_a LEFT JOIN sj_b ON sj_b.k = sj_b.k2 "
+          "AND sj_b.k = 4;";
+      EXPECT_EQ(int64_t(3), count("SELECT COUNT(*)" + unmatched));
+      EXPECT_EQ(int64_t(0), count("SELECT COUNT(sj_b.k)" + unmatched));
+      g_trivial_loop_join_threshold = 1;
+      EXPECT_EQ(int64_t(2), count(explicit_join + "sj_a.k = sj_b.k;"));
+      expect_error(same_input, "Cannot fall back to loop join");
+      expect_error(
+          explicit_join + "sj_b.k = sj_b.k2;",
+          fallback ? "Cannot fall back to loop join" : "not supported self-join pattern");
+    }
+  }
+}
+
 TEST_F(Select, LeftJoinEvaluatesSameInnerPredicate) {
   const auto cpu = ExecutorDeviceType::CPU;
   ScopeGuard restore = [fallback = g_enable_hash_join_layout_fallback,
