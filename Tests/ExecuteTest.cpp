@@ -18632,6 +18632,68 @@ TEST_F(Select, BaselineBoundaryAppendReducesSplitFragmentKeys) {
   }
 }
 
+TEST_F(Select, BaselineBoundaryAppendPreservesOrderedLimit) {
+  SKIP_WITH_TEMP_TABLES();
+  constexpr auto dt = ExecutorDeviceType::GPU;
+  SKIP_NO_GPU_P(dt);
+  if (!hasAtLeastGpuDeviceCount(2)) {
+    GTEST_SKIP() << "Boundary append reduction requires at least two GPUs";
+  }
+
+  const std::string table_name{"baseline_boundary_top_n"};
+  const auto drop = "DROP TABLE IF EXISTS " + table_name + ";";
+  run_ddl_statement(drop);
+  ScopeGuard cleanup = [&] {
+    if (!g_keep_test_data) {
+      EXPECT_NO_THROW(run_ddl_statement(drop));
+    }
+  };
+  run_ddl_statement("CREATE TABLE " + table_name +
+                    "(k BIGINT, f FLOAT) WITH (FRAGMENT_SIZE=4);");
+  run_multiple_agg("INSERT INTO " + table_name +
+                       " VALUES (1000000000,1),(2000000000,2),(3000000000,3),"
+                       "(5000000000,4.5),(5000000000,9.25),(6000000000,6),"
+                       "(7000000000,7),(8000000000,8);",
+                   ExecutorDeviceType::CPU);
+
+  BaselineBoundaryAppendTestMode test_mode;
+  ScopeGuard restore_cache = [saved = g_use_query_resultset_cache] {
+    g_use_query_resultset_cache = saved;
+  };
+  g_use_query_resultset_cache = false;
+  using Groups = std::vector<std::pair<int64_t, float>>;
+  const Groups all{{1000000000, 1},
+                   {2000000000, 2},
+                   {3000000000, 3},
+                   {5000000000, 9.25},
+                   {6000000000, 6},
+                   {7000000000, 7},
+                   {8000000000, 8}};
+  const Groups top{{5000000000, 9.25}, {8000000000, 8}};
+  const auto query =
+      "SELECT k, MAX(f) AS mf FROM " + table_name + " GROUP BY k ORDER BY ";
+  for (bool pipeline : {false, true}) {
+    SCOPED_TRACE(pipeline);
+    g_enable_result_reduction_pipeline = pipeline;
+    const auto check = [](const std::shared_ptr<ResultSet>& rows,
+                          const Groups& expected) {
+      ASSERT_EQ(expected.size(), rows->rowCount());
+      for (const auto& [key, max_value] : expected) {
+        const auto row = rows->getNextRow(false, false);
+        ASSERT_EQ(size_t(2), row.size());
+        EXPECT_EQ(key, v<int64_t>(row[0]));
+        EXPECT_EQ(max_value, v<float>(row[1]));
+      }
+    };
+    auto by_key = run_multiple_agg(query + "k LIMIT 100;", dt);
+    if (pipeline) {
+      EXPECT_TRUE(by_key->hasMultipleStorages());
+    }
+    ASSERT_NO_FATAL_FAILURE(check(by_key, all));
+    ASSERT_NO_FATAL_FAILURE(check(run_multiple_agg(query + "mf DESC LIMIT 2;", dt), top));
+  }
+}
+
 TEST_F(Select, ExperimentalGpuInputFetchModesPreserveAggregateResults) {
   SKIP_WITH_TEMP_TABLES();
   constexpr auto dt = ExecutorDeviceType::GPU;
