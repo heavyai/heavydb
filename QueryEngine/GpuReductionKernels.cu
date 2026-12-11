@@ -11,6 +11,7 @@
 #include "Logger/Logger.h"
 #include "MurmurHash1Inl.h"
 #include "Shared/sqldefs.h"
+#include "WideDecimalSumState.h"
 
 #include <thrust/device_ptr.h>
 #include <thrust/execution_policy.h>
@@ -404,12 +405,44 @@ __device__ void reduce_baseline_hash_fp_sum_slot(
   }
 }
 
+template <bool shared>
+__device__ bool reduce_wide_additive_slot(int8_t* destination_row,
+                                          const int8_t* source_row,
+                                          const DeviceBaselineHashReductionSlot& slot) {
+  const bool avg = slot.op == DeviceBaselineHashReductionSlot::WideAvg;
+  if (!avg && slot.op != DeviceBaselineHashReductionSlot::WideSum) {
+    return false;
+  }
+  auto* dst = reinterpret_cast<uint64_t*>(destination_row + slot.offset);
+  const auto* src = reinterpret_cast<const uint64_t*>(source_row + slot.offset);
+  const wide_decimal_sum::Partial incoming{{{src[0], src[1], src[2], src[3]}}, src[4]};
+  const wide_decimal_sum::Slots dest{{dst, dst + 1, dst + 2, dst + 3}, dst + 4};
+  using enum_policy = wide_decimal_sum::CountPolicy;
+  if constexpr (shared) {
+    if (avg) {
+      wide_decimal_sum::merge_shared<enum_policy::Rows>(dest, incoming);
+    } else {
+      wide_decimal_sum::merge_shared<enum_policy::Presence>(dest, incoming);
+    }
+  } else {
+    if (avg) {
+      wide_decimal_sum::merge_private<enum_policy::Rows>(dest, incoming);
+    } else {
+      wide_decimal_sum::merge_private<enum_policy::Presence>(dest, incoming);
+    }
+  }
+  return true;
+}
+
 __device__ void reduce_baseline_hash_slots(int8_t* destination_row,
                                            const int8_t* source_row,
                                            const DeviceBaselineHashReductionSlot* slots,
                                            const size_t slot_count) {
   for (size_t slot_idx = 0; slot_idx < slot_count; ++slot_idx) {
     const auto& slot = slots[slot_idx];
+    if (reduce_wide_additive_slot<true>(destination_row, source_row, slot)) {
+      continue;
+    }
     if (slot.is_fp) {
       if (slot.op != DeviceBaselineHashReductionSlot::Sum) {
         continue;
@@ -509,6 +542,9 @@ __device__ void reduce_perfect_hash_slots(int8_t* destination_row,
                                           const size_t slot_count) {
   for (size_t slot_idx = 0; slot_idx < slot_count; ++slot_idx) {
     const auto& slot = slots[slot_idx];
+    if (reduce_wide_additive_slot<false>(destination_row, source_row, slot)) {
+      continue;
+    }
     if (slot.is_fp) {
       if (slot.op != DeviceBaselineHashReductionSlot::Sum) {
         continue;
@@ -1369,7 +1405,55 @@ DeviceColumnStatsAccumulator<T> compute_columnar_fragment_stats_typed(
                                   DeviceColumnStatsReduce<T>{});
 }
 
+// Source columns belong to a completed scan. Reduce disjoint lane partials
+// without reading a live accumulator, then publish one wide partial per CTA.
+template <wide_decimal_sum::CountPolicy Policy>
+__global__ void reduce_decimal_lanes(const uint64_t* const* columns,
+                                     const size_t entries,
+                                     uint64_t* dest) {
+  using namespace wide_decimal_sum;
+  __shared__ Partial states[compact_block_size];
+  Partial local{};
+  for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < entries;
+       i += size_t(blockDim.x) * gridDim.x) {
+    const auto count = columns[4][i];
+    if (count) {
+      merge_private<Policy>(
+          slots(local),
+          {{{columns[0][i], columns[1][i], columns[2][i], columns[3][i]}}, count});
+    }
+  }
+  states[threadIdx.x] = local;
+  __syncthreads();
+  for (unsigned stride = compact_block_size / 2; stride; stride /= 2) {
+    if (threadIdx.x < stride) {
+      merge_private<Policy>(slots(states[threadIdx.x]), states[threadIdx.x + stride]);
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    merge_shared<Policy>({{dest, dest + 1, dest + 2, dest + 3}, dest + 4}, states[0]);
+  }
+}
 }  // namespace
+
+void reduce_wide_decimal_partials_on_device(const uint64_t* const* columns,
+                                            const size_t entries,
+                                            uint64_t* result,
+                                            const bool average,
+                                            CUstream stream) {
+  using wide_decimal_sum::CountPolicy;
+  checkCudaErrors(cudaMemsetAsync(result, 0, sizeof(wide_decimal_sum::Partial), stream));
+  const auto blocks = compact_grid_size(entries);
+  if (average) {
+    reduce_decimal_lanes<CountPolicy::Rows>
+        <<<blocks, compact_block_size, 0, stream>>>(columns, entries, result);
+  } else {
+    reduce_decimal_lanes<CountPolicy::Presence>
+        <<<blocks, compact_block_size, 0, stream>>>(columns, entries, result);
+  }
+  checkCudaErrors(cudaGetLastError());
+}
 
 size_t count_non_empty_baseline_hash_rows_on_device(const int8_t* groups_buffer,
                                                     const size_t entry_count,

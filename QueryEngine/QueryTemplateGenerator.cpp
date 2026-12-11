@@ -266,7 +266,9 @@ std::tuple<llvm::Function*, llvm::CallInst*> query_template(
     const bool use_selected_rowids,
     const GpuSharedMemoryContext& gpu_smem_context,
     const bool allow_scalar_shared_sum,
-    const std::vector<TargetInfo>& target_infos) {
+    const std::vector<TargetInfo>& target_infos,
+    const std::vector<decimal_product_ir::PrivateBlock>& decimal_blocks,
+    const std::vector<WideDecimalLayout>& compact_decimal_layouts) {
   using namespace llvm;
 
   auto* const i32_type = llvm::IntegerType::get(mod->getContext(), 32);
@@ -317,9 +319,27 @@ std::tuple<llvm::Function*, llvm::CallInst*> query_template(
   llvm::CallInst* smem_output_buffer{nullptr};
   if (!is_estimate_query) {
     for (size_t i = 0; i < aggr_col_count; ++i) {
-      auto result_ptr = new AllocaInst(i64_type, 0, "result", bb_entry);
+      // Adjacent scratch for the private row loop only. The exposed result
+      // still has exactly five slots; reducers never see an unflushed block.
+      const bool blocked = std::any_of(
+          decimal_blocks.begin(), decimal_blocks.end(), [i](const auto& block) {
+            return block.first_slot == i;
+          });
+      auto result_ptr = blocked ? new AllocaInst(i64_type,
+                                                 0,
+                                                 ConstantInt::get(i32_type, 3),
+                                                 "decimal.block.local",
+                                                 bb_entry)
+                                : new AllocaInst(i64_type, 0, "result", bb_entry);
       result_ptr->setAlignment(LLVM_ALIGN(8));
       result_ptr_vec.push_back(result_ptr);
+      if (blocked) {
+        IRBuilder<> b(bb_entry);
+        for (unsigned offset : {1u, 2u}) {
+          b.CreateStore(b.getInt64(0),
+                        b.CreateInBoundsGEP(i64_type, result_ptr, b.getInt32(offset)));
+        }
+      }
     }
     if (gpu_smem_context.isSharedMemoryUsed()) {
       auto init_smem_func = mod->getFunction("init_shared_mem");
@@ -450,6 +470,30 @@ std::tuple<llvm::Function*, llvm::CallInst*> query_template(
   // Block ._crit_edge
   std::vector<Instruction*> result_vec_pre;
   if (!is_estimate_query) {
+    for (const auto& block : decimal_blocks) {
+      IRBuilder<> b(bb_crit_edge);
+      const auto slot = block.first_slot;
+      auto* total = result_ptr_vec.at(slot);
+      auto* sum =
+          b.CreateLoad(i64_type, b.CreateInBoundsGEP(i64_type, total, b.getInt32(1)));
+      auto* count =
+          b.CreateLoad(i64_type, b.CreateInBoundsGEP(i64_type, total, b.getInt32(2)));
+      auto* sign = b.CreateAShr(sum, 63);
+      auto* merge = mod->getFunction(block.avg ? "merge_wide_decimal_avg"
+                                               : "merge_wide_decimal_sum");
+      CHECK(merge);
+      b.CreateCall(merge,
+                   {total,
+                    result_ptr_vec.at(slot + 1),
+                    result_ptr_vec.at(slot + 2),
+                    result_ptr_vec.at(slot + 3),
+                    result_ptr_vec.at(slot + 4),
+                    sum,
+                    sign,
+                    sign,
+                    sign,
+                    count});
+    }
     for (size_t i = 0; i < aggr_col_count; ++i) {
       auto result = new LoadInst(get_pointer_element_type(result_ptr_vec[i]),
                                  result_ptr_vec[i],
@@ -499,52 +543,93 @@ std::tuple<llvm::Function*, llvm::CallInst*> query_template(
     }
 
     llvm::Value* const frag_idx = get_arg_by_name(query_func_ptr, "frag_idx");
-    for (size_t i = 0; i < aggr_col_count; ++i) {
-      auto col_idx = ConstantInt::get(i32_type, i);
-      if (gpu_smem_context.isSharedMemoryUsed()) {
-        auto target_addr = GetElementPtrInst::CreateInBounds(
-            smem_output_buffer->getType()->getPointerElementType(),
-            smem_output_buffer,
-            col_idx,
-            "",
-            bb_exit);
-        if (!uses_shared_sum(i)) {
-          auto agg_func = mod->getFunction("agg_sum_shared");
-          CHECK(agg_func);
-          CallInst::Create(agg_func,
-                           std::vector<llvm::Value*>{target_addr, result_vec[i]},
-                           "",
-                           bb_exit);
-        } else {
-          auto agg_func = mod->getFunction("agg_sum_skip_val_shared");
-          CHECK(agg_func);
-          CallInst::Create(
-              agg_func,
-              std::vector<llvm::Value*>{target_addr, result_vec[i], agg_init_val_vec[i]},
+    if (!compact_decimal_layouts.empty()) {
+      CHECK(!gpu_smem_context.isSharedMemoryUsed());
+      CHECK_EQ(aggr_col_count, 5 * compact_decimal_layouts.size());
+      // Both multifrag wrappers visit frag_idx = 0, 1, ... on this same GPU
+      // thread. No peer ever writes its lane. The first fragment initializes
+      // even inactive lanes via the identity incoming edge in result_vec.
+      IRBuilder<> b(bb_exit);
+      auto* first =
+          BasicBlock::Create(mod->getContext(), "decimal.lane.first", query_func_ptr);
+      auto* later =
+          BasicBlock::Create(mod->getContext(), "decimal.lane.merge", query_func_ptr);
+      auto* done =
+          BasicBlock::Create(mod->getContext(), "decimal.lane.done", query_func_ptr);
+      IRBuilder<> init(first), merge(later);
+      for (size_t target = 0; target < compact_decimal_layouts.size(); ++target) {
+        std::vector<Value*> args;
+        for (size_t j = 0; j < 5; ++j) {
+          const size_t i = 5 * target + j;
+          auto* pptr =
+              b.CreateInBoundsGEP(get_pointer_element_type(out), out, b.getInt32(i));
+          auto* ptr = b.CreateLoad(get_pointer_element_type(pptr), pptr);
+          auto* dest = b.CreateInBoundsGEP(i64_type, ptr, group_buff_idx);
+          init.CreateStore(result_vec[i], dest);
+          args.push_back(dest);
+        }
+        args.insert(args.end(),
+                    result_vec.begin() + 5 * target,
+                    result_vec.begin() + 5 * (target + 1));
+        auto* combine =
+            mod->getFunction(compact_decimal_layouts[target] == WideDecimalLayout::Avg256
+                                 ? "merge_wide_decimal_avg"
+                                 : "merge_wide_decimal_sum");
+        CHECK(combine);
+        merge.CreateCall(combine, args);
+      }
+      b.CreateCondBr(b.CreateICmpEQ(frag_idx, b.getInt32(0)), first, later);
+      init.CreateBr(done);
+      merge.CreateBr(done);
+      bb_exit = done;
+    } else
+      for (size_t i = 0; i < aggr_col_count; ++i) {
+        auto col_idx = ConstantInt::get(i32_type, i);
+        if (gpu_smem_context.isSharedMemoryUsed()) {
+          auto target_addr = GetElementPtrInst::CreateInBounds(
+              smem_output_buffer->getType()->getPointerElementType(),
+              smem_output_buffer,
+              col_idx,
               "",
               bb_exit);
+          if (!uses_shared_sum(i)) {
+            auto agg_func = mod->getFunction("agg_sum_shared");
+            CHECK(agg_func);
+            CallInst::Create(agg_func,
+                             std::vector<llvm::Value*>{target_addr, result_vec[i]},
+                             "",
+                             bb_exit);
+          } else {
+            auto agg_func = mod->getFunction("agg_sum_skip_val_shared");
+            CHECK(agg_func);
+            CallInst::Create(agg_func,
+                             std::vector<llvm::Value*>{
+                                 target_addr, result_vec[i], agg_init_val_vec[i]},
+                             "",
+                             bb_exit);
+          }
+        } else {
+          auto out_gep = GetElementPtrInst::CreateInBounds(
+              out->getType()->getPointerElementType(), out, col_idx, "", bb_exit);
+          auto col_buffer = new LoadInst(
+              get_pointer_element_type(out_gep), out_gep, "", false, bb_exit);
+          col_buffer->setAlignment(LLVM_ALIGN(8));
+          auto slot_idx = BinaryOperator::CreateAdd(
+              group_buff_idx,
+              BinaryOperator::CreateMul(frag_idx, pos_step, "", bb_exit),
+              "",
+              bb_exit);
+          auto target_addr = GetElementPtrInst::CreateInBounds(
+              col_buffer->getType()->getPointerElementType(),
+              col_buffer,
+              slot_idx,
+              "",
+              bb_exit);
+          StoreInst* result_st =
+              new StoreInst(result_vec[i], target_addr, false, bb_exit);
+          result_st->setAlignment(LLVM_ALIGN(8));
         }
-      } else {
-        auto out_gep = GetElementPtrInst::CreateInBounds(
-            out->getType()->getPointerElementType(), out, col_idx, "", bb_exit);
-        auto col_buffer =
-            new LoadInst(get_pointer_element_type(out_gep), out_gep, "", false, bb_exit);
-        col_buffer->setAlignment(LLVM_ALIGN(8));
-        auto slot_idx = BinaryOperator::CreateAdd(
-            group_buff_idx,
-            BinaryOperator::CreateMul(frag_idx, pos_step, "", bb_exit),
-            "",
-            bb_exit);
-        auto target_addr = GetElementPtrInst::CreateInBounds(
-            col_buffer->getType()->getPointerElementType(),
-            col_buffer,
-            slot_idx,
-            "",
-            bb_exit);
-        StoreInst* result_st = new StoreInst(result_vec[i], target_addr, false, bb_exit);
-        result_st->setAlignment(LLVM_ALIGN(8));
       }
-    }
     if (gpu_smem_context.isSharedMemoryUsed()) {
       // final reduction of results from shared memory buffer back into global memory.
       auto sync_thread_func = mod->getFunction("sync_threadblock");
