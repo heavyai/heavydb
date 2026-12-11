@@ -42,6 +42,7 @@ class GeoBase {
   virtual ~GeoBase();
 
   std::string getWktString() const;
+  std::string getGeoJSONString() const;
   bool getWkb(std::vector<uint8_t>&) const;
   uint8_t* getWkb(size_t& wkb_size) const;  // mallocs memory which must be freed
   enum class GeoType {
@@ -64,7 +65,14 @@ class GeoBase {
     kISEMPTY = 6,
     kEQUALS = 7,
     kCONCAVEHULL = 8,
-    kCONVEXHULL = 9
+    kCONVEXHULL = 9,
+    kTOUCHES = 10,
+    kCROSSES = 11,
+    kOVERLAPS = 12,
+    kCOVERS = 13,
+    kCOVEREDBY = 14,
+    kISSIMPLE = 15,
+    kISRING = 16
   };
   virtual GeoType getType() const = 0;
   const OGRGeometry* getOGRGeometry() const { return geom_; }
