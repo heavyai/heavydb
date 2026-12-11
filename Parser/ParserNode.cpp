@@ -4386,21 +4386,31 @@ void InsertIntoTableAsSelectStmt::populateData(QueryStateProxy query_state_proxy
             thread_end_idx(num_worker_threads);
         bool can_go_parallel = !result_rows->isTruncated() && rows_per_block > 20000;
 
+        // Deterministic compacted output position per entry index for the parallel
+        // conversion path. Logical row order must be preserved end-to-end (it is
+        // load-bearing for INSERT/CTAS ... SELECT ... ORDER BY); assigning output
+        // positions by atomic fetch_add in thread-completion order scrambles rows
+        // nondeterministically. SIZE_MAX marks empty entries, which are skipped.
+        std::vector<size_t> row_positions;
+        size_t conv_block_base = 0;
+
         std::atomic<size_t> crt_row_idx{0};
 
-        auto do_work = [&result_rows, &value_converters, &crt_row_idx](
+        auto do_work = [&result_rows, &value_converters, &row_positions, &conv_block_base](
                            const size_t idx,
                            const size_t block_end,
                            const size_t num_cols,
                            const size_t thread_id,
                            bool& stop_convert) {
-          const auto result_row = result_rows->getRowAtNoTranslations(idx);
-          if (!result_row.empty()) {
-            size_t target_row = crt_row_idx.fetch_add(1);
+          const auto pos = row_positions[idx];
+          if (pos != std::numeric_limits<size_t>::max()) {
+            const size_t target_row = pos - conv_block_base;
             if (target_row >= block_end) {
               stop_convert = true;
               return;
             }
+            const auto result_row = result_rows->getRowAtNoTranslations(idx);
+            CHECK(!result_row.empty());
             for (unsigned int col = 0; col < num_cols; col++) {
               const auto& mapd_variant = result_row[col];
               value_converters[col]->convertToColumnarFormat(target_row, &mapd_variant);
@@ -4514,6 +4524,66 @@ void InsertIntoTableAsSelectStmt::populateData(QueryStateProxy query_state_proxy
             thread_start_idx[i] = start_entry;
             thread_end_idx[i] = end_entry;
           }
+
+          // Two-phase deterministic compaction positions: count non-empty rows per
+          // thread stride, prefix-sum into base offsets, then assign positions in
+          // logical order within each stride. Positions become a pure function of
+          // entry index, independent of thread scheduling.
+          row_positions.assign(entry_count, std::numeric_limits<size_t>::max());
+          {
+            std::vector<size_t> stride_counts(num_worker_threads, 0);
+            std::vector<std::future<void>> count_threads;
+            for (size_t i = 0; i < num_worker_threads; ++i) {
+              if (thread_start_idx[i] >= thread_end_idx[i]) {
+                continue;
+              }
+              count_threads.push_back(std::async(
+                  std::launch::async,
+                  [&result_rows, &stride_counts, &thread_start_idx, &thread_end_idx](
+                      const size_t tidx) {
+                    size_t count = 0;
+                    for (size_t e = thread_start_idx[tidx]; e < thread_end_idx[tidx];
+                         ++e) {
+                      if (!result_rows->getRowAtNoTranslations(e).empty()) {
+                        ++count;
+                      }
+                    }
+                    stride_counts[tidx] = count;
+                  },
+                  i));
+            }
+            for (auto& t : count_threads) {
+              t.get();
+            }
+            std::vector<size_t> stride_bases(num_worker_threads, 0);
+            size_t running = 0;
+            for (size_t i = 0; i < num_worker_threads; ++i) {
+              stride_bases[i] = running;
+              running += stride_counts[i];
+            }
+            std::vector<std::future<void>> fill_threads;
+            for (size_t i = 0; i < num_worker_threads; ++i) {
+              if (thread_start_idx[i] >= thread_end_idx[i]) {
+                continue;
+              }
+              fill_threads.push_back(std::async(
+                  std::launch::async,
+                  [&result_rows, &row_positions, &stride_bases, &thread_start_idx, &thread_end_idx](
+                      const size_t tidx) {
+                    size_t pos = stride_bases[tidx];
+                    for (size_t e = thread_start_idx[tidx]; e < thread_end_idx[tidx];
+                         ++e) {
+                      if (!result_rows->getRowAtNoTranslations(e).empty()) {
+                        row_positions[e] = pos++;
+                      }
+                    }
+                  },
+                  i));
+            }
+            for (auto& t : fill_threads) {
+              t.get();
+            }
+          }
         } else {
           thread_start_idx[0] = 0;
           thread_end_idx[0] = result_rows->entryCount();
@@ -4525,6 +4595,8 @@ void InsertIntoTableAsSelectStmt::populateData(QueryStateProxy query_state_proxy
                                              ? rows_per_block
                                              : num_rows - block_start;
           crt_row_idx = 0;  // reset block tracker
+          conv_block_base = block_start;  // compacted positions tile contiguously
+                                          // across blocks in units of non-empty rows
           value_converters.clear();
           int colNum = 0;
           for (const auto targetDescriptor : target_column_descriptors) {
