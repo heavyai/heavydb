@@ -926,13 +926,24 @@ ExecutionResult RelAlgExecutor::executeRelAlgQueryNoRetry(const CompilationOptio
   setupCaching(&ra);
   // The local CTAS/ITAS SELECT uses executor zero. Its executor id alone is
   // not proof that an unrelated reduction belongs to this submission.
-  std::shared_ptr<const std::atomic_bool> unitary_watchdog;
-  if (interruptable && g_enable_dynamic_watchdog &&
-      executor_->getExecutorId() == Executor::UNITARY_EXECUTOR_ID) {
-    unitary_watchdog =
-        executor_->registerUnitaryReductionWatchdog(query_session, query_submitted_time);
-    executor_->getRowSetMemoryOwner()->setUnitaryReductionWatchdog(unitary_watchdog);
+  std::shared_ptr<const std::atomic_bool> unitary_interrupt;
+  if (interruptable && executor_->getExecutorId() == Executor::UNITARY_EXECUTOR_ID) {
+    unitary_interrupt =
+        executor_->registerUnitaryReductionInterrupt(query_session, query_submitted_time);
+    executor_->getRowSetMemoryOwner()->setUnitaryReductionInterrupt(unitary_interrupt);
   }
+  // A KILL can arrive after the last reduction poll. Retire the SELECT under
+  // the session lock before observing its token: an accepted cancellation must
+  // not disappear when CTAS/ITAS enrolls the subsequent importer.
+  const auto finish_unitary_select = [&] {
+    if (unitary_interrupt && g_enable_non_kernel_time_query_interrupt) {
+      executor_->clearQuerySessionStatus(query_session, query_submitted_time);
+      interruptable = false;
+      if (unitary_interrupt->load()) {
+        throw QueryExecutionError(ErrorCode::INTERRUPTED);
+      }
+    }
+  };
 
   auto ed_seq = RaExecutionSequence(&ra, executor_, eo.just_validate);
 
@@ -956,8 +967,10 @@ ExecutionResult RelAlgExecutor::executeRelAlgQueryNoRetry(const CompilationOptio
   if (eo.find_push_down_candidates) {
     // this extra logic is mainly due to current limitations on multi-step queries
     // and/or subqueries.
-    return executeRelAlgQueryWithFilterPushDown(
-        ed_seq, co, eo, render_info, queue_time_ms);
+    auto result =
+        executeRelAlgQueryWithFilterPushDown(ed_seq, co, eo, render_info, queue_time_ms);
+    finish_unitary_select();
+    return result;
   }
   timer_setup.stop();
 
@@ -986,7 +999,9 @@ ExecutionResult RelAlgExecutor::executeRelAlgQueryNoRetry(const CompilationOptio
     auto result = subquery_executor.executeRelAlgSeq(subquery_seq, co, eo, nullptr, 0);
     subquery->setExecutionResult(std::make_shared<ExecutionResult>(result));
   }
-  return executeRelAlgSeq(ed_seq, co, eo, render_info, queue_time_ms);
+  auto result = executeRelAlgSeq(ed_seq, co, eo, render_info, queue_time_ms);
+  finish_unitary_select();
+  return result;
 }
 
 AggregatedColRange RelAlgExecutor::computeColRangesCache() {
