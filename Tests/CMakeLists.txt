@@ -1185,3 +1185,11 @@ add_custom_target(storage_perf_tests
 add_custom_target(topk_tests
     COMMAND ${CMAKE_CTEST_COMMAND} --verbose --tests-regex "\"(TopKTest)\""
     DEPENDS init_test_dir TopKTest)
+
+# Component layering ratchet (scripts/ci/dep_graph.py); skipped if python3 is missing.
+find_program(LAYERING_PYTHON NAMES python3)
+if(LAYERING_PYTHON)
+  add_test(NAME DependencyLayeringCheck
+           COMMAND ${LAYERING_PYTHON} -I ${CMAKE_SOURCE_DIR}/scripts/ci/dep_graph.py --check --root ${CMAKE_SOURCE_DIR})
+  set_tests_properties(DependencyLayeringCheck PROPERTIES LABELS "_sanity_")
+endif()

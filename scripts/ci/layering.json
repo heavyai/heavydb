@@ -1,0 +1,73 @@
+{
+  "_comment": "Target layering for scripts/ci/dep_graph.py. An edge from a lower level to a higher level is upward and forbidden unless listed in layering_allowlist.json; same-level edges are allowed unless they form a cycle (also must be allowlisted). Components are top-level source dirs (DataMgr and QueryEngine subdirs fold into the parent). Future work: split Shared into core/non-core and DataMgr into core/storage so the remaining upward edges (Shared->QueryEngine, DataMgr->Catalog, ...) can be removed.",
+  "layers": [
+    {
+      "level": 0,
+      "components": [
+        "Logger",
+        "Shared",
+        "mapd_thrift"
+      ]
+    },
+    {
+      "level": 1,
+      "components": [
+        "SqliteConnector",
+        "CudaMgr",
+        "StringOps",
+        "Utils",
+        "Archive",
+        "RuntimeLibManager",
+        "NvidiaComputeCapability"
+      ]
+    },
+    {
+      "level": 2,
+      "components": [
+        "StringDictionary",
+        "Geospatial",
+        "DataMgr",
+        "UdfCompiler"
+      ]
+    },
+    {
+      "level": 3,
+      "components": [
+        "Catalog",
+        "Fragmenter",
+        "LockMgr",
+        "ImportExport"
+      ]
+    },
+    {
+      "level": 4,
+      "components": [
+        "Analyzer",
+        "Calcite",
+        "Parser",
+        "MigrationMgr",
+        "TableArchiver"
+      ]
+    },
+    {
+      "level": 5,
+      "components": [
+        "QueryEngine"
+      ]
+    },
+    {
+      "level": 6,
+      "components": [
+        "ThriftHandler",
+        "QueryRunner",
+        "ExecuteRenderInterface",
+        "QueryRenderer",
+        "GfxDriver",
+        "GfxInterop",
+        "SQLFrontend",
+        "SampleCode",
+        "(root)"
+      ]
+    }
+  ]
+}
