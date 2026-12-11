@@ -64,6 +64,7 @@
 #include "ImportExport/DelimitedParserUtils.h"
 #include "ImportExport/ForeignDataImporter.h"
 #include "ImportExport/MetadataColumn.h"
+#include "ImportExport/OrderedCommitter.h"
 #include "ImportExport/RasterImporter.h"
 #include "Logger/Logger.h"
 #include "QueryEngine/ErrorHandling.h"
@@ -2141,7 +2142,9 @@ static ImportStatus import_thread_delimited(
     size_t total_size,
     size_t first_row_index_this_buffer,
     const Catalog_Namespace::SessionInfo* session_info,
-    Executor* executor) {
+    Executor* executor,
+    OrderedCommitter* committer,
+    size_t batch_seq) {
   ImportStatus thread_import_status;
   int64_t total_get_row_time_us = 0;
   int64_t total_str_to_val_time_us = 0;
@@ -2151,6 +2154,11 @@ static ImportStatus import_thread_delimited(
   auto load_ms = measure<>::execution([]() {});
 
   thread_import_status.thread_id = thread_id;
+
+  // Hold this batch's commit turn from construction through every exit
+  // path — including early returns inside the parse loop — so a batch
+  // that never reaches the commit section cannot stall the queue.
+  OrderedCommitTicket commit_ticket(*committer, batch_seq);
 
   auto ms = measure<>::execution([&]() {
     const CopyParams& copy_params = importer->get_copy_params();
@@ -2458,10 +2466,21 @@ static ImportStatus import_thread_delimited(
       }
     }  // end thread
     total_str_to_val_time_us += us;
-    if (!thread_import_status.load_failed && thread_import_status.rows_completed > 0) {
-      load_ms = measure<>::execution([&]() {
-        importer->load(import_buffers, thread_import_status.rows_completed, session_info);
-      });
+    // Commit in buffer-dispatch order: each buffer covers a contiguous
+    // slice of the input file, so ordered commits preserve input row
+    // order in the loaded fragments. Parsing stayed parallel; only this
+    // fragment append serializes.
+    if (commit_ticket.wait()) {
+      if (!thread_import_status.load_failed &&
+          thread_import_status.rows_completed > 0) {
+        load_ms = measure<>::execution([&]() {
+          importer->load(
+              import_buffers, thread_import_status.rows_completed, session_info);
+        });
+      }
+    } else {
+      thread_import_status.load_failed = true;
+      thread_import_status.load_msg = "Import aborted before commit";
     }
   });  // end execution
 
@@ -4592,6 +4611,15 @@ ImportStatus Importer::importDelimited(
   auto table_epochs = loader->getTableEpochs();
   auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID).get();
   {
+    // Ordered-commit gate: buffers are dispatched in file order, so a
+    // dense per-buffer sequence number is the commit order that preserves
+    // input row order in the loaded fragments. Declared before `threads`
+    // so it outlives every future that references it — an exception
+    // unwinding the dispatch loop still runs each worker's ticket
+    // destructor as the futures join.
+    OrderedCommitter committer;
+    size_t batch_seq = 0;
+
     std::list<std::future<ImportStatus>> threads;
 
     // use a stack to track thread_ids which must not overlap among threads
@@ -4637,7 +4665,10 @@ ImportStatus Importer::importDelimited(
                                    end_pos,
                                    first_row_index_this_buffer,
                                    session_info,
-                                   executor));
+                                   executor,
+                                   &committer,
+                                   batch_seq));
+      ++batch_seq;
 
       first_row_index_this_buffer += num_rows_this_buffer;
 
@@ -4719,10 +4750,12 @@ ImportStatus Importer::importDelimited(
         // todo use better message
         import_status_.load_msg = "Maximum rows rejected exceeded. Halting load";
         LOG(ERROR) << "Maximum rows rejected exceeded. Halting load";
+        committer.abort();
         break;
       }
       if (import_status_.load_failed) {
         LOG(ERROR) << "Load failed, the issue was: " + import_status_.load_msg;
+        committer.abort();
         break;
       }
     }
