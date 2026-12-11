@@ -1551,16 +1551,50 @@ TEST_F(FileMgrTest, TableCompressionColdPolicyHonorsWriteGateAndExpiresOnDrop) {
   append_data(&src, values);
   ASSERT_TRUE(mgr->putBuffer(fresh, &src)->isSnappyStorageCompressed());
   mgr->checkpoint();
+  const fs::path old_dir = mgr->getFileMgrBasePath();
   global_file_mgr_->closeFileMgr(db_id, empty_tb_id);
 
   global_file_mgr_->removeTableRelatedDS(db_id, empty_tb_id);
+  ASSERT_FALSE(fs::exists(old_dir));
+  // DROP renames synchronously; its detached worker may already have removed the
+  // renamed directory. Capture only <this table>_<milliseconds>_DELETE_ME.
+  std::vector<fs::path> retired;
+  const auto prefix = old_dir.filename().string() + "_";
+  for (const auto& entry : fs::directory_iterator(old_dir.parent_path())) {
+    const auto name = entry.path().filename().string();
+    const auto suffix = name.find_first_not_of("0123456789", prefix.size());
+    if (name.compare(0, prefix.size(), prefix) == 0 && suffix != std::string::npos &&
+        suffix > prefix.size() &&
+        name.compare(suffix, std::string::npos, "_DELETE_ME") == 0) {
+      retired.push_back(entry.path());
+    }
+  }
   mgr = global_file_mgr_->getFileMgr(fresh);
   EXPECT_FALSE(mgr->isBufferOnDevice(fresh));
   TestHelpers::TestBuffer replacement{SQLTypeInfo{kINT}};
+  std::iota(values.begin(), values.end(), 101);
   append_data(&replacement, values);
   auto* raw = mgr->putBuffer(fresh, &replacement);
   ASSERT_FALSE(raw->isStorageCompressed());
   compare_buffers_and_metadata(&replacement, raw);
+  mgr->checkpoint();
+  global_file_mgr_->closeFileMgr(db_id, empty_tb_id);
+  ASSERT_FALSE(global_file_mgr_->getSharedFileMgr(db_id, empty_tb_id));
+
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  for (const auto& path : retired) {
+    while (fs::exists(path)) {
+      ASSERT_TRUE(std::chrono::steady_clock::now() < deadline)
+          << "Timed out waiting for removal of " << path;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  }
+  mgr = global_file_mgr_->getFileMgr(fresh);
+  EXPECT_FALSE(mgr->isBufferOnDevice(pending));
+  ASSERT_TRUE(mgr->isBufferOnDevice(fresh));
+  const auto cold = mgr->getBuffer(fresh);
+  ASSERT_FALSE(cold->isStorageCompressed());
+  compare_buffers_and_metadata(&replacement, cold);
 }
 
 TEST_F(FileMgrTest, native_storage_compressed_checkpoint_reopen) {
