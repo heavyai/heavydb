@@ -109,6 +109,7 @@
 #include <typeinfo>
 
 #include <arrow/api.h>
+#include <arrow/compute/api.h>
 #include <arrow/io/api.h>
 #include <arrow/ipc/api.h>
 
@@ -3383,21 +3384,67 @@ void DBHandler::fillGeoColumns(
     const ColumnDescriptor* cd,
     size_t& col_idx,
     size_t num_rows,
-    const std::string& table_name) {
+    const std::string& table_name,
+    const bool geo_is_binary_wkb) {
   auto geo_col_idx = col_idx - 1;
   const auto wkt_or_wkb_hex_column = import_buffers[geo_col_idx]->getGeoStringBuffer();
   std::vector<std::vector<double>> coords_column, bounds_column;
   std::vector<std::vector<int>> ring_sizes_column, poly_rings_column;
   SQLTypeInfo ti = cd->columnType;
   const bool validate_with_geos_if_available = false;
-  if (num_rows != wkt_or_wkb_hex_column->size() ||
-      !Geospatial::GeoTypesFactory::getGeoColumns(wkt_or_wkb_hex_column,
-                                                  ti,
-                                                  coords_column,
-                                                  bounds_column,
-                                                  ring_sizes_column,
-                                                  poly_rings_column,
-                                                  validate_with_geos_if_available)) {
+  bool geo_columns_ok = false;
+  if (num_rows == wkt_or_wkb_hex_column->size()) {
+    if (geo_is_binary_wkb) {
+      // Buffer entries are raw WKB bytes (binary Arrow column); empty
+      // entries are SQL NULL.
+      try {
+        for (const auto& wkb_str : *wkt_or_wkb_hex_column) {
+          std::vector<double> coords;
+          std::vector<double> bounds;
+          std::vector<int> ring_sizes;
+          std::vector<int> poly_rings;
+          SQLTypeInfo row_ti{ti};
+          if (wkb_str.empty()) {
+            Geospatial::GeoTypesFactory::getNullGeoColumns(
+                row_ti, coords, bounds, ring_sizes, poly_rings);
+          } else {
+            std::vector<uint8_t> wkb(wkb_str.begin(), wkb_str.end());
+            if (!Geospatial::GeoTypesFactory::getGeoColumns(
+                    wkb,
+                    row_ti,
+                    coords,
+                    bounds,
+                    ring_sizes,
+                    poly_rings,
+                    validate_with_geos_if_available)) {
+              throw std::runtime_error("failed to decode WKB");
+            }
+          }
+          if (!geo_promoted_type_match(row_ti.get_type(), ti.get_type())) {
+            throw Geospatial::GeoTypesError("GeoFactory",
+                                            "Columnar: Geometry type mismatch");
+          }
+          coords_column.push_back(coords);
+          bounds_column.push_back(bounds);
+          ring_sizes_column.push_back(ring_sizes);
+          poly_rings_column.push_back(poly_rings);
+        }
+        geo_columns_ok = true;
+      } catch (const std::exception& e) {
+        LOG(ERROR) << "Geospatial column Import Error: " << e.what();
+      }
+    } else {
+      geo_columns_ok = Geospatial::GeoTypesFactory::getGeoColumns(
+          wkt_or_wkb_hex_column,
+          ti,
+          coords_column,
+          bounds_column,
+          ring_sizes_column,
+          poly_rings_column,
+          validate_with_geos_if_available);
+    }
+  }
+  if (!geo_columns_ok) {
     std::ostringstream oss;
     oss << "Invalid geometry in column " << cd->columnName;
     THROW_DB_EXCEPTION(oss.str());
@@ -3766,6 +3813,50 @@ void DBHandler::load_table_binary_arrow(const TSessionId& session_id_or_json,
   }
 
   std::shared_ptr<arrow::RecordBatch> batch = batches[0];
+  // Downcast large-width and view string/binary columns to their
+  // fixed-width equivalents; newer Arrow clients (e.g. pyarrow >= 21,
+  // which emits large_string for pandas object columns) otherwise fail
+  // the exact-type checks in TypedImportBuffer::add_arrow_values.
+  {
+    std::vector<std::shared_ptr<arrow::Field>> norm_fields;
+    std::vector<std::shared_ptr<arrow::Array>> norm_columns;
+    bool needs_normalize = false;
+    for (int i = 0; i < batch->num_columns(); ++i) {
+      auto field = batch->schema()->field(i);
+      std::shared_ptr<arrow::DataType> target;
+      switch (field->type()->id()) {
+        case arrow::Type::LARGE_STRING:
+        case arrow::Type::STRING_VIEW:
+          target = arrow::utf8();
+          break;
+        case arrow::Type::LARGE_BINARY:
+        case arrow::Type::BINARY_VIEW:
+          target = arrow::binary();
+          break;
+        default:
+          break;
+      }
+      if (target) {
+        needs_normalize = true;
+        auto casted = arrow::compute::Cast(*batch->column(i), target);
+        if (!casted.ok()) {
+          THROW_DB_EXCEPTION("Failed to cast column " + field->name() +
+                             " to " + target->ToString() + ": " +
+                             casted.status().ToString());
+        }
+        norm_fields.push_back(field->WithType(target));
+        norm_columns.push_back(casted.ValueOrDie());
+      } else {
+        norm_fields.push_back(field);
+        norm_columns.push_back(batch->column(i));
+      }
+    }
+    if (needs_normalize) {
+      batch = arrow::RecordBatch::Make(arrow::schema(norm_fields),
+                                       batch->num_rows(),
+                                       norm_columns);
+    }
+  }
   std::unique_ptr<import_export::Loader> loader;
   std::vector<std::unique_ptr<import_export::TypedImportBuffer>> import_buffers;
   std::vector<std::string> column_names;
@@ -3822,7 +3913,8 @@ void DBHandler::load_table_binary_arrow(const TSessionId& session_id_or_json,
         // LineString also has "coords" and "bounds").
         num_rows = import_buffers[col_id - 1]->add_arrow_values(
             cd, array, true, row_slice, nullptr);
-        // For geometry columns: process WKT strings and fill physical columns
+        // For geometry columns: process WKT/hex-WKB strings or binary WKB
+        // and fill physical columns
         if (cd->columnType.is_geometry()) {
           fillGeoColumns(request_info.sessionId(),
                          session_ptr->getCatalog(),
@@ -3830,7 +3922,8 @@ void DBHandler::load_table_binary_arrow(const TSessionId& session_id_or_json,
                          cd,
                          col_id,
                          num_rows,
-                         table_name);
+                         table_name,
+                         array.type_id() == arrow::Type::BINARY);
         }
       }
       // Advance to the next column in the table
