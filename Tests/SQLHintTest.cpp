@@ -1558,6 +1558,50 @@ TEST(QueryHint, JoinHashTableSize) {
   EXPECT_TRUE(!wrong_query_hint.isHintRegistered(QueryHint::kMaxJoinHashTableSize));
 }
 
+TEST(QueryHint, MaxJoinHashTableSizeOnCachedCpuPerfectHash) {
+  ScopeGuard restore = [recycler = g_enable_data_recycler,
+                        cache = g_use_hashtable_cache,
+                        results = g_use_query_resultset_cache] {
+    g_enable_data_recycler = recycler;
+    g_use_hashtable_cache = cache;
+    g_use_query_resultset_cache = results;
+  };
+  g_enable_data_recycler = g_use_hashtable_cache = true;
+  g_use_query_resultset_cache = false;
+  run_ddl_statement("CREATE TABLE cap_probe(k INT);");
+  ScopeGuard drop_probe = [] { run_ddl_statement("DROP TABLE cap_probe;"); };
+  run_ddl_statement("CREATE TABLE cap_build(k INT);");
+  ScopeGuard drop_build = [] { run_ddl_statement("DROP TABLE cap_build;"); };
+  run_query("INSERT INTO cap_probe VALUES (1),(2);", ExecutorDeviceType::CPU);
+  run_query("INSERT INTO cap_build VALUES (1),(3);", ExecutorDeviceType::CPU);
+
+  const auto count = [](size_t cap) {
+    return run_query("SELECT /*+ max_join_hashtable_size(" + std::to_string(cap) +
+                         ") */ COUNT(*) FROM cap_probe p, cap_build b WHERE p.k = b.k;",
+                     ExecutorDeviceType::CPU);
+  };
+  QR::get()->clearCpuMemory();
+  ASSERT_THROW(count(1), JoinHashTableTooBig);
+  const auto row = count(12)->getNextRow(true, false);
+  ASSERT_EQ(1u, row.size());
+  ASSERT_EQ(1, TestHelpers::v<int64_t>(row.front()));
+
+  constexpr auto type = CacheItemType::PERFECT_HT;
+  constexpr auto device = DataRecyclerUtil::CPU_DEVICE_IDENTIFIER;
+  ASSERT_EQ(1u,
+            QR::get()->getNumberOfCachedItem(QueryRunner::CacheItemStatus::ALL, type));
+  std::set<QueryPlanHash> visited;
+  const auto cached = QR::get()->getCachedHashtableWithoutCacheKey(visited, type, device);
+  ASSERT_TRUE(std::get<1>(cached));
+  const auto metric = QR::get()->getCacheItemMetric(std::get<0>(cached), type, device);
+  ASSERT_TRUE(metric);
+  const auto hits_before = metric->getRefCount();
+
+  // Repeat the cold query verbatim, this time looking up the warmed table.
+  EXPECT_THROW(count(1), JoinHashTableTooBig);
+  EXPECT_GT(metric->getRefCount(), hits_before);
+}
+
 TEST(QueryHint, Subquery) {
   {
     std::string q1 =
