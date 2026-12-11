@@ -16,6 +16,7 @@
 #ifndef DBOBJECT_H
 #define DBOBJECT_H
 
+#include <stdexcept>
 #include <string>
 #include <unordered_set>
 #include "Logger/Logger.h"
@@ -183,6 +184,14 @@ struct AccessPrivileges {
 
 class DBObject {
  public:
+  // Thrown by loadKey() when the object the key is generated for does not exist (e.g.
+  // it was deleted concurrently), so callers can tell that apart from other failures.
+  struct DoesNotExistError : public std::runtime_error {
+    DoesNotExistError(const std::string& type, const std::string& name)
+        : std::runtime_error("Failure generating DB object key. " + type + " " + name +
+                             " does not exist.") {}
+  };
+
   DBObject(const std::string& name, const DBObjectType& objectAndPermissionType);
   DBObject(const std::string& name,
            const std::string& subname,

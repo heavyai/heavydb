@@ -251,6 +251,18 @@ TableLockMgrImpl<T>::getClusterTableMutex(const ChunkKey& table_key) const {
         table_lockfile.string(),
         cbs,
         T::kind == "insert" ? Retention::Release : Retention::Extend);
+  } else if constexpr (T::kind == "dashboard") {
+    // Dashboards are catalog metadata: syncing with the other nodes' changes is done by
+    // the pre-lock callback above, so no per-object reload callback is needed.
+    heavyai::DistributedSharedMutex::Callbacks cbs{
+        cb_reload_catalog_metadata,  // pre_lock_callback
+    };
+    auto dashboard_lockfile{
+        std::filesystem::path(g_base_path) / shared::kLockfilesDirectoryName /
+        shared::kCatalogDirectoryName /
+        ("dashboard_" + table_key_as_text + "." + T::kind.data() + ".lockfile")};
+    table_mutex = std::make_unique<heavyai::DistributedSharedMutex>(
+        dashboard_lockfile.string(), cbs);
   } else {
     UNREACHABLE() << "unexpected lockmgr kind: " << T::kind;
   }
@@ -290,5 +302,6 @@ int32_t TableLockMgrImpl<T>::validateAndGetExistingTableId(
 template class TableLockMgrImpl<TableSchemaLockMgr>;
 template class TableLockMgrImpl<TableDataLockMgr>;
 template class TableLockMgrImpl<InsertDataLockMgr>;
+template class TableLockMgrImpl<DashboardLockMgr>;
 
 }  // namespace lockmgr

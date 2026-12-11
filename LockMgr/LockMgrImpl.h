@@ -21,6 +21,7 @@ namespace lockmgr {
 class TableSchemaLockMgr;
 class TableDataLockMgr;
 class InsertDataLockMgr;
+class DashboardLockMgr;
 
 using MutexTypeBase = heavyai::shared_mutex;
 
@@ -122,7 +123,8 @@ template <class T>
 class TableLockMgrImpl {
   static_assert(std::is_same_v<T, TableSchemaLockMgr> ||
                 std::is_same_v<T, TableDataLockMgr> ||
-                std::is_same_v<T, InsertDataLockMgr>);
+                std::is_same_v<T, InsertDataLockMgr> ||
+                std::is_same_v<T, DashboardLockMgr>);
 
  public:
   static T& instance();

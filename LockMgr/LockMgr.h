@@ -74,6 +74,96 @@ class TableDataLockMgr : public TableLockMgrImpl<TableDataLockMgr> {
   static inline constexpr std::string_view kind = "data";
 };
 
+/**
+ * @brief Locks protecting a dashboard descriptor returned from the catalog.
+ * The catalog owns dashboard descriptors and destroys them on replace/delete, so a
+ * `const DashboardDescriptor*` is only valid while one of these locks is held. Readers
+ * take a read lock; replace/delete/reassign take a write lock. Keyed like the table
+ * locks, by {db_id, dashboard_id} (a "table key" here identifies a dashboard).
+ */
+class DashboardLockMgr : public TableLockMgrImpl<DashboardLockMgr> {
+ public:
+  static DashboardLockMgr& instance() {
+    static DashboardLockMgr dashboard_lock_mgr;
+    return dashboard_lock_mgr;
+  }
+
+ private:
+  friend class TableLockMgrImpl<DashboardLockMgr>;
+  static inline constexpr std::string_view kind = "dashboard";
+};
+
+template <typename LOCK_TYPE>
+class DashboardLockContainer
+    : public LockContainerImpl<const DashboardDescriptor*, LOCK_TYPE> {
+  static_assert(std::is_same<LOCK_TYPE, ReadLock>::value ||
+                std::is_same<LOCK_TYPE, WriteLock>::value);
+
+ public:
+  DashboardLockContainer(const DashboardLockContainer&) = delete;  // non-copyable
+};
+
+namespace helpers {
+
+// Throws if the dashboard does not exist. Used both before taking the lock (so ids that
+// were never valid do not add a mutex to the lock manager) and after (it may have been
+// deleted while waiting for the lock).
+inline const DashboardDescriptor* get_existing_dashboard(
+    const Catalog_Namespace::Catalog& cat,
+    const int32_t dashboard_id) {
+  const auto dash = cat.getMetadataForDashboard(dashboard_id);
+  if (!dash) {
+    throw Catalog_Namespace::DashboardNotFoundException(dashboard_id);
+  }
+  return dash;
+}
+
+}  // namespace helpers
+
+template <>
+class DashboardLockContainer<ReadLock>
+    : public LockContainerImpl<const DashboardDescriptor*, ReadLock> {
+ public:
+  static auto acquireDashboard(const Catalog_Namespace::Catalog& cat,
+                               const int32_t dashboard_id) {
+    helpers::get_existing_dashboard(cat, dashboard_id);
+    VLOG(1) << "Attempting to acquire Dashboard Read Lock for dashboard: "
+            << dashboard_id;
+    auto lock = DashboardLockMgr::getReadLockForTable(
+        ChunkKey{cat.getDatabaseId(), dashboard_id});
+    auto ret = DashboardLockContainer<ReadLock>(
+        helpers::get_existing_dashboard(cat, dashboard_id), std::move(lock));
+    VLOG(1) << "Acquired Dashboard Read Lock for dashboard: " << dashboard_id;
+    return ret;
+  }
+
+ private:
+  DashboardLockContainer(const DashboardDescriptor* obj, ReadLock&& lock)
+      : LockContainerImpl<const DashboardDescriptor*, ReadLock>(obj, std::move(lock)) {}
+};
+
+template <>
+class DashboardLockContainer<WriteLock>
+    : public LockContainerImpl<const DashboardDescriptor*, WriteLock> {
+ public:
+  static auto acquireDashboard(const Catalog_Namespace::Catalog& cat,
+                               const int32_t dashboard_id) {
+    helpers::get_existing_dashboard(cat, dashboard_id);
+    VLOG(1) << "Attempting to acquire Dashboard Write Lock for dashboard: "
+            << dashboard_id;
+    auto lock = DashboardLockMgr::getWriteLockForTable(
+        ChunkKey{cat.getDatabaseId(), dashboard_id});
+    auto ret = DashboardLockContainer<WriteLock>(
+        helpers::get_existing_dashboard(cat, dashboard_id), std::move(lock));
+    VLOG(1) << "Acquired Dashboard Write Lock for dashboard: " << dashboard_id;
+    return ret;
+  }
+
+ private:
+  DashboardLockContainer(const DashboardDescriptor* obj, WriteLock&& lock)
+      : LockContainerImpl<const DashboardDescriptor*, WriteLock>(obj, std::move(lock)) {}
+};
+
 template <typename LOCK_TYPE>
 class TableSchemaLockContainer
     : public LockContainerImpl<const TableDescriptor*, LOCK_TYPE> {

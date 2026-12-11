@@ -93,6 +93,12 @@ struct TableNotFoundException : public std::runtime_error {
                            " does not exist." + context_msg) {}
 };
 
+struct DashboardNotFoundException : public std::runtime_error {
+  explicit DashboardNotFoundException(const int32_t dashboard_id)
+      : std::runtime_error("Dashboard with dashboard id " + std::to_string(dashboard_id) +
+                           " doesn't exist") {}
+};
+
 static constexpr const char* USERS_SYS_TABLE_NAME{"users"};
 static constexpr const char* TABLES_SYS_TABLE_NAME{"tables"};
 static constexpr const char* COLUMNS_SYS_TABLE_NAME{"columns"};
@@ -229,6 +235,12 @@ class Catalog final {
                                                      const std::string& dashName) const;
 
   const DashboardDescriptor* getMetadataForDashboard(const int32_t dashboard_id) const;
+
+  // Returns the id of the dashboard with this owner and name, by value. Prefer this over
+  // dereferencing getMetadataForDashboard() to find the id, since the returned pointer is
+  // only valid under a lockmgr::DashboardLockContainer (see LockMgr/LockMgr.h).
+  std::optional<int32_t> getDashboardId(const std::string& user_id,
+                                        const std::string& dashboard_name) const;
   void deleteMetadataForDashboards(const std::vector<int32_t> ids,
                                    const UserMetadata& user);
 
@@ -260,6 +272,9 @@ class Catalog final {
   std::vector<ColumnDescriptor> getAllColumnMetadataCopyForColumnsSystemTable() const;
   std::list<const DashboardDescriptor*> getAllDashboardsMetadata() const;
   std::vector<DashboardDescriptor> getAllDashboardsMetadataForSysTable() const;
+  // Copies of all dashboard descriptors, safe to use without a dashboard lock. The
+  // (potentially large) dashboardState is not copied.
+  std::vector<DashboardDescriptor> getAllDashboardsMetadataCopy() const;
   const DBMetadata& getCurrentDB() const { return currentDB_; }
   Data_Namespace::DataMgr& getDataMgr() const { return *dataMgr_; }
   std::shared_ptr<Calcite> getCalciteMgr() const { return calciteMgr_; }

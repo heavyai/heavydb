@@ -6,12 +6,15 @@
 #include <gtest/gtest.h>
 #include <boost/filesystem.hpp>
 #include <boost/filesystem/operations.hpp>
+#include <chrono>
 #include <csignal>
+#include <future>
 #include <thread>
 #include <tuple>
 #include "../Catalog/Catalog.h"
 #include "../Catalog/DBObject.h"
 #include "../DataMgr/DataMgr.h"
+#include "../LockMgr/LockMgr.h"
 #include "../QueryEngine/ArrowResultSet.h"
 #include "../QueryEngine/Descriptors/RelAlgExecutionDescriptor.h"
 #include "../QueryEngine/Execute.h"
@@ -4260,6 +4263,32 @@ TEST_F(ReassignOwnedTest, SuperUser) {
   // Assert that old owners no longer have permissions to database objects
   assertObjectPermissions("test_user_1", "1", false, "test_user_3");
   assertObjectPermissions("test_user_2", "2", false, "test_user_3");
+}
+
+// REASSIGN OWNED changes dashboard owners in place, so it must wait for operations that
+// hold a dashboard lock.
+TEST_F(ReassignOwnedTest, WaitsForDashboardLock) {
+  login("test_user_1", "test_pass");
+  const auto& [db_handler, session_id] = getDbHandlerAndSessionId();
+  const auto dashboard_id = db_handler->create_dashboard(
+      session_id, "test_dashboard_lock", "state", "image", "metadata");
+
+  loginAdmin();
+  std::future<void> reassign;
+  {
+    const auto read_lock =
+        lockmgr::DashboardLockContainer<lockmgr::ReadLock>::acquireDashboard(
+            getCatalog(), dashboard_id);
+    reassign = std::async(std::launch::async,
+                          [] { sql("REASSIGN OWNED BY test_user_1 TO test_user_3;"); });
+    ASSERT_EQ(reassign.wait_for(std::chrono::milliseconds(300)),
+              std::future_status::timeout);
+    ASSERT_EQ(read_lock()->user, "test_user_1");
+  }
+  reassign.get();
+  const auto dashboard = getCatalog().getMetadataForDashboard(dashboard_id);
+  ASSERT_NE(dashboard, nullptr);
+  ASSERT_EQ(dashboard->user, "test_user_3");
 }
 
 TEST_F(ReassignOwnedTest, UserWithAllPermissions) {

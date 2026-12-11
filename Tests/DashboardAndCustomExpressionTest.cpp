@@ -12,7 +12,12 @@
 #include <gtest/gtest.h>
 #include <boost/range/combine.hpp>
 
+#include <atomic>
+#include <chrono>
+#include <future>
+#include <thread>
 #include "DBHandlerTestHelpers.h"
+#include "LockMgr/LockMgr.h"
 #include "Shared/SysDefinitions.h"
 #include "TestHelpers.h"
 
@@ -144,6 +149,118 @@ TEST_F(DashboardBasicTest, DuplicateReplaceDashboards) {
                                       "\"table\":\"heavyai_us_states\"");
       },
       "Dashboard with name: testdb already exists.");
+}
+
+namespace {
+// True if the future is still not ready after a grace period, i.e. the operation is
+// blocked.
+template <typename T>
+bool still_blocked(std::future<T>& future) {
+  return future.wait_for(std::chrono::milliseconds(300)) == std::future_status::timeout;
+}
+}  // namespace
+
+// A dashboard descriptor may only be used while its lock is held, so replacing it must
+// wait for readers.
+TEST_F(DashboardBasicTest, ReplaceBlocksWhileReadLockHeld) {
+  const auto& [db_handler, session_id] = getDbHandlerAndSessionId();
+  const auto db_id =
+      db_handler->create_dashboard(session_id, "testdb", "state", "image", "metadata");
+  std::future<void> replace;
+  {
+    const auto read_lock =
+        lockmgr::DashboardLockContainer<lockmgr::ReadLock>::acquireDashboard(getCatalog(),
+                                                                             db_id);
+    replace = std::async(
+        std::launch::async, [&, db_handler = db_handler, session_id = session_id] {
+          db_handler->replace_dashboard(
+              session_id, db_id, "testdb", "admin", "new_state", "image", "metadata");
+        });
+    ASSERT_TRUE(still_blocked(replace));
+    ASSERT_EQ(read_lock()->dashboardName, "testdb");
+  }
+  replace.get();
+  TDashboard db;
+  db_handler->get_dashboard(db, session_id, db_id);
+  ASSERT_EQ(db.dashboard_state, "new_state");
+}
+
+// A reader that waited for the lock while the dashboard was deleted reports that it no
+// longer exists, instead of touching freed memory.
+TEST_F(DashboardBasicTest, GetBlockedWhileDeletedReportsNotFound) {
+  const auto& [db_handler, session_id] = getDbHandlerAndSessionId();
+  const auto db_id =
+      db_handler->create_dashboard(session_id, "testdb", "state", "image", "metadata");
+  Catalog_Namespace::UserMetadata admin;
+  ASSERT_TRUE(
+      Catalog_Namespace::SysCatalog::instance().getMetadataForUser("admin", admin));
+  std::future<void> get;
+  {
+    const auto write_lock =
+        lockmgr::DashboardLockContainer<lockmgr::WriteLock>::acquireDashboard(
+            getCatalog(), db_id);
+    get = std::async(std::launch::async,
+                     [&, db_handler = db_handler, session_id = session_id] {
+                       TDashboard db;
+                       db_handler->get_dashboard(db, session_id, db_id);
+                     });
+    ASSERT_TRUE(still_blocked(get));
+    getCatalog().deleteMetadataForDashboards({db_id}, admin);
+  }
+  try {
+    get.get();
+    FAIL() << "expected get_dashboard to fail";
+  } catch (const TDBException& e) {
+    ASSERT_NE(std::string(e.error_msg).find("doesn't exist"), std::string::npos);
+  }
+}
+
+TEST_F(DashboardBasicTest, GetDashboardsWhileDashboardsDeleted) {
+  const auto& [db_handler, session_id] = getDbHandlerAndSessionId();
+  std::vector<int32_t> ids;
+  for (int i = 0; i < 30; ++i) {
+    ids.push_back(db_handler->create_dashboard(
+        session_id, "testdb" + std::to_string(i), "state", "image", "metadata"));
+  }
+  std::atomic<bool> done{false};
+  auto deleter = std::async(std::launch::async,
+                            [&, db_handler = db_handler, session_id = session_id] {
+                              for (const auto id : ids) {
+                                db_handler->delete_dashboard(session_id, id);
+                              }
+                              done = true;
+                            });
+  while (!done) {
+    std::vector<TDashboard> dashboards;
+    ASSERT_NO_THROW(db_handler->get_dashboards(dashboards, session_id));
+  }
+  deleter.get();
+  ASSERT_EQ(getNumDashboards(), size_t(0));
+}
+
+TEST_F(DashboardBasicTest, ConcurrentCreateSameName) {
+  const auto& [db_handler, session_id] = getDbHandlerAndSessionId();
+  constexpr size_t num_threads = 8;
+  std::vector<std::future<bool>> creates;
+  for (size_t i = 0; i < num_threads; ++i) {
+    creates.emplace_back(std::async(
+        std::launch::async, [&, db_handler = db_handler, session_id = session_id] {
+          try {
+            db_handler->create_dashboard(
+                session_id, "testdb", "state", "image", "metadata");
+            return true;
+          } catch (const TDBException& e) {
+            EXPECT_NE(std::string(e.error_msg).find("already exists"), std::string::npos);
+            return false;
+          }
+        }));
+  }
+  size_t num_created = 0;
+  for (auto& create : creates) {
+    num_created += create.get() ? 1 : 0;
+  }
+  ASSERT_EQ(num_created, size_t(1));
+  ASSERT_EQ(getNumDashboards(), size_t(1));
 }
 
 struct TestPermissions {
