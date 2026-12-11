@@ -153,12 +153,11 @@ std::vector<std::string> get_ome_tiff_band_names(
   // </Image>
   // ...
 
-  using Document = xercesc_3_2::DOMDocument;
-  using Element = xercesc_3_2::DOMElement;
-  using String = xercesc_3_2::XMLString;
-  using Utils = xercesc_3_2::XMLPlatformUtils;
-  using Parser = xercesc_3_2::XercesDOMParser;
-  using Source = xercesc_3_2::MemBufInputSource;
+  using Element = XERCES_CPP_NAMESPACE_QUALIFIER DOMElement;
+  using String = XERCES_CPP_NAMESPACE_QUALIFIER XMLString;
+  using Utils = XERCES_CPP_NAMESPACE_QUALIFIER XMLPlatformUtils;
+  using Parser = XERCES_CPP_NAMESPACE_QUALIFIER XercesDOMParser;
+  using Source = XERCES_CPP_NAMESPACE_QUALIFIER MemBufInputSource;
 
   Utils::Initialize();
 
