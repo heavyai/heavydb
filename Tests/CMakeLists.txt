@@ -985,6 +985,7 @@ target_link_libraries(GeospatialBenchmark benchmark ${EXECUTE_TEST_LIBS})
 
 add_executable(QuantileCpuTest Quantile/QuantileCpuTest.cpp)
 target_link_libraries(QuantileCpuTest gtest ${MAPD_LIBRARIES} ${ZLIB_LIBRARIES})
+add_test(NAME DoubleSortIteratorTest COMMAND QuantileCpuTest --gtest_filter=DoubleSortIterator.*)
 
 ##########
 

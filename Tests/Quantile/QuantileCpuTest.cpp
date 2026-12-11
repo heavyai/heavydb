@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "Shared/DoubleSort.h"
 #include "Shared/Intervals.h"
 #include "Shared/quantile.h"
 #include "Tests/TestHelpers.h"
@@ -39,6 +40,18 @@ double msSince(std::chrono::steady_clock::time_point const start) {
   using namespace std::chrono;
   steady_clock::time_point const stop = steady_clock::now();
   return duration_cast<microseconds>(stop - start).count() * 1e-3;
+}
+
+TEST(DoubleSortIterator, SubtractAssignMovesBothPointers) {
+  Real means[]{20, 30, 40};
+  Index counts[]{2, 3, 4};
+  double_sort::Iterator<Real, Index> iterator(means + 2, counts + 2);
+  EXPECT_EQ(&(iterator -= 2), &iterator);
+  EXPECT_EQ((*iterator).value0(), 20);
+  EXPECT_EQ((*iterator).value1(), 2);
+  iterator -= -1;
+  EXPECT_EQ((*iterator).value0(), 30);
+  EXPECT_EQ((*iterator).value1(), 3);
 }
 
 TEST(Quantile, Basic) {

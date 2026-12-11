@@ -133,6 +133,11 @@ struct Iterator {
     --this_.v1_.ptr_;
     return *this;
   }
+  DEVICE Iterator& operator-=(difference_type i) {
+    this_.v0_.ptr_ -= i;
+    this_.v1_.ptr_ -= i;
+    return *this;
+  }
   DEVICE
   auto operator-(Iterator const& b) const { return this_.v0_.ptr_ - b.this_.v0_.ptr_; }
   DEVICE

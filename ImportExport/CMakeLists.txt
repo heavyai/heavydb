@@ -34,6 +34,14 @@ find_package(XercesC REQUIRED)
 
 target_link_libraries(ImportExport mapd_thrift Logger Shared Catalog DataMgr StringDictionary ${GDAL_LIBRARIES} ${CMAKE_DL_LIBS} XercesC::XercesC ${LibArchive_LIBRARIES} ${IMPORT_EXPORT_LIBRARIES} ${Arrow_LIBRARIES})
 
+if(CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang" AND
+   CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 21 AND
+   Boost_VERSION EQUAL 108600)
+  # Boost 1.86 QVM uses a bare template disambiguator in quat_traits.hpp.
+  set_property(SOURCE Importer.cpp APPEND PROPERTY COMPILE_OPTIONS
+    -Wno-missing-template-arg-list-after-template-kw)
+endif()
+
 add_library(RowToColumn RowToColumnLoader.cpp RowToColumnLoader.h DelimitedParserUtils.cpp DelimitedParserUtils.h)
 target_link_libraries(RowToColumn ThriftClient)
 add_dependencies(RowToColumn mapd_thrift)
