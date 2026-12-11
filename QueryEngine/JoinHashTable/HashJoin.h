@@ -291,6 +291,9 @@ class HashJoin {
   template <typename T>
   static const T* getHashJoinColumn(const Analyzer::Expr* expr);
 
+  static void checkDistinctInputs(const Analyzer::ColumnVar* lhs,
+                                  const Analyzer::Expr* rhs);
+
   // Normalize each expression tuple
   static std::pair<std::vector<InnerOuter>, std::vector<InnerOuterStringOpInfos>>
   normalizeColumnPairs(const Analyzer::BinOper* condition,

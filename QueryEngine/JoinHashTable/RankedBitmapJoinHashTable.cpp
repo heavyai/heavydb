@@ -1323,6 +1323,7 @@ std::shared_ptr<RankedBitmapJoinHashTable> RankedBitmapJoinHashTable::getInstanc
   const auto outer_expr = normalized.first.front().second;
   CHECK(inner_col);
   CHECK(outer_expr);
+  checkDistinctInputs(inner_col, outer_expr);
   if (const auto inner_cd = get_column_descriptor_maybe(inner_col->getColumnKey());
       inner_cd && inner_cd->isVirtualCol) {
     throw HashJoinFail("Ranked bitmap join does not support virtual build columns");

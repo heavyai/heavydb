@@ -17,6 +17,7 @@
 #include "QueryEngine/JoinHashTable/HashJoinFallback.h"
 #include "QueryEngine/JoinHashTable/PerfectJoinHashTable.h"
 #include "QueryEngine/JoinHashTable/RangeJoinHashTable.h"
+#include "QueryEngine/RangeTableIndexVisitor.h"
 
 #include <algorithm>
 #include <boost/algorithm/string/predicate.hpp>
@@ -1514,6 +1515,14 @@ std::shared_ptr<HashJoin> Executor::buildCurrentLevelHashTable(
       g_enable_hash_join_layout_fallback || g_enable_ranked_bitmap_hashjoin;
   auto try_hash_qual = [&](const std::shared_ptr<Analyzer::BinOper>& qual_bin_oper,
                            const bool is_fallback_candidate) {
+    // A predicate on earlier inputs cannot supply a row id for this inner input.
+    if (!qual_bin_oper->is_bbox_intersect_oper() &&
+        MaxRangeTableIndexVisitor{}.visit(qual_bin_oper.get()) <=
+            static_cast<int>(level_idx)) {
+      check_valid_join_qual(qual_bin_oper);
+      fail_reasons.emplace_back("Join key does not reference the current inner input");
+      return false;
+    }
     // Let the actual builder enforce an explicit cap, even for a composite key.
     if (try_component_keys && !is_fallback_candidate &&
         !query_hint.isHintRegistered(QueryHint::kMaxJoinHashTableSize)) {
@@ -1590,12 +1599,30 @@ std::shared_ptr<HashJoin> Executor::buildCurrentLevelHashTable(
     }
     return false;
   };
+  std::vector<std::shared_ptr<Analyzer::BinOper>> inner_only_keys;
   try_hash_join_quals(
       current_level_join_conditions.quals,
       query_infos,
       this,
       [&](const auto& qual_bin_oper) {
         has_equijoin_qual = true;
+        const bool left_join = current_level_join_conditions.type == JoinType::LEFT;
+        if (!g_enable_hash_join_layout_fallback &&
+            !qual_bin_oper->is_bbox_intersect_oper() &&
+            (left_join || try_component_keys ||
+             current_level_join_conditions.quals.size() > 1)) {
+          const auto inputs = AllRangeTableIndexVisitor{}.visit(qual_bin_oper.get());
+          if (inputs.size() == 1 && *inputs.begin() == static_cast<int>(level_idx + 1)) {
+            // The outer row cannot supply this probe. For LEFT it is an ON
+            // residual; otherwise give independent keys the first build attempt.
+            if (left_join) {
+              check_valid_join_qual(qual_bin_oper);
+            } else {
+              inner_only_keys.push_back(qual_bin_oper);
+            }
+            return false;
+          }
+        }
         if (try_hash_qual(qual_bin_oper, false)) {
           return true;
         }
@@ -1608,29 +1635,9 @@ std::shared_ptr<HashJoin> Executor::buildCurrentLevelHashTable(
               return try_hash_qual(component, true);
             });
       });
-  if (!current_level_hash_table && !g_enable_hash_join_layout_fallback &&
-      current_level_join_conditions.type != JoinType::LEFT) {
-    // A same-input equality cannot drive a hash probe. A LEFT loop can still
-    // evaluate it as an ON predicate before null-extending unmatched rows.
-    // Leave loop admission to buildJoinLoops; retain the diagnostic elsewhere.
-    const auto check_self_key = [level_idx](const Analyzer::BinOper& key) {
-      const auto* lhs = dynamic_cast<const Analyzer::ColumnVar*>(key.get_left_operand());
-      const auto* rhs = dynamic_cast<const Analyzer::ColumnVar*>(key.get_right_operand());
-      if (lhs && rhs && self_join_not_covered_by_left_deep_tree(lhs, rhs, level_idx)) {
-        throw std::runtime_error(
-            "Query contains a not supported self-join pattern: "
-            "both sides of the key reference the same inner input.");
-      }
-    };
-    for (const auto& qual : current_level_join_conditions.quals) {
-      const auto key = as_hash_join_qual(qual);
-      if (!key) {
-        continue;
-      }
-      check_self_key(*key);
-      for (const auto& component : decompose_multicol_equi_join(key)) {
-        check_self_key(static_cast<const Analyzer::BinOper&>(*component));
-      }
+  for (const auto& key : inner_only_keys) {
+    if (current_level_hash_table || try_hash_qual(key, false)) {
+      break;
     }
   }
   if (!has_equijoin_qual) {

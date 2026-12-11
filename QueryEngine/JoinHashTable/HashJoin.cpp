@@ -1273,6 +1273,17 @@ void HashJoin::checkStringEncodingForHashJoin(
   }
 }
 
+void HashJoin::checkDistinctInputs(const Analyzer::ColumnVar* lhs,
+                                   const Analyzer::Expr* rhs) {
+  const auto* rhs_col = dynamic_cast<const Analyzer::ColumnVar*>(rhs);
+  if (lhs && rhs_col && lhs->getTableKey() == rhs_col->getTableKey() &&
+      lhs->get_rte_idx() == rhs_col->get_rte_idx()) {
+    throw HashJoinFail(
+        "Cannot use hash join for given expression (both sides use the same range "
+        "table entry)");
+  }
+}
+
 std::pair<InnerOuter, InnerOuterStringOpInfos> HashJoin::normalizeColumnPair(
     const Analyzer::Expr* lhs,
     const Analyzer::Expr* rhs,
@@ -1357,12 +1368,11 @@ std::pair<InnerOuter, InnerOuterStringOpInfos> HashJoin::normalizeColumnPair(
         "Cannot use hash join for given expression (both lhs and rhs are invalid)",
         InnerQualDecision::UNKNOWN);
   }
-  if (lhs_col && rhs_col && lhs_col->getTableKey() == rhs_col->getTableKey() &&
-      lhs_col->get_rte_idx() == rhs_col->get_rte_idx()) {
-    throw HashJoinFail(
-        "Cannot use hash join for given expression (both sides use the same range "
-        "table entry)",
-        InnerQualDecision::UNKNOWN);
+  // Do not turn a same-input expression into a plain probe by stripping its
+  // cast or string operation. A loop must evaluate the original expression.
+  const bool unwrapped_pair = lhs_col && rhs_col && (lhs != lhs_col || rhs != rhs_col);
+  if (g_enable_hash_join_layout_fallback || is_bbox_intersect || unwrapped_pair) {
+    checkDistinctInputs(lhs_col, rhs_col);
   }
 
   const Analyzer::ColumnVar* inner_col{nullptr};

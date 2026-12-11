@@ -350,6 +350,7 @@ std::shared_ptr<BitmapJoinHashTable> BitmapJoinHashTable::getInstance(
   const auto outer_expr = normalized.first.front().second;
   CHECK(inner_col);
   CHECK(outer_expr);
+  checkDistinctInputs(inner_col, outer_expr);
   const auto inner_logical_ti = HashJoin::getColumnTypeForJoin(
       inner_col, executor->getTemporaryTables(), table_id_to_node_map, true);
   const auto outer_logical_ti = HashJoin::getExpressionTypeForJoin(

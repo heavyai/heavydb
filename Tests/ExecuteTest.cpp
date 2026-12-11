@@ -16603,6 +16603,162 @@ TEST_F(Select, LeftJoinEvaluatesSameInnerPredicate) {
   }
 }
 
+TEST_F(Select, InnerJoinEvaluatesSameInputNonHashablePredicates) {
+  ScopeGuard restore = [fallback = g_enable_hash_join_layout_fallback,
+                        threshold = g_trivial_loop_join_threshold,
+                        cache = g_use_query_resultset_cache,
+                        whole = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry] {
+    g_enable_hash_join_layout_fallback = fallback;
+    g_trivial_loop_join_threshold = threshold;
+    g_use_query_resultset_cache = cache;
+    g_allow_cpu_retry = whole;
+    g_allow_query_step_cpu_retry = step;
+  };
+  g_use_query_resultset_cache = g_allow_cpu_retry = g_allow_query_step_cpu_retry = false;
+  const auto drop = [] {
+    run_ddl_statement("DROP TABLE IF EXISTS sj_bool_outer;");
+    run_ddl_statement("DROP TABLE IF EXISTS sj_bool_inner;");
+  };
+  drop();
+  ScopeGuard cleanup = drop;
+  run_ddl_statement("CREATE TABLE sj_bool_outer (k INT NOT NULL);");
+  run_ddl_statement(
+      "CREATE TABLE sj_bool_inner "
+      "(k INT NOT NULL, i INT, j INT, x BOOLEAN, y BOOLEAN, d1 DOUBLE, d2 DOUBLE, "
+      "n1 TEXT ENCODING NONE, n2 TEXT ENCODING NONE, p BIGINT, q BIGINT, f1 FLOAT, "
+      "wide_i BIGINT, day1 DATE, day2 DATE);");
+  const auto cpu = ExecutorDeviceType::CPU;
+  run_multiple_agg("INSERT INTO sj_bool_outer VALUES (1),(2),(3);", cpu);
+  run_multiple_agg(
+      "INSERT INTO sj_bool_inner VALUES "
+      "(1,1,1,TRUE,TRUE,4.0,4.0,'red','red',9223372036854775807,9223372036854775807,"
+      "4.0,1,'2020-01-01','2020-01-01'),"
+      "(2,2,3,FALSE,TRUE,5.0,5.5,'blue','red',"
+      "9223372036854775806,9223372036854775807,5.0,3,'2020-01-02','2020-01-03'),"
+      "(4,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL);",
+      cpu);
+  constexpr auto hi = std::numeric_limits<int64_t>::max();
+  ASSERT_NO_FATAL_FAILURE(assertInt64RowSetEqual(
+      run_multiple_agg("SELECT COUNT(*), COUNT(p), MIN(p), MAX(p), COUNT(q), "
+                       "MIN(q), MAX(q) FROM sj_bool_inner;",
+                       cpu),
+      {{3, 2, hi - 1, hi, 2, hi, hi}}));
+  const std::string join = "sj_bool_outer a JOIN sj_bool_inner b ON ";
+  const std::string comma = "sj_bool_outer a, sj_bool_inner b WHERE ";
+  const std::string aliases = "sj_bool_inner a JOIN sj_bool_inner b ON ";
+  const std::vector<std::vector<int64_t>> ordinary{{1, 1}, {2, 1}, {3, 1}};
+  const std::vector<std::vector<int64_t>> null_safe{
+      {1, 1}, {2, 1}, {3, 1}, {1, 4}, {2, 4}, {3, 4}};
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    const auto pairs = [&](const std::string& from,
+                           const std::vector<std::vector<int64_t>>& expected) {
+      SCOPED_TRACE(from);
+      assertInt64RowSetEqual(
+          run_multiple_agg_no_loop_join("SELECT a.k,b.k FROM " + from + ";", dt),
+          expected);
+    };
+    const auto expect_refusal = [&](const std::string& predicate,
+                                    const char* reason,
+                                    const std::string& hint = "") {
+      try {
+        run_multiple_agg_no_loop_join(
+            "SELECT " + hint + "COUNT(*) FROM " + join + predicate + ";", dt);
+        FAIL() << "expected " << reason << " for " << predicate;
+      } catch (const std::runtime_error& e) {
+        EXPECT_NE(std::string::npos, std::string(e.what()).find(reason)) << e.what();
+      }
+    };
+    for (bool fallback : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "fallback=" << fallback << " device=" << dt);
+      g_enable_hash_join_layout_fallback = fallback;
+      g_trivial_loop_join_threshold = 1000;
+      for (const auto& from : {join, comma}) {
+        assertInt64RowSetEqual(run_multiple_agg_no_loop_join(
+                                   "SELECT COUNT(*) FROM " + from + "b.x=b.y;", dt),
+                               {{3}});
+      }
+      pairs(join + "b.x=b.y", ordinary);
+      pairs(join + "b.x IS NOT DISTINCT FROM b.y", null_safe);
+      pairs(join + "CAST(b.i AS BIGINT)=b.wide_i", ordinary);
+      pairs(join + "b.day1=b.day2", ordinary);
+      // The dense range fits ordinary equality but cannot reserve max+1 for NULL.
+      pairs(join + "b.p IS NOT DISTINCT FROM b.q", null_safe);
+      pairs(join + "b.q IS NOT DISTINCT FROM b.p", null_safe);
+      if (!fallback) {
+        expect_refusal("b.p=b.q", "not supported self-join pattern");
+        // A generous cap does not make a same-input INT key a legal probe.
+        expect_refusal("b.i=b.j",
+                       "not supported self-join pattern",
+                       "/*+ max_join_hashtable_size(1048576) */ ");
+      }
+      pairs(aliases + "b.x=b.y", {{1, 1}, {2, 1}, {4, 1}});
+      pairs("sj_bool_outer a LEFT JOIN sj_bool_inner b ON b.i=b.j", ordinary);
+      // The final ON condition cannot supply a row index for c.
+      assertInt64RowSetEqual(run_multiple_agg_no_loop_join(
+                                 "SELECT a.k, COALESCE(c.k,-1) FROM sj_bool_outer a "
+                                 "LEFT JOIN sj_bool_inner b ON a.k=b.k "
+                                 "LEFT JOIN sj_bool_outer c ON b.i=b.j;",
+                                 dt),
+                             {{1, 1}, {1, 2}, {1, 3}, {2, -1}, {3, -1}});
+      pairs(join + "b.x=b.y AND b.d1=b.d2", ordinary);
+      // An INT member alone does not make the (INT, BOOLEAN) tuple a hash key.
+      pairs(join + "b.i=b.j AND b.x=b.y", ordinary);
+      pairs(join + "b.x=b.y AND b.i=b.j", ordinary);
+      pairs(join + "b.i=b.j AND CAST(b.f1 AS DOUBLE)=b.d2", ordinary);
+      pairs(join + "CAST(b.f1 AS DOUBLE)=b.d2 AND b.i=b.j", ordinary);
+      if (!fallback) {
+        ScopeGuard restore_normalization = [saved = g_enable_join_key_normalization] {
+          g_enable_join_key_normalization = saved;
+        };
+        g_enable_join_key_normalization = true;
+        pairs(join + "b.i=b.j AND b.x=b.y", ordinary);
+        pairs(join + "CAST(b.f1 AS DOUBLE)=b.d2 AND b.i=b.j", ordinary);
+        g_trivial_loop_join_threshold = 1;
+        expect_refusal("b.i=b.j AND b.x=b.y", "Cannot fall back to loop join");
+        pairs(join + "b.x=b.y AND b.k=a.k", {{1, 1}});
+        g_trivial_loop_join_threshold = 1000;
+      }
+      if (!fallback) {
+        // A decomposed INT candidate must not veto the original mixed tuple.
+        RankedBitmapHashJoinTestMode ranked;
+        pairs(join + "b.i=b.j AND b.x=b.y", ordinary);
+        g_trivial_loop_join_threshold = 1;
+        expect_refusal("b.i=b.j AND b.x=b.y", "Cannot fall back to loop join");
+        g_trivial_loop_join_threshold = 1000;
+      }
+      pairs(join + "b.x=b.y AND b.k=4", {});
+      // Raw text is also not a hash key. Do not rely on GPU-to-CPU string fallback.
+      if (dt == cpu) {
+        pairs(join + "b.n1=b.n2", ordinary);
+        pairs(join + "b.n1 IS NOT DISTINCT FROM b.n2", null_safe);
+      }
+      g_trivial_loop_join_threshold = 1;
+      // The cap still applies to a real cross-input build, even when loops are barred.
+      EXPECT_THROW(run_multiple_agg_no_loop_join(
+                       "SELECT /*+ max_join_hashtable_size(1) */ COUNT(*) FROM " + join +
+                           "a.k=b.k;",
+                       dt),
+                   JoinHashTableTooBig);
+      assertInt64RowSetEqual(
+          run_multiple_agg_no_loop_join("SELECT /*+ max_join_hashtable_size(1048576) */ "
+                                        "COUNT(*) FROM " +
+                                            join + "a.k=b.k;",
+                                        dt),
+          {{2}});
+      pairs(join + "b.x=b.y AND a.k=b.k", {{1, 1}});
+      pairs(join + "a.k=b.k AND b.x=b.y", {{1, 1}});
+      // The actual join key must win in either order, even when loops are barred.
+      pairs(join + "b.i=b.j AND a.k=b.k", {{1, 1}});
+      pairs(join + "a.k=b.k AND b.i=b.j", {{1, 1}});
+      for (const auto* predicate : {"b.x=b.y", "b.i=b.j AND b.x=b.y"}) {
+        expect_refusal(predicate, "Cannot fall back to loop join");
+      }
+    }
+  }
+}
+
 TEST_F(Select, Joins_ImplicitJoins) {
   for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
     SKIP_NO_GPU();

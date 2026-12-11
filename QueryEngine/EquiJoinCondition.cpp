@@ -6,6 +6,7 @@
 #include "QueryEngine/EquiJoinCondition.h"
 
 #include "Analyzer/Analyzer.h"
+#include "QueryEngine/JoinHashTable/HashJoinFallback.h"
 #include "QueryEngine/JoinHashTable/Runtime/HashJoinRuntime.h"
 #include "QueryEngine/RangeTableIndexVisitor.h"
 
@@ -65,17 +66,26 @@ std::optional<NormalizedEquiJoinQual> normalize_equi_join_qual(
   }
 
   AllRangeTableIndexVisitor visitor;
-  if (!g_enable_join_key_normalization) {
+  const auto lhs_rte_set = visitor.visit(bin_oper->get_left_operand());
+  const auto rhs_rte_set = g_enable_join_key_normalization
+                               ? visitor.visit(bin_oper->get_right_operand())
+                               : std::set<int>{};
+  if (!g_enable_join_key_normalization ||
+      (lhs_rte_set.size() == 1 && lhs_rte_set == rhs_rte_set)) {
     // As in the original coalescer, inspect the RHS for grouping but keep
-    // the typed comparison and its operand order, including for singletons.
+    // the typed comparison and its operand order. There are no sides to
+    // reorient when both expressions reference the same input.
     const auto inner =
         get_join_side_col_var(remove_cast(bin_oper->get_own_right_operand()));
-    const auto outer = visitor.visit(bin_oper->get_left_operand());
-    if (!inner || outer.size() != 1 || outer.count(inner->get_rte_idx())) {
+    if (!inner || lhs_rte_set.size() != 1 ||
+        (g_enable_hash_join_layout_fallback && lhs_rte_set.count(inner->get_rte_idx()))) {
       return std::nullopt;
     }
-    return NormalizedEquiJoinQual{
-        qual, outer, inner->getTableKey(), inner->get_rte_idx(), bin_oper->get_optype()};
+    return NormalizedEquiJoinQual{qual,
+                                  lhs_rte_set,
+                                  inner->getTableKey(),
+                                  inner->get_rte_idx(),
+                                  bin_oper->get_optype()};
   }
 
   auto lhs = remove_safe_join_normalization_cast(bin_oper->get_own_left_operand());
@@ -99,9 +109,7 @@ std::optional<NormalizedEquiJoinQual> normalize_equi_join_qual(
     return std::nullopt;
   }
 
-  const auto lhs_rte_set = visitor.visit(lhs.get());
-  const auto rhs_rte_set = visitor.visit(rhs.get());
-  if (lhs_rte_set.size() != 1 || rhs_rte_set.size() != 1 || lhs_rte_set == rhs_rte_set) {
+  if (lhs_rte_set.size() != 1 || rhs_rte_set.size() != 1) {
     return std::nullopt;
   }
 
