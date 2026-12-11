@@ -49,6 +49,13 @@ if("${S3CLIENT_CONF}" MATCHES "AWS_REGION=([^\n]+)")
 endif()
 
 set(TEST_ARGS "--gtest_output=xml:../")
+
+add_executable(ExecutablePathTest Shared/ExecutablePathTest.cpp)
+target_link_libraries(ExecutablePathTest PRIVATE Shared gtest_main)
+target_compile_definitions(ExecutablePathTest PRIVATE HEAVYDB_BUILD_ROOT="${CMAKE_BINARY_DIR}")
+add_test(NAME ExecutablePathTest COMMAND ExecutablePathTest WORKING_DIRECTORY /)
+list(APPEND SANITY_TEST_PROGRAMS ExecutablePathTest)
+
 # Keep unavailable public-S3 fixture tests named normally in source, but omit
 # them from CTest sanity runs until the fixture access issue is resolved.
 string(CONCAT IMPORT_EXPORT_UNAVAILABLE_S3_FILTER
