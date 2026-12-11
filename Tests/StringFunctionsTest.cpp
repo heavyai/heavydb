@@ -1901,6 +1901,24 @@ TEST_P(StringFunctionTest, CaseStatement) {
           "else name end) from string_function_test_countries order by id asc;"));
 }
 
+TEST_P(StringFunctionTest, LongCaseLiteralWithStoredDictionary) {
+  const std::string table = "long_case_literal";
+  const auto drop = "DROP TABLE IF EXISTS " + table + ";";
+  sql(drop);
+  ScopeGuard cleanup = [&] { sql(drop); };
+  sql("CREATE TABLE " + table +
+      " (id INT, s TEXT ENCODING DICT(32)) "
+      "WITH (FRAGMENT_SIZE=2);");
+  sql("INSERT INTO " + table + " VALUES (1,'apple'),(2,'banana'),(3,'cherry');");
+  for (const size_t length : {32767, 32768}) {
+    SCOPED_TRACE(length);
+    const auto tail = " THEN s ELSE '" + std::string(length, 'x') + "' END FROM " +
+                      table + " ORDER BY id;";
+    sqlAndCompareResult("SELECT id, CASE WHEN id > 0" + tail,
+                        {{i(1), "apple"}, {i(2), "banana"}, {i(3), "cherry"}});
+  }
+}
+
 TEST_P(StringFunctionTest, CaseDictionaryEmptyAndNull) {
   for (const int width : {8, 32}) {
     SCOPED_TRACE(width);
