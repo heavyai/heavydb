@@ -57,6 +57,7 @@ def run_smoke_test(initheavy, heavydb, heavysql):
                           "INSERT INTO smoke VALUES (13);\n"
                           "INSERT INTO smoke VALUES (29);\n"
                           "SELECT SUM(x) FROM smoke;\n"
+                          "SELECT CAST(APPROX_MEDIAN(x) AS BIGINT) FROM smoke;\n"
                           "SELECT OVERLAY('ABCDE' PLACING 'XY' FROM 4 FOR 10);\n"
                           "SELECT CASE WHEN COUNT(*) > 0 THEN 'geo sample loaded' "
                           "ELSE 'empty geo sample' END FROM heavyai_us_states;\n",
@@ -64,7 +65,7 @@ def run_smoke_test(initheavy, heavydb, heavysql):
                     cwd=workdir, check=True, timeout=30,
                 )
                 output_lines = client.stdout.splitlines()
-                expected_lines = {"42", "ABCXY", "geo sample loaded"}
+                expected_lines = {"42", "21", "ABCXY", "geo sample loaded"}
                 if not expected_lines.issubset(output_lines):
                     raise RuntimeError(f"Unexpected SQL results:\n{client.stdout}")
             except Exception:

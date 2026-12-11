@@ -4805,14 +4805,14 @@ TEST_F(ReadOnlyFileMgrUnitTest, freePage) {
 }
 
 TEST_F(ReadOnlyFileMgrUnitTest, writePageMappingsToStatusFile) {
-  std::ofstream(file_mgr_->getFilePath(fn::FileMgr::COPY_PAGES_STATUS));
+  std::ofstream(file_mgr_->getFilePath(fn::FileMgr::COPY_PAGES_STATUS).string());
   std::vector<fn::PageMapping> page_mappings;
   ASSERT_DEATH(file_mgr_->writePageMappingsToStatusFile(page_mappings),
                kReadOnlyWriteError);
 }
 
 TEST_F(ReadOnlyFileMgrUnitTest, renameCompactionStatusFile) {
-  std::ofstream(file_mgr_->getFilePath("from"));
+  std::ofstream(file_mgr_->getFilePath("from").string());
   ASSERT_DEATH(file_mgr_->renameCompactionStatusFile("from", "to"), kReadOnlyWriteError);
 }
 
@@ -4913,13 +4913,13 @@ TEST_F(ReadOnlyCachingFileMgrUnitTest, freePage) {
 }
 
 TEST_F(ReadOnlyCachingFileMgrUnitTest, writePageMappingsToStatusFile) {
-  std::ofstream(file_mgr_->getFilePath(fn::FileMgr::COPY_PAGES_STATUS));
+  std::ofstream(file_mgr_->getFilePath(fn::FileMgr::COPY_PAGES_STATUS).string());
   std::vector<fn::PageMapping> page_mappings;
   file_mgr_->writePageMappingsToStatusFile(page_mappings);
 }
 
 TEST_F(ReadOnlyCachingFileMgrUnitTest, renameCompactionStatusFile) {
-  std::ofstream(file_mgr_->getFilePath("from"));
+  std::ofstream(file_mgr_->getFilePath("from").string());
   file_mgr_->renameCompactionStatusFile("from", "to");
 }
 

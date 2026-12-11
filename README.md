@@ -134,7 +134,7 @@ for the target distribution. For complete dependency-script details, see the
 ## Native CPU build on Apple Silicon
 
 Install Xcode or the Command Line Tools and the native dependencies with Homebrew.
-Use LLVM 14 for HeavyDB’s JIT and Java 17 for Calcite.
+Use LLVM 14 for HeavyDB’s JIT, Thrift 0.25 for its native RPC code, and Java 17 for Calcite.
 
 ```sh
 brew install cmake ninja llvm@14 openjdk@17 maven bison flex pkgconf \
