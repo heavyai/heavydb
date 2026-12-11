@@ -12,3 +12,8 @@ TEST(ExecutablePath, FindsBuildRootFromUnrelatedWorkingDirectory) {
   EXPECT_EQ(heavyai::get_root_abs_path(),
             boost::filesystem::canonical(HEAVYDB_BUILD_ROOT).string());
 }
+
+int main(int argc, char** argv) {
+  testing::InitGoogleTest(&argc, argv);
+  return RUN_ALL_TESTS();
+}

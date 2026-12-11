@@ -216,6 +216,24 @@ endif()
 
 find_program(llvm_clangpp_cmd NAME clang++ HINTS ${LLVM_TOOLS_BINARY_DIR})
 
+set(runtime_clang_target_options)
+if(APPLE)
+  set(runtime_macos_sdk "${CMAKE_OSX_SYSROOT}")
+  if(NOT IS_ABSOLUTE "${runtime_macos_sdk}")
+    if(NOT runtime_macos_sdk)
+      set(runtime_macos_sdk macosx)
+    endif()
+    execute_process(COMMAND xcrun --sdk "${runtime_macos_sdk}" --show-sdk-path
+      OUTPUT_VARIABLE runtime_macos_sdk OUTPUT_STRIP_TRAILING_WHITESPACE
+      COMMAND_ERROR_IS_FATAL ANY)
+  endif()
+  list(APPEND runtime_clang_target_options -isysroot "${runtime_macos_sdk}")
+  if(CMAKE_OSX_DEPLOYMENT_TARGET)
+    list(APPEND runtime_clang_target_options
+      "-mmacosx-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET}")
+  endif()
+endif()
+
 add_custom_command(
   DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/serialized_result_set.thrift ${CMAKE_SOURCE_DIR}/heavy.thrift ${CMAKE_SOURCE_DIR}/QueryEngine/extension_functions.thrift
   OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gen-cpp/serialized_result_set_types.cpp
@@ -361,6 +379,7 @@ add_custom_command(
   OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/RuntimeFunctions.bc
   COMMAND ${llvm_clangpp_cmd}
   ARGS -std=c++${CMAKE_CXX_STANDARD} ${RT_OPT_FLAGS} -c -emit-llvm
+  ${runtime_clang_target_options}
   ${CLANG_SDK_INC}
   ${CLANG_CRT_INC}
   ${MAPD_DEFINITIONS}
@@ -374,6 +393,7 @@ if(ENABLE_GEOS)
     OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/GeosRuntime.bc
     COMMAND ${llvm_clangpp_cmd}
     ARGS -DNO_BOOST -std=c++${CMAKE_CXX_STANDARD} ${RT_OPT_FLAGS} -c -emit-llvm
+    ${runtime_clang_target_options}
     ${CLANG_SDK_INC}
     ${CLANG_CRT_INC}
     -I ${Boost_INCLUDE_DIR}
@@ -389,6 +409,7 @@ add_custom_command(
   OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/H3Runtime.bc
   COMMAND ${llvm_clangpp_cmd}
   ARGS -DNO_BOOST -std=c++${CMAKE_CXX_STANDARD} ${RT_OPT_FLAGS} -c -emit-llvm
+  ${runtime_clang_target_options}
   ${CLANG_SDK_INC}
   ${CLANG_CRT_INC}
   ${MAPD_DEFINITIONS}
@@ -401,6 +422,7 @@ add_custom_command(
   OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/ExtensionFunctions.ast.raw
   COMMAND ${llvm_clangpp_cmd}
   ARGS -DNO_BOOST -std=c++${CMAKE_CXX_STANDARD} -fsyntax-only -Xclang -ast-dump -fno-diagnostics-color -Wno-return-type-c-linkage
+  ${runtime_clang_target_options}
   -I ${CMAKE_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/ExtensionFunctions.hpp > ${CMAKE_CURRENT_BINARY_DIR}/ExtensionFunctions.ast.raw)
 
 add_custom_command(

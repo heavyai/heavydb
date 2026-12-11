@@ -6,7 +6,9 @@
 #include "TestHelpers.h"
 
 #include <gtest/gtest.h>
+#ifdef __GLIBC__
 #include <malloc.h>
+#endif
 #include <algorithm>
 #include <atomic>
 #include <boost/filesystem.hpp>
@@ -1138,6 +1140,7 @@ TEST(Interrupt, Status_Returns_To_Kernel_After_Estimator_Step) {
       << trace;
 }
 
+#ifdef __GLIBC__
 namespace {
 
 size_t process_anon_rss_mb() {
@@ -1243,6 +1246,8 @@ TEST(Interrupt, Kill_During_CountDistinct_Set_Init) {
       << "memory kept growing after KILL QUERY (killed at +"
       << (killed.kill_mb - killed.base_mb) << " MB)";
 }
+
+#endif  // __GLIBC__
 
 #ifdef ENABLE_TBB
 // The group-by entry initialization loop of a set-based COUNT(DISTINCT) polls

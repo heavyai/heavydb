@@ -211,7 +211,12 @@ if(ENABLE_UTM_TRANSFORM )
   add_definitions("-DENABLE_UTM_TRANSFORM")
 endif()
 
-option(ENABLE_CUDA "Enable CUDA support" ON)
+if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+  set(ENABLE_CUDA_DEFAULT OFF)
+else()
+  set(ENABLE_CUDA_DEFAULT ON)
+endif()
+option(ENABLE_CUDA "Enable CUDA support" ${ENABLE_CUDA_DEFAULT})
 if(ENABLE_CUDA)
   enable_language(CUDA)
   include_directories(${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
@@ -534,7 +539,7 @@ endif()
 if(${CMAKE_SYSTEM_NAME} MATCHES "Linux")
   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -pthread")
 endif()
-if (${ARCH} STREQUAL "aarch64")
+if (ARCH MATCHES "^(aarch64|arm64)$")
   # Disable floating point expression contraction which allows FMA in baseline aarch64
   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -ffp-contract=off")
   if (${CMAKE_CXX_COMPILER_ID} STREQUAL "GNU")
@@ -674,7 +679,13 @@ find_library(ICUI18N_LIBRARY icui18n REQUIRED)
 set(ICU_LIBRARIES ${ICUUC_LIBRARY} ${ICUDATA_LIBRARY} ${ICUI18N_LIBRARY})
 
 # Boost
-find_package(Boost COMPONENTS log log_setup filesystem program_options regex system thread timer locale iostreams serialization REQUIRED)
+set(heavydb_boost_components
+  log log_setup filesystem program_options regex thread timer locale iostreams serialization)
+# Boost.System is header-only and current macOS Boost builds omit its library.
+if(NOT APPLE)
+  list(APPEND heavydb_boost_components system)
+endif()
+find_package(Boost REQUIRED COMPONENTS ${heavydb_boost_components})
 include_directories(${Boost_INCLUDE_DIR})
 list(APPEND Boost_LIBRARIES ${ICU_LIBRARIES})
 if(Boost_VERSION GREATER_EQUAL 108600)
@@ -805,13 +816,14 @@ endif()
 find_package(RdKafka REQUIRED)
 include_directories(${RdKafka_INCLUDE_DIRS})
 
-# Message Digest functions used by libarchive
-find_library(MD_LIBRARY md REQUIRED)
-
 # libarchive
 find_package(LibArchive REQUIRED)
 include_directories(${LibArchive_INCLUDE_DIRS})
-list(APPEND LibArchive_LIBRARIES ${MD_LIBRARY})
+if(NOT APPLE)
+  # macOS libarchive uses the system's digest implementation.
+  find_library(MD_LIBRARY md REQUIRED)
+  list(APPEND LibArchive_LIBRARIES ${MD_LIBRARY})
+endif()
 
 # bcrypt
 include_directories(ThirdParty/bcrypt)
@@ -915,7 +927,9 @@ if(ENABLE_FSI_ODBC)
 endif()
 
 # Set RPATH for all executables
-if(IS_REDHAT)
+if(APPLE)
+  set(CMAKE_INSTALL_RPATH "@loader_path/../ThirdParty/lib")
+elseif(IS_REDHAT)
   set(CMAKE_INSTALL_RPATH "$ORIGIN/../ThirdParty/lib64")
 else()
   set(CMAKE_INSTALL_RPATH "$ORIGIN/../ThirdParty/lib")

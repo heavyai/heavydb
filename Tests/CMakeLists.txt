@@ -51,10 +51,18 @@ endif()
 set(TEST_ARGS "--gtest_output=xml:../")
 
 add_executable(ExecutablePathTest Shared/ExecutablePathTest.cpp)
-target_link_libraries(ExecutablePathTest PRIVATE Shared gtest_main)
+target_link_libraries(ExecutablePathTest PRIVATE Shared gtest)
 target_compile_definitions(ExecutablePathTest PRIVATE HEAVYDB_BUILD_ROOT="${CMAKE_BINARY_DIR}")
 add_test(NAME ExecutablePathTest COMMAND ExecutablePathTest WORKING_DIRECTORY /)
 list(APPEND SANITY_TEST_PROGRAMS ExecutablePathTest)
+
+if(APPLE)
+  find_package(Python REQUIRED COMPONENTS Interpreter)
+  add_test(NAME MacOSServerSmokeTest
+    COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/macos_server_smoke_test.py
+      $<TARGET_FILE:initheavy> $<TARGET_FILE:heavydb> $<TARGET_FILE:heavysql>)
+  set_tests_properties(MacOSServerSmokeTest PROPERTIES TIMEOUT 180)
+endif()
 
 # Keep unavailable public-S3 fixture tests named normally in source, but omit
 # them from CTest sanity runs until the fixture access issue is resolved.
