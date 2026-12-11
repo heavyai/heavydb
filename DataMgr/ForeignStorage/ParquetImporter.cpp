@@ -167,7 +167,7 @@ ParquetImportBatchResult::getChunksAndDictionaries() const {
       string_dictionaries[column_descriptor->columnId] = string_dictionary;
     }
 
-    Chunk_NS::Chunk chunk{column_descriptor};
+    Chunk_NS::Chunk chunk{column_descriptor, /*pinnable=*/false};
     chunk.setBuffer(import_buffers_.at(column_descriptor->columnId).get());
     if (column_descriptor->columnType.is_varlen_indeed()) {
       chunk.setIndexBuffer(nullptr);  // index buffers are unused
