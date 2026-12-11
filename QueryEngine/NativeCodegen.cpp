@@ -795,6 +795,7 @@ declare void @llvm.lifetime.end(i64, i8* nocapture) nounwind
 declare void @llvm.lifetime.start.p0i8(i64, i8* nocapture) nounwind
 declare void @llvm.lifetime.end.p0i8(i64, i8* nocapture) nounwind
 declare i32 @llvm.ctpop.i32(i32)
+declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)
 declare i64 @get_thread_index();
 declare i64 @get_block_dim();
 declare i64 @get_block_index();
@@ -836,6 +837,8 @@ declare void @merge_wide_decimal_min_shared(i64*, i64*, i64*, i64*, i64*, i64, i
 declare void @merge_wide_decimal_max_shared(i64*, i64*, i64*, i64*, i64*, i64, i64, i64, i64, i64);
 declare void @merge_wide_decimal_min_row_shared(i8*, i8*);
 declare void @merge_wide_decimal_max_row_shared(i8*, i8*);
+declare void @agg_grouped_decimal_sum_i64(i64*, i64*, i64*, i64*, i64*, i64, i64, i32);
+declare void @agg_grouped_decimal_avg_i64(i64*, i64*, i64*, i64*, i64*, i64, i64, i32);
 declare i64 @agg_count_shared(i64*, i64);
 declare i64 @agg_count_skip_val_shared(i64*, i64, i64);
 declare i32 @agg_count_int32_shared(i32*, i32);
@@ -3976,6 +3979,59 @@ Executor::compileWorkUnit(const std::vector<InputTableInfo>& query_infos,
   const bool selected_dense_payload =
       can_use_gpu_selected_dense_aggregate_payload_fetch(ra_exe_unit, co);
   const bool use_selected_rowids = !is_group_by && selected_dense_payload;
+  std::vector<WideDecimalLayout> compact_decimal_layouts;
+  auto gpu_decimal_reduction = GpuDecimalReduction::None;
+  if (g_enable_result_reduction_pipeline && is_gpu && has_wide_target &&
+      !gpu_smem_context.isSharedMemoryUsed() && !eo.optimize_cuda_block_and_grid_sizes &&
+      !use_selected_rowids && !ra_exe_unit.union_all &&
+      ra_exe_unit.input_descs.size() == 1 && ra_exe_unit.join_quals.empty() &&
+      ra_exe_unit.input_descs.front().getTableKey().table_id > 0 &&
+      query_infos.size() == 1) {
+    for (const auto* target : ra_exe_unit.target_exprs) {
+      const auto layout = get_target_info(target, g_bigint_count).wide_decimal_layout;
+      if (layout != WideDecimalLayout::Sum256 && layout != WideDecimalLayout::Avg256) {
+        compact_decimal_layouts.clear();
+        break;
+      }
+      compact_decimal_layouts.push_back(layout);
+    }
+    if (!compact_decimal_layouts.empty()) {
+      if (eo.allow_multifrag && query_infos.front().info.fragments.size() > 1) {
+        gpu_decimal_reduction = GpuDecimalReduction::SharedLanesAcrossFragments;
+      } else {
+        gpu_decimal_reduction = GpuDecimalReduction::PerFragmentLanes;
+        compact_decimal_layouts.clear();  // Keep the scan's ordinary per-fragment stores.
+      }
+    }
+  }
+  auto& private_blocks = cgen_state_->private_decimal_blocks_;
+  private_blocks.clear();
+  if (has_wide_target && co.device_type == ExecutorDeviceType::CPU) {
+    constexpr unsigned preferred_rows = 8192;
+    for (size_t i = 0; i < ra_exe_unit.target_exprs.size(); ++i) {
+      const auto* expr = ra_exe_unit.target_exprs[i];
+      const auto layout = get_target_info(expr, g_bigint_count).wide_decimal_layout;
+      if (layout != WideDecimalLayout::Sum256 && layout != WideDecimalLayout::Avg256) {
+        continue;
+      }
+      const auto* agg = dynamic_cast<const Analyzer::AggExpr*>(expr);
+      CHECK(agg);
+      const auto bound =
+          decimal_product_ir::block_term_bound(agg->get_arg(), preferred_rows);
+      if (!bound) {
+        continue;
+      }
+      const auto& slots = query_mem_desc->getColSlotContext().getSlotsForCol(i);
+      CHECK_EQ(slots.size(), size_t(5));
+      const auto cap = static_cast<uint32_t>(
+          std::min<uint64_t>(preferred_rows, uint64_t(INT64_MAX) / bound));
+      CHECK_GE(cap, 2u);
+      private_blocks.push_back(
+          {slots.front(), cap, bound, layout == WideDecimalLayout::Avg256});
+      VLOG(1) << "Private decimal block aggregate: target=" << i << ", rows=" << cap
+              << ", max_abs_term=" << bound;
+    }
+  }
   auto [query_func, row_func_call] = is_group_by
                                          ? query_group_by_template(cgen_state_->module_,
                                                                    co.hoist_literals,
@@ -3990,7 +4046,9 @@ Executor::compileWorkUnit(const std::vector<InputTableInfo>& query_infos,
                                                           use_selected_rowids,
                                                           gpu_smem_context,
                                                           allow_scalar_shared_sum,
-                                                          target_infos);
+                                                          target_infos,
+                                                          private_blocks,
+                                                          compact_decimal_layouts);
   bind_pos_placeholders("pos_start", true, query_func, cgen_state_->module_);
   bind_pos_placeholders("group_buff_idx", false, query_func, cgen_state_->module_);
   bind_pos_placeholders("pos_step", false, query_func, cgen_state_->module_);
@@ -4297,7 +4355,8 @@ Executor::compileWorkUnit(const std::vector<InputTableInfo>& query_infos,
           cgen_state_->getLiterals(),
           output_columnar,
           llvm_ir,
-          std::move(gpu_smem_context)},
+          std::move(gpu_smem_context),
+          gpu_decimal_reduction},
       std::move(query_mem_desc));
 }
 

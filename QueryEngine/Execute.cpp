@@ -2065,6 +2065,37 @@ bool count_distinct_descriptors_safe_for_group_key_output(
 using result_set_reduction::baseline_gpu_reduction_op;
 using result_set_reduction::make_device_entry_filter;
 
+bool compatible_grouped_gpu_reduction_inputs(const ResultSet& first,
+                                             const ResultSet& next) {
+  if (first.getQueryMemDesc().reductionKey() != next.getQueryMemDesc().reductionKey()) {
+    return false;
+  }
+  if (&first == &next) {
+    return true;
+  }
+  const auto& a = first.getTargetInfos();
+  const auto& b = next.getTargetInfos();
+  const auto wide = [](const TargetInfo& t) {
+    return t.wide_decimal_layout != WideDecimalLayout::None;
+  };
+  if (std::none_of(a.begin(), a.end(), wide) && std::none_of(b.begin(), b.end(), wide)) {
+    return true;
+  }
+  // Physical widths alone don't distinguish a presence flag from an AVG count,
+  // or the scales of two partial numerators.
+  return first.getTargetInitVals() == next.getTargetInitVals() &&
+         first.getQueryMemDesc().getRowSize() == next.getQueryMemDesc().getRowSize() &&
+         std::equal(
+             a.begin(), a.end(), b.begin(), b.end(), [](const auto& x, const auto& y) {
+               return x.is_agg == y.is_agg && x.agg_kind == y.agg_kind &&
+                      x.sql_type == y.sql_type && x.agg_arg_type == y.agg_arg_type &&
+                      x.is_distinct == y.is_distinct &&
+                      x.skip_null_val == y.skip_null_val &&
+                      x.wide_decimal_layout == y.wide_decimal_layout &&
+                      x.wide_decimal_source_scale == y.wide_decimal_source_scale;
+             });
+}
+
 std::optional<std::vector<DeviceBaselineHashReductionSlot>> make_rowwise_group_by_slots(
     const ResultSet& result_set,
     const QueryDescriptionType query_description_type) {
@@ -2111,6 +2142,16 @@ std::optional<std::vector<DeviceBaselineHashReductionSlot>> make_rowwise_group_b
     if (!target_info.is_agg &&
         target_info.wide_decimal_layout == WideDecimalLayout::None &&
         query_description_type == QueryDescriptionType::GroupByPerfectHash) {
+      continue;
+    }
+    if (target_info.wide_decimal_layout != WideDecimalLayout::None) {
+      const auto wide = result_set_reduction::wide_additive_gpu_reduction_slot(
+          target_info, target_idx, query_mem_desc, init_vals);
+      if (!wide) {
+        return std::nullopt;
+      }
+      slots.push_back(*wide);
+      ++init_agg_val_idx;
       continue;
     }
     const auto op = baseline_gpu_reduction_op(target_info);
@@ -2824,8 +2865,7 @@ ResultSetPtr try_reduce_baseline_hash_result_sets_partitioned_on_gpu(
   for (const auto& result_set : baseline_hash_results) {
     CHECK(result_set);
     if (result_set->getDeviceType() != ExecutorDeviceType::GPU ||
-        result_set->getQueryMemDesc().reductionKey() !=
-            first.getQueryMemDesc().reductionKey()) {
+        !compatible_grouped_gpu_reduction_inputs(first, *result_set)) {
       return nullptr;
     }
     std::vector<ResultSet::DeviceRowwiseBufferFragment> fragments;
@@ -3262,8 +3302,7 @@ ResultSetPtr try_reduce_baseline_hash_result_sets_on_gpu(
   for (const auto& result_set : baseline_hash_results) {
     CHECK(result_set);
     if (result_set->getDeviceType() != ExecutorDeviceType::GPU ||
-        result_set->getQueryMemDesc().reductionKey() !=
-            first.getQueryMemDesc().reductionKey()) {
+        !compatible_grouped_gpu_reduction_inputs(first, *result_set)) {
       return nullptr;
     }
     std::vector<ResultSet::DeviceRowwiseBufferFragment> fragments;
@@ -3752,8 +3791,7 @@ ResultSetPtr try_reduce_perfect_hash_result_sets_on_gpu(
   for (const auto& result_set : perfect_hash_results) {
     CHECK(result_set);
     if (result_set->getDeviceType() != ExecutorDeviceType::GPU ||
-        result_set->getQueryMemDesc().reductionKey() !=
-            first.getQueryMemDesc().reductionKey()) {
+        !compatible_grouped_gpu_reduction_inputs(first, *result_set)) {
       return nullptr;
     }
     std::vector<ResultSet::DeviceRowwiseBufferFragment> fragments;
@@ -8838,12 +8876,10 @@ int32_t Executor::executePlanWithoutGroupBy(
   CHECK(results);
   std::vector<int64_t> reduced_outs;
   const auto num_frags = col_buffers.size();
-  const size_t entry_count =
-      device_type == ExecutorDeviceType::GPU
-          ? (compilation_result.gpu_smem_context.isSharedMemoryUsed()
-                 ? 1
-                 : blockSize() * gridSize() * num_frags)
-          : num_frags;
+  const size_t entry_count = device_type == ExecutorDeviceType::GPU
+                                 ? compilation_result.nonGroupedGpuHostResultCount(
+                                       size_t(blockSize()) * gridSize(), num_frags)
+                                 : num_frags;
   if (size_t(1) == entry_count) {
     for (auto out : out_vec) {
       CHECK(out);

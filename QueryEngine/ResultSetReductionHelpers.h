@@ -254,4 +254,54 @@ inline std::optional<size_t> target_init_val_index_for_slot(
   return init_val_idx;
 }
 
+// A wide additive target is one operation on a contiguous canonical partial,
+// not five scalar sums. Ordinary targets still use the scalar slot validator.
+inline std::optional<DeviceBaselineHashReductionSlot> wide_additive_gpu_reduction_slot(
+    const TargetInfo& target,
+    const size_t target_idx,
+    const QueryMemoryDescriptor& desc,
+    const std::vector<int64_t>& init_vals) {
+  const auto kind = desc.getQueryDescriptionType();
+  const bool avg = target.wide_decimal_layout == WideDecimalLayout::Avg256;
+  if ((kind != QueryDescriptionType::GroupByPerfectHash &&
+       kind != QueryDescriptionType::GroupByBaselineHash) ||
+      (!avg && target.wide_decimal_layout != WideDecimalLayout::Sum256) ||
+      !target.is_agg || target.is_distinct || target.agg_kind != (avg ? kAVG : kSUM) ||
+      !target.agg_arg_type.is_decimal() ||
+      (avg ? target.sql_type.get_type() != kDOUBLE : !target.sql_type.is_decimal()) ||
+      desc.didOutputColumnar() || desc.hasKeylessHash()) {
+    return std::nullopt;
+  }
+  const auto& slots = desc.getColSlotContext().getSlotsForCol(target_idx);
+  constexpr size_t words = 5;
+  if (slots.size() != words || slots.front() >= desc.getSlotCount()) {
+    return std::nullopt;
+  }
+  const auto start = desc.getColOffInBytes(slots.front());
+  if (start > std::numeric_limits<uint32_t>::max() || start % sizeof(int64_t) ||
+      start > desc.getRowSize() || words * sizeof(int64_t) > desc.getRowSize() - start) {
+    return std::nullopt;
+  }
+  for (size_t i = 0; i < words; ++i) {
+    const auto s = slots[i];
+    if (s >= desc.getSlotCount() || desc.checkSlotUsesFlatBufferFormat(s) ||
+        desc.getLogicalSlotWidthBytes(s) != sizeof(int64_t) ||
+        desc.getPaddedSlotWidthBytes(s) != sizeof(int64_t) ||
+        desc.getColOffInBytes(s) != start + i * sizeof(int64_t)) {
+      return std::nullopt;
+    }
+    const auto init_idx = target_init_val_index_for_slot(desc, s);
+    if (!init_idx || *init_idx >= init_vals.size() || init_vals[*init_idx] != 0) {
+      return std::nullopt;
+    }
+  }
+  return DeviceBaselineHashReductionSlot{static_cast<uint32_t>(start),
+                                         0,
+                                         sizeof(int64_t),
+                                         avg ? DeviceBaselineHashReductionSlot::WideAvg
+                                             : DeviceBaselineHashReductionSlot::WideSum,
+                                         false,
+                                         false};
+}
+
 }  // namespace result_set_reduction

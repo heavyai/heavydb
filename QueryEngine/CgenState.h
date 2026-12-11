@@ -13,6 +13,7 @@
 #include "Shared/MathUtils.h"
 #include "StringDictionaryTranslationMgr.h"
 #include "TreeModelPredictionMgr.h"
+#include "WideDecimalIRValue.h"
 
 #include "../Analyzer/Analyzer.h"
 #include "../Shared/InsertionOrderedMap.h"
@@ -346,6 +347,7 @@ struct CgenState {
   llvm::BasicBlock* row_func_bb_;
   llvm::BasicBlock* filter_func_bb_;
   llvm::CallInst* row_func_call_;
+  std::vector<decimal_product_ir::PrivateBlock> private_decimal_blocks_;
   llvm::CallInst* filter_func_call_;
   std::vector<llvm::Function*> helper_functions_;
   llvm::LLVMContext& context_;    // LLVMContext instance is held by an Executor instance.

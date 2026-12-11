@@ -22,3 +22,4 @@ target_link_libraries(heavydb-query-stream
                       ${Thrift_LIBRARIES})
 
 install(TARGETS heavysql DESTINATION bin COMPONENT "exe")
+install(TARGETS heavydb-query-stream DESTINATION bin COMPONENT "exe")
