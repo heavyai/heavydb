@@ -13,7 +13,7 @@ import time
 
 def run_smoke_test(initheavy, heavydb, heavysql):
     build_root = Path(heavydb).resolve().parent.parent
-    for relative_path in ("ThirdParty/gdal/header.dxf", "ThirdParty/proj/proj.db"):
+    for relative_path in ("ThirdParty/gdal/gdalvrt.xsd", "ThirdParty/proj/proj.db"):
         if not (build_root / relative_path).is_file():
             raise RuntimeError(f"Missing runtime data file {build_root / relative_path}")
 
