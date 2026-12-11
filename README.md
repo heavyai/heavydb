@@ -138,7 +138,7 @@ Use LLVM 14 for HeavyDB’s JIT, Thrift 0.25 for its native RPC code, and Java 1
 
 ```sh
 brew install cmake ninja llvm@14 openjdk@17 maven bison flex pkgconf \
-  gdal geos proj libpng libtiff c-blosc expat openssl@3 sqlite thrift \
+  geos proj libpng libtiff c-blosc expat openssl@3 sqlite thrift \
   librdkafka libarchive cpr h3 tbb double-conversion snappy lz4 zstd brotli \
   abseil uriparser xerces-c icu4c@78 python
 
@@ -181,6 +181,26 @@ mkdir -p "$deps_dir"
 )
 ```
 
+Build GDAL locally to keep the CPU build on one version of Arrow. This profile
+includes the GeoJSON, Shapefile, CSV, TIFF, PNG, and JPEG drivers.
+
+```sh
+(
+  cd "$deps_dir"
+  curl -fLO https://github.com/OSGeo/gdal/releases/download/v3.13.3/gdal-3.13.3.tar.gz
+  tar -xf gdal-3.13.3.tar.gz
+  cmake -S gdal-3.13.3 -B gdal-build -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$deps_dir/gdal" \
+    -DCMAKE_PREFIX_PATH="$(brew --prefix proj);$(brew --prefix geos);$(brew --prefix)" \
+    -DGDAL_USE_EXTERNAL_LIBS=OFF -DGDAL_USE_GEOS=ON \
+    -DGDAL_BUILD_OPTIONAL_DRIVERS=OFF -DOGR_BUILD_OPTIONAL_DRIVERS=OFF \
+    -DOGR_ENABLE_DRIVER_GEOJSON=ON -DOGR_ENABLE_DRIVER_SHAPE=ON -DOGR_ENABLE_DRIVER_CSV=ON \
+    -DGDAL_ENABLE_DRIVER_GTIFF=ON -DGDAL_ENABLE_DRIVER_PNG=ON -DGDAL_ENABLE_DRIVER_JPEG=ON \
+    -DBUILD_APPS=OFF -DBUILD_TESTING=OFF -DBUILD_PYTHON_BINDINGS=OFF -DBUILD_JAVA_BINDINGS=OFF
+  cmake --build gdal-build --parallel 8 --target install
+)
+```
+
 Configure from the source directory, then build the server, CLI and regression
 test. The smoke test initializes a temporary database, starts the server with
 Calcite, and runs SQL through `heavysql`.
@@ -192,6 +212,8 @@ cmake -S . -B "$build_dir" -G Ninja \
   -DBOOST_ROOT="$deps_dir/boost" -DBoost_NO_SYSTEM_PATHS=ON \
   -DArrow_LIBRARY="$deps_dir/arrow/lib/libarrow.dylib" \
   -DParquet_LIBRARY="$deps_dir/arrow/lib/libparquet.dylib" \
+  -DGDAL_CONFIG="$deps_dir/gdal/bin/gdal-config" \
+  -DGDAL_INCLUDE_DIR="$deps_dir/gdal/include" -DGDAL_LIBRARY="$deps_dir/gdal/lib/libgdal.dylib" \
   -DENABLE_WARNINGS_AS_ERRORS=OFF -DENABLE_INIT_DIR=OFF \
   -DENABLE_AWS_S3=OFF -DENABLE_FSI_ODBC=OFF -DENABLE_LDAP=OFF -DENABLE_SAML=OFF \
   -DENABLE_PDAL=OFF -DENABLE_ML_ONEDAL_TFS=OFF -DENABLE_OMNIVERSE_CONNECTOR=OFF \
