@@ -270,6 +270,44 @@ TEST(CodeGeneratorTest, LiteralBatchingRequiresAnOptIn) {
   }
 }
 
+TEST(CodeGeneratorTest, LongLiteralsPreserveTransientOrder) {
+  ScopeGuard restore = [like = g_enable_query_like_cache,
+                        lazy = g_enable_lazy_string_dictionary_hash_recovery] {
+    g_enable_query_like_cache = like;
+    g_enable_lazy_string_dictionary_hash_recovery = lazy;
+  };
+  const shared::StringDictKey key{-1, 110};
+  auto dictionary = std::make_shared<StringDictionary>(key, "", true, false, false);
+  ASSERT_EQ(0, dictionary->getOrAdd("stored"));
+  const std::vector<std::string> values{
+      std::string(StringDictionary::MAX_STRLEN, 'a'),
+      std::string(StringDictionary::MAX_STRLEN + 1, 'b'),
+      "after"};
+  for (bool like : {false, true}) {
+    for (bool lazy : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "like=" << like << ", lazy=" << lazy);
+      g_enable_query_like_cache = like;
+      g_enable_lazy_string_dictionary_hash_recovery = lazy;
+      StringDictionaryProxy proxy(dictionary, key, 1);
+      TransientStringLiteralsVisitor visitor(&proxy, nullptr);
+      for (const auto i : {0, 1, 2, 1}) {
+        Datum d{};
+        d.stringval = new std::string(values[i]);  // Constant owns this string.
+        const Analyzer::Constant literal(kTEXT, false, d);
+        visitor.visitConstant(&literal);
+      }
+      visitor.flushStringLiterals();
+      ASSERT_EQ(values.size(), proxy.transientEntryCount());
+      for (size_t i = 0; i < values.size(); ++i) {
+        const auto id = StringDictionaryProxy::transientIndexToId(i);
+        EXPECT_EQ(id, proxy.getIdOfString(values[i]));
+        EXPECT_EQ(values[i], proxy.getString(id));
+      }
+      EXPECT_EQ(1u, dictionary->storageEntryCount());
+    }
+  }
+}
+
 TEST(CodeGeneratorTest, IntegerConstant) {
   auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID).get();
   auto llvm_module = llvm::CloneModule(*executor->get_rt_module());
