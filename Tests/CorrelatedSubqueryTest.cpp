@@ -22,6 +22,7 @@ using QR = QueryRunner::QueryRunner;
 extern size_t g_in_clause_num_elem_skip_bitmap;
 extern size_t g_watchdog_in_clause_max_num_elem_non_bitmap;
 extern int64_t g_bitmap_memory_limit;
+extern unsigned g_trivial_loop_join_threshold;
 
 bool skip_tests_on_gpu(const ExecutorDeviceType device_type) {
 #ifdef HAVE_CUDA
@@ -1820,6 +1821,104 @@ TEST(Select, NestedCorrelatedInDecorrelation) {
   auto ref_count = getIntValue(ref->getNextRow(true, true)[0]);
   EXPECT_EQ(ref_count, int64_t(3)) << "flattened reference query should qualify 3 rows";
   EXPECT_EQ(corr_count, int64_t(3)) << "3 outer rows should qualify";
+}
+
+TEST(Select, NestedCorrelatedInWithScalarSum) {
+  auto* qr = QR::get();
+  const auto drop = [&] {
+    qr->runDDLStatement("DROP TABLE IF EXISTS sum_width_f;");
+    qr->runDDLStatement("DROP TABLE IF EXISTS sum_width_d;");
+  };
+  drop();
+  ScopeGuard cleanup = drop;
+  qr->runDDLStatement(
+      "CREATE TABLE sum_width_d (k INTEGER NOT NULL, name TEXT, grp INTEGER, "
+      "v INTEGER, u INTEGER, CONSTRAINT sum_width_pk PRIMARY KEY (k), "
+      "CONSTRAINT sum_width_uq UNIQUE (u));");
+  qr->runDDLStatement(
+      "CREATE TABLE sum_width_f (id INTEGER NOT NULL, d1_k INTEGER NOT NULL, "
+      "a INTEGER, b INTEGER, v INTEGER, s TEXT, "
+      "CONSTRAINT sum_width_fk FOREIGN KEY (d1_k) REFERENCES sum_width_d(k));");
+  const auto cpu = ExecutorDeviceType::CPU;
+  qr->runSQL(
+      "INSERT INTO sum_width_d VALUES (1,'a',6,4,22),(2,'c',2,3,25),"
+      "(3,'d',2,0,17),(4,'d',NULL,5,NULL),(5,'a',1,NULL,NULL),"
+      "(6,'a',4,4,NULL),(7,'d',NULL,4,6),(8,'c',2,0,30);",
+      cpu);
+  qr->runSQL(
+      "INSERT INTO sum_width_f VALUES (1,4,4,1,5,NULL),(2,3,2,4,NULL,'b'),"
+      "(3,7,6,0,NULL,NULL),(4,4,2,5,4,'d'),(5,1,1,4,5,'c');",
+      cpu);
+  for (auto dt : {cpu, ExecutorDeviceType::GPU}) {
+    if (skip_tests_on_gpu(dt)) {
+      continue;
+    }
+    auto rows = qr->runSQL(
+        "SELECT d.name FROM sum_width_d d WHERE d.k IN "
+        "(SELECT f.d1_k FROM sum_width_f f WHERE f.v = "
+        "(SELECT SUM(g.a) FROM sum_width_f g WHERE g.a = f.a)) ORDER BY d.name;",
+        dt);
+    ASSERT_EQ(1u, rows->rowCount());
+    const auto row = rows->getNextRow(true, false);
+    ASSERT_EQ(1u, row.size());
+    EXPECT_EQ("d", boost::get<std::string>(TestHelpers::v<NullableString>(row[0])));
+  }
+}
+
+TEST(Select, BaselineMixedIntegerProbeIsLossless) {
+  auto* qr = QR::get();
+  const auto drop = [&] {
+    qr->runDDLStatement("DROP TABLE IF EXISTS probe_width_n;");
+    qr->runDDLStatement("DROP TABLE IF EXISTS probe_width_w;");
+  };
+  drop();
+  ScopeGuard cleanup = drop;
+  qr->runDDLStatement("CREATE TABLE probe_width_n (id INT, k INT, tag INT);");
+  qr->runDDLStatement("CREATE TABLE probe_width_w (id INT, k BIGINT, tag INT);");
+  const auto cpu = ExecutorDeviceType::CPU;
+  qr->runSQL(
+      "INSERT INTO probe_width_n VALUES (1,2,7),(2,2,7),(3,NULL,NULL),"
+      "(4,-1,9);",
+      cpu);
+  // Two values alias narrow keys in their low bits. The narrow NULL sentinel is
+  // also an ordinary, non-NULL value in the wide column. Row 16 matches only k.
+  qr->runSQL(
+      "INSERT INTO probe_width_w VALUES (10,2,7),(11,4294967298,7),(12,NULL,NULL),"
+      "(13,-2147483648,NULL),(14,-1,9),(15,4294967295,9),(16,2,9);",
+      cpu);
+  auto boundary =
+      qr->runSQL("SELECT k FROM probe_width_w WHERE id = 13 AND k IS NOT NULL;", cpu);
+  ASSERT_EQ(1u, boundary->rowCount());
+  ASSERT_EQ(-2147483648LL, getIntValue(boundary->getNextRow(false, false).at(0)));
+  ScopeGuard restore = [old = g_trivial_loop_join_threshold] {
+    g_trivial_loop_join_threshold = old;
+  };
+  g_trivial_loop_join_threshold = 1;
+  for (auto dt : {cpu, ExecutorDeviceType::GPU}) {
+    if (skip_tests_on_gpu(dt)) {
+      continue;
+    }
+    for (const std::string from : {"probe_width_w w JOIN probe_width_n n",
+                                   "probe_width_n n JOIN probe_width_w w"}) {
+      for (const bool null_safe : {false, true}) {
+        const auto op = null_safe ? " IS NOT DISTINCT FROM " : " = ";
+        const auto sql =
+            "SELECT /*+ force_baseline_hash_join, table_reordering_off */ "
+            "n.id * 100 + w.id AS pair FROM " +
+            from + " ON w.k" + op + "n.k AND w.tag" + op + "n.tag ORDER BY pair;";
+        SCOPED_TRACE(sql);
+        auto rows = qr->runSQL(sql, dt, true, false);
+        std::vector<int64_t> actual;
+        for (size_t i = 0; i < rows->rowCount(); ++i) {
+          actual.push_back(getIntValue(rows->getNextRow(false, false).at(0)));
+        }
+        const std::vector<int64_t> expected =
+            null_safe ? std::vector<int64_t>{110, 210, 312, 414}
+                      : std::vector<int64_t>{110, 210, 414};
+        EXPECT_EQ(expected, actual);
+      }
+    }
+  }
 }
 
 TEST(Select, InClauseHavingInvalidInnerCol) {

@@ -5,7 +5,10 @@
 
 #include "QueryEngine/JoinHashTable/BaselineJoinHashTable.h"
 
+#include <algorithm>
+#include <boost/functional/hash.hpp>
 #include <future>
+#include <string_view>
 
 #include "DataMgr/Allocators/CudaAllocator.h"
 #include "QueryEngine/CodeGenerator.h"
@@ -18,6 +21,22 @@
 #include "QueryEngine/JoinHashTable/PerfectJoinHashTable.h"
 #include "QueryEngine/JoinHashTable/Runtime/HashJoinKeyHandlers.h"
 #include "QueryEngine/JoinHashTable/Runtime/JoinHashTableGpuUtils.h"
+
+namespace {
+// Zero means the ordinary build-column representation suffices.
+int mixed_integer_key_width(const SQLTypeInfo& build, const SQLTypeInfo& probe) {
+  if (!build.is_integer() || !probe.is_integer() ||
+      build.get_logical_size() == probe.get_logical_size()) {
+    return 0;
+  }
+  return std::max({4, build.get_logical_size(), probe.get_logical_size()});
+}
+
+int64_t mixed_integer_key_null(const int width) {
+  CHECK(width == 4 || width == 8);
+  return width == 8 ? inline_int_null_value<int64_t>() : inline_int_null_value<int32_t>();
+}
+}  // namespace
 
 // let's only consider CPU hashtable recycler at this moment
 // todo (yoonmin): support GPU hashtable cache without regression
@@ -74,6 +93,16 @@ std::shared_ptr<BaselineJoinHashTable> BaselineJoinHashTable::getInstance(
                                 hashtable_build_dag_map,
                                 table_id_to_node_map));
   for (size_t i = 0; i < inner_outer_cols.size(); ++i) {
+    const auto width =
+        mixed_integer_key_width(inner_outer_cols[i].first->get_type_info(),
+                                inner_outer_cols[i].second->get_type_info());
+    if (width) {
+      auto& widths = join_hash_table->mixed_integer_key_widths_;
+      if (widths.empty()) {
+        widths.resize(inner_outer_cols.size());
+      }
+      widths[i] = width;
+    }
     if (!inner_outer_cols[i].first->get_type_info().is_dict_encoded_string()) {
       continue;
     }
@@ -410,6 +439,15 @@ void BaselineJoinHashTable::reifyWithLayout(const HashType layout) {
       }
     }
   }
+  if (!mixed_integer_key_widths_.empty()) {
+    for (auto& [device, key] : hashtable_cache_key_) {
+      if (key != EMPTY_HASHED_PLAN_DAG_KEY) {
+        boost::hash_combine(key, std::string_view{"baseline-mixed-integer"});
+        boost::hash_range(
+            key, mixed_integer_key_widths_.begin(), mixed_integer_key_widths_.end());
+      }
+    }
+  }
   // Equal transient IDs from different query owners need not name equal strings.
   const bool invalid_cache_key =
       !query_local_dictionary_keys_.empty() ||
@@ -740,6 +778,10 @@ ColumnsForDevice BaselineJoinHashTable::fetchColumnsForDevice(
           query_local_dictionary_keys_[join_column_types.size()].probe_empty_id;
     } else if (marker == DictionaryJoinMarker::MatchEmpty) {
       translated_null = NULL_INT;
+    } else if (match_marker && !mixed_integer_key_widths_.empty() &&
+               mixed_integer_key_widths_[join_column_types.size()]) {
+      translated_null =
+          mixed_integer_key_null(mixed_integer_key_widths_[join_column_types.size()]);
     }
     join_column_types.emplace_back(JoinColumnTypeInfo{static_cast<size_t>(ti.get_size()),
                                                       0,
@@ -788,6 +830,10 @@ size_t BaselineJoinHashTable::getKeyComponentWidth() const {
   // todo: relax the assumption that all keys have the same width
   // (i.e., 3 join keys having different integer types: (smallint, int, bigint)
   // current: 3 * 8 = 24 bytes / ideal: 2 + 4 + 8 = 14 bytes)
+  if (std::find(mixed_integer_key_widths_.begin(), mixed_integer_key_widths_.end(), 8) !=
+      mixed_integer_key_widths_.end()) {
+    return 8;
+  }
   for (const auto& inner_outer_pair : inner_outer_pairs_) {
     const auto inner_col = inner_outer_pair.first;
     const auto& inner_col_ti = inner_col->get_type_info();
@@ -1149,7 +1195,27 @@ llvm::Value* BaselineJoinHashTable::codegenKey(const CompilationOptions& co) {
     auto key_lv = HashJoin::codegenColOrStringOper(
         outer_col, inner_outer_string_op_infos_pairs_[i].second, code_generator, co);
     const auto key_type = get_int_type(key_component_width * 8, LL_CONTEXT);
+    if (!key_lv->getType()->isIntegerTy() ||
+        key_lv->getType()->getIntegerBitWidth() > key_type->getIntegerBitWidth()) {
+      throw std::runtime_error(
+          "Baseline hash join probe does not fit the selected key type");
+    }
     auto key_lv_ext = LL_BUILDER.CreateSExt(key_lv, key_type);
+    // Sign extension preserves values, but not NULL when one integer type has
+    // a narrower sentinel. For EQ the build skips NULL; for BW_EQ it stores
+    // the same canonical NULL. A valid wide value equal to the narrow
+    // sentinel remains an ordinary key.
+    if (!mixed_integer_key_widths_.empty() && mixed_integer_key_widths_[i] &&
+        !outer_col->get_type_info().get_notnull()) {
+      const auto null = inline_int_null_val(outer_col->get_type_info());
+      const auto canonical = mixed_integer_key_null(mixed_integer_key_widths_[i]);
+      if (canonical != null) {
+        auto is_null = LL_BUILDER.CreateICmpEQ(
+            key_lv, llvm::ConstantInt::getSigned(key_lv->getType(), null));
+        key_lv_ext = LL_BUILDER.CreateSelect(
+            is_null, llvm::ConstantInt::getSigned(key_type, canonical), key_lv_ext);
+      }
+    }
     if (!dictionary_join_markers_.empty() &&
         dictionary_join_markers_[i] != DictionaryJoinMarker::Default &&
         dictionary_join_markers_[i] != DictionaryJoinMarker::StoredBuildLogicalProbe) {
