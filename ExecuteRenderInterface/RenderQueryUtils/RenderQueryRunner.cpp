@@ -286,6 +286,19 @@ std::pair<RasterMeshMetadata, std::string> validate_raster_mesh2d(
   RasterMeshFormatJson::parse(raster_mesh_metadata, format_loc);
   auto const coords_loc = format_loc.getMember(JSONSchema_v1::Data::kCoordsProp);
 
+  const bool dims_declared = raster_mesh_metadata.declared_width > 0 &&
+                             raster_mesh_metadata.declared_height > 0;
+
+  // flat mode derives the cell lattice from the actual coordinates — any row
+  // subset (bbox-clip, filtered query) is a valid raster, so with no declared
+  // dims to bound-check against, all prequeries can be skipped entirely.
+  if (raster_mesh_metadata.flat && !dims_declared) {
+    return {raster_mesh_metadata,
+            state.original_raster_query_str + " ORDER BY " +
+                raster_mesh_metadata.y_coord_name + ", " +
+                raster_mesh_metadata.x_coord_name + " ASC"};
+  }
+
   auto const count_star_query =
       "SELECT /*+ keep_result */ count(*) as total_count FROM (" +
       state.original_raster_query_str + ")";
@@ -307,6 +320,34 @@ std::pair<RasterMeshMetadata, std::string> validate_raster_mesh2d(
 
   auto& raster_size_x = raster_mesh_metadata.width;
   auto& raster_size_y = raster_mesh_metadata.height;
+
+  // Declared grid dims skip the per-dimension GROUP BY prequeries. In flat
+  // mode a subset (row count <= W*H) is a valid clipped raster; in mesh mode
+  // the full W*H grid is still required.
+  if (dims_declared) {
+    raster_size_x = raster_mesh_metadata.declared_width;
+    raster_size_y = raster_mesh_metadata.declared_height;
+    const uint64_t declared_total =
+        static_cast<uint64_t>(raster_size_x) * raster_size_y;
+    const bool size_ok = raster_mesh_metadata.flat
+                             ? total_raster_size <=
+                                   static_cast<int64_t>(declared_total)
+                             : total_raster_size ==
+                                   static_cast<int64_t>(declared_total);
+    if (total_raster_size > 0 && !size_ok) {
+      auto error_ss = create_raster2d_error_stream(state);
+      error_ss << (raster_mesh_metadata.flat
+                       ? " has more rows than the declared raster resolution "
+                       : " does not match the declared raster resolution of ")
+               << raster_size_x << "x" << raster_size_y << " = " << declared_total
+               << " (actual rows: " << total_raster_size << ")";
+      THROW_RUNTIME_EX(error_ss.str());
+    }
+    return {raster_mesh_metadata,
+            state.original_raster_query_str + " ORDER BY " +
+                raster_mesh_metadata.y_coord_name + ", " +
+                raster_mesh_metadata.x_coord_name + " ASC"};
+  }
 
   if (total_raster_size > 0) {
     raster_size_x = get_dimension_size_from_query(
