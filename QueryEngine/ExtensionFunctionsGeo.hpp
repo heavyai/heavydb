@@ -4892,10 +4892,10 @@ bool ST_Intersects_Point_MultiPolygon(int8_t* p,
       mpoly_bounds_size,
       p,
       psize,
-      ic1,
-      isr1,
       ic2,
       isr2,
+      ic1,
+      isr1,
       osr);
 }
 
