@@ -161,6 +161,13 @@ bool baseline_gpu_reduction_targets_supported(const RelAlgExecutionUnit& ra_exe_
       }
     }
     const auto& target_info = targets[target_idx];
+    if (target_info.wide_decimal_layout != WideDecimalLayout::None) {
+      if (!result_set_reduction::wide_additive_gpu_reduction_slot(
+              target_info, target_idx, query_mem_desc, init_vals)) {
+        return false;
+      }
+      continue;
+    }
     if (!result_set_reduction::baseline_gpu_reduction_op(target_info)) {
       return false;
     }
@@ -240,6 +247,13 @@ bool can_retain_perfect_hash_rowwise_for_gpu_reduction(
     // Equal bins have equal values, so merging the physical keys needs no payload op.
     if (!target_info.is_agg &&
         target_info.wide_decimal_layout == WideDecimalLayout::None) {
+      continue;
+    }
+    if (target_info.wide_decimal_layout != WideDecimalLayout::None) {
+      if (!result_set_reduction::wide_additive_gpu_reduction_slot(
+              target_info, target_idx, query_mem_desc, init_vals)) {
+        return false;
+      }
       continue;
     }
     if (!result_set_reduction::baseline_gpu_reduction_op(target_info)) {

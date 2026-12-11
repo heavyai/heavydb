@@ -157,7 +157,95 @@ void TargetExprCodegen::codegen(
                              args[2]);
       return;
     }
+    if (is_group_by && (target_info.wide_decimal_layout == WideDecimalLayout::Sum256 ||
+                        target_info.wide_decimal_layout == WideDecimalLayout::Avg256)) {
+      const bool gpu = co.device_type == ExecutorDeviceType::GPU;
+      const auto bound =
+          decimal_product_ir::block_term_bound(arg_expr, gpu ? 32u : 8192u);
+      if (bound) {
+        const auto max_peers = std::min<uint64_t>(32, uint64_t{INT64_MAX} / bound);
+        const bool avg = target_info.wide_decimal_layout == WideDecimalLayout::Avg256;
+        const auto narrow = [&](llvm::Value* coefficient, llvm::Value* valid) {
+          auto call_args = args;
+          call_args.push_back(coefficient);
+          call_args.push_back(LL_BUILDER.CreateZExt(valid, LL_BUILDER.getInt64Ty()));
+          call_args.push_back(LL_BUILDER.getInt32(max_peers));
+          const auto name =
+              avg ? "agg_grouped_decimal_avg_i64" : "agg_grouped_decimal_sum_i64";
+          if (gpu) {
+            // Warp intrinsics are in the CUDA runtime, never the host bitcode.
+            executor->cgen_state_->emitExternalCall(
+                name, LL_BUILDER.getVoidTy(), call_args);
+          } else {
+            group_by_and_agg->emitCall(name, call_args);
+          }
+        };
+        const auto wide = [&](const decimal_product_ir::Term& term) {
+          auto call_args = args;
+          call_args.insert(call_args.end(), term.words.begin(), term.words.end());
+          call_args.push_back(LL_BUILDER.CreateZExt(term.valid, LL_BUILDER.getInt64Ty()));
+          group_by_and_agg->emitCall(
+              wide_decimal_aggregate::merge_name(target_info.wide_decimal_layout) +
+                  "_shared",
+              call_args);
+        };
+        code_generator.codegenBoundedDecimalAggregateTerm(
+            arg_expr, co, bound, narrow, wide);
+        return;
+      }
+    }
     CHECK(target_info.is_agg && !target_info.is_distinct);
+    const auto& blocks = executor->cgen_state_->private_decimal_blocks_;
+    const auto block = std::find_if(blocks.begin(), blocks.end(), [&](const auto& b) {
+      return b.first_slot == static_cast<size_t>(base_slot_index);
+    });
+    if (!is_group_by && block != blocks.end()) {
+      CHECK_EQ(slots, size_t(5));
+      const auto merge =
+          wide_decimal_aggregate::merge_name(target_info.wide_decimal_layout);
+      auto& b = LL_BUILDER;
+      const auto publish = [&](const decimal_product_ir::Term& term, llvm::Value* count) {
+        auto call = args;
+        call.insert(call.end(), term.words.begin(), term.words.end());
+        call.push_back(count);
+        group_by_and_agg->emitCall(merge, call);
+      };
+      code_generator.codegenBoundedDecimalAggregateTerm(
+          arg_expr,
+          co,
+          block->bound,
+          [&](llvm::Value* lo, llvm::Value* valid) {
+            // This scratch belongs to one worker/lane. It never appears in a
+            // result set or escapes a fragment. Invalid terms are zero and do
+            // not consume a row of the signed-sum bound.
+            auto* i64 = b.getInt64Ty();
+            auto* total = b.CreateInBoundsGEP(i64, args[0], b.getInt32(1));
+            auto* pending = b.CreateInBoundsGEP(i64, args[0], b.getInt32(2));
+            auto* sub =
+                b.CreateAdd(b.CreateLoad(i64, total), lo, "decimal.block.subtotal");
+            auto* count =
+                b.CreateAdd(b.CreateLoad(i64, pending), b.CreateZExt(valid, i64));
+            b.CreateStore(sub, total);
+            b.CreateStore(count, pending);
+            auto* func = b.GetInsertBlock()->getParent();
+            auto* flush =
+                llvm::BasicBlock::Create(b.getContext(), "decimal.block.flush", func);
+            auto* done =
+                llvm::BasicBlock::Create(b.getContext(), "decimal.block.continue", func);
+            b.CreateCondBr(b.CreateICmpEQ(count, b.getInt64(block->cap)), flush, done);
+            b.SetInsertPoint(flush);
+            auto* sign = b.CreateAShr(sub, 63);
+            publish({{sub, sign, sign, sign}, valid}, count);
+            b.CreateStore(b.getInt64(0), total);
+            b.CreateStore(b.getInt64(0), pending);
+            b.CreateBr(done);
+            b.SetInsertPoint(done);
+          },
+          [&](const decimal_product_ir::Term& term) {
+            publish(term, b.CreateZExt(term.valid, b.getInt64Ty()));
+          });
+      return;
+    }
     const auto term = code_generator.codegenWideDecimalAggregateTerm(arg_expr, co);
     args.insert(args.end(), term.words.begin(), term.words.end());
     args.push_back(LL_BUILDER.CreateZExt(term.valid, LL_BUILDER.getInt64Ty()));

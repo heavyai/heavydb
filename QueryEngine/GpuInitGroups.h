@@ -29,6 +29,12 @@ struct DeviceColumnFragmentStats {
   bool has_values{false};
 };
 
+void reduce_wide_decimal_partials_on_device(const uint64_t* const* columns,
+                                            size_t entries,
+                                            uint64_t* result,
+                                            bool average,
+                                            CUstream stream);
+
 struct DeviceResultSetEntryComparison {
   uint64_t target_offset{0};
   int64_t null_bits{0};
@@ -44,7 +50,7 @@ struct DeviceResultSetEntryComparison {
 enum class DeviceBaselineHashReductionError : int { CannotInsert = 1, PendingKey = 2 };
 
 struct DeviceBaselineHashReductionSlot {
-  enum Op : uint8_t { Sum = 1, Min = 2, Max = 3 };
+  enum Op : uint8_t { Sum = 1, Min = 2, Max = 3, WideSum = 4, WideAvg = 5 };
 
   uint32_t offset{0};
   int64_t init_val{0};

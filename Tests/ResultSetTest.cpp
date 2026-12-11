@@ -5302,7 +5302,9 @@ TEST(SharedMemoryPolicy, NonGroupedTemplateRetainsCountWriteback) {
                                             false,
                                             GpuSharedMemoryContext(8 * targets.size()),
                                             allow_sum,
-                                            targets);
+                                            targets,
+                                            /*decimal_blocks=*/{},
+                                            /*compact_decimal_layouts=*/{});
     ASSERT_NE(nullptr, row);
     EXPECT_EQ(15u, func->arg_size());
     std::vector<std::string> calls;
@@ -5830,6 +5832,44 @@ TEST(Reduce, WideDecimalPartialsPreserveNeighborAndNullGroups) {
 
 TEST(Reduce, WideDecimalAvgMergesWeightsAndPreservesNullGroups) {
   check_wide_group_partials(kAVG, WideDecimalLayout::Avg256, {1, 0, 0, 0});
+}
+
+TEST(Reduce, GroupedGpuDecimalPartialRequiresCanonicalSlots) {
+  using result_set_reduction::wide_additive_gpu_reduction_slot;
+  const SQLTypeInfo arg(kDECIMAL, 38, 6, false);
+  TargetInfo sum{true, kSUM, arg, arg, true, false};
+  sum.wide_decimal_layout = WideDecimalLayout::Sum256;
+  auto avg = sum;
+  avg.agg_kind = kAVG;
+  avg.sql_type = SQLTypeInfo(kDOUBLE, false);
+  avg.wide_decimal_layout = WideDecimalLayout::Avg256;
+  for (auto type : {QueryDescriptionType::GroupByBaselineHash,
+                    QueryDescriptionType::GroupByPerfectHash}) {
+    QueryMemoryDescriptor desc(type, 0, 31, false, {8});
+    desc.setHasKeylessHash(false);
+    desc.setOutputColumnar(false);
+    desc.setEntryCount(32);
+    const std::vector<std::tuple<int8_t, int8_t>> state(5, {8, 8});
+    desc.addColSlotInfo(state);
+    desc.addColSlotInfo({{8, 8}});  // Scalar between the two partials.
+    desc.addColSlotInfo(state);
+    std::vector<int64_t> init(11, 0);
+    const auto a = wide_additive_gpu_reduction_slot(sum, 0, desc, init);
+    const auto b = wide_additive_gpu_reduction_slot(avg, 2, desc, init);
+    ASSERT_TRUE(a && b);
+    EXPECT_EQ(DeviceBaselineHashReductionSlot::WideSum, a->op);
+    EXPECT_EQ(DeviceBaselineHashReductionSlot::WideAvg, b->op);
+    EXPECT_EQ(a->offset + 6 * sizeof(int64_t), b->offset);
+    EXPECT_FALSE(wide_additive_gpu_reduction_slot(sum, 1, desc, init));
+    init.back() = 1;
+    EXPECT_FALSE(wide_additive_gpu_reduction_slot(avg, 2, desc, init));
+    EXPECT_TRUE(wide_additive_gpu_reduction_slot(sum, 0, desc, init));
+    desc.setHasKeylessHash(true);
+    EXPECT_FALSE(wide_additive_gpu_reduction_slot(sum, 0, desc, init));
+    desc.setHasKeylessHash(false);
+    desc.setOutputColumnar(true);
+    EXPECT_FALSE(wide_additive_gpu_reduction_slot(sum, 0, desc, init));
+  }
 }
 
 TEST(Reduce, WideDecimalExtremaPreserveNeighborAndNullGroups) {

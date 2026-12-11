@@ -19,12 +19,34 @@
 
 class CompilationContext;
 
+enum class GpuDecimalReduction { None, PerFragmentLanes, SharedLanesAcrossFragments };
+
 struct CompilationResult {
   std::shared_ptr<CompilationContext> generated_code;
   std::unordered_map<int, CgenState::LiteralValues> literal_values;
   bool output_columnar;
   std::string llvm_ir;
   GpuSharedMemoryContext gpu_smem_context;
+  GpuDecimalReduction gpu_decimal_reduction{GpuDecimalReduction::None};
+
+  bool reduceDecimalOnDevice(const size_t fragments) const {
+    return gpu_decimal_reduction != GpuDecimalReduction::None && fragments != 0;
+  }
+
+  size_t nonGroupedGpuPartialCount(const size_t lanes, const size_t fragments) const {
+    if (gpu_smem_context.isSharedMemoryUsed()) {
+      return 1;
+    }
+    return gpu_decimal_reduction == GpuDecimalReduction::SharedLanesAcrossFragments &&
+                   fragments
+               ? lanes
+               : lanes * fragments;
+  }
+
+  size_t nonGroupedGpuHostResultCount(const size_t lanes, const size_t fragments) const {
+    return reduceDecimalOnDevice(fragments) ? 1
+                                            : nonGroupedGpuPartialCount(lanes, fragments);
+  }
 };
 
 inline std::ostream& operator<<(std::ostream& os, CompilationResult const& cr) {
