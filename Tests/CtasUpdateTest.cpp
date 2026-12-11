@@ -5,14 +5,17 @@
 
 #include <gtest/gtest.h>
 #include <ctime>
+#include <future>
 #include <iostream>
 
 #include "DBHandlerTestHelpers.h"
 #include "LockMgr/LockMgr.h"
 #include "QueryEngine/ErrorHandling.h"
+#include "Shared/DebugTestHook.h"
 #include "Shared/ScalableDecimalOps.h"
 #include "Shared/scope.h"
 #include "TestHelpers.h"
+#include "ThriftHandler/CommandLineOptions.h"
 
 // uncomment to run full test suite
 // #define RUN_ALL_TEST
@@ -3139,6 +3142,68 @@ TEST_F(Errors, CtasItas) {
   // itas table 'test_itas' does not exist
   EXPECT_ANY_THROW(sql("INSERT INTO test_itas SELECT * FROM test_src_a;"));
 }
+
+#if HEAVYDB_DEBUG_TEST_HOOKS_ENABLED
+using CtasReductionInterrupt = DBHandlerTestFixture;
+
+TEST_F(CtasReductionInterrupt, KillDuringReductionDropsOnlyTheNewTarget) {
+  ASSERT_FALSE(g_enable_dynamic_watchdog);
+  ASSERT_TRUE(g_enable_runtime_query_interrupt);
+  ASSERT_TRUE(g_enable_non_kernel_time_query_interrupt);
+  sql("DROP TABLE IF EXISTS ctas_kill_dst;");
+  sql("DROP TABLE IF EXISTS ctas_kill_src;");
+  sql("CREATE TABLE ctas_kill_src(k INT NOT NULL) WITH(fragment_size=2);");
+  ScopeGuard cleanup = [&] {
+    sql("DROP TABLE IF EXISTS ctas_kill_dst;");
+    sql("DROP TABLE IF EXISTS ctas_kill_src;");
+  };
+  sql("INSERT INTO ctas_kill_src VALUES (1),(2),(1),(3);");
+
+  TSessionId owner;
+  login(getCurrentUser().userName, "HyperInteractive", default_db_name_, owner);
+  ScopeGuard close = [&] { logout(owner); };
+  const auto [handler, peer] = getDbHandlerAndSessionId();
+  HeavyIf& service = *handler;
+  service.set_execution_mode(owner, TExecuteMode::CPU);
+  const std::string query =
+      "CREATE TABLE ctas_kill_dst AS SELECT k, COUNT(*) AS n FROM ctas_kill_src "
+      "GROUP BY k;";
+  std::promise<void> entered, resume;
+  auto released = resume.get_future().share();
+  heavyai::test::ScopedDebugTestHook<std::string> hook{
+      "Executor::enteredReduction", [&](std::string* session) {
+        if (*session == owner) {
+          entered.set_value();
+          if (released.wait_for(std::chrono::seconds(30)) != std::future_status::ready) {
+            throw std::runtime_error("Timed out waiting for the CTAS KILL");
+          }
+        }
+      }};
+  auto ctas = std::async(std::launch::async, [&] {
+    TQueryResult result;
+    sql(result, query, owner);
+  });
+  {
+    ScopeGuard release = [&] { resume.set_value(); };
+    ASSERT_EQ(std::future_status::ready,
+              entered.get_future().wait_for(std::chrono::seconds(30)));
+    std::vector<TQueryInfo> queries;
+    service.get_queries_info(queries, peer);
+    const auto it = std::find_if(queries.begin(), queries.end(), [&](const auto& q) {
+      return q.query_session_id == owner;
+    });
+    ASSERT_NE(it, queries.end());
+    ASSERT_EQ(it->executor_id, static_cast<int32_t>(Executor::UNITARY_EXECUTOR_ID));
+    ASSERT_EQ(it->current_status, "RUNNING_REDUCTION");
+    sql("KILL QUERY '" + it->query_public_session_id + "';");
+  }
+  executeLambdaAndAssertPartialException([&] { ctas.get(); }, "interrupt");
+  std::vector<std::string> tables;
+  service.get_tables(tables, peer);
+  EXPECT_EQ(std::find(tables.begin(), tables.end(), "ctas_kill_dst"), tables.end());
+  sqlAndCompareResult("SELECT COUNT(*), SUM(k) FROM ctas_kill_src;", {{i(4), i(7)}});
+}
+#endif
 
 class Non_Kernel_Time_Interrupt : public DBHandlerTestFixture {
  public:

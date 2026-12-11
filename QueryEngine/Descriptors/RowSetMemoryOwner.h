@@ -68,10 +68,12 @@ class RowSetMemoryOwner final : public SimpleAllocator, boost::noncopyable {
 
   enum class StringTranslationType { SOURCE_INTERSECTION, SOURCE_UNION };
 
-  void setUnitaryReductionWatchdog(const std::shared_ptr<const std::atomic_bool>& flag) {
-    unitary_reduction_watchdog_ = flag;
+  void setUnitaryReductionInterrupt(const std::shared_ptr<const std::atomic_bool>& flag) {
+    unitary_reduction_interrupt_ = flag;
   }
-  auto getUnitaryReductionWatchdog() const { return unitary_reduction_watchdog_.lock(); }
+  auto getUnitaryReductionInterrupt() const {
+    return unitary_reduction_interrupt_.lock();
+  }
 
   void setKernelMemoryAllocator(const size_t num_kernels) {
     CHECK_GT(num_kernels, static_cast<size_t>(0));
@@ -651,7 +653,7 @@ class RowSetMemoryOwner final : public SimpleAllocator, boost::noncopyable {
       cached_string_like_ids_;
 
   size_t executor_id_;
-  std::weak_ptr<const std::atomic_bool> unitary_reduction_watchdog_;
+  std::weak_ptr<const std::atomic_bool> unitary_reduction_interrupt_;
   int32_t next_temp_dict_id_;
   std::map<std::string, shared::StringDictKey> string_dict_key_by_string_oper_;
 
