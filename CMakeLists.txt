@@ -679,13 +679,7 @@ find_library(ICUI18N_LIBRARY icui18n REQUIRED)
 set(ICU_LIBRARIES ${ICUUC_LIBRARY} ${ICUDATA_LIBRARY} ${ICUI18N_LIBRARY})
 
 # Boost
-set(heavydb_boost_components
-  log log_setup filesystem program_options regex thread timer locale iostreams serialization)
-# Boost.System is header-only and current macOS Boost builds omit its library.
-if(NOT APPLE)
-  list(APPEND heavydb_boost_components system)
-endif()
-find_package(Boost REQUIRED COMPONENTS ${heavydb_boost_components})
+find_package(Boost COMPONENTS log log_setup filesystem program_options regex system thread timer locale iostreams serialization REQUIRED)
 include_directories(${Boost_INCLUDE_DIR})
 list(APPEND Boost_LIBRARIES ${ICU_LIBRARIES})
 if(Boost_VERSION GREATER_EQUAL 108600)

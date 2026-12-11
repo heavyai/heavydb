@@ -15,6 +15,22 @@
 
 namespace heavyai {
 
+inline timespec stat_mtime(const struct stat& info) {
+#ifdef __APPLE__
+  return info.st_mtimespec;
+#else
+  return info.st_mtim;
+#endif
+}
+
+inline timespec stat_ctime(const struct stat& info) {
+#ifdef __APPLE__
+  return info.st_ctimespec;
+#else
+  return info.st_ctim;
+#endif
+}
+
 size_t file_size(const int fd);
 
 void* checked_mmap(const int fd, const size_t sz);

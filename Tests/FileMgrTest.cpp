@@ -34,6 +34,7 @@
 #include "DataMgrTestHelpers.h"
 #include "Shared/File.h"
 #include "Shared/file_delete.h"
+#include "Shared/heavyai_fs.h"
 #include "Shared/scope.h"
 #include "TestHelpers.h"
 
@@ -1918,7 +1919,8 @@ TEST_F(FileMgrTest, page_header_manifest_rejects_same_timestamp_file_change) {
     return info;
   };
   const auto ctime = [](const struct stat& info) {
-    return std::make_pair(info.st_ctim.tv_sec, info.st_ctim.tv_nsec);
+    const auto change_time = heavyai::stat_ctime(info);
+    return std::make_pair(change_time.tv_sec, change_time.tv_nsec);
   };
   const auto before = stat_file(metadata_file->file_path);
   // Observe a later tick on the same filesystem without modifying the manifest input.

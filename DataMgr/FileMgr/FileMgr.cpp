@@ -308,12 +308,14 @@ FileChangeToken file_change_token(const std::string& file_path) {
   struct stat file_stat {};
   CHECK_EQ(::stat(file_path.c_str(), &file_stat), 0)
       << "Could not stat native data file " << file_path << ": " << std::strerror(errno);
+  const auto mtime = heavyai::stat_mtime(file_stat);
+  const auto ctime = heavyai::stat_ctime(file_stat);
   return {static_cast<uint64_t>(file_stat.st_dev),
           static_cast<uint64_t>(file_stat.st_ino),
-          static_cast<int64_t>(file_stat.st_mtim.tv_sec),
-          static_cast<int64_t>(file_stat.st_mtim.tv_nsec),
-          static_cast<int64_t>(file_stat.st_ctim.tv_sec),
-          static_cast<int64_t>(file_stat.st_ctim.tv_nsec)};
+          static_cast<int64_t>(mtime.tv_sec),
+          static_cast<int64_t>(mtime.tv_nsec),
+          static_cast<int64_t>(ctime.tv_sec),
+          static_cast<int64_t>(ctime.tv_nsec)};
 }
 
 void write_file_change_token(std::ofstream& manifest_file, const FileChangeToken& token) {

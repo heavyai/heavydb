@@ -6,6 +6,9 @@
 #ifndef BOOST_STACKTRACE_H
 #define BOOST_STACKTRACE_H
 
+#if defined(__APPLE__) && !defined(BOOST_STACKTRACE_GNU_SOURCE_NOT_REQUIRED)
+#define BOOST_STACKTRACE_GNU_SOURCE_NOT_REQUIRED 1
+#endif
 #include <boost/stacktrace.hpp>
 
 #endif  // BOOST_STACKTRACE_H

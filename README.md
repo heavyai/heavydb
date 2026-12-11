@@ -131,6 +131,65 @@ the [NVIDIA CUDA installation instructions](https://developer.nvidia.com/cuda-do
 for the target distribution. For complete dependency-script details, see the
 [dependency quickstart](docs/source/quickstart/deps.rst).
 
+## Native CPU build on Apple Silicon
+
+Install Xcode or the Command Line Tools and the native dependencies with Homebrew.
+Use LLVM 14 for HeavyDB’s JIT and Java 17 for Calcite.
+
+```sh
+brew install cmake ninja llvm@14 openjdk@17 maven bison flex pkgconf \
+  gdal geos proj libpng libtiff c-blosc expat openssl@3 sqlite thrift \
+  librdkafka libarchive cpr h3 tbb double-conversion snappy lz4 zstd \
+  abseil uriparser xerces-c icu4c@78 python
+
+export JAVA_HOME="$(brew --prefix openjdk@17)/libexec/openjdk.jdk/Contents/Home"
+export PATH="$JAVA_HOME/bin:$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH"
+```
+
+HeavyDB’s dependency scripts pin Boost 1.86.0 and Arrow 18.1.0. Use those
+versions for this build. The official Apple Silicon PyArrow wheel includes the
+Arrow and Parquet C++ libraries and headers.
+
+```sh
+build_dir="$PWD/build/macos-arm64"
+deps_dir="$build_dir/dependencies"
+mkdir -p "$deps_dir"
+(
+  cd "$deps_dir"
+  curl -fLO https://archives.boost.io/release/1.86.0/source/boost_1_86_0.tar.bz2
+  tar -xf boost_1_86_0.tar.bz2
+  cd boost_1_86_0
+  ./bootstrap.sh --prefix="$deps_dir/boost" --with-icu="$(brew --prefix icu4c@78)" \
+    --with-libraries=log,filesystem,program_options,regex,system,thread,timer,locale,iostreams,serialization
+  ./b2 -j 8 cxxstd=17 variant=release link=shared threading=multi install
+)
+python3 -m pip download pyarrow==18.1.0 --only-binary=:all: --no-deps \
+  --platform macosx_12_0_arm64 --python-version 312 --implementation cp --abi cp312 \
+  --dest "$deps_dir"
+python3 -m zipfile -e "$deps_dir"/pyarrow-18.1.0-*-macosx_12_0_arm64.whl "$deps_dir"
+mkdir -p "$deps_dir/pyarrow/lib"
+mv "$deps_dir/pyarrow/"*.dylib "$deps_dir/pyarrow/lib/"
+```
+
+Configure from the source directory, then build the server, CLI and regression
+test. The smoke test initializes a temporary database, starts the server with
+Calcite, and runs SQL through `heavysql`.
+
+```sh
+brew_prefix="$(brew --prefix)"
+cmake -S . -B "$build_dir" -G Ninja \
+  -DCMAKE_PREFIX_PATH="$deps_dir/boost;$brew_prefix/opt/llvm@14;$brew_prefix/opt/icu4c@78;$brew_prefix/opt/libarchive;$brew_prefix/opt/expat;$brew_prefix/opt/sqlite;$brew_prefix/opt/proj;$brew_prefix/opt/libtiff;$brew_prefix/opt/openssl@3;$brew_prefix" \
+  -DBOOST_ROOT="$deps_dir/boost" -DBoost_NO_SYSTEM_PATHS=ON \
+  -DArrow_LIBRARY="$deps_dir/pyarrow/lib/libarrow.1801.dylib" \
+  -DParquet_LIBRARY="$deps_dir/pyarrow/lib/libparquet.1801.dylib" \
+  -DENABLE_WARNINGS_AS_ERRORS=OFF -DENABLE_INIT_DIR=OFF \
+  -DENABLE_AWS_S3=OFF -DENABLE_FSI_ODBC=OFF -DENABLE_LDAP=OFF -DENABLE_SAML=OFF \
+  -DENABLE_PDAL=OFF -DENABLE_ML_ONEDAL_TFS=OFF -DENABLE_OMNIVERSE_CONNECTOR=OFF \
+  -DMAPD_IMMERSE_DOWNLOAD=OFF -DHEAVYIQ_DOWNLOAD=OFF
+cmake --build "$build_dir" --parallel 8 --target heavy ExecutablePathTest
+ctest --test-dir "$build_dir" --output-on-failure -R 'ExecutablePathTest|MacOSServerSmokeTest'
+```
+
 
 # Security
 > [!WARNING]

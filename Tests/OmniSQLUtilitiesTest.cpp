@@ -115,6 +115,12 @@ TEST(CommandHistoryFile, Basic) {
   ASSERT_EQ(defaultResolvedHistoryPath(), std::string(cmd_file));
 }
 
+TEST(CommandHistoryFile, ReadsEnvironmentForUnprivilegedClient) {
+  const auto* path = std::getenv("PATH");
+  ASSERT_NE(path, nullptr);
+  EXPECT_STREQ(DefaultEnvResolver{}.getenv("PATH"), path);
+}
+
 TEST(CommandHistoryFile, Custom) {
   CommandHistoryFile cmd_file("mutley.txt");
   ASSERT_EQ(std::string("mutley.txt"), std::string(cmd_file));
