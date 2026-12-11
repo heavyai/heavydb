@@ -318,7 +318,7 @@ TEST(ReductionInterrupt, WatchdogCancellationSurvivesKernelOnOwningReduction) {
   }
 }
 
-TEST(ReductionInterrupt, UnitaryWatchdogNeedsTheNamedSubmissionsResultOwner) {
+static void check_unitary_reduction_interrupt(const bool watchdog) {
   constexpr auto id = Executor::UNITARY_EXECUTOR_ID;
   const auto ex = Executor::getExecutor(id);
   const std::string session = "unitary-ctas", other = "unitary-other", t = "submission";
@@ -330,25 +330,34 @@ TEST(ReductionInterrupt, UnitaryWatchdogNeedsTheNamedSubmissionsResultOwner) {
     g_enable_dynamic_watchdog = watchdog;
     g_enable_non_kernel_time_query_interrupt = nonkernel;
   };
-  g_enable_dynamic_watchdog = g_enable_non_kernel_time_query_interrupt = true;
-  ASSERT_FALSE(ex->registerUnitaryReductionWatchdog(session, t));
+  g_enable_dynamic_watchdog = watchdog;
+  g_enable_non_kernel_time_query_interrupt = true;
+  ASSERT_FALSE(ex->registerUnitaryReductionInterrupt(session, t));
   ex->enrollQuerySession(
       session, "SELECT", t, id, QuerySessionStatus::RUNNING_QUERY_KERNEL);
-  ASSERT_FALSE(ex->registerUnitaryReductionWatchdog(session, "other submission"));
-  auto token = ex->registerUnitaryReductionWatchdog(session, t);
+  ASSERT_FALSE(ex->registerUnitaryReductionInterrupt(session, "other submission"));
+  auto token = ex->registerUnitaryReductionInterrupt(session, t);
   ASSERT_TRUE(token);
   auto named = std::make_shared<RowSetMemoryOwner>(65536, id);
   auto unowned = std::make_shared<RowSetMemoryOwner>(65536, id);
-  named->setUnitaryReductionWatchdog(token);
-  {
+  named->setUnitaryReductionInterrupt(token);
+  if (watchdog) {
     auto kernel = ex->registerCpuKernelInterrupt(true, true);
     ex->interrupt(session, session);
   }
-  ASSERT_TRUE(token->load());
   ex->updateQuerySessionStatus(session, t, QuerySessionStatus::RUNNING_REDUCTION);
   ex->enrollQuerySession(
       other, "SELECT", t, id, QuerySessionStatus::RUNNING_QUERY_KERNEL);
-  ex->clearQuerySessionStatus(other, t);
+  auto peer_token = ex->registerUnitaryReductionInterrupt(other, t);
+  ASSERT_TRUE(peer_token);
+  auto peer = std::make_shared<RowSetMemoryOwner>(65536, id);
+  peer->setUnitaryReductionInterrupt(peer_token);
+  if (!watchdog) {
+    ASSERT_EQ(std::vector<size_t>{id}, ex->getExecutorIdsRunningQuery(session));
+    ex->interrupt(session, other);
+  }
+  ASSERT_TRUE(token->load());
+  ASSERT_FALSE(peer_token->load());
   ASSERT_FALSE(ex->checkNonKernelTimeInterrupted());
   const std::vector<TargetInfo> targets{
       {true, kCOUNT, SQLTypeInfo(kBIGINT, false), SQLTypeInfo(kNULLT), true, false}};
@@ -363,7 +372,9 @@ TEST(ReductionInterrupt, UnitaryWatchdogNeedsTheNamedSubmissionsResultOwner) {
       ResultSetReductionJIT jit(desc, targets, dst->getTargetInitVals(), id);
       const auto code = jit.codegen();
       ASSERT_EQ(!columnar, code.func_ptr != nullptr);
-      ASSERT_NE(0u, dynamic_watchdog_init(60000));
+      if (watchdog) {
+        ASSERT_NE(0u, dynamic_watchdog_init(60000));
+      }
       if (expect_stop) {
         ResultSetManager manager;
         std::vector<ResultSet*> inputs{dst.get(), src.get()};
@@ -371,10 +382,12 @@ TEST(ReductionInterrupt, UnitaryWatchdogNeedsTheNamedSubmissionsResultOwner) {
           manager.reduce(inputs, reduce_id);
           FAIL() << "Named cancelled submission completed a merge";
         } catch (const std::runtime_error& e) {
-          EXPECT_STREQ(
-              "Query execution has exceeded the time limit or was interrupted "
-              "during result set reduction",
-              e.what());
+          const char* expected =
+              watchdog ? "Query execution has exceeded the time limit or was interrupted "
+                         "during result set reduction"
+              : columnar ? "Query execution was interrupted during result set reduction"
+                         : "Query execution has interrupted during result set reduction";
+          EXPECT_STREQ(expected, e.what());
         }
         return;
       }
@@ -387,13 +400,24 @@ TEST(ReductionInterrupt, UnitaryWatchdogNeedsTheNamedSubmissionsResultOwner) {
     std::async(std::launch::async, [&] {
       run(named, id, true);
       CpuKernelInterruptScope outer({nullptr, token.get()});
+      run(peer, id, false);
       run(unowned, id, false);
       run(named, Executor::INVALID_EXECUTOR_ID, false);
-      EXPECT_EQ(0u, dynamic_watchdog_init(DW_DEADLINE));
+      if (watchdog) {
+        EXPECT_EQ(0u, dynamic_watchdog_init(DW_DEADLINE));
+      }
     }).get();
   }
   token.reset();
-  EXPECT_FALSE(named->getUnitaryReductionWatchdog());
+  EXPECT_FALSE(named->getUnitaryReductionInterrupt());
+}
+
+TEST(ReductionInterrupt, UnitaryWatchdogNeedsTheNamedSubmissionsResultOwner) {
+  check_unitary_reduction_interrupt(true);
+}
+
+TEST(ReductionInterrupt, UnitaryCancellationDuringReductionWithoutWatchdog) {
+  check_unitary_reduction_interrupt(false);
 }
 
 TEST(HashJoinSizing, SparseResultOccupancyIsNotSlotCapacity) {

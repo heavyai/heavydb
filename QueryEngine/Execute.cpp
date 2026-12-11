@@ -71,6 +71,7 @@
 #include "QueryEngine/Visitors/TransientStringLiteralsVisitor.h"
 #include "QueryEngine/WideDecimalAggregate.h"
 #include "Shared/DateConverters.h"
+#include "Shared/DebugTestHook.h"
 #include "Shared/SystemParameters.h"
 #include "Shared/TypedDataAccessors.h"
 #include "Shared/heavyai_path.h"
@@ -10143,6 +10144,11 @@ void Executor::updateCurrentQuerySessionStatus(
       session_enrolled) {
     updateQuerySessionStatus(
         cur_running_session, cur_running_query_submitted_time, new_query_status);
+#if HEAVYDB_DEBUG_TEST_HOOKS_ENABLED
+    if (new_query_status == QuerySessionStatus::RUNNING_REDUCTION) {
+      HEAVYDB_DEBUG_TEST_HOOK("Executor::enteredReduction", &cur_running_session);
+    }
+#endif
   }
 }
 
@@ -10310,7 +10316,7 @@ void Executor::setQuerySessionAsInterrupted(
       const auto it = queries_session_map_.find(query_session);
       if (it != queries_session_map_.end()) {
         for (const auto& entry : it->second) {
-          if (auto flag = entry.second.unitary_reduction_watchdog_.lock()) {
+          if (auto flag = entry.second.unitary_reduction_interrupt_.lock()) {
             flag->store(true);
           }
         }
@@ -10319,10 +10325,11 @@ void Executor::setQuerySessionAsInterrupted(
   }
 }
 
-std::shared_ptr<const std::atomic_bool> Executor::registerUnitaryReductionWatchdog(
+std::shared_ptr<const std::atomic_bool> Executor::registerUnitaryReductionInterrupt(
     const QuerySessionId& session,
     const std::string& submitted) {
-  if (executor_id_ != UNITARY_EXECUTOR_ID || session.empty()) {
+  if (executor_id_ != UNITARY_EXECUTOR_ID || session.empty() ||
+      (!g_enable_non_kernel_time_query_interrupt && !g_enable_dynamic_watchdog)) {
     return {};
   }
   heavyai::unique_lock<heavyai::shared_mutex> lock(executor_session_mutex_);
@@ -10336,7 +10343,7 @@ std::shared_ptr<const std::atomic_bool> Executor::registerUnitaryReductionWatchd
     return {};
   }
   auto flag = std::make_shared<std::atomic_bool>(queries_interrupt_flag_.at(session));
-  query->second.unitary_reduction_watchdog_ = flag;
+  query->second.unitary_reduction_interrupt_ = flag;
   return flag;
 }
 

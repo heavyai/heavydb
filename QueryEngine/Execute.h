@@ -137,7 +137,7 @@ class QuerySessionStatus {
 
  private:
   friend class Executor;
-  std::weak_ptr<std::atomic_bool> unitary_reduction_watchdog_;
+  std::weak_ptr<std::atomic_bool> unitary_reduction_interrupt_;
   const QuerySessionId query_session_;
   size_t executor_id_;
   const std::string query_str_;
@@ -733,7 +733,7 @@ class Executor {
                  const QuerySessionId& interrupt_session = "");
   void resetInterrupt();
   CpuKernelInterruptScope registerCpuKernelInterrupt(bool runtime, bool watchdog);
-  std::shared_ptr<const std::atomic_bool> registerUnitaryReductionWatchdog(
+  std::shared_ptr<const std::atomic_bool> registerUnitaryReductionInterrupt(
       const QuerySessionId& session,
       const std::string& submitted);
   CpuKernelInterruptScope::Binding reductionWatchdogBinding() const {

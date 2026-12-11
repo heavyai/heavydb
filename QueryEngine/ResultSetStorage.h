@@ -158,7 +158,7 @@ class ResultSetStorage {
       const size_t end_index,
       const std::vector<std::string>& serialized_varlen_buffer,
       const size_t executor_id,
-      const std::atomic_bool* unitary_watchdog) const;
+      const std::atomic_bool* unitary_interrupt) const;
 
   void copyKeyColWise(const size_t entry_idx,
                       int8_t* this_buff,
