@@ -54,8 +54,12 @@ std::vector<int64_t> init_agg_val_vec(const std::vector<TargetInfo>& targets,
        ++target_idx) {
     CHECK_LT(agg_col_idx, query_mem_desc.getSlotCount());
     const auto agg_info = targets[target_idx];
+    // A computed point can share a projection with ordinary two-slot text targets.
+    const bool has_separate_varlen_output_slot =
+        separate_varlen_storage && !agg_info.is_agg &&
+        query_mem_desc.slotIsVarlenOutput(agg_col_idx);
     const auto next_agg_col_idx =
-        advance_slot(agg_col_idx, agg_info, separate_varlen_storage);
+        advance_slot(agg_col_idx, agg_info, has_separate_varlen_output_slot);
     if (agg_info.wide_decimal_layout != WideDecimalLayout::None) {
       append_wide_decimal_init_values(
           agg_init_vals, agg_info, target_idx, query_mem_desc);
@@ -63,9 +67,6 @@ std::vector<int64_t> init_agg_val_vec(const std::vector<TargetInfo>& targets,
       continue;
     }
     const auto& agg_ti = agg_info.sql_type;
-    const bool has_separate_varlen_output_slot =
-        separate_varlen_storage && !agg_info.is_agg &&
-        query_mem_desc.slotIsVarlenOutput(agg_col_idx);
     if (!agg_info.is_agg || agg_info.agg_kind == kSAMPLE) {
       if (agg_info.agg_kind == kSAMPLE && agg_ti.is_string() &&
           agg_ti.get_compression() != kENCODING_NONE) {

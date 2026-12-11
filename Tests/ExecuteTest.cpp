@@ -8870,6 +8870,51 @@ TEST_F(Select, SortAfterComputedPointAndUnencodedText) {
   }
 }
 
+TEST_F(Select, ComputedPointBetweenUnencodedTextColumns) {
+  const std::string drop = "DROP TABLE IF EXISTS point_between_text;";
+  run_ddl_statement(drop);
+  ScopeGuard cleanup = [&] { run_ddl_statement(drop); };
+  run_ddl_statement(
+      "CREATE TABLE point_between_text (x DOUBLE, y DOUBLE, n1 TEXT ENCODING NONE, "
+      "n2 TEXT ENCODING NONE) WITH (FRAGMENT_SIZE=2);");
+  run_multiple_agg(
+      "INSERT INTO point_between_text VALUES "
+      "(1,2,'a','b'),(3,4,'cc','dd'),(5,6,'e','f');",
+      ExecutorDeviceType::CPU);
+  const std::set<std::vector<std::string>> expected{
+      {"a", "POINT (1 2)", "b"}, {"cc", "POINT (3 4)", "dd"}, {"e", "POINT (5 6)", "f"}};
+  ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline,
+                        cache = g_use_query_resultset_cache,
+                        retry = g_allow_cpu_retry,
+                        step_retry = g_allow_query_step_cpu_retry] {
+    g_enable_result_reduction_pipeline = pipeline;
+    g_use_query_resultset_cache = cache;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step_retry;
+  };
+  g_use_query_resultset_cache = g_allow_cpu_retry = g_allow_query_step_cpu_retry = false;
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    for (bool pipeline : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "pipeline=" << pipeline << " device=" << dt);
+      g_enable_result_reduction_pipeline = pipeline;
+      auto rows =
+          run_multiple_agg("SELECT n1, ST_Point(x,y), n2 FROM point_between_text;", dt);
+      ASSERT_EQ(dt, rows->getDeviceType());
+      ASSERT_EQ(size_t(3), rows->rowCount());
+      std::set<std::vector<std::string>> actual;
+      for (size_t i = 0; i < expected.size(); ++i) {
+        const auto row = rows->getNextRow(true, true);
+        ASSERT_EQ(size_t(3), row.size());
+        actual.insert({boost::get<std::string>(v<NullableString>(row[0])),
+                       boost::get<std::string>(v<NullableString>(row[1])),
+                       boost::get<std::string>(v<NullableString>(row[2]))});
+      }
+      EXPECT_EQ(expected, actual);
+    }
+  }
+}
+
 TEST_F(Select, SampleFloatSortUsesPhysicalWidth) {
   SKIP_WITH_TEMP_TABLES();
   const std::string drop{"DROP TABLE IF EXISTS sample_float_sort;"};
