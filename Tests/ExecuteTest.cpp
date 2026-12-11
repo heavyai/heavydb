@@ -4587,6 +4587,22 @@ TEST_F(Select, DistinctTargetsShareOneBitmapBudget) {
       EXPECT_EQ(spare_byte ? CountDistinctImplType::Bitmap
                            : CountDistinctImplType::UnorderedSet,
                 wide.impl_type_);
+      const size_t cpu_set_bytes =
+          spare_byte ? 0 : 16 * kCountDistinctSetHeapBytesPerEntry;
+      EXPECT_EQ(cpu_set_bytes, qmd.getCountDistinctSetHeapBytes(cpu));
+      EXPECT_EQ(size_t{0}, qmd.getCountDistinctSetHeapBytes(ExecutorDeviceType::GPU));
+      if (!spare_byte && !reverse) {
+        // Descriptor arithmetic only: do not allocate storage at this size.
+        auto large = qmd;
+        const auto max_sets =
+            std::numeric_limits<size_t>::max() / kCountDistinctSetHeapBytesPerEntry;
+        large.setEntryCount(max_sets);
+        EXPECT_EQ(max_sets * kCountDistinctSetHeapBytesPerEntry,
+                  large.getCountDistinctSetHeapBytes(cpu));
+        large.setEntryCount(max_sets + 1);
+        EXPECT_THROW(large.getCountDistinctSetHeapBytes(cpu),
+                     ExecutorResourceMgr_Namespace::QueryNeedsTooMuchCpuResultMem);
+      }
       if (wide.impl_type_ == CountDistinctImplType::Bitmap) {
         EXPECT_EQ(size_t{9}, wide.bitmapPaddedSizeBytes());
       }
@@ -4609,6 +4625,17 @@ TEST_F(Select, DistinctTargetsShareOneBitmapBudget) {
                 actual);
     }
   }
+  const auto scalar =
+      run_multiple_agg("SELECT COUNT(DISTINCT f) FROM distinct_budget_inputs;", cpu);
+  const auto& scalar_desc = scalar->getQueryMemDesc();
+  ASSERT_FALSE(scalar_desc.isGroupBy());
+  ASSERT_EQ(size_t{1}, scalar_desc.getCountDistinctDescriptorsSize());
+  ASSERT_EQ(CountDistinctImplType::UnorderedSet,
+            scalar_desc.getCountDistinctDescriptor(0).impl_type_);
+  EXPECT_EQ(size_t{0}, scalar_desc.getCountDistinctSetHeapBytes(cpu));
+  const auto row = scalar->getNextRow(false, false);
+  ASSERT_EQ(size_t{1}, row.size());
+  EXPECT_EQ(int64_t{1}, v<int64_t>(row.front()));
 }
 
 TEST_F(Select, SparseBaselineKeysKeepSmallDistinctBitmap) {

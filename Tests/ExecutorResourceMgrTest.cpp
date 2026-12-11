@@ -17,6 +17,16 @@
 
 using namespace ExecutorResourceMgr_Namespace;
 
+TEST(KernelResultMemory, CombinedBufferAndSetByteCountDoesNotWrap) {
+  constexpr size_t max = std::numeric_limits<size_t>::max();
+  EXPECT_EQ(0u, kernel_result_memory_bytes(0, max, 1));
+  EXPECT_EQ(max, kernel_result_memory_bytes(1, max - 7, 7));
+  EXPECT_THROW(kernel_result_memory_bytes(1, max - 6, 7), QueryNeedsTooMuchCpuResultMem);
+  EXPECT_EQ(max - 1, kernel_result_memory_bytes(2, max / 2 - 7, 7));
+  EXPECT_THROW(kernel_result_memory_bytes(2, max / 2 - 6, 7),
+               QueryNeedsTooMuchCpuResultMem);
+}
+
 TEST(GpuOomRetryPolicy, FragmentFailure) {
   using heavyai::ErrorCode;
   const auto oom = static_cast<int32_t>(ErrorCode::OUT_OF_GPU_MEM);

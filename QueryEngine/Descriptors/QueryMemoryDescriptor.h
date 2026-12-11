@@ -140,7 +140,7 @@ class QueryMemoryDescriptor {
       const size_t thread_idx,
       RenderInfo*,
       const bool allow_runtime_query_interrupt,
-      const bool defer_gpu_result_cpu_materialization = false) const;
+      const bool defer_gpu_result_cpu_materialization) const;
 
   static bool many_entries(const int64_t max_val,
                            const int64_t min_val,

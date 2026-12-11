@@ -6883,8 +6883,12 @@ void Executor::launchKernelsViaResourceMgr(
   // hold.
   const size_t count_distinct_set_heap_bytes =
       query_mem_desc.getCountDistinctSetHeapBytes(device_type);
-  const size_t cpu_result_mem_bytes_per_kernel =
-      query_mem_desc.getBufferSizeBytes(device_type) + count_distinct_set_heap_bytes;
+  const auto result_mem_for_slots = [buffer_bytes =
+                                         query_mem_desc.getBufferSizeBytes(device_type),
+                                     count_distinct_set_heap_bytes](size_t slots) {
+    return ExecutorResourceMgr_Namespace::kernel_result_memory_bytes(
+        slots, buffer_bytes, count_distinct_set_heap_bytes);
+  };
   if (count_distinct_set_heap_bytes) {
     VLOG(1) << "Per-kernel CPU result memory includes "
             << format_num_bytes(count_distinct_set_heap_bytes)
@@ -6906,39 +6910,39 @@ void Executor::launchKernelsViaResourceMgr(
   auto gen_resource_request_info = [device_type,
                                     num_compute_slots,
                                     min_compute_slots,
-                                    cpu_result_mem_bytes_per_kernel,
+                                    &result_mem_for_slots,
                                     can_stream_kernel_results,
                                     &chunk_request_info,
                                     &query_mem_desc]() {
     if (device_type == ExecutorDeviceType::GPU) {
       return ExecutorResourceMgr_Namespace::RequestInfo(
           device_type,
-          static_cast<size_t>(0),                               // priority_level
-          static_cast<size_t>(0),                               // cpu_slots
-          static_cast<size_t>(0),                               // min_cpu_slots,
-          num_compute_slots,                                    // gpu_slots
-          min_compute_slots,                                    // min_gpu_slots
-          cpu_result_mem_bytes_per_kernel * num_compute_slots,  // cpu_result_mem,
-          cpu_result_mem_bytes_per_kernel * min_compute_slots,  // min_cpu_result_mem,
-          chunk_request_info,                                   // chunks needed
+          static_cast<size_t>(0),                   // priority_level
+          static_cast<size_t>(0),                   // cpu_slots
+          static_cast<size_t>(0),                   // min_cpu_slots,
+          num_compute_slots,                        // gpu_slots
+          min_compute_slots,                        // min_gpu_slots
+          result_mem_for_slots(num_compute_slots),  // cpu_result_mem,
+          result_mem_for_slots(min_compute_slots),  // min_cpu_result_mem,
+          chunk_request_info,                       // chunks needed
           can_stream_kernel_results);  // output_buffers_reusable_intra_thread
     } else {
       const size_t min_cpu_slots{can_stream_kernel_results ? min_compute_slots
                                                            : size_t(1)};
-      const size_t min_cpu_result_mem =
-          (query_mem_desc.threadsCanReuseGroupByBuffers() || can_stream_kernel_results)
-              ? cpu_result_mem_bytes_per_kernel * min_cpu_slots
-              : cpu_result_mem_bytes_per_kernel * num_compute_slots;
+      const size_t min_cpu_result_mem = result_mem_for_slots(
+          query_mem_desc.threadsCanReuseGroupByBuffers() || can_stream_kernel_results
+              ? min_cpu_slots
+              : num_compute_slots);
       return ExecutorResourceMgr_Namespace::RequestInfo(
           device_type,
-          static_cast<size_t>(0),                               // priority_level
-          num_compute_slots,                                    // cpu_slots
-          min_cpu_slots,                                        // min_cpu_slots
-          size_t(0),                                            // gpu_slots
-          size_t(0),                                            // min_gpu_slots
-          cpu_result_mem_bytes_per_kernel * num_compute_slots,  // cpu_result_mem
-          min_cpu_result_mem,                                   // min_cpu_result_mem
-          chunk_request_info,                                   // chunks needed
+          static_cast<size_t>(0),                   // priority_level
+          num_compute_slots,                        // cpu_slots
+          min_cpu_slots,                            // min_cpu_slots
+          size_t(0),                                // gpu_slots
+          size_t(0),                                // min_gpu_slots
+          result_mem_for_slots(num_compute_slots),  // cpu_result_mem
+          min_cpu_result_mem,                       // min_cpu_result_mem
+          chunk_request_info,                       // chunks needed
           query_mem_desc.threadsCanReuseGroupByBuffers() ||
               can_stream_kernel_results);  // output_buffers_reusable_intra_thread
     }

@@ -1381,7 +1381,14 @@ size_t QueryMemoryDescriptor::getCountDistinctSetHeapBytes(
                     [](const CountDistinctDescriptor& desc) {
                       return desc.impl_type_ == CountDistinctImplType::UnorderedSet;
                     });
-  return set_targets * kCountDistinctSetHeapBytesPerEntry * entry_count_;
+  size_t sets, bytes;
+  if (__builtin_mul_overflow(static_cast<size_t>(set_targets), entry_count_, &sets) ||
+      __builtin_mul_overflow(sets, kCountDistinctSetHeapBytesPerEntry, &bytes)) {
+    throw ExecutorResourceMgr_Namespace::QueryNeedsTooMuchCpuResultMem(
+        "The CPU result memory required for set-based COUNT(DISTINCT) exceeds the "
+        "addressable byte count.");
+  }
+  return bytes;
 }
 
 void QueryMemoryDescriptor::setOutputColumnar(const bool val) {
