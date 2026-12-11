@@ -404,7 +404,7 @@ TEST_F(ImportTestMixedVarlen, Fix_failed_import_arrays_after_geos) {
       "'../../Tests/Import/datafiles/mixed_varlen.txt' with "
       "(header='false');");
   std::string query_str = "SELECT COUNT(*) FROM import_test_mixed_varlen;";
-  sqlAndCompareResult(query_str, {{2L}});
+  sqlAndCompareResult(query_str, {{i(2)}});
 }
 
 const char* create_table_date = R"(
@@ -451,17 +451,17 @@ class ImportTestDate : public ImportExportTestBase {
     // clang-format off
     assertResultSetEqual(
       {
-        {1L, "2018-12-21", "12/21/2018", "12/21/2018", "12/21/2018", "12/21/2018"},
-        {2L, "2018-12-21", "12/21/2018", "12/21/2018", "12/21/2018", "12/21/2018"},
-        {3L, "2018-08-15", "08/15/2018", "08/15/2018", "08/15/2018", "08/15/2018"},
-        {4L, "2018-08-15", "08/15/2018", "08/15/2018", "08/15/2018", "08/15/2018"},
-        {5L, "1950-02-14", "02/14/1950", "02/14/1950", "02/14/1950", "02/14/1950"},
-        {6L, "1960-12-31", "12/31/1960", "12/31/1960", "12/31/1960", "12/31/1960"},
-        {7L, "1940-05-05", "05/05/1940", "05/05/1940", "05/05/1940", "05/05/1940"},
-        {8L, "2040-05-05", "05/05/2040", "05/05/2040", "05/05/2040", "05/05/2040"},
-        {9L, "2000-01-01", "01/01/2000", "01/01/2000", "01/01/2000", "01/01/2000"},
-        {10L, "2000-12-31", "12/31/2000", "12/31/2000", "12/31/2000", "12/31/2000"},
-        {11L, Null, Null, "01/01/2000", Null, Null}
+        {i(1), "2018-12-21", "12/21/2018", "12/21/2018", "12/21/2018", "12/21/2018"},
+        {i(2), "2018-12-21", "12/21/2018", "12/21/2018", "12/21/2018", "12/21/2018"},
+        {i(3), "2018-08-15", "08/15/2018", "08/15/2018", "08/15/2018", "08/15/2018"},
+        {i(4), "2018-08-15", "08/15/2018", "08/15/2018", "08/15/2018", "08/15/2018"},
+        {i(5), "1950-02-14", "02/14/1950", "02/14/1950", "02/14/1950", "02/14/1950"},
+        {i(6), "1960-12-31", "12/31/1960", "12/31/1960", "12/31/1960", "12/31/1960"},
+        {i(7), "1940-05-05", "05/05/1940", "05/05/1940", "05/05/1940", "05/05/1940"},
+        {i(8), "2040-05-05", "05/05/2040", "05/05/2040", "05/05/2040", "05/05/2040"},
+        {i(9), "2000-01-01", "01/01/2000", "01/01/2000", "01/01/2000", "01/01/2000"},
+        {i(10), "2000-12-31", "12/31/2000", "12/31/2000", "12/31/2000", "12/31/2000"},
+        {i(11), Null, Null, "01/01/2000", Null, Null}
       }, result);
     // clang-format on
   }
@@ -522,8 +522,8 @@ TEST_F(ImportTestInt, ImportBadInt) {
 #if defined(__aarch64__)
       // due to floating-point precision/rounding/conversion differences
       // ARM does NOT reject these two rows
-      {9223372036854775807L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {9223372036854775807L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
+      {i(9223372036854775807), i(1), i(1), i(1), i(1), i(1), i(1), i(1), i(1), i(1), i(1), i(1), i(1), i(1), i(1), i(1), i(1), i(1), i(1), i(1)},
+      {i(9223372036854775807), i(1), i(1), i(1), i(1), i(1), i(1), i(1), i(1), i(1), i(1), i(1), i(1), i(1), i(1), i(1), i(1), i(1), i(1), i(1)},
 #endif
     });
   // clang-format on
@@ -536,101 +536,103 @@ TEST_F(ImportTestInt, ImportGoodInt) {
       sql("COPY inttable FROM "
           "'../../Tests/Import/datafiles/int_good_test.txt';"));
 
-  constexpr long long_min = std::numeric_limits<int64_t>::min();
+  constexpr int64_t bigint_min = std::numeric_limits<int64_t>::min();
+
+  constexpr int64_t one = 1;
 
   // clang-format off
   sqlAndCompareResult("SELECT * FROM inttable ORDER BY rowid;",
     {
-      {9223372036854775807L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {-9223372036854775807L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 2147483647L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, -2147483647L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 32767L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, -32767L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 127L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, -127L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 9223372036854775807L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, long_min, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 2147483647L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, long_min, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 32767L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, long_min, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 127L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, long_min, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 2147483647L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, -2147483647L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 32767L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, -32767L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 127L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, -127L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 2147483647L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, -2147483648L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 32767L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, -2147483648L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 127L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, -2147483648L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 32767L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, -32767L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 127L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, -127L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 32767L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, -32768L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 127L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, -32768L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 127L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, -127L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 127L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, -128L},
-      {Null, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, -128L},
-      {1L, Null, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, -128L},
-      {9223372036854775807L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {9223372036854775807L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {9223372036854775807L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {-9223372036854775807L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 2147483647L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, -2147483647L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 32767L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, -32767L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 127L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, -127L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 9223372036854775807L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
+      {i(9223372036854775807), one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one},
+      {i(-9223372036854775807), one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one},
+      {one, i(2147483647), one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one},
+      {one, i(-2147483647), one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one},
+      {one, one, i(32767), one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one},
+      {one, one, i(-32767), one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one},
+      {one, one, one, i(127), one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one},
+      {one, one, one, i(-127), one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one},
+      {one, one, one, one, i(9223372036854775807), one, one, one, one, one, one, one, one, one, one, one, one, one, one, one},
+      {one, one, one, one, bigint_min, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one},
+      {one, one, one, one, one, i(2147483647), one, one, one, one, one, one, one, one, one, one, one, one, one, one},
+      {one, one, one, one, one, bigint_min, one, one, one, one, one, one, one, one, one, one, one, one, one, one},
+      {one, one, one, one, one, one, i(32767), one, one, one, one, one, one, one, one, one, one, one, one, one},
+      {one, one, one, one, one, one, bigint_min, one, one, one, one, one, one, one, one, one, one, one, one, one},
+      {one, one, one, one, one, one, one, i(127), one, one, one, one, one, one, one, one, one, one, one, one},
+      {one, one, one, one, one, one, one, bigint_min, one, one, one, one, one, one, one, one, one, one, one, one},
+      {one, one, one, one, one, one, one, one, i(2147483647), one, one, one, one, one, one, one, one, one, one, one},
+      {one, one, one, one, one, one, one, one, i(-2147483647), one, one, one, one, one, one, one, one, one, one, one},
+      {one, one, one, one, one, one, one, one, one, i(32767), one, one, one, one, one, one, one, one, one, one},
+      {one, one, one, one, one, one, one, one, one, i(-32767), one, one, one, one, one, one, one, one, one, one},
+      {one, one, one, one, one, one, one, one, one, one, i(127), one, one, one, one, one, one, one, one, one},
+      {one, one, one, one, one, one, one, one, one, one, i(-127), one, one, one, one, one, one, one, one, one},
+      {one, one, one, one, one, one, one, one, one, one, one, i(2147483647), one, one, one, one, one, one, one, one},
+      {one, one, one, one, one, one, one, one, one, one, one, i(-2147483648), one, one, one, one, one, one, one, one},
+      {one, one, one, one, one, one, one, one, one, one, one, one, i(32767), one, one, one, one, one, one, one},
+      {one, one, one, one, one, one, one, one, one, one, one, one, i(-2147483648), one, one, one, one, one, one, one},
+      {one, one, one, one, one, one, one, one, one, one, one, one, one, i(127), one, one, one, one, one, one},
+      {one, one, one, one, one, one, one, one, one, one, one, one, one, i(-2147483648), one, one, one, one, one, one},
+      {one, one, one, one, one, one, one, one, one, one, one, one, one, one, i(32767), one, one, one, one, one},
+      {one, one, one, one, one, one, one, one, one, one, one, one, one, one, i(-32767), one, one, one, one, one},
+      {one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, i(127), one, one, one, one},
+      {one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, i(-127), one, one, one, one},
+      {one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, i(32767), one, one, one},
+      {one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, i(-32768), one, one, one},
+      {one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, i(127), one, one},
+      {one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, i(-32768), one, one},
+      {one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, i(127), one},
+      {one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, i(-127), one},
+      {one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, i(127)},
+      {one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, i(-128)},
+      {Null, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, i(-128)},
+      {one, Null, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, i(-128)},
+      {i(9223372036854775807), one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one},
+      {i(9223372036854775807), one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one},
+      {i(9223372036854775807), one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one},
+      {i(-9223372036854775807), one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one},
+      {one, i(2147483647), one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one},
+      {one, i(-2147483647), one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one},
+      {one, one, i(32767), one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one},
+      {one, one, i(-32767), one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one},
+      {one, one, one, i(127), one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one},
+      {one, one, one, i(-127), one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one},
+      {one, one, one, one, i(9223372036854775807), one, one, one, one, one, one, one, one, one, one, one, one, one, one, one},
   #if defined(__x86_64__)
       // due to floating-point precision/rounding/conversion differences
       // ARM rejects this row
-      {1L, 1L, 1L, 1L, long_min, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
+      {one, one, one, one, bigint_min, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one},
   #endif
-      {1L, 1L, 1L, 1L, 1L, 2147483647L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, long_min, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 32767L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, long_min, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 127L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, long_min, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 2147483647L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, -2147483647L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 32767L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, -32767L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 127L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, -127L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 2147483647L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, -2147483648L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 32767L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, -2147483648L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 127L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, -2147483648L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 32767L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, -32767L, 1L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 127L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, -127L, 1L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 32767L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, -32768L, 1L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 127L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, -32768L, 1L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 127L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, -127L, 1L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 127L},
-      {1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, -128L},
-      {9223372036854775807L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L},
-      {9223372036854775807L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L}
+      {one, one, one, one, one, i(2147483647), one, one, one, one, one, one, one, one, one, one, one, one, one, one},
+      {one, one, one, one, one, bigint_min, one, one, one, one, one, one, one, one, one, one, one, one, one, one},
+      {one, one, one, one, one, one, i(32767), one, one, one, one, one, one, one, one, one, one, one, one, one},
+      {one, one, one, one, one, one, bigint_min, one, one, one, one, one, one, one, one, one, one, one, one, one},
+      {one, one, one, one, one, one, one, i(127), one, one, one, one, one, one, one, one, one, one, one, one},
+      {one, one, one, one, one, one, one, bigint_min, one, one, one, one, one, one, one, one, one, one, one, one},
+      {one, one, one, one, one, one, one, one, i(2147483647), one, one, one, one, one, one, one, one, one, one, one},
+      {one, one, one, one, one, one, one, one, i(-2147483647), one, one, one, one, one, one, one, one, one, one, one},
+      {one, one, one, one, one, one, one, one, one, i(32767), one, one, one, one, one, one, one, one, one, one},
+      {one, one, one, one, one, one, one, one, one, i(-32767), one, one, one, one, one, one, one, one, one, one},
+      {one, one, one, one, one, one, one, one, one, one, i(127), one, one, one, one, one, one, one, one, one},
+      {one, one, one, one, one, one, one, one, one, one, i(-127), one, one, one, one, one, one, one, one, one},
+      {one, one, one, one, one, one, one, one, one, one, one, i(2147483647), one, one, one, one, one, one, one, one},
+      {one, one, one, one, one, one, one, one, one, one, one, i(-2147483648), one, one, one, one, one, one, one, one},
+      {one, one, one, one, one, one, one, one, one, one, one, one, i(32767), one, one, one, one, one, one, one},
+      {one, one, one, one, one, one, one, one, one, one, one, one, i(-2147483648), one, one, one, one, one, one, one},
+      {one, one, one, one, one, one, one, one, one, one, one, one, one, i(127), one, one, one, one, one, one},
+      {one, one, one, one, one, one, one, one, one, one, one, one, one, i(-2147483648), one, one, one, one, one, one},
+      {one, one, one, one, one, one, one, one, one, one, one, one, one, one, i(32767), one, one, one, one, one},
+      {one, one, one, one, one, one, one, one, one, one, one, one, one, one, i(-32767), one, one, one, one, one},
+      {one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, i(127), one, one, one, one},
+      {one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, i(-127), one, one, one, one},
+      {one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, i(32767), one, one, one},
+      {one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, i(-32768), one, one, one},
+      {one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, i(127), one, one},
+      {one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, i(-32768), one, one},
+      {one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, i(127), one},
+      {one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, i(-127), one},
+      {one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, i(127)},
+      {one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, i(-128)},
+      {i(9223372036854775807), one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one},
+      {i(9223372036854775807), one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one}
     });
   // clang-format on
 }
@@ -704,16 +706,16 @@ TEST_F(ImportTestDateArray, ImportMixedDateArrays) {
   // clang-format off
   sqlAndCompareResult("SELECT * FROM import_test_date_arr ORDER BY id;",
     {
-      {1L, array({"2018-12-21","2018-12-21"}), array({"12/21/2018","12/21/2018"}), array({"12/21/2018","12/21/2018"})},
-      {2L, array({"2018-12-21","2018-08-15"}), array({"12/21/2018","08/15/2018"}), array({"12/21/2018","08/15/2018"})},
-      {3L, array({"2018-12-21","1960-12-31","2018-12-21"}), array({"12/21/2018","12/31/1960"}), array({"12/21/2018","12/31/1960","12/21/2018"})},
-      {4L, array({"2018-12-21",NULL_BIGINT}), array({"12/21/2018",NULL_BIGINT}), array({"12/21/2018","12/21/2018"})},
-      {5L, array({NULL_BIGINT,"2018-12-21"}), array({NULL_BIGINT,"12/21/2018"}), array({"12/21/2018","12/21/2018"})},
-      {6L, array({"2018-12-21",NULL_BIGINT}), array({"12/21/2018",NULL_BIGINT}), array({"12/21/2018","12/21/2018"})},
-      {8L, Null, Null, array({"12/21/2018","12/21/2018"})},
-      {9L, Null, Null, array({"12/21/2018","12/21/2018"})},
-      {10L, Null, Null, array({"12/21/2018","12/21/2018"})},
-      {11L, {}, array({NULL_BIGINT,NULL_BIGINT}), array({"12/21/2018","12/21/2018"})}
+      {i(1), array({"2018-12-21","2018-12-21"}), array({"12/21/2018","12/21/2018"}), array({"12/21/2018","12/21/2018"})},
+      {i(2), array({"2018-12-21","2018-08-15"}), array({"12/21/2018","08/15/2018"}), array({"12/21/2018","08/15/2018"})},
+      {i(3), array({"2018-12-21","1960-12-31","2018-12-21"}), array({"12/21/2018","12/31/1960"}), array({"12/21/2018","12/31/1960","12/21/2018"})},
+      {i(4), array({"2018-12-21",NULL_BIGINT}), array({"12/21/2018",NULL_BIGINT}), array({"12/21/2018","12/21/2018"})},
+      {i(5), array({NULL_BIGINT,"2018-12-21"}), array({NULL_BIGINT,"12/21/2018"}), array({"12/21/2018","12/21/2018"})},
+      {i(6), array({"2018-12-21",NULL_BIGINT}), array({"12/21/2018",NULL_BIGINT}), array({"12/21/2018","12/21/2018"})},
+      {i(8), Null, Null, array({"12/21/2018","12/21/2018"})},
+      {i(9), Null, Null, array({"12/21/2018","12/21/2018"})},
+      {i(10), Null, Null, array({"12/21/2018","12/21/2018"})},
+      {i(11), {}, array({NULL_BIGINT,NULL_BIGINT}), array({"12/21/2018","12/21/2018"})}
     });
   // clang-format on
 }
@@ -737,8 +739,9 @@ TEST_F(ImportBasicTest, ImportNullInNotNullArray) {
       sql("COPY import_test_table FROM "
           "'../../Tests/Import/datafiles/array_with_nulls.csv';"));
 
-  sqlAndCompareResult("select * from import_test_table order by id;",
-                      {{1L, array({1L, 2L, 3L})}, {2L, array({1L, 2L, Null})}});
+  sqlAndCompareResult(
+      "select * from import_test_table order by id;",
+      {{i(1), array({i(1), i(2), i(3)})}, {i(2), array({i(1), i(2), Null})}});
 }
 
 class FsiImportTest {
@@ -1067,7 +1070,7 @@ TEST_F(ParquetImportErrorHandling, GreaterThanMaxReject) {
           "' WITH (source_type='parquet_file', max_reject=6);");
   TQueryResult query;
   sql(query, "SELECT count(*) FROM test_table;");
-  assertResultSetEqual({{0L}}, query);  // confirm no data was loaded into table
+  assertResultSetEqual({{i(0)}}, query);  // confirm no data was loaded into table
   validateImportStatus(get_import_id(file_path),
                        get_copy_from_result_str(copy_from_result),
                        0,
@@ -1086,18 +1089,18 @@ TEST_F(ParquetImportErrorHandling, IncreasingMaxRowGroupSizeAcrossFiles) {
   sql("COPY test_table FROM '" + fsi_file_base_dir +
       "/increasing_row_group_sizes/' WITH (source_type='parquet_file');");
   sqlAndCompareResult("SELECT * FROM test_table ORDER BY i;",
-                      {{100L},
-                       {100L},
-                       {100L},
-                       {200L},
-                       {200L},
-                       {200L},
-                       {300L},
-                       {300L},
-                       {300L},
-                       {400L},
-                       {400L},
-                       {400L}});
+                      {{i(100)},
+                       {i(100)},
+                       {i(100)},
+                       {i(200)},
+                       {i(200)},
+                       {i(200)},
+                       {i(300)},
+                       {i(300)},
+                       {i(300)},
+                       {i(400)},
+                       {i(400)},
+                       {i(400)}});
   sql("DROP TABLE IF EXISTS test_table;");
   import_export::ForeignDataImporter::proxy_foreign_table_fragment_size_ =
       saved_proxy_foreign_table_fragment_size;
@@ -1135,7 +1138,7 @@ TEST_P(ParamImportErrorHandling, PointCompressRejectNotNull) {
       "COPY test_table FROM '" + file_path + "' WITH (" + file_type + "max_reject=6);");
   TQueryResult query;
   sql(query, "SELECT count(*) FROM test_table;");
-  assertResultSetEqual({{1L}}, query);
+  assertResultSetEqual({{i(1)}}, query);
   validateImportStatus(get_import_id(file_path),
                        get_copy_from_result_str(copy_from_result),
                        1,
@@ -1155,7 +1158,7 @@ TEST_P(ParamImportErrorHandling, PointCompressRejectNotNullMaxReject) {
       "COPY test_table FROM '" + file_path + "' WITH (" + file_type + "max_reject=0);");
   TQueryResult query;
   sql(query, "SELECT count(*) FROM test_table;");
-  assertResultSetEqual({{0L}}, query);  // confirm no data was loaded into table
+  assertResultSetEqual({{i(0)}}, query);  // confirm no data was loaded into table
   validateImportStatus(get_import_id(file_path),
                        get_copy_from_result_str(copy_from_result),
                        0,
@@ -1203,11 +1206,11 @@ TEST_P(ParquetImportErrorHandlingOfTypes, OneInvalidType) {
   sql(query, "SELECT * FROM test_table ORDER BY id;");
   // clang-format off
   assertResultSetEqual({
-      {1L, 100L, "POINT (0 0)", array({1L, 2L}), "a",
+      {i(1), i(100), "POINT (0 0)", array({i(1), i(2)}), "a",
        "1901-12-13 20:45:53", "1880-04-15", "1901-12-13"},
-      {2L, 200L, "POINT (1 0)", array({3L, 4L}), "b",
+      {i(2), i(200), "POINT (1 0)", array({i(3), i(4)}), "b",
        "2038-01-19 03:14:07", "2059-09-18", "2038-01-19"},
-      {4L, 400L, "POINT (2 2)", array({8L, 9L}), "d",
+      {i(4), i(400), "POINT (2 2)", array({i(8), i(9)}), "d",
        "1911-12-13 20:45:53", "2020-04-15", "1911-12-13"}},
        query);
   // clang-format on
@@ -1726,20 +1729,20 @@ TEST_P(ImportAndSelectTest, ArrayTypes) {
   // clang-format off
   assertResultSetEqual({
     {
-      1L, array({True}), array({50L, 100L}), array({30000L, 20000L}), array({2000000000L}),
-      array({9000000000000000000L}), array({10.1f, 11.1f}), array({"00:00:10"}),
+      i(1), array({True}), array({i(50), i(100)}), array({i(30000), i(20000)}), array({i(2000000000)}),
+      array({i(9000000000000000000)}), array({10.1f, 11.1f}), array({"00:00:10"}),
       array({"1/1/2000 00:00:59", "1/1/2010 00:00:59"}), array({"1/1/2000", "2/2/2000"}),
       array({"text_1"}),array({1.23,2.34})
     },
     {
-      2L, array({False, True}), array({110L}), array({30500L}), array({2000500000L}),
-      array({9000000050000000000L}), array({100.12f}), array({"00:10:00", "00:20:00"}),
+      i(2), array({False, True}), array({i(110)}), array({i(30500)}), array({i(2000500000)}),
+      array({i(9000000050000000000)}), array({100.12f}), array({"00:10:00", "00:20:00"}),
       array({"6/15/2020 00:59:59"}), array({"6/15/2020"}),
       array({"text_2", "text_3"}),array({3.456,4.5,5.6})
     },
     {
-      3L, array({True}), array({120L}), array({31000L}), array({2100000000L, 200000000L}),
-      array({9100000000000000000L, 9200000000000000000L}), array({(param_.import_type == "redshift" ? 1000.12f : 1000.123f)}), array({"10:00:00"}),
+      i(3), array({True}), array({i(120)}), array({i(31000)}), array({i(2100000000), i(200000000)}),
+      array({i(9100000000000000000), i(9200000000000000000)}), array({(param_.import_type == "redshift" ? 1000.12f : 1000.123f)}), array({"10:00:00"}),
       array({"12/31/2500 23:59:59"}), array({"12/31/2500"}),
       array({"text_4"}),array({6.78})
     }},
@@ -1763,20 +1766,20 @@ TEST_P(ImportAndSelectTest, FixedLengthArrayTypes) {
   // clang-format off
   assertResultSetEqual({
     {
-      1L, array({True,False}), array({50L, 100L}), array({30000L, 20000L}), array({2000000000L,-100000L}),
-      array({9000000000000000000L,-9000000000000000000L}), array({10.1f, 11.1f}), array({"00:00:10","01:00:10"}),
+      i(1), array({True,False}), array({i(50), i(100)}), array({i(30000), i(20000)}), array({i(2000000000),i(-100000)}),
+      array({i(9000000000000000000),i(-9000000000000000000)}), array({10.1f, 11.1f}), array({"00:00:10","01:00:10"}),
       array({"1/1/2000 00:00:59", "1/1/2010 00:00:59"}), array({"1/1/2000", "2/2/2000"}),
       array({"text_1","text_2"}),array({1.23,2.34})
     },
     {
-      2L, array({False, True}), array({110L,101L}), array({30500L,10001L}), array({2000500000L,-23233L}),
-      array({9000000050000000000L,-9200000000000000000L}), array({100.12f,2.22f}), array({"00:10:00", "00:20:00"}),
+      i(2), array({False, True}), array({i(110),i(101)}), array({i(30500),i(10001)}), array({i(2000500000),i(-23233)}),
+      array({i(9000000050000000000),i(-9200000000000000000)}), array({100.12f,2.22f}), array({"00:10:00", "00:20:00"}),
       array({"6/15/2020 00:59:59","8/22/2020 00:00:59"}), array({"6/15/2020","8/22/2020"}),
       array({"text_3", "text_4"}),array({3.456,4.5})
     },
     {
-      3L, array({True,True}), array({120L,44L}), array({31000L,8123L}), array({2100000000L, 200000000L}),
-      array({9100000000000000000L, 9200000000000000000L}), array({(param_.import_type == "redshift" ? 1000.12f : 1000.123f),1392.22f}), array({"10:00:00","20:00:00"}),
+      i(3), array({True,True}), array({i(120),i(44)}), array({i(31000),i(8123)}), array({i(2100000000), i(200000000)}),
+      array({i(9100000000000000000), i(9200000000000000000)}), array({(param_.import_type == "redshift" ? 1000.12f : 1000.123f),1392.22f}), array({"10:00:00","20:00:00"}),
       array({"12/31/2500 23:59:59","1/1/2500 23:59:59"}), array({"12/31/2500","1/1/2500"}),
       array({"text_5","text_6"}),array({6.78,5.6})
     }},
@@ -1807,7 +1810,7 @@ TEST_P(ImportAndSelectTest, QuotedIdentifier) {
                                    sql_select_stmt,
                                    quoted_identifier(param_.import_type, "iD"));
 
-  auto expected_values = std::vector<std::vector<NullableTargetValue>>{{1L}};
+  auto expected_values = std::vector<std::vector<NullableTargetValue>>{{i(1)}};
 
   validateImportStatus(1, 0, false, "import_test_new", 1);
   assertResultSetEqual(expected_values, query);
@@ -1837,11 +1840,11 @@ TEST_P(ImportAndSelectTest, ScalarTypes) {
 
   // clang-format off
   auto expected_values = std::vector<std::vector<NullableTargetValue>>{
-      {True, 100L, 30000L, 2000000000L, 9000000000000000000L, 10.1f, 100.1234,
+      {True, i(100), i(30000), i(2000000000), i(9000000000000000000), 10.1f, 100.1234,
         "00:00:10", "1/1/2000 00:00:59", "1/1/2000", "text_1", "quoted text"},
-      {False, 110L, 30500L, 2000500000L, 9000000050000000000L, 100.12f, 2.1234,
+      {False, i(110), i(30500), i(2000500000), i(9000000050000000000), 100.12f, 2.1234,
         "00:10:00", "6/15/2020 00:59:59", "6/15/2020", "text_2", "quoted text 2"},
-      {True, 120L, 31000L, 2100000000L, 9100000000000000000L, (param_.import_type == "redshift" ? 1000.12f : 1000.123f), 100.1,
+      {True, i(120), i(31000), i(2100000000), i(9100000000000000000), (param_.import_type == "redshift" ? 1000.12f : 1000.123f), 100.1,
         "10:00:00", "12/31/2500 23:59:59", "12/31/2500", "text_3", "quoted text 3"},
   };
   // clang-format on
@@ -1881,11 +1884,11 @@ TEST_P(ImportAndSelectTest, Sharded) {
 
   // clang-format off
   auto expected_values = std::vector<std::vector<NullableTargetValue>>{
-      {True, 100L, 30000L, 2000000000L, 9000000000000000000L, 10.1f, 100.1234,
+      {True, i(100), i(30000), i(2000000000), i(9000000000000000000), 10.1f, 100.1234,
         "00:00:10", "1/1/2000 00:00:59", "1/1/2000", "text_1", "quoted text"},
-      {False, 110L, 30500L, 2000500000L, 9000000050000000000L, 100.12f, 2.1234,
+      {False, i(110), i(30500), i(2000500000), i(9000000050000000000), 100.12f, 2.1234,
         "00:10:00", "6/15/2020 00:59:59", "6/15/2020", "text_2", "quoted text 2"},
-      {True, 120L, 31000L, 2100000000L, 9100000000000000000L, (param_.import_type == "redshift" ? 1000.12f : 1000.123f), 100.1,
+      {True, i(120), i(31000), i(2100000000), i(9100000000000000000), (param_.import_type == "redshift" ? 1000.12f : 1000.123f), 100.1,
         "10:00:00", "12/31/2500 23:59:59", "12/31/2500", "text_3", "quoted text 3"},
   };
   // clang-format on
@@ -1920,12 +1923,12 @@ TEST_P(ImportAndSelectTest, Multifile) {
 
   assertResultSetEqual(
       {
-          {"a", 1L, 1.1f},
-          {"aa", 1L, 1.1f},
-          {"aaa", 1L, 1.1f},
-          {"aa", 2L, 2.2f},
-          {"aaa", 2L, 2.2f},
-          {"aaa", 3L, 3.3f},
+          {"a", i(1), 1.1f},
+          {"aa", i(1), 1.1f},
+          {"aaa", i(1), 1.1f},
+          {"aa", i(2), 2.2f},
+          {"aaa", i(2), 2.2f},
+          {"aaa", i(3), 3.3f},
       },
       query);
   validateImportStatus(6, 0, false, "import_test_new", 1);
@@ -2101,14 +2104,14 @@ TEST_P(ImportAndSelectTest, InvalidArrayTypesRecord) {
   // clang-format off
   assertResultSetEqual({
     {
-      1L, array({True}), array({50L, 100L}), array({30000L, 20000L}), array({2000000000L}),
-      array({9000000000000000000L}), array({10.1f, 11.1f}), array({"00:00:10"}),
+      i(1), array({True}), array({i(50), i(100)}), array({i(30000), i(20000)}), array({i(2000000000)}),
+      array({i(9000000000000000000)}), array({10.1f, 11.1f}), array({"00:00:10"}),
       array({"1/1/2000 00:00:59", "1/1/2010 00:00:59"}), array({"1/1/2000", "2/2/2000"}),
       array({"text_1"}),array({1.23,2.34})
     },
     {
-      3L, array({True}), array({120L}), array({31000L}), array({2100000000L, 200000000L}),
-      array({9100000000000000000L, 9200000000000000000L}), array({(param_.import_type == "redshift" ? 1000.12f : 1000.123f)}), array({"10:00:00"}),
+      i(3), array({True}), array({i(120)}), array({i(31000)}), array({i(2100000000), i(200000000)}),
+      array({i(9100000000000000000), i(9200000000000000000)}), array({(param_.import_type == "redshift" ? 1000.12f : 1000.123f)}), array({"10:00:00"}),
       array({"12/31/2500 23:59:59"}), array({"12/31/2500"}),
       array({"text_4"}),array({6.78})
     }},
@@ -2144,8 +2147,8 @@ TEST_P(ImportAndSelectTest, NotNullArrayTypeColumns) {
   // clang-format off
   assertResultSetEqual({
     {
-      1L, array({True,False}), array({50L, 100L}), array({30000L, 20000L}), array({2000000000L,-100000L}),
-      array({9000000000000000000L,-9000000000000000000L}), array({10.1f, 11.1f}), array({"00:00:10","01:00:10"}),
+      i(1), array({True,False}), array({i(50), i(100)}), array({i(30000), i(20000)}), array({i(2000000000),i(-100000)}),
+      array({i(9000000000000000000),i(-9000000000000000000)}), array({10.1f, 11.1f}), array({"00:00:10","01:00:10"}),
       array({"1/1/2000 00:00:59", "1/1/2010 00:00:59"}), array({"1/1/2000", "2/2/2000"}),
       array({"text_1","text_2"}),array({1.23,2.34})
     }},
@@ -2175,14 +2178,14 @@ TEST_P(ImportAndSelectTest, InvalidFixedLengthArrayTypesRecord) {
   // clang-format off
   assertResultSetEqual({
     {
-      1L, array({True,False}), array({50L, 100L}), array({30000L, 20000L}), array({2000000000L,-100000L}),
-      array({9000000000000000000L,-9000000000000000000L}), array({10.1f, 11.1f}), array({"00:00:10","01:00:10"}),
+      i(1), array({True,False}), array({i(50), i(100)}), array({i(30000), i(20000)}), array({i(2000000000),i(-100000)}),
+      array({i(9000000000000000000),i(-9000000000000000000)}), array({10.1f, 11.1f}), array({"00:00:10","01:00:10"}),
       array({"1/1/2000 00:00:59", "1/1/2010 00:00:59"}), array({"1/1/2000", "2/2/2000"}),
       array({"text_1","text_2"}),array({1.23,2.34})
     },
     {
-      3L, array({True,True}), array({120L,44L}), array({31000L,8123L}), array({2100000000L, 200000000L}),
-      array({9100000000000000000L, 9200000000000000000L}), array({(param_.import_type == "redshift" ? 1000.12f : 1000.123f),1392.22f}), array({"10:00:00","20:00:00"}),
+      i(3), array({True,True}), array({i(120),i(44)}), array({i(31000),i(8123)}), array({i(2100000000), i(200000000)}),
+      array({i(9100000000000000000), i(9200000000000000000)}), array({(param_.import_type == "redshift" ? 1000.12f : 1000.123f),1392.22f}), array({"10:00:00","20:00:00"}),
       array({"12/31/2500 23:59:59","1/1/2500 23:59:59"}), array({"12/31/2500","1/1/2500"}),
       array({"text_5","text_6"}),array({6.78,5.6})
     }},
@@ -2217,8 +2220,8 @@ TEST_P(ImportAndSelectTest, NotNullFixedLengthArrayTypeColumns) {
   // clang-format off
   assertResultSetEqual({
     {
-      1L, array({True,False}), array({50L, 100L}), array({30000L, 20000L}), array({2000000000L,-100000L}),
-      array({9000000000000000000L,-9000000000000000000L}), array({10.1f, 11.1f}), array({"00:00:10","01:00:10"}),
+      i(1), array({True,False}), array({i(50), i(100)}), array({i(30000), i(20000)}), array({i(2000000000),i(-100000)}),
+      array({i(9000000000000000000),i(-9000000000000000000)}), array({10.1f, 11.1f}), array({"00:00:10","01:00:10"}),
       array({"1/1/2000 00:00:59", "1/1/2010 00:00:59"}), array({"1/1/2000", "2/2/2000"}),
       array({"text_1","text_2"}),array({1.23,2.34})
     }},
@@ -2255,9 +2258,9 @@ TEST_P(ImportAndSelectTest, InvalidScalarTypesRecord) {
 
   // clang-format off
   auto expected_values = std::vector<std::vector<NullableTargetValue>>{
-      {True, 100L, 30000L, 2000000000L, 9000000000000000000L, 10.1f, 100.1234,
+      {True, i(100), i(30000), i(2000000000), i(9000000000000000000), 10.1f, 100.1234,
         "00:00:10", "1/1/2000 00:00:59", "1/1/2000", "text_1", "quoted text"},
-      {True, 120L, 31000L, 2100000000L, 9100000000000000000L, (param_.import_type == "redshift" ? 1000.12f : 1000.123f), 100.1,
+      {True, i(120), i(31000), i(2100000000), i(9100000000000000000), (param_.import_type == "redshift" ? 1000.12f : 1000.123f), 100.1,
         "10:00:00", "12/31/2500 23:59:59", "12/31/2500", "text_3", "quoted text 3"},
     {Null, Null, Null, Null, Null, Null, Null, Null, Null, Null, Null, Null}
   };
@@ -2302,10 +2305,10 @@ TEST_P(ImportAndSelectTest, NotNullScalarTypeColumns) {
 
   auto expected_values =
       std::vector<std::vector<NullableTargetValue>>{{True,
-                                                     100L,
-                                                     30000L,
-                                                     2000000000L,
-                                                     9000000000000000000L,
+                                                     i(100),
+                                                     i(30000),
+                                                     i(2000000000),
+                                                     i(9000000000000000000),
                                                      10.1f,
                                                      100.1234,
                                                      "00:00:10",
@@ -2346,9 +2349,9 @@ TEST_P(ImportAndSelectTest, ShardedWithInvalidRecord) {
 
   // clang-format off
   auto expected_values = std::vector<std::vector<NullableTargetValue>>{
-      {True, 100L, 30000L, 2000000000L, 9000000000000000000L, 10.1f, 100.1234,
+      {True, i(100), i(30000), i(2000000000), i(9000000000000000000), 10.1f, 100.1234,
         "00:00:10", "1/1/2000 00:00:59", "1/1/2000", "text_1", "quoted text"},
-      {True, 120L, 31000L, 2100000000L, 9100000000000000000L, (param_.import_type == "redshift" ? 1000.12f : 1000.123f), 100.1,
+      {True, i(120), i(31000), i(2100000000), i(9100000000000000000), (param_.import_type == "redshift" ? 1000.12f : 1000.123f), 100.1,
         "10:00:00", "12/31/2500 23:59:59", "12/31/2500", "text_3", "quoted text 3"},
     {Null, Null, Null, Null, Null, Null, Null, Null, Null, Null, Null, Null}
   };
@@ -2557,11 +2560,11 @@ TEST_P(LowProxyForeignTableFragmentSizeImportTest, ImportWithSmallProxyFragmentS
 
   // clang-format off
   auto expected_values = std::vector<std::vector<NullableTargetValue>>{
-      {True, 100L, 30000L, 2000000000L, 9000000000000000000L, 10.1f, 100.1234,
+      {True, i(100), i(30000), i(2000000000), i(9000000000000000000), 10.1f, 100.1234,
         "00:00:10", "1/1/2000 00:00:59", "1/1/2000", "text_1", "quoted text"},
-      {False, 110L, 30500L, 2000500000L, 9000000050000000000L, 100.12f, 2.1234,
+      {False, i(110), i(30500), i(2000500000), i(9000000050000000000), 100.12f, 2.1234,
         "00:10:00", "6/15/2020 00:59:59", "6/15/2020", "text_2", "quoted text 2"},
-      {True, 120L, 31000L, 2100000000L, 9100000000000000000L,  1000.123f, 100.1,
+      {True, i(120), i(31000), i(2100000000), i(9100000000000000000),  1000.123f, 100.1,
         "10:00:00", "12/31/2500 23:59:59", "12/31/2500", "text_3", "quoted text 3"},
       {Null, Null, Null, Null, Null, Null, Null, Null, Null, Null, Null, Null}
   };
@@ -2590,7 +2593,7 @@ TEST_P(LowProxyForeignTableFragmentSizeImportTest, LargeNumberOfFragments) {
       /*threads=*/2,
       /*buffer_size=*/1024);
 
-  auto expected_values = std::vector<std::vector<NullableTargetValue>>{{17L}};
+  auto expected_values = std::vector<std::vector<NullableTargetValue>>{{i(17)}};
 
   validateImportStatus(17, 0, false, "import_test_new", 1);
   assertResultSetEqual(expected_values, query);
@@ -2625,11 +2628,11 @@ TEST_P(FileTypeOnlyImportAndSelectTest, DropColumnsThenReadd) {
 
   // clang-format off
   auto expected_values = std::vector<std::vector<NullableTargetValue>>{
-      {True, 100L, 30000L, 2000000000L, 9000000000000000000L, 10.1f, 100.1234,
+      {True, i(100), i(30000), i(2000000000), i(9000000000000000000), 10.1f, 100.1234,
         "00:00:10", "1/1/2000 00:00:59", "1/1/2000", "text_1", "quoted text"},
-      {False, 110L, 30500L, 2000500000L, 9000000050000000000L, 100.12f, 2.1234,
+      {False, i(110), i(30500), i(2000500000), i(9000000050000000000), 100.12f, 2.1234,
         "00:10:00", "6/15/2020 00:59:59", "6/15/2020", "text_2", "quoted text 2"},
-      {True, 120L, 31000L, 2100000000L, 9100000000000000000L, (param_.import_type == "redshift" ? 1000.12f : 1000.123f), 100.1,
+      {True, i(120), i(31000), i(2100000000), i(9100000000000000000), (param_.import_type == "redshift" ? 1000.12f : 1000.123f), 100.1,
         "10:00:00", "12/31/2500 23:59:59", "12/31/2500", "text_3", "quoted text 3"},
       {Null, Null, Null, Null, Null, Null, Null, Null, Null, Null, Null, Null},
   };
@@ -2651,17 +2654,17 @@ TEST_P(FileTypeOnlyImportAndSelectTest, DropColumnsThenReadd) {
 
   // clang-format off
   auto second_expected_values = std::vector<std::vector<NullableTargetValue>>{
-      {True, 100L, 30000L, 2000000000L, 9000000000000000000L, 10.1f, 100.1234,
+      {True, i(100), i(30000), i(2000000000), i(9000000000000000000), 10.1f, 100.1234,
         "00:00:10", "1/1/2000 00:00:59", "1/1/2000", Null, Null},
-      {True, 100L, 30000L, 2000000000L, 9000000000000000000L, 10.1f, 100.1234,
+      {True, i(100), i(30000), i(2000000000), i(9000000000000000000), 10.1f, 100.1234,
         "00:00:10", "1/1/2000 00:00:59", "1/1/2000", "text_1", "quoted text"},
-      {False, 110L, 30500L, 2000500000L, 9000000050000000000L, 100.12f, 2.1234,
+      {False, i(110), i(30500), i(2000500000), i(9000000050000000000), 100.12f, 2.1234,
         "00:10:00", "6/15/2020 00:59:59", "6/15/2020", Null, Null},
-      {False, 110L, 30500L, 2000500000L, 9000000050000000000L, 100.12f, 2.1234,
+      {False, i(110), i(30500), i(2000500000), i(9000000050000000000), 100.12f, 2.1234,
         "00:10:00", "6/15/2020 00:59:59", "6/15/2020", "text_2", "quoted text 2"},
-      {True, 120L, 31000L, 2100000000L, 9100000000000000000L, (param_.import_type == "redshift" ? 1000.12f : 1000.123f), 100.1,
+      {True, i(120), i(31000), i(2100000000), i(9100000000000000000), (param_.import_type == "redshift" ? 1000.12f : 1000.123f), 100.1,
         "10:00:00", "12/31/2500 23:59:59", "12/31/2500", Null, Null},
-      {True, 120L, 31000L, 2100000000L, 9100000000000000000L, (param_.import_type == "redshift" ? 1000.12f : 1000.123f), 100.1,
+      {True, i(120), i(31000), i(2100000000), i(9100000000000000000), (param_.import_type == "redshift" ? 1000.12f : 1000.123f), 100.1,
         "10:00:00", "12/31/2500 23:59:59", "12/31/2500", "text_3", "quoted text 3"},
       {Null, Null, Null, Null, Null, Null, Null, Null, Null, Null, Null, Null},
       {Null, Null, Null, Null, Null, Null, Null, Null, Null, Null, Null, Null},
@@ -2741,11 +2744,11 @@ TEST_F(ParquetSpecificImportAndSelectTest, ZeroMaxDefinitionLevelScalars) {
 
   // clang-format off
   auto expected_values = std::vector<std::vector<NullableTargetValue>>{
-      {True, 100L, 30000L, 2000000000L, 9000000000000000000L, 10.1f, 100.1234,
+      {True, i(100), i(30000), i(2000000000), i(9000000000000000000), 10.1f, 100.1234,
         "00:00:10", "1/1/2000 00:00:59", "1/1/2000", "text_1", "quoted text"},
-      {False, 110L, 30500L, 2000500000L, 9000000050000000000L, 100.12f, 2.1234,
+      {False, i(110), i(30500), i(2000500000), i(9000000050000000000), 100.12f, 2.1234,
         "00:10:00", "6/15/2020 00:59:59", "6/15/2020", "text_2", "quoted text 2"},
-      {True, 120L, 31000L, 2100000000L, 9100000000000000000L, 1000.123f, 100.1,
+      {True, i(120), i(31000), i(2100000000), i(9100000000000000000), 1000.123f, 100.1,
         "10:00:00", "12/31/2500 23:59:59", "12/31/2500", "text_3", "quoted text 3"},
   };
   // clang-format on
@@ -2763,12 +2766,12 @@ TEST_F(ParquetSpecificImportAndSelectTest, NoMetadataStatistics) {
 
   // clang-format off
   auto expected_values = std::vector<std::vector<NullableTargetValue>>{
-      {1L,3L,"5",7.1},
-      {2L,4L,"stuff",Null},
-      {3L,5L,"8",1.1},
-      {4L,6L,"9",0.022123},
-      {5L,7L,"10",-1.0},
-      {6L,8L,"1",-100.0},
+      {i(1),i(3),"5",7.1},
+      {i(2),i(4),"stuff",Null},
+      {i(3),i(5),"8",1.1},
+      {i(4),i(6),"9",0.022123},
+      {i(5),i(7),"10",-1.0},
+      {i(6),i(8),"1",-100.0},
   };
   // clang-format on
 
@@ -2810,11 +2813,11 @@ TEST_F(ParquetSpecificS3PublicImportAndSelectTest, WithDebugTimersEnabled) {
 
   // clang-format off
   auto expected_values = std::vector<std::vector<NullableTargetValue>>{
-      {True, 100L, 30000L, 2000000000L, 9000000000000000000L, 10.1f, 100.1234,
+      {True, i(100), i(30000), i(2000000000), i(9000000000000000000), 10.1f, 100.1234,
         "00:00:10", "1/1/2000 00:00:59", "1/1/2000", "text_1", "quoted text"},
-      {False, 110L, 30500L, 2000500000L, 9000000050000000000L, 100.12f, 2.1234,
+      {False, i(110), i(30500), i(2000500000), i(9000000050000000000), 100.12f, 2.1234,
         "00:10:00", "6/15/2020 00:59:59", "6/15/2020", "text_2", "quoted text 2"},
-      {True, 120L, 31000L, 2100000000L, 9100000000000000000L, 1000.123f, 100.1,
+      {True, i(120), i(31000), i(2100000000), i(9100000000000000000), 1000.123f, 100.1,
         "10:00:00", "12/31/2500 23:59:59", "12/31/2500", "text_3", "quoted text 3"},
   };
   // clang-format on
@@ -2859,7 +2862,7 @@ TEST_F(ImportTestTimestamps, ImportMixedTimestamps) {
 
   // clang-format off
   sqlAndCompareResult("SELECT * FROM import_test_timestamps ORDER BY id;",
-                      {{1L,
+                      {{i(1),
                         "01/07/2019 12:07:31",
                         "01/07/2019 12:07:31",
                         "01/07/2019 12:07:31",
@@ -2869,7 +2872,7 @@ TEST_F(ImportTestTimestamps, ImportMixedTimestamps) {
                         "01/07/2019 12:07:31.000000",
                         "01/07/2019 12:07:31.000000000",
                         "01/07/2019 12:07:31.000000000"},
-                       {2L,
+                       {i(2),
                         "01/07/2019 12:07:31",
                         "01/07/2019 12:07:31",
                         "01/07/2019 12:07:31",
@@ -2879,7 +2882,7 @@ TEST_F(ImportTestTimestamps, ImportMixedTimestamps) {
                         "01/07/2019 12:07:31.123456",
                         "01/07/2019 12:07:31.123456789",
                         "01/07/2019 12:07:31.123456789"},
-                       {3L,
+                       {i(3),
                         "08/15/1947 00:00:00",
                         "08/15/1947 00:00:00",
                         "08/15/1947 00:00:00",
@@ -2889,7 +2892,7 @@ TEST_F(ImportTestTimestamps, ImportMixedTimestamps) {
                         "08/15/1947 00:00:00.000000",
                         "08/15/1947 00:00:00.000000000",
                         "08/15/1947 00:00:00.000000000"},
-                       {4L,
+                       {i(4),
                         "08/15/1947 00:00:00",
                         "08/15/1947 00:00:00",
                         "08/15/1947 00:00:00",
@@ -2899,7 +2902,7 @@ TEST_F(ImportTestTimestamps, ImportMixedTimestamps) {
                         "08/15/1947 00:00:00.123456",
                         "08/15/1947 00:00:00.123456000",
                         "08/15/1947 00:00:00.123456000"},
-                       {5L,
+                       {i(5),
                         "11/30/2037 23:22:12",
                         "11/30/2037 23:22:12",
                         "11/30/2037 23:22:12",
@@ -2909,7 +2912,7 @@ TEST_F(ImportTestTimestamps, ImportMixedTimestamps) {
                         "11/30/2037 23:22:12.123000",
                         "11/30/2037 23:22:12.123000000",
                         "11/30/2037 23:22:12.123000000"},
-                       {6L,
+                       {i(6),
                         "11/30/2037 23:22:12",
                         "11/30/2037 23:22:12",
                         "11/30/2037 23:22:12",
@@ -2919,7 +2922,7 @@ TEST_F(ImportTestTimestamps, ImportMixedTimestamps) {
                         "11/30/2037 23:22:12.100000",
                         "11/30/2037 23:22:12.100000000",
                         "11/30/2037 23:22:12.100000000"},
-                       {7L,
+                       {i(7),
                         "02/03/1937 01:02:00",
                         "02/03/1937 01:02:00",
                         "02/03/1937 01:02:00",
@@ -2929,7 +2932,7 @@ TEST_F(ImportTestTimestamps, ImportMixedTimestamps) {
                         "02/03/1937 01:02:00.000000",
                         "02/03/1937 01:02:00.000000000",
                         "02/03/1937 01:02:00.000000000"},
-                       {8L,
+                       {i(8),
                         "02/03/1937 01:02:04",
                         "02/03/1937 01:02:04",
                         "02/03/1937 01:02:04",
@@ -2939,7 +2942,7 @@ TEST_F(ImportTestTimestamps, ImportMixedTimestamps) {
                         "02/03/1937 01:02:04.300000",
                         "02/03/1937 01:02:04.300000000",
                         "02/03/1937 01:02:04.300000000"},
-                       {9L,
+                       {i(9),
                         "02/03/1937 01:02:04",
                         "02/03/1937 01:02:04",
                         "02/03/1937 01:02:04",
@@ -2949,7 +2952,7 @@ TEST_F(ImportTestTimestamps, ImportMixedTimestamps) {
                         "02/03/1937 01:02:04.300000",
                         "02/03/1937 01:02:04.300000000",
                         "02/03/1937 01:02:04.300000000"},
-                       {10L,
+                       {i(10),
                         "02/03/1937 13:02:04",
                         "02/03/1937 13:02:04",
                         "02/03/1937 13:02:04",
@@ -2959,7 +2962,7 @@ TEST_F(ImportTestTimestamps, ImportMixedTimestamps) {
                         "02/03/1937 13:02:04.300000",
                         "02/03/1937 13:02:04.300000000",
                         "02/03/1937 13:02:04.300000000"},
-                       {11L,
+                       {i(11),
                         Null,
                         Null,
                         "05/23/2010 13:34:23",
@@ -3182,11 +3185,11 @@ class ImportTest : public ImportExportTestBase {
 
     std::string select_query_str = "SELECT * FROM array_including_quoted_fields;";
     sqlAndCompareResult(select_query_str,
-                        {{1L,
+                        {{i(1),
                           "field1",
                           "field2_part1,field2_part2",
                           array({"field1", "field2_part1,field2_part2"})},
-                         {2L,
+                         {i(2),
                           "\"field1\"",
                           "\"field2_part1,field2_part2\"",
                           array({"\"field1\"", "\"field2_part1,field2_part2\""})}});
@@ -3221,7 +3224,7 @@ class ImportTest : public ImportExportTestBase {
     sqlAndCompareResult(select_query_str,
                         {{i(1), test1, True, i(1)},
                          {i(2), "test2", False, i(2)},
-                         {i(3), NULL, True, i(3)},
+                         {i(3), Null, True, i(3)},
                          {i(4), test4, False, i(4)}});
   }
 
@@ -3355,7 +3358,7 @@ TEST_F(ImportTest, One_parquet_file_with_geo_point) {
             "abs(dropoff_longitude-st_x(pt_dropoff))<0.01 and "
             "abs(dropoff_latitude-st_y(pt_dropoff))<0.01;";
 
-        sqlAndCompareResult(query_str, {{100L}});
+        sqlAndCompareResult(query_str, {{i(100)}});
       },
       "Conversion from Parquet type \"INT96\" to HeavyDB type \"TIMESTAMP(0)\" is not "
       "allowed. Please use an appropriate column type. Parquet column: pickup_datetime, "
@@ -3371,7 +3374,7 @@ TEST_F(ImportTest, One_parquet_file_with_geo_multipoint) {
           "'../../Tests/Import/datafiles/multipoint/multipoint.parquet' WITH "
           "(source_type='parquet_file');"));
   EXPECT_NO_THROW(
-      sqlAndCompareResult("SELECT COUNT(*) FROM parquet_multipoint;", {{2L}}));
+      sqlAndCompareResult("SELECT COUNT(*) FROM parquet_multipoint;", {{i(2)}}));
 }
 TEST_F(ImportTest, One_parquet_file_with_geo_multilinestring) {
   EXPECT_NO_THROW(sql("DROP TABLE IF EXISTS parquet_multilinestring;"));
@@ -3381,7 +3384,7 @@ TEST_F(ImportTest, One_parquet_file_with_geo_multilinestring) {
           "'../../Tests/Import/datafiles/multilinestring/multilinestring.parquet' WITH "
           "(source_type='parquet_file');"));
   EXPECT_NO_THROW(
-      sqlAndCompareResult("SELECT COUNT(*) FROM parquet_multilinestring;", {{2L}}));
+      sqlAndCompareResult("SELECT COUNT(*) FROM parquet_multilinestring;", {{i(2)}}));
 }
 TEST_F(ImportTest, ParquetImportRequiresFragmentBuffer) {
   const auto saved_buffers = g_max_import_num_fragment_buffered;
@@ -3398,7 +3401,7 @@ TEST_F(ImportTest, ParquetImportRequiresFragmentBuffer) {
       "COPY zero_buffers FROM '../../Tests/Import/datafiles/unique_rowgroups.parquet' "
       "WITH (source_type='parquet_file', threads=8);",
       "Import requires at least one fragment buffer");
-  sqlAndCompareResult("SELECT COUNT(*) FROM zero_buffers;", {{0L}});
+  sqlAndCompareResult("SELECT COUNT(*) FROM zero_buffers;", {{i(0)}});
   sql("DROP TABLE zero_buffers;");
 }
 
@@ -3458,12 +3461,12 @@ TEST_F(ImportTest, ExplicitThreadsImportAllParquetFragments) {
 
       sqlAndCompareResult(
           "SELECT a, b, c, d FROM concurrent_parquet_fragments ORDER BY rowid;",
-          {{1L, 3L, "6", 7.1},
-           {2L, 4L, "7", 0.000591},
-           {3L, 5L, "8", 1.1},
-           {4L, 6L, "9", 0.022123},
-           {5L, 7L, "10", -1.0},
-           {6L, 8L, "1", -100.0}});
+          {{i(1), i(3), "6", 7.1},
+           {i(2), i(4), "7", 0.000591},
+           {i(3), i(5), "8", 1.1},
+           {i(4), i(6), "9", 0.022123},
+           {i(5), i(7), "10", -1.0},
+           {i(6), i(8), "1", -100.0}});
       sql("DROP TABLE concurrent_parquet_fragments;");
     }
   }
@@ -3494,12 +3497,12 @@ TEST_F(ImportTest, LegacyParquetReadsAllRowGroupsOnce) {
       "WITH (source_type='parquet_file', threads=4);");
 
   sqlAndCompareResult("SELECT a, b, c, d FROM legacy_unique_rowgroups ORDER BY a;",
-                      {{1L, 3L, "6", 7.1},
-                       {2L, 4L, "7", 0.000591},
-                       {3L, 5L, "8", 1.1},
-                       {4L, 6L, "9", 0.022123},
-                       {5L, 7L, "10", -1.0},
-                       {6L, 8L, "1", -100.0}});
+                      {{i(1), i(3), "6", 7.1},
+                       {i(2), i(4), "7", 0.000591},
+                       {i(3), i(5), "8", 1.1},
+                       {i(4), i(6), "9", 0.022123},
+                       {i(5), i(7), "10", -1.0},
+                       {i(6), i(8), "1", -100.0}});
   sql("DROP TABLE legacy_unique_rowgroups;");
 }
 #ifdef HAVE_AWS_S3
@@ -3594,8 +3597,8 @@ TEST_F(ImportTest, empty_text_arrays) {
   std::string select_query_str = "SELECT * FROM two_text_arrays ORDER BY id;";
   sqlAndCompareResult(select_query_str,
                       {
-                          {1L, array({}), array({"string 1", "string 2"})},
-                          {2L, array({"string 1", "string 2"}), array({})},
+                          {i(1), array({}), array({"string 1", "string 2"})},
+                          {i(2), array({"string 1", "string 2"}), array({})},
                       });
 }
 
@@ -3605,10 +3608,10 @@ TEST_F(ImportTest, null_text_arrays) {
   std::string select_query_str = "SELECT * FROM null_text_arrays ORDER BY id;";
   sqlAndCompareResult(select_query_str,
                       {
-                          {1L, array({Null, Null}), array({Null}), Null},
-                          {2L, array({Null}), array({Null, Null}), Null},
-                          {3L, Null, array({Null, Null}), array({Null, Null})},
-                          {4L, array({Null, Null}), Null, Null},
+                          {i(1), array({Null, Null}), array({Null}), Null},
+                          {i(2), array({Null}), array({Null, Null}), Null},
+                          {i(3), Null, array({Null, Null}), array({Null, Null})},
+                          {i(4), array({Null, Null}), Null, Null},
                       });
 }
 
@@ -4112,7 +4115,7 @@ TEST_F(ImportTestGeo, CSV_Import_Transform_Point_2263) {
       SELECT count(*) FROM geospatial_transform
         WHERE ST_Distance(pt0, ST_SetSRID(pt1,4326))<0.00000000001;
     )",
-                      {{7L}});
+                      {{i(7)}});
 }
 
 TEST_F(ImportTestGeo, CSV_Import_Transform_Point_Coords_2263) {
@@ -4124,7 +4127,7 @@ TEST_F(ImportTestGeo, CSV_Import_Transform_Point_Coords_2263) {
       SELECT count(*) FROM geospatial_transform
         WHERE ST_Distance(pt0, ST_SetSRID(pt1,4326))<0.00000000001;
     )",
-                      {{7L}});
+                      {{i(7)}});
 }
 
 // the remaining tests in this group are incomplete but leave them as placeholders
@@ -5350,11 +5353,11 @@ class ExportTest : public ImportTestGDAL {
     {
       sqlAndCompareResult(
           "SELECT col_big FROM query_export_test_reimport ORDER BY col_big",
-          {{20395569495L},
-           {31334726270L},
-           {31851544292L},
-           {53000912292L},
-           {84212876526L}});
+          {{i(20395569495)},
+           {i(31334726270)},
+           {i(31851544292)},
+           {i(53000912292)},
+           {i(84212876526)}});
     }
 
     // drop the table
@@ -5500,7 +5503,7 @@ class ExportTest : public ImportTestGDAL {
                                boost::process::std_err > boost::process::null);
       }
       // read the file (original uncompressed, or the unzipped file in the temp dir)
-      std::ifstream in_stream(path_to_read, std::ios_base::in);
+      std::ifstream in_stream(path_to_read.string(), std::ios_base::in);
       std::string line;
       while (std::getline(in_stream, line)) {
         if (!lineContainsAnyOf(line, skip_lines_containing_any_of)) {
@@ -6156,7 +6159,7 @@ TEST_P(BasicRasterImporterTest, HDF5Image) {
   sql("COPY import_test_table FROM '" + hdf5_filename +
       "' WITH (source_type='raster_file', raster_import_bands='band_1_1', threads=1);");
 
-  sqlAndCompareResult("SELECT COUNT(*) FROM import_test_table;", {{64800L}});
+  sqlAndCompareResult("SELECT COUNT(*) FROM import_test_table;", {{i(64800)}});
 }
 
 TEST_P(BasicRasterImporterTest, HDF5ImageDefaultThreads) {
@@ -6169,7 +6172,7 @@ TEST_P(BasicRasterImporterTest, HDF5ImageDefaultThreads) {
   sql("COPY import_test_table FROM '" + hdf5_filename +
       "' WITH (source_type='raster_file', raster_import_bands='band_1_1');");
 
-  sqlAndCompareResult("SELECT COUNT(*) FROM import_test_table;", {{64800L}});
+  sqlAndCompareResult("SELECT COUNT(*) FROM import_test_table;", {{i(64800)}});
 }
 
 TEST_P(BasicRasterImporterTest, HDF5ImageMultiThreaded) {
@@ -6635,7 +6638,7 @@ TEST_P(RasterImportTest, MissingColumnNameInSecondFile) {
                               "*.tif",
                               "",
                               "SELECT count(*) FROM raster;",
-                              {{93312L}}));
+                              {{i(93312)}}));
 }
 
 TEST_P(RasterImportTest, ImportPNGTest) {
@@ -6645,7 +6648,7 @@ TEST_P(RasterImportTest, ImportPNGTest) {
                        "band_1_2 SMALLINT, band_1_3 SMALLINT",
                        "",
                        "SELECT max(raster_x), max(raster_y), max(band_1_1) FROM raster;",
-                       {{319L, 224L, 243L}}));
+                       {{i(319), i(224), i(243)}}));
 }
 
 TEST_P(RasterImportTest, ImportGeoTIFFTest) {
@@ -6662,7 +6665,7 @@ TEST_P(RasterImportTest, ImportGeoTIFFDropNullsTest) {
                                    "raster_lon double, raster_lat double, band_1_1 float",
                                    ", raster_drop_if_all_null='true'",
                                    "SELECT COUNT(*) FROM raster;",
-                                   {{39999L}}));
+                                   {{i(39999)}}));
 }
 
 TEST_P(RasterImportTest, ImportGeoTIFFPointTest) {
@@ -6805,7 +6808,7 @@ TEST_P(RasterImportTest, ImportFetchCRSFromSubDataset) {
       "raster_import_bands='band_1_1,band_1_2,band_1_3,band_1_4,band_4_"
       "1,band_4_2,band_4_3'",
       "SELECT COUNT(*) FROM raster WHERE raster_lon < -120.0 AND raster_lon > -130.0;",
-      {{120560400L}}));
+      {{i(120560400)}}));
 }
 
 TEST_P(RasterImportTest, DISABLED_ImportNoBandsFromFirstSubDataset) {
@@ -6819,7 +6822,7 @@ TEST_P(RasterImportTest, DISABLED_ImportNoBandsFromFirstSubDataset) {
       ", "
       "raster_import_bands='band_4_1,band_4_2,band_4_3'",
       "SELECT COUNT(*) FROM raster WHERE raster_lon < -120.0 AND raster_lon > -130.0;",
-      {{120560400L}}));
+      {{i(120560400)}}));
 }
 
 TEST_P(RasterImportTest, ImportPNGTwiceSameSize) {
@@ -6829,14 +6832,14 @@ TEST_P(RasterImportTest, ImportPNGTwiceSameSize) {
                        "band_1_2 SMALLINT, band_1_3 SMALLINT",
                        "",
                        "SELECT max(raster_x), max(raster_y), max(band_1_1) FROM raster;",
-                       {{319L, 224L, 243L}}));
-  sqlAndCompareResult("select count(*) from raster", {{72000L}});
+                       {{i(319), i(224), i(243)}}));
+  sqlAndCompareResult("select count(*) from raster", {{i(72000)}});
 
   auto const abs_file_name = get_raster_dir() + kPNG;
   sql("COPY raster FROM '" + abs_file_name + "' WITH (source_type='raster_file')");
-  sqlAndCompareResult("select count(*) from raster", {{144000L}});
+  sqlAndCompareResult("select count(*) from raster", {{i(144000)}});
   sqlAndCompareResult("SELECT max(raster_x), max(raster_y), max(band_1_1) FROM raster;",
-                      {{319L, 224L, 243L}});
+                      {{i(319), i(224), i(243)}});
 }
 
 class RasterImportFsiOnlyTest : public RasterImportTest {};
@@ -6850,10 +6853,10 @@ TEST_P(RasterImportFsiOnlyTest, ImportGeoTIFFTruncatedThrowException) {
                    "raster_lon double, raster_lat double, band_1_1 float",
                    ", max_reject=1000",
                    "SELECT count(*) > 10000 FROM raster;",
-                   {{0L}});
+                   {{i(0)}});
 
   // Check to make sure we did not import any rows.
-  sqlAndCompareResult("SELECT count(*) from raster", {{0L}});
+  sqlAndCompareResult("SELECT count(*) from raster", {{i(0)}});
 }
 
 TEST_P(RasterImportFsiOnlyTest, BoundingBoxClip) {
@@ -6872,8 +6875,8 @@ TEST_P(RasterImportFsiOnlyTest, ImportGeoTIFFTruncatedTest) {
                                    "raster_lon double, raster_lat double, band_1_1 float",
                                    ", max_reject=1000000",
                                    "SELECT count(*) > 10000 FROM raster;",
-                                   {{1L}}));
-  sqlAndCompareResult("select count(*) from raster", {{12000L}});
+                                   {{i(1)}}));
+  sqlAndCompareResult("select count(*) from raster", {{i(12000)}});
 }
 
 TEST_P(RasterImportFsiOnlyTest, ImportPackedColorTest) {
@@ -6883,7 +6886,7 @@ TEST_P(RasterImportFsiOnlyTest, ImportPackedColorTest) {
       ", raster_import_bands='packed_color=band_1_1/band_1_2/band_1_3/sRGB'",
       "SELECT max(raster_x), max(raster_y), min(packed_color), "
       "max(packed_color) FROM raster;",
-      {{319L, 224L, -2140321537L, 2143986943L}}));
+      {{i(319), i(224), i(-2140321537), i(2143986943)}}));
 }
 
 TEST_P(RasterImportFsiOnlyTest, ImportPackedColorMultipleFailTest) {
@@ -6897,7 +6900,7 @@ TEST_P(RasterImportFsiOnlyTest, ImportPackedColorMultipleFailTest) {
             "sRGB,packed_color2=band_1_1/band_1_2/band_1_3/sRGB'",
             "SELECT max(raster_x), max(raster_y), min(packed_color1), "
             "max(packed_color1) FROM raster;",
-            {{319L, 224L, -2140321537L, 2143986943L}}));
+            {{i(319), i(224), i(-2140321537), i(2143986943)}}));
       },
       "found multiple packed-color expressions");
 }
@@ -6911,7 +6914,7 @@ TEST_P(RasterImportFsiOnlyTest, ImportPackedColorBandDoesNotExistFailTest) {
             ", raster_import_bands='packed_color=band_1_1/band_1_2/band_1_4/sRGB'",
             "SELECT max(raster_x), max(raster_y), min(packed_color), "
             "max(packed_color) FROM raster;",
-            {{319L, 224L, -2140321537L, 2143986943L}}));
+            {{i(319), i(224), i(-2140321537), i(2143986943)}}));
       },
       "was not found in the input raster file");
 }
@@ -6945,7 +6948,7 @@ TEST_P(RasterImportFsiOnlyTest, FragmentSizeAuto) {
                        "band_1_2 SMALLINT, band_1_3 SMALLINT",
                        "",
                        "SELECT max(raster_x), max(raster_y), max(band_1_1) FROM raster;",
-                       {{319L, 224L, 243L}}));
+                       {{i(319), i(224), i(243)}}));
   auto& cat = getCatalog();
   auto table = cat.getMetadataForTable("raster", false);
   ASSERT_NE(table, nullptr);
@@ -6966,7 +6969,7 @@ TEST_P(RasterImportFsiOnlyTest, FragmentSizeAutoBlockSizeMismatch) {
                    "raster_x DOUBLE, raster_y DOUBLE, band_1_1 INT",
                    "",
                    "SELECT count(*) FROM raster;",
-                   {{8192L}});
+                   {{i(8192)}});
 
   auto fragments_with_num_rows = getFragsWithNumRowsForTable();
   EXPECT_EQ(fragments_with_num_rows.size(), 20U);
@@ -7034,16 +7037,16 @@ TEST_P(RasterImportFsiOnlyTest, ImportPNGTwiceDifferentSize) {
                        "band_1_2 SMALLINT, band_1_3 SMALLINT",
                        "",
                        "SELECT max(raster_x), max(raster_y), max(band_1_1) FROM raster;",
-                       {{319L, 224L, 243L}}));
-  sqlAndCompareResult("select count(*) from raster", {{72000L}});
+                       {{i(319), i(224), i(243)}}));
+  sqlAndCompareResult("select count(*) from raster", {{i(72000)}});
 
   auto const abs_file_name = get_raster_dir() + kPNG;
   sql("COPY raster FROM '" + abs_file_name +
       "' WITH (source_type='raster_file', raster_tile_width=100, "
       "raster_tile_height=100)");
-  sqlAndCompareResult("select count(*) from raster", {{144000L}});
+  sqlAndCompareResult("select count(*) from raster", {{i(144000)}});
   sqlAndCompareResult("SELECT max(raster_x), max(raster_y), max(band_1_1) FROM raster;",
-                      {{319L, 224L, 243L}});
+                      {{i(319), i(224), i(243)}});
 }
 
 TEST_P(RasterImportFsiOnlyTest, FragmentsAlignToTiles) {
@@ -7053,7 +7056,7 @@ TEST_P(RasterImportFsiOnlyTest, FragmentsAlignToTiles) {
                        "band_1_2 SMALLINT, band_1_3 SMALLINT",
                        ", raster_tile_width=100, raster_tile_height=100",
                        "SELECT max(band_1_1) FROM raster;",
-                       {{243L}}));
+                       {{i(243)}}));
   auto fragments_with_num_rows = getFragsWithNumRowsForTable();
   EXPECT_EQ(fragments_with_num_rows.size(), 12U);
   // File is 320x225 pixels, so we should have 6 100x100 fragments, 2 20x100 fragments, 3
@@ -7072,7 +7075,7 @@ TEST_P(RasterImportFsiOnlyTest, FragmentsAlignToTilesMultiImport) {
                        "band_1_2 SMALLINT, band_1_3 SMALLINT",
                        ", raster_tile_width=100, raster_tile_height=100",
                        "SELECT max(band_1_1) FROM raster;",
-                       {{243L}}));
+                       {{i(243)}}));
 
   auto const abs_file_name = get_raster_dir() + kPNG;
   sql("COPY raster FROM '" + abs_file_name +
@@ -7098,7 +7101,7 @@ TEST_P(RasterImportFsiOnlyTest, NeighbourMetadataMultiImport) {
                        "band_1_2 SMALLINT, band_1_3 SMALLINT",
                        ", raster_tile_width=320, raster_tile_height=225",
                        "SELECT max(raster_x), max(raster_y), max(band_1_1) FROM raster;",
-                       {{319L, 224L, 243L}}));
+                       {{i(319), i(224), i(243)}}));
   auto td = cat.getMetadataForTable("raster", false);
   {
     // Raster metadata will be the same for all columns in a table, so just take the first
@@ -7137,7 +7140,7 @@ TEST_P(RasterImportFsiOnlyTest, NeighbourMetadataMultiImportWithRestart) {
                        "band_1_2 SMALLINT, band_1_3 SMALLINT",
                        ", raster_tile_width=320, raster_tile_height=225",
                        "SELECT max(raster_x), max(raster_y), max(band_1_1) FROM raster;",
-                       {{319L, 224L, 243L}}));
+                       {{i(319), i(224), i(243)}}));
   auto td = cat.getMetadataForTable("raster", false);
   {
     // Raster metadata will be the same for all columns in a table, so just take the first
@@ -7189,7 +7192,7 @@ TEST_P(RasterImportLegacyOnlyTest, ImportGeoTIFFTruncatedImportNone) {
                          "raster_lon double, raster_lat double, band_1_1 float",
                          ", max_reject=1000",
                          "SELECT count(*) > 10000 FROM raster;",
-                         {{0L}});
+                         {{i(0)}});
       },
       "Import aborted after failing to read");
 }
@@ -7217,7 +7220,7 @@ TEST_P(RasterImportLegacyOnlyTest, DISABLED_ImportGeoTIFFTruncatedTest) {
                                    "raster_lon double, raster_lat double, band_1_1 float",
                                    ", max_reject=1000000",
                                    "SELECT count(*) > 10000 FROM raster;",
-                                   {{1L}}));
+                                   {{i(1)}}));
 }
 
 TEST_P(RasterImportLegacyOnlyTest, ImportPackedColorTest) {
@@ -7229,7 +7232,7 @@ TEST_P(RasterImportLegacyOnlyTest, ImportPackedColorTest) {
             ", raster_import_bands='packed_color=band_1_1/band_1_2/band_1_3/sRGB'",
             "SELECT max(raster_x), max(raster_y), min(packed_color), "
             "max(packed_color) FROM raster;",
-            {{319L, 224L, -2140321537L, 2143986943L}});
+            {{i(319), i(224), i(-2140321537), i(2143986943)}});
       },
       "Advanced Raster Import Bands syntax not supported by Legacy Raster Importer");
 }
@@ -7333,7 +7336,7 @@ TEST_P(S3PublicImportAndSelectTest, OneInvalidSchema) {
       },
       getExpectedExceptionForDatawarpper());
   validate_table_epoch(0, getTableId("import_test_new"), &getCatalog());
-  sqlAndCompareResult("SELECT count(*) FROM import_test_new;", {{0L}});
+  sqlAndCompareResult("SELECT count(*) FROM import_test_new;", {{i(0)}});
 }
 
 INSTANTIATE_TEST_SUITE_P(FileTypeS3PublicImportAndSelectTest,
@@ -7382,7 +7385,7 @@ TEST_P(RasterImportS3Test, DISABLED_OneInvalidSchema) {
       "Raster Importer: Cannot do World Transform with SMALLINT/INT Point type");
 
   validate_table_epoch(0, getTableId("raster"), &getCatalog());
-  sqlAndCompareResult("SELECT count(*) FROM raster;", {{0L}});
+  sqlAndCompareResult("SELECT count(*) FROM raster;", {{i(0)}});
 }
 
 INSTANTIATE_TEST_SUITE_P(RasterImportTest,
@@ -7472,19 +7475,19 @@ class MetadataColumnsTest : public DBHandlerTestFixture {
 };
 
 TEST_F(MetadataColumnsTest, TypeTINYINTTest) {
-  testPass("a,tinyint,42", "a", {{42L}});
+  testPass("a,tinyint,42", "a", {{i(42)}});
 }
 
 TEST_F(MetadataColumnsTest, TypeSMALLINTTest) {
-  testPass("a,smallint,42", "a", {{42L}});
+  testPass("a,smallint,42", "a", {{i(42)}});
 }
 
 TEST_F(MetadataColumnsTest, TypeINTTest) {
-  testPass("a,int,42", "a", {{42L}});
+  testPass("a,int,42", "a", {{i(42)}});
 }
 
 TEST_F(MetadataColumnsTest, TypeBIGINTTest) {
-  testPass("a,bigint,42", "a", {{42L}});
+  testPass("a,bigint,42", "a", {{i(42)}});
 }
 
 TEST_F(MetadataColumnsTest, TypeFLOATTest) {
@@ -7516,11 +7519,11 @@ TEST_F(MetadataColumnsTest, CastStringTest) {
 }
 
 TEST_F(MetadataColumnsTest, CastIntTest) {
-  testPass("a,int,int(\"42\")+int(\"29\")", "a", {{71L}});
+  testPass("a,int,int(\"42\")+int(\"29\")", "a", {{i(71)}});
 }
 
 TEST_F(MetadataColumnsTest, MultiTest) {
-  testPass("a,int,42;b,float,2.0;c,text,\"hello\"", "a, b, c", {{42L, 2.0, "hello"}});
+  testPass("a,int,42;b,float,2.0;c,text,\"hello\"", "a, b, c", {{i(42), 2.0, "hello"}});
 }
 
 TEST_F(MetadataColumnsTest, FunctionSubstrTest) {
@@ -7551,7 +7554,7 @@ TEST_F(MetadataColumnsTest, FunctionRegexMatchTest) {
 }
 
 TEST_F(MetadataColumnsTest, MathAddTest) {
-  testPass("a,int,2+2", "a", {{4L}});
+  testPass("a,int,2+2", "a", {{i(4)}});
 }
 
 TEST_F(MetadataColumnsTest, MathSqrtTest) {
@@ -7571,11 +7574,11 @@ TEST_F(MetadataColumnsTest, IntStringConcatTest) {
 }
 
 TEST_F(MetadataColumnsTest, LogicGTIntTest) {
-  testPass("a,int,int(3 > 2)", "a", {{1L}});
+  testPass("a,int,int(3 > 2)", "a", {{i(1)}});
 }
 
 TEST_F(MetadataColumnsTest, LogicLTIntTest) {
-  testPass("a,int,int(3 < 2)", "a", {{0L}});
+  testPass("a,int,int(3 < 2)", "a", {{i(0)}});
 }
 
 TEST_F(MetadataColumnsTest, LogicGTTextTest) {
