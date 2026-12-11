@@ -6424,15 +6424,6 @@ TEST_F(RasterImporterTest, GeoTIFFDetectTest) {
   ASSERT_NO_THROW(runDetectTest(kGeoTIFF, "", "", {{"band_1_1", kFLOAT}}, 200, 200));
 }
 
-TEST_F(RasterImporterTest, OmeTiffChannelNames) {
-  ASSERT_NO_THROW(runDetectTest("H2021-192_exp2_s04_HP-224388BR_small.ome.tiff",
-                               "BLUE,DAPI",
-                               "",
-                               {{"BLUE", kINT}, {"DAPI", kINT}},
-                               200,
-                               200));
-}
-
 TEST_F(RasterImporterTest, GRIB2DetectTest) {
   ASSERT_NO_THROW(
       runDetectTest(kGRIB,

@@ -139,16 +139,16 @@ Use LLVM 14 for HeavyDB’s JIT, Thrift 0.25 for its native RPC code, and Java 1
 ```sh
 brew install cmake ninja llvm@14 openjdk@17 maven bison flex pkgconf \
   gdal geos proj libpng libtiff c-blosc expat openssl@3 sqlite thrift \
-  librdkafka libarchive cpr h3 tbb double-conversion snappy lz4 zstd \
+  librdkafka libarchive cpr h3 tbb double-conversion snappy lz4 zstd brotli \
   abseil uriparser xerces-c icu4c@78 python
 
 export JAVA_HOME="$(brew --prefix openjdk@17)/libexec/openjdk.jdk/Contents/Home"
 export PATH="$JAVA_HOME/bin:$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH"
 ```
 
-HeavyDB’s dependency scripts pin Boost 1.86.0 and Arrow 18.1.0. Use those
-versions for this build. The official Apple Silicon PyArrow wheel includes the
-Arrow and Parquet C++ libraries and headers.
+HeavyDB’s dependency scripts pin Boost 1.86.0 and Arrow 18.1.0. Build Parquet
+against the same shared Thrift library as HeavyDB. The bundled Thrift in
+PyArrow wheels can conflict with HeavyDB’s RPC code during startup.
 
 ```sh
 build_dir="$PWD/build/macos-arm64"
@@ -163,12 +163,22 @@ mkdir -p "$deps_dir"
     --with-libraries=log,filesystem,program_options,regex,system,thread,timer,locale,iostreams,serialization
   ./b2 -j 8 cxxstd=17 variant=release link=shared threading=multi install
 )
-python3 -m pip download pyarrow==18.1.0 --only-binary=:all: --no-deps \
-  --platform macosx_12_0_arm64 --python-version 312 --implementation cp --abi cp312 \
-  --dest "$deps_dir"
-python3 -m zipfile -e "$deps_dir"/pyarrow-18.1.0-*-macosx_12_0_arm64.whl "$deps_dir"
-mkdir -p "$deps_dir/pyarrow/lib"
-mv "$deps_dir/pyarrow/"*.dylib "$deps_dir/pyarrow/lib/"
+(
+  cd "$deps_dir"
+  curl -fLO https://github.com/apache/arrow/archive/refs/tags/apache-arrow-18.1.0.tar.gz
+  tar -xf apache-arrow-18.1.0.tar.gz
+  cmake -S arrow-apache-arrow-18.1.0/cpp -B arrow-build -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$deps_dir/arrow" \
+    -DCMAKE_PREFIX_PATH="$(brew --prefix thrift);$(brew --prefix)" \
+    -DThrift_ROOT="$(brew --prefix thrift)" -DThrift_SOURCE=SYSTEM \
+    -DARROW_BUILD_STATIC=OFF -DARROW_BUILD_SHARED=ON \
+    -DARROW_DEPENDENCY_USE_SHARED=ON -DARROW_THRIFT_USE_SHARED=ON \
+    -DARROW_PARQUET=ON -DARROW_FILESYSTEM=ON -DARROW_IPC=ON -DARROW_JEMALLOC=OFF \
+    -DARROW_WITH_SNAPPY=ON -DARROW_WITH_ZLIB=ON -DARROW_WITH_ZSTD=ON \
+    -DARROW_WITH_LZ4=ON -DARROW_WITH_BROTLI=ON -DPARQUET_REQUIRE_ENCRYPTION=OFF \
+    -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+  cmake --build arrow-build --parallel 8 --target install
+)
 ```
 
 Configure from the source directory, then build the server, CLI and regression
@@ -180,8 +190,8 @@ brew_prefix="$(brew --prefix)"
 cmake -S . -B "$build_dir" -G Ninja \
   -DCMAKE_PREFIX_PATH="$deps_dir/boost;$brew_prefix/opt/llvm@14;$brew_prefix/opt/icu4c@78;$brew_prefix/opt/libarchive;$brew_prefix/opt/expat;$brew_prefix/opt/sqlite;$brew_prefix/opt/proj;$brew_prefix/opt/libtiff;$brew_prefix/opt/openssl@3;$brew_prefix" \
   -DBOOST_ROOT="$deps_dir/boost" -DBoost_NO_SYSTEM_PATHS=ON \
-  -DArrow_LIBRARY="$deps_dir/pyarrow/lib/libarrow.1801.dylib" \
-  -DParquet_LIBRARY="$deps_dir/pyarrow/lib/libparquet.1801.dylib" \
+  -DArrow_LIBRARY="$deps_dir/arrow/lib/libarrow.dylib" \
+  -DParquet_LIBRARY="$deps_dir/arrow/lib/libparquet.dylib" \
   -DENABLE_WARNINGS_AS_ERRORS=OFF -DENABLE_INIT_DIR=OFF \
   -DENABLE_AWS_S3=OFF -DENABLE_FSI_ODBC=OFF -DENABLE_LDAP=OFF -DENABLE_SAML=OFF \
   -DENABLE_PDAL=OFF -DENABLE_ML_ONEDAL_TFS=OFF -DENABLE_OMNIVERSE_CONNECTOR=OFF \

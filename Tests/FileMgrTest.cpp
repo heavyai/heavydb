@@ -684,9 +684,9 @@ TEST_F(FileInfoTest, Read) {
 class OpenExistingFileTest : public FileInfoTest {
  protected:
   constexpr static const char* source_data_file =
-      "../../Tests/FileMgrDataFiles/0.64.data";
+      FILE_MGR_TEST_DATA_DIR "/0.64.data";
   constexpr static const char* source_meta_file =
-      "../../Tests/FileMgrDataFiles/1.128.data";
+      FILE_MGR_TEST_DATA_DIR "/1.128.data";
 
   void SetUp() override {
     fs::remove_all(kTestDataDir);
@@ -4162,7 +4162,7 @@ TEST_F(MaxRollbackEpochTest, WriteEmptyBufferAndMultipleEpochVersions) {
 class FileMgrUnitTest : public testing::Test {
  protected:
   constexpr static const char* pre_raster_metadata_dir_ =
-      "../../Tests/FileMgrDataFiles/MetadataVersionTests/PreRasterMetadata";
+      FILE_MGR_TEST_DATA_DIR "/MetadataVersionTests/PreRasterMetadata";
 
   static constexpr size_t page_size_ = 64;
 

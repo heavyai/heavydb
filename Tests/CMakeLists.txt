@@ -56,6 +56,12 @@ target_compile_definitions(ExecutablePathTest PRIVATE HEAVYDB_BUILD_ROOT="${CMAK
 add_test(NAME ExecutablePathTest COMMAND ExecutablePathTest WORKING_DIRECTORY /)
 list(APPEND SANITY_TEST_PROGRAMS ExecutablePathTest)
 
+add_executable(RasterMetadataTest Geospatial/RasterMetadataTest.cpp)
+target_link_libraries(RasterMetadataTest PRIVATE ${THRIFT_HANDLER_TEST_LIBRARIES})
+target_compile_definitions(RasterMetadataTest PRIVATE RASTER_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/Import/datafiles/raster")
+add_test(NAME RasterMetadataTest COMMAND RasterMetadataTest)
+list(APPEND SANITY_TEST_PROGRAMS RasterMetadataTest)
+
 if(APPLE)
   find_package(Python REQUIRED COMPONENTS Interpreter)
   add_test(NAME MacOSServerSmokeTest
@@ -451,6 +457,7 @@ list(APPEND SANITY_TEST_PROGRAMS ExplainTest)
 ##########
 
 add_executable(FileMgrTest FileMgrTest.cpp)
+target_compile_definitions(FileMgrTest PRIVATE FILE_MGR_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/FileMgrDataFiles")
 target_link_libraries(FileMgrTest DataMgr ${EXECUTE_TEST_LIBS})
 if(nvcomp_cpu_INCLUDE_DIR AND nvcomp_cpu_LIBRARY)
   target_compile_definitions(FileMgrTest PRIVATE HAVE_NVCOMP_GDEFLATE)
