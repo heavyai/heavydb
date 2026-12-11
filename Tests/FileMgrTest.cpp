@@ -945,6 +945,10 @@ class FileMgrTest : public AbstractFileMgrTest {
 
   fn::FileMgr* getFileMgr() { return global_file_mgr_->getFileMgr(db_id, tb_id); }
 
+  void setTableCodec(const std::string& codec) {
+    global_file_mgr_->setTableStorageCompression(db_id, tb_id, codec);
+  }
+
   void setMetadataPolicy(MetadataPolicy policy) {
     global_file_mgr_->setTableMetadataPolicy(db_id, tb_id, policy);
   }
@@ -1142,6 +1146,7 @@ TEST_P(FileBufferModelTest, CheckpointSpansAndSnapshotMatchModel) {
   const auto snapshot = fs::path(kTestDataDir) / "snapshot";
   global_file_mgr_ =
       std::make_unique<fn::GlobalFileMgr>(0, live.string(), 2, page_size, 4096);
+  setTableCodec(codec);
   if (sidecar) {
     setMaxRollbackEpochs(0);
   }
@@ -1465,8 +1470,136 @@ TEST_F(FileMgrTest, buffer_append_and_recovery) {
   }
 }
 
+TEST_F(FileMgrTest, TableCompressionOnlyAppliesToNewChunksOfOptedInTables) {
+  NativeStorageCompressionGuard guard{true, "lz4", 1024};
+  const ChunkKey raw{db_id, tb_id, 2, 0}, snappy{db_id, tb_id, 2, 1},
+      lz4{db_id, tb_id, 2, 2}, none{db_id, tb_id, 2, 3}, other{db_id, empty_tb_id, 2, 1};
+  std::vector<int32_t> values(4096);
+  for (size_t i = 0; i < values.size(); ++i) {
+    values[i] = static_cast<int32_t>(i / 64);
+  }
+  const auto put = [&](const ChunkKey& key) {
+    TestHelpers::TestBuffer src{SQLTypeInfo{kINT}};
+    append_data(&src, values);
+    return global_file_mgr_->getFileMgr(key)->putBuffer(key, &src);
+  };
+  constexpr size_t update_idx = 255;
+  std::vector<int32_t> update{21, 22, 23};
+  const auto update_old_chunk = [&](const ChunkKey& key) {
+    getFileMgr()->getBuffer(key)->write(get_data_ptr(update),
+                                        update.size() * sizeof(int32_t),
+                                        update_idx * sizeof(int32_t));
+  };
+
+  ASSERT_FALSE(put(raw)->isStorageCompressed());
+  setTableCodec("snappy");
+  update_old_chunk(raw);
+  ASSERT_TRUE(put(snappy)->isSnappyStorageCompressed());
+  ASSERT_FALSE(put(other)->isStorageCompressed());
+  setTableCodec("lz4");
+  update_old_chunk(snappy);
+  ASSERT_TRUE(put(lz4)->isLz4StorageCompressed());
+  setTableCodec("none");
+  ASSERT_FALSE(put(none)->isStorageCompressed());
+  global_file_mgr_->checkpoint();
+  global_file_mgr_->closeFileMgr(db_id, tb_id);
+  global_file_mgr_->closeFileMgr(db_id, empty_tb_id);
+
+  fn::g_enable_native_storage_compression = false;
+  TestHelpers::TestBuffer expected{SQLTypeInfo{kINT}};
+  append_data(&expected, values);
+  std::copy(update.begin(), update.end(), values.begin() + update_idx);
+  TestHelpers::TestBuffer updated{SQLTypeInfo{kINT}};
+  append_data(&updated, values);
+  for (const auto& key : {raw, snappy, lz4, none, other}) {
+    SCOPED_TRACE(::testing::PrintToString(key));
+    auto* buffer = global_file_mgr_->getFileMgr(key)->getBuffer(key);
+    ASSERT_EQ(buffer->isStorageCompressed(), key == snappy || key == lz4);
+    EXPECT_EQ(buffer->isSnappyStorageCompressed(), key == snappy);
+    EXPECT_EQ(buffer->isLz4StorageCompressed(), key == lz4);
+    if (buffer->isStorageCompressed()) {
+      EXPECT_GT(buffer->storageCompressedSize(), 0U);
+      EXPECT_LT(buffer->storageCompressedSize(), expected.size());
+    }
+    compare_buffers_and_metadata(key == raw || key == snappy ? &updated : &expected,
+                                 buffer);
+  }
+}
+
+TEST_F(FileMgrTest, TableCompressionColdPolicyHonorsWriteGateAndExpiresOnDrop) {
+  NativeStorageCompressionGuard guard{true, "lz4", 1024};
+  const ChunkKey pending{db_id, empty_tb_id, 2, 0}, fresh{db_id, empty_tb_id, 2, 1};
+  global_file_mgr_->setTableStorageCompression(db_id, empty_tb_id, "snappy");
+  auto* mgr = global_file_mgr_->getFileMgr(pending);
+  auto* buffer = mgr->createBuffer(pending);
+  buffer->initEncoder(SQLTypeInfo{kINT});
+  std::vector<int32_t> values(2048, 37);
+  const auto bytes = values.size() * sizeof(int32_t);
+  fn::g_enable_native_storage_compression = false;
+  EXPECT_THROW(buffer->append(get_data_ptr(values), bytes), std::runtime_error);
+  EXPECT_EQ(buffer->size(), 0U);
+  EXPECT_THROW(mgr->createBuffer(fresh), std::runtime_error);
+  EXPECT_FALSE(mgr->isBufferOnDevice(fresh));
+
+  fn::g_enable_native_storage_compression = true;
+  append_data(buffer, values);
+  mgr->checkpoint();
+  ASSERT_TRUE(buffer->isSnappyStorageCompressed());
+  global_file_mgr_->closeFileMgr(db_id, empty_tb_id);
+  mgr = global_file_mgr_->getFileMgr(fresh);
+  TestHelpers::TestBuffer src{SQLTypeInfo{kINT}};
+  append_data(&src, values);
+  ASSERT_TRUE(mgr->putBuffer(fresh, &src)->isSnappyStorageCompressed());
+  mgr->checkpoint();
+  const fs::path old_dir = mgr->getFileMgrBasePath();
+  global_file_mgr_->closeFileMgr(db_id, empty_tb_id);
+
+  global_file_mgr_->removeTableRelatedDS(db_id, empty_tb_id);
+  ASSERT_FALSE(fs::exists(old_dir));
+  // DROP renames synchronously; its detached worker may already have removed the
+  // renamed directory. Capture only <this table>_<milliseconds>_DELETE_ME.
+  std::vector<fs::path> retired;
+  const auto prefix = old_dir.filename().string() + "_";
+  for (const auto& entry : fs::directory_iterator(old_dir.parent_path())) {
+    const auto name = entry.path().filename().string();
+    const auto suffix = name.find_first_not_of("0123456789", prefix.size());
+    if (name.compare(0, prefix.size(), prefix) == 0 && suffix != std::string::npos &&
+        suffix > prefix.size() &&
+        name.compare(suffix, std::string::npos, "_DELETE_ME") == 0) {
+      retired.push_back(entry.path());
+    }
+  }
+  mgr = global_file_mgr_->getFileMgr(fresh);
+  EXPECT_FALSE(mgr->isBufferOnDevice(fresh));
+  TestHelpers::TestBuffer replacement{SQLTypeInfo{kINT}};
+  std::iota(values.begin(), values.end(), 101);
+  append_data(&replacement, values);
+  auto* raw = mgr->putBuffer(fresh, &replacement);
+  ASSERT_FALSE(raw->isStorageCompressed());
+  compare_buffers_and_metadata(&replacement, raw);
+  mgr->checkpoint();
+  global_file_mgr_->closeFileMgr(db_id, empty_tb_id);
+  ASSERT_FALSE(global_file_mgr_->getSharedFileMgr(db_id, empty_tb_id));
+
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  for (const auto& path : retired) {
+    while (fs::exists(path)) {
+      ASSERT_TRUE(std::chrono::steady_clock::now() < deadline)
+          << "Timed out waiting for removal of " << path;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  }
+  mgr = global_file_mgr_->getFileMgr(fresh);
+  EXPECT_FALSE(mgr->isBufferOnDevice(pending));
+  ASSERT_TRUE(mgr->isBufferOnDevice(fresh));
+  const auto cold = mgr->getBuffer(fresh);
+  ASSERT_FALSE(cold->isStorageCompressed());
+  compare_buffers_and_metadata(&replacement, cold);
+}
+
 TEST_F(FileMgrTest, native_storage_compressed_checkpoint_reopen) {
   NativeStorageCompressionGuard compression_guard{true, "lz4", 1024};
+  setTableCodec("lz4");
   const ChunkKey compressed_key{db_id, tb_id, 42, 0};
   constexpr size_t element_count = 4096;
 
@@ -1499,6 +1632,7 @@ TEST_F(FileMgrTest, native_storage_compressed_checkpoint_reopen) {
 
 TEST_F(FileMgrTest, native_storage_compression_rejects_inconsistent_frame_count) {
   NativeStorageCompressionGuard compression_guard{true, "lz4", 1024};
+  setTableCodec("lz4");
   const ChunkKey compressed_key{db_id, tb_id, 55, 0};
 
   TestHelpers::TestBuffer source_buffer{SQLTypeInfo{kINT}};
@@ -1559,6 +1693,7 @@ TEST_F(FileMgrTest, native_storage_compression_rejects_inconsistent_frame_count)
 
 TEST_F(FileMgrTest, native_storage_compression_rejects_corrupt_payload) {
   NativeStorageCompressionGuard compression_guard{true, "snappy", 1024};
+  setTableCodec("snappy");
   const ChunkKey compressed_key{db_id, tb_id, 58, 0};
 
   TestHelpers::TestBuffer source_buffer{SQLTypeInfo{kINT}};
@@ -1589,6 +1724,7 @@ TEST_F(FileMgrTest, native_storage_compression_rejects_corrupt_payload) {
 
 TEST_F(FileMgrTest, native_storage_compression_reopens_legacy_experimental_metadata) {
   NativeStorageCompressionGuard compression_guard{true, "lz4", 1024};
+  setTableCodec("lz4");
   const ChunkKey compressed_key{db_id, tb_id, 53, 0};
 
   TestHelpers::TestBuffer source_buffer{SQLTypeInfo{kINT}};
@@ -1663,6 +1799,7 @@ TEST_F(FileMgrTest,
 
 TEST_F(FileMgrTest, native_storage_compression_preserves_rollback_epoch) {
   NativeStorageCompressionGuard compression_guard{true, "snappy", 1024};
+  setTableCodec("snappy");
   const ChunkKey compressed_key{db_id, tb_id, 54, 0};
 
   TestHelpers::TestBuffer initial_buffer{SQLTypeInfo{kINT}};
@@ -1857,6 +1994,7 @@ TEST_F(FileMgrTest, file_buffer_metadata_manifest_falls_back_to_metadata_pages) 
   FileMgrManifestsGuard manifests_guard{true};
   setMetadataPolicy(MetadataPolicy::SidecarCache);
   NativeStorageCompressionGuard compression_guard{true, "lz4", 1024};
+  setTableCodec("lz4");
   const ChunkKey compressed_key{db_id, tb_id, 48, 0};
   constexpr size_t element_count = 4096;
 
@@ -1966,6 +2104,7 @@ TEST_F(FileMgrTest, file_buffer_metadata_manifest_reopens_without_metadata_page_
   FileMgrManifestsGuard manifests_guard{true};
   setMetadataPolicy(MetadataPolicy::SidecarCache);
   NativeStorageCompressionGuard compression_guard{true, "lz4", 1024};
+  setTableCodec("lz4");
   const ChunkKey compressed_key{db_id, tb_id, 49, 0};
   constexpr size_t element_count = 4096;
 
@@ -2005,6 +2144,7 @@ TEST_F(FileMgrTest, file_buffer_metadata_manifest_reopens_without_metadata_page_
 TEST_F(FileMgrTest, file_buffer_metadata_sidecar_only_reopens_without_metadata_pages) {
   setMaxRollbackEpochs(0);
   NativeStorageCompressionGuard compression_guard{true, "lz4", 1024};
+  setTableCodec("lz4");
   FileBufferMetadataSidecarOnlyGuard sidecar_only_guard{true};
   setMetadataPolicy(MetadataPolicy::SidecarOnly);
   const ChunkKey compressed_key{db_id, tb_id, 50, 0};
@@ -2044,6 +2184,7 @@ TEST_F(FileMgrTest, file_buffer_metadata_sidecar_only_reopens_without_metadata_p
 TEST_F(FileMgrTest, file_buffer_metadata_sidecar_reopens_large_compression_metadata) {
   setMaxRollbackEpochs(0);
   NativeStorageCompressionGuard compression_guard{true, "lz4", 64};
+  setTableCodec("lz4");
   FileBufferMetadataSidecarOnlyGuard sidecar_only_guard{true};
   setMetadataPolicy(MetadataPolicy::SidecarOnly);
   global_file_mgr_->rewriteTableMetadata(db_id, tb_id);
@@ -2475,6 +2616,7 @@ TEST_F(FileMgrTest, file_buffer_metadata_sidecar_only_recovers_pending_manifest)
 
 TEST_F(FileMgrTest, native_storage_compression_adapts_frame_size_to_metadata_page) {
   NativeStorageCompressionGuard compression_guard{true, "lz4", 64};
+  setTableCodec("lz4");
   const ChunkKey compressed_key{db_id, tb_id, 46, 0};
   constexpr size_t element_count = 65536;
 
@@ -2505,6 +2647,7 @@ TEST_F(FileMgrTest, native_storage_compression_adapts_frame_size_to_metadata_pag
 TEST_F(FileMgrTest, native_storage_compression_sidecar_preserves_requested_frame_size) {
   setMaxRollbackEpochs(0);
   NativeStorageCompressionGuard compression_guard{true, "lz4", 64};
+  setTableCodec("lz4");
   FileBufferMetadataSidecarOnlyGuard sidecar_only_guard{true};
   setMetadataPolicy(MetadataPolicy::SidecarOnly);
   const ChunkKey compressed_key{db_id, tb_id, 76, 0};
@@ -2535,6 +2678,7 @@ TEST_F(FileMgrTest, native_storage_gdeflate_requires_sidecar_only_metadata) {
 
   FileMgrManifestsGuard manifests{true};
   fn::g_enable_file_buffer_metadata_sidecar_only = true;
+  setTableCodec("gdeflate");
   const ChunkKey key{db_id, tb_id, 78, 0};
   auto* fm = getFileMgr();
   const auto epoch = fm->lastCheckpointedEpoch();
@@ -2542,7 +2686,7 @@ TEST_F(FileMgrTest, native_storage_gdeflate_requires_sidecar_only_metadata) {
     setMetadataPolicy(policy);
     TestHelpers::TestBuffer source{std::vector<int32_t>(4096, 43)};
     run_and_catch([&] { fm->putBuffer(key, &source); },
-                  "require STORAGE_METADATA='SIDECAR_ONLY'");
+                  "requires SIDECAR_ONLY and zero rollback epochs");
     EXPECT_FALSE(fm->isBufferOnDevice(key));
     EXPECT_EQ(epoch, fm->lastCheckpointedEpoch());
   }
@@ -2551,6 +2695,7 @@ TEST_F(FileMgrTest, native_storage_gdeflate_requires_sidecar_only_metadata) {
 TEST_F(FileMgrTest, native_storage_gdeflate_rejects_rollback_tables) {
   setMaxRollbackEpochs(1);
   NativeStorageCompressionGuard compression_guard{true, "gdeflate", 64 * 1024};
+  setTableCodec("gdeflate");
   FileBufferMetadataSidecarOnlyGuard sidecar_only_guard{true};
   setMetadataPolicy(MetadataPolicy::SidecarOnly);
   const ChunkKey compressed_key{db_id, tb_id, 78, 0};
@@ -2579,6 +2724,7 @@ TEST_F(FileMgrTest, native_storage_gdeflate_sidecar_checkpoint_reopens) {
   FileMgrManifestsGuard manifests_guard{false};
   constexpr size_t frame_size = 64 * 1024;
   NativeStorageCompressionGuard compression_guard{true, "gdeflate", frame_size, 1};
+  setTableCodec("gdeflate");
   FileBufferMetadataSidecarOnlyGuard sidecar_only_guard{true};
   setMetadataPolicy(MetadataPolicy::SidecarOnly);
   const ChunkKey compressed_key{db_id, tb_id, 77, 0};
@@ -2638,11 +2784,13 @@ TEST_F(FileMgrTest, StoredGdeflateRequiresPayloadRewriteBeforeMetadataDowngrade)
   FileBufferMetadataSidecarOnlyGuard sidecars{true};
   NativeStorageCompressionGuard compression{true, "gdeflate", 64 * 1024, 1};
   setMetadataPolicy(MetadataPolicy::SidecarOnly);
+  setTableCodec("gdeflate");
   const ChunkKey key{db_id, tb_id, 77, 0};
   TestHelpers::TestBuffer source{std::vector<int32_t>(32768, 37)};
   auto* fm = getFileMgr();
   ASSERT_TRUE(fm->putBuffer(key, &source)->isGdeflateStorageCompressed());
   fm->checkpoint();
+  setTableCodec("none");
   setMetadataPolicy(MetadataPolicy::Pages);
   global_file_mgr_->closeFileMgr(db_id, tb_id);
   fm = getFileMgr();
@@ -2659,7 +2807,7 @@ TEST_F(FileMgrTest, StoredGdeflateRequiresPayloadRewriteBeforeMetadataDowngrade)
   EXPECT_EQ(epoch, fm->lastCheckpointedEpoch());
   compare_buffers_and_metadata(&source, buf);
 
-  const fn::NativeStorageCompressionConfig none{false, "none", 0};
+  const auto none = fn::table_storage_compression_config("none");
   ASSERT_EQ(size_t{1}, fm->rewriteStoragePayloadsWithPrefix(key, none).chunks_rewritten);
   fm->checkpoint();
   ASSERT_FALSE(buf->isStorageCompressed());
@@ -2682,6 +2830,7 @@ TEST_F(FileMgrTest, bitcomp_frame_must_match_its_checkpoint) {
   for (const auto* codec : {"bitcomp-default", "bitcomp-sparse"}) {
     SCOPED_TRACE(codec);
     NativeStorageCompressionGuard compression{true, codec, 1024};
+    setTableCodec(codec);
     const ChunkKey key{db_id, tb_id, col++, 0};
     TestHelpers::TestBuffer first{std::vector<int32_t>(512, 41)};
     TestHelpers::TestBuffer second{std::vector<int32_t>(512, 42)};
@@ -2725,6 +2874,7 @@ TEST_F(FileMgrTest, bitcomp_frame_must_match_its_checkpoint) {
 
 TEST_F(FileMgrTest, bitcomp_frame_without_checksum_is_not_decoded) {
   NativeStorageCompressionGuard compression{true, "bitcomp-default", 1024};
+  setTableCodec("bitcomp-default");
   FileBufferMetadataSidecarOnlyGuard sidecar{false};
   const ChunkKey key{db_id, tb_id, 83, 0};
   TestHelpers::TestBuffer src{std::vector<int32_t>(4096, 42)};
@@ -2775,6 +2925,7 @@ TEST_F(FileMgrTest, native_storage_adaptive_frame_growth_preserves_value_alignme
   setMaxRollbackEpochs(3);
   constexpr size_t requested_frame_size = 64;
   NativeStorageCompressionGuard compression_guard{true, "adaptive", requested_frame_size};
+  setTableCodec("adaptive");
   FileBufferMetadataSidecarOnlyGuard sidecar_only_guard{false};
   const ChunkKey compressed_key{db_id, tb_id, 83, 0};
 
@@ -2812,6 +2963,7 @@ TEST_F(FileMgrTest, native_storage_bitcomp_codecs_checkpoint_reopen) {
   for (const std::string codec : {"bitcomp-sparse", "bitcomp-default"}) {
     SCOPED_TRACE(codec);
     NativeStorageCompressionGuard compression_guard{true, codec, frame_size};
+    setTableCodec(codec);
     const ChunkKey compressed_key{db_id, tb_id, column_id++, 0};
 
     TestHelpers::TestBuffer source_buffer{SQLTypeInfo{kINT}};
@@ -2869,7 +3021,7 @@ TEST_F(FileMgrTest, native_storage_adaptive_codec_selects_smallest_representatio
     auto file_mgr = getFileMgr();
     std::vector<std::unique_ptr<TestHelpers::TestBuffer>> codec_sources;
     const auto write_with_codec = [&](const int32_t column_id, const std::string& codec) {
-      fn::g_native_storage_compression_codec = codec;
+      setTableCodec(codec);
       codec_sources.emplace_back(
           std::make_unique<TestHelpers::TestBuffer>(SQLTypeInfo{kINT}));
       append_data(codec_sources.back().get(), data);
@@ -2908,6 +3060,7 @@ TEST_F(FileMgrTest, native_storage_adaptive_codec_selects_smallest_representatio
 
 TEST_F(FileMgrTest, native_storage_compression_fallback_allows_append) {
   NativeStorageCompressionGuard compression_guard{true, "lz4", 1024};
+  setTableCodec("lz4");
   const ChunkKey fallback_key{db_id, tb_id, 43, 0};
 
   TestHelpers::TestBuffer source_buffer{SQLTypeInfo{kINT}};
@@ -2930,6 +3083,7 @@ TEST_F(FileMgrTest, native_storage_compression_fallback_allows_append) {
 
 TEST_F(FileMgrTest, native_storage_compression_allows_append_rewrite) {
   NativeStorageCompressionGuard compression_guard{true, "lz4", 1024};
+  setTableCodec("lz4");
   const ChunkKey compressed_key{db_id, tb_id, 44, 0};
 
   TestHelpers::TestBuffer source_buffer{SQLTypeInfo{kINT}};
@@ -2964,6 +3118,7 @@ TEST_F(FileMgrTest, native_storage_compression_allows_append_rewrite) {
 
 TEST_F(FileMgrTest, native_storage_compression_batches_appends_until_checkpoint) {
   NativeStorageCompressionGuard compression_guard{true, "snappy", 1024};
+  setTableCodec("snappy");
   const ChunkKey compressed_key{db_id, tb_id, 59, 0};
 
   TestHelpers::TestBuffer source_buffer{SQLTypeInfo{kINT}};
@@ -2996,6 +3151,7 @@ TEST_F(FileMgrTest, native_storage_compression_batches_appends_until_checkpoint)
 
 TEST_F(FileMgrTest, native_storage_compression_drops_empty_rollback_page_suffix) {
   NativeStorageCompressionGuard compression_guard{true, "snappy", 64 * 1024};
+  setTableCodec("snappy");
   const ChunkKey compressed_key{db_id, tb_id, 80, 0};
 
   auto file_mgr = getFileMgr();
@@ -3025,6 +3181,7 @@ TEST_F(FileMgrTest, native_storage_compression_drops_empty_rollback_page_suffix)
 
 TEST_F(FileMgrTest, native_storage_compression_failed_rewrite_preserves_payload) {
   NativeStorageCompressionGuard compression_guard{true, "lz4", 1024};
+  setTableCodec("lz4");
   const ChunkKey compressed_key{db_id, tb_id, 53, 0};
 
   TestHelpers::TestBuffer source_buffer{SQLTypeInfo{kINT}};
@@ -3047,6 +3204,7 @@ TEST_F(FileMgrTest, native_storage_compression_failed_rewrite_preserves_payload)
 
 TEST_F(FileMgrTest, native_storage_compression_put_preserves_existing_codec) {
   NativeStorageCompressionGuard compression_guard{true, "lz4", 1024};
+  setTableCodec("lz4");
   const ChunkKey compressed_key{db_id, tb_id, 58, 0};
 
   TestHelpers::TestBuffer source_buffer{SQLTypeInfo{kINT}};
@@ -3075,6 +3233,7 @@ TEST_F(FileMgrTest, native_storage_compression_put_preserves_existing_codec) {
 
 TEST_F(FileMgrTest, native_storage_compression_snappy_reopens) {
   NativeStorageCompressionGuard compression_guard{true, "snappy", 64 * 1024};
+  setTableCodec("snappy");
   const ChunkKey compressed_key{db_id, tb_id, 48, 0};
 
   TestHelpers::TestBuffer source_buffer{SQLTypeInfo{kINT}};
@@ -3114,6 +3273,7 @@ TEST_F(FileMgrTest, native_storage_compression_reads_logical_subranges) {
     const std::string codec = codec_idx == 0 ? "lz4" : "snappy";
     SCOPED_TRACE("codec=" + codec);
     NativeStorageCompressionGuard compression_guard{true, codec, frame_size};
+    setTableCodec(codec);
     const ChunkKey compressed_key{db_id, tb_id, static_cast<int32_t>(70 + codec_idx), 0};
     TestHelpers::TestBuffer source_buffer{SQLTypeInfo{kINT}};
     append_data(&source_buffer, data);
@@ -3143,6 +3303,7 @@ TEST_F(FileMgrTest, ZeroByteReadLeavesDestinationUnchanged) {
   for (const bool compressed : {false, true}) {
     SCOPED_TRACE(compressed);
     NativeStorageCompressionGuard guard{compressed, "snappy", 1024};
+    setTableCodec(compressed ? "snappy" : "none");
     const ChunkKey key{db_id, tb_id, compressed ? 2 : 1, 0};
     TestHelpers::TestBuffer source{SQLTypeInfo{kINT}};
     std::vector<int32_t> values(4096, 73);
@@ -3166,6 +3327,7 @@ TEST_F(FileMgrTest, ZeroByteReadLeavesDestinationUnchanged) {
 
 TEST_F(FileMgrTest, native_storage_compression_rewrite_uses_explicit_codec) {
   NativeStorageCompressionGuard compression_guard{true, "snappy", 1024};
+  setTableCodec("snappy");
   const ChunkKey compressed_key{db_id, tb_id, 53, 0};
 
   TestHelpers::TestBuffer source_buffer{SQLTypeInfo{kINT}};
@@ -3178,6 +3340,7 @@ TEST_F(FileMgrTest, native_storage_compression_rewrite_uses_explicit_codec) {
   file_mgr->checkpoint();
 
   fn::g_enable_native_storage_compression = false;
+  setTableCodec("none");
   TestHelpers::TestBuffer new_buffer{SQLTypeInfo{kINT}};
   append_data(&new_buffer, data);
   const ChunkKey raw_key{db_id, tb_id, 55, 0};
@@ -3207,6 +3370,7 @@ TEST_F(FileMgrTest, native_storage_compression_rewrite_uses_explicit_codec) {
 
 TEST_F(FileMgrTest, native_storage_compression_update_preserves_existing_codec) {
   NativeStorageCompressionGuard compression_guard{true, "snappy", 1024};
+  setTableCodec("snappy");
   const ChunkKey compressed_key{db_id, tb_id, 54, 0};
 
   TestHelpers::TestBuffer source_buffer{SQLTypeInfo{kINT}};
@@ -3248,6 +3412,7 @@ TEST_F(FileMgrTest, native_storage_compression_update_preserves_existing_codec) 
 
 TEST_F(FileMgrTest, native_storage_compression_handles_reserved_first_append) {
   NativeStorageCompressionGuard compression_guard{true, "snappy", 1024};
+  setTableCodec("snappy");
   const ChunkKey compressed_key{db_id, tb_id, 52, 0};
 
   TestHelpers::TestBuffer source_buffer{SQLTypeInfo{kINT}};
@@ -3284,6 +3449,7 @@ TEST_F(FileMgrTest, native_storage_compression_handles_reserved_first_append) {
 
 TEST_F(FileMgrTest, native_storage_compression_allows_update_rewrite) {
   NativeStorageCompressionGuard compression_guard{true, "lz4", 1024};
+  setTableCodec("lz4");
   const ChunkKey compressed_key{db_id, tb_id, 45, 0};
 
   TestHelpers::TestBuffer source_buffer{SQLTypeInfo{kINT}};
@@ -3324,6 +3490,7 @@ TEST_F(FileMgrTest, native_storage_compression_allows_update_rewrite) {
 
 TEST_F(FileMgrTest, native_storage_compression_rewrite_to_uncompressed_reopens) {
   NativeStorageCompressionGuard compression_guard{true, "lz4", 16};
+  setTableCodec("lz4");
   const ChunkKey compressed_key{db_id, tb_id, 47, 0};
   constexpr size_t element_count = 4096;
 

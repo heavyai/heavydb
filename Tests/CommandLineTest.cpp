@@ -14,10 +14,15 @@
 #include <boost/algorithm/string.hpp>
 #include <boost/filesystem.hpp>
 #include <boost/process.hpp>
+#include <cstdlib>
+#include <iostream>
+#include <stdexcept>
 
 #include "Logger/Logger.h"
 #include "Shared/SysDefinitions.h"
+#include "Shared/scope.h"
 #include "TestHelpers.h"
+#include "ThriftHandler/CommandLineOptions.h"
 
 namespace bp = boost::process;
 namespace bf = boost::filesystem;
@@ -38,7 +43,60 @@ bool find_file(const path& root, const path& fileName, path& result) {
 
   return found;
 }
+
+int parse_server_option(const char* option = nullptr) {
+  const auto data = (bf::temp_directory_path() / bf::unique_path()).string();
+  if (!bf::create_directory(data)) {
+    throw std::runtime_error("Could not create a private parser data directory");
+  }
+  ScopeGuard cleanup = [&] { bf::remove_all(data); };
+  const char* argv[] = {"heavydb", "--data", data.c_str(), option, nullptr};
+  CommandLineOptions options(argv[0]);
+  if (const auto rc = options.parse_command_line(option ? 4 : 3, argv, false)) {
+    return *rc;  // Usage errors and early exits (including --help).
+  }
+  std::cerr << "effective pipeline=" << (g_enable_result_reduction_pipeline ? 1 : 0)
+            << " watchdog_rows=" << g_watchdog_max_projected_rows_per_device << ";\n";
+  return EXIT_SUCCESS;
+}
 }  // namespace
+
+class ServerOptionDeathTest : public testing::Test {
+ protected:
+  // Re-exec: the parser writes globals and some Boost defaults are read from them.
+  void SetUp() override { testing::FLAGS_gtest_death_test_style = "threadsafe"; }
+};
+
+TEST_F(ServerOptionDeathTest, Defaults) {
+  ASSERT_EXIT(std::_Exit(parse_server_option()),
+              testing::ExitedWithCode(EXIT_SUCCESS),
+              "effective pipeline=0 watchdog_rows=128000000;");
+}
+
+TEST_F(ServerOptionDeathTest, BareResultReductionPipeline) {
+  ASSERT_EXIT(std::_Exit(parse_server_option("--enable-result-reduction-pipeline")),
+              testing::ExitedWithCode(EXIT_SUCCESS),
+              "effective pipeline=1 watchdog_rows=");
+}
+
+TEST_F(ServerOptionDeathTest, ExplicitlyDisableResultReductionPipeline) {
+  ASSERT_EXIT(std::_Exit(parse_server_option("--enable-result-reduction-pipeline=false")),
+              testing::ExitedWithCode(EXIT_SUCCESS),
+              "effective pipeline=0 watchdog_rows=");
+}
+
+TEST_F(ServerOptionDeathTest, RejectRemovedGpuAlias) {
+  ASSERT_EXIT(std::_Exit(parse_server_option("--enable-gpu-result-reduction-pipeline")),
+              testing::ExitedWithCode(1),
+              "Usage Error: .*option.*enable-gpu-result-reduction-pipeline");
+}
+
+TEST_F(ServerOptionDeathTest, WatchdogRowLimitReachesExecutor) {
+  ASSERT_EXIT(
+      std::_Exit(parse_server_option("--watchdog-max-projected-rows-per-device=17003")),
+      testing::ExitedWithCode(EXIT_SUCCESS),
+      "effective pipeline=0 watchdog_rows=17003;");
+}
 
 // Class to test the initheavy executable.
 class InitDBTest : public testing::Test {
@@ -49,12 +107,17 @@ class InitDBTest : public testing::Test {
 
  protected:
   void SetUp() override {
+    bf::remove_all(temp_dir_);
+    bf::remove_all(nonexistant_dir_);
     ASSERT_FALSE(bf::exists(temp_dir_));
     ASSERT_FALSE(bf::exists(nonexistant_dir_));
     bf::create_directory(temp_dir_);
     ASSERT_TRUE(find_file(bf::relative(path("../")), "initheavy", initdb_));
   }
-  void TearDown() override { bf::remove_all(temp_dir_); }
+  void TearDown() override {
+    bf::remove_all(temp_dir_);
+    bf::remove_all(nonexistant_dir_);
+  }
 
  public:
   path get_executable() const { return initdb_; }
@@ -104,6 +167,9 @@ class CommandLineTestcase {
       std_out_string_ += std_out_line_;
     }
     while (std::getline(std_err_pipe_, std_err_line_)) {
+      if (boost::starts_with(std_err_line_, "Picked up JAVA_TOOL_OPTIONS:")) {
+        continue;
+      }
       std_err_string_ += std_err_line_;
     }
 #ifdef HAVE_ASAN

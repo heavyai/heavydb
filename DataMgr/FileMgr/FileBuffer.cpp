@@ -146,7 +146,7 @@ FileBuffer::~FileBuffer() {
 }
 
 void FileBuffer::reserve(const size_t numBytes) {
-  checkMetadataWriteAllowed();
+  checkInitialStorageWriteAllowed();
   if (isStorageCompressed()) {
     // Compressed payloads are replaced atomically after recompression. Reserving by
     // logical size would allocate unrelated raw pages and corrupt the physical layout
@@ -600,6 +600,39 @@ NativeStorageCompressionConfig configured_native_storage_compression() {
                                         g_native_storage_compression_gdeflate_level};
 }
 
+std::string canonical_table_storage_compression_codec(const std::string& codec) {
+  const auto name = normalize_native_storage_compression_codec_name(codec);
+  if (name == "auto") {
+    return "adaptive";
+  }
+  if (name == "bitcomp") {
+    return "bitcomp-sparse";
+  }
+  if (name == "none" || name == "lz4" || name == "snappy" || name == "gdeflate" ||
+      name == "bitcomp-sparse" || name == "bitcomp-default" || name == "adaptive") {
+    return name;
+  }
+  throw std::invalid_argument("Unsupported table storage compression codec: " + codec);
+}
+
+NativeStorageCompressionConfig table_storage_compression_config(
+    const std::string& codec) {
+  auto name = canonical_table_storage_compression_codec(codec);
+  if (name == "none") {
+    return {};
+  }
+  if (!g_enable_native_storage_compression) {
+    throw std::runtime_error("Table storage compression '" + name +
+                             "' requires --enable-native-storage-compression=true.");
+  }
+  NativeStorageCompressionConfig config{true,
+                                        std::move(name),
+                                        g_native_storage_compression_frame_size,
+                                        g_native_storage_compression_gdeflate_level};
+  validate_native_storage_compression_config(config);
+  return config;
+}
+
 namespace {
 void validate_compression_options(const NativeStorageCompressionConfig& config,
                                   const bool sidecar_allowed) {
@@ -731,6 +764,7 @@ StorageRewriteStats FileBuffer::rewriteStoragePayload(
                          size_,
                          epoch,
                          compression_config);
+  initial_storage_compression_.reset();
   pendingStorageCompressionConfig_.reset();
   setUpdated();
 
@@ -1830,14 +1864,6 @@ bool FileBuffer::canWriteMetadataSidecarOnly() const {
   return metadataSidecarOnly_ || initial_sidecar_metadata_;
 }
 
-void FileBuffer::checkMetadataWriteAllowed() const {
-  fm_->checkMetadataWritable();
-  if (initial_sidecar_metadata_) {
-    FileMgr::validateNewMetadata(TableMetadataPolicy::SidecarOnly,
-                                 fm_->maxRollbackEpochs());
-  }
-}
-
 bool FileBuffer::shouldWriteMetadataSidecarOnly() const {
   // A zero-page chunk would be invisible to openFiles() without a metadata page. A
   // replacement payload may still plan for sidecar-only metadata before its data pages
@@ -1863,19 +1889,12 @@ bool FileBuffer::shouldWriteCompressedPayload(
   validate_compression_options(
       compression_config,
       metadataSidecarOnly_ || g_enable_file_buffer_metadata_sidecar_only);
-  if (codec == kNativeStorageCompressionGdeflate) {
-    const bool retaining_codec = isGdeflateStorageCompressed() ||
-                                 (pendingStorageCompressionConfig_ &&
-                                  pendingStorageCompressionConfig_->codec == "gdeflate");
-    if (!canWriteMetadataSidecarOnly() || fm_->maxRollbackEpochs() != 0 ||
-        (!retaining_codec &&
-         (fm_->table_metadata_policy_.load() != TableMetadataPolicy::SidecarOnly ||
-          !g_enable_file_buffer_metadata_sidecar_only))) {
-      throw std::runtime_error(
-          "Native GDeflate storage requires sidecar-only metadata and zero rollback "
-          "epochs; enable SIDECAR_ONLY before writing new GDeflate payloads for " +
-          fm_->describeSelf());
-    }
+  if (codec == kNativeStorageCompressionGdeflate &&
+      (!canWriteMetadataSidecarOnly() || fm_->maxRollbackEpochs() != 0)) {
+    throw std::runtime_error(
+        "Native GDeflate storage requires sidecar-only metadata and zero rollback "
+        "epochs for " +
+        fm_->describeSelf());
   }
   return true;
 }
@@ -2275,6 +2294,12 @@ void FileBuffer::writeToCompressedPayload(const int8_t* src,
 }
 
 void FileBuffer::finalizePendingStorageCompression(const int32_t epoch) {
+  if (initial_storage_compression_) {
+    checkInitialStorageWriteAllowed();
+    // A partial first write (or metadata-only chunk) has no full image until flush.
+    pendingStorageCompressionConfig_.emplace(std::move(*initial_storage_compression_));
+    initial_storage_compression_.reset();
+  }
   if (!pendingStorageCompressionConfig_) {
     return;
   }
@@ -2302,23 +2327,44 @@ NativeStorageCompressionConfig FileBuffer::currentStorageCompressionConfig() con
       g_native_storage_compression_gdeflate_level};
 }
 
+void FileBuffer::checkInitialStorageWriteAllowed() const {
+  fm_->checkMetadataWritable();
+  if (initial_sidecar_metadata_) {
+    FileMgr::validateNewMetadata(TableMetadataPolicy::SidecarOnly,
+                                 fm_->maxRollbackEpochs());
+  }
+  if (initial_storage_compression_ && !g_enable_native_storage_compression) {
+    throw std::runtime_error("New table chunks with storage compression '" +
+                             initial_storage_compression_->codec +
+                             "' require --enable-native-storage-compression=true.");
+  }
+}
+
+bool FileBuffer::writeInitialStoragePayload(const int8_t* src,
+                                            const size_t num_bytes,
+                                            const size_t offset,
+                                            const int32_t epoch) {
+  checkInitialStorageWriteAllowed();
+  if (!initial_storage_compression_ || size_ || offset || !num_bytes) {
+    return false;
+  }
+  replacePhysicalPayload(src, num_bytes, epoch, *initial_storage_compression_);
+  initial_storage_compression_.reset();
+  setAppended();
+  return true;
+}
+
 void FileBuffer::append(int8_t* src,
                         const size_t numBytes,
                         const MemoryLevel srcBufferType,
                         const int32_t deviceId) {
   CHECK(srcBufferType == CPU_LEVEL) << "Unsupported Buffer type";
-  checkMetadataWriteAllowed();
   if (numBytes > std::numeric_limits<size_t>::max() - size_) {
     throw std::overflow_error("FileBuffer append size overflow");
   }
   auto epoch = getFileMgrEpoch();
-  if (g_enable_native_storage_compression && size_ == 0 && !isStorageCompressed()) {
-    const auto compression_config = configured_native_storage_compression();
-    if (shouldWriteCompressedPayload(numBytes, compression_config)) {
-      replacePhysicalPayload(src, numBytes, epoch, compression_config);
-      setAppended();
-      return;
-    }
+  if (writeInitialStoragePayload(src, numBytes, size_, epoch)) {
+    return;
   }
   setAppended();
   if (isStorageCompressed()) {
@@ -2383,21 +2429,14 @@ void FileBuffer::write(int8_t* src,
                        const MemoryLevel srcBufferType,
                        const int32_t deviceId) {
   CHECK(srcBufferType == CPU_LEVEL) << "Unsupported Buffer type";
-  checkMetadataWriteAllowed();
   if (numBytes > std::numeric_limits<size_t>::max() - offset) {
     throw std::overflow_error("FileBuffer write range overflow");
   }
   const size_t write_end = offset + numBytes;
 
   auto epoch = getFileMgrEpoch();
-  if (g_enable_native_storage_compression && offset == 0 && size_ == 0 &&
-      !isStorageCompressed()) {
-    const auto compression_config = configured_native_storage_compression();
-    if (shouldWriteCompressedPayload(numBytes, compression_config)) {
-      replacePhysicalPayload(src, numBytes, epoch, compression_config);
-      setAppended();
-      return;
-    }
+  if (writeInitialStoragePayload(src, numBytes, offset, epoch)) {
+    return;
   }
 
   bool tempIsAppended = false;

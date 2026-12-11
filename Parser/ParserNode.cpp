@@ -2131,6 +2131,12 @@ void parse_options(const rapidjson::Value& payload,
           literal_value =
               std::make_unique<StringLiteral>(unique_literal_string.release());
         }
+      } else if (itr->value.IsBool() &&
+                 (boost::iequals(*option_name, "STORAGE_COMPRESSION") ||
+                  boost::iequals(*option_name, "NATIVE_STORAGE_COMPRESSION"))) {
+        auto value =
+            std::make_unique<std::string>(itr->value.GetBool() ? "true" : "false");
+        literal_value = std::make_unique<StringLiteral>(value.release());
       } else if (itr->value.IsInt() || itr->value.IsInt64()) {
         literal_value = std::make_unique<IntLiteral>(json_i64(itr->value));
       } else if (itr->value.IsDouble()) {
@@ -2822,7 +2828,7 @@ void InsertValuesStmt::execute(const Catalog_Namespace::SessionInfo& session,
   }
   const auto td = td_with_lock();
   CHECK(td);
-  td->checkStorageMetadataWriteAllowed();
+  td->checkStorageCompressionWriteAllowed();
   Analyzer::Query query;
   analyze(catalog, query);
 
@@ -3090,14 +3096,49 @@ static const std::map<const std::string, const TableDefFuncPtr> tableDefFuncMap 
     {"storage_type"s, get_storage_type},
     {"max_rollback_epochs", get_max_rollback_epochs_def}};
 
+void validate_table_storage_policy_target(const TableDescriptor& td) {
+  if (!td.supportsStorageCompression()) {
+    throw std::runtime_error(
+        "STORAGE_COMPRESSION requires an unsharded persistent native table "
+        "and is not supported on system tables.");
+  }
+}
+
+std::string table_storage_policy(const TableDescriptor& td,
+                                 const NameValueAssign& option) {
+  validate_table_storage_policy_target(td);
+  auto codec = *validate_and_get_str(&option);
+  if (boost::iequals(codec, "true")) {
+    const auto configured = File_Namespace::configured_native_storage_compression();
+    if (!configured.enabled || configured.codec.empty() ||
+        boost::iequals(configured.codec, "none")) {
+      throw std::runtime_error(
+          "STORAGE_COMPRESSION=TRUE requires enabled native storage compression "
+          "with a configured codec.");
+    }
+    codec = configured.codec;
+  }
+  const auto config = File_Namespace::table_storage_compression_config(codec);
+  if (config.codec == "gdeflate" && td.maxRollbackEpochs != 0) {
+    throw std::runtime_error("Native GDeflate storage requires zero rollback epochs.");
+  }
+  return config.codec;
+}
+
 template <typename ApplyOption>
 void apply_create_table_options(
     TableDescriptor& td,
     const std::list<std::unique_ptr<NameValueAssign>>& options,
     ApplyOption apply_option) {
+  const NameValueAssign* compression = nullptr;
   const NameValueAssign* metadata = nullptr;
   for (const auto& option : options) {
-    if (boost::iequals(*option->get_name(), "STORAGE_METADATA")) {
+    if (boost::iequals(*option->get_name(), "STORAGE_COMPRESSION")) {
+      if (compression) {
+        throw std::runtime_error("STORAGE_COMPRESSION may be specified only once.");
+      }
+      compression = option.get();
+    } else if (boost::iequals(*option->get_name(), "STORAGE_METADATA")) {
       if (metadata) {
         throw std::runtime_error("STORAGE_METADATA may be specified only once.");
       }
@@ -3106,10 +3147,15 @@ void apply_create_table_options(
       apply_option(option);
     }
   }
-  // Retention, storage type and sharding options may follow the policy in WITH.
+  // Sharding, retention and the other storage policy can follow either option in WITH.
+  if (compression) {
+    td.storageCompression = table_storage_policy(td, *compression);
+  }
   if (metadata) {
     td.storageMetadata =
         File_Namespace::parse_table_metadata_policy(*validate_and_get_str(metadata));
+  }
+  if (metadata || td.storageCompression == "gdeflate") {
     td.validateStorageMetadataPolicy(td.storageMetadata);
   }
 }
@@ -3123,8 +3169,8 @@ void get_table_definitions(TableDescriptor& td,
         "Invalid CREATE TABLE option " + *p->get_name() +
         ". Should be FRAGMENT_SIZE, MAX_CHUNK_SIZE, PAGE_SIZE, MAX_ROLLBACK_EPOCHS, "
         "MAX_ROWS, "
-        "PARTITIONS, SHARD_COUNT, VACUUM, SORT_COLUMN, STORAGE_TYPE or "
-        "STORAGE_METADATA.");
+        "PARTITIONS, SHARD_COUNT, VACUUM, SORT_COLUMN, STORAGE_TYPE, "
+        "STORAGE_COMPRESSION or STORAGE_METADATA.");
   }
   return it->second(td, p.get(), columns);
 }
@@ -3138,7 +3184,8 @@ void get_table_definitions_for_ctas(TableDescriptor& td,
         "Invalid CREATE TABLE AS option " + *p->get_name() +
         ". Should be FRAGMENT_SIZE, MAX_CHUNK_SIZE, PAGE_SIZE, MAX_ROLLBACK_EPOCHS, "
         "MAX_ROWS, "
-        "PARTITIONS, SHARD_COUNT, VACUUM, SORT_COLUMN, STORAGE_TYPE, STORAGE_METADATA, "
+        "PARTITIONS, SHARD_COUNT, VACUUM, SORT_COLUMN, STORAGE_TYPE, "
+        "STORAGE_COMPRESSION, STORAGE_METADATA, "
         "USE_SHARED_DICTIONARIES or FORCE_GEO_COMPRESSION.");
   }
   return it->second(td, p.get(), columns);
@@ -3490,8 +3537,8 @@ void CreateTableStmt::executeDryRun(
   } else {
     td.persistenceLevel = Data_Namespace::MemoryLevel::DISK_LEVEL;
   }
-  apply_create_table_options(td, storage_options_, [&](const auto& p) {
-    get_table_definitions(td, p, columns);
+  apply_create_table_options(td, storage_options_, [&](const auto& option) {
+    get_table_definitions(td, option, columns);
   });
   if (td.shardedColumnId && !td.nShards) {
     throw std::runtime_error("SHARD_COUNT needs to be specified with SHARD_KEY.");
@@ -4202,9 +4249,6 @@ void InsertIntoTableAsSelectStmt::populateData(QueryStateProxy query_state_proxy
                                                bool for_CTAS) {
   auto const session = query_state_proxy->getConstSessionInfo();
   auto& catalog = session->getCatalog();
-  if (!td) {
-    throw std::runtime_error("Table " + table_name_ + " does not exist.");
-  }
   foreign_storage::validate_non_foreign_table_write(td);
   bool populate_table = false;
 
@@ -4233,6 +4277,9 @@ void InsertIntoTableAsSelectStmt::populateData(QueryStateProxy query_state_proxy
     return target_column_descriptors;
   };
 
+  if (!td) {
+    throw std::runtime_error("Table " + table_name_ + " does not exist.");
+  }
   bool is_temporary = table_is_temporary(td);
 
   if (validate_table) {
@@ -4246,7 +4293,7 @@ void InsertIntoTableAsSelectStmt::populateData(QueryStateProxy query_state_proxy
                                           table_name_)) {
       throw std::runtime_error("User has no insert privileges on " + table_name_ + ".");
     }
-    td->checkStorageMetadataWriteAllowed();
+    td->checkStorageCompressionWriteAllowed();
     Executor::clearExternalCaches(true, td, catalog.getCurrentDB().dbId);
 
     // only validate the select query so we get the target types
@@ -4994,8 +5041,8 @@ void CreateTableAsSelectStmt::execute(const Catalog_Namespace::SessionInfo& sess
                                        table_name_)) {
     throw std::runtime_error("User has no insert privileges on " + table_name_ + ".");
   }
-  // Refusing population must not invoke the CTAS cleanup for a pre-existing table.
-  td->checkStorageMetadataWriteAllowed();
+  // Check before the CTAS failure cleanup: refusing a write must not drop the table.
+  td->checkStorageCompressionWriteAllowed();
   try {
     populateData(query_state->createQueryStateProxy(), td, false, true);
   } catch (...) {
@@ -5121,6 +5168,33 @@ OptimizeTableStmt::OptimizeTableStmt(const rapidjson::Value& payload) {
   parse_options(payload, options_);
 }
 
+std::string OptimizeTableStmt::storageCompressionRewriteOption() const {
+  const NameValueAssign* option = nullptr;
+  for (const auto& e : options_) {
+    if (boost::iequals(*e->get_name(), "STORAGE_COMPRESSION") ||
+        boost::iequals(*e->get_name(), "NATIVE_STORAGE_COMPRESSION")) {
+      if (option) {
+        throw std::runtime_error("STORAGE_COMPRESSION may be specified only once.");
+      }
+      option = e.get();
+    }
+  }
+  if (!option) {
+    return {};
+  }
+  const auto value = boost::to_lower_copy(*validate_and_get_str(option));
+  if (value == "rewrite" || value == "current") {
+    return "current";
+  }
+  if (value == "true" || value == "1") {
+    return "true";
+  }
+  if (value == "false" || value == "0") {
+    return {};
+  }
+  return File_Namespace::canonical_table_storage_compression_codec(value);
+}
+
 namespace {
 bool user_can_access_table(const Catalog_Namespace::SessionInfo& session_info,
                            const TableDescriptor* td,
@@ -5148,12 +5222,16 @@ void OptimizeTableStmt::execute(const Catalog_Namespace::SessionInfo& session,
         return boost::iequals(*e->get_name(), "STORAGE_METADATA");
       });
   const bool rewrite_storage_metadata = metadata_option != options_.end();
+  const auto storage_compression_option = storageCompressionRewriteOption();
+  const bool rewrite_storage_payloads = !storage_compression_option.empty();
 
   const auto execute_read_lock = legacylockmgr::getExecuteReadLock();
 
   const auto td_with_lock =
       lockmgr::TableSchemaLockContainer<lockmgr::WriteLock>::acquireTableDescriptor(
-          catalog, *table_, /*populate_fragmenter=*/!rewrite_storage_metadata);
+          catalog,
+          *table_,
+          /*populate_fragmenter=*/!rewrite_storage_payloads && !rewrite_storage_metadata);
   const auto td = td_with_lock();
 
   if (!td || !user_can_access_table(session, td, AccessPrivileges::DELETE_FROM_TABLE)) {
@@ -5164,8 +5242,6 @@ void OptimizeTableStmt::execute(const Catalog_Namespace::SessionInfo& session,
     throw std::runtime_error("OPTIMIZE TABLE command is not supported on views.");
   }
 
-  auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID).get();
-  const TableOptimizer optimizer(td, executor, catalog);
   if (rewrite_storage_metadata) {
     if (options_.size() != 1) {
       throw std::runtime_error(
@@ -5180,15 +5256,48 @@ void OptimizeTableStmt::execute(const Catalog_Namespace::SessionInfo& session,
       throw std::runtime_error(
           "OPTIMIZE TABLE STORAGE_METADATA is not supported in multi-instance mode.");
     }
+  }
+  if (rewrite_storage_metadata ||
+      td->storageMetadata == File_Namespace::TableMetadataPolicy::SidecarOnly) {
+    // Vacuum, recomputation and payload rewrites can also checkpoint this table.
     td->validateStorageMetadataPolicy(td->storageMetadata);
+  }
+  auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID).get();
+  const TableOptimizer optimizer(td, executor, catalog);
+  if (rewrite_storage_metadata) {
     optimizer.rewriteStorageMetadata();
     return;
   }
-
-  // Vacuum and recomputation can also checkpoint a SIDECAR_ONLY table.
-  td->checkStorageMetadataWriteAllowed();
+  const bool vacuum_deleted_rows = shouldVacuumDeletedRows();
+  if (rewrite_storage_payloads) {
+    if (!File_Namespace::g_enable_native_storage_compression) {
+      throw std::runtime_error(
+          "OPTIMIZE TABLE with STORAGE_COMPRESSION requires "
+          "--enable-native-storage-compression=true, including rewrites to NONE.");
+    }
+    if (vacuum_deleted_rows) {
+      throw std::runtime_error(
+          "Run VACUUM and STORAGE_COMPRESSION in separate OPTIMIZE TABLE commands.");
+    }
+    validate_table_storage_policy_target(*td);
+    if (storage_compression_option == "true" && td->storageCompression == "none") {
+      throw std::runtime_error(
+          "OPTIMIZE TABLE STORAGE_COMPRESSION=TRUE requires a compressed table policy. "
+          "Use ALTER TABLE SET (STORAGE_COMPRESSION=...) first.");
+    }
+    if (storage_compression_option != "current" && storage_compression_option != "true" &&
+        storage_compression_option != td->storageCompression) {
+      throw std::runtime_error(
+          "Requested STORAGE_COMPRESSION does not match the table policy (" +
+          td->storageCompression +
+          "). Use ALTER TABLE SET (STORAGE_COMPRESSION=...) first.");
+    }
+    optimizer.rewriteStoragePayloads(
+        File_Namespace::table_storage_compression_config(td->storageCompression));
+    return;
+  }
   Executor::clearExternalCaches(true, td, catalog.getDatabaseId());
-  if (shouldVacuumDeletedRows()) {
+  if (vacuum_deleted_rows) {
     optimizer.vacuumDeletedRows();
   }
   optimizer.recomputeMetadata();
@@ -5581,8 +5690,8 @@ void AddColumnStmt::check_executable(const Catalog_Namespace::SessionInfo& sessi
 
   check_alter_table_privilege(session, td);
 
-  // ADD COLUMN backfills existing rows and can populate a new dictionary.
-  td->checkStorageMetadataWriteAllowed();
+  // ADD COLUMN backfills existing rows and can populate a new string dictionary.
+  td->checkStorageCompressionWriteAllowed();
   if (0 == coldefs_.size()) {
     coldefs_.push_back(std::move(coldef_));
   }
@@ -5768,8 +5877,6 @@ void DropColumnStmt::execute(const Catalog_Namespace::SessionInfo& session,
   }
 
   check_alter_table_privilege(session, td);
-
-  // Dropping stored columns removes chunks and checkpoints the remaining table.
   td->checkStorageMetadataWriteAllowed();
 
   // A rejected column must not leave earlier columns' policies or privileges changed.
@@ -5875,6 +5982,11 @@ void AlterTableParamStmt::execute(const Catalog_Namespace::SessionInfo& session,
   if (!td) {
     throw std::runtime_error("Table " + *table_ + " does not exist.");
   }
+  if (boost::iequals(*param_->get_name(), "STORAGE_COMPRESSION")) {
+    check_alter_table_privilege(session, td);
+    catalog.setStorageCompression(td->tableId, table_storage_policy(*td, *param_));
+    return;
+  }
   if (boost::iequals(*param_->get_name(), "STORAGE_METADATA")) {
     check_alter_table_privilege(session, td);
     const auto policy =
@@ -5904,8 +6016,8 @@ void AlterTableParamStmt::execute(const Catalog_Namespace::SessionInfo& session,
   if (param_it == param_map.end()) {
     throw std::runtime_error(param_name + " is not a settable table parameter.");
   }
-  // The catalog invalidates after checking retained metadata for MAX_ROLLBACK_EPOCHS.
-  if (param_it->second != MaxRollbackEpochs) {
+  // Catalog checks physical retention compatibility before invalidating its caches.
+  if (param_it->second != TableParamType::MaxRollbackEpochs) {
     Executor::clearExternalCaches(true, td, catalog.getDatabaseId());
   }
   switch (param_it->second) {
@@ -6016,7 +6128,7 @@ void CopyTableStmt::execute(
                                session.get_currentUser().userLoggable() +
                                " has no insert privileges for table " + *table_ + ".");
     }
-    td->checkStorageMetadataWriteAllowed();
+    td->checkStorageCompressionWriteAllowed();
 
     // invalidate cached item
     Executor::clearExternalCaches(true, td, catalog.getCurrentDB().dbId);

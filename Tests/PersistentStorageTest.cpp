@@ -9,6 +9,7 @@
 
 #include <boost/filesystem.hpp>
 #include "DataMgr/FileMgr/FileInfo.h"
+#include "DataMgr/FileMgr/GlobalFileMgr.h"
 #include "DataMgr/PersistentStorageMgr/PersistentStorageMgr.h"
 #include "DataMgrTestHelpers.h"
 #include "Shared/scope.h"
@@ -25,7 +26,6 @@ extern std::string g_gpu_input_cpu_buffer_bypass_mode;
 
 namespace File_Namespace {
 extern bool g_enable_native_storage_compression;
-extern std::string g_native_storage_compression_codec;
 extern size_t g_native_storage_compression_frame_size;
 }  // namespace File_Namespace
 
@@ -55,23 +55,22 @@ TEST_F(PersistentStorageMgrTest, ConcurrentCompressedNativeFetchesAreIndependent
   ScopeGuard cleanup = [&] { boost::filesystem::remove_all(test_data_path); };
 
   const auto saved_compression_enabled = g_enable_native_storage_compression;
-  const auto saved_compression_codec = g_native_storage_compression_codec;
   const auto saved_compression_frame_size = g_native_storage_compression_frame_size;
   const auto saved_cpu_buffer_bypass = g_enable_gpu_input_cpu_buffer_bypass;
   ScopeGuard restore_flags = [&] {
     g_enable_native_storage_compression = saved_compression_enabled;
-    g_native_storage_compression_codec = saved_compression_codec;
     g_native_storage_compression_frame_size = saved_compression_frame_size;
     g_enable_gpu_input_cpu_buffer_bypass = saved_cpu_buffer_bypass;
   };
 
   g_enable_native_storage_compression = true;
-  g_native_storage_compression_codec = "snappy";
   g_native_storage_compression_frame_size = 64 * 1024;
   g_enable_gpu_input_cpu_buffer_bypass = true;
 
   PersistentStorageMgr psm(test_data_path, 4, {});
   const ChunkKey chunk_key{7, 11, 13, 0};
+  psm.getGlobalFileMgr()->setTableStorageCompression(
+      chunk_key[CHUNK_KEY_DB_IDX], chunk_key[CHUNK_KEY_TABLE_IDX], "snappy");
   std::vector<int32_t> expected_values(256 * 1024);
   for (size_t i = 0; i < expected_values.size(); ++i) {
     expected_values[i] = static_cast<int32_t>(i % 251);
@@ -128,7 +127,6 @@ class GpuInputCpuBufferBypassTest : public testing::TestWithParam<std::string> {
     }
     boost::filesystem::remove_all(test_data_path_);
     saved_compression_enabled_ = g_enable_native_storage_compression;
-    saved_compression_codec_ = g_native_storage_compression_codec;
     saved_compression_frame_size_ = g_native_storage_compression_frame_size;
     saved_cpu_buffer_bypass_ = g_enable_gpu_input_cpu_buffer_bypass;
     saved_bypass_mode_ = g_gpu_input_cpu_buffer_bypass_mode;
@@ -156,7 +154,6 @@ class GpuInputCpuBufferBypassTest : public testing::TestWithParam<std::string> {
     }
     data_mgr_.reset();
     g_enable_native_storage_compression = saved_compression_enabled_;
-    g_native_storage_compression_codec = saved_compression_codec_;
     g_native_storage_compression_frame_size = saved_compression_frame_size_;
     g_enable_gpu_input_cpu_buffer_bypass = saved_cpu_buffer_bypass_;
     g_gpu_input_cpu_buffer_bypass_mode = saved_bypass_mode_;
@@ -167,8 +164,9 @@ class GpuInputCpuBufferBypassTest : public testing::TestWithParam<std::string> {
   std::vector<int32_t> writeChunk(const ChunkKey& key,
                                   const std::string& codec,
                                   const size_t num_values) {
-    g_enable_native_storage_compression = codec != "none";
-    g_native_storage_compression_codec = codec == "none" ? "lz4" : codec;
+    g_enable_native_storage_compression = true;
+    data_mgr_->getGlobalFileMgr()->setTableStorageCompression(
+        key[CHUNK_KEY_DB_IDX], key[CHUNK_KEY_TABLE_IDX], codec);
     std::vector<int32_t> values(num_values);
     for (size_t i = 0; i < values.size(); ++i) {
       values[i] = static_cast<int32_t>((i * (key[CHUNK_KEY_FRAGMENT_IDX] + 1)) % 251);
@@ -203,7 +201,6 @@ class GpuInputCpuBufferBypassTest : public testing::TestWithParam<std::string> {
   std::unique_ptr<Data_Namespace::DataMgr> data_mgr_;
   bool flags_saved_{false};
   bool saved_compression_enabled_{false};
-  std::string saved_compression_codec_;
   size_t saved_compression_frame_size_{0};
   bool saved_cpu_buffer_bypass_{false};
   std::string saved_bypass_mode_;
@@ -253,8 +250,9 @@ TEST_P(GpuInputCpuBufferBypassTest, CompressedChunksMatchStoredValues) {
 TEST_P(GpuInputCpuBufferBypassTest, BitcompRejectsMismatchedFrameBeforeTransfer) {
   g_enable_gpu_input_cpu_buffer_bypass = true;
   g_enable_native_storage_compression = true;
-  g_native_storage_compression_codec = "bitcomp-default";
   const ChunkKey a{7, 11, 70, 0}, b{7, 11, 71, 0};
+  data_mgr_->getGlobalFileMgr()->setTableStorageCompression(
+      a[CHUNK_KEY_DB_IDX], a[CHUNK_KEY_TABLE_IDX], "bitcomp-default");
   const std::vector<int32_t> expected_a(2048, 41), expected_b(2048, 42);
   const size_t nbytes = expected_a.size() * sizeof(int32_t);
   TestBuffer src_a{expected_a}, src_b{expected_b};

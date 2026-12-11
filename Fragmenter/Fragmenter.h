@@ -96,6 +96,7 @@ class FragmentInfo {
   }
 
   const ChunkMetadataMap& getChunkMetadataMap() const;
+  bool hasValidChunkMetadataMap() const { return synthesizedMetadataIsValid; }
 
   const ChunkMetadataMap& getChunkMetadataMapPhysical() const { return chunkMetadataMap; }
 

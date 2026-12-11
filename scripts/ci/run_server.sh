@@ -10,6 +10,7 @@
 #
 # Invoked from the nightly/weekly/concurrency workflows; also runnable via
 # `dev-tools/dev.sh test <variant>` for a test config with RUNNER=server.
+# Arguments to this script are passed to the server, not the client.
 #
 # Provide exactly one of:
 #   BINARY      - gtest binary relative to BUILD_DIR (e.g. Tests/ArrowIpcIntegrationTest).
@@ -65,14 +66,22 @@ if [ "${NO_ASLR:-false}" = "true" ]; then
   SERVER_CMD="setarch $(uname -m) -R $SERVER_CMD"
 fi
 
-echo "Starting server: $SERVER_CMD"
+echo "Starting server: $SERVER_CMD $*"
 # eval (not bare word-splitting) so quoted flags survive — e.g. heavydb's
 # --allowed-import-paths='[".."]' JSON value. Inputs are CI-controlled.
-eval "$SERVER_CMD &"
+eval "$SERVER_CMD \"\$@\" &"
 SERVER_PID=$!
-# Always stop the server, even if the test fails or the script is interrupted.
-trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
+# Do not release the CTest resource lock while the server is still shutting down.
+stop_server() {
+  kill "$SERVER_PID" 2>/dev/null || true
+  wait "$SERVER_PID" 2>/dev/null || true
+}
+trap stop_server EXIT
 sleep "$SERVER_WAIT"
+if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+  echo "ERROR: server exited before the client could run" >&2
+  exit 1
+fi
 
 rc=0
 if [ -n "${BINARY:-}" ]; then

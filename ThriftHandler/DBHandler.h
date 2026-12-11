@@ -182,6 +182,7 @@ class DBHandler : public HeavyIf {
             const File_Namespace::DiskCacheConfig& disk_cache_config,
             const bool is_new_db);
   void initialize(const bool is_new_db);
+  void startBackgroundGpuTransferWarmup();
 
   ~DBHandler() override;
 
@@ -617,8 +618,8 @@ class DBHandler : public HeavyIf {
                     std::shared_ptr<Catalog_Namespace::Catalog> cat,
                     query_state::StdLog& stdlog);
   void disconnect_impl(Catalog_Namespace::SessionInfoPtr& session_ptr);
-  void check_table_load_privileges(const Catalog_Namespace::SessionInfo& session_info,
-                                   const TableDescriptor& table);
+  void check_table_load_allowed(const Catalog_Namespace::SessionInfo& session_info,
+                                const TableDescriptor& table);
   void get_tables_impl(std::vector<std::string>& table_names,
                        const Catalog_Namespace::SessionInfo&,
                        const GetTablesType get_tables_type,
@@ -840,8 +841,19 @@ class DBHandler : public HeavyIf {
       std::vector<std::string>& table_names,
       query_state::StdLog& stdlog);
 
-  std::unique_ptr<lockmgr::AbstractLockContainer<const TableDescriptor*>>
-  prepare_loader_generic(
+  struct LoadTableLocks {
+    std::unique_ptr<lockmgr::AbstractLockContainer<const TableDescriptor*>>
+        schema_read_lock;
+    lockmgr::WriteLockBase insert_data_lock;
+
+    void load(
+        import_export::Loader& loader,
+        const std::vector<std::unique_ptr<import_export::TypedImportBuffer>>& buffers,
+        size_t num_rows,
+        const Catalog_Namespace::SessionInfo& session);
+  };
+
+  LoadTableLocks prepare_loader_generic(
       const Catalog_Namespace::SessionInfo& session_info,
       const std::string& table_name,
       size_t num_cols,

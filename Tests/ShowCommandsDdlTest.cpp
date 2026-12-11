@@ -5787,6 +5787,39 @@ TEST_F(SystemTablesTest, MemoryDetailsSystemTableCpu) {
   // clang-format on
 }
 
+TEST_F(SystemTablesTest, MemoryDetailsRefreshExcludesOwnChunks) {
+  switchToAdmin();
+  sql("CREATE TABLE test_table_1 (i INTEGER, j INTEGER);");
+  sql("INSERT INTO test_table_1 VALUES (10, 20);");
+  sql("ALTER SYSTEM CLEAR CPU MEMORY;");
+  const auto db_id = getDbId(shared::kDefaultDbName);
+  const auto table_id = getTableId("test_table_1");
+  sqlAndCompareResult("SELECT /*+ cpu_mode */ i FROM test_table_1;", {{i(10)}});
+
+  loginInformationSchema();
+  const auto info_session = getDbHandlerAndSessionId().second;
+  const std::string query =
+      "SELECT table_name, column_name, chunk_key FROM memory_details "
+      "WHERE device_type = 'CPU' AND ((database_id = " +
+      std::to_string(db_id) + " AND table_id = " + std::to_string(table_id) +
+      " AND column_name IN ('i', 'j')) OR "
+      "(database_name = 'information_schema' AND table_name = 'memory_details')) "
+      "ORDER BY column_name;";
+  ExpectedResult expected{{"test_table_1", "i", array({db_id, table_id, i(1), i(0)})}};
+  sqlAndCompareResult(query, expected);
+
+  // The first read leaves a real system-table chunk for the next refresh to remove.
+  const auto self_key = getChunkKey("memory_details", "device_type", 0);
+  ASSERT_TRUE(
+      getCatalog().getDataMgr().isBufferOnDevice(self_key, MemoryLevel::CPU_LEVEL, 0));
+  switchToAdmin();
+  sqlAndCompareResult("SELECT /*+ cpu_mode */ j FROM test_table_1;", {{i(20)}});
+
+  setSessionId(info_session);
+  expected.push_back({"test_table_1", "j", array({db_id, table_id, i(2), i(0)})});
+  sqlAndCompareResult(query, expected);
+}
+
 TEST_F(SystemTablesTest, MemoryDetailsSystemTableGpu) {
   if (!setExecuteMode(TExecuteMode::GPU)) {
     GTEST_SKIP() << "GPU is not enabled.";

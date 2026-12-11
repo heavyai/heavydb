@@ -214,6 +214,10 @@ int32_t StringDictionaryProxy::getIdOfString(const std::string& str) const {
 template <typename String>
 int32_t StringDictionaryProxy::getIdOfStringFromClient(const String& str) const {
   CHECK_GE(generation_, 0);
+  // An overlength transient cannot have a stored ID. Do not recover the storage hash.
+  if (str.size() > StringDictionary::MAX_STRLEN) {
+    return StringDictionary::INVALID_STR_ID;
+  }
   return truncate_to_generation(string_dict_->getIdOfString(str), generation_);
 }
 
