@@ -34,6 +34,7 @@
 #include <bitset>
 #include <functional>
 #include <future>
+#include <map>
 #include <numeric>
 
 size_t g_parallel_top_min = 100e3;
@@ -1609,7 +1610,6 @@ const std::vector<std::string> ResultSet::getStringDictionaryPayloadCopy(
 const std::pair<std::vector<int32_t>, std::vector<std::string>>
 ResultSet::getUniqueStringsForDictEncodedTargetCol(const size_t col_idx) const {
   const auto col_type_info = getColType(col_idx);
-  std::unordered_set<int32_t> unique_string_ids_set;
   const size_t num_entries = entryCount();
   std::vector<bool> targets_to_skip(colCount(), true);
   targets_to_skip[col_idx] = false;
@@ -1617,9 +1617,21 @@ ResultSet::getUniqueStringsForDictEncodedTargetCol(const size_t col_idx) const {
   const int64_t null_val = inline_fixed_encoding_null_val(
       col_type_info.is_array() ? col_type_info.get_elem_type() : col_type_info);
 
+  // String ids in the row buffers live in the dictionary namespace of the storage
+  // that produced each row, which is not necessarily the output column's dict key
+  // (e.g. UNION ALL results keep per-branch storages in appended_storage_, each
+  // with its own dict key, while the merged column type can advertise a different
+  // key). Group ids by the storage's dict key and resolve each group against its
+  // own proxy, matching the per-storage routing used by getString().
+  std::map<shared::StringDictKey, std::unordered_set<int32_t>>
+      unique_string_ids_per_dict_key;
   for (size_t row_idx = 0; row_idx < num_entries; ++row_idx) {
     const auto result_row = getRowAtNoTranslations(row_idx, targets_to_skip);
     if (!result_row.empty()) {
+      const auto& dict_key = findStorage(row_idx)
+                                 .storage_ptr->targets_[col_idx]
+                                 .sql_type.getStringDictKey();
+      auto& unique_string_ids_set = unique_string_ids_per_dict_key[dict_key];
       if (const auto scalar_col_val =
               boost::get<ScalarTargetValue>(&result_row[col_idx])) {
         const int32_t string_id =
@@ -1641,18 +1653,22 @@ ResultSet::getUniqueStringsForDictEncodedTargetCol(const size_t col_idx) const {
     }
   }
 
-  const size_t num_unique_strings = unique_string_ids_set.size();
-  std::vector<int32_t> unique_string_ids(num_unique_strings);
-  size_t string_idx{0};
-  for (const auto unique_string_id : unique_string_ids_set) {
-    unique_string_ids[string_idx++] = unique_string_id;
+  std::vector<int32_t> unique_string_ids;
+  std::vector<std::string> unique_strings;
+  for (const auto& [dict_key, ids_set] : unique_string_ids_per_dict_key) {
+    std::vector<int32_t> ids(ids_set.begin(), ids_set.end());
+    const auto sdp =
+        dict_key.dict_id ? row_set_mem_owner_->getOrAddStringDictProxy(
+                               dict_key, /*with_generation=*/true)
+                         : row_set_mem_owner_->getLiteralStringDictProxy();
+    CHECK(sdp);
+    auto strings = sdp->getStrings(ids);
+    unique_string_ids.insert(unique_string_ids.end(), ids.begin(), ids.end());
+    unique_strings.insert(unique_strings.end(),
+                          std::make_move_iterator(strings.begin()),
+                          std::make_move_iterator(strings.end()));
   }
-
-  const auto sdp = row_set_mem_owner_->getOrAddStringDictProxy(
-      col_type_info.getStringDictKey(), /*with_generation=*/true);
-  CHECK(sdp);
-
-  return std::make_pair(unique_string_ids, sdp->getStrings(unique_string_ids));
+  return std::make_pair(unique_string_ids, unique_strings);
 }
 
 /**
