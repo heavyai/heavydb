@@ -1357,6 +1357,7 @@ TEST(Insert, GeoInsertPromote) {
   GeoInsertTest(true);
 }
 
+
 TEST(KeyForString, KeyForString) {
   for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
     SKIP_NO_GPU();
@@ -1833,12 +1834,265 @@ class Select : public TestHelpers::TbbPrivateServerKiller {
       FAIL() << "An exception should have been thrown for this query: " << query_str;
     } catch (const std::runtime_error& e) {
       const std::string error_message{e.what()};
+
+
       EXPECT_TRUE(error_message.find(expected_error) != std::string::npos)
           << "Could not find expected error: " << expected_error
           << " in error message: " << error_message;
     }
   }
 };
+
+TEST_F(Select, GeoIntermediateResults) {
+  // Geo columns that flow through an intermediate (temporary table) result
+  // are materialized as a single FlatBuffer column. Geo functions and
+  // predicates must produce identical answers over intermediate and physical
+  // columns ("one quantity, one engine").
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    run_ddl_statement("DROP TABLE IF EXISTS geo_insert");
+    EXPECT_NO_THROW(run_ddl_statement(create_stmt));
+    EXPECT_NO_THROW(
+        run_multiple_agg(boost::algorithm::trim_copy(insert_stmt), dt));
+
+    // A LIMIT'd subquery materializes as a temporary table; the outer query
+    // reads the geo column through the FlatBuffer intermediate path.
+    const std::string subq_fmt =
+        "SELECT %s(g) FROM (SELECT %s AS g FROM geo_insert LIMIT 10) t";
+    const std::string direct_fmt = "SELECT %s(%s) FROM geo_insert";
+    auto compare = [&](const std::string& fn, const std::string& col) {
+      char q[512];
+      snprintf(q, sizeof(q), subq_fmt.c_str(), fn.c_str(), col.c_str());
+      const auto temp_rows = run_multiple_agg(q, dt);
+      snprintf(q, sizeof(q), direct_fmt.c_str(), fn.c_str(), col.c_str());
+      const auto direct_rows = run_multiple_agg(q, dt);
+      const auto temp_row = temp_rows->getNextRow(false, false);
+      const auto direct_row = direct_rows->getNextRow(false, false);
+      ASSERT_EQ(temp_row.size(), direct_row.size());
+      ASSERT_EQ(temp_row.size(), size_t(1));
+      const auto temp_val = boost::get<ScalarTargetValue>(&temp_row[0]);
+      const auto direct_val = boost::get<ScalarTargetValue>(&direct_row[0]);
+      EXPECT_EQ(*temp_val, *direct_val) << fn << "(" << col << ")";
+    };
+
+    // one value-returning function per geo encoding shape
+    compare("ST_Area", "py1");        // POLYGON: coords + ring_sizes
+    compare("ST_Area", "py2");        // MULTIPOLYGON: + poly_rings
+    compare("ST_Length", "ls1");      // LINESTRING: coords only
+    compare("ST_Length", "ls2");      // MULTILINESTRING: + linestring_sizes
+    compare("ST_X", "pt1");           // POINT (GeoPoint format, size-checked op)
+    compare("ST_Y", "pt1");           // POINT (GeoPoint format, size-checked op)
+    // MULTIPOINT (coords-only nested flatbuffer): 2-arg distance vs literal
+    {
+      const auto temp_v = v<double>(run_simple_agg(
+          "SELECT ST_Distance(g, ST_GeomFromText('POINT(0 0)')) FROM "
+          "(SELECT pt2 AS g FROM geo_insert LIMIT 10) t",
+          dt));
+      const auto direct_v = v<double>(run_simple_agg(
+          "SELECT ST_Distance(pt2, ST_GeomFromText('POINT(0 0)')) FROM "
+          "geo_insert",
+          dt));
+      EXPECT_DOUBLE_EQ(temp_v, direct_v);
+    }
+    // Part-rewrite ops that need catalog column lookups are rejected cleanly
+    // on intermediate results.
+    EXPECT_ANY_THROW(
+        run_simple_agg(
+            "SELECT ST_NPoints(g) FROM (SELECT pt1 AS g FROM geo_insert LIMIT 10) t",
+            dt));
+    // POINT (GeoPoint flatbuffer format): 2-arg distance vs literal
+    {
+      const auto temp_v = v<double>(run_simple_agg(
+          "SELECT ST_Distance(g, ST_GeomFromText('POINT(3 4)')) FROM "
+          "(SELECT pt1 AS g FROM geo_insert LIMIT 10) t",
+          dt));
+      const auto direct_v = v<double>(run_simple_agg(
+          "SELECT ST_Distance(pt1, ST_GeomFromText('POINT(3 4)')) FROM "
+          "geo_insert",
+          dt));
+      EXPECT_DOUBLE_EQ(temp_v, direct_v);
+    }
+    // Computed geometry through an intermediate: the inner projection
+    // materializes a constructor result, which must still resolve through
+    // the FlatBuffer column.
+    {
+      const auto temp_v = v<double>(run_simple_agg(
+          "SELECT ST_Area(g) FROM (SELECT ST_GeomFromText('POLYGON((0 0,1 "
+          "0,1 1,0 1,0 0))') AS g FROM geo_insert LIMIT 10) t",
+          dt));
+      const auto direct_v = v<double>(run_simple_agg(
+          "SELECT ST_Area(ST_GeomFromText('POLYGON((0 0,1 0,1 1,0 1,0 0))')) "
+          "FROM geo_insert",
+          dt));
+      EXPECT_DOUBLE_EQ(temp_v, direct_v);
+    }
+
+    // Predicate over two intermediate geo columns: bounds do not exist in
+    // the FlatBuffer layout, so codegen emits a null bounds pair and the
+    // implementation skips its bbox short-circuit.
+    {
+      const auto temp_v = v<int64_t>(run_simple_agg(
+          "SELECT COUNT(*) FROM (SELECT py1 AS g, pt1 AS p FROM geo_insert "
+          "LIMIT 10) t WHERE ST_Contains(g, p)",
+          dt));
+      const auto direct_v = v<int64_t>(run_simple_agg(
+          "SELECT COUNT(*) FROM geo_insert WHERE ST_Contains(py1, pt1)",
+          dt));
+      EXPECT_EQ(temp_v, direct_v);
+    }
+    {
+      const auto temp_v = v<int64_t>(run_simple_agg(
+          "SELECT COUNT(*) FROM (SELECT ls1 AS g, pt1 AS p FROM geo_insert "
+          "LIMIT 10) t WHERE ST_Intersects(g, p)",
+          dt));
+      const auto direct_v = v<int64_t>(run_simple_agg(
+          "SELECT COUNT(*) FROM geo_insert WHERE ST_Intersects(ls1, pt1)",
+          dt));
+      EXPECT_EQ(temp_v, direct_v);
+    }
+
+    // M2: joins over temp geo. Join output columns are themselves
+    // intermediate results, so geo projected through an equi-join is
+    // consumable; geo join predicates attempt the bbox/range hash paths
+    // (temp-geo bounds are synthesized from flatbuffer coords at build
+    // time) with the residual predicate as the verdict.
+    {
+      const auto rows = run_simple_agg(
+          "SELECT COUNT(*) FROM (SELECT py1 AS g, 1 AS k FROM geo_insert LIMIT 10) t1 "
+          "JOIN (SELECT 1 AS k FROM geo_insert) t2 ON t1.k = t2.k "
+          "WHERE ST_Area(t1.g) > 0",
+          dt);
+      EXPECT_EQ(int64_t(1), v<int64_t>(rows));
+    }
+    {
+      // ST_Intersects: pt1=(0,0) is a vertex of py1 — boundary touch counts.
+      const auto rows = run_simple_agg(
+          "SELECT COUNT(*) FROM (SELECT py1 AS g FROM geo_insert LIMIT 10) t1 "
+          "JOIN geo_insert t2 ON ST_Intersects(t1.g, t2.pt1)",
+          dt);
+      EXPECT_EQ(int64_t(1), v<int64_t>(rows));
+    }
+    // Two-row discriminator: exactly the (0,0)-vertex pair intersects;
+    // far-away rows must not produce pairs (no degenerate all-pairs join).
+    try { run_ddl_statement("DROP TABLE geo_insert2"); } catch (...) {}
+    run_ddl_statement(
+        "CREATE TABLE geo_insert2 (pt1 POINT, py1 POLYGON)");
+    run_ddl_statement(
+        "INSERT INTO geo_insert2 VALUES ('POINT(0 0)', 'POLYGON((0 0,1 0,1 1,0 1,0 0))')");
+    run_ddl_statement(
+        "INSERT INTO geo_insert2 VALUES ('POINT(100 100)', 'POLYGON((50 50,60 50,60 60,50 60,50 50))')");
+    {
+      const auto rows = run_simple_agg(
+          "SELECT COUNT(*) FROM (SELECT py1 AS g FROM geo_insert2 LIMIT 10) t1 "
+          "JOIN geo_insert2 t2 ON ST_Intersects(t1.g, t2.pt1)",
+          dt);
+      EXPECT_EQ(int64_t(1), v<int64_t>(rows));
+    }
+    {
+      // Temp poly on rte 1 — exercises the bbox-hash attempt + fallback.
+      const auto rows = run_simple_agg(
+          "SELECT COUNT(*) FROM geo_insert2 t2 "
+          "JOIN (SELECT py1 AS g FROM geo_insert2 LIMIT 10) t1 "
+          "ON ST_Intersects(t1.g, t2.pt1)",
+          dt);
+      EXPECT_EQ(int64_t(1), v<int64_t>(rows));
+    }
+    // UNION ALL over temp geo: union output is itself an intermediate,
+    // and each branch's flatbuffer column must carry the same layout so
+    // downstream geo codegen sees one compatible part contract.
+    {
+      const auto temp_v = v<int64_t>(run_simple_agg(
+          "SELECT COUNT(*) FROM (SELECT py1 AS g FROM geo_insert UNION ALL "
+          "SELECT py1 AS g FROM geo_insert) t WHERE ST_Area(g) > 0",
+          dt));
+      EXPECT_EQ(int64_t(2), temp_v);
+    }
+    {
+      const auto temp_v = v<int64_t>(run_simple_agg(
+          "SELECT COUNT(*) FROM (SELECT py1 AS g, pt1 AS p FROM geo_insert "
+          "UNION ALL SELECT py1 AS g, pt1 AS p FROM geo_insert) t "
+          "WHERE ST_Intersects(g, p)",
+          dt));
+      EXPECT_EQ(int64_t(2), temp_v);
+    }
+    {
+      // ST_DWithin — exercises the range-join rewrite (ST_Distance <= d).
+      const auto rows = run_simple_agg(
+          "SELECT COUNT(*) FROM (SELECT pt1 AS p FROM geo_insert2 LIMIT 10) t1 "
+          "JOIN geo_insert2 t2 ON ST_DWithin(t1.p, t2.pt1, 5.0)",
+          dt);
+      EXPECT_EQ(int64_t(2), v<int64_t>(rows));
+    }
+    {
+      // Temp point on rte 1 — the inner/build side of the range join.
+      // Either the hash build throws HashJoinFail (clean loop fallback)
+      // or the coords fetch must read flatbuffer items; both are
+      // correctness-preserving. Must not crash or silently miscount.
+      const auto rows = run_simple_agg(
+          "SELECT COUNT(*) FROM geo_insert2 t2 "
+          "JOIN (SELECT pt1 AS p FROM geo_insert2 LIMIT 10) t1 "
+          "ON ST_DWithin(t1.p, t2.pt1, 5.0)",
+          dt);
+      EXPECT_EQ(int64_t(2), v<int64_t>(rows));
+    }
+    // M3/M4: computed geometry (ctor results) through join probe and
+    // build sides. The inner projection materializes a constructor
+    // result as a temp flatbuffer column; the join paths must resolve
+    // it identically to passthrough columns.
+    {
+      // ctor poly on rte 0 probe side.
+      const auto rows = run_simple_agg(
+          "SELECT COUNT(*) FROM (SELECT ST_GeomFromText('POLYGON((0 0,1 "
+          "0,1 1,0 1,0 0))') AS g FROM geo_insert2) t1 "
+          "JOIN geo_insert2 t2 ON ST_Intersects(t1.g, t2.pt1)",
+          dt);
+      EXPECT_EQ(int64_t(2), v<int64_t>(rows));
+    }
+    {
+      // ctor poly on rte 1 build side: bbox hash consumes synthesized
+      // bounds decoded from the constructor-result flatbuffer.
+      const auto rows = run_simple_agg(
+          "SELECT COUNT(*) FROM geo_insert2 t2 "
+          "JOIN (SELECT ST_GeomFromText('POLYGON((0 0,1 0,1 1,0 1,0 0))') AS g "
+          "FROM geo_insert2) t1 ON ST_Intersects(t1.g, t2.pt1)",
+          dt);
+      EXPECT_EQ(int64_t(2), v<int64_t>(rows));
+    }
+    {
+      // ctor point probe side of a range join.
+      const auto rows = run_simple_agg(
+          "SELECT COUNT(*) FROM (SELECT ST_GeomFromText('POINT(0 0)') AS p "
+          "FROM geo_insert2) t1 "
+          "JOIN geo_insert2 t2 ON ST_DWithin(t1.p, t2.pt1, 5.0)",
+          dt);
+      EXPECT_EQ(int64_t(2), v<int64_t>(rows));
+    }
+    // Geo UPDATE: SET a geo column; every physical part (coords, sizes,
+    // bounds) must stay consistent for downstream reads.
+    run_multiple_agg(
+        "UPDATE geo_insert2 SET pt1 = ST_GeomFromText('POINT(7 7)') "
+        "WHERE ST_X(pt1) = 0", dt);
+    EXPECT_EQ(int64_t(1),
+              v<int64_t>(run_simple_agg(
+                  "SELECT COUNT(*) FROM geo_insert2 WHERE ST_X(pt1) = 7", dt)));
+    run_multiple_agg(
+        "UPDATE geo_insert2 SET py1 = ST_GeomFromText('POLYGON((10 10,20 "
+        "10,20 20,10 20,10 10))') WHERE ST_X(pt1) = 7", dt);
+    EXPECT_DOUBLE_EQ(
+        100.0, v<double>(run_simple_agg(
+                   "SELECT ST_Area(py1) FROM geo_insert2 WHERE ST_X(pt1) = 7", dt)));
+    // M5: GROUP BY geo is uniformly unsupported upstream (physical and
+    // temp columns throw the same "Group by geometry not supported").
+    EXPECT_ANY_THROW(run_simple_agg(
+        "SELECT COUNT(*) FROM (SELECT COUNT(*) AS n FROM (SELECT pt1 AS g "
+        "FROM geo_insert2) t GROUP BY g) u",
+        dt));
+    EXPECT_ANY_THROW(run_simple_agg(
+        "SELECT COUNT(*) FROM geo_insert2 GROUP BY pt1", dt));
+    run_ddl_statement("DROP TABLE geo_insert2");
+    run_ddl_statement("DROP TABLE geo_insert");
+  }
+}
 
 TEST_F(Select, NullWithAndOr) {
   for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
@@ -20242,6 +20496,105 @@ TEST(Update, MultiColumnInteger) {
               v<int64_t>(run_simple_agg("select sum(z) from multicoltable;", dt)));
 
     run_ddl_statement("drop table multicoltable;");
+  }
+}
+
+TEST(Update, GeoColumns) {
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+
+    run_ddl_statement("drop table if exists geo_upd;");
+    run_ddl_statement(
+        "CREATE TABLE geo_upd (i INT, pt POINT, pt2 POINT, ls LINESTRING, "
+        "mpt MULTIPOINT, mls MULTILINESTRING, py POLYGON, mpy MULTIPOLYGON) "
+        "WITH (fragment_size = 1, vacuum = 'delayed');");
+    run_ddl_statement(
+        "INSERT INTO geo_upd VALUES (1, 'POINT(0 0)', 'POINT(5 5)', "
+        "'LINESTRING(0 0,1 1)', 'MULTIPOINT(0 0,2 2)', "
+        "'MULTILINESTRING((0 0,1 1),(2 2,3 3))', "
+        "'POLYGON((0 0,1 0,1 1,0 1,0 0))', "
+        "'MULTIPOLYGON(((0 0,1 0,1 1,0 1,0 0)),((2 2,3 2,3 3,2 3,2 2)))');");
+    run_ddl_statement(
+        "INSERT INTO geo_upd VALUES (2, 'POINT(10 10)', 'POINT(7 7)', "
+        "'LINESTRING(10 10,11 11)', 'MULTIPOINT(10 10,12 12)', "
+        "'MULTILINESTRING((10 10,11 11),(12 12,13 13))', "
+        "'POLYGON((10 10,11 10,11 11,10 11,10 10))', "
+        "'MULTIPOLYGON(((10 10,11 10,11 11,10 11,10 10)),"
+        "((12 12,13 12,13 13,12 13,12 12)))');");
+
+    // U1: literal SET per geo type; bounds parts recomputed (ST_XMax reads
+    // the physical bounds column directly = U2 bounds-consistency check).
+    run_multiple_agg(
+        "UPDATE geo_upd SET ls = ST_GeomFromText('LINESTRING(0 0,4 4)') "
+        "WHERE i = 1", dt);
+    EXPECT_DOUBLE_EQ(
+        4.0, v<double>(run_simple_agg("SELECT ST_XMax(ls) FROM geo_upd WHERE i = 1", dt)));
+    run_multiple_agg(
+        "UPDATE geo_upd SET py = ST_GeomFromText('POLYGON((10 10,20 10,20 "
+        "20,10 20,10 10))') WHERE i = 1", dt);
+    EXPECT_DOUBLE_EQ(
+        20.0, v<double>(run_simple_agg("SELECT ST_XMax(py) FROM geo_upd WHERE i = 1", dt)));
+    EXPECT_DOUBLE_EQ(
+        100.0, v<double>(run_simple_agg("SELECT ST_Area(py) FROM geo_upd WHERE i = 1", dt)));
+    run_multiple_agg(
+        "UPDATE geo_upd SET mpt = ST_GeomFromText('MULTIPOINT(0 0,9 9)') "
+        "WHERE i = 1", dt);
+    EXPECT_DOUBLE_EQ(
+        9.0, v<double>(run_simple_agg("SELECT ST_XMax(mpt) FROM geo_upd WHERE i = 1", dt)));
+    run_multiple_agg(
+        "UPDATE geo_upd SET mls = ST_GeomFromText('MULTILINESTRING((0 0,5 "
+        "5),(6 6,8 8))') WHERE i = 1", dt);
+    EXPECT_DOUBLE_EQ(
+        8.0, v<double>(run_simple_agg("SELECT ST_XMax(mls) FROM geo_upd WHERE i = 1", dt)));
+    run_multiple_agg(
+        "UPDATE geo_upd SET mpy = ST_GeomFromText('MULTIPOLYGON(((0 0,1 0,1 "
+        "1,0 1,0 0)),((30 30,31 30,31 31,30 31,30 30)))') WHERE i = 1", dt);
+    EXPECT_DOUBLE_EQ(
+        31.0, v<double>(run_simple_agg("SELECT ST_XMax(mpy) FROM geo_upd WHERE i = 1", dt)));
+
+    // U3: non-literal SET sources -- sibling geo column and computed geo.
+    run_multiple_agg("UPDATE geo_upd SET pt = pt2 WHERE i = 1", dt);
+    EXPECT_DOUBLE_EQ(
+        5.0, v<double>(run_simple_agg("SELECT ST_X(pt) FROM geo_upd WHERE i = 1", dt)));
+    run_multiple_agg(
+        "UPDATE geo_upd SET pt = ST_SetSRID(pt2, 4326) WHERE i = 2", dt);
+    EXPECT_DOUBLE_EQ(
+        7.0, v<double>(run_simple_agg("SELECT ST_X(pt) FROM geo_upd WHERE i = 2", dt)));
+
+    // U4: multi-column SET, unfiltered update (all fragments;
+    // fragment_size=1 puts each row in its own fragment). NULL geo
+    // assignment is unbindable upstream -- NULL literals are untyped and
+    // ST_GeomFromText rejects typed nulls -- documented boundary, not an
+    // update-path gap.
+    EXPECT_ANY_THROW(
+        run_multiple_agg("UPDATE geo_upd SET pt = CAST(NULL AS POINT) WHERE i = 2", dt));
+    run_multiple_agg(
+        "UPDATE geo_upd SET pt = ST_GeomFromText('POINT(8 8)'), "
+        "ls = ST_GeomFromText('LINESTRING(0 0,7 7)') WHERE i = 1", dt);
+    EXPECT_DOUBLE_EQ(
+        8.0, v<double>(run_simple_agg("SELECT ST_X(pt) FROM geo_upd WHERE i = 1", dt)));
+    EXPECT_DOUBLE_EQ(
+        7.0, v<double>(run_simple_agg("SELECT ST_XMax(ls) FROM geo_upd WHERE i = 1", dt)));
+    run_multiple_agg(
+        "UPDATE geo_upd SET pt = ST_GeomFromText('POINT(3 3)')", dt);
+    EXPECT_EQ(int64_t(2), v<int64_t>(run_simple_agg(
+                              "SELECT COUNT(*) FROM geo_upd WHERE ST_X(pt) = 3", dt)));
+
+    // U3 (temp source): scalar subqueries returning geo materialize as
+    // GeoTargetValue/WKT and are rebuilt into a GeoConstant -- covers both
+    // a physical-column subquery and one routed through an intermediate.
+    run_multiple_agg(
+        "UPDATE geo_upd SET pt = (SELECT pt2 FROM geo_upd WHERE i = 2) "
+        "WHERE i = 1", dt);
+    EXPECT_DOUBLE_EQ(
+        7.0, v<double>(run_simple_agg("SELECT ST_X(pt) FROM geo_upd WHERE i = 1", dt)));
+    run_multiple_agg(
+        "UPDATE geo_upd SET pt = (SELECT g FROM (SELECT pt2 AS g FROM "
+        "geo_upd WHERE i = 2) s) WHERE i = 1", dt);
+    EXPECT_DOUBLE_EQ(
+        7.0, v<double>(run_simple_agg("SELECT ST_X(pt) FROM geo_upd WHERE i = 1", dt)));
+
+    run_ddl_statement("drop table if exists geo_upd;");
   }
 }
 

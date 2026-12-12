@@ -5,6 +5,12 @@
 
 #include "QueryEngine/JoinHashTable/BoundingBoxIntersectJoinHashTable.h"
 
+#include "Analyzer/Analyzer.h"
+#include "Geospatial/CompressionRuntime.h"
+#include "QueryEngine/Utils/FlatBuffer.h"
+#include "Shared/checked_alloc.h"
+#include <cfloat>
+
 #include "QueryEngine/CodeGenerator.h"
 #include "QueryEngine/DataRecycler/DataRecycler.h"
 #include "QueryEngine/Execute.h"
@@ -936,6 +942,140 @@ size_t BoundingBoxIntersectJoinHashTable::calculateHashTableSize(
   return hash_table_size;
 }
 
+// For a bounds GeoFlatBufferArrayVar over a temp-table geo column, the
+// fetched JoinColumn contains the flatbuffer blob — not a bounds array.
+// Materialize a synthetic DOUBLE[4] bounds column (one row per flatbuffer
+// item) so the hash build consumes real bounds exactly like a physical
+// bounds column. O(total coords), paid only when a spatial join runs.
+namespace {
+JoinColumn synthesize_bounds_join_column(
+    const JoinColumn& flatbuffer_column,
+    const shared::ColumnKey& column_key,
+    const Executor* executor,
+    std::vector<std::shared_ptr<void>>& malloc_owner) {
+  const auto geo_ti = get_column_type(column_key.column_id,
+                                      column_key.table_id,
+                                      nullptr,
+                                      executor->getTemporaryTables());
+  const bool geoint = geo_ti.get_compression() == kENCODING_GEOINT;
+  const size_t elem_bytes = geoint ? sizeof(int32_t) : sizeof(double);
+
+  auto* chunk_array = reinterpret_cast<JoinChunk*>(
+      malloc_owner
+          .emplace_back(checked_malloc(sizeof(JoinChunk) *
+                                       flatbuffer_column.num_chunks),
+                        free)
+          .get());
+  const auto* src_chunks =
+      reinterpret_cast<const JoinChunk*>(flatbuffer_column.col_chunks_buff);
+  for (size_t c = 0; c < flatbuffer_column.num_chunks; ++c) {
+    const auto& src = src_chunks[c];
+    auto* bounds = reinterpret_cast<double*>(malloc_owner
+                                                 .emplace_back(checked_malloc(src.num_elems * 4 * sizeof(double)),
+                                                               free)
+                                                 .get());
+    FlatBufferManager m{const_cast<int8_t*>(src.col_buff)};
+    for (size_t i = 0; i < src.num_elems; ++i) {
+      double* row = bounds + i * 4;
+      row[0] = row[1] = row[2] = row[3] = 0.0;
+      if (m.format() == FlatBufferFormat::GeoPointFormatId) {
+        // Fixed-size items; not reached by current poly-inner rewrites but
+        // decoded so a point-inner shape cannot silently mis-bucket.
+        const auto* values = m.get_values();
+        const int64_t item_size = m.valueByteSize();
+        if (values == nullptr || item_size <= 0) {
+          continue;
+        }
+        const auto* pt = values + static_cast<int64_t>(i) * item_size;
+        if (m.containsNullValue(pt)) {
+          continue;
+        }
+        double x, y;
+        if (geoint) {
+          const auto* coords = reinterpret_cast<const int32_t*>(pt);
+          x = Geospatial::decompress_longitude_coord_geoint32(coords[0]);
+          y = Geospatial::decompress_latitude_coord_geoint32(coords[1]);
+        } else {
+          const auto* coords = reinterpret_cast<const double*>(pt);
+          x = coords[0];
+          y = coords[1];
+        }
+        row[0] = row[2] = x;
+        row[1] = row[3] = y;
+        continue;
+      }
+      FlatBufferManager::NestedArrayItem<3> item;
+      if (m.getItem<3>(static_cast<int64_t>(i), item) !=
+              FlatBufferManager::Status::Success ||
+          item.is_null || item.values == nullptr) {
+        continue;
+      }
+      const int64_t ncoords =
+          (static_cast<int64_t>(item.nof_values) * m.getValueSize()) /
+          static_cast<int64_t>(elem_bytes);
+      double xmin = DBL_MAX, ymin = DBL_MAX, xmax = -DBL_MAX, ymax = -DBL_MAX;
+      for (int64_t k = 0; k + 1 < ncoords; k += 2) {
+        double x, y;
+        if (geoint) {
+          const auto* coords = reinterpret_cast<const int32_t*>(item.values);
+          x = Geospatial::decompress_longitude_coord_geoint32(coords[k]);
+          y = Geospatial::decompress_latitude_coord_geoint32(coords[k + 1]);
+        } else {
+          const auto* coords = reinterpret_cast<const double*>(item.values);
+          x = coords[k];
+          y = coords[k + 1];
+        }
+        xmin = std::min(xmin, x);
+        ymin = std::min(ymin, y);
+        xmax = std::max(xmax, x);
+        ymax = std::max(ymax, y);
+      }
+      if (xmin <= xmax) {
+        row[0] = xmin;
+        row[1] = ymin;
+        row[2] = xmax;
+        row[3] = ymax;
+      }
+    }
+    chunk_array[c] =
+        JoinChunk{reinterpret_cast<const int8_t*>(bounds), src.num_elems};
+  }
+  return JoinColumn{reinterpret_cast<const int8_t*>(chunk_array),
+                    sizeof(JoinChunk) * flatbuffer_column.num_chunks,
+                    flatbuffer_column.num_chunks,
+                    flatbuffer_column.num_elems,
+                    4 * sizeof(double)};
+}
+
+// Upload a host-built JoinColumn to device memory: each chunk's row buffer
+// is copied first so its device pointer can be written into the JoinChunk
+// structs, then the JoinChunk array itself is uploaded — the same layout
+// fetchJoinColumn produces for a device-fetched column.
+void upload_join_column_to_device(JoinColumn& join_column,
+                                  DeviceAllocator* dev_buff_owner) {
+  CHECK(dev_buff_owner);
+  auto* chunks = reinterpret_cast<JoinChunk*>(
+      const_cast<int8_t*>(join_column.col_chunks_buff));
+  for (size_t c = 0; c < join_column.num_chunks; ++c) {
+    const size_t bytes = chunks[c].num_elems * join_column.elem_sz;
+    if (bytes == 0) {
+      continue;
+    }
+    auto* dev_buff = dev_buff_owner->alloc(bytes);
+    dev_buff_owner->copyToDevice(
+        dev_buff, chunks[c].col_buff, bytes, "Synthesized geo bounds column");
+    chunks[c].col_buff = dev_buff;
+  }
+  auto* device_chunk_array =
+      dev_buff_owner->alloc(join_column.col_chunks_buff_sz);
+  dev_buff_owner->copyToDevice(device_chunk_array,
+                               join_column.col_chunks_buff,
+                               join_column.col_chunks_buff_sz,
+                               "Join column");
+  join_column.col_chunks_buff = device_chunk_array;
+}
+}  // namespace
+
 ColumnsForDevice BoundingBoxIntersectJoinHashTable::fetchColumnsForDevice(
     const std::vector<Fragmenter_Namespace::FragmentInfo>& fragments,
     const int device_id,
@@ -952,15 +1092,33 @@ ColumnsForDevice BoundingBoxIntersectJoinHashTable::fetchColumnsForDevice(
     if (inner_cd && inner_cd->isVirtualCol) {
       throw FailedToJoinOnVirtualColumn();
     }
+    // A bounds GeoFlatBufferArrayVar over a temp geo column is fetched as
+    // the flatbuffer blob on host, synthesized into a real DOUBLE[4] bounds
+    // column, then uploaded — the device only ever sees bounds rows.
+    const auto* fb_bounds_var =
+        dynamic_cast<const Analyzer::GeoFlatBufferArrayVar*>(inner_col);
+    const bool synth_bounds =
+        fb_bounds_var && fb_bounds_var->partIndex() ==
+                             Analyzer::GeoFlatBufferArrayVar::kBoundsPartIndex;
     join_columns.emplace_back(fetchJoinColumn(inner_col,
                                               fragments,
-                                              effective_memory_level,
+                                              synth_bounds
+                                                  ? Data_Namespace::MemoryLevel::
+                                                        CPU_LEVEL
+                                                  : effective_memory_level,
                                               device_id,
                                               chunks_owner,
                                               dev_buff_owner,
                                               malloc_owner,
                                               executor_,
                                               &column_cache_));
+    if (synth_bounds) {
+      join_columns.back() = synthesize_bounds_join_column(
+          join_columns.back(), inner_col->getColumnKey(), executor_, malloc_owner);
+      if (effective_memory_level == Data_Namespace::MemoryLevel::GPU_LEVEL) {
+        upload_join_column_to_device(join_columns.back(), dev_buff_owner);
+      }
+    }
     const auto& ti = inner_col->get_type_info();
     join_column_types.emplace_back(JoinColumnTypeInfo{static_cast<size_t>(ti.get_size()),
                                                       0,
@@ -1501,20 +1659,32 @@ llvm::Value* BoundingBoxIntersectJoinHashTable::codegenKey(const CompilationOpti
 
     if (const auto outer_geo_col = dynamic_cast<const Analyzer::ColumnVar*>(outer_geo)) {
       const auto outer_geo_col_lvs = code_generator.codegen(outer_geo_col, true, co);
-      CHECK_EQ(outer_geo_col_lvs.size(), size_t(1));
       auto column_key = outer_geo_col->getColumnKey();
-      column_key.column_id = column_key.column_id + 1;
-      const auto coords_cd = Catalog_Namespace::get_metadata_for_column(column_key);
-      CHECK(coords_cd);
+      if (column_key.table_id < 0) {
+        // temp-table geo column: flatbuffer codegen resolves the colvar to
+        // (ptr,size) per-row values — use the ptr directly, no array_buff.
+        if (outer_geo_col_lvs.size() != size_t(1)) {
+          arr_ptr = code_generator.castArrayPointer(outer_geo_col_lvs.front(),
+                                                    SQLTypeInfo(kTINYINT));
+        } else {
+          throw QueryNotSupported(
+              "Geospatial columns not yet supported in this temporary table context.");
+        }
+      } else {
+        CHECK_EQ(outer_geo_col_lvs.size(), size_t(1));
+        column_key.column_id = column_key.column_id + 1;
+        const auto coords_cd = Catalog_Namespace::get_metadata_for_column(column_key);
+        CHECK(coords_cd);
 
-      const auto array_ptr = executor_->cgen_state_->emitExternalCall(
-          "array_buff",
-          llvm::Type::getInt8PtrTy(executor_->cgen_state_->context_),
-          {outer_geo_col_lvs.front(), code_generator.posArg(outer_geo_col)});
-      CHECK(coords_cd->columnType.get_elem_type().get_type() == kTINYINT)
-          << "Bounding box intersection only supports TINYINT coordinates columns.";
-      arr_ptr = code_generator.castArrayPointer(array_ptr,
-                                                coords_cd->columnType.get_elem_type());
+        const auto array_ptr = executor_->cgen_state_->emitExternalCall(
+            "array_buff",
+            llvm::Type::getInt8PtrTy(executor_->cgen_state_->context_),
+            {outer_geo_col_lvs.front(), code_generator.posArg(outer_geo_col)});
+        CHECK(coords_cd->columnType.get_elem_type().get_type() == kTINYINT)
+            << "Bounding box intersection only supports TINYINT coordinates columns.";
+        arr_ptr = code_generator.castArrayPointer(array_ptr,
+                                                  coords_cd->columnType.get_elem_type());
+      }
     } else if (const auto outer_geo_function_operator =
                    dynamic_cast<const Analyzer::GeoOperator*>(outer_geo)) {
       // Process points dynamically constructed by geo function operators
