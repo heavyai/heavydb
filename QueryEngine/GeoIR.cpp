@@ -80,30 +80,28 @@ std::vector<llvm::Value*> CodeGenerator::codegenGeoColumnVar(
     const int coord_cols = ti.get_physical_coord_cols();
     auto* const i64_type = get_int_type(64, cgen_state_->context_);
     std::vector<llvm::Value*> geo_lvs;
-    geo_lvs.emplace_back(cgen_state_->emitExternalCall(
-        "flatbuffer_geo_coords",
-        llvm::Type::getInt8PtrTy(cgen_state_->context_),
-        {col_buf, pos}));
+    // emitCall (not emitExternalCall) so the helper bodies are cloned into
+    // the query module — a bare declaration is unresolvable on GPU and
+    // forces a CPU fallback that columnarizes the whole flatbuffer cursor.
+    geo_lvs.emplace_back(cgen_state_->emitCall("flatbuffer_geo_coords",
+                                              {col_buf, pos}));
     // the helpers return int32 (matching array_size); the geo function
     // argument convention expects int64 sizes
     geo_lvs.emplace_back(cgen_state_->ir_builder_.CreateZExt(
-        cgen_state_->emitExternalCall(
+        cgen_state_->emitCall(
             "flatbuffer_geo_coords_size",
-            get_int_type(32, cgen_state_->context_),
             {col_buf, pos, cgen_state_->llInt(log2_elem_bytes)}),
         i64_type));
     for (int i = 1; i < coord_cols; i++) {
       // Physical part i maps to sizes buffer (coord_cols - i - 1):
       // ring_sizes is innermost, poly_rings outermost.
       const int32_t sizes_level = coord_cols - i - 1;
-      geo_lvs.emplace_back(cgen_state_->emitExternalCall(
+      geo_lvs.emplace_back(cgen_state_->emitCall(
           "flatbuffer_geo_sizes",
-          llvm::Type::getInt32PtrTy(cgen_state_->context_),
           {col_buf, pos, cgen_state_->llInt(sizes_level)}));
       geo_lvs.emplace_back(cgen_state_->ir_builder_.CreateZExt(
-          cgen_state_->emitExternalCall(
+          cgen_state_->emitCall(
               "flatbuffer_geo_sizes_count",
-              get_int_type(32, cgen_state_->context_),
               {col_buf, pos, cgen_state_->llInt(sizes_level)}),
           i64_type));
     }

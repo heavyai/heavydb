@@ -686,9 +686,8 @@ llvm::Value* CodeGenerator::codegenFunctionOperNullArg(
             col_var, /*fetch_column=*/true, /*hoist_literals=*/true);
         auto is_null_lv = cgen_state_->ir_builder_.CreateICmp(
             llvm::CmpInst::ICMP_EQ,
-            cgen_state_->emitExternalCall(
+            cgen_state_->emitCall(
                 "flatbuffer_geo_coords_size",
-                get_int_type(32, cgen_state_->context_),
                 {buf, posArg(arg), cgen_state_->llInt(int64_t(0))}),
             cgen_state_->llInt(std::numeric_limits<int32_t>::min()));
         one_arg_null =
