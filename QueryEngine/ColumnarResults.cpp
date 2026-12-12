@@ -4,6 +4,7 @@
  */
 
 #include "ColumnarResults.h"
+#include "DataMgr/DataMgr.h"
 #include "Descriptors/RowSetMemoryOwner.h"
 #include "ErrorHandling.h"
 #include "Execute.h"
@@ -490,6 +491,25 @@ ColumnarResults::ColumnarResults(std::shared_ptr<RowSetMemoryOwner> row_set_mem_
     }
   }
 
+  // Guard against host OOM: columnarizing a large derived result (e.g. a
+  // flatbuffer geo column materialized from a join cursor) can request
+  // buffers far beyond free RAM, which overcommits and gets the server
+  // killed while the buffer is being filled. Fail the query cleanly instead.
+  size_t columnar_bytes_requested = 0;
+  const size_t host_mem_free = executor_->getDataMgr()->getSystemMemoryUsage().free;
+  auto alloc_column_buffer = [&](const int64_t bytes) -> int8_t* {
+    columnar_bytes_requested += bytes;
+    if (columnar_bytes_requested > host_mem_free) {
+      throw std::runtime_error(
+          "Columnarizing this result set requires " +
+          std::to_string(columnar_bytes_requested) +
+          " bytes of host memory but only " + std::to_string(host_mem_free) +
+          " bytes are available. Refusing the allocation to avoid OOM-killing "
+          "the server.");
+    }
+    return row_set_mem_owner->allocate(bytes, thread_idx_);
+  };
+
   for (size_t i = 0; i < num_columns; ++i) {
     if ((selected_column_idx_ && i != *selected_column_idx_) ||
         (!selected_columns_.empty() && !selected_columns_[i])) {
@@ -585,7 +605,7 @@ ColumnarResults::ColumnarResults(std::shared_ptr<RowSetMemoryOwner> row_set_mem_
       VLOG(1) << "Allocate " << flatbuffer_size
               << " bytes for columnarized flat buffer of " << i
               << "-th column (# values: " << values_count << ")";
-      column_buffers_[i] = row_set_mem_owner->allocate(flatbuffer_size, thread_idx_);
+      column_buffers_[i] = alloc_column_buffer(flatbuffer_size);
       FlatBufferManager m{column_buffers_[i]};
       initializeFlatBuffer(m, num_rows_, values_count, ti);
       // The column buffer will be initialized either directly or
@@ -607,7 +627,7 @@ ColumnarResults::ColumnarResults(std::shared_ptr<RowSetMemoryOwner> row_set_mem_
           num_rows_, padded_target_sizes_[i], "Columnar result byte size overflow");
       VLOG(1) << "Allocate " << buf_size << " bytes for columnarized buffer of " << i
               << "-th column (column size: " << padded_target_sizes_[i] << ")";
-      column_buffers_[i] = row_set_mem_owner->allocate(buf_size, thread_idx_);
+      column_buffers_[i] = alloc_column_buffer(buf_size);
     }
   }
 
