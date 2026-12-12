@@ -1533,8 +1533,18 @@ CodeGenerator::NullCheckCodegen::NullCheckCodegen(CgenState* cgen_state,
     is_null_lv = cgen_state->ir_builder_.CreateICmp(
         llvm::ICmpInst::ICMP_EQ, nullable_lv, cgen_state->llBool(true));
   } else {
+    // The null-sentinel literal is typed by nullable_ti (e.g. i32 NULL_INT),
+    // while the probed lv may be wider — computed-geo component sizes are
+    // i64. Narrow the lv to the sentinel type so the compare is well-formed;
+    // null sentinels are INT_MIN values whose truncation is exact, and real
+    // sizes are nonnegative and far below 2^31.
+    auto* null_const = cgen_state->inlineIntNull(nullable_ti);
+    if (nullable_lv->getType() != null_const->getType()) {
+      nullable_lv = cgen_state->ir_builder_.CreateTruncOrBitCast(
+          nullable_lv, null_const->getType());
+    }
     is_null_lv = cgen_state->ir_builder_.CreateICmp(
-        llvm::ICmpInst::ICMP_EQ, nullable_lv, cgen_state->inlineIntNull(nullable_ti));
+        llvm::ICmpInst::ICMP_EQ, nullable_lv, null_const);
   }
   CHECK(is_null_lv);
   null_check =
