@@ -109,6 +109,37 @@ std::string get_extension(const std::string& file_type) {
 }
 #endif  // HAVE_AWS_S3
 
+// GDAL versions differ in how they space GeoJSON. Keep whitespace inside
+// strings significant.
+std::string remove_json_whitespace(std::string_view line) {
+  std::string result;
+  result.reserve(line.size());
+  bool in_string = false;
+  bool escaped = false;
+  for (const char ch : line) {
+    if (in_string) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch == '\\') {
+        escaped = true;
+      } else if (ch == '"') {
+        in_string = false;
+      }
+    } else if (ch == '"') {
+      in_string = true;
+    } else if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+      continue;
+    }
+    result.push_back(ch);
+  }
+  return result;
+}
+
+TEST(GeoJsonExportComparison, PreservesWhitespaceInsideStrings) {
+  EXPECT_EQ(remove_json_whitespace(R"({ "text": "a \"b c" , "value": 4 })"),
+            R"({"text":"a \"b c","value":4})");
+}
+
 std::string repeat_regex(size_t repeat_count, const std::string& regex) {
   std::string repeated_regex;
   for (size_t i = 0; i < repeat_count; i++) {
@@ -5371,6 +5402,17 @@ class ExportTest : public ImportTestGDAL {
       auto actual_reference_file = "../../Tests/Export/QueryExport/datafiles/" + file;
       auto exported_lines = readTextFile(actual_exported_file, compression);
       auto reference_lines = readTextFile(actual_reference_file, compression);
+      auto path = boost::filesystem::path(file);
+      if (compression != Compression::kNone) {
+        path.replace_extension();
+      }
+      if (path.extension() == ".geojson" || path.extension() == ".json") {
+        for (auto* lines : {&exported_lines, &reference_lines}) {
+          for (auto& line : *lines) {
+            line = remove_json_whitespace(line);
+          }
+        }
+      }
       // sort lines to account for query output order non-determinism
       std::sort(exported_lines.begin(), exported_lines.end());
       std::sort(reference_lines.begin(), reference_lines.end());
