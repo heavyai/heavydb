@@ -110,12 +110,24 @@ TEST_F(TableTest, InsertWithCache) {
 
   sqlAndCompareResult("SELECT * FROM " + default_table_name + ";", {});
   sql("INSERT INTO " + default_table_name + " VALUES(1);");
-  ASSERT_NE(cache_->getCachedChunkIfExists(key1), nullptr);
+  {
+    auto* cached = cache_->getCachedChunkIfExists(key1);
+    ASSERT_NE(cached, nullptr);
+    cached->unPin();
+  }
   ASSERT_EQ(cache_->getCachedChunkIfExists(key2), nullptr);
 
   sql("INSERT INTO " + default_table_name + " VALUES(2);");
-  ASSERT_NE(cache_->getCachedChunkIfExists(key1), nullptr);
-  ASSERT_NE(cache_->getCachedChunkIfExists(key2), nullptr);
+  {
+    auto* cached = cache_->getCachedChunkIfExists(key1);
+    ASSERT_NE(cached, nullptr);
+    cached->unPin();
+  }
+  {
+    auto* cached = cache_->getCachedChunkIfExists(key2);
+    ASSERT_NE(cached, nullptr);
+    cached->unPin();
+  }
 
   sqlAndCompareResult("SELECT * FROM " + default_table_name + ";", {{i(1)}, {i(2)}});
 }
@@ -152,7 +164,11 @@ TEST_F(TableTest, RecoverCache_All) {
   const ChunkKey key1{table_key[0], table_key[1], 1, 0};
   sqlAndCompareResult("SELECT * FROM " + default_table_name + ";", {{i(1)}});
   resetStorageManagerAndClearTableMemory(table_key, File_Namespace::DiskCacheLevel::all);
-  ASSERT_NE(cache_->getCachedChunkIfExists(key1), nullptr);
+  {
+    auto* cached = cache_->getCachedChunkIfExists(key1);
+    ASSERT_NE(cached, nullptr);
+    cached->unPin();
+  }
   sqlAndCompareResult("SELECT * FROM " + default_table_name + ";", {{i(1)}});
 }
 
@@ -165,7 +181,11 @@ TEST_F(TableTest, RecoverCache_NonFSI) {
   sqlAndCompareResult("SELECT * FROM " + default_table_name + ";", {{i(1)}});
   resetStorageManagerAndClearTableMemory(table_key,
                                          File_Namespace::DiskCacheLevel::non_fsi);
-  ASSERT_NE(cache_->getCachedChunkIfExists(key1), nullptr);
+  {
+    auto* cached = cache_->getCachedChunkIfExists(key1);
+    ASSERT_NE(cached, nullptr);
+    cached->unPin();
+  }
   sqlAndCompareResult("SELECT * FROM " + default_table_name + ";", {{i(1)}});
   sqlDropTable();
   resetStorageManagerAndClearTableMemory(table_key, File_Namespace::DiskCacheLevel::all);

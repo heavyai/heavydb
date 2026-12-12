@@ -82,6 +82,15 @@ class CachingFileMgrTest : public testing::Test {
     return cfm;
   }
 
+  // getBuffer returns a pinned buffer; this helper reads its page count and
+  // releases the pin so the buffer stays evictable.
+  size_t getPageCount(fn::CachingFileMgr& cfm, const ChunkKey& key) {
+    auto* buf = cfm.getBuffer(key);
+    auto count = buf->pageCount();
+    buf->unPin();
+    return count;
+  }
+
   void validatePageInfo(const fn::FileBuffer* buf,
                         const size_t num_pages,
                         const size_t num_page_versions,
@@ -193,6 +202,7 @@ TEST_F(CachingFileMgrTest, InitializeFromCheckpointedData) {
   ASSERT_EQ(buffer->size(), 4U);
   buffer->read(read_buffer.data(), 4);
   ASSERT_EQ(read_buffer, small_buffer_);
+  buffer->unPin();
 }
 
 TEST_F(CachingFileMgrTest, ReopenUsesDiskCachePagesWithTableManifestsOnOrOff) {
@@ -249,6 +259,7 @@ TEST_F(CachingFileMgrTest, InitializeFromPartiallyCheckpointedData) {
   ASSERT_EQ(buffer->size(), 4U);
   buffer->read(read_buffer.data(), small_buffer_size_);
   ASSERT_EQ(read_buffer, small_buffer_);
+  buffer->unPin();
 }
 
 TEST_F(CachingFileMgrTest, InitializeFromPartiallyFreedDataLastPage) {
@@ -256,12 +267,14 @@ TEST_F(CachingFileMgrTest, InitializeFromPartiallyFreedDataLastPage) {
     auto temp_cfm = initializeCFM(2);
     auto buffer = temp_cfm->getBuffer(key_);
     buffer->freePage(buffer->getMultiPage().back().current().page);
+    buffer->unPin();
   }
   auto cfm = initializeCFM();
   auto buffer = cfm->getBuffer(key_);
   ASSERT_EQ(buffer->size(), (page_data_size_)*2);
   ASSERT_EQ(buffer->pageCount(), 0U);
   ASSERT_EQ(buffer->numMetadataPages(), 1U);
+  buffer->unPin();
 }
 
 TEST_F(CachingFileMgrTest, InitializeFromPartiallyFreedDataFirstPage) {
@@ -269,12 +282,14 @@ TEST_F(CachingFileMgrTest, InitializeFromPartiallyFreedDataFirstPage) {
     auto temp_cfm = initializeCFM(2);
     auto buffer = temp_cfm->getBuffer(key_);
     buffer->freePage(buffer->getMultiPage().front().current().page);
+    buffer->unPin();
   }
   auto cfm = initializeCFM();
   auto buffer = cfm->getBuffer(key_);
   ASSERT_EQ(buffer->size(), (page_data_size_)*2);
   ASSERT_EQ(buffer->pageCount(), 0U);
   ASSERT_EQ(buffer->numMetadataPages(), 1U);
+  buffer->unPin();
 }
 
 TEST_F(CachingFileMgrTest, InitializeDiscardsCompressedChunkWithInteriorHole) {
@@ -321,6 +336,7 @@ TEST_F(CachingFileMgrTest, InitializeFromFreedMetadata) {
     auto temp_cfm = initializeCFM(2);
     auto buffer = temp_cfm->getBuffer(key_);
     buffer->freePage(buffer->getMetadataPage().current().page);
+    buffer->unPin();
   }
   auto cfm = initializeCFM();
   ASSERT_FALSE(cfm->isBufferOnDevice(key_));
@@ -363,9 +379,9 @@ TEST_F(ChunkEvictionTest, SameTable) {
   writePages(*cfm, {1, 1, 1, 1}, 128);
   writePages(*cfm, {1, 1, 1, 2}, 128);
   writePages(*cfm, {1, 1, 1, 3}, 128);
-  ASSERT_EQ(cfm->getBuffer({1, 1, 1, 1})->pageCount(), 0U);
-  ASSERT_EQ(cfm->getBuffer({1, 1, 1, 2})->pageCount(), 128U);
-  ASSERT_EQ(cfm->getBuffer({1, 1, 1, 3})->pageCount(), 128U);
+  ASSERT_EQ(getPageCount(*cfm, {1, 1, 1, 1}), 0U);
+  ASSERT_EQ(getPageCount(*cfm, {1, 1, 1, 2}), 128U);
+  ASSERT_EQ(getPageCount(*cfm, {1, 1, 1, 3}), 128U);
 }
 
 TEST_F(ChunkEvictionTest, LargeChunk) {
@@ -374,9 +390,9 @@ TEST_F(ChunkEvictionTest, LargeChunk) {
   writePages(*cfm, {1, 1, 1, 2}, 128);
   writePages(*cfm, {1, 1, 1, 3}, 256);
   writePages(*cfm, {1, 1, 1, 1}, 64);
-  ASSERT_EQ(cfm->getBuffer({1, 1, 1, 1})->pageCount(), 64U);
-  ASSERT_EQ(cfm->getBuffer({1, 1, 1, 2})->pageCount(), 0U);
-  ASSERT_EQ(cfm->getBuffer({1, 1, 1, 3})->pageCount(), 0U);
+  ASSERT_EQ(getPageCount(*cfm, {1, 1, 1, 1}), 64U);
+  ASSERT_EQ(getPageCount(*cfm, {1, 1, 1, 2}), 0U);
+  ASSERT_EQ(getPageCount(*cfm, {1, 1, 1, 3}), 0U);
 }
 
 TEST_F(ChunkEvictionTest, ChunkReusesPagesIfOverwritten) {
@@ -388,6 +404,7 @@ TEST_F(ChunkEvictionTest, ChunkReusesPagesIfOverwritten) {
   std::vector<int8_t> vec(4);
   buf->read(vec.data(), 4);
   ASSERT_EQ(vec, std::vector<int8_t>(4, 64));
+  buf->unPin();
 }
 
 TEST_F(ChunkEvictionTest, MultipleTables) {
@@ -395,23 +412,23 @@ TEST_F(ChunkEvictionTest, MultipleTables) {
   writePages(*cfm, {1, 1, 1, 1}, 128);
   writePages(*cfm, {1, 2, 1, 1}, 128);
   writePages(*cfm, {1, 1, 1, 2}, 128);
-  ASSERT_EQ(cfm->getBuffer({1, 1, 1, 1})->pageCount(), 0U);
-  ASSERT_EQ(cfm->getBuffer({1, 2, 1, 1})->pageCount(), 128U);
-  ASSERT_EQ(cfm->getBuffer({1, 1, 1, 2})->pageCount(), 128U);
+  ASSERT_EQ(getPageCount(*cfm, {1, 1, 1, 1}), 0U);
+  ASSERT_EQ(getPageCount(*cfm, {1, 2, 1, 1}), 128U);
+  ASSERT_EQ(getPageCount(*cfm, {1, 1, 1, 2}), 128U);
 }
 
 TEST_F(ChunkEvictionTest, MetadataOnlyChunkInQueue) {
   auto cfm = initializeCFM();
   cfm->createBuffer({1, 1, 1, 1});  // No chunk data
   writePages(*cfm, {1, 1, 1, 2}, 256);
-  ASSERT_EQ(cfm->getBuffer({1, 1, 1, 1})->pageCount(), 0U);
-  ASSERT_EQ(cfm->getBuffer({1, 1, 1, 2})->pageCount(), 256U);
+  ASSERT_EQ(getPageCount(*cfm, {1, 1, 1, 1}), 0U);
+  ASSERT_EQ(getPageCount(*cfm, {1, 1, 1, 2}), 256U);
   // If we don't handle empty chunks correctly, i.e. skip them, then we will crash on this
   // line as the cache tries to evict a chunk with no data.
   writePages(*cfm, {1, 1, 1, 3}, 1);
-  ASSERT_EQ(cfm->getBuffer({1, 1, 1, 1})->pageCount(), 0U);
-  ASSERT_EQ(cfm->getBuffer({1, 1, 1, 2})->pageCount(), 0U);
-  ASSERT_EQ(cfm->getBuffer({1, 1, 1, 3})->pageCount(), 1U);
+  ASSERT_EQ(getPageCount(*cfm, {1, 1, 1, 1}), 0U);
+  ASSERT_EQ(getPageCount(*cfm, {1, 1, 1, 2}), 0U);
+  ASSERT_EQ(getPageCount(*cfm, {1, 1, 1, 3}), 1U);
 }
 
 // Test how metadata is evicted - metadata is evicted on the table-level.
