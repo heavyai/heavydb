@@ -201,6 +201,59 @@ std::vector<llvm::Value*> CodeGenerator::codegenColVar(const Analyzer::ColumnVar
     return {pos_arg};
   }
   const auto& col_ti = col_var->get_type_info();
+  if (const auto fb_var =
+          dynamic_cast<const Analyzer::GeoFlatBufferArrayVar*>(col_var)) {
+    // One encoding part of a FlatBuffer-materialized temp geo column,
+    // resolved to the row's (ptr,size) pair like a physical array column.
+    const auto part_idx = fb_var->partIndex();
+    if (part_idx == Analyzer::GeoFlatBufferArrayVar::kBoundsPartIndex) {
+      return {llvm::ConstantPointerNull::get(
+                  llvm::Type::getDoublePtrTy(cgen_state_->context_)),
+              cgen_state_->llInt(int32_t(0))};
+    }
+    if (part_idx == 0) {
+      return {cgen_state_->emitCall("flatbuffer_geo_coords",
+                                    {col_byte_stream, pos_arg}),
+              cgen_state_->emitCall(
+                  "flatbuffer_geo_coords_size",
+                  {col_byte_stream, pos_arg, cgen_state_->llInt(int64_t(0))})};
+    }
+    const int32_t sizes_level = fb_var->coordCols() - part_idx - 1;
+    return {cgen_state_->emitCall(
+                "flatbuffer_geo_sizes",
+                {col_byte_stream, pos_arg, cgen_state_->llInt(sizes_level)}),
+            cgen_state_->emitCall(
+                "flatbuffer_geo_sizes_count",
+                {col_byte_stream, pos_arg, cgen_state_->llInt(sizes_level)})};
+  }
+  if (col_ti.is_geometry() && column_key.table_id <= 0) {
+    // Temp-table geo columns are materialized as a single FlatBuffer varlen
+    // column. Emit already row-resolved (ptr,size) part values matching the
+    // convention geo operator codegenLoads expects for non-column operands
+    // (int32 sizes; coords size is a byte count). emitCall (not
+    // emitExternalCall) so the helper bodies are cloned into the query
+    // module — a bare declaration is unresolvable on GPU and forces a CPU
+    // fallback that columnarizes the whole flatbuffer cursor.
+    const int coord_cols = col_ti.get_physical_coord_cols();
+    std::vector<llvm::Value*> geo_lvs;
+    geo_lvs.emplace_back(cgen_state_->emitCall("flatbuffer_geo_coords",
+                                              {col_byte_stream, pos_arg}));
+    geo_lvs.emplace_back(cgen_state_->emitCall(
+        "flatbuffer_geo_coords_size",
+        {col_byte_stream, pos_arg, cgen_state_->llInt(int64_t(0))}));
+    for (int i = 1; i < coord_cols; i++) {
+      // Physical part i maps to sizes buffer (coord_cols - i - 1):
+      // ring_sizes is innermost, poly_rings outermost.
+      const int32_t sizes_level = coord_cols - i - 1;
+      geo_lvs.emplace_back(cgen_state_->emitCall(
+          "flatbuffer_geo_sizes",
+          {col_byte_stream, pos_arg, cgen_state_->llInt(sizes_level)}));
+      geo_lvs.emplace_back(cgen_state_->emitCall(
+          "flatbuffer_geo_sizes_count",
+          {col_byte_stream, pos_arg, cgen_state_->llInt(sizes_level)}));
+    }
+    return geo_lvs;
+  }
   if (col_ti.is_string() && col_ti.get_compression() == kENCODING_NONE) {
     const auto varlen_str_column_lvs =
         codegenVariableLengthStringColVar(col_byte_stream, pos_arg);

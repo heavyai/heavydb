@@ -693,29 +693,36 @@ llvm::Value* RangeJoinHashTable::codegenKey(const CompilationOptions& co,
     llvm::Value* arr_ptr{nullptr};
     // prepare point column (arr) ptr to generate code for hash table key
     if (auto outer_col_var = dynamic_cast<const Analyzer::ColumnVar*>(outer_col)) {
-      const auto col_lvs = code_generator.codegen(outer_col, true, co);
-      CHECK_EQ(col_lvs.size(), size_t(1));
       auto column_key = outer_col_var->getColumnKey();
+      const auto col_lvs = code_generator.codegen(outer_col, true, co);
       if (column_key.table_id < 0) {
-        // todo: relax this
-        throw QueryNotSupported(
-            "Geospatial columns not yet supported in this temporary table context.");
-      }
-      column_key.column_id = column_key.column_id + 1;
-      const auto coords_cd = Catalog_Namespace::get_metadata_for_column(column_key);
-      CHECK(coords_cd);
-      const auto coords_ti = coords_cd->columnType;
+        // temp-table geo column: flatbuffer codegen resolves the colvar to
+        // (ptr,size) per-row values — use the ptr directly, no array_buff.
+        if (col_lvs.size() != size_t(1)) {
+          arr_ptr = code_generator.castArrayPointer(col_lvs.front(),
+                                                    SQLTypeInfo(kTINYINT));
+        } else {
+          throw QueryNotSupported(
+              "Geospatial columns not yet supported in this temporary table context.");
+        }
+      } else {
+        CHECK_EQ(col_lvs.size(), size_t(1));
+        column_key.column_id = column_key.column_id + 1;
+        const auto coords_cd = Catalog_Namespace::get_metadata_for_column(column_key);
+        CHECK(coords_cd);
+        const auto coords_ti = coords_cd->columnType;
 
-      const auto array_buff_ptr = executor_->cgen_state_->emitExternalCall(
-          "array_buff",
-          llvm::Type::getInt8PtrTy(executor_->cgen_state_->context_),
-          {col_lvs.front(), code_generator.posArg(outer_col)});
-      CHECK(array_buff_ptr);
-      CHECK(coords_ti.get_elem_type().get_type() == kTINYINT)
-          << "Only TINYINT coordinates columns are supported in bounding box "
-             "intersection.";
-      arr_ptr =
-          code_generator.castArrayPointer(array_buff_ptr, coords_ti.get_elem_type());
+        const auto array_buff_ptr = executor_->cgen_state_->emitExternalCall(
+            "array_buff",
+            llvm::Type::getInt8PtrTy(executor_->cgen_state_->context_),
+            {col_lvs.front(), code_generator.posArg(outer_col)});
+        CHECK(array_buff_ptr);
+        CHECK(coords_ti.get_elem_type().get_type() == kTINYINT)
+            << "Only TINYINT coordinates columns are supported in bounding box "
+               "intersection.";
+        arr_ptr =
+            code_generator.castArrayPointer(array_buff_ptr, coords_ti.get_elem_type());
+      }
     } else if (auto geo_expr_outer_col =
                    dynamic_cast<const Analyzer::GeoOperator*>(outer_col)) {
       const auto geo_expr_name = geo_expr_outer_col->getName();
