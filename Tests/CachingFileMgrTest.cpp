@@ -10,9 +10,11 @@
  */
 
 #include <gtest/gtest.h>
+#include <atomic>
 #include <boost/filesystem.hpp>
 #include <fstream>
 #include <iostream>
+#include <thread>
 
 #include "DataMgr/FileMgr/CachingFileMgr.h"
 #include "DataMgrTestHelpers.h"
@@ -80,6 +82,15 @@ class CachingFileMgrTest : public testing::Test {
       writePages(*cfm, key_, num_pages);
     }
     return cfm;
+  }
+
+  // getBuffer returns a pinned buffer; this helper reads its page count and
+  // releases the pin so the buffer stays evictable.
+  size_t getPageCount(fn::CachingFileMgr& cfm, const ChunkKey& key) {
+    auto* buf = cfm.getBuffer(key);
+    auto count = buf->pageCount();
+    buf->unPin();
+    return count;
   }
 
   void validatePageInfo(const fn::FileBuffer* buf,
@@ -193,6 +204,7 @@ TEST_F(CachingFileMgrTest, InitializeFromCheckpointedData) {
   ASSERT_EQ(buffer->size(), 4U);
   buffer->read(read_buffer.data(), 4);
   ASSERT_EQ(read_buffer, small_buffer_);
+  buffer->unPin();
 }
 
 TEST_F(CachingFileMgrTest, ReopenUsesDiskCachePagesWithTableManifestsOnOrOff) {
@@ -249,6 +261,7 @@ TEST_F(CachingFileMgrTest, InitializeFromPartiallyCheckpointedData) {
   ASSERT_EQ(buffer->size(), 4U);
   buffer->read(read_buffer.data(), small_buffer_size_);
   ASSERT_EQ(read_buffer, small_buffer_);
+  buffer->unPin();
 }
 
 TEST_F(CachingFileMgrTest, InitializeFromPartiallyFreedDataLastPage) {
@@ -256,12 +269,14 @@ TEST_F(CachingFileMgrTest, InitializeFromPartiallyFreedDataLastPage) {
     auto temp_cfm = initializeCFM(2);
     auto buffer = temp_cfm->getBuffer(key_);
     buffer->freePage(buffer->getMultiPage().back().current().page);
+    buffer->unPin();
   }
   auto cfm = initializeCFM();
   auto buffer = cfm->getBuffer(key_);
   ASSERT_EQ(buffer->size(), (page_data_size_)*2);
   ASSERT_EQ(buffer->pageCount(), 0U);
   ASSERT_EQ(buffer->numMetadataPages(), 1U);
+  buffer->unPin();
 }
 
 TEST_F(CachingFileMgrTest, InitializeFromPartiallyFreedDataFirstPage) {
@@ -269,12 +284,14 @@ TEST_F(CachingFileMgrTest, InitializeFromPartiallyFreedDataFirstPage) {
     auto temp_cfm = initializeCFM(2);
     auto buffer = temp_cfm->getBuffer(key_);
     buffer->freePage(buffer->getMultiPage().front().current().page);
+    buffer->unPin();
   }
   auto cfm = initializeCFM();
   auto buffer = cfm->getBuffer(key_);
   ASSERT_EQ(buffer->size(), (page_data_size_)*2);
   ASSERT_EQ(buffer->pageCount(), 0U);
   ASSERT_EQ(buffer->numMetadataPages(), 1U);
+  buffer->unPin();
 }
 
 TEST_F(CachingFileMgrTest, InitializeDiscardsCompressedChunkWithInteriorHole) {
@@ -321,6 +338,7 @@ TEST_F(CachingFileMgrTest, InitializeFromFreedMetadata) {
     auto temp_cfm = initializeCFM(2);
     auto buffer = temp_cfm->getBuffer(key_);
     buffer->freePage(buffer->getMetadataPage().current().page);
+    buffer->unPin();
   }
   auto cfm = initializeCFM();
   ASSERT_FALSE(cfm->isBufferOnDevice(key_));
@@ -363,9 +381,9 @@ TEST_F(ChunkEvictionTest, SameTable) {
   writePages(*cfm, {1, 1, 1, 1}, 128);
   writePages(*cfm, {1, 1, 1, 2}, 128);
   writePages(*cfm, {1, 1, 1, 3}, 128);
-  ASSERT_EQ(cfm->getBuffer({1, 1, 1, 1})->pageCount(), 0U);
-  ASSERT_EQ(cfm->getBuffer({1, 1, 1, 2})->pageCount(), 128U);
-  ASSERT_EQ(cfm->getBuffer({1, 1, 1, 3})->pageCount(), 128U);
+  ASSERT_EQ(getPageCount(*cfm, {1, 1, 1, 1}), 0U);
+  ASSERT_EQ(getPageCount(*cfm, {1, 1, 1, 2}), 128U);
+  ASSERT_EQ(getPageCount(*cfm, {1, 1, 1, 3}), 128U);
 }
 
 TEST_F(ChunkEvictionTest, LargeChunk) {
@@ -374,9 +392,9 @@ TEST_F(ChunkEvictionTest, LargeChunk) {
   writePages(*cfm, {1, 1, 1, 2}, 128);
   writePages(*cfm, {1, 1, 1, 3}, 256);
   writePages(*cfm, {1, 1, 1, 1}, 64);
-  ASSERT_EQ(cfm->getBuffer({1, 1, 1, 1})->pageCount(), 64U);
-  ASSERT_EQ(cfm->getBuffer({1, 1, 1, 2})->pageCount(), 0U);
-  ASSERT_EQ(cfm->getBuffer({1, 1, 1, 3})->pageCount(), 0U);
+  ASSERT_EQ(getPageCount(*cfm, {1, 1, 1, 1}), 64U);
+  ASSERT_EQ(getPageCount(*cfm, {1, 1, 1, 2}), 0U);
+  ASSERT_EQ(getPageCount(*cfm, {1, 1, 1, 3}), 0U);
 }
 
 TEST_F(ChunkEvictionTest, ChunkReusesPagesIfOverwritten) {
@@ -388,6 +406,7 @@ TEST_F(ChunkEvictionTest, ChunkReusesPagesIfOverwritten) {
   std::vector<int8_t> vec(4);
   buf->read(vec.data(), 4);
   ASSERT_EQ(vec, std::vector<int8_t>(4, 64));
+  buf->unPin();
 }
 
 TEST_F(ChunkEvictionTest, MultipleTables) {
@@ -395,23 +414,23 @@ TEST_F(ChunkEvictionTest, MultipleTables) {
   writePages(*cfm, {1, 1, 1, 1}, 128);
   writePages(*cfm, {1, 2, 1, 1}, 128);
   writePages(*cfm, {1, 1, 1, 2}, 128);
-  ASSERT_EQ(cfm->getBuffer({1, 1, 1, 1})->pageCount(), 0U);
-  ASSERT_EQ(cfm->getBuffer({1, 2, 1, 1})->pageCount(), 128U);
-  ASSERT_EQ(cfm->getBuffer({1, 1, 1, 2})->pageCount(), 128U);
+  ASSERT_EQ(getPageCount(*cfm, {1, 1, 1, 1}), 0U);
+  ASSERT_EQ(getPageCount(*cfm, {1, 2, 1, 1}), 128U);
+  ASSERT_EQ(getPageCount(*cfm, {1, 1, 1, 2}), 128U);
 }
 
 TEST_F(ChunkEvictionTest, MetadataOnlyChunkInQueue) {
   auto cfm = initializeCFM();
   cfm->createBuffer({1, 1, 1, 1});  // No chunk data
   writePages(*cfm, {1, 1, 1, 2}, 256);
-  ASSERT_EQ(cfm->getBuffer({1, 1, 1, 1})->pageCount(), 0U);
-  ASSERT_EQ(cfm->getBuffer({1, 1, 1, 2})->pageCount(), 256U);
+  ASSERT_EQ(getPageCount(*cfm, {1, 1, 1, 1}), 0U);
+  ASSERT_EQ(getPageCount(*cfm, {1, 1, 1, 2}), 256U);
   // If we don't handle empty chunks correctly, i.e. skip them, then we will crash on this
   // line as the cache tries to evict a chunk with no data.
   writePages(*cfm, {1, 1, 1, 3}, 1);
-  ASSERT_EQ(cfm->getBuffer({1, 1, 1, 1})->pageCount(), 0U);
-  ASSERT_EQ(cfm->getBuffer({1, 1, 1, 2})->pageCount(), 0U);
-  ASSERT_EQ(cfm->getBuffer({1, 1, 1, 3})->pageCount(), 1U);
+  ASSERT_EQ(getPageCount(*cfm, {1, 1, 1, 1}), 0U);
+  ASSERT_EQ(getPageCount(*cfm, {1, 1, 1, 2}), 0U);
+  ASSERT_EQ(getPageCount(*cfm, {1, 1, 1, 3}), 1U);
 }
 
 // Test how metadata is evicted - metadata is evicted on the table-level.
@@ -509,6 +528,160 @@ TEST_F(WrapperEvictionTest, WrapperWrittenAfterEvictingMultiples) {
   ASSERT_TRUE(boost::filesystem::exists(cfm->getFileMgrBasePath() +
                                         "/table_1_3/wrapper_metadata.json"));
   assertCachedMetadataEquals(*cfm, {{1, 3, 1}});
+}
+
+TEST_F(CachingFileMgrTest, PinnedBufferTracking) {
+  auto cfm = initializeCFM();
+  writePages(*cfm, key_, 1);
+  ASSERT_TRUE(cfm->getPinnedBufferKeys().empty());
+  auto* buf = cfm->getBuffer(key_);
+  ASSERT_EQ(cfm->getPinnedBufferKeys(), std::vector<ChunkKey>({key_}));
+  buf->unPin();
+  ASSERT_TRUE(cfm->getPinnedBufferKeys().empty());
+}
+
+// Regression test for the eviction-vs-lookup race: evictPages,
+// evictMetadataPages, getKeysForTable, and removeChunkKeepMetadata used to
+// access chunkIndex_ without holding chunkIndexMutex_ (they skipped it because
+// the caller held getPageMutex_ and taking the index lock would have inverted
+// the chunkIndex -> getPage order used by writeDirtyBuffers). A concurrent
+// lookup could therefore find an index entry that an in-flight eviction was
+// detaching and erasing. The fix serializes all chunkIndex_ access under
+// chunkIndexMutex_; requestFreePage drops getPageMutex_ and takes the index
+// lock in the correct order when the caller doesn't already hold it.
+class EvictionConcurrencyTest : public CachingFileMgrTest {};
+
+TEST_F(EvictionConcurrencyTest, GetBufferRacesDataEviction) {
+  auto cfm = initializeCFM();
+  constexpr int32_t num_keys = 16;
+  constexpr int iterations = 40;
+  std::atomic<bool> stop{false};
+  std::atomic<int64_t> lookups{0};
+
+  // Readers: resolve and pin/unpin keys as fast as possible, yielding between
+  // sweeps so writers get scheduling gaps.
+  std::vector<std::thread> readers;
+  for (int i = 0; i < 3; ++i) {
+    readers.emplace_back([&]() {
+      while (!stop.load(std::memory_order_relaxed)) {
+        for (int32_t k = 0; k < 2 * num_keys; ++k) {
+          if (auto buf = cfm->getBufferIfExists({1, 1, 1, k})) {
+            (void)(*buf)->pageCount();
+            (*buf)->unPin();
+          }
+          lookups.fetch_add(1, std::memory_order_relaxed);
+          std::this_thread::yield();
+        }
+      }
+    });
+  }
+
+  // A diagnostic reader exercising the map-iteration paths.
+  readers.emplace_back([&]() {
+    while (!stop.load(std::memory_order_relaxed)) {
+      (void)cfm->getKeysWithMetadata();
+      std::this_thread::yield();
+    }
+  });
+
+  // Writers: churn data pages across rotating keys so evictPages runs
+  // constantly (single data file capacity forces eviction every few writes).
+  // Each writer owns a disjoint key range — putBuffer's delete+recreate+append
+  // is not atomic against another putBuffer on the same key, which is a
+  // separate pre-existing hazard this test does not target.
+  std::vector<std::thread> writers;
+  for (int w = 0; w < 2; ++w) {
+    writers.emplace_back([&, w]() {
+      for (int i = 0; i < iterations; ++i) {
+        writePages(*cfm,
+                   {1, 1, 1, static_cast<int32_t>(w * num_keys + (i % num_keys))},
+                   4,
+                   w);
+      }
+    });
+  }
+  for (auto& t : writers) {
+    t.join();
+  }
+  stop.store(true);
+  for (auto& t : readers) {
+    t.join();
+  }
+  ASSERT_GT(lookups.load(), 0);
+}
+
+TEST_F(EvictionConcurrencyTest, LookupRacesMetadataEviction) {
+  auto cfm = initializeCFM();
+  // More headroom than the default 1 data file / 1 meta file: under concurrent
+  // pin pressure, buffers detached mid-eviction keep their pages until the last
+  // unPin, so a too-small cache legitimately exhausts eviction candidates.
+  cfm->setMaxNumDataFiles(4);
+  cfm->setMaxNumMetadataFiles(4);
+  constexpr int32_t num_tables = 6;
+  constexpr int32_t num_reader_tables = 3;
+  constexpr int iterations = 15;
+  std::atomic<bool> stop{false};
+
+  // Buffers the readers pin live in dedicated tables the writer never touches,
+  // so pin-vs-evict contention is exercised without the workload becoming
+  // unsatisfiable (a table whose every buffer is pinned simply can't evict).
+  for (int32_t t = 1; t <= num_reader_tables; ++t) {
+    writePages(*cfm, {1, 100 + t, 1, 0}, 1);
+  }
+
+  std::vector<std::thread> readers;
+  for (int i = 0; i < 3; ++i) {
+    readers.emplace_back([&]() {
+      while (!stop.load(std::memory_order_relaxed)) {
+        for (int32_t t = 1; t <= num_tables; ++t) {
+          if (auto buf = cfm->getBufferIfExists({1, t, 1, 0})) {
+            (*buf)->unPin();
+          }
+          if (auto buf = cfm->getBufferIfExists({1, 100 + t, 1, 0})) {
+            (*buf)->unPin();
+          }
+          (void)cfm->getKeysWithMetadata();
+          std::this_thread::yield();
+        }
+      }
+    });
+  }
+
+  // Writers: metadata evictions are table-granular, so rotate tables.
+  std::thread writer([&]() {
+    for (int i = 0; i < iterations; ++i) {
+      try {
+        writeMetaPages(*cfm, 1, 1 + (i % num_tables), 4);
+        writeWrapperFile(*cfm, doc, 1, 1 + (i % num_tables));
+      } catch (const std::runtime_error&) {
+        // Cache space exhausted with nothing left to evict is a legitimate
+        // outcome under this workload — it must not abort the process.
+      }
+    }
+  });
+  writer.join();
+  stop.store(true);
+  for (auto& t : readers) {
+    t.join();
+  }
+}
+
+// Checkpoint-triggered eviction must not deadlock: writeDirtyBuffers holds
+// chunkIndexMutex_ across writeMetadata -> requestFreePage, so the evict path
+// has to detect the already-held index lock and run under it (rather than
+// re-locking or inverting the order).
+TEST_F(EvictionConcurrencyTest, CheckpointTriggersEvictionWithoutDeadlock) {
+  auto cfm = initializeCFM();
+  // Fill the data file, then dirty a buffer and checkpoint — the metadata
+  // write inside the checkpoint needs a page, forcing evictMetadataPages under
+  // the index lock writeDirtyBuffers already holds.
+  writePages(*cfm, {1, 1, 1, 1}, 128);
+  writePages(*cfm, {1, 1, 1, 2}, 128);
+  auto* buf = cfm->getBuffer({1, 1, 1, 2});
+  buf->append(small_buffer_.data(), small_buffer_size_);
+  buf->unPin();
+  cfm->checkpoint(1, 1);
+  ASSERT_TRUE(cfm->isBufferOnDevice({1, 1, 1, 2}));
 }
 
 class SizeTest : public CachingFileMgrTest {};

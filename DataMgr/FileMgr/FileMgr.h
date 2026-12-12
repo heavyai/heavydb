@@ -18,6 +18,7 @@
 #include <iostream>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <vector>
 
@@ -236,6 +237,18 @@ class FileMgr : public AbstractBufferMgr {  // implements
     return files_.at(fileId).get();
   }
 
+  // Returns the chunk keys whose buffers are currently pinned — used by tests
+  // and diagnostics to surface leaked pins (a leaked pin permanently blocks
+  // eviction, epoch rolloff, and metadata-sidecar conversion of that buffer).
+  std::vector<ChunkKey> getPinnedBufferKeys() const;
+
+  // Used by FileBuffer to snapshot shared ownership of a file handle before it is
+  // detached from this manager.
+  inline std::shared_ptr<FileInfo> getSharedFileInfoForFileId(
+      const int32_t fileId) const {
+    return files_.at(fileId);
+  }
+
   FileMetadata getMetadataForFile(
       const boost::filesystem::directory_iterator& fileIterator) const;
 
@@ -425,14 +438,18 @@ class FileMgr : public AbstractBufferMgr {  // implements
   int32_t maxRollbackEpochs_;
   std::string fileMgrBasePath_;  /// The OS file system path containing files related to
                                  /// this FileMgr
-  std::map<int32_t, std::unique_ptr<FileInfo>> files_;
+  std::map<int32_t, std::shared_ptr<FileInfo>> files_;
   PageSizeFileMMap fileIndex_;  /// Maps page sizes to FileInfo objects.
   size_t num_reader_threads_;   /// number of threads used when loading data
   unsigned nextFileId_;         /// the index of the next file id
   int32_t fileMgrVersion_{DEFAULT_FILE_MGR_VERSION};
   FILE* DBMetaFile_ = nullptr;  /// pointer to DB level metadata
   std::mutex getPageMutex_;
-  mutable heavyai::shared_mutex chunkIndexMutex_;
+  mutable heavyai::TrackedSharedMutex chunkIndexMutex_;
+  // Serializes whole checkpointMetadataImpl calls: writeDirtyBuffers no longer
+  // holds the index lock across metadata writes, so without this two racing
+  // checkpoints could write the same buffer's metadata twice at a shared epoch.
+  std::mutex checkpoint_mutex_;
   mutable heavyai::shared_mutex files_rw_mutex_;
 
   mutable heavyai::shared_mutex mutex_free_page_;
@@ -546,7 +563,12 @@ class FileMgr : public AbstractBufferMgr {  // implements
       const std::vector<HeaderInfo>::const_iterator& headerStartIt,
       const std::vector<HeaderInfo>::const_iterator& headerEndIt,
       const std::vector<int8_t>* metadataPayload = nullptr);
-  virtual ChunkKeyToChunkMap::iterator deleteBufferUnlocked(
+  /// Erases and frees the buffer at chunk_it. Returns nullopt without
+  /// modifying anything when the buffer's pin scope is busy — the index lock
+  /// is held, so pin_mutex_ can only be try-acquired (lock-order rule:
+  /// pin_mutex_ holders wait on the index, never the reverse). Callers that
+  /// require the erase retry after releasing the index lock.
+  virtual std::optional<ChunkKeyToChunkMap::iterator> deleteBufferUnlocked(
       const ChunkKeyToChunkMap::iterator chunk_it,
       const bool purge = true);
   virtual FileBuffer* getBufferUnlocked(const ChunkKey& key,
@@ -592,7 +614,6 @@ class FileMgr : public AbstractBufferMgr {  // implements
   TablePair fileMgrKey_;
   // Atomically published by GlobalFileMgr; no callback into its registry on chunk I/O.
   std::atomic<TableMetadataPolicy> table_metadata_policy_{TableMetadataPolicy::Pages};
-  std::mutex checkpoint_mutex_;
   bool must_publish_committed_metadata_{false};
   // Unrelated tables need no per-chunk codec scan when checking retention.
   std::atomic<bool> may_have_gdeflate_{false};

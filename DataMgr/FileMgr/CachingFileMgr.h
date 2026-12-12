@@ -480,7 +480,7 @@ class CachingFileMgr : public FileMgr {
   FileBuffer* getBufferUnlocked(const ChunkKey& key,
                                 const size_t numBytes = 0) const override;
 
-  ChunkKeyToChunkMap::iterator deleteBufferUnlocked(
+  std::optional<ChunkKeyToChunkMap::iterator> deleteBufferUnlocked(
       const ChunkKeyToChunkMap::iterator chunk_it,
       const bool purge = true) override;
 

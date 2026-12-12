@@ -14,9 +14,13 @@
 #include "DataMgr/AbstractBuffer.h"
 #include "DataMgr/FileMgr/Page.h"
 
+#include <atomic>
 #include <cstdio>
 #include <iostream>
 #include <limits>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 
@@ -130,6 +134,36 @@ class FileBuffer : public AbstractBuffer {
   size_t freePages();
   void freePagesBeforeEpoch(const int32_t targetEpoch);
 
+  int pin() override;
+  int unPin() override;
+  int getPinCount() override;
+
+  /**
+   * @brief try_lock on pin_mutex_. Code holding chunkIndexMutex_ (any mode)
+   * must never block on pin_mutex_: a pin_mutex_ holder inside requestFreePage
+   * waits on chunkIndexMutex_, so a blocking pin acquire under the index would
+   * invert the lock order. Under-index callers use this and skip or release
+   * the index and retry when it returns an unowned lock.
+   */
+  std::unique_lock<std::recursive_mutex> tryLockPinMutex() {
+    return std::unique_lock<std::recursive_mutex>(pin_mutex_, std::try_to_lock);
+  }
+  /// Blocking pin_mutex_ acquisition — only for callers NOT holding
+  /// chunkIndexMutex_ (see tryLockPinMutex).
+  std::unique_lock<std::recursive_mutex> lockPinMutex() {
+    return std::unique_lock<std::recursive_mutex>(pin_mutex_);
+  }
+
+  /**
+   * @brief Releases one pin and frees this buffer's chunk pages if the released
+   * pin was the last one. For a pinned buffer, unPin() alone cannot free pages
+   * (a pinned buffer's pages are not reclaimable) and freeChunkPages() after
+   * unPin() risks dereferencing an object that was reclaimed by its own unPin.
+   * This performs both atomically under pin_mutex_. The caller must not touch
+   * the buffer afterwards: it may have been reclaimed.
+   */
+  void unPinAndFreeChunkPages();
+
   void read(int8_t* const dst,
             const size_t numBytes = 0,
             const size_t offset = 0,
@@ -226,6 +260,13 @@ class FileBuffer : public AbstractBuffer {
   // Used for testing
   void freePage(const Page& page);
 
+  /**
+   * @brief Resolves a file id to its FileInfo. Attached buffers forward the lookup
+   * to their FileMgr; detached buffers resolve from the handles retained at delete
+   * time so they remain readable after the manager is gone.
+   */
+  std::shared_ptr<FileInfo> getSharedFileInfoForFileId(int32_t file_id) const;
+
   static constexpr size_t kHeaderBufferOffset{32};
 
  private:
@@ -299,9 +340,40 @@ class FileBuffer : public AbstractBuffer {
                                         const int32_t currentEpoch);
   void initMetadataAndPageDataSize(const std::vector<int8_t>* metadataPayload = nullptr);
   int32_t getFileMgrEpoch();
+  /**
+   * @brief Detaches this buffer from its FileMgr for a pending delete. Called by
+   * the manager while the chunk index lock is held. If the buffer is pinned, its
+   * index entry is dropped by the caller while the object stays alive and readable
+   * until the last unPin; returns true in that case. Unpinned buffers are not
+   * detached and must be deleted by the caller; returns false.
+   */
+  bool detachForDelete(const std::map<int32_t, std::shared_ptr<FileInfo>>& file_infos,
+                       size_t num_reader_threads,
+                       int32_t epoch,
+                       bool purge);
+  bool isDetached() const;
+  FILE* getFileForFileId(int32_t file_id) const;
+  size_t getNumReaderThreads() const;
+  void reclaimDetachedBuffer();
 
   FileMgr* fm_;  // a reference to FileMgr is needed for writing to new pages in available
                  // files
+  mutable std::recursive_mutex pin_mutex_;
+  // pin_count_ is atomic so that pin/unPin/getPinCount are lock-free: a reader
+  // holding chunkIndexMutex_ shared must never block on pin_mutex_, and the
+  // detach handoff (pending_delete_ set under the index, count reaching zero
+  // outside it) is a seq_cst flag/counter protocol.
+  std::atomic<int32_t> pin_count_{0};
+  std::atomic<bool> detached_{false};
+  std::atomic<bool> pending_delete_{false};
+  // Set once by whichever side of the detach/unPin handshake observes the
+  // terminal state (pending_delete_ && pin_count_ == 0); the loser backs off,
+  // so the buffer is freed exactly once.
+  std::atomic<bool> reclaim_started_{false};
+  bool purge_on_release_{false};
+  std::map<int32_t, std::shared_ptr<FileInfo>> retained_file_infos_;
+  size_t retained_num_reader_threads_{0};
+  int32_t retained_epoch_{0};
   // pageSize_ is non-const because it can be read from a metadata file to create a
   // non-standard page size. metadataPageSize_ is const because we need to know what the
   // metadata page size is in order to know which files are metadata files (and therefore

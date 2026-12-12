@@ -1215,9 +1215,13 @@ TEST_P(FileBufferModelTest, CheckpointSpansAndSnapshotMatchModel) {
       std::vector<int8_t> actual(committed.size());
       durable->read(actual.data(), actual.size());
       ASSERT_EQ(actual, committed);
+      durable->unPin();
     }
     if (step % 6 != 5) {
       continue;
+    }
+    if (buffer->getPinCount() > 0) {
+      buffer->unPin();
     }
     getFileMgr()->checkpoint();
     committed = model;
@@ -1242,6 +1246,7 @@ TEST_P(FileBufferModelTest, CheckpointSpansAndSnapshotMatchModel) {
       verify_spans(buffer->getReadSpans(model.size(), 0), model);
       verify_spans(buffer->getReadSpans(length, offset), expected_slice);
     }
+    buffer->unPin();
   }
   RecordProperty("snapshots_with_extra_files", snapshots_with_extra_files);
 }
@@ -1345,6 +1350,73 @@ TEST_F(FileMgrTest, put_checkpoint_get) {
   ASSERT_EQ(file_buffer_get->size(), static_cast<size_t>(24));
   ASSERT_EQ(file_mgr->lastCheckpointedEpoch(), 2);
   compare_buffers_and_metadata(&source_buffer, file_buffer_get);
+  file_buffer_get->unPin();
+}
+
+TEST_F(FileMgrTest, pinned_buffer_survives_prefix_delete) {
+  // Regression: deleteBuffersWithPrefix used to delete FileBuffer objects that
+  // callers were still holding. getBuffer returns a pinned buffer; a prefix
+  // delete must drop the index entry while keeping the pinned buffer readable
+  // until its last unPin.
+  auto file_mgr = getFileMgr();
+  auto* pinned_buffer = file_mgr->getBuffer(default_key);
+  ASSERT_EQ(pinned_buffer->getPinCount(), 1);
+
+  file_mgr->deleteBuffersWithPrefix({db_id, tb_id});
+  ASSERT_FALSE(file_mgr->isBufferOnDevice(default_key));
+
+  // The detached buffer still serves the data written by initializeChunk.
+  int32_t value{0};
+  pinned_buffer->read(reinterpret_cast<int8_t*>(&value), sizeof(value));
+  ASSERT_EQ(value, 1);
+
+  // The last unPin reclaims the detached buffer.
+  pinned_buffer->unPin();
+}
+
+TEST_F(FileMgrTest, pinned_buffer_delete_then_recreate_same_key) {
+  // A detached buffer and a recreated chunk under the same key are independent
+  // generations: the replacement must not resolve to the stale object.
+  auto file_mgr = getFileMgr();
+  auto* old_buffer = file_mgr->getBuffer(default_key);
+
+  file_mgr->deleteBuffer(default_key);
+  ASSERT_FALSE(file_mgr->isBufferOnDevice(default_key));
+
+  auto* new_buffer = file_mgr->createBuffer(default_key);
+  ASSERT_NE(new_buffer, old_buffer);
+  new_buffer->initEncoder(SQLTypeInfo{kINT});
+  std::vector<int32_t> new_data{2};
+  write_data(new_buffer, new_data, 0);
+  ASSERT_TRUE(file_mgr->isBufferOnDevice(default_key));
+
+  // The old generation still reads its own data; the new key resolves to the
+  // replacement.
+  int32_t old_value{0};
+  old_buffer->read(reinterpret_cast<int8_t*>(&old_value), sizeof(old_value));
+  ASSERT_EQ(old_value, 1);
+  auto* resolved = file_mgr->getBuffer(default_key);
+  ASSERT_EQ(resolved, new_buffer);
+  int32_t new_value{0};
+  resolved->read(reinterpret_cast<int8_t*>(&new_value), sizeof(new_value));
+  ASSERT_EQ(new_value, 2);
+  resolved->unPin();
+
+  old_buffer->unPin();
+}
+
+TEST_F(FileMgrTest, detached_buffer_survives_file_mgr_close) {
+  // A pinned buffer must remain readable after its FileMgr is closed and
+  // destroyed, since it retains the file handles its pages live in.
+  auto file_mgr = getFileMgr();
+  auto* pinned_buffer = file_mgr->getBuffer(default_key);
+
+  global_file_mgr_->closeFileMgr(db_id, tb_id);
+
+  int32_t value{0};
+  pinned_buffer->read(reinterpret_cast<int8_t*>(&value), sizeof(value));
+  ASSERT_EQ(value, 1);
+  pinned_buffer->unPin();
 }
 
 TEST_F(FileMgrTest, put_checkpoint_get_double_write) {
@@ -1378,6 +1450,7 @@ TEST_F(FileMgrTest, put_checkpoint_get_double_write) {
   append_data(&source_buffer, data_v2);
   append_data(&source_buffer, data_v2);
   compare_buffers_and_metadata(&source_buffer, file_buffer);
+  file_buffer->unPin();
 }
 
 TEST_F(FileMgrTest, DictionaryChunkRangeSurvivesReopen) {
@@ -1462,6 +1535,7 @@ TEST_F(FileMgrTest, buffer_append_and_recovery) {
       SCOPED_TRACE("Buffer Append and Recovery - Compare #3");
       compare_buffers_and_metadata(&source_buffer, file_buffer);
     }
+    file_buffer->unPin();
   }
 }
 
@@ -2363,12 +2437,17 @@ TEST_F(FileMgrTest, MetadataOnlyRequiresExplicitConversionOfExistingChunks) {
   file_mgr = getFileMgr();
   old = file_mgr->getBuffer(key);
   auto* added = file_mgr->getBuffer(new_key);
-  ASSERT_GT(file_mgr->getBuffer(default_key)->numMetadataPages(), size_t{0});
+  auto* def = file_mgr->getBuffer(default_key);
+  ASSERT_GT(def->numMetadataPages(), size_t{0});
   ASSERT_GT(old->numMetadataPages(), size_t{0});
   ASSERT_EQ(added->numMetadataPages(), size_t{0});
   ASSERT_EQ(readFileMgrVersion(), fn::FileMgr::SIDECAR_METADATA_FILE_MGR_VERSION);
   compare_buffers_and_metadata(&source_buffer, old);
   compare_buffers_and_metadata(&new_source, added);
+  // Release pins so rewriteTableMetadata's sidecar conversion is not deferred.
+  old->unPin();
+  added->unPin();
+  def->unPin();
 
   global_file_mgr_->rewriteTableMetadata(db_id, tb_id);
   global_file_mgr_->closeFileMgr(db_id, tb_id);
@@ -2380,6 +2459,8 @@ TEST_F(FileMgrTest, MetadataOnlyRequiresExplicitConversionOfExistingChunks) {
   EXPECT_EQ(added->numMetadataPages(), size_t{0});
   compare_buffers_and_metadata(&source_buffer, old);
   compare_buffers_and_metadata(&new_source, added);
+  old->unPin();
+  added->unPin();
 }
 
 TEST_F(FileMgrTest, file_buffer_metadata_sidecar_only_survives_flag_disable) {
@@ -3461,6 +3542,7 @@ TEST_F(FileMgrTest, buffer_update_and_recovery) {
     file_mgr_params.epoch = 1;
     global_file_mgr_->setFileMgrParams(db_id, tb_id, file_mgr_params);
     file_mgr = getFileMgr();
+    file_buffer->unPin();
     file_buffer = file_mgr->getBuffer(default_key);
     ASSERT_FALSE(file_buffer->isDirty());
     ASSERT_FALSE(file_buffer->isUpdated());
@@ -3479,6 +3561,7 @@ TEST_F(FileMgrTest, buffer_update_and_recovery) {
       ASSERT_EQ(file_chunk_metadata->chunkStats.max.intval, 1);
       ASSERT_EQ(file_chunk_metadata->chunkStats.has_nulls, false);
     }
+    file_buffer->unPin();
   }
 }
 
@@ -3502,6 +3585,8 @@ TEST_F(FileMgrTest, capped_metadata) {
       data.emplace_back(data_write);
       AbstractBuffer* file_buffer = global_file_mgr_->getBuffer(capped_chunk_key);
       append_data(file_buffer, data);
+      // A pinned buffer is protected from version rolloff during checkpoint.
+      file_buffer->unPin();
       global_file_mgr_->checkpoint(capped_chunk_key[0], capped_chunk_key[1]);
       ASSERT_EQ(global_file_mgr_->getTableEpoch(capped_chunk_key[0], capped_chunk_key[1]),
                 static_cast<size_t>(data_write + 1));
@@ -3580,6 +3665,7 @@ class DataCompactionTest : public FileMgrTest {
     buffer->read(reinterpret_cast<int8_t*>(&value), sizeof(int32_t));
     EXPECT_EQ(expected_value, value);
     assertChunkMetadata(buffer, expected_value);
+    buffer->unPin();
   }
 
   AbstractBuffer* createBuffer(int32_t column_id) {
@@ -4202,10 +4288,12 @@ TEST_F(FileMgrUnitTest, InitializeWithUncheckpointedFreedFirstPage) {
     auto temp_gfm = initializeGFM(2);
     auto buffer = dynamic_cast<fn::FileBuffer*>(temp_gfm->getBuffer({1, 1, 1, 1}));
     buffer->freePage(buffer->getMultiPage().front().current().page);
+    buffer->unPin();
   }
   fn::GlobalFileMgr gfm(0, kFileMgrPath, 0, page_size_);
   auto buffer = gfm.getBuffer({1, 1, 1, 1});
   ASSERT_EQ(buffer->pageCount(), 2U);
+  buffer->unPin();
 }
 
 TEST_F(FileMgrUnitTest, InitializeWithUncheckpointedFreedLastPage) {
@@ -4213,10 +4301,12 @@ TEST_F(FileMgrUnitTest, InitializeWithUncheckpointedFreedLastPage) {
     auto temp_gfm = initializeGFM(2);
     auto buffer = dynamic_cast<fn::FileBuffer*>(temp_gfm->getBuffer({1, 1, 1, 1}));
     buffer->freePage(buffer->getMultiPage().back().current().page);
+    buffer->unPin();
   }
   fn::GlobalFileMgr gfm(0, kFileMgrPath, 0, page_size_);
   auto buffer = gfm.getBuffer({1, 1, 1, 1});
   ASSERT_EQ(buffer->pageCount(), 2U);
+  buffer->unPin();
 }
 
 TEST_F(FileMgrUnitTest, InitializeWithUncheckpointedAppendPages) {
@@ -4225,10 +4315,12 @@ TEST_F(FileMgrUnitTest, InitializeWithUncheckpointedAppendPages) {
     auto temp_gfm = initializeGFM(1);
     auto buffer = dynamic_cast<fn::FileBuffer*>(temp_gfm->getBuffer({1, 1, 1, 1}));
     buffer->append(write_buffer.data(), 4);
+    buffer->unPin();
   }
   fn::GlobalFileMgr gfm(0, kFileMgrPath, 0, page_size_);
   auto buffer = dynamic_cast<fn::FileBuffer*>(gfm.getBuffer({1, 1, 1, 1}));
   ASSERT_EQ(buffer->pageCount(), 1U);
+  buffer->unPin();
 }
 
 TEST_F(FileMgrUnitTest, MetadataReadWrite) {
@@ -4525,7 +4617,7 @@ TEST_P(ParamReadOnlyFileMgrUnitTest, getBuffer) {
 
 TEST_P(ParamReadOnlyFileMgrUnitTest, getBufferWithData) {
   run_in_write_mode([&] { putData(); });
-  file_mgr_->getBuffer(default_key);
+  file_mgr_->getBuffer(default_key)->unPin();
 }
 
 TEST_P(ParamReadOnlyFileMgrUnitTest, fetchBuffer) {
@@ -5097,7 +5189,10 @@ TEST_F(ReadOnlyCachingFileMgrUnitTest, getTableFileMgrsSize) {
 }
 
 TEST_F(ReadOnlyCachingFileMgrUnitTest, getBufferIfExists) {
-  static_cast<fn::CachingFileMgr*>(file_mgr_)->getBufferIfExists(default_key);
+  auto buffer = static_cast<fn::CachingFileMgr*>(file_mgr_)->getBufferIfExists(default_key);
+  if (buffer.has_value()) {
+    buffer.value()->unPin();
+  }
 }
 
 TEST_F(ReadOnlyCachingFileMgrUnitTest, dumpKeysWithMetadata) {
