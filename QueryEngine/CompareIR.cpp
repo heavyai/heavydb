@@ -445,8 +445,15 @@ namespace {
 void unpack_none_encoded_string(CgenState* cgen_state, std::vector<llvm::Value*>& lvs) {
   if (lvs.size() != 3) {
     CHECK_EQ(size_t(1), lvs.size());
-    lvs.push_back(cgen_state->ir_builder_.CreateExtractValue(lvs[0], 0));
-    lvs.push_back(cgen_state->ir_builder_.CreateExtractValue(lvs[0], 1));
+    auto* struct_val = lvs[0];
+    if (struct_val->getType()->isPointerTy()) {
+      // Buffer-returning FunctionOper results arrive as a pointer to the
+      // {ptr,size,is_null} struct; extractvalue needs the loaded aggregate.
+      struct_val = cgen_state->ir_builder_.CreateLoad(
+          struct_val->getType()->getPointerElementType(), struct_val);
+    }
+    lvs.push_back(cgen_state->ir_builder_.CreateExtractValue(struct_val, 0));
+    lvs.push_back(cgen_state->ir_builder_.CreateExtractValue(struct_val, 1));
     lvs.back() = cgen_state->ir_builder_.CreateTrunc(
         lvs.back(), llvm::Type::getInt32Ty(cgen_state->context_));
   }

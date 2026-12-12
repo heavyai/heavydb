@@ -388,7 +388,20 @@ llvm::Value* CodeGenerator::codegenIsNull(const Analyzer::UOper* uoper,
   if (ti.get_type() == kPOINT && dynamic_cast<Analyzer::GeoOperator const*>(operand)) {
     char const* const fname = spatial_type::Codegen::pointIsNullFunctionName(ti);
     return cgen_state_->emitCall(fname, {operand_lv});
-  } else if (ti.is_array() || ti.is_geometry()) {
+  }
+  // Computed geometry (constructor/operator output) is never null in this
+  // engine: op failure raises GEOS_OR_H3 for the whole query, and null inputs
+  // materialize as empty-ish geometry rather than propagating. Its leading
+  // llvm value is a malloc'd coords buffer pointer, not a chunk iterator, so
+  // the array_is_null path below would reinterpret coordinate bytes as a
+  // ChunkIter and dereference wild pointers (SIGSEGV).
+  if (ti.is_geometry() &&
+      (dynamic_cast<const Analyzer::GeoOperator*>(operand) ||
+       dynamic_cast<const Analyzer::GeoUOper*>(operand) ||
+       dynamic_cast<const Analyzer::GeoBinOper*>(operand))) {
+    return llvm::ConstantInt::get(get_int_type(1, cgen_state_->context_), 0);
+  }
+  if (ti.is_array() || ti.is_geometry()) {
     // POINT [un]compressed coord check requires custom checker and chunk iterator
     // Non-POINT NULL geographies will have a normally encoded null coord array
     auto fname =
