@@ -22,6 +22,7 @@
 #include "ParquetDateInDaysFromTimestampEncoder.h"
 #include "ParquetDateInSecondsEncoder.h"
 #include "ParquetDecimalEncoder.h"
+#include "ParquetDetectGeoEncoder.h"
 #include "ParquetDetectStringEncoder.h"
 #include "ParquetFixedLengthArrayEncoder.h"
 #include "ParquetFixedLengthEncoder.h"
@@ -834,6 +835,7 @@ std::shared_ptr<ParquetEncoder> create_parquet_geospatial_encoder(
     std::list<std::unique_ptr<ChunkMetadata>>& chunk_metadata,
     const bool is_metadata_scan,
     const bool is_for_import,
+    const bool is_for_detect,
     const bool geo_validate_geometry) {
   auto column_type = omnisci_column->columnType;
   if (column_type.get_type() == kPOINT &&
@@ -873,6 +875,13 @@ std::shared_ptr<ParquetEncoder> create_parquet_geospatial_encoder(
   }
   if (is_metadata_scan) {
     return std::make_shared<ParquetGeospatialEncoder>(geo_validate_geometry);
+  }
+  if (is_for_detect) {
+    // Detect samples one printable value per row; the scan/import geo
+    // encoders expect physical sub-chunks the preview path never creates.
+    return std::make_shared<ParquetDetectGeoEncoder>(
+        chunks.begin()->getBuffer(),
+        !parquet_column->logical_type()->is_string());
   }
   for (auto chunks_iter = chunks.begin(); chunks_iter != chunks.end(); ++chunks_iter) {
     chunk_metadata.emplace_back(std::make_unique<ChunkMetadata>());
@@ -947,6 +956,7 @@ std::shared_ptr<ParquetEncoder> create_parquet_encoder(
                                                        chunk_metadata,
                                                        is_metadata_scan,
                                                        is_for_import,
+                                                       is_for_detect,
                                                        geo_validate_geometry)) {
     return encoder;
   }

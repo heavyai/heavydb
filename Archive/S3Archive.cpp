@@ -200,6 +200,19 @@ void S3Archive::init_for_read() {
           if ('.' == path.filename().string().front()) {
             continue;
           }
+          // A non-directory url like 's3://bucket/key' must not sweep up
+          // keys that merely share 'key' as a string prefix ('key.schema.json',
+          // 'key_extra', ...) — prefix-listing is positional, not semantic.
+          // Keep the exact key or descendants 'key/...' only.
+          if (!prefix_name.empty() && '/' != prefix_name.back() &&
+              objkey != prefix_name &&
+              !(objkey.size() > prefix_name.size() &&
+                '/' == objkey[prefix_name.size()])) {
+            LOG(WARNING) << "Skipping s3 object '" << objkey
+                         << "' which shares url path '" << prefix_name
+                         << "' only as a string prefix";
+            continue;
+          }
           objkeys.push_back(objkey);
         }
       } else {
