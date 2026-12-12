@@ -388,7 +388,28 @@ llvm::Value* CodeGenerator::codegenIsNull(const Analyzer::UOper* uoper,
   if (ti.get_type() == kPOINT && dynamic_cast<Analyzer::GeoOperator const*>(operand)) {
     char const* const fname = spatial_type::Codegen::pointIsNullFunctionName(ti);
     return cgen_state_->emitCall(fname, {operand_lv});
-  } else if (ti.is_array() || ti.is_geometry()) {
+  }
+  // Constructor/GEOS-op output (GeoUOper/GeoBinOper): the leading llvm value
+  // is a malloc'd coords buffer pointer, not a chunk iterator, so the
+  // array_is_null path below would reinterpret coordinate bytes as a
+  // ChunkIter and dereference wild pointers (SIGSEGV). NULL input is
+  // propagated by the Geos_Wkb* entries as a nullptr result_coords buffer —
+  // detect that marker directly. GeoOperator outputs keep their dedicated
+  // nullcheck codegen (POINT handled above); any other computed-geo class
+  // without a null channel still folds to false.
+  if (ti.is_geometry() &&
+      (dynamic_cast<const Analyzer::GeoUOper*>(operand) ||
+       dynamic_cast<const Analyzer::GeoBinOper*>(operand))) {
+    if (operand_lv->getType()->isPointerTy()) {
+      return cgen_state_->ir_builder_.CreateICmpEQ(
+          operand_lv, llvm::Constant::getNullValue(operand_lv->getType()));
+    }
+    return llvm::ConstantInt::get(get_int_type(1, cgen_state_->context_), 0);
+  }
+  if (ti.is_geometry() && dynamic_cast<const Analyzer::GeoOperator*>(operand)) {
+    return llvm::ConstantInt::get(get_int_type(1, cgen_state_->context_), 0);
+  }
+  if (ti.is_array() || ti.is_geometry()) {
     // POINT [un]compressed coord check requires custom checker and chunk iterator
     // Non-POINT NULL geographies will have a normally encoded null coord array
     auto fname =
