@@ -541,24 +541,25 @@ class ImportTestInt : public ImportExportTestBase {
 };
 
 TEST_F(ImportTestInt, ImportBadInt) {
-  // this dataset tests that rows outside the allowed valus are rejected
+  // this dataset tests that rows outside the allowed values are rejected
   // no rows should be added
   ASSERT_NO_THROW(
       sql("COPY inttable FROM "
           "'../../Tests/Import/datafiles/int_bad_test.txt';"));
 
-  // clang-format off
-  sqlAndCompareResult("SELECT * FROM inttable;",
-    {
-#if defined(__aarch64__)
-      // due to floating-point precision/rounding/conversion differences
-      // ARM does NOT reject these two rows
-      {i(9223372036854775807), i(1), i(1), i(1), i(1), i(1), i(1), i(1), i(1), i(1), i(1), i(1), i(1), i(1), i(1), i(1), i(1), i(1), i(1), i(1)},
-      {i(9223372036854775807), i(1), i(1), i(1), i(1), i(1), i(1), i(1), i(1), i(1), i(1), i(1), i(1), i(1), i(1), i(1), i(1), i(1), i(1), i(1)},
-#endif
-    });
-  // clang-format on
-};
+  sqlAndCompareResult("SELECT * FROM inttable;", {});
+}
+
+TEST(ImportIntegerParsing, RoundsDecimalAndScientificNotation) {
+  SQLTypeInfo bigint(kBIGINT, true);
+  EXPECT_EQ(StringToDatum("5e-1", bigint).bigintval, 1);
+  EXPECT_EQ(StringToDatum("-.5", bigint).bigintval, -1);
+  EXPECT_EQ(StringToDatum("+000.04999e+1", bigint).bigintval, 0);
+  EXPECT_EQ(StringToDatum("-922337203685477580849e-2", bigint).bigintval,
+            std::numeric_limits<int64_t>::min());
+  EXPECT_THROW(StringToDatum("-922337203685477580850e-2", bigint), std::runtime_error);
+  EXPECT_THROW(StringToDatum("922337203685477580750e-2", bigint), std::runtime_error);
+}
 
 TEST_F(ImportTestInt, ImportGoodInt) {
   // this dataset tests that rows inside the allowed values are accepted
@@ -627,11 +628,7 @@ TEST_F(ImportTestInt, ImportGoodInt) {
       {one, one, one, i(127), one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one},
       {one, one, one, i(-127), one, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one},
       {one, one, one, one, i(9223372036854775807), one, one, one, one, one, one, one, one, one, one, one, one, one, one, one},
-  #if defined(__x86_64__)
-      // due to floating-point precision/rounding/conversion differences
-      // ARM rejects this row
       {one, one, one, one, bigint_min, one, one, one, one, one, one, one, one, one, one, one, one, one, one, one},
-  #endif
       {one, one, one, one, one, i(2147483647), one, one, one, one, one, one, one, one, one, one, one, one, one, one},
       {one, one, one, one, one, bigint_min, one, one, one, one, one, one, one, one, one, one, one, one, one, one},
       {one, one, one, one, one, one, i(32767), one, one, one, one, one, one, one, one, one, one, one, one, one},

@@ -173,12 +173,84 @@ std::string toString(SQLTypeInfo const& ti, unsigned const fieldsize) {
   return ti.get_type_name() + '(' + std::to_string(fieldsize) + ')';
 }
 
-// GCC 10 does not support std::from_chars w/ double, so strtold() is used instead.
-// Convert s to long double then round to integer type T.
-// It's not assumed that long double is any particular size; it is to be nice to
-// users who use floating point values where integers are expected. Some platforms
-// may be more accommodating with larger long doubles than others.
-template <typename T, typename U = long double>
+// Round a validated decimal literal directly to an integer. Binary floating point
+// can round a value across an integer halfway point before we get to round it.
+template <typename T>
+T parseDecimalAsInteger(std::string_view s,
+                        std::string_view number,
+                        SQLTypeInfo const& ti) {
+  const bool negative = number.front() == '-';
+  if (negative || number.front() == '+') {
+    number.remove_prefix(1);
+  }
+  const auto exponent_pos = number.find_first_of("eE");
+  const auto mantissa = number.substr(0, exponent_pos);
+  std::string digits(mantissa);
+  const auto decimal_point = digits.find('.');
+  int64_t integer_digits = static_cast<int64_t>(digits.size());
+  if (decimal_point != std::string::npos) {
+    integer_digits = static_cast<int64_t>(decimal_point);
+    digits.erase(decimal_point, 1);
+  }
+  const auto first_nonzero = digits.find_first_not_of('0');
+  if (first_nonzero == std::string::npos) {
+    return 0;
+  }
+  integer_digits -= static_cast<int64_t>(first_nonzero);
+  const std::string_view significant_digits(digits.data() + first_nonzero,
+                                            digits.size() - first_nonzero);
+
+  const auto out_of_range = [&] {
+    return std::runtime_error("Integer " + std::string(s) + " is out of range for " +
+                              ti.get_type_name());
+  };
+
+  int64_t exponent = 0;
+  if (exponent_pos != std::string_view::npos) {
+    auto exponent_text = number.substr(exponent_pos + 1);
+    if (exponent_text.front() == '+') {
+      exponent_text.remove_prefix(1);
+    }
+    const auto parsed = std::from_chars(
+        exponent_text.data(), exponent_text.data() + exponent_text.size(), exponent);
+    if (parsed.ec == std::errc::result_out_of_range) {
+      if (exponent_text.front() == '-') {
+        return 0;
+      }
+      throw out_of_range();
+    }
+  }
+  if (exponent < -integer_digits) {
+    return 0;
+  }
+  if (exponent > std::numeric_limits<T>::digits10 + 1 - integer_digits) {
+    throw out_of_range();
+  }
+  const auto rounded_digits = static_cast<size_t>(integer_digits + exponent);
+  uint64_t magnitude = 0;
+  for (size_t digit = 0; digit < rounded_digits; ++digit) {
+    magnitude *= 10;
+    if (digit < significant_digits.size()) {
+      magnitude += significant_digits[digit] - '0';
+    }
+  }
+  if (rounded_digits < significant_digits.size() &&
+      significant_digits[rounded_digits] >= '5') {
+    ++magnitude;
+  }
+
+  const auto limit = static_cast<uint64_t>(std::numeric_limits<T>::max()) + negative;
+  if (magnitude > limit) {
+    throw out_of_range();
+  }
+  if (negative && magnitude == limit) {
+    return std::numeric_limits<T>::min();
+  }
+  const auto value = static_cast<T>(magnitude);
+  return negative ? -value : value;
+}
+
+template <typename T>
 T parseFloatAsInteger(std::string_view s, SQLTypeInfo const& ti) {
   // Use stack memory if s is small enough before resorting to dynamic memory.
   constexpr size_t bufsize = 64;
@@ -194,7 +266,7 @@ T parseFloatAsInteger(std::string_view s, SQLTypeInfo const& ti) {
     str = s;
     str_begin = str.c_str();
   }
-  U value = strtold(str_begin, &str_end);
+  const long double value = strtold(str_begin, &str_end);
   if (str_begin == str_end) {
     throw std::runtime_error("Unable to parse " + std::string(s) + " to " +
                              ti.get_type_name());
@@ -203,16 +275,25 @@ T parseFloatAsInteger(std::string_view s, SQLTypeInfo const& ti) {
                              "\" encountered in " + ti.get_type_name() + " value " +
                              std::string(s));
   }
-  value = std::round(value);
   if (!std::isfinite(value)) {
     throw std::runtime_error("Invalid conversion from \"" + std::string(s) + "\" to " +
                              ti.get_type_name());
-  } else if (value < static_cast<U>(std::numeric_limits<T>::min()) ||
-             static_cast<U>(std::numeric_limits<T>::max()) < value) {
+  }
+
+  const auto number = sv_strip(s);
+  if (number.find_first_not_of("0123456789.eE+-") == std::string_view::npos) {
+    return parseDecimalAsInteger<T>(s, number, ti);
+  }
+
+  // Preserve the floating-point path for other strtold formats, such as hex floats.
+  // The upper bound is exclusive because converting MAX to long double can round up.
+  const auto rounded = std::round(value);
+  const auto lower_bound = static_cast<long double>(std::numeric_limits<T>::min());
+  if (rounded < lower_bound || rounded >= -lower_bound) {
     throw std::runtime_error("Integer " + std::string(s) + " is out of range for " +
                              ti.get_type_name());
   }
-  return static_cast<T>(value);
+  return static_cast<T>(rounded);
 }
 
 // String ends in either "." or ".0".
