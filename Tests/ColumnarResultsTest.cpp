@@ -33,6 +33,12 @@ class ColumnarResultsTester : public ColumnarResults {
                         0,
                         is_parallel_execution_enforced) {}
 
+  static bool useParallelVarlenConversion(
+      const ResultSet& rows,
+      const std::vector<SQLTypeInfo>& target_types) {
+    return use_parallel_varlen_conversion(rows, target_types);
+  }
+
   template <typename ENTRY_TYPE>
   ENTRY_TYPE getEntryAt(const size_t row_idx, const size_t column_idx) const {
     CHECK_LT(column_idx, column_buffers_.size());
@@ -823,6 +829,52 @@ TEST(BaselineHashColumnar, TwoCol_32_32_MixedAggs_w_avg) {
       test_columnar_conversion(target_infos, query_mem_desc, step_size, is_parallel);
     }
   }
+}
+
+// Varlen (flatbuffer) targets parallelize columnar conversion at a much lower
+// row threshold than fixed-width targets (1024 vs
+// auto_parallel_row_count_threshold), since their cost scales with total value
+// volume rather than row count.
+TEST(VarlenParallelGate, FlatBufferTargetParallelizesBelowRowThreshold) {
+  std::vector<int8_t> key_column_widths{8};
+  const int8_t suggested_agg_width = 8;
+  std::vector<TargetInfo> target_infos = generate_custom_agg_target_infos(
+      key_column_widths, {kSUM}, {kBIGINT}, {kBIGINT});
+  // 2048 entries: under auto_parallel_row_count_threshold but over the varlen
+  // threshold.
+  auto query_mem_desc =
+      perfect_hash_one_col_desc(target_infos, suggested_agg_width, 0, 2047);
+  auto row_set_mem_owner =
+      std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(), 0);
+  ResultSet result_set(
+      target_infos, ExecutorDeviceType::CPU, query_mem_desc, row_set_mem_owner, 0, 0);
+  ASSERT_EQ(result_set.entryCount(), size_t(2048));
+
+  SQLTypeInfo flatbuffer_target(kBIGINT, false);
+  flatbuffer_target.setUsesFlatBuffer();
+  ASSERT_TRUE(ColumnarResultsTester::useParallelVarlenConversion(
+      result_set, {flatbuffer_target}));
+  ASSERT_FALSE(ColumnarResultsTester::useParallelVarlenConversion(
+      result_set, {SQLTypeInfo(kBIGINT, false)}));
+}
+
+TEST(VarlenParallelGate, FlatBufferTargetUnder1024RowsStaysSerial) {
+  std::vector<int8_t> key_column_widths{8};
+  const int8_t suggested_agg_width = 8;
+  std::vector<TargetInfo> target_infos = generate_custom_agg_target_infos(
+      key_column_widths, {kSUM}, {kBIGINT}, {kBIGINT});
+  auto query_mem_desc =
+      perfect_hash_one_col_desc(target_infos, suggested_agg_width, 0, 118);
+  auto row_set_mem_owner =
+      std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(), 0);
+  ResultSet result_set(
+      target_infos, ExecutorDeviceType::CPU, query_mem_desc, row_set_mem_owner, 0, 0);
+  ASSERT_EQ(result_set.entryCount(), size_t(119));
+
+  SQLTypeInfo flatbuffer_target(kBIGINT, false);
+  flatbuffer_target.setUsesFlatBuffer();
+  ASSERT_FALSE(ColumnarResultsTester::useParallelVarlenConversion(
+      result_set, {flatbuffer_target}));
 }
 
 int main(int argc, char** argv) {

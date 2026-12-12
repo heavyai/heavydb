@@ -15,6 +15,7 @@
 #include "Shared/thread_count.h"
 
 #include <tbb/parallel_reduce.h>
+#include <algorithm>
 #include <atomic>
 #include <future>
 #include <numeric>
@@ -254,7 +255,8 @@ ColumnarResults::ColumnarResults(std::shared_ptr<RowSetMemoryOwner> row_set_mem_
     , num_rows_(direct_columnar_conversion_ ? rows.entryCount() : rows.rowCount())
     , target_types_(target_types)
     , parallel_conversion_(is_parallel_execution_enforced ||
-                           result_set::use_parallel_algorithms(rows))
+                           result_set::use_parallel_algorithms(rows) ||
+                           use_parallel_varlen_conversion(rows, target_types))
     , thread_idx_(thread_idx)
     , padded_target_sizes_(get_padded_target_sizes(rows, target_types)) {
   auto timer = DEBUG_TIMER(__func__);
@@ -378,6 +380,17 @@ ColumnarResults::ColumnarResults(std::shared_ptr<RowSetMemoryOwner> row_set_mem_
   } else {
     materializeAllColumnsThroughIteration(rows, num_columns);
   }
+}
+
+bool ColumnarResults::use_parallel_varlen_conversion(
+    const ResultSet& rows,
+    const std::vector<SQLTypeInfo>& target_types) {
+  static constexpr size_t varlen_parallel_row_count_threshold{1024};
+  return result_set::can_use_parallel_algorithms(rows) &&
+         rows.entryCount() >= varlen_parallel_row_count_threshold &&
+         std::any_of(target_types.begin(),
+                     target_types.end(),
+                     [](const SQLTypeInfo& ti) { return ti.usesFlatBuffer(); });
 }
 
 ColumnarResults::ColumnarResults(std::shared_ptr<RowSetMemoryOwner> row_set_mem_owner,
