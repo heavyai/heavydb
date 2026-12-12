@@ -11,6 +11,7 @@
 #include <string>
 
 #include <gtest/gtest.h>
+#include <ogrsf_frmts.h>
 
 #include <boost/algorithm/string.hpp>
 #include <boost/filesystem.hpp>
@@ -3947,6 +3948,18 @@ const char* create_table_geo_transform = R"(
 
 class ImportTestGeo : public ImportExportTestBase {
  protected:
+  void checkEpsg2263Import() {
+    // PROJ can select different datum operations depending on the installed grids.
+    // Compare all seven points within 3 microdegrees (less than 0.34 m).
+    sqlAndCompareResult(R"(
+      SELECT count(*),
+             count(CASE WHEN ST_Distance(pt0, ST_SetSRID(pt1, 4326))
+                             < 0.000003 THEN 1 END)
+      FROM geospatial_transform;
+    )",
+                        {{i(7), i(7)}});
+  }
+
   void SetUp() override {
     ImportExportTestBase::SetUp();
     import_export::delimited_parser::set_max_buffer_resize(max_buffer_resize_);
@@ -4139,11 +4152,7 @@ TEST_F(ImportTestGeo, CSV_Import_Transform_Point_2263) {
       "../../Tests/Import/datafiles/geospatial_transform/point_2263.csv");
   sql("COPY geospatial_transform FROM '" + file_path.string() +
       "' WITH (source_srid=2263);");
-  sqlAndCompareResult(R"(
-      SELECT count(*) FROM geospatial_transform
-        WHERE ST_Distance(pt0, ST_SetSRID(pt1,4326))<0.00000000001;
-    )",
-                      {{i(7)}});
+  checkEpsg2263Import();
 }
 
 TEST_F(ImportTestGeo, CSV_Import_Transform_Point_Coords_2263) {
@@ -4151,11 +4160,7 @@ TEST_F(ImportTestGeo, CSV_Import_Transform_Point_Coords_2263) {
       "../../Tests/Import/datafiles/geospatial_transform/point_coords_2263.csv");
   sql("COPY geospatial_transform FROM '" + file_path.string() +
       "' WITH (source_srid=2263);");
-  sqlAndCompareResult(R"(
-      SELECT count(*) FROM geospatial_transform
-        WHERE ST_Distance(pt0, ST_SetSRID(pt1,4326))<0.00000000001;
-    )",
-                      {{i(7)}});
+  checkEpsg2263Import();
 }
 
 // the remaining tests in this group are incomplete but leave them as placeholders
@@ -6238,6 +6243,8 @@ TEST_P(BasicRasterImporterTest, HDF5ImageMultiThreaded) {
 #define DEBUG_RASTER_TESTS 0
 
 static constexpr const char* kPNG = "beach.png";
+// Allow sub-meter differences from GDAL/PROJ datum operation selection.
+static constexpr double kGeographicProjectionTolerance = 3e-6;
 static constexpr const char* kGeoTIFF = "USGS_1m_x30y441_OH_Columbus_2019_small.tif";
 static constexpr const char* kGeoTIFFLastPixelNull =
     "USGS_1m_x30y441_OH_Columbus_2019_small_last_pixel_null.tif";
@@ -6347,7 +6354,8 @@ class RasterImporterTest : public DBHandlerTestFixture {
       const int pixel_x,
       const int pixel_y,
       const double expected_proj_x,
-      const double expected_proj_y) {
+      const double expected_proj_y,
+      const double tolerance = kDoubleEpsilon) {
     // detect phase
     doDetect(file_name, "", "", point_type, point_transform);
 
@@ -6367,8 +6375,8 @@ class RasterImporterTest : public DBHandlerTestFixture {
 #endif
 
     // check projection
-    EXPECT_NEAR(x, expected_proj_x, kDoubleEpsilon);
-    EXPECT_NEAR(y, expected_proj_y, kDoubleEpsilon);
+    EXPECT_NEAR(x, expected_proj_x, tolerance);
+    EXPECT_NEAR(y, expected_proj_y, tolerance);
   }
 
   void runValueTest(const std::string& file_name,
@@ -6499,7 +6507,8 @@ TEST_F(RasterImporterTest, GeoTIFFProjectionTest) {
                                     100,
                                     100,
                                     -83.223951477975234,
-                                    39.817841877096328));
+                                    39.817841877096328,
+                                    kGeographicProjectionTolerance));
 }
 
 TEST_F(RasterImporterTest, S1BProjectionTest) {
@@ -6615,17 +6624,49 @@ class RasterImportTest : public DBHandlerTestFixture,
     DBHandlerTestFixture::TearDown();
   }
 
+  void importRaster(const std::string& file_name,
+                    const std::string& schema,
+                    const std::string& extra_with_options) {
+    auto const abs_file_name = get_raster_dir() + file_name;
+    sql("CREATE table raster (" + schema + ")");
+    sql("COPY raster FROM '" + abs_file_name + "' WITH (source_type='raster_file'" +
+        extra_with_options + ");");
+  }
+
   void importTestCommon(
       const std::string& file_name,
       const std::string& schema,
       const std::string& extra_with_options,
       const std::string& check_str,
       const std::vector<std::vector<NullableTargetValue>>& expected_result_set) {
-    auto const abs_file_name = get_raster_dir() + file_name;
-    sql("CREATE table raster (" + schema + ")");
-    sql("COPY raster FROM '" + abs_file_name + "' WITH (source_type='raster_file'" +
-        extra_with_options + ");");
+    importRaster(file_name, schema, extra_with_options);
     sqlAndCompareResult(check_str, expected_result_set);
+  }
+
+  void checkGeoTIFFExtrema(const std::string& sql_query,
+                           const double expected_lon,
+                           const double expected_lat) {
+    TQueryResult result;
+    sql(result, sql_query);
+    ASSERT_EQ(getRowCount(result), 1U);
+    ASSERT_EQ(getColumnCount(result), 3U);
+    const auto row = getRow(result, 0);
+    ASSERT_FALSE(row[0].is_null);
+    ASSERT_FALSE(row[1].is_null);
+    ASSERT_FALSE(row[2].is_null);
+    EXPECT_NEAR(row[0].val.real_val, expected_lon, kGeographicProjectionTolerance);
+    EXPECT_NEAR(row[1].val.real_val, expected_lat, kGeographicProjectionTolerance);
+    EXPECT_DOUBLE_EQ(row[2].val.real_val, 287.54092407226562);
+  }
+
+  void importGeoTIFFWorldCoordinates(const std::string& extra_with_options) {
+    importRaster(kGeoTIFF,
+                 "raster_lon DOUBLE, raster_lat DOUBLE, band_1 FLOAT",
+                 extra_with_options);
+    checkGeoTIFFExtrema(
+        "SELECT max(raster_lon), max(raster_lat), max(band_1) FROM raster",
+        -83.222766892364277,
+        39.818764365787992);
   }
 
   void importTestCommonWithDir(
@@ -6691,12 +6732,7 @@ TEST_P(RasterImportTest, ImportPNGTest) {
 }
 
 TEST_P(RasterImportTest, ImportGeoTIFFTest) {
-  ASSERT_NO_THROW(importTestCommon(
-      kGeoTIFF,
-      "raster_lon double, raster_lat double, band_1_1 float",
-      "",
-      "SELECT max(raster_lon), max(raster_lat), max(band_1_1) FROM raster;",
-      {{-83.222766892364277, 39.818764365787992, 287.54092407226562}}));
+  ASSERT_NO_THROW(importGeoTIFFWorldCoordinates(""));
 }
 
 TEST_P(RasterImportTest, ImportGeoTIFFDropNullsTest) {
@@ -6708,13 +6744,14 @@ TEST_P(RasterImportTest, ImportGeoTIFFDropNullsTest) {
 }
 
 TEST_P(RasterImportTest, ImportGeoTIFFPointTest) {
-  ASSERT_NO_THROW(importTestCommon(
+  ASSERT_NO_THROW(importRaster(
       kGeoTIFF,
-      "raster_point GEOMETRY(POINT, 4326) ENCODING COMPRESSED(32), band_1_1 float",
-      ", raster_point_type='point'",
-      "SELECT max(ST_X(raster_point)), max(ST_Y(raster_point)), "
-      "max(band_1_1) FROM raster;",
-      {{-83.222766883309362, 39.818764333528826, 287.54092407226562}}));
+      "raster_point GEOMETRY(POINT, 4326) ENCODING COMPRESSED(32), band_1_1 FLOAT",
+      ", raster_point_type='point'"));
+  checkGeoTIFFExtrema(
+      "SELECT max(ST_X(raster_point)), max(ST_Y(raster_point)), max(band_1_1) FROM raster",
+      -83.222766883309362,
+      39.818764333528826);
 }
 
 TEST_P(RasterImportTest, ImportGRIBTest) {
@@ -6811,11 +6848,7 @@ TEST_P(RasterImportTest, PointTransformNone) {
 }
 
 TEST_P(RasterImportTest, PointTransformAuto) {
-  importTestCommon(kGeoTIFF,
-                   "raster_lon DOUBLE, raster_lat DOUBLE, band_1 FLOAT",
-                   ", raster_point_transform='auto'",
-                   "SELECT max(raster_lon), max(raster_lat), max(band_1) FROM raster",
-                   {{-83.222766892364277, 39.818764365787985, 287.54092407226562}});
+  importGeoTIFFWorldCoordinates(", raster_point_transform='auto'");
 }
 
 TEST_P(RasterImportTest, PointTransformFile) {
@@ -6827,11 +6860,7 @@ TEST_P(RasterImportTest, PointTransformFile) {
 }
 
 TEST_P(RasterImportTest, PointTransformWorld) {
-  importTestCommon(kGeoTIFF,
-                   "raster_lon DOUBLE, raster_lat DOUBLE, band_1 FLOAT",
-                   ", raster_point_transform='world'",
-                   "SELECT max(raster_lon), max(raster_lat), max(band_1) FROM raster",
-                   {{-83.222766892364277, 39.818764365787985, 287.54092407226562}});
+  importGeoTIFFWorldCoordinates(", raster_point_transform='world'");
 }
 
 TEST_P(RasterImportTest, ImportFetchCRSFromSubDataset) {
@@ -6988,17 +7017,23 @@ TEST_P(RasterImportFsiOnlyTest, FragmentSizeAuto) {
                        "",
                        "SELECT max(raster_x), max(raster_y), max(band_1_1) FROM raster;",
                        {{i(319), i(224), i(243)}}));
-  auto& cat = getCatalog();
-  auto table = cat.getMetadataForTable("raster", false);
-  ASSERT_NE(table, nullptr);
-  // 72000 pixels into fragments of 72000 makes 1 fragment.
-  // however, on ARM, GDAL defaults to a block size of width x 1 for PNG files
-  // just tolerate the behavior until we can discuss a better solution
-#if __aarch64__
-  ASSERT_EQ(table->fragmenter->getNumFragments(), 225U);
-#else
-  ASSERT_EQ(table->fragmenter->getNumFragments(), 1U);
-#endif
+  // PNG drivers can expose scanlines or the whole image as blocks.
+  const auto dataset = Geospatial::GDAL::openDataSource(
+      get_raster_dir() + kPNG, import_export::SourceType::kRasterFile);
+  ASSERT_NE(dataset, nullptr);
+  const auto band = dataset->GetRasterBand(1);
+  ASSERT_NE(band, nullptr);
+  int block_width, block_height;
+  band->GetBlockSize(&block_width, &block_height);
+  ASSERT_GT(block_width, 0);
+  ASSERT_GT(block_height, 0);
+  ASSERT_EQ(band->GetXSize() % block_width, 0);
+  ASSERT_EQ(band->GetYSize() % block_height, 0);
+  const auto expected_fragments =
+      (band->GetXSize() / block_width) * (band->GetYSize() / block_height);
+  const auto fragment_rows = getFragsWithNumRowsForTable();
+  EXPECT_EQ(fragment_rows.size(), expected_fragments);
+  EXPECT_EQ(fragment_rows.count(block_width * block_height), expected_fragments);
 }
 
 // Importing multiple files of different block size, but all block sizes are larger than
