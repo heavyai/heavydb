@@ -44,6 +44,46 @@ llvm::Value* CodeGenerator::codegenArrayAt(const Analyzer::BinOper* array_at,
           : get_int_type(elem_ti.get_logical_size() * 8, cgen_state_->context_);
   const auto arr_lvs = codegen(arr_expr, true, co);
   CHECK_EQ(size_t(1), arr_lvs.size());
+  auto* arr_lv = arr_lvs.front();
+  auto* arr_ptr_ty = llvm::dyn_cast<llvm::PointerType>(arr_lv->getType());
+  if (arr_ptr_ty && arr_lv->getType()->getPointerElementType()->isStructTy()) {
+    // Runtime-function array result: an already-materialized
+    // {elem*, i64 size, i8 is_null} struct rather than a deferred ChunkIter,
+    // which array_at_*_checked cannot consume. Index it directly.
+    auto* struct_ty =
+        llvm::cast<llvm::StructType>(arr_lv->getType()->getPointerElementType());
+    CHECK_GE(struct_ty->getNumElements(), 3u);
+    auto* elem_llvm_ty = struct_ty->getElementType(0)->getPointerElementType();
+    auto& builder = cgen_state_->ir_builder_;
+    auto* null_lv =
+        elem_ti.is_fp()
+            ? static_cast<llvm::Value*>(cgen_state_->inlineFpNull(elem_ti))
+            : static_cast<llvm::Value*>(cgen_state_->inlineIntNull(elem_ti));
+    auto* data_ptr = builder.CreateLoad(
+        struct_ty->getElementType(0),
+        builder.CreateStructGEP(struct_ty, arr_lv, 0));
+    auto* size_lv = builder.CreateLoad(
+        get_int_type(64, cgen_state_->context_),
+        builder.CreateStructGEP(struct_ty, arr_lv, 1));
+    auto* is_null_lv = builder.CreateLoad(
+        get_int_type(8, cgen_state_->context_),
+        builder.CreateStructGEP(struct_ty, arr_lv, 2));
+    auto* safe = builder.CreateAnd(
+        builder.CreateAnd(
+            builder.CreateICmpSGE(idx_lv, cgen_state_->llInt(int64_t(1))),
+            builder.CreateICmpSLE(idx_lv, size_lv)),
+        builder.CreateICmpEQ(is_null_lv, cgen_state_->llInt(int8_t(0))));
+    // Keep the load dereferenceable even on the null/out-of-bounds path.
+    auto* safe_ptr = builder.CreateSelect(
+        safe, data_ptr, builder.CreateBitCast(arr_lv, data_ptr->getType()));
+    auto* safe_idx = builder.CreateSelect(
+        safe,
+        builder.CreateSub(idx_lv, cgen_state_->llInt(int64_t(1))),
+        cgen_state_->llInt(int64_t(0)));
+    auto* elem = builder.CreateLoad(
+        elem_llvm_ty, builder.CreateGEP(elem_llvm_ty, safe_ptr, safe_idx));
+    return builder.CreateSelect(safe, elem, null_lv);
+  }
   return cgen_state_->emitExternalCall(
       array_at_fname,
       ret_ty,
