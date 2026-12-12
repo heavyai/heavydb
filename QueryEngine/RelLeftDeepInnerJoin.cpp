@@ -68,10 +68,19 @@ RelLeftDeepInnerJoin::RelLeftDeepInnerJoin(
   }
   if (!operands.empty()) {
     if (condition_) {
-      CHECK(dynamic_cast<const RexOperator*>(condition_.get()));
-      is_notnull =
-          is_notnull &&
-          static_cast<const RexOperator*>(condition_.get())->getType().get_notnull();
+      if (const auto* condition_op =
+              dynamic_cast<const RexOperator*>(condition_.get())) {
+        is_notnull = is_notnull && condition_op->getType().get_notnull();
+      } else if (const auto* input =
+                     dynamic_cast<const RexInput*>(condition_.get())) {
+        // The folded filter condition may be a bare column reference (e.g. a
+        // boolean table-function output used directly: WHERE y.flag).
+        const auto& metainfo = input->getSourceNode()->getOutputMetainfo();
+        is_notnull = is_notnull && input->getIndex() < metainfo.size() &&
+                     metainfo[input->getIndex()].get_type_info().get_notnull();
+      } else {
+        is_notnull = false;
+      }
       operands.emplace_back(std::move(condition_));
     }
     if (operands.size() > 1) {
