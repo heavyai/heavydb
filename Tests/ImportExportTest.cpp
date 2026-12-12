@@ -7621,7 +7621,8 @@ TEST_F(MetadataColumnsTest, FunctionSplitPartMultiTest) {
 }
 
 TEST_F(MetadataColumnsTest, FunctionRegexMatchTest) {
-  testPass("a,text,regex_match(filepath,\".*?/raster/(.+?).png\")",
+  // regex_match uses POSIX extended syntax.
+  testPass("a,text,regex_match(filepath,\".*/raster/([^/]+)[.]png\")",
            "a",
            {{"beach"}},
            true);  // raster only
