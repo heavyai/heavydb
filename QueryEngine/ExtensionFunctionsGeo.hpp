@@ -6327,7 +6327,6 @@ EXTENSION_NOINLINE int32_t ST_CoordDim__GeoPolygon__cpu_(GeoPolygon&) {
 
 EXTENSION_NOINLINE int32_t ST_CoordDim__GeoMultiPolygon__cpu_(GeoMultiPolygon&) {
   return 2;
-}  return 2;
 }
 
 /* OGC IsClosed / NumInteriorRings / NumPoints accessors.
