@@ -1538,10 +1538,13 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateBinaryGeoConstructor(
     // take two (x,y). All are packed into geoargs1 — codegenGeoArgs emits
     // them as consecutive doubles matching the runtime ABI.
     arg1_ti = SQLTypeInfo(kDOUBLE, false);
-    if (param_expr->get_type_info().get_type() != kDOUBLE) {
-      param_expr = param_expr->add_cast(arg1_ti);
+    for (size_t i = 1; i < rex_function->size(); ++i) {
+      auto param_expr = translateScalarRex(rex_function->getOperand(i));
+      if (param_expr->get_type_info().get_type() != kDOUBLE) {
+        param_expr = param_expr->add_cast(arg1_ti);
+      }
+      geoargs1.push_back(param_expr);
     }
-    geoargs1 = {param_expr};
   }
 
   // Record the optional transform request that can be sent by an ecompassing TRANSFORM
