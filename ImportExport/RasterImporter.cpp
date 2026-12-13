@@ -11,6 +11,8 @@
 
 #include "ImportExport/RasterImporter.h"
 
+#include <algorithm>
+
 #include <boost/algorithm/string.hpp>
 #include <boost/filesystem.hpp>
 #include <boost/tokenizer.hpp>
@@ -428,6 +430,13 @@ void RasterImporter::detect(const std::string& file_name,
         datasource_names_.push_back(subdatasource_name);
       }
     }
+
+    // Raster bands map to table columns positionally, so the enumeration
+    // order must be deterministic. GDAL's SUBDATASETS order follows the
+    // container driver (readdir order for zarr — not alphabetical, not
+    // insertion order, and host-filesystem dependent). Sort so a given
+    // dataset always imports the same band->column mapping on every host.
+    std::sort(datasource_names_.begin(), datasource_names_.end());
 
     // fetch
     getRawBandNamesForFormat(datasource);
