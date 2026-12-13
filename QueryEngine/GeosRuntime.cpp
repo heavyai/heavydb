@@ -1108,7 +1108,6 @@ extern "C" RUNTIME_EXPORT bool Geos_Wkb_double(
     if (!op_bypasses_postprocess(op)) {
       g = postprocess(context, g);
     }
-    g = postprocess(context, g);
     if (g) {
       size_t wkb_size = 0ULL;
       WkbUniquePtr wkb_unique_ptr(GEOSGeomToWKB_buf_r(context, g, &wkb_size));
