@@ -122,8 +122,19 @@ bool geos_init() {
     geos_can_validate = false;
     return false;
   }
-  LOG(INFO) << "Loaded GEOS library v" << geos_version
-            << ". Geometry validation enabled.";
+  const auto lib_path = geos_library_path_for_symbol(
+      reinterpret_cast<const void*>(pfn_GEOSversion));
+  LOG(INFO) << "Loaded GEOS library v" << geos_version << " from '"
+            << (lib_path.empty() ? std::string(geos_dso_filename) : lib_path)
+            << "'. Geometry validation enabled.";
+  if (!geos_validate_alignment(geos_version)) {
+    LOG(WARNING) << "Loaded GEOS library v" << geos_version << " from '"
+                 << (lib_path.empty() ? std::string(geos_dso_filename) : lib_path)
+                 << "' is older than the version this build was configured "
+                    "against (v"
+                 << geos_version_expected()
+                 << "). Predicate results may differ from the pinned GEOS.";
+  }
 
   // fetch all other required function pointers
   pfn_GEOS_init_r = (PFN_GEOS_init_r)dlsym(geos_dso_handle, "GEOS_init_r");
