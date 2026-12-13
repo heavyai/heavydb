@@ -6327,6 +6327,916 @@ EXTENSION_NOINLINE int32_t ST_CoordDim__GeoPolygon__cpu_(GeoPolygon&) {
 
 EXTENSION_NOINLINE int32_t ST_CoordDim__GeoMultiPolygon__cpu_(GeoMultiPolygon&) {
   return 2;
+}  return 2;
+}
+
+/* OGC IsClosed / NumInteriorRings / NumPoints accessors.
+
+   Closure is checked on RAW stored coords — first==last is exact under
+   geoint compression too (compression is deterministic per coordinate),
+   so no decompression is needed. Element width is 4 bytes under
+   COMPRESSION_GEOINT32, 8 otherwise.
+*/
+
+namespace {
+DEVICE int32_t geo_coord_elem_size(const int32_t compression) {
+  return compression == COMPRESSION_GEOINT32 ? 4 : 8;
+}
+}  // namespace
+
+EXTENSION_NOINLINE bool ST_IsClosed__GeoLineString__cpu_(GeoLineString& l) {
+  const int32_t esz = geo_coord_elem_size(l.getCompression());
+  const int64_t n = l.getSize() / esz;
+  if (n < 4) {  // fewer than two points cannot be closed (open by definition)
+    return false;
+  }
+  if (esz == 4) {
+    const int32_t* c = reinterpret_cast<const int32_t*>(l.ptr);
+    return c[0] == c[n - 2] && c[1] == c[n - 1];
+  }
+  const double* c = reinterpret_cast<const double*>(l.ptr);
+  return c[0] == c[n - 2] && c[1] == c[n - 1];
+}
+
+EXTENSION_NOINLINE bool ST_IsClosed__GeoMultiLineString__cpu_(GeoMultiLineString& ml) {
+  const int32_t esz = geo_coord_elem_size(ml.getCompression());
+  const int32_t* sizes =
+      reinterpret_cast<const int32_t*>(ml.getLineStringSizes());
+  const int32_t nparts = ml.getNumLineStrings();
+  // OGC: every part must be closed
+  int64_t off = 0;
+  for (int32_t i = 0; i < nparts; ++i) {
+    const int64_t n = static_cast<int64_t>(sizes[i]) * 2;  // points -> ordinates
+    if (n < 4) {
+      return false;
+    }
+    if (esz == 4) {
+      const int32_t* c = reinterpret_cast<const int32_t*>(ml.getCoords());
+      if (!(c[off] == c[off + n - 2] && c[off + 1] == c[off + n - 1])) {
+        return false;
+      }
+    } else {
+      const double* c = reinterpret_cast<const double*>(ml.getCoords());
+      if (!(c[off] == c[off + n - 2] && c[off + 1] == c[off + n - 1])) {
+        return false;
+      }
+    }
+    off += n;
+  }
+  return nparts > 0;
+}
+
+EXTENSION_NOINLINE int32_t ST_NumInteriorRings__GeoPolygon__cpu_(GeoPolygon& p) {
+  const int32_t n = p.getNumRings();
+  return n > 0 ? n - 1 : 0;
+}
+
+EXTENSION_NOINLINE int32_t ST_NumInteriorRings__GeoMultiPolygon__cpu_(
+    GeoMultiPolygon& mp) {
+  // interior rings = total rings - one exterior ring per polygon part
+  const int32_t n = mp.getNumRings() - mp.getNumPolygons();
+  return n > 0 ? n : 0;
+}
+
+EXTENSION_NOINLINE int32_t ST_NumPoints__GeoLineString__cpu_(GeoLineString& l) {
+  return l.getSize() / geo_coord_elem_size(l.getCompression()) / 2;
+}
+
+EXTENSION_NOINLINE int32_t ST_NumPoints__GeoMultiLineString__cpu_(
+    GeoMultiLineString& ml) {
+  return ml.getCoordsSize() / geo_coord_elem_size(ml.getCompression()) / 2;
+}
+
+/* MultiPoint/MultiLineString predicate type-pairs (OGC conformance batch 4).
+
+   Intersects kernels reduce to the codebase's own idiom — tol_zero(distance)
+   — reusing the existing distance matrix (MultiPoint is fully covered).
+   MultiLineString x Polygon-family combos lack distance kernels, so those
+   iterate parts and reuse the per-part LineString intersection kernels;
+   part subranges are valid same-format coord arrays, and the sub-kernels
+   null-check their bounds args. Contains(Polygon, MultiPoint) is strict
+   per-point containment — a point exactly on the boundary fails strict
+   contains, which is slightly stricter than OGC semantics (documented).
+*/
+
+EXTENSION_INLINE
+bool ST_Intersects_MultiPoint_Point(int8_t* mp,
+                                    int64_t mpsize,
+                                    double* mp_bounds,
+                                    int64_t mp_bounds_size,
+                                    int8_t* p,
+                                    int64_t psize,
+                                    int32_t ic1,
+                                    int32_t isr1,
+                                    int32_t ic2,
+                                    int32_t isr2,
+                                    int32_t osr) {
+  return tol_zero(ST_Distance_MultiPoint_Point(
+      mp, mpsize, p, psize, ic1, isr1, ic2, isr2, osr, 0.0));
+}
+
+EXTENSION_INLINE
+bool ST_Intersects_Point_MultiPoint(int8_t* p,
+                                    int64_t psize,
+                                    int8_t* mp,
+                                    int64_t mpsize,
+                                    double* mp_bounds,
+                                    int64_t mp_bounds_size,
+                                    int32_t ic1,
+                                    int32_t isr1,
+                                    int32_t ic2,
+                                    int32_t isr2,
+                                    int32_t osr) {
+  return tol_zero(ST_Distance_Point_MultiPoint(
+      p, psize, mp, mpsize, ic1, isr1, ic2, isr2, osr, 0.0));
+}
+
+EXTENSION_INLINE
+bool ST_Intersects_MultiPoint_MultiPoint(int8_t* mp1,
+                                         int64_t mp1size,
+                                         double* mp1_bounds,
+                                         int64_t mp1_bounds_size,
+                                         int8_t* mp2,
+                                         int64_t mp2size,
+                                         double* mp2_bounds,
+                                         int64_t mp2_bounds_size,
+                                         int32_t ic1,
+                                         int32_t isr1,
+                                         int32_t ic2,
+                                         int32_t isr2,
+                                         int32_t osr) {
+  if (mp1_bounds && mp2_bounds) {
+    if (!box_overlaps_box(mp1_bounds, mp1_bounds_size, mp2_bounds, mp2_bounds_size)) {
+      return false;
+    }
+  }
+  return tol_zero(ST_Distance_MultiPoint_MultiPoint(
+      mp1, mp1size, mp2, mp2size, ic1, isr1, ic2, isr2, osr, 0.0));
+}
+
+EXTENSION_INLINE
+bool ST_Intersects_MultiPoint_LineString(int8_t* mp,
+                                         int64_t mpsize,
+                                         double* mp_bounds,
+                                         int64_t mp_bounds_size,
+                                         int8_t* l,
+                                         int64_t lsize,
+                                         double* lbounds,
+                                         int64_t lbounds_size,
+                                         int32_t ic1,
+                                         int32_t isr1,
+                                         int32_t ic2,
+                                         int32_t isr2,
+                                         int32_t osr) {
+  if (mp_bounds && lbounds) {
+    if (!box_overlaps_box(mp_bounds, mp_bounds_size, lbounds, lbounds_size)) {
+      return false;
+    }
+  }
+  return tol_zero(ST_Distance_MultiPoint_LineString(
+      mp, mpsize, l, lsize, ic1, isr1, ic2, isr2, osr, 0.0));
+}
+
+EXTENSION_INLINE
+bool ST_Intersects_LineString_MultiPoint(int8_t* l,
+                                         int64_t lsize,
+                                         double* lbounds,
+                                         int64_t lbounds_size,
+                                         int8_t* mp,
+                                         int64_t mpsize,
+                                         double* mp_bounds,
+                                         int64_t mp_bounds_size,
+                                         int32_t ic1,
+                                         int32_t isr1,
+                                         int32_t ic2,
+                                         int32_t isr2,
+                                         int32_t osr) {
+  return ST_Intersects_MultiPoint_LineString(mp,
+                                             mpsize,
+                                             mp_bounds,
+                                             mp_bounds_size,
+                                             l,
+                                             lsize,
+                                             lbounds,
+                                             lbounds_size,
+                                             ic2,
+                                             isr2,
+                                             ic1,
+                                             isr1,
+                                             osr);
+}
+
+EXTENSION_INLINE
+bool ST_Intersects_MultiPoint_MultiLineString(int8_t* mp,
+                                              int64_t mpsize,
+                                              double* mp_bounds,
+                                              int64_t mp_bounds_size,
+                                              int8_t* mls,
+                                              int64_t mls_size,
+                                              int32_t* mls_ls_sizes,
+                                              int64_t mls_ls_num,
+                                              double* mls_bounds,
+                                              int64_t mls_bounds_size,
+                                              int32_t ic1,
+                                              int32_t isr1,
+                                              int32_t ic2,
+                                              int32_t isr2,
+                                              int32_t osr) {
+  if (mp_bounds && mls_bounds) {
+    if (!box_overlaps_box(mp_bounds, mp_bounds_size, mls_bounds, mls_bounds_size)) {
+      return false;
+    }
+  }
+  return tol_zero(ST_Distance_MultiPoint_MultiLineString(mp,
+                                                         mpsize,
+                                                         mls,
+                                                         mls_size,
+                                                         mls_ls_sizes,
+                                                         mls_ls_num,
+                                                         ic1,
+                                                         isr1,
+                                                         ic2,
+                                                         isr2,
+                                                         osr,
+                                                         0.0));
+}
+
+EXTENSION_INLINE
+bool ST_Intersects_MultiLineString_MultiPoint(int8_t* mls,
+                                              int64_t mls_size,
+                                              int32_t* mls_ls_sizes,
+                                              int64_t mls_ls_num,
+                                              double* mls_bounds,
+                                              int64_t mls_bounds_size,
+                                              int8_t* mp,
+                                              int64_t mpsize,
+                                              double* mp_bounds,
+                                              int64_t mp_bounds_size,
+                                              int32_t ic1,
+                                              int32_t isr1,
+                                              int32_t ic2,
+                                              int32_t isr2,
+                                              int32_t osr) {
+  return ST_Intersects_MultiPoint_MultiLineString(mp,
+                                                  mpsize,
+                                                  mp_bounds,
+                                                  mp_bounds_size,
+                                                  mls,
+                                                  mls_size,
+                                                  mls_ls_sizes,
+                                                  mls_ls_num,
+                                                  mls_bounds,
+                                                  mls_bounds_size,
+                                                  ic2,
+                                                  isr2,
+                                                  ic1,
+                                                  isr1,
+                                                  osr);
+}
+
+EXTENSION_INLINE
+bool ST_Intersects_MultiPoint_Polygon(int8_t* mp,
+                                      int64_t mpsize,
+                                      double* mp_bounds,
+                                      int64_t mp_bounds_size,
+                                      int8_t* poly,
+                                      int64_t polysize,
+                                      int32_t* poly_ring_sizes,
+                                      int64_t poly_num_rings,
+                                      double* poly_bounds,
+                                      int64_t poly_bounds_size,
+                                      int32_t ic1,
+                                      int32_t isr1,
+                                      int32_t ic2,
+                                      int32_t isr2,
+                                      int32_t osr) {
+  if (mp_bounds && poly_bounds) {
+    if (!box_overlaps_box(mp_bounds, mp_bounds_size, poly_bounds, poly_bounds_size)) {
+      return false;
+    }
+  }
+  return tol_zero(ST_Distance_MultiPoint_Polygon(
+      mp, mpsize, poly, polysize, poly_ring_sizes, poly_num_rings, ic1, isr1, ic2, isr2, osr, 0.0));
+}
+
+EXTENSION_INLINE
+bool ST_Intersects_Polygon_MultiPoint(int8_t* poly,
+                                      int64_t polysize,
+                                      int32_t* poly_ring_sizes,
+                                      int64_t poly_num_rings,
+                                      double* poly_bounds,
+                                      int64_t poly_bounds_size,
+                                      int8_t* mp,
+                                      int64_t mpsize,
+                                      double* mp_bounds,
+                                      int64_t mp_bounds_size,
+                                      int32_t ic1,
+                                      int32_t isr1,
+                                      int32_t ic2,
+                                      int32_t isr2,
+                                      int32_t osr) {
+  return ST_Intersects_MultiPoint_Polygon(mp,
+                                          mpsize,
+                                          mp_bounds,
+                                          mp_bounds_size,
+                                          poly,
+                                          polysize,
+                                          poly_ring_sizes,
+                                          poly_num_rings,
+                                          poly_bounds,
+                                          poly_bounds_size,
+                                          ic2,
+                                          isr2,
+                                          ic1,
+                                          isr1,
+                                          osr);
+}
+
+EXTENSION_INLINE
+bool ST_Intersects_MultiPoint_MultiPolygon(int8_t* mp,
+                                           int64_t mpsize,
+                                           double* mp_bounds,
+                                           int64_t mp_bounds_size,
+                                           int8_t* mpoly,
+                                           int64_t mpoly_size,
+                                           int32_t* mpoly_ring_sizes,
+                                           int64_t mpoly_num_rings,
+                                           int32_t* mpoly_poly_sizes,
+                                           int64_t mpoly_num_polys,
+                                           double* mpoly_bounds,
+                                           int64_t mpoly_bounds_size,
+                                           int32_t ic1,
+                                           int32_t isr1,
+                                           int32_t ic2,
+                                           int32_t isr2,
+                                           int32_t osr) {
+  if (mp_bounds && mpoly_bounds) {
+    if (!box_overlaps_box(mp_bounds, mp_bounds_size, mpoly_bounds, mpoly_bounds_size)) {
+      return false;
+    }
+  }
+  return tol_zero(ST_Distance_MultiPoint_MultiPolygon(mp,
+                                                      mpsize,
+                                                      mpoly,
+                                                      mpoly_size,
+                                                      mpoly_ring_sizes,
+                                                      mpoly_num_rings,
+                                                      mpoly_poly_sizes,
+                                                      mpoly_num_polys,
+                                                      ic1,
+                                                      isr1,
+                                                      ic2,
+                                                      isr2,
+                                                      osr,
+                                                      0.0));
+}
+
+EXTENSION_INLINE
+bool ST_Intersects_MultiPolygon_MultiPoint(int8_t* mpoly,
+                                           int64_t mpoly_size,
+                                           int32_t* mpoly_ring_sizes,
+                                           int64_t mpoly_num_rings,
+                                           int32_t* mpoly_poly_sizes,
+                                           int64_t mpoly_num_polys,
+                                           double* mpoly_bounds,
+                                           int64_t mpoly_bounds_size,
+                                           int8_t* mp,
+                                           int64_t mpsize,
+                                           double* mp_bounds,
+                                           int64_t mp_bounds_size,
+                                           int32_t ic1,
+                                           int32_t isr1,
+                                           int32_t ic2,
+                                           int32_t isr2,
+                                           int32_t osr) {
+  return ST_Intersects_MultiPoint_MultiPolygon(mp,
+                                               mpsize,
+                                               mp_bounds,
+                                               mp_bounds_size,
+                                               mpoly,
+                                               mpoly_size,
+                                               mpoly_ring_sizes,
+                                               mpoly_num_rings,
+                                               mpoly_poly_sizes,
+                                               mpoly_num_polys,
+                                               mpoly_bounds,
+                                               mpoly_bounds_size,
+                                               ic2,
+                                               isr2,
+                                               ic1,
+                                               isr1,
+                                               osr);
+}
+
+EXTENSION_INLINE
+bool ST_Intersects_MultiLineString_Point(int8_t* mls,
+                                         int64_t mls_size,
+                                         int32_t* mls_ls_sizes,
+                                         int64_t mls_ls_num,
+                                         double* mls_bounds,
+                                         int64_t mls_bounds_size,
+                                         int8_t* p,
+                                         int64_t psize,
+                                         int32_t ic1,
+                                         int32_t isr1,
+                                         int32_t ic2,
+                                         int32_t isr2,
+                                         int32_t osr) {
+  return tol_zero(ST_Distance_MultiLineString_Point(mls,
+                                                    mls_size,
+                                                    mls_ls_sizes,
+                                                    mls_ls_num,
+                                                    p,
+                                                    psize,
+                                                    ic1,
+                                                    isr1,
+                                                    ic2,
+                                                    isr2,
+                                                    osr,
+                                                    0.0));
+}
+
+EXTENSION_INLINE
+bool ST_Intersects_Point_MultiLineString(int8_t* p,
+                                         int64_t psize,
+                                         int8_t* mls,
+                                         int64_t mls_size,
+                                         int32_t* mls_ls_sizes,
+                                         int64_t mls_ls_num,
+                                         double* mls_bounds,
+                                         int64_t mls_bounds_size,
+                                         int32_t ic1,
+                                         int32_t isr1,
+                                         int32_t ic2,
+                                         int32_t isr2,
+                                         int32_t osr) {
+  return tol_zero(ST_Distance_Point_MultiLineString(p,
+                                                    psize,
+                                                    mls,
+                                                    mls_size,
+                                                    mls_ls_sizes,
+                                                    mls_ls_num,
+                                                    ic1,
+                                                    isr1,
+                                                    ic2,
+                                                    isr2,
+                                                    osr,
+                                                    0.0));
+}
+
+EXTENSION_INLINE
+bool ST_Intersects_MultiLineString_MultiLineString(int8_t* mls1,
+                                                   int64_t mls1_size,
+                                                   int32_t* mls1_ls_sizes,
+                                                   int64_t mls1_ls_num,
+                                                   double* mls1_bounds,
+                                                   int64_t mls1_bounds_size,
+                                                   int8_t* mls2,
+                                                   int64_t mls2_size,
+                                                   int32_t* mls2_ls_sizes,
+                                                   int64_t mls2_ls_num,
+                                                   double* mls2_bounds,
+                                                   int64_t mls2_bounds_size,
+                                                   int32_t ic1,
+                                                   int32_t isr1,
+                                                   int32_t ic2,
+                                                   int32_t isr2,
+                                                   int32_t osr) {
+  if (mls1_bounds && mls2_bounds) {
+    if (!box_overlaps_box(mls1_bounds, mls1_bounds_size, mls2_bounds, mls2_bounds_size)) {
+      return false;
+    }
+  }
+  return tol_zero(ST_Distance_MultiLineString_MultiLineString(mls1,
+                                                              mls1_size,
+                                                              mls1_ls_sizes,
+                                                              mls1_ls_num,
+                                                              mls2,
+                                                              mls2_size,
+                                                              mls2_ls_sizes,
+                                                              mls2_ls_num,
+                                                              ic1,
+                                                              isr1,
+                                                              ic2,
+                                                              isr2,
+                                                              osr,
+                                                              0.0));
+}
+
+// MultiLineString x LineString / polygon-family: iterate parts reusing the
+// single-linestring kernels. Part subranges of the flat coord array are
+// valid same-format linestring coord arrays; per-part bounds are not
+// available, so null is passed (sub-kernels null-check bounds).
+EXTENSION_INLINE
+bool ST_Intersects_MultiLineString_LineString(int8_t* mls,
+                                              int64_t mls_size,
+                                              int32_t* mls_ls_sizes,
+                                              int64_t mls_ls_num,
+                                              double* mls_bounds,
+                                              int64_t mls_bounds_size,
+                                              int8_t* l,
+                                              int64_t lsize,
+                                              double* lbounds,
+                                              int64_t lbounds_size,
+                                              int32_t ic1,
+                                              int32_t isr1,
+                                              int32_t ic2,
+                                              int32_t isr2,
+                                              int32_t osr) {
+  if (mls_bounds && lbounds) {
+    if (!box_overlaps_box(mls_bounds, mls_bounds_size, lbounds, lbounds_size)) {
+      return false;
+    }
+  }
+  const int32_t unit = compression_unit_size(ic1);
+  int64_t point_offset = 0;
+  for (int64_t i = 0; i < mls_ls_num; ++i) {
+    const int64_t part_points = mls_ls_sizes[i];
+    int8_t* part = mls + point_offset * 2 * unit;
+    if (ST_Intersects_LineString_Linestring(part,
+                                            part_points * 2 * unit,
+                                            nullptr,
+                                            0,
+                                            l,
+                                            lsize,
+                                            lbounds,
+                                            lbounds_size,
+                                            ic1,
+                                            isr1,
+                                            ic2,
+                                            isr2,
+                                            osr)) {
+      return true;
+    }
+    point_offset += part_points;
+  }
+  return false;
+}
+
+EXTENSION_INLINE
+bool ST_Intersects_LineString_MultiLineString(int8_t* l,
+                                              int64_t lsize,
+                                              double* lbounds,
+                                              int64_t lbounds_size,
+                                              int8_t* mls,
+                                              int64_t mls_size,
+                                              int32_t* mls_ls_sizes,
+                                              int64_t mls_ls_num,
+                                              double* mls_bounds,
+                                              int64_t mls_bounds_size,
+                                              int32_t ic1,
+                                              int32_t isr1,
+                                              int32_t ic2,
+                                              int32_t isr2,
+                                              int32_t osr) {
+  return ST_Intersects_MultiLineString_LineString(mls,
+                                                  mls_size,
+                                                  mls_ls_sizes,
+                                                  mls_ls_num,
+                                                  mls_bounds,
+                                                  mls_bounds_size,
+                                                  l,
+                                                  lsize,
+                                                  lbounds,
+                                                  lbounds_size,
+                                                  ic2,
+                                                  isr2,
+                                                  ic1,
+                                                  isr1,
+                                                  osr);
+}
+
+EXTENSION_INLINE
+bool ST_Intersects_MultiLineString_Polygon(int8_t* mls,
+                                           int64_t mls_size,
+                                           int32_t* mls_ls_sizes,
+                                           int64_t mls_ls_num,
+                                           double* mls_bounds,
+                                           int64_t mls_bounds_size,
+                                           int8_t* poly,
+                                           int64_t polysize,
+                                           int32_t* poly_ring_sizes,
+                                           int64_t poly_num_rings,
+                                           double* poly_bounds,
+                                           int64_t poly_bounds_size,
+                                           int32_t ic1,
+                                           int32_t isr1,
+                                           int32_t ic2,
+                                           int32_t isr2,
+                                           int32_t osr) {
+  if (mls_bounds && poly_bounds) {
+    if (!box_overlaps_box(mls_bounds, mls_bounds_size, poly_bounds, poly_bounds_size)) {
+      return false;
+    }
+  }
+  const int32_t unit = compression_unit_size(ic1);
+  int64_t point_offset = 0;
+  for (int64_t i = 0; i < mls_ls_num; ++i) {
+    const int64_t part_points = mls_ls_sizes[i];
+    int8_t* part = mls + point_offset * 2 * unit;
+    if (ST_Intersects_LineString_Polygon(part,
+                                         part_points * 2 * unit,
+                                         nullptr,
+                                         0,
+                                         poly,
+                                         polysize,
+                                         poly_ring_sizes,
+                                         poly_num_rings,
+                                         poly_bounds,
+                                         poly_bounds_size,
+                                         ic1,
+                                         isr1,
+                                         ic2,
+                                         isr2,
+                                         osr)) {
+      return true;
+    }
+    point_offset += part_points;
+  }
+  return false;
+}
+
+EXTENSION_INLINE
+bool ST_Intersects_Polygon_MultiLineString(int8_t* poly,
+                                           int64_t polysize,
+                                           int32_t* poly_ring_sizes,
+                                           int64_t poly_num_rings,
+                                           double* poly_bounds,
+                                           int64_t poly_bounds_size,
+                                           int8_t* mls,
+                                           int64_t mls_size,
+                                           int32_t* mls_ls_sizes,
+                                           int64_t mls_ls_num,
+                                           double* mls_bounds,
+                                           int64_t mls_bounds_size,
+                                           int32_t ic1,
+                                           int32_t isr1,
+                                           int32_t ic2,
+                                           int32_t isr2,
+                                           int32_t osr) {
+  return ST_Intersects_MultiLineString_Polygon(mls,
+                                               mls_size,
+                                               mls_ls_sizes,
+                                               mls_ls_num,
+                                               mls_bounds,
+                                               mls_bounds_size,
+                                               poly,
+                                               polysize,
+                                               poly_ring_sizes,
+                                               poly_num_rings,
+                                               poly_bounds,
+                                               poly_bounds_size,
+                                               ic2,
+                                               isr2,
+                                               ic1,
+                                               isr1,
+                                               osr);
+}
+
+EXTENSION_INLINE
+bool ST_Intersects_MultiLineString_MultiPolygon(int8_t* mls,
+                                                int64_t mls_size,
+                                                int32_t* mls_ls_sizes,
+                                                int64_t mls_ls_num,
+                                                double* mls_bounds,
+                                                int64_t mls_bounds_size,
+                                                int8_t* mpoly,
+                                                int64_t mpoly_size,
+                                                int32_t* mpoly_ring_sizes,
+                                                int64_t mpoly_num_rings,
+                                                int32_t* mpoly_poly_sizes,
+                                                int64_t mpoly_num_polys,
+                                                double* mpoly_bounds,
+                                                int64_t mpoly_bounds_size,
+                                                int32_t ic1,
+                                                int32_t isr1,
+                                                int32_t ic2,
+                                                int32_t isr2,
+                                                int32_t osr) {
+  if (mls_bounds && mpoly_bounds) {
+    if (!box_overlaps_box(mls_bounds, mls_bounds_size, mpoly_bounds, mpoly_bounds_size)) {
+      return false;
+    }
+  }
+  const int32_t unit = compression_unit_size(ic1);
+  int64_t point_offset = 0;
+  for (int64_t i = 0; i < mls_ls_num; ++i) {
+    const int64_t part_points = mls_ls_sizes[i];
+    int8_t* part = mls + point_offset * 2 * unit;
+    if (ST_Intersects_LineString_MultiPolygon(part,
+                                              part_points * 2 * unit,
+                                              nullptr,
+                                              0,
+                                              mpoly,
+                                              mpoly_size,
+                                              mpoly_ring_sizes,
+                                              mpoly_num_rings,
+                                              mpoly_poly_sizes,
+                                              mpoly_num_polys,
+                                              mpoly_bounds,
+                                              mpoly_bounds_size,
+                                              ic1,
+                                              isr1,
+                                              ic2,
+                                              isr2,
+                                              osr)) {
+      return true;
+    }
+    point_offset += part_points;
+  }
+  return false;
+}
+
+EXTENSION_INLINE
+bool ST_Intersects_MultiPolygon_MultiLineString(int8_t* mpoly,
+                                                int64_t mpoly_size,
+                                                int32_t* mpoly_ring_sizes,
+                                                int64_t mpoly_num_rings,
+                                                int32_t* mpoly_poly_sizes,
+                                                int64_t mpoly_num_polys,
+                                                double* mpoly_bounds,
+                                                int64_t mpoly_bounds_size,
+                                                int8_t* mls,
+                                                int64_t mls_size,
+                                                int32_t* mls_ls_sizes,
+                                                int64_t mls_ls_num,
+                                                double* mls_bounds,
+                                                int64_t mls_bounds_size,
+                                                int32_t ic1,
+                                                int32_t isr1,
+                                                int32_t ic2,
+                                                int32_t isr2,
+                                                int32_t osr) {
+  return ST_Intersects_MultiLineString_MultiPolygon(mls,
+                                                    mls_size,
+                                                    mls_ls_sizes,
+                                                    mls_ls_num,
+                                                    mls_bounds,
+                                                    mls_bounds_size,
+                                                    mpoly,
+                                                    mpoly_size,
+                                                    mpoly_ring_sizes,
+                                                    mpoly_num_rings,
+                                                    mpoly_poly_sizes,
+                                                    mpoly_num_polys,
+                                                    mpoly_bounds,
+                                                    mpoly_bounds_size,
+                                                    ic2,
+                                                    isr2,
+                                                    ic1,
+                                                    isr1,
+                                                    osr);
+}
+
+// Contains(Polygon, MultiPoint): strict per-point containment — every point
+// must satisfy strict point-in-polygon contains. Deviation from strict OGC
+// semantics: a point exactly on the boundary fails here, whereas OGC
+// contains tolerates boundary points when at least one interior point of
+// the multipoint lies in the polygon interior.
+EXTENSION_INLINE
+bool ST_Contains_Polygon_MultiPoint(int8_t* poly,
+                                    int64_t polysize,
+                                    int32_t* poly_ring_sizes,
+                                    int64_t poly_num_rings,
+                                    double* poly_bounds,
+                                    int64_t poly_bounds_size,
+                                    int8_t* mp,
+                                    int64_t mpsize,
+                                    double* mp_bounds,
+                                    int64_t mp_bounds_size,
+                                    int32_t ic1,
+                                    int32_t isr1,
+                                    int32_t ic2,
+                                    int32_t isr2,
+                                    int32_t osr) {
+  if (mp_bounds && poly_bounds) {
+    if (!box_overlaps_box(mp_bounds, mp_bounds_size, poly_bounds, poly_bounds_size)) {
+      return false;
+    }
+  }
+  const int32_t unit = compression_unit_size(ic2);
+  const int64_t num_coords = mpsize / unit;
+  if (num_coords < 2) {
+    return false;
+  }
+  const int64_t point_bytes = 2 * unit;
+  // OGC contains: no point of the multipoint in the polygon exterior
+  // (in-closure test passes), AND at least one point strictly interior.
+  bool any_interior = false;
+  for (int64_t i = 0; i < num_coords; i += 2) {
+    const int8_t* pt = mp + i * unit;
+    const bool in_closure =
+        Contains_Polygon_Point_Impl<double, EdgeBehavior::kIncludePointOnEdge>(
+            poly,
+            polysize,
+            poly_ring_sizes,
+            poly_num_rings,
+            poly_bounds,
+            poly_bounds_size,
+            pt,
+            point_bytes,
+            ic1,
+            isr1,
+            ic2,
+            isr2,
+            osr);
+    if (!in_closure) {
+      return false;
+    }
+    if (!any_interior) {
+      any_interior =
+          Contains_Polygon_Point_Impl<double, EdgeBehavior::kExcludePointOnEdge>(
+              poly,
+              polysize,
+              poly_ring_sizes,
+              poly_num_rings,
+              poly_bounds,
+              poly_bounds_size,
+              pt,
+              point_bytes,
+              ic1,
+              isr1,
+              ic2,
+              isr2,
+              osr);
+    }
+  }
+  return any_interior;
+}
+
+EXTENSION_INLINE
+bool ST_Contains_MultiPolygon_MultiPoint(int8_t* mpoly,
+                                         int64_t mpoly_size,
+                                         int32_t* mpoly_ring_sizes,
+                                         int64_t mpoly_num_rings,
+                                         int32_t* mpoly_poly_sizes,
+                                         int64_t mpoly_num_polys,
+                                         double* mpoly_bounds,
+                                         int64_t mpoly_bounds_size,
+                                         int8_t* mp,
+                                         int64_t mpsize,
+                                         double* mp_bounds,
+                                         int64_t mp_bounds_size,
+                                         int32_t ic1,
+                                         int32_t isr1,
+                                         int32_t ic2,
+                                         int32_t isr2,
+                                         int32_t osr) {
+  if (mp_bounds && mpoly_bounds) {
+    if (!box_overlaps_box(mp_bounds, mp_bounds_size, mpoly_bounds, mpoly_bounds_size)) {
+      return false;
+    }
+  }
+  const int32_t unit = compression_unit_size(ic2);
+  const int64_t num_coords = mpsize / unit;
+  if (num_coords < 2) {
+    return false;
+  }
+  const int64_t point_bytes = 2 * unit;
+  bool any_interior = false;
+  for (int64_t i = 0; i < num_coords; i += 2) {
+    const int8_t* pt = mp + i * unit;
+    const bool in_closure =
+        Contains_MultiPolygon_Point_Impl<double, EdgeBehavior::kIncludePointOnEdge>(
+            mpoly,
+            mpoly_size,
+            mpoly_ring_sizes,
+            mpoly_num_rings,
+            mpoly_poly_sizes,
+            mpoly_num_polys,
+            mpoly_bounds,
+            mpoly_bounds_size,
+            pt,
+            point_bytes,
+            ic1,
+            isr1,
+            ic2,
+            isr2,
+            osr);
+    if (!in_closure) {
+      return false;
+    }
+    if (!any_interior) {
+      any_interior =
+          Contains_MultiPolygon_Point_Impl<double, EdgeBehavior::kExcludePointOnEdge>(
+              mpoly,
+              mpoly_size,
+              mpoly_ring_sizes,
+              mpoly_num_rings,
+              mpoly_poly_sizes,
+              mpoly_num_polys,
+              mpoly_bounds,
+              mpoly_bounds_size,
+              pt,
+              point_bytes,
+              ic1,
+              isr1,
+              ic2,
+              isr2,
+              osr);
+    }
+  }
+  return any_interior;
 }
 
 #endif  // #ifndef __CUDACC__
