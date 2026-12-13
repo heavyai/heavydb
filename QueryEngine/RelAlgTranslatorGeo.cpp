@@ -1142,6 +1142,8 @@ std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoFunct
       return args;
     } else if (func_resolve(rex_function->getName(),
                             "H3_CellToBoundary_POLYGON"sv,
+                            "S2_CellToBoundary_POLYGON"sv,
+                            "A5_CellToBoundary_POLYGON"sv,
                             "H3_CellToPoint"sv)) {
       return {translateGeoH3Function(rex_function, arg_ti)};
     } else if (rex_function->getName() == "ST_Centroid"sv) {
@@ -1402,7 +1404,9 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateGeoH3Function(
   // when we get to it
   if (rex_function->getName() == "H3_CellToPoint") {
     ti.set_type(kPOINT);
-  } else if (rex_function->getName() == "H3_CellToBoundary_POLYGON") {
+  } else if (rex_function->getName() == "H3_CellToBoundary_POLYGON" ||
+             rex_function->getName() == "S2_CellToBoundary_POLYGON" ||
+             rex_function->getName() == "A5_CellToBoundary_POLYGON") {
     ti.set_type(kPOLYGON);
   } else {
     CHECK(false) << "Unexpected function name '" << rex_function->getName() << "'";
@@ -1999,6 +2003,74 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateUnaryGeoFunction(
         std::vector<std::shared_ptr<Analyzer::Expr>>{new_geoargs.front()});
   }
 
+  // DGGS constructor fusion: rewrite
+  //   ST_XMax(S2_CellToBoundary_POLYGON(c))  -->  S2_CellXMax(c)
+  // and likewise for XMin/YMin/YMax and the A5_ constructor family.
+  // The fused UDFs share bit-exact decode logic with the boundary
+  // constructors, so the rewrite is semantics-preserving while avoiding
+  // both geometry materialization and the geo-encoding-parts expansion
+  // machinery. The constructor operand may arrive directly or — after
+  // QueryPlanDagExtractor decomposition — as an input reference into a
+  // project node computing exactly the constructor call.
+  if (func_resolve(
+          rex_function->getName(), "ST_XMin"sv, "ST_YMin"sv, "ST_XMax"sv, "ST_YMax"sv)) {
+    const RexScalar* operand = rex_function->getOperand(0);
+    const RexFunctionOperator* ctor_rex =
+        dynamic_cast<const RexFunctionOperator*>(operand);
+    VLOG(1) << "DGGS fusion probe: " << rex_function->getName()
+            << " operand is RexFunctionOperator=" << (ctor_rex ? 1 : 0)
+            << " RexInput=" << (dynamic_cast<const RexInput*>(operand) ? 1 : 0)
+            << " RexRef=" << (dynamic_cast<const RexRef*>(operand) ? 1 : 0)
+            << " RexOperator=" << (dynamic_cast<const RexOperator*>(operand) ? 1 : 0);
+    if (!ctor_rex) {
+      // Decomposition look-through: heavydb splits complex projections into
+      // stacked project nodes, so the constructor usually reaches this point
+      // as a bare input reference whose source project computes exactly the
+      // constructor call. Resolve through the reference — the cell argument
+      // still translates correctly because input_to_nest_level_ covers every
+      // node of the query tree in this translator instance.
+      const auto input_rex = dynamic_cast<const RexInput*>(operand);
+      if (input_rex) {
+        const auto project =
+            dynamic_cast<const RelProject*>(input_rex->getSourceNode());
+        VLOG(1) << "DGGS fusion probe: RexInput source is RelProject="
+                << (project ? 1 : 0) << " index=" << input_rex->getIndex()
+                << (project ? " project_size=" + std::to_string(project->size()) : "");
+        if (project && input_rex->getIndex() < project->size()) {
+          ctor_rex = dynamic_cast<const RexFunctionOperator*>(
+              project->getProjectAt(input_rex->getIndex()));
+          VLOG(1) << "DGGS fusion probe: project-expr is RexFunctionOperator="
+                  << (ctor_rex ? 1 : 0)
+                  << (ctor_rex ? " name=" + ctor_rex->getName() : "");
+        }
+      }
+    } else {
+      VLOG(1) << "DGGS fusion probe: direct operand name=" << ctor_rex->getName()
+              << " size=" << ctor_rex->size();
+    }
+    if (ctor_rex && ctor_rex->size() >= size_t(1)) {
+      static const std::pair<std::string_view, std::string_view> dggs_ctor_systems[] = {
+          {"S2_CellToBoundary_POLYGON"sv, "S2"sv},
+          {"A5_CellToBoundary_POLYGON"sv, "A5"sv}};
+      for (const auto& [ctor_name, sys] : dggs_ctor_systems) {
+        if (ctor_rex->getName() != ctor_name) {
+          continue;
+        }
+        const auto suffix = rex_function->getName().substr(3);  // XMin/XMax/YMin/YMax
+        const std::string fused_name =
+            std::string(sys) + "_Cell" + std::string(suffix);
+        auto cell_expr = translateScalarRex(ctor_rex->getOperand(0));
+        CHECK(cell_expr);
+        VLOG(1) << "DGGS fusion: rewrote " << rex_function->getName() << "("
+                << ctor_rex->getName() << ") -> " << fused_name;
+        return makeExpr<Analyzer::FunctionOper>(
+            rex_function->getType(),
+            fused_name,
+            std::vector<std::shared_ptr<Analyzer::Expr>>{cell_expr});
+      }
+    }
+  }
+
   // All functions below use geo col as reference and expand it as necessary
   SQLTypeInfo arg_ti;
   bool with_bounds = true;
@@ -2013,8 +2085,20 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateUnaryGeoFunction(
 
   if (func_resolve(
           rex_function->getName(), "ST_XMin"sv, "ST_YMin"sv, "ST_XMax"sv, "ST_YMax"sv)) {
-    // If type has bounds - use them, otherwise look at coords
-    if (arg_ti.has_bounds()) {
+    // If type has bounds - use them, otherwise look at coords. The bounds
+    // specialization is only valid when the operand expanded into physical
+    // geo column parts, in which case the trailing geoarg is the stored
+    // DOUBLE[] bounds array. Computed geo expressions (e.g. DGGS cell
+    // boundary constructors behind views) carry bounds metadata in their
+    // type but expand to a bare geometry expression instead; binding that
+    // to the _Bounds UDF (which expects DOUBLE[]) fails at runtime with
+    // "Could not bind ST_XMin_Bounds(GEOMETRY...)". Detect the mismatch and
+    // fall through to the coords-based path.
+    const bool have_physical_bounds =
+        arg_ti.has_bounds() && !geoargs.empty() &&
+        geoargs.back()->get_type_info().is_array() &&
+        geoargs.back()->get_type_info().get_subtype() == kDOUBLE;
+    if (have_physical_bounds) {
       // Only need the bounds argument, discard the rest
       geoargs.erase(geoargs.begin(), geoargs.end() - 1);
 

@@ -367,6 +367,8 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
 
     // H3 functions
     addOperator(new H3_CellToBoundary_POLYGON());
+    addOperator(new S2_CellToBoundary_POLYGON());
+    addOperator(new A5_CellToBoundary_POLYGON());
     addOperator(new H3_CellToPoint());
 
     if (extSigs == null) {
@@ -5049,6 +5051,42 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
   static class H3_CellToBoundary_POLYGON extends SqlFunction {
     H3_CellToBoundary_POLYGON() {
       super("H3_CellToBoundary_POLYGON",
+              SqlKind.OTHER_FUNCTION,
+              null,
+              null,
+              OperandTypes.family(SqlTypeFamily.INTEGER),
+              SqlFunctionCategory.SYSTEM);
+    }
+
+    @Override
+    public RelDataType inferReturnType(SqlOperatorBinding opBinding) {
+      assert opBinding.getOperandCount() == 1;
+      final RelDataTypeFactory typeFactory = opBinding.getTypeFactory();
+      return typeFactory.createSqlType(SqlTypeName.GEOMETRY);
+    }
+  }
+
+  static class S2_CellToBoundary_POLYGON extends SqlFunction {
+    S2_CellToBoundary_POLYGON() {
+      super("S2_CellToBoundary_POLYGON",
+              SqlKind.OTHER_FUNCTION,
+              null,
+              null,
+              OperandTypes.family(SqlTypeFamily.INTEGER),
+              SqlFunctionCategory.SYSTEM);
+    }
+
+    @Override
+    public RelDataType inferReturnType(SqlOperatorBinding opBinding) {
+      assert opBinding.getOperandCount() == 1;
+      final RelDataTypeFactory typeFactory = opBinding.getTypeFactory();
+      return typeFactory.createSqlType(SqlTypeName.GEOMETRY);
+    }
+  }
+
+  static class A5_CellToBoundary_POLYGON extends SqlFunction {
+    A5_CellToBoundary_POLYGON() {
+      super("A5_CellToBoundary_POLYGON",
               SqlKind.OTHER_FUNCTION,
               null,
               null,

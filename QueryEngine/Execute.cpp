@@ -338,6 +338,13 @@ void Executor::initialize_extension_module_sources() {
     CHECK(boost::filesystem::exists(rt_h3_path));
     Executor::extension_module_sources[Executor::ExtModuleKinds::rt_h3_module] =
         rt_h3_path;
+    auto rt_dggs_path = root_path + "/QueryEngine/DGGSRuntime.bc";
+    if (boost::filesystem::exists(rt_dggs_path)) {
+      Executor::extension_module_sources[Executor::ExtModuleKinds::rt_dggs_module] =
+          rt_dggs_path;
+    } else {
+      LOG(WARNING) << "DGGSRuntime.bc not found; S2/A5 geometry constructors unavailable";
+    }
 #ifdef HAVE_CUDA
     auto rt_libdevice_path = get_cuda_libdevice_dir() + "/libdevice.10.bc";
     if (boost::filesystem::exists(rt_libdevice_path)) {
@@ -388,6 +395,7 @@ void Executor::update_extension_modules(bool update_runtime_modules_only) {
       case Executor::ExtModuleKinds::template_module:
       case Executor::ExtModuleKinds::rt_geos_module:
       case Executor::ExtModuleKinds::rt_h3_module:
+      case Executor::ExtModuleKinds::rt_dggs_module:
       case Executor::ExtModuleKinds::rt_libdevice_module: {
         return read_llvm_module_from_bc_file(source, getContext());
       }
@@ -450,6 +458,7 @@ void Executor::update_extension_modules(bool update_runtime_modules_only) {
     update_module(Executor::ExtModuleKinds::rt_geos_module);
 #endif
     update_module(Executor::ExtModuleKinds::rt_h3_module);
+    update_module(Executor::ExtModuleKinds::rt_dggs_module, true);
     // load-time modules, these are optional:
     update_module(Executor::ExtModuleKinds::udf_cpu_module, true);
 #ifdef HAVE_CUDA
