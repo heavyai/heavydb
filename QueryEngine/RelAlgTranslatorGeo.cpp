@@ -419,8 +419,11 @@ std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoFunct
                                 ": unexpected input SRID, unable to transform");
       }
       return arg0;
-    } else if (func_resolve(
-                   rex_function->getName(), "ST_GeomFromText"sv, "ST_GeogFromText"sv)) {
+    } else if (func_resolve(rex_function->getName(),
+                            "ST_GeomFromText"sv,
+                            "ST_GeogFromText"sv,
+                            "ST_GeomFromWKB"sv,
+                            "ST_GeomFromGeoJSON"sv)) {
       CHECK(rex_function->size() == size_t(1) || rex_function->size() == size_t(2));
       if (use_geo_expressions) {
         int32_t srid = 0;
