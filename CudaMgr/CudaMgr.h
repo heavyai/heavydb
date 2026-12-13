@@ -177,6 +177,17 @@ class CudaMgr {
                                     const int device_num,
                                     const bool is_slab = false);
   void freeDeviceMem(int8_t* device_ptr);
+  // Stream-ordered pool allocation for transient scratch memory. Unlike
+  // allocateDeviceMem this does not go through the VMM slab path or the
+  // allocation map: memory comes from a per-device CUmemoryPool with a maxed
+  // release threshold, so repeated alloc/free across queries is cheap and
+  // cannot interact with the buffer manager's slab accounting.
+  int8_t* allocateDeviceMemAsync(const size_t num_bytes,
+                                 const int device_num,
+                                 CUstream cuda_stream);
+  void freeDeviceMemAsync(int8_t* device_ptr,
+                          const int device_num,
+                          CUstream cuda_stream);
   void zeroDeviceMem(int8_t* device_ptr,
                      const size_t num_bytes,
                      const int device_num,
@@ -322,6 +333,7 @@ class CudaMgr {
   void fillDeviceProperties();
   void initDeviceGroup();
   void createDeviceContexts();
+  void createDeviceMemoryPools();
   void enablePeerAccess(const int dest_device_num, const int src_device_num) const;
   void copyDeviceToDeviceOnDevice(int8_t* dest_ptr,
                                   const int8_t* src_ptr,
@@ -350,6 +362,7 @@ class CudaMgr {
 #ifdef HAVE_CUDA
   bool log_memory_activity_;
   DeviceMemoryAllocationMapUqPtr device_memory_allocation_map_;
+  std::vector<CUmemoryPool> device_memory_pools_;
   std::unique_ptr<JumpBufferTransferMgr> jump_buffer_transfer_mgr_;
   struct PeerCopyableDeviceAllocation {
     size_t size;
