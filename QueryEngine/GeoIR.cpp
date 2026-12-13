@@ -351,7 +351,22 @@ std::vector<llvm::Value*> CodeGenerator::codegenGeoBinOper(
       argument_list.end(),
       cgen_state_->llInt(static_cast<int>(geo_expr->getTypeInfo0().get_output_srid())));
 
-  auto arg1_list = codegenGeoArgs(geo_expr->getArgs1(), co);
+  // ST_Relate carries its DE-9IM pattern as a trailing string-literal
+  // constant in args1 — peel it off before geo codegen (codegenGeoArgs
+  // cannot handle string exprs) and re-append it below as an embedded
+  // global string constant.
+  std::vector<std::shared_ptr<Analyzer::Expr>> args1_geo = geo_expr->getArgs1();
+  std::string relate_pattern;
+  if (geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kRELATE) {
+    CHECK_GE(args1_geo.size(), size_t(1));
+    const auto pattern_const =
+        dynamic_cast<const Analyzer::Constant*>(args1_geo.back().get());
+    CHECK(pattern_const) << "ST_Relate pattern must be a string literal";
+    CHECK(pattern_const->get_constval().stringval);
+    relate_pattern = *pattern_const->get_constval().stringval;
+    args1_geo.pop_back();
+  }
+  auto arg1_list = codegenGeoArgs(args1_geo, co);
 
   const bool is_binary_scalar =
       geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kLINELOCATEPOINT;
@@ -432,6 +447,15 @@ std::vector<llvm::Value*> CodeGenerator::codegenGeoBinOper(
 
   // Append arg1 to the list
   argument_list.insert(argument_list.end(), arg1_list.begin(), arg1_list.end());
+
+  if (geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kRELATE) {
+    // Dedicated runtime entry carrying the pattern cstring before the
+    // result pointer (the suffix chain would give Geos_Wkb_Wkb_Predicate,
+    // whose ABI has no pattern slot).
+    func = "Geos_Wkb_Wkb_RelatePattern"s;
+    argument_list.emplace_back(cgen_state_->addStringConstant(relate_pattern));
+    return codegenGeosPredicateCall(func, argument_list, co);
+  }
 
   // Deal with binary geo predicates
   if (is_binary_predicate) {

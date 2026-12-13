@@ -1246,7 +1246,13 @@ std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoFunct
                             "ST_IsRing"sv)) {
       CHECK_EQ(size_t(1), rex_function->size());
       return {translateUnaryGeoPredicate(rex_function, arg_ti, with_bounds)};
-    } else if (func_resolve(rex_function->getName(), "ST_Equals"sv)) {
+    } else if (func_resolve(rex_function->getName(),
+                            "ST_Equals"sv,
+                            "ST_Touches"sv,
+                            "ST_Crosses"sv,
+                            "ST_Overlaps"sv,
+                            "ST_Covers"sv,
+                            "ST_CoveredBy"sv)) {
       CHECK_EQ(size_t(2), rex_function->size());
       return {translateBinaryGeoPredicate(rex_function, arg_ti, with_bounds)};
     } else {
@@ -1683,9 +1689,16 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateUnaryGeoPredicate(
   auto geoargs =
       translateGeoFunctionArg(rex_function->getOperand(0), arg_ti, false, true, true);
   ti = SQLTypeInfo(kBOOLEAN, false);
-  auto op = (rex_function->getName() == "ST_IsEmpty"sv)
-                ? Geospatial::GeoBase::GeoOp::kISEMPTY
-                : Geospatial::GeoBase::GeoOp::kISVALID;
+  Geospatial::GeoBase::GeoOp op;
+  if (rex_function->getName() == "ST_IsEmpty"sv) {
+    op = Geospatial::GeoBase::GeoOp::kISEMPTY;
+  } else if (rex_function->getName() == "ST_IsValid"sv) {
+    op = Geospatial::GeoBase::GeoOp::kISVALID;
+  } else if (rex_function->getName() == "ST_IsSimple"sv) {
+    op = Geospatial::GeoBase::GeoOp::kISSIMPLE;
+  } else {
+    op = Geospatial::GeoBase::GeoOp::kISRING;
+  }
   return makeExpr<Analyzer::GeoUOper>(op, ti, arg_ti, geoargs);
 }
 
@@ -1693,8 +1706,35 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateBinaryGeoPredicate(
     const RexFunctionOperator* rex_function,
     SQLTypeInfo& ti,
     const bool with_bounds) const {
-  if (rex_function->getName() != "ST_Equals"sv) {
+  Geospatial::GeoBase::GeoOp op;
+  if (rex_function->getName() == "ST_Equals"sv) {
+    op = Geospatial::GeoBase::GeoOp::kEQUALS;
+  } else if (rex_function->getName() == "ST_Touches"sv) {
+    op = Geospatial::GeoBase::GeoOp::kTOUCHES;
+  } else if (rex_function->getName() == "ST_Crosses"sv) {
+    op = Geospatial::GeoBase::GeoOp::kCROSSES;
+  } else if (rex_function->getName() == "ST_Overlaps"sv) {
+    op = Geospatial::GeoBase::GeoOp::kOVERLAPS;
+  } else if (rex_function->getName() == "ST_Covers"sv) {
+    op = Geospatial::GeoBase::GeoOp::kCOVERS;
+  } else if (rex_function->getName() == "ST_CoveredBy"sv) {
+    op = Geospatial::GeoBase::GeoOp::kCOVEREDBY;
+  } else if (rex_function->getName() == "ST_Relate"sv) {
+    op = Geospatial::GeoBase::GeoOp::kRELATE;
+  } else {
     throw QueryNotSupported(rex_function->getName() + " geo predicate is not supported");
+  }
+  // EMPTY-literal fold (see is_empty_geo_literal): every GEOS binary
+  // predicate here is FALSE against an EMPTY operand per PostGIS. ST_Relate
+  // is excluded — its DE-9IM against EMPTY is pattern-dependent, so it keeps
+  // the controlled literal-parse error below.
+  if (op != Geospatial::GeoBase::GeoOp::kRELATE &&
+      (is_empty_geo_literal(rex_function->getOperand(0)) ||
+       is_empty_geo_literal(rex_function->getOperand(1)))) {
+    ti = SQLTypeInfo(kBOOLEAN, false);
+    Datum d;
+    d.boolval = false;
+    return makeExpr<Analyzer::Constant>(ti, /*is_null=*/false, d);
   }
 #ifndef ENABLE_GEOS
   throw QueryNotSupported(rex_function->getName() +
@@ -1706,8 +1746,20 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateBinaryGeoPredicate(
   SQLTypeInfo arg1_ti;
   auto geoargs1 =
       translateGeoFunctionArg(rex_function->getOperand(1), arg1_ti, false, true, true);
+  if (op == Geospatial::GeoBase::GeoOp::kRELATE) {
+    CHECK_EQ(rex_function->size(), size_t(3));
+    // DE-9IM pattern: must be a string literal — it is embedded into the
+    // generated code as a global string constant at codegen time.
+    auto pattern_expr = translateScalarRex(rex_function->getOperand(2));
+    const auto pattern_const = dynamic_cast<const Analyzer::Constant*>(pattern_expr.get());
+    if (!pattern_const || !pattern_const->get_type_info().is_string() ||
+        !pattern_const->get_constval().stringval) {
+      throw QueryNotSupported(
+          "ST_Relate requires a string-literal DE-9IM pattern (e.g. 'T*F**FFF*')");
+    }
+    geoargs1.push_back(pattern_expr);
+  }
   ti = SQLTypeInfo(kBOOLEAN, false);
-  auto op = Geospatial::GeoBase::GeoOp::kEQUALS;
   return makeExpr<Analyzer::GeoBinOper>(op, ti, arg0_ti, arg1_ti, geoargs0, geoargs1);
 }
 
