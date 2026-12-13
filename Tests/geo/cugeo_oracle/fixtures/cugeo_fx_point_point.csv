@@ -1,0 +1,3 @@
+k,a,b
+pt.equal,POINT(3 4),POINT(3 4)
+pt.distinct,POINT(0 0),POINT(1 1)

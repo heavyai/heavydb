@@ -11,6 +11,7 @@
 #include "QueryEngine/Descriptors/InputDescriptors.h"
 #include "QueryEngine/GpuMemUtils.h"
 #include "QueryEngine/QueryEngine.h"
+#include "QueryEngine/TableFunctions/SystemFunctions/CuGeoPackedColumn.h"
 #include "QueryEngine/TableFunctions/TableFunctionCompilationContext.h"
 #include "QueryEngine/TableFunctions/TableFunctionManager.h"
 #include "QueryEngine/Utils/FlatBuffer.h"
@@ -20,7 +21,22 @@
 extern bool g_enable_result_reduction_pipeline;
 extern bool g_enable_deferred_lazy_fetch;
 
+#include <unordered_map>
+
 namespace {
+
+#ifdef HAVE_SYSTEM_TFS
+// G2-B: true when this TF consumes cuGeo packed-GeoArrow columns
+// (tf_cugeo_* with the default GeoArrow input format — WKB mode still
+// wants the raw flatbuffer). pack_geoarrow_column lives in
+// CuGeoDistanceTableFunctions.cpp, which only builds under
+// ENABLE_SYSTEM_TFS — hence the guard.
+bool is_packed_geoarrow_consumer(const table_functions::TableFunction& tf) {
+  return !cugeo_tf_detail::input_format_is_wkb() &&
+         cugeo_tf_detail::geoarrow_packed_columns_enabled() &&
+         tf.getName(/*drop_suffix=*/true, /*lower=*/true).rfind("tf_cugeo_", 0) == 0;
+}
+#endif
 
 void append_literal_buffer(const Datum& d,
                            const SQLTypeInfo& ti,
@@ -128,6 +144,9 @@ ResultSetPtr TableFunctionExecutionContext::execute(
   // arguments are not supported on GPU atm.
   std::vector<std::vector<const int8_t*>> col_list_bufs;
   std::vector<std::vector<const int8_t*>> input_col_list_str_dict_proxy_ptrs;
+  // G2-B: flatbuffer col_buf → packed GeoArrow blob produced for this
+  // execution — repeated binds of the same cursor column marshal once.
+  std::unordered_map<const int8_t*, const int8_t*> packed_geoarrow_cols;
 
   for (const auto& input_expr : exe_unit.input_exprs) {
     auto ti = input_expr->get_type_info();
@@ -226,6 +245,25 @@ ResultSetPtr TableFunctionExecutionContext::execute(
         input_str_dict_proxy_ptrs.push_back(
             (const int8_t*)input_col_list_str_dict_proxy_ptrs.back().data());
       } else {
+#ifdef HAVE_SYSTEM_TFS
+        if (ti.is_geometry() && is_packed_geoarrow_consumer(exe_unit.table_func)) {
+          // G2-B: marshal flatbuffer→GeoArrow here, once per cursor column;
+          // the TF-side column_to_geoarrow adopts the packed blob zero-copy.
+          // G2-C intermediates (packed overlay outputs) arrive already
+          // packed and ride through as-is — zero marshal in both directions.
+          if (!cugeo_tf_detail::geoarrow_is_packed(col_buf)) {
+            auto packed_it = packed_geoarrow_cols.find(col_buf);
+            if (packed_it != packed_geoarrow_cols.end()) {
+              col_buf = packed_it->second;
+            } else {
+              const int8_t* packed = cugeo_tf_detail::pack_geoarrow_column(
+                  ti, col_buf, buf_elem_count, executor->getRowSetMemoryOwner().get());
+              packed_geoarrow_cols.emplace(col_buf, packed);
+              col_buf = packed;
+            }
+          }
+        }
+#endif  // HAVE_SYSTEM_TFS
         col_buf_ptrs.push_back(col_buf);
         input_str_dict_proxy_ptrs.push_back(input_str_dict_proxy_ptr);
       }
@@ -662,7 +700,13 @@ ResultSetPtr TableFunctionExecutionContext::launchCpuCode(
       // TODO: implement flatbuffer resize when output_row_count < mgr->get_nrows()
       CHECK_EQ(mgr->get_nrows(), output_row_count);
       FlatBufferManager m{src};
-      const size_t allocated_column_size = m.getBufferSize();
+      // G2-C: cuGeo TFs may emit a packed GeoArrow blob instead of a
+      // flatbuffer column (CUGEO_PACKED_OUTPUT=1) — stride by its
+      // recorded arena size.
+      const size_t allocated_column_size =
+          cugeo_tf_detail::geoarrow_is_packed(src)
+              ? static_cast<size_t>(cugeo_tf_detail::geoarrow_packed_alloc_size(src))
+              : static_cast<size_t>(m.getBufferSize());
       const size_t actual_column_size = allocated_column_size;
       src = align_to_int64(src + allocated_column_size);
       dst = align_to_int64(dst + actual_column_size);

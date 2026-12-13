@@ -1,0 +1,86 @@
+key,status,value
+u.square.st_area,ok,4
+u.hole.st_area,ok,84
+u.lshape.st_area,ok,10
+u.triangle.st_area,ok,2
+u.square.st_perimeter,ok,8
+u.hole.st_perimeter,ok,56
+u.lshape.st_perimeter,ok,22
+u.triangle.st_perimeter,ok,6.82842712474619
+u.line.st_length,ok,2.82842712474619
+u.mline.st_length,ok,4.242640687119286
+u.square.st_npoints,ok,5
+u.hole.st_npoints,ok,10
+u.lshape.st_npoints,ok,9
+u.triangle.st_npoints,ok,4
+u.line.st_npoints,ok,2
+u.mline.st_npoints,ok,4
+u.mpoint.st_npoints,ok,2
+u.point.st_npoints,ok,1
+u.square.st_xmin,ok,0
+u.hole.st_xmin,ok,0
+u.lshape.st_xmin,ok,0
+u.triangle.st_xmin,ok,0
+u.line.st_xmin,ok,1
+u.mline.st_xmin,ok,1
+u.mpoint.st_xmin,ok,1
+u.point.st_xmin,ok,1
+u.square.st_xmax,ok,2
+u.hole.st_xmax,ok,10
+u.lshape.st_xmax,ok,4
+u.triangle.st_xmax,ok,2
+u.line.st_xmax,ok,3
+u.mline.st_xmax,ok,6
+u.mpoint.st_xmax,ok,3
+u.point.st_xmax,ok,1
+u.square.st_ymin,ok,0
+u.hole.st_ymin,ok,0
+u.lshape.st_ymin,ok,0
+u.triangle.st_ymin,ok,0
+u.line.st_ymin,ok,2
+u.mline.st_ymin,ok,2
+u.mpoint.st_ymin,ok,2
+u.point.st_ymin,ok,2
+u.square.st_ymax,ok,2
+u.hole.st_ymax,ok,10
+u.lshape.st_ymax,ok,4
+u.triangle.st_ymax,ok,2
+u.line.st_ymax,ok,4
+u.mline.st_ymax,ok,6
+u.mpoint.st_ymax,ok,4
+u.point.st_ymax,ok,2
+u.square.st_geometrytype,ok,ST_Polygon
+u.hole.st_geometrytype,ok,ST_Polygon
+u.lshape.st_geometrytype,ok,ST_Polygon
+u.triangle.st_geometrytype,ok,ST_MultiPolygon
+u.line.st_geometrytype,ok,ST_LineString
+u.mline.st_geometrytype,ok,ST_MultiLineString
+u.mpoint.st_geometrytype,ok,ST_MultiPoint
+u.point.st_geometrytype,ok,ST_Point
+u.square.st_centroid,ok,POINT(1 1)
+u.hole.st_centroid,ok,POINT(5 5)
+u.lshape.st_centroid,ok,POINT(2 1.7)
+u.triangle.st_centroid,ok,POINT(0.666666666666667 0.666666666666667)
+u.line.st_centroid,ok,POINT(2 3)
+u.mline.st_centroid,ok,POINT(3.166666666666666 3.833333333333334)
+u.mpoint.st_centroid,ok,POINT(2 3)
+u.point.st_centroid,ok,POINT(1 2)
+u.square.st_envelope,ok,"POLYGON((0 0,0 2,2 2,2 0,0 0))"
+u.hole.st_envelope,ok,"POLYGON((0 0,0 10,10 10,10 0,0 0))"
+u.lshape.st_envelope,ok,"POLYGON((0 0,0 4,4 4,4 0,0 0))"
+u.triangle.st_envelope,ok,"POLYGON((0 0,0 2,2 2,2 0,0 0))"
+u.line.st_envelope,ok,"POLYGON((1 2,1 4,3 4,3 2,1 2))"
+u.mline.st_envelope,ok,"POLYGON((1 2,1 6,6 6,6 2,1 2))"
+u.mpoint.st_envelope,ok,"POLYGON((1 2,1 4,3 4,3 2,1 2))"
+u.square.st_convexhull,ok,"POLYGON((0 0,0 2,2 2,2 0,0 0))"
+u.hole.st_convexhull,ok,"POLYGON((0 0,0 10,10 10,10 0,0 0))"
+u.lshape.st_convexhull,ok,"POLYGON((0 0,0 4,4 4,4 0,0 0))"
+u.triangle.st_convexhull,ok,"POLYGON((0 0,0 2,2 0,0 0))"
+u.square.st_boundary,ok,"LINESTRING(0 0,2 0,2 2,0 2,0 0)"
+u.hole.st_boundary,ok,"MULTILINESTRING((0 0,10 0,10 10,0 10,0 0),(3 3,7 3,7 7,3 7,3 3))"
+u.lshape.st_boundary,ok,"LINESTRING(0 0,4 0,4 4,3 4,3 1,1 1,1 4,0 4,0 0)"
+u.triangle.st_boundary,ok,"LINESTRING(0 0,2 0,0 2,0 0)"
+u.square.st_unaryunion,ok,"POLYGON((0 0,2 0,2 2,0 2,0 0))"
+u.hole.st_unaryunion,ok,"POLYGON((0 0,10 0,10 10,0 10,0 0),(3 3,7 3,7 7,3 7,3 3))"
+u.lshape.st_unaryunion,ok,"POLYGON((0 0,4 0,4 4,3 4,3 1,1 1,1 4,0 4,0 0))"
+u.triangle.st_unaryunion,ok,"MULTIPOLYGON(((0 0,2 0,0 2,0 0)))"

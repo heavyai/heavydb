@@ -1,0 +1,6 @@
+{"id": "pt.equal", "family": "point-point", "note": "identical points", "a_wkt": "POINT(3 4)", "b_wkt": "POINT(3 4)"}
+{"id": "pt.distinct", "family": "point-point", "note": "distinct points", "a_wkt": "POINT(0 0)", "b_wkt": "POINT(1 1)"}
+{"id": "mpt.contains_pt", "family": "multipoint-point", "note": "multipoint containing a member point", "a_wkt": "MULTIPOINT((0 0),(5 5))", "b_wkt": "POINT(5 5)"}
+{"id": "pt_vs_mpt", "family": "point-multipoint", "note": "point inside multipoint", "a_wkt": "POINT(5 5)", "b_wkt": "MULTIPOINT((0 0),(5 5))"}
+{"id": "ls.cross", "family": "line-line", "note": "two linestrings crossing at midpoint", "a_wkt": "LINESTRING(0 0,10 10)", "b_wkt": "LINESTRING(0 10,10 0)"}
+{"id": "pp.equals_rev", "family": "poly-poly", "note": "same polygon, different ring start vertex", "a_wkt": "POLYGON((0 0,10 0,10 10,0 10,0 0))", "b_wkt": "POLYGON((0 0,0 10,10 10,10 0,0 0))"}
