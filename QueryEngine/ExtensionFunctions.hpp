@@ -1135,6 +1135,7 @@ EXTENSION_NOINLINE bool is_point_size_in_merc_view(const double lon,
            lat + latdiff < min_lat || lat - latdiff > max_lat);
 }
 
+#include "ExtensionFunctionsA5.hpp"
 #include "ExtensionFunctionsArray.hpp"
 #include "ExtensionFunctionsArrayTesting.hpp"
 // S2 before Geo: the covering kernels in ExtensionFunctionsGeo.hpp call
