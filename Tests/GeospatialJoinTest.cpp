@@ -1793,6 +1793,19 @@ class MaxBBoxOverlapsExceededTest : public ::testing::TestWithParam<bool> {
     }
   }
 
+  // On CPU the candidate buffer grows dynamically, so an overflow of
+  // kMaxBBoxOverlapsCount is no longer an error; on GPU the fixed-size
+  // stack array still enforces the cap.
+  void queryAndAssertErrorOnGpuOnly(const std::string& query,
+                                    ExecutorDeviceType device_type,
+                                    const std::string& error_message) {
+    if (device_type == ExecutorDeviceType::GPU) {
+      queryAndAssertError(query, device_type, error_message);
+      return;
+    }
+    QR::get()->runSQL(query, device_type, true, false);
+  }
+
   std::string getHashedTable() {
     std::string table_name;
     if (GetParam()) {
@@ -1813,7 +1826,11 @@ TEST_P(MaxBBoxOverlapsExceededTest, NonGroupByAggregate) {
       [this](const ExecutionContext ctx) -> void {
         auto sql = "SELECT count(*) FROM polys_max_bbox_overlaps_1 AS a JOIN " +
                    getHashedTable() + " AS b ON ST_Intersects(a.poly, b.poly);";
-        queryAndAssertError(sql, ctx.device_type, kMaxBBoxOverlapsError);
+        if (ctx.device_type == ExecutorDeviceType::GPU) {
+          queryAndAssertError(sql, ctx.device_type, kMaxBBoxOverlapsError);
+        } else {
+          ASSERT_EQ(static_cast<int64_t>(40401), v<int64_t>(execSQL(sql, ctx.device_type)));
+        }
       },
       {true});
 }
@@ -1824,7 +1841,12 @@ TEST_P(MaxBBoxOverlapsExceededTest, GroupByAggregate) {
         auto sql = "SELECT count(*) FROM polys_max_bbox_overlaps_1 AS a JOIN " +
                    getHashedTable() +
                    " AS b ON ST_Intersects(a.poly, b.poly) GROUP BY a.id;";
-        queryAndAssertError(sql, ctx.device_type, kMaxBBoxOverlapsError);
+        if (ctx.device_type == ExecutorDeviceType::GPU) {
+          queryAndAssertError(sql, ctx.device_type, kMaxBBoxOverlapsError);
+        } else {
+          const auto rows = QR::get()->runSQL(sql, ctx.device_type, true, false);
+          ASSERT_EQ(rows->rowCount(), size_t(201));
+        }
       },
       {true});
 }
@@ -1834,7 +1856,12 @@ TEST_P(MaxBBoxOverlapsExceededTest, NonAggregateProjection) {
       [this](const ExecutionContext ctx) -> void {
         auto sql = "SELECT * FROM polys_max_bbox_overlaps_1 AS a JOIN " +
                    getHashedTable() + " AS b ON ST_Intersects(a.poly, b.poly) LIMIT 1;";
-        queryAndAssertError(sql, ctx.device_type, kMaxBBoxOverlapsError);
+        if (ctx.device_type == ExecutorDeviceType::GPU) {
+          queryAndAssertError(sql, ctx.device_type, kMaxBBoxOverlapsError);
+        } else {
+          const auto rows = QR::get()->runSQL(sql, ctx.device_type, true, false);
+          ASSERT_EQ(rows->rowCount(), size_t(1));
+        }
       },
       {true});
 }
