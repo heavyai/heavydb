@@ -2299,6 +2299,21 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateFunction(
     SQLTypeInfo ti;
     return translateBinaryGeoPredicate(rex_function, ti, false);
   }
+  if (func_resolve(rex_function->getName(),
+                   "ST_Touches"sv,
+                   "ST_Crosses"sv,
+                   "ST_Overlaps"sv,
+                   "ST_Covers"sv,
+                   "ST_CoveredBy"sv)) {
+    CHECK_EQ(rex_function->size(), size_t(2));
+    SQLTypeInfo ti;
+    return translateBinaryGeoPredicate(rex_function, ti, false);
+  }
+  if (func_resolve(rex_function->getName(), "ST_Relate"sv)) {
+    CHECK_EQ(rex_function->size(), size_t(3));
+    SQLTypeInfo ti;
+    return translateBinaryGeoPredicate(rex_function, ti, false);
+  }
 
   auto arg_expr_list = translateFunctionArgs(rex_function);
   if (decimal_product_ir::keyPart(rex_function->getName())) {
