@@ -248,7 +248,9 @@ def main():
             "(NULL,2);", a.db)
     run_sql(a.heavysql, a.port, "DROP TABLE IF EXISTS mat_e;", a.db)
     run_sql(a.heavysql, a.port,
-        "CREATE TABLE mat_e AS SELECT e FROM TABLE(tf_geo_extent("
+        "CREATE TABLE mat_e (e GEOMETRY(POLYGON,4326) ENCODING NONE);", a.db)
+    run_sql(a.heavysql, a.port,
+        "INSERT INTO mat_e SELECT e FROM TABLE(tf_geo_extent("
         "cursor(SELECT geom FROM e_t))) x(e);", a.db)
     r = run_sql(a.heavysql, a.port, "SELECT ST_AsText(e) FROM mat_e;", a.db)
     probe("extent-poly-envelope-wkt",
@@ -256,7 +258,9 @@ def main():
     # filtered subset: group 1 only -> union of the two overlapping squares
     run_sql(a.heavysql, a.port, "DROP TABLE IF EXISTS mat_e1;", a.db)
     run_sql(a.heavysql, a.port,
-        "CREATE TABLE mat_e1 AS SELECT e FROM TABLE(tf_geo_extent("
+        "CREATE TABLE mat_e1 (e GEOMETRY(POLYGON,4326) ENCODING NONE);", a.db)
+    run_sql(a.heavysql, a.port,
+        "INSERT INTO mat_e1 SELECT e FROM TABLE(tf_geo_extent("
         "cursor(SELECT geom FROM e_t WHERE grp=1))) x(e);", a.db)
     r = run_sql(a.heavysql, a.port, "SELECT ST_AsText(e) FROM mat_e1;", a.db)
     probe("extent-filtered-grp1", r.strip() == "POLYGON ((0 0,3 0,3 3,0 3,0 0))",
