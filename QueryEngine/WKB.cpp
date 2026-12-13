@@ -239,6 +239,55 @@ extern "C" RUNTIME_EXPORT NEVER_INLINE bool fromWkb(const uint8_t* wkb_ptr,
   } else if (auto result_mpoly =
                  dynamic_cast<Geospatial::GeoMultiPolygon*>(result.get())) {
     result_mpoly->getColumns(coords, ring_sizes, poly_rings, bounds);
+  } else if (dynamic_cast<Geospatial::GeoLineString*>(result.get()) ||
+             dynamic_cast<Geospatial::GeoMultiLineString*>(result.get()) ||
+             dynamic_cast<Geospatial::GeoMultiPoint*>(result.get())) {
+    // Non-polygon-family results: fill the component arrays per the actual
+    // type and report it in result_type. LineStrings carry coords only,
+    // MultiLineStrings coords + part sizes (in meta1), MultiPoints coords.
+    // Whether the downstream consumer can use them depends on the declared
+    // output type matching — enforced/validated by the caller.
+    if (auto result_ls = dynamic_cast<Geospatial::GeoLineString*>(result.get())) {
+      result_ls->getColumns(coords, bounds);
+      *result_type = static_cast<int>(kLINESTRING);
+    } else if (auto result_mls =
+                   dynamic_cast<Geospatial::GeoMultiLineString*>(result.get())) {
+      result_mls->getColumns(coords, ring_sizes, bounds);
+      *result_type = static_cast<int>(kMULTILINESTRING);
+    } else {
+      auto* result_mp = dynamic_cast<Geospatial::GeoMultiPoint*>(result.get());
+      result_mp->getColumns(coords, bounds);
+      *result_type = static_cast<int>(kMULTIPOINT);
+    }
+    // fall through to a dedicated buffer-copy tail — the multipolygon
+    // assignment below must not overwrite result_type
+    *result_coords = nullptr;
+    int64_t size = coords.size() * sizeof(double);
+    if (size > 0) {
+      auto* buf = malloc(size);
+      if (!buf) {
+        return false;
+      }
+      std::memcpy(buf, coords.data(), size);
+      *result_coords = reinterpret_cast<int8_t*>(buf);
+    }
+    *result_coords_size = size;
+
+    *result_meta1 = nullptr;
+    size = ring_sizes.size() * sizeof(int32_t);
+    if (size > 0) {
+      auto* buf = malloc(size);
+      if (!buf) {
+        return false;
+      }
+      std::memcpy(buf, ring_sizes.data(), size);
+      *result_meta1 = reinterpret_cast<int32_t*>(buf);
+    }
+    *result_meta1_size = ring_sizes.size();
+
+    *result_meta2 = nullptr;
+    *result_meta2_size = 0;
+    return true;
   } else {
     return false;
   }
