@@ -46,6 +46,7 @@ static_assert(false, "LLVM Version >= 14 is required.");
 #include <llvm/Transforms/Utils.h>
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
 #include <llvm/Transforms/Utils/Cloning.h>
+#include <unwind.h>
 
 #if LLVM_VERSION_MAJOR >= 17
 #include <llvm/TargetParser/Host.h>
@@ -160,8 +161,19 @@ void load_geos_dynamic_library() {
       geos_failed_to_load_previously = true;
       throw std::runtime_error(exception_message);
     }
-    LOG(INFO) << "Loaded GEOS library v" << geos_version
-              << ". GEOS-backed ST functions enabled.";
+    const auto lib_path = Geospatial::geos_library_path_for_symbol(
+        reinterpret_cast<const void*>(pfn_GEOSversion));
+    LOG(INFO) << "Loaded GEOS library v" << geos_version << " from '"
+              << (lib_path.empty() ? filename : lib_path)
+              << "'. GEOS-backed ST functions enabled.";
+    if (!Geospatial::geos_validate_alignment(geos_version)) {
+      LOG(WARNING) << "Loaded GEOS library v" << geos_version << " from '"
+                   << (lib_path.empty() ? filename : lib_path)
+                   << "' does not match the version this build was configured "
+                      "against (v"
+                   << Geospatial::geos_version_expected()
+                   << "). Predicate results may differ from the pinned GEOS.";
+    }
   }
 }
 
@@ -470,9 +482,20 @@ ExecutionEngineWrapper create_execution_engine(llvm::Module* llvm_module,
   // Force the module data layout to match the layout for the selected target
   llvm_module->setDataLayout(execution_engine->getDataLayout());
 
+  // The JIT's dlsym-based resolver can only find _Unwind_Resume if some
+  // dlopen'd library happens to export it; modules lowering an exception
+  // `resume` call it. Map it explicitly so relocation cannot silently fail.
+  execution_engine->addGlobalMapping("_Unwind_Resume",
+                                     reinterpret_cast<uint64_t>(&_Unwind_Resume));
+
   LOG(ASM) << assemblyForCPU(execution_engine, llvm_module);
 
   execution_engine->finalizeObject();
+  // Unresolved externals only surface through getErrorMessage(); without this
+  // check the engine executes emitted code whose call sites still hold the
+  // zero placeholder.
+  CHECK(execution_engine->getErrorMessage().empty())
+      << "finalizeObject failed: " << execution_engine->getErrorMessage();
   return execution_engine;
 }
 
