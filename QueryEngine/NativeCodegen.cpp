@@ -212,7 +212,7 @@ void load_geos_dynamic_library() {
     if (!Geospatial::geos_validate_alignment(geos_version)) {
       LOG(WARNING) << "Loaded GEOS library v" << geos_version << " from '"
                    << (lib_path.empty() ? filename : lib_path)
-                   << "' does not match the version this build was configured "
+                   << "' is older than the version this build was configured "
                       "against (v"
                    << Geospatial::geos_version_expected()
                    << "). Predicate results may differ from the pinned GEOS.";

@@ -5,6 +5,13 @@
 
 #include "Geospatial/GeosVersion.h"
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <dlfcn.h>
+#include <limits.h>
+#include <stdlib.h>
+
 #define GEOS_USE_ONLY_R_API
 #include "geos_c.h"
 
@@ -15,6 +22,55 @@ namespace Geospatial {
 
 std::string geos_version_required() {
   return std::string(GEOS_CAPI_VERSION);
+}
+
+std::string geos_version_expected() {
+#ifdef GEOS_VERSION
+  return std::string(GEOS_VERSION);
+#else
+  return {};
+#endif
+}
+
+bool geos_validate_alignment(const std::string& version_str) {
+  const auto expected = geos_version_expected();
+  if (expected.empty()) {
+    return true;
+  }
+  // version_str is "3.15.1-CAPI-1.20.0"; compare the GEOS component
+  // numerically. Backward compatibility is assumed: a loaded library at
+  // least as new as the configured version satisfies the build; an older
+  // one is not assumed to provide the behavior it was built for.
+  const auto tokens = split(split(version_str, "-CAPI-").front(), ".");
+  const auto expected_tokens = split(expected, ".");
+  if (tokens.size() != 3 || expected_tokens.size() != 3) {
+    return false;
+  }
+  try {
+    const auto loaded = std::stoi(tokens[0]) * 10000 + std::stoi(tokens[1]) * 100 +
+                        std::stoi(tokens[2]);
+    const auto pinned = std::stoi(expected_tokens[0]) * 10000 +
+                        std::stoi(expected_tokens[1]) * 100 +
+                        std::stoi(expected_tokens[2]);
+    return loaded >= pinned;
+  } catch (...) {
+    return false;
+  }
+}
+
+std::string geos_library_path_for_symbol(const void* symbol) {
+  if (!symbol) {
+    return {};
+  }
+  Dl_info info{};
+  if (!dladdr(symbol, &info) || !info.dli_fname) {
+    return {};
+  }
+  char resolved[PATH_MAX];
+  if (realpath(info.dli_fname, resolved)) {
+    return std::string(resolved);
+  }
+  return std::string(info.dli_fname);
 }
 
 bool geos_validate_version(const std::string& version_str) {

@@ -25,6 +25,7 @@ find_program(GEOS_CONFIG geos-config
 
 if(GEOS_CONFIG)
   execute_process(COMMAND ${GEOS_CONFIG} --prefix OUTPUT_VARIABLE GEOS_CONFIG_PREFIX OUTPUT_STRIP_TRAILING_WHITESPACE)
+  execute_process(COMMAND ${GEOS_CONFIG} --version OUTPUT_VARIABLE GEOS_VERSION OUTPUT_STRIP_TRAILING_WHITESPACE)
 else()
   message(FATAL_ERROR "Failed to find geos-config executable in PATH")
 endif()
