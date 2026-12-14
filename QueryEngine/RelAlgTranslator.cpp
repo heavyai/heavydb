@@ -8,6 +8,7 @@
 #include "CalciteDeserializerUtils.h"
 #include "DateTimePlusRewrite.h"
 #include "DateTimeTranslator.h"
+#include "DecimalProductKey.h"
 #include "Descriptors/RelAlgExecutionDescriptor.h"
 #include "ExpressionRewrite.h"
 #include "ExtensionFunctionsBinding.h"
@@ -15,6 +16,7 @@
 #include "Parser/ParserNode.h"
 #include "RelAlgDag.h"
 #include "ScalarExprVisitor.h"
+#include "Shared/ScalableDecimalOps.h"
 #include "Shared/SqlTypesLayout.h"
 #include "Shared/likely.h"
 #include "Shared/scope.h"
@@ -2249,6 +2251,26 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateFunction(
   }
 
   auto arg_expr_list = translateFunctionArgs(rex_function);
+  if (decimal_product_ir::keyPart(rex_function->getName())) {
+    if (!g_enable_scalable_decimal_ops) {
+      throw std::runtime_error(
+          "Decimal product key in plan requires --enable-scalable-decimal-ops");
+    }
+    if (arg_expr_list.size() != 2 ||
+        !std::all_of(arg_expr_list.begin(), arg_expr_list.end(), [](const auto& arg) {
+          const auto& ti = arg->get_type_info();
+          return ti.is_decimal() && ti.get_precision() > 0 &&
+                 ti.get_precision() <= sql_constants::kMaxNumericPrecision;
+        })) {
+      throw std::runtime_error("Expected two fixed-width decimal factors");
+    }
+    auto product =
+        Analyzer::BinOper::make_wide_decimal_product(arg_expr_list[0], arg_expr_list[1]);
+    return makeExpr<Analyzer::FunctionOper>(
+        SQLTypeInfo(kBIGINT, true),
+        rex_function->getName(),
+        std::vector<std::shared_ptr<Analyzer::Expr>>{std::move(product)});
+  }
   if (rex_function->getName() == "$ANTI_BUILD_FP_KEY" ||
       rex_function->getName() == "$ANTI_PROBE_FP_KEY") {
     if (arg_expr_list.size() != 1 || !arg_expr_list.front()->get_type_info().is_fp()) {

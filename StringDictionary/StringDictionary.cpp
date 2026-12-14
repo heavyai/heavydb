@@ -686,9 +686,9 @@ void StringDictionary::fillStringOpUnionTranslationMap(
             }
             const auto processed_string =
                 process_source_string(source_string_id, string_ops_storage);
-            if (!processed_string.empty()) {
+            if (processed_string) {
               results[source_string_id] =
-                  &*unique_strings.emplace(processed_string).first;
+                  &*unique_strings.emplace(*processed_string).first;
             } else {
               translated_ids[source_string_id] = inline_int_null_value<int32_t>();
             }
@@ -776,12 +776,13 @@ bool StringDictionary::tryBuildSelfStringOpUnionTranslationMapWithoutHash(
               }
               const auto source_string = getStringFromStorageFast(string_id);
               local_source_lengths.set(source_string.size());
-              const auto transformed_string =
+              const auto result =
                   string_ops.evalViewOrCopy(source_string, string_ops_storage);
-              if (transformed_string.empty()) {
+              if (!result) {
                 translated_ids[string_id] = inline_int_null_value<int32_t>();
                 continue;
               }
+              const auto transformed_string = *result;
 
               auto local_candidate_it = local_candidates.find(transformed_string);
               int32_t candidate_idx{INVALID_STR_ID};
@@ -851,6 +852,11 @@ bool StringDictionary::tryBuildSelfStringOpUnionTranslationMapWithoutHash(
   std::vector<uint8_t> candidate_was_initially_available(candidates.size(), false);
   size_t num_new_transients{0};
   for (size_t candidate_idx = 0; candidate_idx < candidates.size(); ++candidate_idx) {
+    // The bulk storage lookup encodes empty text as NULL. A valid empty result
+    // can only be represented in the transient dictionary.
+    if (candidates[candidate_idx].empty()) {
+      candidate_ids[candidate_idx] = INVALID_STR_ID;
+    }
     if (candidate_ids[candidate_idx] != INVALID_STR_ID) {
       candidate_was_initially_available[candidate_idx] = true;
       continue;
@@ -1324,6 +1330,15 @@ std::pair<char*, size_t> StringDictionary::getStringBytes(
 
 size_t StringDictionary::storageEntryCountUnlocked() const {
   return str_count_;
+}
+
+std::pair<char*, size_t> StringDictionary::getStringBytesIfPresent(
+    const int32_t string_id) const noexcept {
+  std::shared_lock<std::shared_mutex> lock(rw_mutex_);
+  if (string_id < 0 || static_cast<size_t>(string_id) >= str_count_) {
+    return {nullptr, 0};
+  }
+  return getStringBytesChecked(string_id);
 }
 
 size_t StringDictionary::storageEntryCount() const {
@@ -2670,15 +2685,23 @@ size_t StringDictionary::buildDictionaryTranslationMap(
                                              // string_view returned by string_ops()
             for (int32_t source_string_id = start_idx; source_string_id != end_idx;
                  ++source_string_id) {
-              const std::string_view source_str =
+              const std::optional<std::string_view> result =
                   has_string_ops ? string_ops(getStringFromStorageFast(source_string_id),
                                               string_ops_storage)
                                  : getStringFromStorageFast(source_string_id);
 
-              if (source_str.empty()) {
-                translated_ids[source_string_id] = inline_int_null_value<int32_t>();
+              if (!result || result->empty()) {
+                if (has_string_ops && result) {
+                  translated_ids[source_string_id] = INVALID_STR_ID;
+                  num_strings_not_translated +=
+                      !dest_has_transients ||
+                      dest_transient_lookup_callback(*result, source_string_id);
+                } else {
+                  translated_ids[source_string_id] = inline_int_null_value<int32_t>();
+                }
                 continue;
               }
+              const auto source_str = *result;
               // Get the hash from this/the source dictionary's cache, as the function
               // will be the same for the dest_dict, sparing us having to recompute it
 

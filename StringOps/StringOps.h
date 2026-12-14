@@ -31,6 +31,12 @@ struct NullableStrType {
   NullableStrType(const std::string& str) : str(str), is_null(str.empty()) {}
   NullableStrType(const std::string_view sv) : str(sv), is_null(sv.empty()) {}
   NullableStrType() : is_null(true) {}
+  static NullableStrType present(std::string value) {
+    NullableStrType result;
+    result.str = std::move(value);
+    result.is_null = false;
+    return result;
+  }
 
   std::pair<std::string, bool> toPair() const { return {str, is_null}; }
 
@@ -483,13 +489,18 @@ struct SplitPart : public StringOp {
             const StringOpInfo& string_op_info)
       : StringOp(SqlStringOpKind::SPLIT_PART, var_str_optional_literal, string_op_info)
       , delimiter_(delimiter)
-      , split_part_(split_part == 0 ? 1UL : std::abs(split_part))
+      , split_part_(split_part < 0
+                        ? uint64_t{0} - static_cast<uint64_t>(split_part)
+                        : static_cast<uint64_t>(std::max<int64_t>(1, split_part)))
       , delimiter_length_(delimiter.size())
       , reverse_(split_part < 0) {}
 
   NullableStrType operator()(const std::string& str) const override;
 
-  // Make string_view version?
+  NullableStrType operator()() const override {
+    // Null literal arguments are filtered before this evaluator is constructed.
+    return operator()(getVarStringLiteral());
+  }
 
   const std::string delimiter_;
   const size_t split_part_;
@@ -797,23 +808,28 @@ std::pair<std::string, bool /* is null */> apply_string_op_to_literals(
 
 Datum apply_numeric_op_to_literals(const StringOpInfo& string_op_info);
 
+bool needsPresentEmptyInput(const std::vector<StringOpInfo>& infos);
+
 class StringOps {
  public:
   StringOps() : string_ops_(genStringOpsFromOpInfos({})), num_ops_(0UL) {}
 
   StringOps(const std::vector<StringOpInfo>& string_op_infos)
       : string_ops_(genStringOpsFromOpInfos(string_op_infos))
-      , num_ops_(string_op_infos.size()) {}
+      , num_ops_(string_op_infos.size())
+      , needs_present_empty_input_(needsPresentEmptyInput(string_op_infos)) {}
 
   std::string operator()(const std::string& str) const;
+  NullableStrType evalNullable(std::string_view str) const;
+  bool canReturnEmptyString() const;
 
   std::string multi_input_eval(const std::string_view str1,
                                const std::string_view str2) const;
 
-  std::string_view operator()(const std::string_view sv, std::string& sv_storage) const;
-
-  std::string_view evalViewOrCopy(const std::string_view sv,
-                                  std::string& sv_storage) const;
+  std::optional<std::string_view> operator()(std::string_view sv,
+                                             std::string& sv_storage) const;
+  std::optional<std::string_view> evalViewOrCopy(const std::string_view sv,
+                                                 std::string& sv_storage) const;
 
   Datum numericEval(const std::string_view str) const;
   Datum numericEval(const std::string_view str1, const std::string_view str2) const;
@@ -830,6 +846,7 @@ class StringOps {
 
   const std::vector<std::unique_ptr<const StringOp>> string_ops_;
   const size_t num_ops_;
+  const bool needs_present_empty_input_{false};
 };
 
 }  // namespace StringOps_Namespace

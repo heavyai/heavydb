@@ -6,22 +6,66 @@
 #include "OutputBufferInitialization.h"
 #include "BufferCompaction.h"
 #include "Descriptors/QueryMemoryDescriptor.h"
+#include "ResultSetBufferAccessors.h"
 #include "TypePunning.h"
 
 #include "../Analyzer/Analyzer.h"
 
 extern bool g_bigint_count;
 
+void append_wide_decimal_init_values(std::vector<int64_t>& init,
+                                     const TargetInfo& target,
+                                     const size_t target_idx,
+                                     const QueryMemoryDescriptor& desc) {
+  const auto width = wide_decimal_slot_count(target.wide_decimal_layout);
+  const auto& slots = desc.getColSlotContext().getSlotsForCol(target_idx);
+  const bool valid_type =
+      target.wide_decimal_layout == WideDecimalLayout::Avg256
+          ? target.is_agg && target.agg_kind == kAVG && !target.is_distinct &&
+                target.sql_type.get_type() == kDOUBLE &&
+                target.agg_arg_type.is_decimal() &&
+                target.wide_decimal_source_scale == target.agg_arg_type.get_scale()
+          : target.sql_type.is_decimal();
+  if (!width || !valid_type || slots.size() != width ||
+      !std::all_of(slots.begin(), slots.end(), [&](const auto slot) {
+        return desc.getPaddedSlotWidthBytes(slot) == sizeof(int64_t) &&
+               desc.getLogicalSlotWidthBytes(slot) == sizeof(int64_t);
+      })) {
+    std::string widths;
+    for (const auto slot : slots) {
+      widths += " " + std::to_string(desc.getLogicalSlotWidthBytes(slot)) + "/" +
+                std::to_string(desc.getPaddedSlotWidthBytes(slot));
+    }
+    throw std::runtime_error("Inconsistent wide DECIMAL result layout for " +
+                             target.toString() + " (logical/padded bytes:" + widths +
+                             ")");
+  }
+  // Zero initializes the coefficient and the presence bit (or AVG row count).
+  init.insert(init.end(), width, 0);
+}
+
 std::vector<int64_t> init_agg_val_vec(const std::vector<TargetInfo>& targets,
                                       const QueryMemoryDescriptor& query_mem_desc) {
   std::vector<int64_t> agg_init_vals;
   agg_init_vals.reserve(query_mem_desc.getSlotCount());
   const bool is_group_by{query_mem_desc.isGroupBy()};
+  const bool separate_varlen_storage{query_mem_desc.hasVarlenOutput()};
   for (size_t target_idx = 0, agg_col_idx = 0; target_idx < targets.size();
-       ++target_idx, ++agg_col_idx) {
+       ++target_idx) {
     CHECK_LT(agg_col_idx, query_mem_desc.getSlotCount());
     const auto agg_info = targets[target_idx];
+    const auto next_agg_col_idx =
+        advance_slot(agg_col_idx, agg_info, separate_varlen_storage);
+    if (agg_info.wide_decimal_layout != WideDecimalLayout::None) {
+      append_wide_decimal_init_values(
+          agg_init_vals, agg_info, target_idx, query_mem_desc);
+      agg_col_idx = next_agg_col_idx;
+      continue;
+    }
     const auto& agg_ti = agg_info.sql_type;
+    const bool has_separate_varlen_output_slot =
+        separate_varlen_storage && !agg_info.is_agg &&
+        query_mem_desc.slotIsVarlenOutput(agg_col_idx);
     if (!agg_info.is_agg || agg_info.agg_kind == kSAMPLE) {
       if (agg_info.agg_kind == kSAMPLE && agg_ti.is_string() &&
           agg_ti.get_compression() != kENCODING_NONE) {
@@ -30,25 +74,29 @@ std::vector<int64_t> init_agg_val_vec(const std::vector<TargetInfo>& targets,
                                 agg_ti,
                                 is_group_by,
                                 query_mem_desc.getCompactByteWidth()));
+        agg_col_idx = next_agg_col_idx;
         continue;
       }
       if (query_mem_desc.getPaddedSlotWidthBytes(agg_col_idx) > 0) {
         agg_init_vals.push_back(0);
       }
       if (agg_info.is_varlen_projection) {
+        agg_col_idx = next_agg_col_idx;
         continue;
       }
-      if (agg_ti.is_array() ||
-          (agg_ti.is_string() && agg_ti.get_compression() == kENCODING_NONE)) {
+      if (!has_separate_varlen_output_slot &&
+          (agg_ti.is_array() ||
+           (agg_ti.is_string() && agg_ti.get_compression() == kENCODING_NONE))) {
         agg_init_vals.push_back(0);
       }
-      if (agg_ti.is_geometry()) {
+      if (agg_ti.is_geometry() && !has_separate_varlen_output_slot) {
         agg_init_vals.push_back(0);
         for (auto i = 1; i < agg_ti.get_physical_coord_cols(); ++i) {
           agg_init_vals.push_back(0);
           agg_init_vals.push_back(0);
         }
       }
+      agg_col_idx = next_agg_col_idx;
       continue;
     }
     CHECK_GT(query_mem_desc.getPaddedSlotWidthBytes(agg_col_idx), 0);
@@ -66,9 +114,9 @@ std::vector<int64_t> init_agg_val_vec(const std::vector<TargetInfo>& targets,
                             is_group_by || float_argument_input,
                             (float_argument_input ? sizeof(float) : chosen_bytes)));
     if (kAVG == agg_info.agg_kind) {
-      ++agg_col_idx;
       agg_init_vals.push_back(0);
     }
+    agg_col_idx = next_agg_col_idx;
   }
   return agg_init_vals;
 }
@@ -259,11 +307,7 @@ std::vector<int64_t> init_agg_val_vec(
     const QueryMemoryDescriptor& query_mem_desc) {
   std::vector<TargetInfo> target_infos;
   target_infos.reserve(targets.size());
-  const auto agg_col_count = query_mem_desc.getSlotCount();
-  for (size_t target_idx = 0, agg_col_idx = 0;
-       target_idx < targets.size() && agg_col_idx < agg_col_count;
-       ++target_idx, ++agg_col_idx) {
-    const auto target_expr = targets[target_idx];
+  for (const auto target_expr : targets) {
     auto target = get_target_info(target_expr, g_bigint_count);
     auto arg_expr = agg_arg(target_expr);
     if (arg_expr) {

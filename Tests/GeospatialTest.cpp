@@ -7,6 +7,9 @@
 
 #include <boost/regex.hpp>
 #include "QueryEngine/Descriptors/RelAlgExecutionDescriptor.h"
+#include "QueryEngine/QueryPhysicalInputsCollector.h"
+#include "QueryEngine/RelAlgExecutor.h"
+#include "QueryEngine/RelAlgFilterInputs.h"
 #include "QueryRunner/QueryRunner.h"
 #include "Shared/StringTransform.h"
 #include "Shared/scope.h"
@@ -4526,6 +4529,138 @@ TEST_F(GeoSpatialH3Test, H3_CellToBoundary_POLYGON_nested) {
                      ExecutorDeviceType::CPU),
       GeoPolyTargetValue(poly_coords, poly_ring_sizes),
       kTolerance);
+}
+
+TEST(GeoInputs, StandaloneFilterReadsPointCoordinates) {
+  run_ddl_statement("DROP TABLE IF EXISTS filter_point;");
+  run_ddl_statement("CREATE TABLE filter_point (id INT, p POINT);");
+  ScopeGuard cleanup = [] { run_ddl_statement("DROP TABLE filter_point;"); };
+  run_ddl_statement("INSERT INTO filter_point VALUES (1, 'POINT (2 3)');");
+  run_ddl_statement("INSERT INTO filter_point VALUES (2, 'POINT (7 9)');");
+
+  const auto plan = QR::get()->getCalcitePlan(
+      "SELECT id, p FROM filter_point WHERE ST_X(p) > 5;", false, true, false);
+  const auto row = plan->getNextRow(true, false);
+  ASSERT_EQ(1u, row.size());
+  const auto json = boost::get<std::string>(v<NullableString>(row.front()));
+  auto dag = RelAlgDagBuilder::buildDag(json, false);
+  auto& nodes = dag->getNodes();
+  // Make the filter the result, instead of coalescing it with a final projection.
+  if (dynamic_cast<const RelProject*>(nodes.back().get())) {
+    nodes.pop_back();
+  }
+  RelAlgDagBuilder::optimizeDag(*dag);
+  const auto filter = dynamic_cast<const RelFilter*>(&dag->getRootNode());
+  ASSERT_TRUE(filter) << json;
+  ASSERT_EQ(1u, filter->inputCount());
+  const auto scan = dynamic_cast<const RelScan*>(filter->getInput(0));
+  ASSERT_TRUE(scan);
+  const auto& cat = scan->getCatalog();
+  const auto table = scan->getTableDescriptor()->tableId;
+  const auto point = cat.getMetadataForColumn(table, "p");
+  ASSERT_TRUE(point);
+  std::set<int> referenced_columns;
+  for (const auto& input : get_physical_inputs(filter)) {
+    ASSERT_EQ(table, input.table_id);
+    ASSERT_EQ(cat.getDatabaseId(), input.db_id);
+    referenced_columns.insert(cat.getColumnIdBySpi(table, input.col_id));
+  }
+  ASSERT_EQ((std::set<int>{point->columnId, point->columnId + 1}), referenced_columns);
+
+  const auto exec = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+  RelAlgExecutor ra(exec.get(), std::move(dag), *QR::get()->getSession());
+  auto rows = ra.executeRelAlgQuery(CompilationOptions::defaults(ExecutorDeviceType::CPU),
+                                    QR::defaultExecutionOptionsForRunSQL(),
+                                    false,
+                                    false,
+                                    nullptr)
+                  .getRows();
+  rows->setGeoReturnType(ResultSet::GeoReturnType::GeoTargetValue);
+  ASSERT_EQ(1u, rows->rowCount());
+  const auto result = rows->getNextRow(true, false);
+  ASSERT_GE(result.size(), 2u);
+  EXPECT_EQ(2, v<int64_t>(result[0]));
+  const auto geo = boost::get<GeoTargetValue>(result[1]);
+  ASSERT_TRUE(geo);
+  const auto& p = boost::get<GeoPointTargetValue>(*geo);
+  ASSERT_TRUE(p.coords);
+  EXPECT_EQ((std::vector<double>{7, 9}), *p.coords);
+
+  // Inspect the exact owner list consumed by get_inputs_meta. Do not submit
+  // this synthetic two-input filter to the query compiler.
+  run_ddl_statement("DROP TABLE IF EXISTS filter_point_key;");
+  run_ddl_statement("CREATE TABLE filter_point_key (k BIGINT);");
+  ScopeGuard drop_key = [] { run_ddl_statement("DROP TABLE filter_point_key;"); };
+  const auto right_table = cat.getMetadataForTable("filter_point_key");
+  ASSERT_TRUE(right_table);
+  auto right = std::make_shared<RelScan>(right_table, std::vector<std::string>{"k"}, cat);
+  auto true_literal = []() -> std::unique_ptr<const RexScalar> {
+    return std::make_unique<RexLiteral>(true, kBOOLEAN, kBOOLEAN, 0, 1, 0, 1);
+  };
+  auto cross = true_literal();
+  auto join =
+      std::make_shared<RelJoin>(filter->getAndOwnInput(0), right, cross, JoinType::INNER);
+  auto predicate = true_literal();
+  const RelFilter joined(predicate, join);
+  const auto [fetches, owners] = collect_filter_inputs(&joined);
+  std::vector<std::string> names;
+  for (const auto& owner : owners) {
+    const auto source = dynamic_cast<const RelScan*>(owner->getSourceNode());
+    ASSERT_TRUE(source);
+    const auto col = cat.getMetadataForColumnBySpi(source->getTableDescriptor()->tableId,
+                                                   owner->getIndex() + 1);
+    ASSERT_TRUE(col);
+    names.push_back(col->columnName);
+  }
+  const auto coords = cat.getMetadataForColumn(table, point->columnId + 1);
+  ASSERT_TRUE(coords);
+  auto expected = scan->getFieldNames();
+  const auto right_key_index = expected.size();
+  expected.push_back("k");
+  expected.push_back(coords->columnName);
+  ASSERT_EQ(expected, names);
+  EXPECT_EQ(right.get(), owners[right_key_index]->getSourceNode());
+  EXPECT_TRUE(fetches.count(owners[right_key_index].get()));
+  EXPECT_TRUE(fetches.count(owners.back().get()));
+}
+
+TEST(GeoInputs, NullableGroupMinAndVarlenDistinct) {
+  run_ddl_statement("DROP TABLE IF EXISTS review_aggregate;");
+  run_ddl_statement(
+      "CREATE TABLE review_aggregate (x INT, a INT[], s TEXT ENCODING NONE, p POINT);");
+  ScopeGuard cleanup = [] { run_ddl_statement("DROP TABLE review_aggregate;"); };
+  run_ddl_statement("INSERT INTO review_aggregate VALUES (NULL, NULL, NULL, NULL);");
+  run_ddl_statement(
+      "INSERT INTO review_aggregate VALUES (-2, ARRAY[1,2], 'a', 'POINT (1 2)');");
+  run_ddl_statement(
+      "INSERT INTO review_aggregate VALUES (4, ARRAY[2,3], 'b', 'POINT (3 4)');");
+  run_ddl_statement(
+      "INSERT INTO review_aggregate VALUES (4, ARRAY[3], 'a', 'POINT (3 4)');");
+  const auto cpu = ExecutorDeviceType::CPU;
+  const auto min_rows = run_multiple_agg(
+      "SELECT x, MIN(x) FROM review_aggregate GROUP BY x ORDER BY x NULLS LAST;", cpu);
+  ASSERT_EQ(3u, min_rows->rowCount());
+  for (const auto x : {-2, 4, std::numeric_limits<int32_t>::min()}) {
+    const auto row = min_rows->getNextRow(true, false);
+    ASSERT_EQ(2u, row.size());
+    EXPECT_EQ(x, v<int64_t>(row[0]));
+    EXPECT_EQ(x, v<int64_t>(row[1]));
+  }
+  const auto count =
+      run_multiple_agg("SELECT COUNT(DISTINCT a) FROM review_aggregate;", cpu);
+  const auto row = count->getNextRow(true, false);
+  ASSERT_EQ(1u, row.size());
+  EXPECT_EQ(3, v<int64_t>(row[0]));
+  for (const auto& [col, message] : std::map<std::string, std::string>{
+           {"s", "Strings must be dictionary-encoded for COUNT(DISTINCT)"},
+           {"p", "COUNT DISTINCT on geometry columns not supported"}}) {
+    try {
+      run_multiple_agg("SELECT COUNT(DISTINCT " + col + ") FROM review_aggregate;", cpu);
+      FAIL() << "Unexpected success for " << col;
+    } catch (const std::exception& e) {
+      EXPECT_NE(std::string::npos, std::string(e.what()).find(message)) << e.what();
+    }
+  }
 }
 
 int main(int argc, char** argv) {

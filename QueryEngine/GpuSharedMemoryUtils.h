@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -21,6 +22,51 @@
 #include "Logger/Logger.h"
 #include "ResultSet.h"
 #include "Shared/TargetInfo.h"
+
+extern bool g_enable_smem_keyed_group_by;
+
+namespace gpu_shared_memory {
+
+inline bool can_claim_first_key(const int64_t max, const int64_t bucket, bool has_nulls) {
+  // The first stored key is both the ownership word and the empty-bin marker.
+  constexpr auto empty = std::numeric_limits<int64_t>::max();
+  return bucket >= 0 && max < empty &&
+         (!has_nulls || max < empty - (bucket ? bucket : 1));
+}
+
+void claim_group_key(llvm::IRBuilder<>& builder,
+                     llvm::Value* dest,
+                     llvm::ArrayRef<llvm::Value*> key);
+
+inline bool supports_grouped_layout(const QueryMemoryDescriptor& desc,
+                                    const bool allow_keyed,
+                                    const size_t byte_budget) {
+  return desc.getQueryDescriptionType() == QueryDescriptionType::GroupByPerfectHash &&
+         !desc.didOutputColumnar() &&
+         (desc.hasKeylessHash() || (allow_keyed && desc.getEffectiveKeyWidth() == 8)) &&
+         desc.countDistinctDescriptorsLogicallyEmpty() && !desc.useStreamingTopN() &&
+         desc.getEntryCount() && desc.getRowSize() <= byte_budget / desc.getEntryCount();
+}
+
+inline bool supports_non_grouped_sum(const TargetInfo& target_info) {
+  return target_info.wide_decimal_layout == WideDecimalLayout::None &&
+         target_info.agg_kind == kSUM &&
+         (target_info.agg_arg_type.is_integer() || target_info.agg_arg_type.is_decimal());
+}
+
+inline bool supports_non_grouped_target(const TargetInfo& ti, const bool allow_sum) {
+  return !ti.sql_type.is_varlen() && (ti.agg_kind == kCOUNT || ti.agg_kind == kCOUNT_IF ||
+                                      (allow_sum && supports_non_grouped_sum(ti)));
+}
+
+inline bool supports_grouped_target(const TargetInfo& ti, const bool allow_non_count) {
+  return ti.wide_decimal_layout == WideDecimalLayout::None && !ti.sql_type.is_varlen() &&
+         (shared::is_any<kCOUNT, kCOUNT_IF>(ti.agg_kind) ||
+          (allow_non_count &&
+           shared::is_any<kMIN, kMAX, kSUM, kSUM_IF, kAVG>(ti.agg_kind)));
+}
+
+}  // namespace gpu_shared_memory
 
 /**
  * This is a builder class for extra functions that are required to
@@ -52,6 +98,7 @@ class GpuSharedMemCodeBuilder {
 
   llvm::Function* getReductionFunction() const { return reduction_func_; }
   llvm::Function* getInitFunction() const { return init_func_; }
+  std::string reductionCalleeCacheKey() const;
   std::string toString() const;
 
  protected:

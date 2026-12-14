@@ -77,6 +77,11 @@ High-impact toggles (defaults shown in source where notable):
    * - Foreign storage
      - ``--enable-fsi``
      - ``g_enable_fsi`` default **true**
+   * - Dictionary text matching
+     - ``--enable-query-like-cache``
+     - Default **off**. Reuse matching dictionary IDs for repeated ``LIKE`` and
+       ``ILIKE`` patterns within a query result owner. Enabling this can save
+       repeated lookups but retains the match lists for the owner's lifetime.
    * - Disk cache
      - ``--disk-cache-level``, ``--disk-cache-path``, ``--disk-cache-size``
      - Default level ``foreign_tables`` when FSI enabled

@@ -640,6 +640,13 @@ std::shared_ptr<ResultSet> QueryRunner::runSQL(const std::string& query_str,
   return execution_result->getRows();
 }
 
+static ExecutionOptions local_execution_options_for_run_sql(bool allow_loop_joins,
+                                                            bool just_explain = false) {
+  auto eo = QueryRunner::defaultExecutionOptionsForRunSQL(allow_loop_joins, just_explain);
+  eo.allow_local_distinct_planning = !g_multi_instance;
+  return eo;
+}
+
 std::shared_ptr<ResultSet> QueryRunner::runSQL(const std::string& query_str,
                                                const ExecutorDeviceType device_type,
                                                const bool hoist_literals,
@@ -647,7 +654,7 @@ std::shared_ptr<ResultSet> QueryRunner::runSQL(const std::string& query_str,
   auto co = CompilationOptions::defaults(device_type);
   co.hoist_literals = hoist_literals;
   return runSQL(
-      query_str, std::move(co), defaultExecutionOptionsForRunSQL(allow_loop_joins));
+      query_str, std::move(co), local_execution_options_for_run_sql(allow_loop_joins));
 }
 
 ExecutionOptions QueryRunner::defaultExecutionOptionsForRunSQL(bool allow_loop_joins,
@@ -816,7 +823,8 @@ std::shared_ptr<ExecutionResult> run_select_query_with_filter_push_down(
     const bool allow_loop_joins,
     const bool just_explain,
     const ExecutorExplainType explain_type,
-    const bool with_filter_push_down) {
+    const bool with_filter_push_down,
+    const bool allow_local_distinct_planning) {
   auto& cat = query_state_proxy->getConstSessionInfo()->getCatalog();
   auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
   CompilationOptions co = CompilationOptions::defaults(device_type);
@@ -827,6 +835,7 @@ std::shared_ptr<ExecutionResult> run_select_query_with_filter_push_down(
   eo.just_explain = just_explain;
   eo.allow_loop_joins = allow_loop_joins;
   eo.find_push_down_candidates = with_filter_push_down;
+  eo.allow_local_distinct_planning = allow_local_distinct_planning;
   eo.gpu_input_mem_limit_percent = g_gpu_mem_limit_percent;
 
   auto calcite_mgr = cat.getCalciteMgr();
@@ -943,7 +952,8 @@ std::shared_ptr<ExecutionResult> QueryRunner::runSelectQuery(const std::string& 
                                                   eo.allow_loop_joins,
                                                   eo.just_explain,
                                                   explain_type_,
-                                                  g_enable_filter_push_down);
+                                                  g_enable_filter_push_down,
+                                                  eo.allow_local_distinct_planning);
   }
 
   auto& cat = session_info_->getCatalog();
@@ -1011,9 +1021,10 @@ std::shared_ptr<ExecutionResult> QueryRunner::runSelectQuery(
     const bool just_explain) {
   auto co = CompilationOptions::defaults(device_type);
   co.hoist_literals = hoist_literals;
-  return runSelectQuery(query_str,
-                        std::move(co),
-                        defaultExecutionOptionsForRunSQL(allow_loop_joins, just_explain));
+  return runSelectQuery(
+      query_str,
+      std::move(co),
+      local_execution_options_for_run_sql(allow_loop_joins, just_explain));
 }
 
 // this logic expects to see an exception having std::runtime_error type
@@ -1023,7 +1034,7 @@ bool QueryRunner::runSQLThrowingException(const std::string& query_str,
                                           const ExecutorDeviceType device_type) {
   auto co = CompilationOptions::defaults(device_type);
   co.hoist_literals = true;
-  auto eo = defaultExecutionOptionsForRunSQL(true);
+  auto eo = local_execution_options_for_run_sql(true);
   CHECK(session_info_);
   auto query_state = create_query_state(session_info_, query_str);
   auto stdlog = STDLOG(query_state);

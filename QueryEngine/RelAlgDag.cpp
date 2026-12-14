@@ -4261,6 +4261,7 @@ std::unique_ptr<RelAlgDag> RelAlgDagBuilder::build(const rapidjson::Value& query
     throw;
   }
   CHECK(!nodes.empty());
+  project_logical_dictionary_join_keys(nodes);
   bind_inputs(nodes);
 
   setBuildState(rel_alg_dag, RelAlgDag::BuildState::kBuiltNotOptimized);

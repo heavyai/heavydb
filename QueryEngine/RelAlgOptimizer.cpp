@@ -8,8 +8,11 @@
 #include "Logger/Logger.h"
 #include "RelAlgDag.h"
 #include "RexVisitor.h"
+#include "StoredDictionaryColumn.h"
 #include "Visitors/RexSubQueryIdCollector.h"
 
+#include <array>
+#include <boost/functional/hash.hpp>
 #include <numeric>
 #include <optional>
 #include <string>
@@ -19,6 +22,250 @@ bool g_enable_experimental_query_rewrites{false};
 bool g_trust_unenforced_table_constraints{false};
 
 namespace {
+
+const RexScalar* strip_text_casts(const RexScalar* expr) {
+  // The native translator preserves a string operand of a string-to-string CAST.
+  // Provenance still has to reach a dictionary value below all of these casts.
+  while (const auto* op = dynamic_cast<const RexOperator*>(expr)) {
+    if (op->getOperator() != kCAST || !op->getType().is_string() || op->size() != 1) {
+      break;
+    }
+    expr = op->getOperand(0);
+  }
+  return expr;
+}
+
+enum class DictionaryValue { Logical, Stored, PendingUnion };
+
+// Prove the representation of one output, not the identity of its dictionary
+// proxy. Neither proof is the complement of the other: most values are unknown.
+class DictionaryValueOrigins {
+ public:
+  bool has(const RelAlgNode* node, size_t index, DictionaryValue value) {
+    if (value != DictionaryValue::Stored && dynamic_cast<const RelScan*>(node)) {
+      return false;
+    }
+    auto& result = slots_[{node, index}][static_cast<size_t>(value)];
+    if (!result.has_value()) {
+      result = resolve(node, index, value);
+    }
+    return *result;
+  }
+
+  void clear() { slots_.clear(); }
+
+ private:
+  bool resolve(const RelAlgNode* node, size_t index, DictionaryValue value) {
+    if (const auto scan = dynamic_cast<const RelScan*>(node)) {
+      const auto td = scan->getTableDescriptor();
+      if (index >= scan->size()) {
+        return false;
+      }
+      const auto cd =
+          scan->getCatalog().getMetadataForColumn(td->tableId, scan->getFieldName(index));
+      return cd && column_stores_dictionary_empty_marker(*td, *cd);
+    }
+    if (const auto project = dynamic_cast<const RelProject*>(node)) {
+      return index < project->size() &&
+             expression(project->getProjectAt(index), project->getInput(0), value);
+    }
+    if (const auto agg = dynamic_cast<const RelAggregate*>(node)) {
+      // dispatchAggregate requires group[i] == i and rejects grouping sets.
+      return index < agg->getGroupByCount() && has(agg->getInput(0), index, value);
+    }
+    if (const auto join = dynamic_cast<const RelJoin*>(node)) {
+      const auto split = join->getInput(0)->size();
+      if (index < split && (join->getJoinType() == JoinType::INNER ||
+                            join->getJoinType() == JoinType::LEFT ||
+                            join->getJoinType() == JoinType::SEMI ||
+                            join->getJoinType() == JoinType::ANTI)) {
+        return has(join->getInput(0), index, value);
+      }
+      // ColumnIR passes an already-logical matched value or produces an actual
+      // NULL for an unmatched row. Never pass stored-marker provenance here.
+      return index >= split &&
+             (join->getJoinType() == JoinType::INNER ||
+              (join->getJoinType() == JoinType::LEFT &&
+               value == DictionaryValue::Logical)) &&
+             has(join->getInput(1), index - split, value);
+    }
+    if (const auto uni = dynamic_cast<const RelLogicalUnion*>(node)) {
+      if (!uni->isAll() || uni->inputCount() != 2) {
+        return false;
+      }
+      const auto lhs = uni->getInput(0);
+      const auto rhs = uni->getInput(1);
+      // An all-stored union stays NOT NULL and keeps the first dictionary.
+      // Even across dictionaries, only real IDs translate; its marker survives.
+      if (value == DictionaryValue::Stored) {
+        return has(lhs, index, value) && has(rhs, index, value);
+      }
+      if (value == DictionaryValue::Logical) {
+        // A proven logical arm rules out an all-stored output. resultsUnion
+        // converts any stored peer before it publishes the logical IDs.
+        return has(lhs, index, value) || has(rhs, index, value);
+      }
+      // An expression in the other arm can fold to a stored column. Leave
+      // the decision to the materialized target, not its Rex spelling.
+      return has(lhs, index, value) || has(rhs, index, value) ||
+             (has(lhs, index, DictionaryValue::Stored) !=
+              has(rhs, index, DictionaryValue::Stored));
+    }
+    return (dynamic_cast<const RelFilter*>(node) || dynamic_cast<const RelSort*>(node)) &&
+           has(node->getInput(0), index, value);
+  }
+
+  bool expression(const RexScalar* expr, const RelAlgNode* input, DictionaryValue value) {
+    expr = strip_text_casts(expr);
+    if (const auto ref = dynamic_cast<const RexAbstractInput*>(expr)) {
+      return has(input, ref->getIndex(), value);
+    }
+    const auto choice = dynamic_cast<const RexCase*>(expr);
+    if (!choice || value != DictionaryValue::Logical) {
+      return false;
+    }
+    // CASE coerces each selected arm independently. Its predicates and the
+    // arguments of an arbitrary function are not the source of its value.
+    const auto known_arm = [&](const RexScalar* arm) {
+      return expression(arm, input, DictionaryValue::Logical) ||
+             expression(arm, input, DictionaryValue::Stored) ||
+             expression(arm, input, DictionaryValue::PendingUnion);
+    };
+    if (known_arm(choice->getElse())) {
+      return true;
+    }
+    for (size_t i = 0; i < choice->branchCount(); ++i) {
+      if (known_arm(choice->getThen(i))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  using Slot = std::pair<const RelAlgNode*, size_t>;
+  std::unordered_map<Slot, std::array<std::optional<bool>, 3>, boost::hash<Slot>> slots_;
+};
+
+using KeyOccurrences = std::set<const RexAbstractInput*>;
+
+void collect_dict_join_keys(const RexScalar* condition,
+                            const RelJoin& join,
+                            DictionaryValueOrigins& origins,
+                            KeyOccurrences& keys) {
+  const auto op = dynamic_cast<const RexOperator*>(condition);
+  if (!op || !op->getType().is_boolean()) {
+    return;
+  }
+  // This is scalar value coercion, not selection of a hash qualifier. Keep
+  // OR, NOT and other Boolean structure (and the evaluator's SQL NULL rules).
+  for (size_t i = 0; i < op->size(); ++i) {
+    collect_dict_join_keys(op->getOperand(i), join, origins, keys);
+  }
+  const auto kind = op->getOperator();
+  if ((kind != kEQ && kind != kBW_EQ && kind != kNE) || op->size() != 2) {
+    return;
+  }
+  const auto lhs =
+      dynamic_cast<const RexAbstractInput*>(strip_text_casts(op->getOperand(0)));
+  const auto rhs =
+      dynamic_cast<const RexAbstractInput*>(strip_text_casts(op->getOperand(1)));
+  const auto split = join.getInput(0)->size();
+  if (!lhs || !rhs || (lhs->getIndex() < split) == (rhs->getIndex() < split)) {
+    return;
+  }
+  const auto has = [&](const RexAbstractInput* ref, DictionaryValue value) {
+    const auto idx = ref->getIndex();
+    return idx < split ? origins.has(join.getInput(0), idx, value)
+                       : origins.has(join.getInput(1), idx - split, value);
+  };
+  // Check for a logical producer first: ordinary scan-to-scan equijoins
+  // require no catalog lookup and create no new projection.
+  const bool lhs_logical = has(lhs, DictionaryValue::Logical);
+  const bool rhs_logical = has(rhs, DictionaryValue::Logical);
+  const bool lhs_pending = !lhs_logical && has(lhs, DictionaryValue::PendingUnion);
+  const bool rhs_pending = !rhs_logical && has(rhs, DictionaryValue::PendingUnion);
+  if (!lhs_logical && !rhs_logical && !lhs_pending && !rhs_pending) {
+    return;
+  }
+  if ((!lhs_logical && !lhs_pending && !has(lhs, DictionaryValue::Stored)) ||
+      (!rhs_logical && !rhs_pending && !has(rhs, DictionaryValue::Stored))) {
+    return;
+  }
+  // On a pending UNION, CASE inspects the actual published target and only
+  // converts a stored marker. Compare two logical values in either case.
+  if (!lhs_logical) {
+    keys.insert(lhs);
+  }
+  if (!rhs_logical) {
+    keys.insert(rhs);
+  }
+}
+
+using JoinFilters = std::unordered_map<const RelJoin*, std::shared_ptr<RelFilter>>;
+
+JoinFilters find_sole_join_filters(
+    const std::vector<std::shared_ptr<RelAlgNode>>& nodes) {
+  JoinFilters filters;
+  for (const auto& node : nodes) {
+    if (auto filter = std::dynamic_pointer_cast<RelFilter>(node)) {
+      if (filter->inputCount() != 1) {
+        continue;
+      }
+      const auto join = dynamic_cast<const RelJoin*>(filter->getInput(0));
+      if (join && join->getJoinType() == JoinType::INNER) {
+        filters.emplace(join, filter);
+      }
+    }
+  }
+  if (filters.empty()) {
+    return filters;
+  }
+  for (const auto& consumer : nodes) {
+    for (size_t i = 0; i < consumer->inputCount(); ++i) {
+      if (const auto join = dynamic_cast<const RelJoin*>(consumer->getInput(i))) {
+        const auto it = filters.find(join);
+        if (it != filters.end() && it->second != consumer) {
+          filters.erase(it);
+        }
+      }
+    }
+  }
+  return filters;
+}
+
+class DictJoinInputRemapper : public RelAlgDagNode::Visitor {
+ public:
+  DictJoinInputRemapper(const KeyOccurrences& keys,
+                        const std::map<unsigned, unsigned>& aliases,
+                        size_t split,
+                        size_t shift)
+      : keys_(keys), aliases_(aliases), split_(split), shift_(shift) {}
+
+  bool visit(const RexAbstractInput* ref, std::string) override {
+    const auto idx = ref->getIndex();
+    ref->setIndex(keys_.count(ref) ? aliases_.at(idx)
+                                   : idx + (idx >= split_ ? shift_ : 0));
+    return false;
+  }
+  bool visit(const RexSubQuery*, std::string) override { return false; }
+
+ private:
+  const KeyOccurrences& keys_;
+  const std::map<unsigned, unsigned>& aliases_;
+  size_t split_;
+  size_t shift_;
+};
+
+std::unique_ptr<const RexCase> logical_stored_join_key(unsigned index) {
+  // The existing CASE arm coercion materializes a dictionary-local empty string
+  // without conflating it with NULL. No on-disk marker or proxy ID enters this DAG.
+  using Expr = std::unique_ptr<const RexScalar>;
+  std::vector<std::pair<Expr, Expr>> arms;
+  arms.emplace_back(std::make_unique<RexLiteral>(true, kBOOLEAN, kBOOLEAN, 0, 0, 0, 0),
+                    std::make_unique<RexAbstractInput>(index));
+  Expr otherwise = std::make_unique<RexLiteral>(kTEXT);
+  return std::make_unique<RexCase>(arms, otherwise);
+}
 
 class RexProjectInputRedirector : public RexDeepCopyVisitor {
  public:
@@ -2069,6 +2316,18 @@ std::string get_field_name(const RelAlgNode* node, size_t index) {
   if (auto project = dynamic_cast<const RelProject*>(node)) {
     return project->getFieldName(index);
   }
+  if (auto compound = dynamic_cast<const RelCompound*>(node)) {
+    return compound->getFieldName(index);
+  }
+  if (auto func = dynamic_cast<const RelTableFunction*>(node)) {
+    return func->getFieldName(index);
+  }
+  if (auto values = dynamic_cast<const RelLogicalValues*>(node)) {
+    return values->getFieldName(index);
+  }
+  if (dynamic_cast<const RelLogicalUnion*>(node)) {
+    return get_field_name(node->getInput(0), index);
+  }
   CHECK(dynamic_cast<const RelSort*>(node) || dynamic_cast<const RelFilter*>(node));
   return get_field_name(node->getInput(0), index);
 }
@@ -2898,6 +3157,106 @@ void hoist_filter_cond_to_cross_join(
         modified_filter->setCondition(new_filter_condition);
       }
     }
+  }
+}
+
+void project_logical_dictionary_join_keys(
+    std::vector<std::shared_ptr<RelAlgNode>>& nodes) {
+  std::optional<JoinFilters> filters;
+  DictionaryValueOrigins origins;
+  for (size_t i = 0; i < nodes.size(); ++i) {
+    const auto join = std::dynamic_pointer_cast<RelJoin>(nodes[i]);
+    if (!join || join->getInput(0) == join->getInput(1)) {
+      continue;
+    }
+    KeyOccurrences keys;
+    collect_dict_join_keys(join->getCondition(), *join, origins, keys);
+    const RexScalar* filter_condition = nullptr;
+    std::shared_ptr<RelAlgNode> visible_source = join;
+    if (join->getJoinType() == JoinType::INNER) {
+      if (!filters) {
+        filters = find_sole_join_filters(nodes);
+      }
+      const auto it = filters->find(join.get());
+      if (it != filters->end()) {
+        // The join and its sole filter have the same input ordinals. Do not
+        // move any expression between ON and WHERE, even for a cross join.
+        const auto keys_in_join = keys.size();
+        collect_dict_join_keys(it->second->getCondition(), *join, origins, keys);
+        if (keys.size() != keys_in_join) {
+          visible_source = it->second;
+          filter_condition = it->second->getCondition();
+        }
+      }
+    }
+    if (keys.empty()) {
+      continue;
+    }
+
+    const auto join_it = nodes.begin() + i;
+    const auto source_it = std::find(join_it, nodes.end(), visible_source);
+    if (source_it == nodes.end()) {
+      continue;
+    }
+    const auto source_offset = source_it - join_it;
+    const auto left_size = join->getInput(0)->size();
+    const auto visible_size = join->size();
+    std::set<unsigned> extra[2];
+    for (const auto* key : keys) {
+      const auto pos = key->getIndex();
+      extra[pos >= left_size].insert(pos < left_size ? pos : pos - left_size);
+    }
+    std::vector<std::string> visible_names;
+    RelProject::ConstRexScalarPtrVector visible;
+    for (unsigned j = 0; j < visible_size; ++j) {
+      visible_names.push_back(get_field_name(join.get(), j));
+      visible.emplace_back(
+          std::make_unique<RexAbstractInput>(j + (j < left_size ? 0 : extra[0].size())));
+    }
+    std::map<unsigned, unsigned> aliases;
+    for (size_t side = 0; side < 2; ++side) {
+      if (extra[side].empty()) {
+        continue;
+      }
+      const auto source = join->getAndOwnInput(side);
+      RelProject::ConstRexScalarPtrVector values;
+      std::vector<std::string> names;
+      for (unsigned j = 0; j < source->size(); ++j) {
+        values.push_back(std::make_unique<RexAbstractInput>(j));
+        names.push_back(get_field_name(source.get(), j));
+      }
+      for (const auto j : extra[side]) {
+        aliases.emplace((side ? left_size : 0) + j,
+                        (side ? left_size + extra[0].size() : 0) + values.size());
+        values.push_back(logical_stored_join_key(j));
+        names.emplace_back("__logical_dictionary_join_key");
+      }
+      auto input = std::make_shared<RelProject>(values, names, source);
+      // References are still ordinals; bind_inputs will bind them once the shape
+      // is final. Do not rewrite any other consumer of this producer.
+      join->RelAlgNode::replaceInput(source, input);
+      nodes.insert(nodes.begin() + i, input);
+      ++i;
+    }
+    DictJoinInputRemapper remap(keys, aliases, left_size, extra[0].size());
+    join->getCondition()->accept(remap, "");
+    if (filter_condition) {
+      filter_condition->accept(remap, "");
+    }
+
+    // Preserve every visible ordinal, including for positional consumers (sort,
+    // aggregate, union), and keep the added key private on both sides of LEFT JOIN.
+    auto output = std::make_shared<RelProject>(visible, visible_names, visible_source);
+    // Input projections were inserted before the join, so its distance to
+    // the filter is unchanged even if the nodes vector was reallocated.
+    auto producer = nodes.begin() + i + source_offset;
+    for (auto it = std::next(producer); it != nodes.end(); ++it) {
+      while ((*it)->hasInput(visible_source.get())) {
+        (*it)->RelAlgNode::replaceInput(visible_source, output);
+      }
+    }
+    nodes.insert(std::next(producer), output);
+    origins.clear();
   }
 }
 

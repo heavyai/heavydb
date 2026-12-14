@@ -10,33 +10,224 @@
  */
 
 #include "DynamicWatchdog.h"
+#include "ErrorHandling.h"
 #include "Execute.h"
+#include "MurmurHash.h"
 #include "ResultSet.h"
+#include "ResultSetReductionHelpers.h"
 #include "ResultSetReductionInterpreter.h"
 #include "ResultSetReductionJIT.h"
 #include "RuntimeFunctions.h"
 #include "Shared/SqlTypesLayout.h"
 #include "Shared/likely.h"
 #include "Shared/thread_count.h"
+#include "WideDecimalAggregate.h"
 
 #include <llvm/ExecutionEngine/GenericValue.h>
+#if ENABLE_TBB && !DISABLE_CONCURRENCY
+#include <tbb/parallel_reduce.h>
+#include <tbb/task_arena.h>
+#endif
 
 #include <algorithm>
+#include <cstring>
 #include <future>
 #include <numeric>
+#include <optional>
 
 extern bool g_enable_dynamic_watchdog;
+extern bool g_enable_result_reduction_pipeline;
+extern bool g_enable_partitioned_baseline_gpu_reduction;
 
 namespace {
 
+// The compiled loop is shared between executors. Bind the owner when invoking it,
+// not when generating it, including on asynchronous reduction workers.
+thread_local const Executor* reduction_executor = nullptr;
+
+bool reduction_interrupted() {
+  return reduction_executor && reduction_executor->checkNonKernelTimeInterrupted();
+}
+
+class ReductionInterruptScope {
+ public:
+  explicit ReductionInterruptScope(size_t executor_id,
+                                   const std::atomic_bool* unitary_watchdog = nullptr)
+      : owner_((g_enable_non_kernel_time_query_interrupt || g_enable_dynamic_watchdog) &&
+                       executor_id != Executor::UNITARY_EXECUTOR_ID &&
+                       executor_id != Executor::INVALID_EXECUTOR_ID
+                   ? Executor::getExecutor(executor_id)
+                   : nullptr)
+      , previous_(reduction_executor) {
+    reduction_executor =
+        g_enable_non_kernel_time_query_interrupt ? owner_.get() : nullptr;
+    if (owner_ && g_enable_dynamic_watchdog) {
+      watchdog_scope_.emplace(owner_->reductionWatchdogBinding());
+    } else if (g_enable_dynamic_watchdog) {
+      // An unowned merge can run inline on an already-bound worker.
+      auto binding = CpuKernelInterruptScope::current();
+      binding.watchdog = unitary_watchdog;
+      watchdog_scope_.emplace(binding);
+    }
+  }
+  ~ReductionInterruptScope() { reduction_executor = previous_; }
+
+ private:
+  const std::shared_ptr<Executor> owner_;
+  const Executor* previous_;
+  std::optional<CpuKernelInterruptScope> watchdog_scope_;
+};
+
 bool use_multithreaded_reduction(const size_t entry_count) {
   return entry_count > 100000;
+}
+
+size_t baseline_reduction_hash(const int64_t* key,
+                               const uint32_t count,
+                               const size_t width) {
+  if (!g_enable_result_reduction_pipeline &&
+      !g_enable_partitioned_baseline_gpu_reduction) {
+    return key_hash(key, count, width);
+  }
+  return MurmurHash64A(key, count * width, 0);
 }
 
 size_t get_row_qw_count(const QueryMemoryDescriptor& query_mem_desc) {
   const auto row_bytes = get_row_bytes(query_mem_desc);
   CHECK_EQ(size_t(0), row_bytes % 8);
   return row_bytes / 8;
+}
+
+size_t baseline_overlap_limit(const size_t capacity) {
+  return capacity - (capacity / 8 + (capacity % 8 != 0));
+}
+
+// Scan both completed row-wise kernel tables together. Equal complete keys
+// at the same occupied slot are distinct witnesses; displaced keys need not
+// match. Counting occupancy and these witnesses takes one pass, not three.
+template <typename Key>
+size_t rowwise_baseline_upper_bound(const ResultSetStorage& a,
+                                    const ResultSetStorage& b,
+                                    const size_t executor_id) {
+  const auto capacity = a.getEntryCount();
+  const auto& desc = a.getQueryMemDesc();
+  const auto stride = desc.getRowSize();
+  const auto tail = get_key_bytes_rowwise(desc) - sizeof(Key);
+  struct Counts {
+    size_t lhs, rhs, equal;
+  };
+  constexpr size_t block_size = 65536;
+  const size_t blocks = capacity / block_size + (capacity % block_size != 0);
+  const auto scan = [&](size_t begin, size_t end, Counts counts) {
+    ReductionInterruptScope scope(executor_id);
+    for (size_t block = begin; block < end; ++block) {
+      if (reduction_interrupted()) {
+        throw QueryExecutionError(ErrorCode::INTERRUPTED);
+      }
+      const auto start = block * block_size;
+      const auto n = std::min(block_size, capacity - start);
+      const auto* lhs = a.getUnderlyingBuffer() + start * stride;
+      const auto* rhs = b.getUnderlyingBuffer() + start * stride;
+      for (size_t j = 0; j < n; ++j, lhs += stride, rhs += stride) {
+        Key x, y;
+        std::memcpy(&x, lhs, sizeof(x));
+        std::memcpy(&y, rhs, sizeof(y));
+        counts.lhs += x != get_empty_key<Key>();
+        counts.rhs += y != get_empty_key<Key>();
+        if (x != get_empty_key<Key>() && x == y) {
+          const auto* l = lhs + sizeof(Key);
+          const auto* r = rhs + sizeof(Key);
+          counts.equal += !tail || (tail == sizeof(Key) ? !std::memcmp(l, r, sizeof(Key))
+                                                        : !std::memcmp(l, r, tail));
+        }
+      }
+    }
+    return counts;
+  };
+  const auto counts = [&] {
+#if ENABLE_TBB && !DISABLE_CONCURRENCY
+    const auto workers = std::min({blocks,
+                                   static_cast<size_t>(std::clamp(cpu_threads(), 1, 32)),
+                                   desc.getAvailableCpuThreads(),
+                                   b.getQueryMemDesc().getAvailableCpuThreads()});
+    if (workers > 1) {
+      using Range = tbb::blocked_range<size_t>;
+      tbb::task_arena arena(static_cast<int>(workers));
+      return arena.execute([&] {
+        return tbb::parallel_reduce(
+            Range(0, blocks),
+            Counts{},
+            [&](const Range& range, Counts acc) {
+              return scan(range.begin(), range.end(), acc);
+            },
+            [](Counts l, Counts r) {
+              return Counts{l.lhs + r.lhs, l.rhs + r.rhs, l.equal + r.equal};
+            });
+      });
+    }
+#endif
+    return scan(0, blocks, Counts{});
+  }();
+  if (counts.lhs > std::numeric_limits<size_t>::max() - counts.rhs) {
+    throw std::overflow_error("Baseline reduction row count overflow");
+  }
+  const auto sum = counts.lhs + counts.rhs;
+  const auto upper = sum - counts.equal;
+  // Preserve old admissions and the old growth size if the proof cannot
+  // guarantee headroom for an otherwise-growing merge.
+  return sum > capacity && upper <= baseline_overlap_limit(capacity) ? upper : sum;
+}
+
+template <typename BothOccupied>
+size_t prove_columnar_baseline_overlap(const ResultSetStorage& a,
+                                       const ResultSetStorage& b,
+                                       const size_t needed,
+                                       const size_t executor_id,
+                                       const BothOccupied& both_occupied) {
+  const auto& desc = a.getQueryMemDesc();
+  const auto capacity = a.getEntryCount();
+  const auto keys = desc.getGroupbyColCount();
+  if (!desc.didOutputColumnar() || !capacity || capacity != b.getEntryCount() ||
+      !(desc == b.getQueryMemDesc()) ||
+      !result_set_reduction::has_comparable_baseline_keys(desc) || needed > capacity) {
+    return 0;
+  }
+  // The parallel columnar inserter publishes the first key word separately
+  // from its tail. Do not extend its in-place use to a new class of merges.
+  if (use_multithreaded_reduction(capacity)) {
+    return 0;
+  }
+  const auto* lhs = a.getUnderlyingBuffer();
+  const auto* rhs = b.getUnderlyingBuffer();
+  const auto equal = [&](size_t i) {
+    if (!both_occupied(i)) {
+      return false;
+    }
+    for (size_t k = 0; k < keys; ++k) {
+      const auto off = key_offset_colwise(i, k, capacity);
+      if (reinterpret_cast<const int64_t*>(lhs)[off] !=
+          reinterpret_cast<const int64_t*>(rhs)[off]) {
+        return false;
+      }
+    }
+    return true;
+  };
+  ReductionInterruptScope scope(executor_id);
+  size_t matches = 0;
+  for (size_t i = 0; i < capacity; ++i) {
+    // Bound the extra work on disjoint tables. A missed overlap still grows
+    // the destination; the prefix is never extrapolated to unexamined slots.
+    if ((!matches && i == 256) || capacity - i < needed - matches) {
+      break;
+    }
+    if ((i & 0xffff) == 0 && reduction_interrupted()) {
+      throw QueryExecutionError(ErrorCode::INTERRUPTED);
+    }
+    if (equal(i) && ++matches == needed) {
+      return matches;
+    }
+  }
+  return 0;
 }
 
 std::vector<int64_t> make_key(const int64_t* buff,
@@ -119,22 +310,24 @@ inline int64_t get_component(const int8_t* group_by_buffer,
 }
 
 void run_reduction_code(const size_t executor_id,
+                        const std::atomic_bool* unitary_watchdog,
                         const ReductionCode& reduction_code,
                         int8_t* this_buff,
                         const int8_t* that_buff,
-                        const int32_t start_entry_index,
-                        const int32_t end_entry_index,
-                        const int32_t that_entry_count,
+                        const size_t start_entry_index,
+                        const size_t end_entry_index,
+                        const size_t that_entry_count,
                         const void* this_qmd,
                         const void* that_qmd,
                         const void* serialized_varlen_buffer) {
+  ReductionInterruptScope scope(executor_id, unitary_watchdog);
   int err = 0;
   if (reduction_code.func_ptr) {
     err = reduction_code.func_ptr(this_buff,
                                   that_buff,
-                                  start_entry_index,
-                                  end_entry_index,
-                                  that_entry_count,
+                                  static_cast<int64_t>(start_entry_index),
+                                  static_cast<int64_t>(end_entry_index),
+                                  static_cast<int64_t>(that_entry_count),
                                   this_qmd,
                                   that_qmd,
                                   serialized_varlen_buffer);
@@ -168,6 +361,10 @@ void run_reduction_code(const size_t executor_id,
 
 }  // namespace
 
+extern "C" uint8_t check_interrupt_rt(const size_t sample_seed) {
+  return (sample_seed & 0xFFFF) == 0 && reduction_interrupted();
+}
+
 void result_set::fill_empty_key(void* key_ptr,
                                 const size_t key_count,
                                 const size_t key_width) {
@@ -192,7 +389,13 @@ void result_set::fill_empty_key(void* key_ptr,
 void ResultSetStorage::reduce(const ResultSetStorage& that,
                               const std::vector<std::string>& serialized_varlen_buffer,
                               const ReductionCode& reduction_code,
-                              const size_t executor_id) const {
+                              const size_t executor_id,
+                              const RowSetMemoryOwner* query_owner) const {
+  const auto flag = g_enable_dynamic_watchdog &&
+                            executor_id == Executor::UNITARY_EXECUTOR_ID && query_owner
+                        ? query_owner->getUnitaryReductionWatchdog()
+                        : nullptr;
+  const auto* unitary_watchdog = flag.get();
   auto entry_count = query_mem_desc_.getEntryCount();
   CHECK_GT(entry_count, size_t(0));
   if (query_mem_desc_.didOutputColumnar()) {
@@ -217,6 +420,15 @@ void ResultSetStorage::reduce(const ResultSetStorage& that,
   CHECK(that_buff);
   if (query_mem_desc_.getQueryDescriptionType() ==
       QueryDescriptionType::GroupByBaselineHash) {
+    const auto reduce_columnar_range = [&](const size_t begin, const size_t end) {
+      ReductionInterruptScope scope(executor_id, unitary_watchdog);
+      for (size_t i = begin; i < end; ++i) {
+        if (((i - begin) & 0xFFFF) == 0 && reduction_interrupted()) {
+          throw QueryExecutionError(ErrorCode::INTERRUPTED);
+        }
+        reduceOneEntryBaseline(this_buff, that_buff, i, that_entry_count, that);
+      }
+    };
     if (use_multithreaded_reduction(that_entry_count)) {
       const size_t thread_count = cpu_threads();
       std::vector<std::future<void>> reduction_threads;
@@ -226,35 +438,35 @@ void ResultSetStorage::reduce(const ResultSetStorage& that,
         const auto start_index = thread_idx * thread_entry_count;
         const auto end_index =
             std::min(start_index + thread_entry_count, that_entry_count);
-        reduction_threads.emplace_back(std::async(
-            std::launch::async,
-            [this,
-             this_buff,
-             that_buff,
-             start_index,
-             end_index,
-             that_entry_count,
-             executor_id,
-             &reduction_code,
-             &that] {
-              if (reduction_code.ir_reduce_loop) {
-                run_reduction_code(executor_id,
-                                   reduction_code,
-                                   this_buff,
-                                   that_buff,
-                                   start_index,
-                                   end_index,
-                                   that_entry_count,
-                                   &query_mem_desc_,
-                                   &that.query_mem_desc_,
-                                   nullptr);
-              } else {
-                for (size_t entry_idx = start_index; entry_idx < end_index; ++entry_idx) {
-                  reduceOneEntryBaseline(
-                      this_buff, that_buff, entry_idx, that_entry_count, that);
-                }
-              }
-            }));
+        reduction_threads.emplace_back(
+            std::async(std::launch::async,
+                       [this,
+                        this_buff,
+                        that_buff,
+                        start_index,
+                        end_index,
+                        that_entry_count,
+                        executor_id,
+                        unitary_watchdog,
+                        &reduce_columnar_range,
+                        &reduction_code,
+                        &that] {
+                         if (reduction_code.ir_reduce_loop) {
+                           run_reduction_code(executor_id,
+                                              unitary_watchdog,
+                                              reduction_code,
+                                              this_buff,
+                                              that_buff,
+                                              start_index,
+                                              end_index,
+                                              that_entry_count,
+                                              &query_mem_desc_,
+                                              &that.query_mem_desc_,
+                                              nullptr);
+                         } else {
+                           reduce_columnar_range(start_index, end_index);
+                         }
+                       }));
       }
       for (auto& reduction_thread : reduction_threads) {
         reduction_thread.wait();
@@ -265,6 +477,7 @@ void ResultSetStorage::reduce(const ResultSetStorage& that,
     } else {
       if (reduction_code.ir_reduce_loop) {
         run_reduction_code(executor_id,
+                           unitary_watchdog,
                            reduction_code,
                            this_buff,
                            that_buff,
@@ -275,9 +488,7 @@ void ResultSetStorage::reduce(const ResultSetStorage& that,
                            &that.query_mem_desc_,
                            nullptr);
       } else {
-        for (size_t i = 0; i < that_entry_count; ++i) {
-          reduceOneEntryBaseline(this_buff, that_buff, i, that_entry_count, that);
-        }
+        reduce_columnar_range(0, that_entry_count);
       }
     }
     return;
@@ -298,6 +509,7 @@ void ResultSetStorage::reduce(const ResultSetStorage& that,
                                                    end_index,
                                                    &that,
                                                    &serialized_varlen_buffer,
+                                                   unitary_watchdog,
                                                    &executor_id] {
                                                     reduceEntriesNoCollisionsColWise(
                                                         this_buff,
@@ -306,7 +518,8 @@ void ResultSetStorage::reduce(const ResultSetStorage& that,
                                                         start_index,
                                                         end_index,
                                                         serialized_varlen_buffer,
-                                                        executor_id);
+                                                        executor_id,
+                                                        unitary_watchdog);
                                                   }));
       } else {
         reduction_threads.emplace_back(std::async(std::launch::async,
@@ -317,12 +530,14 @@ void ResultSetStorage::reduce(const ResultSetStorage& that,
                                                    end_index,
                                                    that_entry_count,
                                                    executor_id,
+                                                   unitary_watchdog,
                                                    &reduction_code,
                                                    &that,
                                                    &serialized_varlen_buffer] {
                                                     CHECK(reduction_code.ir_reduce_loop);
                                                     run_reduction_code(
                                                         executor_id,
+                                                        unitary_watchdog,
                                                         reduction_code,
                                                         this_buff,
                                                         that_buff,
@@ -349,10 +564,12 @@ void ResultSetStorage::reduce(const ResultSetStorage& that,
                                        0,
                                        query_mem_desc_.getEntryCount(),
                                        serialized_varlen_buffer,
-                                       executor_id);
+                                       executor_id,
+                                       unitary_watchdog);
     } else {
       CHECK(reduction_code.ir_reduce_loop);
       run_reduction_code(executor_id,
+                         unitary_watchdog,
                          reduction_code,
                          this_buff,
                          that_buff,
@@ -395,7 +612,8 @@ void ResultSetStorage::reduceEntriesNoCollisionsColWise(
     const size_t start_index,
     const size_t end_index,
     const std::vector<std::string>& serialized_varlen_buffer,
-    const size_t executor_id) const {
+    const size_t executor_id,
+    const std::atomic_bool* unitary_watchdog) const {
   // TODO(adb / saman): Support column wise output when serializing distributed agg
   // functions
   CHECK(serialized_varlen_buffer.empty());
@@ -404,11 +622,14 @@ void ResultSetStorage::reduceEntriesNoCollisionsColWise(
 
   auto this_crt_col_ptr = get_cols_ptr(this_buff, query_mem_desc_);
   auto that_crt_col_ptr = get_cols_ptr(that_buff, query_mem_desc_);
-  auto executor = Executor::getExecutor(executor_id);
-  CHECK(executor);
+  ReductionInterruptScope scope(executor_id, unitary_watchdog);
+  size_t init_agg_val_idx = 0;
   for (size_t target_idx = 0; target_idx < targets_.size(); ++target_idx) {
     const auto& agg_info = targets_[target_idx];
     const auto& slots_for_col = col_slot_context.getSlotsForCol(target_idx);
+    const bool target_is_groupby = query_mem_desc_.targetGroupbyIndicesSize() > 0 &&
+                                   query_mem_desc_.getTargetGroupbyIndex(target_idx) >= 0;
+    const auto target_init_base_idx = init_agg_val_idx;
 
     bool two_slot_target{false};
     if (agg_info.is_agg &&
@@ -419,13 +640,36 @@ void ResultSetStorage::reduceEntriesNoCollisionsColWise(
       // should better codify and store this information in the future
       two_slot_target = true;
     }
-    if (UNLIKELY(g_enable_non_kernel_time_query_interrupt &&
-                 executor->checkNonKernelTimeInterrupted())) {
+    if (UNLIKELY(reduction_interrupted())) {
       throw std::runtime_error(
           "Query execution was interrupted during result set reduction");
     }
     if (g_enable_dynamic_watchdog) {
       check_watchdog();
+    }
+    if (is_wide_decimal_aggregate(agg_info.wide_decimal_layout)) {
+      const auto n = wide_decimal_slot_count(agg_info.wide_decimal_layout);
+      CHECK_EQ(n, slots_for_col.size());
+      CHECK(!target_is_groupby);
+      for (const auto slot : slots_for_col) {
+        CHECK_EQ(query_mem_desc_.getPaddedSlotWidthBytes(slot), sizeof(uint64_t));
+      }
+      const auto stride = query_mem_desc_.getEntryCount();
+      auto* dst = reinterpret_cast<uint64_t*>(this_crt_col_ptr);
+      const auto* src = reinterpret_cast<const uint64_t*>(that_crt_col_ptr);
+      for (size_t i = start_index; i < end_index; ++i) {
+        if (!isEmptyEntryColumnar(i, that_buff)) {
+          if (!query_mem_desc_.hasKeylessHash()) {
+            copyKeyColWise(i, this_buff, that_buff);
+          }
+          wide_decimal_aggregate::merge_strided_shared(
+              agg_info.wide_decimal_layout, dst + i, stride, src + i, stride);
+        }
+      }
+      this_crt_col_ptr += n * stride * sizeof(uint64_t);
+      that_crt_col_ptr += n * stride * sizeof(uint64_t);
+      init_agg_val_idx += n;
+      continue;
     }
     for (size_t target_slot_idx = slots_for_col.front();
          target_slot_idx < slots_for_col.back() + 1;
@@ -465,7 +709,7 @@ void ResultSetStorage::reduceEntriesNoCollisionsColWise(
                       agg_info,
                       target_idx,
                       target_slot_idx,
-                      target_slot_idx,
+                      target_init_base_idx + target_slot_idx - slots_for_col.front(),
                       that,
                       slots_for_col.front(),
                       serialized_varlen_buffer);
@@ -479,6 +723,9 @@ void ResultSetStorage::reduceEntriesNoCollisionsColWise(
         that_crt_col_ptr = advance_to_next_columnar_target_buff(
             that_crt_col_ptr, query_mem_desc_, target_slot_idx + 1);
       }
+    }
+    if (!target_is_groupby) {
+      init_agg_val_idx = advance_slot(init_agg_val_idx, agg_info, false);
     }
   }
 }
@@ -568,7 +815,16 @@ void ResultSetStorage::rewriteAggregateBufferOffsets(
               slot_idx += 2;
               length_to_elems = 4;
             }
-            CHECK_LT(static_cast<size_t>(offset), serialized_varlen_buffer.size());
+            if (offset == -1) {
+              *reinterpret_cast<int64_t*>(ptr1) = 0;
+              *reinterpret_cast<int64_t*>(ptr2) = 0;
+              continue;
+            }
+            if (offset < 0 ||
+                static_cast<uint64_t>(offset) >= serialized_varlen_buffer.size()) {
+              throw std::runtime_error(
+                  "Serialized ResultSet aggregate varlen index is out of range");
+            }
             const auto& varlen_bytes_str = serialized_varlen_buffer[offset++];
             const auto str_ptr =
                 reinterpret_cast<const int8_t*>(varlen_bytes_str.c_str());
@@ -579,14 +835,24 @@ void ResultSetStorage::rewriteAggregateBufferOffsets(
                 static_cast<int64_t>(varlen_bytes_str.size() / length_to_elems);
           }
         } else {
-          CHECK_LT(static_cast<size_t>(offset), serialized_varlen_buffer.size());
-          const auto& varlen_bytes_str = serialized_varlen_buffer[offset];
-          const auto str_ptr = reinterpret_cast<const int8_t*>(varlen_bytes_str.c_str());
-          CHECK(ptr1);
-          *reinterpret_cast<int64_t*>(ptr1) = reinterpret_cast<const int64_t>(str_ptr);
-          CHECK(ptr2);
-          *reinterpret_cast<int64_t*>(ptr2) =
-              static_cast<int64_t>(varlen_bytes_str.size() / length_to_elems);
+          if (offset == -1) {
+            *reinterpret_cast<int64_t*>(ptr1) = 0;
+            *reinterpret_cast<int64_t*>(ptr2) = 0;
+          } else {
+            if (offset < 0 ||
+                static_cast<uint64_t>(offset) >= serialized_varlen_buffer.size()) {
+              throw std::runtime_error(
+                  "Serialized ResultSet aggregate varlen index is out of range");
+            }
+            const auto& varlen_bytes_str = serialized_varlen_buffer[offset];
+            const auto str_ptr =
+                reinterpret_cast<const int8_t*>(varlen_bytes_str.c_str());
+            CHECK(ptr1);
+            *reinterpret_cast<int64_t*>(ptr1) = reinterpret_cast<const int64_t>(str_ptr);
+            CHECK(ptr2);
+            *reinterpret_cast<int64_t*>(ptr2) =
+                static_cast<int64_t>(varlen_bytes_str.size() / length_to_elems);
+          }
         }
       }
 
@@ -604,7 +870,7 @@ namespace {
 #define mapd_cas(address, compare, val) __sync_val_compare_and_swap(address, compare, val)
 
 GroupValueInfo get_matching_group_value_columnar_reduction(int64_t* groups_buffer,
-                                                           const uint32_t h,
+                                                           const size_t h,
                                                            const int64_t* key,
                                                            const uint32_t key_qw_count,
                                                            const size_t entry_count) {
@@ -630,18 +896,18 @@ GroupValueInfo get_matching_group_value_columnar_reduction(int64_t* groups_buffe
 #undef mapd_cas
 
 // TODO(alex): fix synchronization when we enable it
-GroupValueInfo get_group_value_columnar_reduction(
-    int64_t* groups_buffer,
-    const uint32_t groups_buffer_entry_count,
-    const int64_t* key,
-    const uint32_t key_qw_count) {
-  uint32_t h = key_hash(key, key_qw_count, sizeof(int64_t)) % groups_buffer_entry_count;
+GroupValueInfo get_group_value_columnar_reduction(int64_t* groups_buffer,
+                                                  const size_t groups_buffer_entry_count,
+                                                  const int64_t* key,
+                                                  const uint32_t key_qw_count) {
+  size_t h = baseline_reduction_hash(key, key_qw_count, sizeof(int64_t)) %
+             groups_buffer_entry_count;
   auto matching_gvi = get_matching_group_value_columnar_reduction(
       groups_buffer, h, key, key_qw_count, groups_buffer_entry_count);
   if (matching_gvi.first) {
     return matching_gvi;
   }
-  uint32_t h_probe = (h + 1) % groups_buffer_entry_count;
+  size_t h_probe = (h + 1) % groups_buffer_entry_count;
   while (h_probe != h) {
     matching_gvi = get_matching_group_value_columnar_reduction(
         groups_buffer, h_probe, key, key_qw_count, groups_buffer_entry_count);
@@ -655,21 +921,21 @@ GroupValueInfo get_group_value_columnar_reduction(
 
 #define cas_cst(ptr, expected, desired) \
   __atomic_compare_exchange_n(          \
-      ptr, expected, desired, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)
-#define store_cst(ptr, val) __atomic_store_n(ptr, val, __ATOMIC_SEQ_CST)
-#define load_cst(ptr) __atomic_load_n(ptr, __ATOMIC_SEQ_CST)
+      ptr, expected, desired, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)
+#define store_cst(ptr, val) __atomic_store_n(ptr, val, __ATOMIC_RELEASE)
+#define load_cst(ptr) __atomic_load_n(ptr, __ATOMIC_ACQUIRE)
 
 template <typename T = int64_t>
 GroupValueInfo get_matching_group_value_reduction(
     int64_t* groups_buffer,
-    const uint32_t h,
+    const size_t h,
     const T* key,
     const uint32_t key_count,
     const QueryMemoryDescriptor& query_mem_desc,
     const int64_t* that_buff_i64,
     const size_t that_entry_idx,
     const size_t that_entry_count,
-    const uint32_t row_size_quad) {
+    const size_t row_size_quad) {
   auto off = h * row_size_quad;
   T empty_key = get_empty_key<T>();
   T write_pending = get_empty_key<T>() - 1;
@@ -690,6 +956,9 @@ GroupValueInfo get_matching_group_value_reduction(
     return {groups_buffer + off + slot_off_quad, true};
   }
   while (load_cst(row_ptr) == write_pending) {
+    if (UNLIKELY(reduction_interrupted())) {
+      throw QueryExecutionError(ErrorCode::INTERRUPTED);
+    }
     // spin until the winning thread has finished writing the entire key and the init
     // value
   }
@@ -707,7 +976,7 @@ GroupValueInfo get_matching_group_value_reduction(
 
 inline GroupValueInfo get_matching_group_value_reduction(
     int64_t* groups_buffer,
-    const uint32_t h,
+    const size_t h,
     const int64_t* key,
     const uint32_t key_count,
     const size_t key_width,
@@ -715,7 +984,7 @@ inline GroupValueInfo get_matching_group_value_reduction(
     const int64_t* that_buff_i64,
     const size_t that_entry_idx,
     const size_t that_entry_count,
-    const uint32_t row_size_quad) {
+    const size_t row_size_quad) {
   switch (key_width) {
     case 4:
       return get_matching_group_value_reduction(groups_buffer,
@@ -747,7 +1016,7 @@ inline GroupValueInfo get_matching_group_value_reduction(
 
 GroupValueInfo result_set::get_group_value_reduction(
     int64_t* groups_buffer,
-    const uint32_t groups_buffer_entry_count,
+    const size_t groups_buffer_entry_count,
     const int64_t* key,
     const uint32_t key_count,
     const size_t key_width,
@@ -755,8 +1024,9 @@ GroupValueInfo result_set::get_group_value_reduction(
     const int64_t* that_buff_i64,
     const size_t that_entry_idx,
     const size_t that_entry_count,
-    const uint32_t row_size_quad) {
-  uint32_t h = key_hash(key, key_count, key_width) % groups_buffer_entry_count;
+    const size_t row_size_quad) {
+  size_t h =
+      baseline_reduction_hash(key, key_count, key_width) % groups_buffer_entry_count;
   auto matching_gvi = get_matching_group_value_reduction(groups_buffer,
                                                          h,
                                                          key,
@@ -770,8 +1040,12 @@ GroupValueInfo result_set::get_group_value_reduction(
   if (matching_gvi.first) {
     return matching_gvi;
   }
-  uint32_t h_probe = (h + 1) % groups_buffer_entry_count;
+  size_t h_probe = (h + 1) % groups_buffer_entry_count;
+  size_t probe_count = 1;
   while (h_probe != h) {
+    if (UNLIKELY((++probe_count & 0xFFFF) == 0 && reduction_interrupted())) {
+      throw QueryExecutionError(ErrorCode::INTERRUPTED);
+    }
     matching_gvi = get_matching_group_value_reduction(groups_buffer,
                                                       h_probe,
                                                       key,
@@ -805,9 +1079,8 @@ void ResultSetStorage::reduceOneEntryBaseline(int8_t* this_buff,
         QueryDescriptionType::GroupByBaselineHash);
   CHECK(!query_mem_desc_.hasKeylessHash());
   CHECK(query_mem_desc_.didOutputColumnar());
-  const auto key_off =
-      key_offset_colwise(that_entry_idx, 0, query_mem_desc_.didOutputColumnar());
-  if (isEmptyEntry(that_entry_idx, that_buff)) {
+  const auto key_off = key_offset_colwise(that_entry_idx, 0, that_entry_count);
+  if (that.isEmptyEntry(that_entry_idx, that_buff)) {
     return;
   }
   auto this_buff_i64 = reinterpret_cast<int64_t*>(this_buff);
@@ -876,6 +1149,15 @@ void ResultSetStorage::reduceOneSlotBaseline(int64_t* this_buff,
                                              const size_t init_agg_val_idx,
                                              const ResultSetStorage& that) const {
   CHECK(query_mem_desc_.didOutputColumnar());
+  if (is_wide_decimal_aggregate(target_info.wide_decimal_layout)) {
+    wide_decimal_aggregate::merge_strided_shared(
+        target_info.wide_decimal_layout,
+        reinterpret_cast<uint64_t*>(this_buff + this_slot),
+        query_mem_desc_.getEntryCount(),
+        reinterpret_cast<const uint64_t*>(that_buff + that_slot),
+        that_entry_count);
+    return;
+  }
   int8_t* this_ptr2{nullptr};
   const int8_t* that_ptr2{nullptr};
   if (target_info.is_agg &&
@@ -1014,58 +1296,119 @@ void ResultSet::initializeStorage() const {
   }
 }
 
-// Driver for reductions. Needed because the result of a reduction on the baseline
-// layout, which can have collisions, cannot be done in place and something needs
-// to take the ownership of the new result set with the bigger underlying buffer.
 ResultSet* ResultSetManager::reduce(std::vector<ResultSet*>& result_sets,
                                     const size_t executor_id) {
+  return reduce(result_sets, executor_id, BaselineDestination::NewTable);
+}
+
+// Own a fresh destination when a kernel baseline table cannot be reused.
+ResultSet* ResultSetManager::reduce(std::vector<ResultSet*>& result_sets,
+                                    const size_t executor_id,
+                                    const BaselineDestination baseline_destination) {
   CHECK(!result_sets.empty());
   auto result_rs = result_sets.front();
+  // A GPU result may deliberately defer its host copy. CPU reduction must never use
+  // the placeholder storage as its destination.
+  result_rs->materializeDeviceColumnarCpuStorageIfNeeded();
   CHECK(result_rs->storage_);
   auto& first_result = *result_rs->storage_;
   auto result = &first_result;
   const auto row_set_mem_owner = result_rs->row_set_mem_owner_;
+  size_t first_result_set_to_reduce = 1;
   for (const auto result_set : result_sets) {
     CHECK_EQ(row_set_mem_owner, result_set->row_set_mem_owner_);
   }
   if (first_result.query_mem_desc_.getQueryDescriptionType() ==
       QueryDescriptionType::GroupByBaselineHash) {
-    const auto total_entry_count =
-        std::accumulate(result_sets.begin(),
-                        result_sets.end(),
-                        size_t(0),
-                        [](const size_t init, const ResultSet* rs) {
-                          return init + rs->query_mem_desc_.getEntryCount();
-                        });
-    CHECK(total_entry_count);
-    auto query_mem_desc = first_result.query_mem_desc_;
-    query_mem_desc.setEntryCount(total_entry_count);
-    rs_.reset(new ResultSet(first_result.targets_,
-                            ExecutorDeviceType::CPU,
-                            query_mem_desc,
-                            row_set_mem_owner,
-                            0,
-                            0));
-    auto result_storage = rs_->allocateStorage(first_result.target_init_vals_);
-    rs_->initializeStorage();
-    switch (query_mem_desc.getEffectiveKeyWidth()) {
-      case 4:
-        first_result.moveEntriesToBuffer<int32_t>(result_storage->getUnderlyingBuffer(),
-                                                  query_mem_desc.getEntryCount());
-        break;
-      case 8:
-        first_result.moveEntriesToBuffer<int64_t>(result_storage->getUnderlyingBuffer(),
-                                                  query_mem_desc.getEntryCount());
-        break;
-      default:
-        CHECK(false);
+    size_t occupied = 0;
+    size_t max_source_capacity = 1;
+    const bool default_reduction = !g_enable_result_reduction_pipeline &&
+                                   !g_enable_partitioned_baseline_gpu_reduction;
+    bool reusable = default_reduction &&
+                    baseline_destination == BaselineDestination::ReuseKernelTableIfItFits;
+    const auto has_kernel_slots = [](const ResultSet* source) {
+      return !source->hasMultipleStorages() && !source->isTruncated() &&
+             source->isPermutationBufferEmpty() &&
+             !source->isBaselineHashDenseForReduction();
+    };
+    const auto first_capacity = first_result.getEntryCount();
+    for (const auto source : result_sets) {
+      const auto* storage = source->getStorage();
+      CHECK(storage);
+      max_source_capacity = std::max(max_source_capacity, storage->getEntryCount());
+      reusable = reusable && has_kernel_slots(source);
     }
-    result = rs_->storage_.get();
-    result_rs = rs_.get();
+    const auto& desc = first_result.getQueryMemDesc();
+    const auto* second_storage =
+        reusable && result_sets.size() == 2 ? result_sets[1]->getStorage() : nullptr;
+    if (second_storage && first_capacity && !desc.didOutputColumnar() &&
+        first_capacity == second_storage->getEntryCount() &&
+        desc == second_storage->getQueryMemDesc() &&
+        result_set_reduction::has_comparable_baseline_keys(desc)) {
+      occupied = desc.getEffectiveKeyWidth() == 4
+                     ? rowwise_baseline_upper_bound<int32_t>(
+                           first_result, *second_storage, executor_id)
+                     : rowwise_baseline_upper_bound<int64_t>(
+                           first_result, *second_storage, executor_id);
+    } else {
+      // Count physical entries, never a LIMIT/OFFSET-truncated logical row count.
+      for (const auto source : result_sets) {
+        const auto* storage = source->getStorage();
+        size_t rows = storage->getEntryCount();
+        if (default_reduction && has_kernel_slots(source)) {
+          rows = 0;
+          for (size_t i = 0; i < storage->getEntryCount(); ++i) {
+            rows += !storage->isEmptyEntry(i);
+          }
+        }
+        if (rows > std::numeric_limits<size_t>::max() - occupied) {
+          throw std::overflow_error("Baseline reduction row count overflow");
+        }
+        occupied += rows;
+      }
+    }
+    if (second_storage && desc.didOutputColumnar() && first_capacity &&
+        first_capacity == max_source_capacity && occupied > first_capacity) {
+      // Bound probe pressure: unlike already-admitted merges, a decision based
+      // on overlap must leave at least one eighth of the destination vacant.
+      occupied -= prove_columnar_baseline_overlap(
+          first_result,
+          *second_storage,
+          occupied - baseline_overlap_limit(first_capacity),
+          executor_id,
+          [&](size_t i) {
+            return !first_result.isEmptyEntry(i) && !second_storage->isEmptyEntry(i);
+          });
+    }
+    if (!reusable || max_source_capacity > first_result.getEntryCount() ||
+        occupied > first_result.getEntryCount()) {
+      if (occupied > std::numeric_limits<size_t>::max() / 2) {
+        throw std::overflow_error("Baseline reduction capacity overflow");
+      }
+      auto query_mem_desc = first_result.query_mem_desc_;
+      query_mem_desc.setEntryCount(std::max(max_source_capacity, occupied * 2));
+      rs_.reset(new ResultSet(first_result.targets_,
+                              ExecutorDeviceType::CPU,
+                              query_mem_desc,
+                              row_set_mem_owner,
+                              0,
+                              0));
+      rs_->allocateStorage(first_result.target_init_vals_);
+      rs_->initializeStorage();
+      result = rs_->storage_.get();
+      result_rs = rs_.get();
+      first_result_set_to_reduce = 0;
+    }
+    VLOG(1) << "CPU baseline reduction: destination="
+            << (result == &first_result ? "in_place" : "new_table")
+            << " capacity=" << result->getEntryCount()
+            << " first_capacity=" << first_result.getEntryCount()
+            << " union_upper_bound=" << occupied << " sources=" << result_sets.size();
   }
 
   auto& serialized_varlen_buffer = result_sets.front()->serialized_varlen_buffer_;
   if (!serialized_varlen_buffer.empty()) {
+    CHECK_EQ(first_result_set_to_reduce, size_t(1));
     result->rewriteAggregateBufferOffsets(serialized_varlen_buffer.front());
     for (auto result_it = result_sets.begin() + 1; result_it != result_sets.end();
          ++result_it) {
@@ -1081,18 +1424,29 @@ ResultSet* ResultSetManager::reduce(std::vector<ResultSet*>& result_sets,
                                       result_rs->getTargetInitVals(),
                                       executor_id);
   auto reduction_code = reduction_jit.codegen();
-  size_t ctr = 1;
-  for (auto result_it = result_sets.begin() + 1; result_it != result_sets.end();
+  size_t ctr = first_result_set_to_reduce;
+  for (auto result_it = result_sets.begin() + first_result_set_to_reduce;
+       result_it != result_sets.end();
        ++result_it) {
+    const auto* source_storage = (*result_it)->getStorage();
+    CHECK(source_storage);
     if (!serialized_varlen_buffer.empty()) {
-      result->reduce(*((*result_it)->storage_),
+      result->reduce(*source_storage,
                      serialized_varlen_buffer[ctr++],
                      reduction_code,
-                     executor_id);
+                     executor_id,
+                     row_set_mem_owner.get());
     } else {
-      result->reduce(*((*result_it)->storage_), {}, reduction_code, executor_id);
+      result->reduce(
+          *source_storage, {}, reduction_code, executor_id, row_set_mem_owner.get());
     }
   }
+  // CPU reduction mutates the returned storage. Any retained device representation
+  // describes the pre-reduction rows and must not be exposed to a downstream GPU step.
+  result_rs->clearDeviceColumnarBufferFragments();
+  result_rs->clearDeviceRowwiseBufferFragments();
+  result_rs->markDeviceColumnarCpuStorageValid();
+  result_rs->invalidateCachedRowCount();
   return result_rs;
 }
 
@@ -1215,7 +1569,7 @@ void ResultSetStorage::initializeColWise() const {
 
   // Key initialization
   for (size_t key_idx = 0; key_idx < key_count; ++key_idx) {
-    const auto first_key_off = key_offset_colwise(0, key_idx, key_count);
+    const auto first_key_off = key_offset_colwise(0, key_idx, entry_count);
     tbb::parallel_for(tbb::blocked_range<size_t>(0, entry_count, grain_size),
                       [&](const tbb::blocked_range<size_t>& range) {
                         for (size_t row_idx = range.begin(); row_idx != range.end();
@@ -1569,6 +1923,14 @@ void ResultSetStorage::reduceOneSlot(
         auto rhs_proj_col = *reinterpret_cast<const int64_t*>(that_ptr1);
         if ((target_info.agg_kind == kSAMPLE && target_info.sql_type.is_varlen()) &&
             !serialized_varlen_buffer.empty()) {
+          if (rhs_proj_col == -1) {
+            break;
+          }
+          if (rhs_proj_col < 0 ||
+              static_cast<uint64_t>(rhs_proj_col) >= serialized_varlen_buffer.size()) {
+            throw std::runtime_error(
+                "Serialized ResultSet aggregate varlen index is out of range");
+          }
           size_t length_to_elems{0};
           if (target_info.sql_type.is_geometry()) {
             // TODO: Assumes hard-coded sizes for geometry targets
@@ -1577,8 +1939,6 @@ void ResultSetStorage::reduceOneSlot(
             const auto& elem_ti = target_info.sql_type.get_elem_type();
             length_to_elems = target_info.sql_type.is_string() ? 1 : elem_ti.get_size();
           }
-
-          CHECK_LT(static_cast<size_t>(rhs_proj_col), serialized_varlen_buffer.size());
           const auto& varlen_bytes_str = serialized_varlen_buffer[rhs_proj_col];
           const auto str_ptr = reinterpret_cast<const int8_t*>(varlen_bytes_str.c_str());
           *reinterpret_cast<int64_t*>(this_ptr1) =

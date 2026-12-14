@@ -49,6 +49,11 @@ if("${S3CLIENT_CONF}" MATCHES "AWS_REGION=([^\n]+)")
 endif()
 
 set(TEST_ARGS "--gtest_output=xml:../")
+
+add_executable(WideDecimalSumStateTest WideDecimalSumStateTest.cpp)
+target_link_libraries(WideDecimalSumStateTest gtest ${CMAKE_THREAD_LIBS_INIT})
+add_test(WideDecimalSumStateTest WideDecimalSumStateTest ${TEST_ARGS})
+list(APPEND SANITY_TEST_PROGRAMS WideDecimalSumStateTest)
 # Keep unavailable public-S3 fixture tests named normally in source, but omit
 # them from CTest sanity runs until the fixture access issue is resolved.
 string(CONCAT IMPORT_EXPORT_UNAVAILABLE_S3_FILTER
@@ -127,10 +132,24 @@ list(APPEND SANITY_TEST_PROGRAMS BufferMgrTest)
 
 ##########
 
+add_executable(UnionDictionaryTest UnionDictionaryTest.cpp)
+target_link_libraries(UnionDictionaryTest ${EXECUTE_TEST_LIBS})
+add_test(UnionDictionaryTest UnionDictionaryTest ${TEST_ARGS})
+list(APPEND SANITY_TEST_PROGRAMS UnionDictionaryTest)
+
+##########
+
 add_executable(BumpAllocatorTest BumpAllocatorTest.cpp)
 target_link_libraries(BumpAllocatorTest ${EXECUTE_TEST_LIBS})
 add_test(BumpAllocatorTest BumpAllocatorTest ${TEST_ARGS})
 list(APPEND SANITY_TEST_PROGRAMS BumpAllocatorTest)
+
+##########
+
+add_executable(CardinalityEstimatorTest CardinalityEstimatorTest.cpp)
+target_link_libraries(CardinalityEstimatorTest ${EXECUTE_TEST_LIBS})
+add_test(CardinalityEstimatorTest CardinalityEstimatorTest ${TEST_ARGS})
+list(APPEND SANITY_TEST_PROGRAMS CardinalityEstimatorTest)
 
 ##########
 
@@ -148,6 +167,13 @@ list(APPEND SANITY_TEST_PROGRAMS CachingFileMgrTest)
 
 ##########
 
+add_executable(FragmentSkippingTest FragmentSkippingTest.cpp)
+target_link_libraries(FragmentSkippingTest ${EXECUTE_TEST_LIBS})
+add_test(FragmentSkippingTest FragmentSkippingTest ${TEST_ARGS})
+list(APPEND SANITY_TEST_PROGRAMS FragmentSkippingTest)
+
+##########
+
 add_executable(CalciteOptimizeTest CalciteOptimizeTest.cpp)
 target_link_libraries(CalciteOptimizeTest ${THRIFT_HANDLER_TEST_LIBRARIES})
 add_test(CalciteOptimizeTest CalciteOptimizeTest ${TEST_ARGS})
@@ -162,6 +188,13 @@ list(APPEND SANITY_TEST_PROGRAMS CatalogMigrationTest)
 
 ##########
 
+add_executable(LazyComparisonTest LazyComparisonTest.cpp)
+target_link_libraries(LazyComparisonTest ${EXECUTE_TEST_LIBS})
+add_test(LazyComparisonTest LazyComparisonTest ${TEST_ARGS})
+list(APPEND SANITY_TEST_PROGRAMS LazyComparisonTest)
+
+##########
+
 add_executable(CodeCacheTest CodeCacheTest.cpp)
 target_link_libraries(CodeCacheTest ${THRIFT_HANDLER_TEST_LIBRARIES})
 add_test(CodeCacheTest CodeCacheTest ${TEST_ARGS})
@@ -169,7 +202,10 @@ list(APPEND SANITY_TEST_PROGRAMS CodeCacheTest)
 
 ##########
 
-add_executable(CodeGeneratorTest CodeGeneratorTest.cpp)
+add_executable(CodeGeneratorTest CodeGeneratorTest.cpp WideDecimalIRTest.cpp)
+if(ENABLE_CUDA)
+  target_sources(CodeGeneratorTest PRIVATE CachedCubinLoadTest.cpp)
+endif()
 target_link_libraries(CodeGeneratorTest ${EXECUTE_TEST_LIBS})
 add_test(CodeGeneratorTest CodeGeneratorTest ${TEST_ARGS})
 list(APPEND SANITY_TEST_PROGRAMS CodeGeneratorTest)
@@ -258,7 +294,7 @@ list(APPEND SANITY_TEST_PROGRAMS CrossDatabaseQueryTest)
 
 ##########
 
-add_executable(CtasUpdateTest CtasUpdateTest.cpp)
+add_executable(CtasUpdateTest CtasUpdateTest.cpp FinalizedDecimalInsertTest.cpp)
 target_link_libraries(CtasUpdateTest ${THRIFT_HANDLER_TEST_LIBRARIES})
 add_test(CtasUpdateTest CtasUpdateTest ${TEST_ARGS})
 list(APPEND SANITY_TEST_PROGRAMS CtasUpdateTest)
@@ -316,6 +352,12 @@ target_link_libraries(DateTimeUtilsTest gtest Logger Shared ${LLVM_LINKER_FLAGS}
 add_test(DateTimeUtilsTest DateTimeUtilsTest ${TEST_ARGS})
 list(APPEND SANITY_TEST_PROGRAMS DateTimeUtilsTest)
 
+add_executable(WideDecimalTest Shared/WideDecimalTest.cpp
+                               ${CMAKE_SOURCE_DIR}/QueryEngine/WideDecimalAverage.cpp)
+target_link_libraries(WideDecimalTest gtest)
+add_test(NAME WideDecimalTest COMMAND WideDecimalTest)
+list(APPEND SANITY_TEST_PROGRAMS WideDecimalTest)
+
 ##########
 
 add_executable(DBObjectPrivilegesTest DBObjectPrivilegesTest.cpp)
@@ -369,7 +411,10 @@ list(LENGTH SANITY_TESTS _P2_START_T)
 
 ##########
 
-add_executable(ExecuteTest ExecuteTest.cpp)
+add_executable(ExecuteTest ExecuteTest.cpp DecimalProductTest.cpp)
+if(ENABLE_CUDA)
+  target_sources(ExecuteTest PRIVATE PersistentCubinTest.cpp)
+endif()
 target_link_libraries(ExecuteTest ${EXECUTE_TEST_LIBS})
 if(ENABLE_TSAN)
   set(_EXECUTE_TEST_TSAN_SHARDS 4)
@@ -922,6 +967,14 @@ endif()  # Partition 4
 ##########
 
 find_library(URIPARSER_LIBRARY uriparser REQUIRED)
+add_executable(FinalizedDecimalArrowTest FinalizedDecimalArrowTest.cpp)
+target_link_libraries(FinalizedDecimalArrowTest gtest ${Arrow_LIBRARIES} ${URIPARSER_LIBRARY} ${ZLIB_LIBRARIES})
+if(ZSTD_LIBRARY)
+  target_link_libraries(FinalizedDecimalArrowTest ${ZSTD_LIBRARY})
+endif()
+add_test(FinalizedDecimalArrowTest FinalizedDecimalArrowTest)
+list(APPEND SANITY_TEST_PROGRAMS FinalizedDecimalArrowTest)
+
 add_executable(ArrowIpcIntegrationTest ArrowIpcIntegrationTest.cpp)
 target_link_libraries(ArrowIpcIntegrationTest gtest absl::str_format ThriftClient mapd_thrift Logger Shared ${Arrow_LIBRARIES} ${CUDA_LIBRARIES} ${URIPARSER_LIBRARY})
 add_test(ArrowIpcIntegrationTest ArrowIpcIntegrationTest ${TEST_ARGS})

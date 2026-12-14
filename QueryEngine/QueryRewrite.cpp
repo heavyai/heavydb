@@ -13,6 +13,8 @@
 #include "ExpressionRewrite.h"
 #include "Logger/Logger.h"
 #include "Parser/ParserNode.h"
+#include "ResultSetDictionaryKey.h"
+#include "ScalarExprVisitor.h"
 #include "Shared/sqltypes.h"
 
 RelAlgExecutionUnit QueryRewriter::rewrite(
@@ -177,22 +179,120 @@ QueryRewriter::generateCaseExprForCountDistinctOnGroupByCol(
   return case_expr;
 }
 
+std::shared_ptr<Analyzer::CaseExpr>
+QueryRewriter::generateCaseExprForNullableAggOnGroupByCol(
+    std::shared_ptr<Analyzer::Expr> expr,
+    const SQLTypeInfo& result_ti) const {
+  CHECK(!expr->get_type_info().get_notnull());
+  std::list<std::pair<std::shared_ptr<Analyzer::Expr>, std::shared_ptr<Analyzer::Expr>>>
+      case_expr_list;
+  auto is_null = std::make_shared<Analyzer::UOper>(kBOOLEAN, kISNULL, expr);
+  auto is_not_null = std::make_shared<Analyzer::UOper>(kBOOLEAN, kNOT, is_null);
+  std::shared_ptr<Analyzer::Expr> then_expr = expr;
+  if (result_ti != then_expr->get_type_info()) {
+    then_expr = then_expr->add_cast(result_ti);
+  }
+  case_expr_list.emplace_back(is_not_null, then_expr);
+  Datum null_datum;
+  auto else_expr = makeExpr<Analyzer::Constant>(result_ti, true, null_datum);
+  return makeExpr<Analyzer::CaseExpr>(result_ti, false, case_expr_list, else_expr);
+}
+
 namespace {
 
-// TODO(adb): centralize and share (e..g with insert_one_dict_str)
-bool check_string_id_overflow(const int32_t string_id, const SQLTypeInfo& ti) {
-  switch (ti.get_size()) {
-    case 1:
-      return string_id > max_valid_int_value<int8_t>();
-    case 2:
-      return string_id > max_valid_int_value<int16_t>();
-    case 4:
-      return string_id > max_valid_int_value<int32_t>();
-    default:
-      UNREACHABLE();
+// Non-hoisted ConstantIR looks up (rather than inserts) dictionary literals.
+class TempUpdateLiterals final : public ScalarExprVisitor<void*> {
+ public:
+  explicit TempUpdateLiterals(Executor* executor) : executor_(executor) {}
+
+ private:
+  void bind(const Analyzer::Constant* literal, const SQLTypeInfo& type) const {
+    if (!literal || literal->get_is_null() || !literal->get_type_info().is_string() ||
+        !type.is_dict_encoded_string()) {
+      return;
+    }
+    const auto& text = *literal->get_constval().stringval;
+    if (text.size() > StringDictionary::MAX_STRLEN) {
+      throw std::runtime_error("UPDATE string exceeds dictionary length limit");
+    }
+    auto* proxy = executor_->getStringDictionaryProxy(type.getStringDictKey(), true);
+    if (text.empty()) {
+      proxy->getOrAddTransientEmpty();
+    } else {
+      proxy->getOrAddTransient(text);
+    }
   }
-  UNREACHABLE();
-  return false;
+  void* visitConstant(const Analyzer::Constant* literal) const override {
+    bind(literal, literal->get_type_info());
+    return nullptr;
+  }
+  void* visitUOper(const Analyzer::UOper* cast) const override {
+    if (cast->get_optype() == kCAST) {
+      bind(dynamic_cast<const Analyzer::Constant*>(cast->get_operand()),
+           cast->get_type_info());
+    }
+    return ScalarExprVisitor<void*>::visitUOper(cast);
+  }
+  Executor* executor_;
+};
+
+// A physical NOT NULL dictionary column uses its width's null bits for empty
+// text. Give that value a query-owned ID before an assignment CASE can merge
+// it with SQL NULL. Do not change predicates or unrelated expression inputs.
+std::shared_ptr<Analyzer::Expr> temp_update_value(std::shared_ptr<Analyzer::Expr> value,
+                                                  Executor* executor) {
+  const auto& ti = value->get_type_info();
+  if (!ti.is_dict_encoded_string()) {
+    return value;
+  }
+  const auto logical = get_nullable_logical_type_info(ti);
+  if (is_native_notnull_dictionary_column(value.get())) {
+    return makeExpr<Analyzer::UOper>(logical, value->get_contains_agg(), kCAST, value);
+  }
+  if (auto* c = dynamic_cast<Analyzer::CaseExpr*>(value.get())) {
+    auto arms = c->get_expr_pair_list();
+    for (auto& arm : arms) {
+      arm.second = temp_update_value(arm.second, executor);
+    }
+    return makeExpr<Analyzer::CaseExpr>(
+        logical,
+        c->get_contains_agg(),
+        arms,
+        temp_update_value(c->get_else_expr()->deep_copy(), executor));
+  }
+  const Analyzer::Expr* operand = value.get();
+  // A constant in the literal dictionary must have a cast parent: its bare
+  // type (dictionary 0) does not identify a materialized table dictionary.
+  // For a known target dictionary, collapse encoding-only literal casts so
+  // codegen looks up the string directly in that target proxy.
+  while (const auto* cast = dynamic_cast<const Analyzer::UOper*>(operand)) {
+    if (cast->get_optype() != kCAST || !cast->get_type_info().is_dict_encoded_string()) {
+      break;
+    }
+    operand = cast->get_operand();
+    if (ti.getStringDictKey().isTransientDict()) {
+      break;
+    }
+  }
+  if (auto* literal = dynamic_cast<const Analyzer::Constant*>(operand);
+      literal && literal->get_type_info().is_string()) {
+    if (literal->get_is_null()) {
+      return makeExpr<Analyzer::Constant>(logical, true, Datum{});
+    }
+    auto text = literal->deep_copy();
+    text->set_type_info(SQLTypeInfo(kTEXT, true));
+    return makeExpr<Analyzer::UOper>(logical, false, kCAST, text);
+  }
+  if (auto* cast = dynamic_cast<Analyzer::UOper*>(value.get());
+      cast && cast->get_optype() == kCAST &&
+      !stored_empty_id_for_logical_cast(cast, executor)) {
+    return makeExpr<Analyzer::UOper>(
+        logical,
+        cast->get_contains_agg(),
+        kCAST,
+        temp_update_value(cast->get_own_operand(), executor));
+  }
+  return value;
 }
 
 }  // namespace
@@ -213,82 +313,51 @@ RelAlgExecutionUnit QueryRewriter::rewriteColumnarUpdate(
   }
 
   auto new_column_value = ra_exe_unit_in.target_exprs.front()->deep_copy();
-  const auto& new_column_ti = new_column_value->get_type_info();
   if (column_to_update->get_type_info().is_dict_encoded_string()) {
-    CHECK(new_column_ti.is_dict_encoded_string());
-    if (new_column_ti.getStringDictKey().dict_id > 0 &&
-        new_column_ti.getStringDictKey() !=
-            column_to_update->get_type_info().getStringDictKey()) {
-      throw std::runtime_error(
-          "Updating a dictionary encoded string using another dictionary encoded string "
-          "column is not yet supported, unless both columns share dictionaries.");
-    }
-    if (auto uoper = dynamic_cast<Analyzer::UOper*>(new_column_value.get())) {
-      if (uoper->get_optype() == kCAST &&
-          dynamic_cast<const Analyzer::Constant*>(uoper->get_operand())) {
-        const auto original_constant_expr =
-            dynamic_cast<const Analyzer::Constant*>(uoper->get_operand());
-        CHECK(original_constant_expr);
-        CHECK(original_constant_expr->get_type_info().is_string());
-        // extract the string, insert it into the dict for the table we are updating,
-        // and place the dictionary ID in the oper
-
-        CHECK(column_to_update->get_type_info().is_dict_encoded_string());
-        const auto& dict_key = column_to_update->get_type_info().getStringDictKey();
-        std::map<int, StringDictionary*> string_dicts;
-        const auto catalog =
-            Catalog_Namespace::SysCatalog::instance().getCatalog(dict_key.db_id);
-        CHECK(catalog);
-        const auto dd = catalog->getMetadataForDict(dict_key.dict_id, /*load_dict=*/true);
-        CHECK(dd);
-        auto string_dict = dd->stringDict;
-        CHECK(string_dict);
-
-        auto string_id =
-            string_dict->getOrAdd(*original_constant_expr->get_constval().stringval);
-        if (check_string_id_overflow(string_id, column_to_update->get_type_info())) {
-          throw std::runtime_error(
-              "Ran out of space in dictionary, cannot update column with dictionary "
-              "encoded string value. Dictionary ID: " +
-              std::to_string(dict_key.dict_id));
-        }
-        if (string_id == inline_int_null_value<int32_t>()) {
-          string_id = inline_fixed_encoding_null_val(column_to_update->get_type_info());
-        }
-
-        // Codegen expects a string value. The string will be
-        // resolved to its ID during Constant codegen. Copy the string from the
-        // original expr
-        Datum datum;
-        datum.stringval =
-            new std::string(*original_constant_expr->get_constval().stringval);
-        Datum new_string_datum{datum};
-
-        new_column_value =
-            makeExpr<Analyzer::Constant>(column_to_update->get_type_info(),
-                                         original_constant_expr->get_is_null(),
-                                         new_string_datum);
-
-        // Roll the string dict generation forward, as we have added a string
-        auto row_set_mem_owner = executor_->getRowSetMemoryOwner();
-        CHECK(row_set_mem_owner);
-        auto& str_dict_generations = row_set_mem_owner->getStringDictionaryGenerations();
-        if (str_dict_generations.getGeneration(dict_key) > -1) {
-          str_dict_generations.updateGeneration(dict_key,
-                                                string_dict->storageEntryCount());
-        } else {
-          // Simple update with no filters does not use a CASE, and therefore does not add
-          // a valid generation
-          str_dict_generations.setGeneration(dict_key, string_dict->storageEntryCount());
-        }
-      }
+    CHECK(new_column_value->get_type_info().is_dict_encoded_string());
+    // The destination need not appear among the input columns for a literal assignment.
+    const auto& key = column_to_update->get_type_info().getStringDictKey();
+    auto& generations =
+        executor_->getRowSetMemoryOwner()->getStringDictionaryGenerations();
+    if (generations.getGeneration(key) < 0) {
+      const auto catalog =
+          Catalog_Namespace::SysCatalog::instance().getCatalog(key.db_id);
+      const auto* dd = catalog->getMetadataForDict(key.dict_id);
+      CHECK(dd && dd->stringDict);
+      generations.setGeneration(key, dd->stringDict->storageEntryCount());
     }
   }
 
   auto input_col_descs = ra_exe_unit_in.input_col_descs;
+  const auto add_input = [&](const Analyzer::ColumnVar& column) {
+    const auto& key = column.getColumnKey();
+    auto desc = std::make_shared<const InputColDescriptor>(
+        key.column_id, key.table_id, key.db_id, column.get_rte_idx());
+    if (std::none_of(input_col_descs.begin(), input_col_descs.end(), [&](const auto& in) {
+          return *in == *desc;
+        })) {
+      input_col_descs.push_back(std::move(desc));
+    }
+  };
 
   std::shared_ptr<Analyzer::Expr> filter;
   std::vector<std::shared_ptr<Analyzer::Expr>> filter_exprs;
+  if (column_to_update->get_type_info().is_dict_encoded_string()) {
+    // The replacement buffer needs a slot even for a deleted row. Carry its
+    // existing key instead of evaluating an assignment to a row SQL can't see.
+    const auto& key = column_to_update->getColumnKey();
+    const auto catalog = Catalog_Namespace::SysCatalog::instance().getCatalog(key.db_id);
+    const auto td = catalog->getMetadataForTable(key.table_id, false);
+    CHECK(td);
+    if (const auto* deleted = catalog->getDeletedColumn(td)) {
+      auto column = makeExpr<Analyzer::ColumnVar>(
+          deleted->columnType,
+          shared::ColumnKey{key.db_id, key.table_id, deleted->columnId},
+          column_to_update->get_rte_idx());
+      add_input(*column);
+      filter_exprs.push_back(makeExpr<Analyzer::UOper>(kBOOLEAN, kNOT, column));
+    }
+  }
   filter_exprs.insert(filter_exprs.end(),
                       ra_exe_unit_in.simple_quals.begin(),
                       ra_exe_unit_in.simple_quals.end());
@@ -317,26 +386,10 @@ RelAlgExecutionUnit QueryRewriter::rewriteColumnarUpdate(
     }
     auto when_expr = filter;  // only one filter, will be a BinOper if multiple filters
     case_expr_list.emplace_back(std::make_pair(when_expr, new_column_value));
-    auto case_expr = Parser::CaseExpr::normalize(case_expr_list, column_to_update);
+    auto case_expr =
+        Parser::CaseExpr::normalize(case_expr_list, column_to_update, executor_);
 
-    auto col_to_update_var =
-        std::dynamic_pointer_cast<Analyzer::ColumnVar>(column_to_update);
-    CHECK(col_to_update_var);
-    const auto& column_key = col_to_update_var->getColumnKey();
-    auto col_to_update_desc =
-        std::make_shared<const InputColDescriptor>(column_key.column_id,
-                                                   column_key.table_id,
-                                                   column_key.db_id,
-                                                   col_to_update_var->get_rte_idx());
-    auto existing_col_desc_it = std::find_if(
-        input_col_descs.begin(),
-        input_col_descs.end(),
-        [&col_to_update_desc](const std::shared_ptr<const InputColDescriptor>& in) {
-          return *in == *col_to_update_desc;
-        });
-    if (existing_col_desc_it == input_col_descs.end()) {
-      input_col_descs.push_back(col_to_update_desc);
-    }
+    add_input(*column_to_update);
     target_exprs_owned_.emplace_back(case_expr);
   } else {
     // no filters, simply project the update value
@@ -345,6 +398,12 @@ RelAlgExecutionUnit QueryRewriter::rewriteColumnarUpdate(
 
   std::vector<Analyzer::Expr*> target_exprs;
   CHECK_EQ(target_exprs_owned_.size(), size_t(1));
+  if (column_to_update->get_type_info().is_dict_encoded_string()) {
+    target_exprs_owned_.front() =
+        temp_update_value(target_exprs_owned_.front(), executor_);
+    // Include WHERE and CASE conditions as well as projected values.
+    TempUpdateLiterals(executor_).visit(target_exprs_owned_.front().get());
+  }
   target_exprs.emplace_back(target_exprs_owned_.front().get());
 
   RelAlgExecutionUnit rewritten_exe_unit{ra_exe_unit_in.input_descs,
@@ -546,6 +605,14 @@ RelAlgExecutionUnit QueryRewriter::rewriteAggregateOnGroupByColumn(
               auto target_expr = agg_expr->get_own_arg();
               if (agg_expr_ti != target_expr->get_type_info()) {
                 target_expr = target_expr->add_cast(agg_expr_ti);
+              }
+              if (!agg_expr->get_arg()->get_type_info().get_notnull()) {
+                auto case_expr = generateCaseExprForNullableAggOnGroupByCol(
+                    agg_expr->get_own_arg(), agg_expr_ti);
+                new_target_exprs.push_back(case_expr.get());
+                target_exprs_owned_.emplace_back(case_expr);
+                rewritten = true;
+                break;
               }
               new_target_exprs.push_back(target_expr.get());
               target_exprs_owned_.emplace_back(target_expr);

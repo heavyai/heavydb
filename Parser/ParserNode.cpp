@@ -54,6 +54,7 @@
 #include "QueryEngine/ExtensionFunctionsWhitelist.h"
 #include "QueryEngine/JsonAccessors.h"
 #include "QueryEngine/RelAlgExecutor.h"
+#include "QueryEngine/ResultSetDictionaryKey.h"
 #include "QueryEngine/TableFunctions/SystemFunctions/ML/MLModel.h"
 #include "QueryEngine/TableOptimizer.h"
 #include "ReservedKeywords.h"
@@ -373,17 +374,64 @@ SQLTypeInfo common_string_type(const SQLTypeInfo& lhs_type_info,
   return ret_ti;
 }
 
+namespace {
+std::shared_ptr<Analyzer::Expr> logical_dictionary_value(
+    std::shared_ptr<Analyzer::Expr> value,
+    const Executor* executor) {
+  if (!is_stored_notnull_dictionary_target(value.get(), executor)) {
+    return value;
+  }
+  return makeExpr<Analyzer::UOper>(get_nullable_logical_type_info(value->get_type_info()),
+                                   value->get_contains_agg(),
+                                   kCAST,
+                                   value);
+}
+
+bool compares_logical_dictionary_value(const Analyzer::Expr* value,
+                                       const Analyzer::Expr* peer) {
+  if (dynamic_cast<const Analyzer::CaseExpr*>(value)) {
+    return true;
+  }
+  // After materialization, a nullable value and a stored key can be columns of
+  // the same intermediate result. Do not wrap column keys across a join.
+  const auto* col = dynamic_cast<const Analyzer::ColumnVar*>(value);
+  const auto* other = dynamic_cast<const Analyzer::ColumnVar*>(peer);
+  return col && other && !col->get_type_info().get_notnull() &&
+         col->getColumnKey().table_id < 0 &&
+         col->getColumnKey().table_id == other->getColumnKey().table_id &&
+         col->get_rte_idx() == other->get_rte_idx();
+}
+}  // namespace
+
 std::shared_ptr<Analyzer::Expr> OperExpr::normalize(
     const SQLOps optype,
     const SQLQualifier qual,
     std::shared_ptr<Analyzer::Expr> left_expr,
     std::shared_ptr<Analyzer::Expr> right_expr,
     const Executor* executor) {
+  if (optype == kWIDE_DECIMAL_PRODUCT) {
+    if (qual != kONE) {
+      throw std::invalid_argument("An exact decimal product requires scalar operands");
+    }
+    return Analyzer::BinOper::make_wide_decimal_product(left_expr, right_expr);
+  }
   if (left_expr->get_type_info().is_date_in_days() ||
       right_expr->get_type_info().is_date_in_days()) {
     // Do not propogate encoding
     left_expr = left_expr->decompress();
     right_expr = right_expr->decompress();
+  }
+  if (executor && qual == kONE && IS_COMPARISON(optype) &&
+      left_expr->get_type_info().is_dict_encoded_string() &&
+      right_expr->get_type_info().is_dict_encoded_string() &&
+      left_expr->get_type_info().get_notnull() !=
+          right_expr->get_type_info().get_notnull()) {
+    const bool left_notnull = left_expr->get_type_info().get_notnull();
+    auto& stored = left_notnull ? left_expr : right_expr;
+    const auto& logical = left_notnull ? right_expr : left_expr;
+    if (compares_logical_dictionary_value(logical.get(), stored.get())) {
+      stored = logical_dictionary_value(stored, executor);
+    }
   }
   const auto& left_type = left_expr->get_type_info();
   auto right_type = right_expr->get_type_info();
@@ -1789,12 +1837,23 @@ std::shared_ptr<Analyzer::Expr> CaseExpr::normalize(
 
   std::list<std::pair<std::shared_ptr<Analyzer::Expr>, std::shared_ptr<Analyzer::Expr>>>
       cast_expr_pair_list;
+  if (ti.is_dict_encoded_string()) {
+    ti = get_nullable_logical_type_info(ti);
+  }
+  auto cast_arm = [&](std::shared_ptr<Analyzer::Expr> arm) {
+    if (executor && ti.is_dict_encoded_string()) {
+      // Materialize the stored empty marker before mixing it with a genuine NULL,
+      // or translating the value to a different dictionary.
+      arm = logical_dictionary_value(arm, executor);
+    }
+    return arm->add_cast(ti);
+  };
   for (auto p : expr_pair_list) {
     ti.set_notnull(false);
-    cast_expr_pair_list.emplace_back(p.first, p.second->add_cast(ti));
+    cast_expr_pair_list.emplace_back(p.first, cast_arm(p.second));
   }
   if (else_e != nullptr) {
-    else_e = else_e->add_cast(ti);
+    else_e = cast_arm(else_e);
   } else {
     Datum d;
     // always create an else expr so that executor doesn't need to worry about it
@@ -2189,6 +2248,8 @@ std::string OperExpr::to_string() const {
     str = "UNNEST(" + left_->to_string() + ")";
   } else if (optype_ == kIN) {
     str = "(" + left_->to_string() + " IN " + right_->to_string() + ")";
+  } else if (optype_ == kWIDE_DECIMAL_PRODUCT) {
+    str = "(" + left_->to_string() + " * " + right_->to_string() + ")";
   } else {
     str = "(" + left_->to_string() + op_str[optype_] + right_->to_string() + ")";
   }
@@ -3966,6 +4027,7 @@ std::shared_ptr<ResultSet> getResultSet(QueryStateProxy query_state_proxy,
                          g_from_table_reordering,
                          false,
                          std::numeric_limits<size_t>::max(),
+                         0,
                          ExecutorType::Native,
                          outer_fragment_indices};
 
@@ -4528,7 +4590,16 @@ void InsertIntoTableAsSelectStmt::populateData(QueryStateProxy query_state_proxy
           value_converters.clear();
           int colNum = 0;
           for (const auto targetDescriptor : target_column_descriptors) {
-            auto sourceDataMetaInfo = res.targets_meta[colNum++];
+            const auto col_idx = colNum++;
+            const auto& target_infos = result_rows->getTargetInfos();
+            if (static_cast<size_t>(col_idx) < target_infos.size() &&
+                target_infos[col_idx].wide_decimal_layout != WideDecimalLayout::None &&
+                target_infos[col_idx].sql_type.is_decimal()) {
+              value_converters.push_back(factory.createForFinalizedDecimal(
+                  targetDescriptor, target_infos[col_idx].sql_type, num_rows_this_itr));
+              continue;
+            }
+            auto sourceDataMetaInfo = res.targets_meta[col_idx];
             ConverterCreateParameter param{
                 num_rows_this_itr,
                 sourceDataMetaInfo,

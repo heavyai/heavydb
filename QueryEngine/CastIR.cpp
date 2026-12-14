@@ -5,6 +5,7 @@
 
 #include "CodeGenerator.h"
 #include "Execute.h"
+#include "ResultSetDictionaryKey.h"
 #include "StringDictionaryTranslationMgr.h"
 
 llvm::Value* CodeGenerator::codegenCast(const Analyzer::UOper* uoper,
@@ -13,6 +14,30 @@ llvm::Value* CodeGenerator::codegenCast(const Analyzer::UOper* uoper,
   CHECK_EQ(uoper->get_optype(), kCAST);
   const auto& ti = uoper->get_type_info();
   const auto operand = uoper->get_operand();
+  if (const auto* product = Analyzer::BinOper::narrow_decimal_cast_operand(uoper)) {
+    auto term = codegenWideDecimalTerm(product, co);
+    auto& b = cgen_state_->ir_builder_;
+    const auto name = co.device_type == ExecutorDeviceType::GPU
+                          ? "cast_wide_decimal_to_i64_gpu"
+                          : "cast_wide_decimal_to_i64";
+    auto* rounded =
+        cgen_state_->emitCall(name,
+                              {term.words[0],
+                               term.words[1],
+                               term.words[2],
+                               term.words[3],
+                               b.getInt32(product->get_type_info().get_scale()),
+                               b.getInt32(ti.get_dimension()),
+                               b.getInt32(ti.get_scale())});
+    auto* null = b.getInt64(INT64_MIN);
+    // NULL terms have zero coefficient. Only a nonzero out-of-domain value
+    // can produce the reserved error marker from this conversion.
+    cgen_state_->emitErrorCheck(
+        b.CreateICmpNE(rounded, null),
+        b.getInt32(int32_t(heavyai::ErrorCode::OVERFLOW_OR_UNDERFLOW)),
+        "cast_wide_decimal");
+    return b.CreateSelect(term.valid, rounded, null);
+  }
   const auto operand_as_const = dynamic_cast<const Analyzer::Constant*>(operand);
   // For dictionary encoded constants, the cast holds the dictionary id
   // information as the compression parameter; handle this case separately.
@@ -31,6 +56,13 @@ llvm::Value* CodeGenerator::codegenCast(const Analyzer::UOper* uoper,
     }
   } else {
     operand_lv = codegen(operand, true, co).front();
+    if (const auto empty_id = stored_empty_id_for_logical_cast(uoper, executor())) {
+      const auto* col = static_cast<const Analyzer::ColumnVar*>(operand);
+      const auto marker = col->getColumnKey().table_id > 0
+                              ? inline_fixed_encoding_null_val(col->get_type_info())
+                              : NULL_INT;
+      return replaceStoredEmptyText(operand_lv, marker, *empty_id, co);
+    }
   }
 
   // If the operand is a TextEncodingNone struct ({i8*, i64, i8})

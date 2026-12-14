@@ -12,6 +12,7 @@
 #include "Calcite.h"
 #include "Catalog/Catalog.h"
 #include "Logger/Logger.h"
+#include "Shared/ScalableDecimalOps.h"
 #include "Shared/SysDefinitions.h"
 #include "Shared/SystemParameters.h"
 #include "Shared/ThriftClient.h"
@@ -78,6 +79,9 @@ static void start_calcite_server_as_daemon(const int db_port,
   std::string jarP = "-jar";
   std::string jarD =
       root_abs_path + "/bin/calcite-1.41.0-SNAPSHOT-jar-with-dependencies.jar";
+  const char* decimal_ops = g_enable_scalable_decimal_ops
+                                ? "--enable-scalable-decimal-ops=true"
+                                : "--enable-scalable-decimal-ops=false";
   std::string extensionsP = "-e";
   std::string extensionsD = root_abs_path + "/QueryEngine/";
   std::string dataP = "-d";
@@ -116,6 +120,7 @@ static void start_calcite_server_as_daemon(const int db_port,
   args_vec.push_back(logDirectory);
   args_vec.push_back(jarP);
   args_vec.push_back(jarD);
+  args_vec.emplace_back(decimal_ops);
   args_vec.push_back(extensionsP);
   args_vec.push_back(extensionsD);
   args_vec.push_back(dataP);
@@ -178,6 +183,7 @@ static void start_calcite_server_as_daemon(const int db_port,
                          logDirectory.c_str(),
                          jarP.c_str(),
                          jarD.c_str(),
+                         decimal_ops,
                          extensionsP.c_str(),
                          extensionsD.c_str(),
                          dataP.c_str(),
@@ -205,6 +211,7 @@ static void start_calcite_server_as_daemon(const int db_port,
                          logDirectory.c_str(),
                          jarP.c_str(),
                          jarD.c_str(),
+                         decimal_ops,
                          extensionsP.c_str(),
                          extensionsD.c_str(),
                          dataP.c_str(),

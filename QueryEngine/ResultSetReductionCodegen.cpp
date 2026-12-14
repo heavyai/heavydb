@@ -5,11 +5,13 @@
 
 #include "ResultSetReductionCodegen.h"
 
+#include "GpuSharedMemoryUtils.h"
 #include "IRCodegenUtils.h"
 #include "LoopControlFlow/JoinLoop.h"
 #include "ResultSetReductionJIT.h"
 #include "ResultSetReductionOps.h"
 
+#include <llvm/IR/Constants.h>
 #include <llvm/IR/Instructions.h>
 
 llvm::Type* llvm_type(const Type type, llvm::LLVMContext& ctx) {
@@ -256,11 +258,31 @@ void translate_body(const std::vector<std::unique_ptr<Instruction>>& body,
           mapped_value(alloca->array_size(), m),
           alloca->label());
     } else if (auto memcpy = dynamic_cast<const MemCpy*>(instr_ptr)) {
-      cgen_state->ir_builder_.CreateMemCpy(mapped_value(memcpy->dest(), m),
-                                           LLVM_MAYBE_ALIGN(0),
-                                           mapped_value(memcpy->source(), m),
-                                           LLVM_MAYBE_ALIGN(0),
-                                           mapped_value(memcpy->size(), m));
+      auto* memcpy_size = mapped_value(memcpy->size(), m);
+      if (reduction_code.shared_group_key_count) {
+        const auto count = reduction_code.shared_group_key_count;
+        CHECK_EQ(reduction_code.module->getTargetTriple(), "nvptx64-nvidia-cuda");
+        CHECK_EQ(llvm::cast<llvm::ConstantInt>(memcpy_size)->getZExtValue(),
+                 count * sizeof(int64_t));
+        auto& builder = cgen_state->ir_builder_;
+        auto* dest = builder.CreatePointerCast(mapped_value(memcpy->dest(), m),
+                                               llvm::Type::getInt64PtrTy(ctx, 1));
+        auto* src = builder.CreatePointerCast(mapped_value(memcpy->source(), m),
+                                              llvm::Type::getInt64PtrTy(ctx, 3));
+        std::vector<llvm::Value*> key;
+        for (size_t i = 0; i < count; ++i) {
+          key.push_back(builder.CreateLoad(
+              builder.getInt64Ty(),
+              builder.CreateGEP(builder.getInt64Ty(), src, builder.getInt64(i))));
+        }
+        gpu_shared_memory::claim_group_key(builder, dest, key);
+      } else {
+        cgen_state->ir_builder_.CreateMemCpy(mapped_value(memcpy->dest(), m),
+                                             LLVM_MAYBE_ALIGN(0),
+                                             mapped_value(memcpy->source(), m),
+                                             LLVM_MAYBE_ALIGN(0),
+                                             memcpy_size);
+      }
     } else if (auto ret_early = dynamic_cast<const ReturnEarly*>(instr_ptr)) {
       return_early(mapped_value(ret_early->cond(), m),
                    reduction_code,
@@ -294,7 +316,10 @@ void translate_for(const For* for_loop,
   // The start and end indices are absolute. Subtract the start index from the iterator.
   const auto iteration_count =
       cgen_state->ir_builder_.CreateSub(end_index, start_index, "iteration_count");
-  const auto upper_bound = cgen_state->ir_builder_.CreateSExt(iteration_count, i64_type);
+  llvm::Value* upper_bound{iteration_count};
+  if (iteration_count->getType() != i64_type) {
+    upper_bound = cgen_state->ir_builder_.CreateSExt(iteration_count, i64_type);
+  }
   const auto bb_exit =
       llvm::BasicBlock::Create(ctx, ".exit", mapped_function(ir_reduce_loop, f));
   JoinLoop join_loop(
@@ -320,11 +345,13 @@ void translate_for(const For* for_loop,
             ".loop_body",
             cgen_state->ir_builder_.GetInsertBlock()->getParent());
         cgen_state->ir_builder_.SetInsertPoint(loop_body_bb);
-        // Make the iterator the same type as start and end indices (32-bit integer).
-        const auto loop_iter =
-            cgen_state->ir_builder_.CreateTrunc(iterators.back(),
-                                                get_int_type(32, cgen_state->context_),
-                                                "relative_entry_idx");
+        // Keep the reduction iterator wide enough for large result buffers.
+        auto loop_iter = iterators.back();
+        const auto start_index = mapped_value(for_loop->start(), m);
+        if (loop_iter->getType() != start_index->getType()) {
+          loop_iter = cgen_state->ir_builder_.CreateIntCast(
+              loop_iter, start_index->getType(), true, "relative_entry_idx");
+        }
         m.emplace(for_loop->iter(), loop_iter);
         translate_body(for_loop->body(),
                        ir_reduce_loop,

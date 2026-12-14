@@ -5131,6 +5131,46 @@ TEST_F(GrantRevokeSelectColumnTest, GrantMultiple) {
                           "proper privileges for object test_table");
 }
 
+TEST_F(GrantRevokeSelectColumnTest, GeometryGrantChecksLogicalColumns) {
+  sql("CREATE TABLE created_test_table (pt GEOMETRY(POINT,4326) ENCODING NONE, "
+      "other_pt GEOMETRY(POINT,4326) ENCODING NONE);");
+  sql("INSERT INTO created_test_table VALUES ('POINT(1 2)', 'POINT(8 9)');");
+  const std::string denied =
+      "Violation of access privileges: user test_user has no "
+      "proper privileges for object created_test_table";
+  loginTestUser();
+  queryAndAssertException("SELECT pt FROM created_test_table;", denied);
+
+  loginAdmin();
+  sql("GRANT SELECT (pt) ON TABLE created_test_table TO test_user;");
+  loginTestUser();
+  sqlAndCompareResult("SELECT pt FROM created_test_table;", {{"POINT (1 2)"}});
+  sqlAndCompareResult("SELECT ST_X(pt) FROM created_test_table;", {{1.0}});
+  sqlAndCompareResult("SELECT COUNT(*) FROM created_test_table WHERE ST_Y(pt) = 2;",
+                      {{1L}});
+  queryAndAssertException("SELECT other_pt FROM created_test_table;", denied);
+  queryAndAssertException(
+      "SELECT ST_X(pt) FROM created_test_table WHERE ST_Y(other_pt) = 9;", denied);
+}
+
+TEST_F(GrantRevokeSelectColumnTest, PolygonGrantAllowsContainmentFilter) {
+  sql("CREATE TABLE created_test_table (region POLYGON, label INT);");
+  sql("INSERT INTO created_test_table VALUES ('POLYGON((0 0,4 0,4 4,0 4,0 0))', 7);");
+  sql("GRANT SELECT (region) ON TABLE created_test_table TO test_user;");
+
+  loginTestUser();
+  sqlAndCompareResult(
+      "SELECT COUNT(*) FROM created_test_table WHERE ST_Contains(region, 'POINT(1 2)');",
+      {{1L}});
+  sqlAndCompareResult(
+      "SELECT COUNT(*) FROM created_test_table WHERE ST_Contains(region, 'POINT(8 9)');",
+      {{0L}});
+  queryAndAssertException(
+      "SELECT label FROM created_test_table WHERE ST_Contains(region, 'POINT(1 2)');",
+      "Violation of access privileges: user test_user has no "
+      "proper privileges for object created_test_table");
+}
+
 TEST_F(GrantRevokeSelectColumnTest, RevokeColumnPrivilegesDirect) {
   sql("GRANT SELECT (id,val,str) ON TABLE test_table TO test_user;");
   Catalog_Namespace::SysCatalog::instance().revokeDBObjectPrivilegesFromAll(

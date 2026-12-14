@@ -23,6 +23,10 @@ struct ConverterCreateParameter {
 
 struct TargetValueConverterFactory {
   std::unique_ptr<TargetValueConverter> create(ConverterCreateParameter param);
+  static std::unique_ptr<TargetValueConverter> createForFinalizedDecimal(
+      const ColumnDescriptor* target,
+      const SQLTypeInfo& source,
+      size_t num_rows);
 };
 
 #endif

@@ -42,6 +42,24 @@ struct TransferSettings {
 };
 }  // namespace
 
+TEST(DeviceAllocationRanges, IdentifiesCompletePayloadOnOwningDevice) {
+  CudaMgr_Namespace::DeviceMemoryAllocationMap allocations;
+  allocations.addAllocation(1000, 24, 0, {}, 0, false);
+  allocations.addAllocation(2000, 32, 0, {}, 1, false);
+  const auto first = allocations.findAllocationExtent(1008);
+  const auto second = allocations.findAllocationExtent(2020);
+  const auto end = allocations.findAllocationExtent(1024);
+  ASSERT_TRUE(first && second && end);
+  EXPECT_EQ(first->remaining_bytes, 16u);
+  EXPECT_EQ(first->checkedDevice(16), 0);
+  EXPECT_EQ(second->remaining_bytes, 12u);
+  EXPECT_EQ(second->checkedDevice(12), 1);
+  EXPECT_THROW(second->checkedDevice(13), std::out_of_range);
+  EXPECT_EQ(end->remaining_bytes, 0u);
+  EXPECT_EQ(end->checkedDevice(0), 0);
+  EXPECT_FALSE(allocations.findAllocationExtent(1050));
+}
+
 class DataTransferTest : public testing::Test {
  protected:
   TransferSettings settings_;

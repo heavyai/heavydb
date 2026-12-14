@@ -3,6 +3,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "QueryEngine/FilteredCountCacheKey.h"
+#include "QueryEngine/GpuOomRetryPolicy.h"
+#include "QueryEngine/GroupByAndAggregate.h"
+#include "QueryEngine/JoinHashTable/HashJoinFallback.h"
+#include "QueryEngine/RelAlgExecutor.h"
 #include "TestHelpers.h"
 
 #include "../DataMgr/FileMgr/FileBuffer.h"
@@ -14,19 +19,27 @@
 #include "../QueryEngine/ArrowResultSet.h"
 #include "../QueryEngine/CgenState.h"
 #include "../QueryEngine/CodeCacheAccessor.h"
+#include "../QueryEngine/ColumnarResults.h"
+#include "../QueryEngine/CountDistinctRange.h"
 #include "../QueryEngine/Descriptors/RelAlgExecutionDescriptor.h"
+#include "../QueryEngine/EquiJoinCondition.h"
 #include "../QueryEngine/Execute.h"
 #include "../QueryEngine/ExpressionRange.h"
+#include "../QueryEngine/JoinHashTable/BitmapJoinHashTable.h"
+#include "../QueryEngine/JoinHashTable/RankedBitmapJoinHashTable.h"
 #include "../QueryEngine/QueryEngine.h"
 #include "../QueryEngine/RelAlgDag.h"  // RelAlgDagBuilder::buildDag
+#include "../QueryEngine/RelAlgOptimizer.h"
 #include "../QueryEngine/ResultSetReductionJIT.h"
 #include "../QueryRunner/QueryRunner.h"
 #include "../Shared/Compressor.h"
 #include "../Shared/DateConverters.h"
 #include "../Shared/DateTimeParser.h"
+#include "../Shared/ScalableDecimalOps.h"
 #include "../Shared/StringTransform.h"
 #include "../Shared/scope.h"
 #include "../SqliteConnector/SqliteConnector.h"
+#include "../StringDictionary/StringDictionary.h"
 
 #include <gtest/gtest.h>
 #include <rapidjson/document.h>
@@ -50,23 +63,30 @@ using namespace std;
 using namespace TestHelpers;
 
 extern bool g_enable_smem_group_by;
+extern bool g_enable_smem_keyed_group_by;
 extern size_t g_compression_limit_bytes;
 extern bool g_allow_cpu_retry;
 extern bool g_allow_query_step_cpu_retry;
+extern bool g_enable_result_reduction_pipeline;
 extern bool g_enable_watchdog;
 extern bool g_skip_intermediate_count;
+extern bool g_use_estimator_result_cache;
 extern bool g_enable_left_join_filter_hoisting;
 extern size_t g_default_max_groups_buffer_entry_guess;
 extern size_t g_baseline_groupby_threshold;
 
 extern unsigned g_trivial_loop_join_threshold;
 extern bool g_enable_bbox_intersect_hashjoin;
+extern bool g_enable_bitmap_hashjoin;
+extern bool g_enable_ranked_bitmap_hashjoin;
+extern bool g_enable_partitioned_baseline_gpu_reduction;
 extern double g_gpu_mem_limit_percent;
 extern size_t g_parallel_top_min;
 extern size_t g_parallel_top_max;
 
 extern bool g_enable_window_functions;
 extern bool g_enable_calcite_view_optimize;
+extern bool g_enable_query_like_cache;
 extern bool g_enable_bump_allocator;
 extern bool g_enable_interop;
 extern bool g_enable_union;
@@ -77,6 +97,7 @@ extern bool g_enable_executor_resource_mgr;
 extern bool g_is_test_env;
 
 extern int g_hll_precision_bits;
+extern int64_t g_bitmap_memory_limit;
 extern bool g_force_exact_count_for_approx_count_distinct;
 
 using QR = QueryRunner::QueryRunner;
@@ -3191,6 +3212,29 @@ TEST_F(Select, GroupByKeylessAndNotKeyless) {
   }
 }
 
+TEST_F(Select, NullableGroupKeyAverageInHavingAndCase) {
+  const std::string ddl = "CREATE TABLE avg_group_key (i INT);";
+  const std::string insert =
+      "INSERT INTO avg_group_key VALUES (1), (2), (2), (NULL), (NULL), (3);";
+  const std::string drop = "DROP TABLE avg_group_key;";
+  run_ddl_statement(ddl);
+  ScopeGuard drop_table = [&] { run_ddl_statement(drop); };
+  g_sqlite_comparator.query(ddl);
+  ScopeGuard drop_reference = [&] { g_sqlite_comparator.query(drop); };
+  run_multiple_agg(insert, ExecutorDeviceType::CPU);
+  g_sqlite_comparator.query(insert);
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    c("SELECT i, AVG(i) FROM avg_group_key GROUP BY i HAVING AVG(i) IS NULL;", dt);
+    c("SELECT i, AVG(i) FROM avg_group_key GROUP BY i HAVING AVG(i) IS NOT NULL "
+      "ORDER BY 1;",
+      dt);
+    c("SELECT i, CASE WHEN AVG(i) IS NULL THEN 'null' ELSE 'value' END "
+      "FROM avg_group_key GROUP BY i ORDER BY 1 NULLS FIRST;",
+      dt);
+  }
+}
+
 TEST_F(Select, Having) {
   for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
     SKIP_NO_GPU();
@@ -4341,6 +4385,564 @@ TEST_F(Select, ApproxCountDistinct) {
       "APPROX_COUNT_DISTINCT(col_dict_text2) AS color FROM "
       "data_types_basic3 GROUP BY key0;",
       ExecutorDeviceType::CPU));
+}
+
+TEST(CountDistinctRange, InclusiveBitmapBits) {
+  const auto hi = std::numeric_limits<int64_t>::max();
+  const auto lo = std::numeric_limits<int64_t>::min();
+  EXPECT_EQ(0, count_distinct_bitmap_bits(0, -1));
+  EXPECT_EQ(1, count_distinct_bitmap_bits(hi, hi));
+  EXPECT_EQ(3, count_distinct_bitmap_bits(-2, 0));
+  EXPECT_EQ(hi, count_distinct_bitmap_bits(1, hi));
+  EXPECT_EQ(0, count_distinct_bitmap_bits(0, hi));
+  EXPECT_EQ(0, count_distinct_bitmap_bits(-6000000000000000000LL, 6000000000000000000LL));
+  EXPECT_EQ(int64_t{1} << 62, count_distinct_bitmap_bits(lo, hi, 4));
+}
+
+TEST(CountDistinctRange, GroupBitmapBudgetUsesLayoutAndDoesNotWrap) {
+  constexpr auto lo = std::numeric_limits<int64_t>::min();
+  constexpr auto hi = std::numeric_limits<int64_t>::max();
+  constexpr auto limit = std::numeric_limits<size_t>::max();
+  ColRangeInfo range{QueryDescriptionType::GroupByBaselineHash, lo, hi, 0, false};
+  EXPECT_EQ(2u, range.countDistinctGroupSlots(1, 2, 0));
+  EXPECT_EQ(3u, range.countDistinctGroupSlots(1, 5, 2));
+  EXPECT_EQ(limit / 2 + 1, range.countDistinctGroupSlots(1, limit, 2));
+  EXPECT_EQ(1u, range.countDistinctGroupSlots(0, 2, 0));
+  range.hash_type_ = QueryDescriptionType::GroupByPerfectHash;
+  EXPECT_EQ(limit, range.countDistinctGroupSlots(1, 2, 0));
+  range.bucket = 4;
+  range.has_nulls = true;
+  EXPECT_EQ((size_t{1} << 62) + 1, range.countDistinctGroupSlots(1, 2, 0));
+  range.min = range.max = 8;
+  EXPECT_EQ(2u, range.countDistinctGroupSlots(1, 2, 0));
+  EXPECT_EQ(8u, range.countDistinctGroupSlots(2, 2, 0));
+  range.min = 0;
+  range.max = -1;
+  EXPECT_EQ(1u, range.countDistinctGroupSlots(1, 2, 0));
+  // Nine bits need two host bytes, or eight aligned bytes per GPU sub-bitmap.
+  EXPECT_FALSE(count_distinct_bitmap_budget_reached(9, 1, false, 2, 5));
+  EXPECT_TRUE(count_distinct_bitmap_budget_reached(9, 1, false, 2, 4));
+  EXPECT_FALSE(count_distinct_bitmap_budget_reached(9, 3, true, 2, 49));
+  EXPECT_TRUE(count_distinct_bitmap_budget_reached(9, 3, true, 2, 48));
+  EXPECT_TRUE(count_distinct_bitmap_budget_reached(9, 3, true, limit, limit));
+  EXPECT_TRUE(count_distinct_bitmap_budget_reached(limit, 64, true, 1, limit));
+  EXPECT_FALSE(count_distinct_bitmap_budget_reached(limit, 64, true, 0, 1));
+  EXPECT_EQ(limit, count_distinct_saturating_product(limit / 2 + 1, 2));
+  EXPECT_EQ(0u, count_distinct_saturating_product(limit, 0));
+}
+
+TEST_F(Select, NarrowDistinctNullsAndProjectedLikelihood) {
+  SKIP_WITH_TEMP_TABLES();
+  ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline,
+                        whole = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry,
+                        cache = g_use_query_resultset_cache] {
+    g_enable_result_reduction_pipeline = pipeline;
+    g_allow_cpu_retry = whole;
+    g_allow_query_step_cpu_retry = step;
+    g_use_query_resultset_cache = cache;
+  };
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = g_use_query_resultset_cache = false;
+  run_ddl_statement("DROP TABLE IF EXISTS narrow_distinct_inputs;");
+  run_ddl_statement(
+      "CREATE TABLE narrow_distinct_inputs "
+      "(id INT, b BOOLEAN, x TINYINT, y SMALLINT, z INT);");
+  ScopeGuard drop = [] { run_ddl_statement("DROP TABLE narrow_distinct_inputs;"); };
+  run_multiple_agg(
+      "INSERT INTO narrow_distinct_inputs VALUES "
+      "(1, TRUE, NULL, NULL, NULL),(2, FALSE, -7, -300, -70000),"
+      "(3, TRUE, -7, -300, -70000),(4, FALSE, 9, 500, 80000);",
+      ExecutorDeviceType::CPU);
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    for (const bool pipeline : {false, true}) {
+      g_enable_result_reduction_pipeline = pipeline;
+      SCOPED_TRACE(::testing::Message() << dt << " pipeline=" << pipeline);
+      const std::string counts =
+          "SELECT COUNT(DISTINCT x), COUNT(DISTINCT y), COUNT(DISTINCT z) "
+          "FROM narrow_distinct_inputs";
+      const auto explain = QR::get()->runSelectQuery(counts, dt, true, false, true);
+      const auto ir_row = explain->getRows()->getNextRow(true, true);
+      ASSERT_EQ(1u, ir_row.size());
+      std::istringstream ir(boost::get<std::string>(v<NullableString>(ir_row[0])));
+      std::string line;
+      std::multiset<int64_t> skip_values;
+      while (std::getline(ir, line)) {
+        const auto call = line.find("@agg_count_distinct_bitmap_skip_val");
+        if (call == std::string::npos || line.find("call ") == std::string::npos) {
+          continue;
+        }
+        // Both bitmap functions take the skip value immediately after their bucket.
+        const auto args = line.find('(', call);
+        std::istringstream operands(line.substr(args + 1));
+        std::string operand;
+        for (int i = 0; i < 5; ++i) {
+          ASSERT_TRUE(static_cast<bool>(std::getline(operands, operand, ','))) << line;
+        }
+        std::istringstream skip(operand);
+        std::string type;
+        int64_t value;
+        ASSERT_TRUE(static_cast<bool>(skip >> type >> value)) << line;
+        ASSERT_EQ("i64", type);
+        skip_values.insert(value);
+      }
+      const auto count_null = inline_int_null_value<int64_t>();
+      EXPECT_EQ((pipeline ? std::multiset<int64_t>{count_null, count_null, count_null}
+                          : std::multiset<int64_t>{inline_int_null_value<int8_t>(),
+                                                   inline_int_null_value<int16_t>(),
+                                                   inline_int_null_value<int32_t>()}),
+                skip_values);
+      for (const bool all_null : {false, true}) {
+        const auto rows =
+            run_multiple_agg(counts + (all_null ? " WHERE id=1;" : ";"), dt);
+        ASSERT_EQ(1u, rows->rowCount());
+        const auto row = rows->getNextRow(false, false);
+        ASSERT_EQ(3u, row.size());
+        for (auto& value : row) {
+          EXPECT_EQ(all_null ? 0 : 2, v<int64_t>(value));
+        }
+      }
+      std::vector<std::pair<int64_t, int64_t>> projected;
+      for (const std::string expr :
+           {"b", "LIKELY(b)", "CASE WHEN b THEN id ELSE -id END"}) {
+        SCOPED_TRACE(expr);
+        const auto result = run_multiple_agg(
+            "SELECT id, " + expr + " FROM narrow_distinct_inputs WHERE id > 0;", dt);
+        ASSERT_EQ(dt, result->getDeviceType());
+        const auto& targets = result->getLazyFetchInfo();
+        ASSERT_EQ(2u, targets.size());
+        const bool computed = expr != "b" && expr != "LIKELY(b)";
+        if (computed || expr == "b") {
+          EXPECT_EQ(!computed, targets[1].is_lazily_fetched);
+        }
+        projected.clear();
+        for (size_t i = 0; i < result->rowCount(); ++i) {
+          const auto row = result->getNextRow(false, false);
+          ASSERT_EQ(2u, row.size());
+          projected.emplace_back(v<int64_t>(row[0]), v<int64_t>(row[1]));
+        }
+        std::sort(projected.begin(), projected.end());
+        using Pairs = std::vector<std::pair<int64_t, int64_t>>;
+        const auto expected = computed ? Pairs{{1, 1}, {2, -2}, {3, 3}, {4, -4}}
+                                       : Pairs{{1, 1}, {2, 0}, {3, 1}, {4, 0}};
+        EXPECT_EQ(expected, projected);
+      }
+      const auto grouped = run_multiple_agg(
+          "SELECT id % 2, COUNT(*) FROM narrow_distinct_inputs GROUP BY id % 2;", dt);
+      projected.clear();
+      for (size_t i = 0; i < grouped->rowCount(); ++i) {
+        const auto row = grouped->getNextRow(false, false);
+        ASSERT_EQ(2u, row.size());
+        projected.emplace_back(v<int64_t>(row[0]), v<int64_t>(row[1]));
+      }
+      std::sort(projected.begin(), projected.end());
+      EXPECT_EQ((std::vector<std::pair<int64_t, int64_t>>{{0, 2}, {1, 2}}), projected);
+    }
+  }
+}
+
+TEST_F(Select, DistinctTargetsShareOneBitmapBudget) {
+  SKIP_WITH_TEMP_TABLES();
+  ScopeGuard restore = [budget = g_bitmap_memory_limit,
+                        precision = g_hll_precision_bits,
+                        exact = g_force_exact_count_for_approx_count_distinct,
+                        cache = g_use_query_resultset_cache] {
+    g_bitmap_memory_limit = budget;
+    g_hll_precision_bits = precision;
+    g_force_exact_count_for_approx_count_distinct = exact;
+    g_use_query_resultset_cache = cache;
+  };
+  g_hll_precision_bits = 8;
+  g_force_exact_count_for_approx_count_distinct = g_use_query_resultset_cache = false;
+  const auto cpu = ExecutorDeviceType::CPU;
+  run_ddl_statement("DROP TABLE IF EXISTS distinct_budget_inputs;");
+  run_ddl_statement(
+      "CREATE TABLE distinct_budget_inputs (k INT NOT NULL, a INT, b INT, n INT, f "
+      "DOUBLE);");
+  ScopeGuard cleanup = [] { run_ddl_statement("DROP TABLE distinct_budget_inputs;"); };
+  run_multiple_agg(
+      "INSERT INTO distinct_budget_inputs VALUES "
+      "(0,0,0,NULL,1.5),(0,64,32,NULL,1.5),(15,64,32,NULL,1.5);",
+      cpu);
+
+  // Sixteen group slots; the CPU bitmaps occupy 9, 5, 8 (empty) and 256 (HLL)
+  // bytes per slot. Even the larger exact target fits individually at both caps.
+  constexpr int64_t total_bytes = 16 * (9 + 5 + 8 + 256);
+  for (const bool reverse : {false, true}) {
+    for (const int64_t spare_byte : {1, 0}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "reverse=" << reverse << " spare=" << spare_byte);
+      g_bitmap_memory_limit = total_bytes + spare_byte;
+      const std::string targets = reverse ? "COUNT(DISTINCT b),COUNT(DISTINCT a)"
+                                          : "COUNT(DISTINCT a),COUNT(DISTINCT b)";
+      const auto result =
+          run_multiple_agg("SELECT k," + targets +
+                               ",COUNT(DISTINCT n),APPROX_COUNT_DISTINCT(f) FROM "
+                               "distinct_budget_inputs GROUP BY k;",
+                           cpu);
+      const auto& qmd = result->getQueryMemDesc();
+      ASSERT_EQ(size_t{16}, qmd.getEntryCount());
+      ASSERT_EQ(size_t{5}, qmd.getCountDistinctDescriptorsSize());
+      const auto wide = qmd.getCountDistinctDescriptor(reverse ? 2 : 1);
+      EXPECT_EQ(spare_byte ? CountDistinctImplType::Bitmap
+                           : CountDistinctImplType::UnorderedSet,
+                wide.impl_type_);
+      const size_t cpu_set_bytes =
+          spare_byte ? 0 : 16 * kCountDistinctSetHeapBytesPerEntry;
+      EXPECT_EQ(cpu_set_bytes, qmd.getCountDistinctSetHeapBytes(cpu));
+      EXPECT_EQ(size_t{0}, qmd.getCountDistinctSetHeapBytes(ExecutorDeviceType::GPU));
+      if (!spare_byte && !reverse) {
+        // Descriptor arithmetic only: do not allocate storage at this size.
+        auto large = qmd;
+        const auto max_sets =
+            std::numeric_limits<size_t>::max() / kCountDistinctSetHeapBytesPerEntry;
+        large.setEntryCount(max_sets);
+        EXPECT_EQ(max_sets * kCountDistinctSetHeapBytesPerEntry,
+                  large.getCountDistinctSetHeapBytes(cpu));
+        large.setEntryCount(max_sets + 1);
+        EXPECT_THROW(large.getCountDistinctSetHeapBytes(cpu),
+                     ExecutorResourceMgr_Namespace::QueryNeedsTooMuchCpuResultMem);
+      }
+      if (wide.impl_type_ == CountDistinctImplType::Bitmap) {
+        EXPECT_EQ(size_t{9}, wide.bitmapPaddedSizeBytes());
+      }
+      EXPECT_EQ(size_t{5},
+                qmd.getCountDistinctDescriptor(reverse ? 1 : 2).bitmapPaddedSizeBytes());
+      EXPECT_EQ(size_t{8}, qmd.getCountDistinctDescriptor(3).bitmapPaddedSizeBytes());
+      EXPECT_TRUE(qmd.getCountDistinctDescriptor(4).approximate);
+      EXPECT_EQ(size_t{256}, qmd.getCountDistinctDescriptor(4).bitmapPaddedSizeBytes());
+
+      std::vector<std::vector<int64_t>> actual;
+      for (size_t i = 0; i < result->rowCount(); ++i) {
+        std::vector<int64_t> values;
+        for (const auto& col : result->getNextRow(false, false)) {
+          values.push_back(v<int64_t>(col));
+        }
+        actual.push_back(values);
+      }
+      std::sort(actual.begin(), actual.end());
+      EXPECT_EQ((std::vector<std::vector<int64_t>>{{0, 2, 2, 0, 1}, {15, 1, 1, 0, 1}}),
+                actual);
+    }
+  }
+  const auto scalar =
+      run_multiple_agg("SELECT COUNT(DISTINCT f) FROM distinct_budget_inputs;", cpu);
+  const auto& scalar_desc = scalar->getQueryMemDesc();
+  ASSERT_FALSE(scalar_desc.isGroupBy());
+  ASSERT_EQ(size_t{1}, scalar_desc.getCountDistinctDescriptorsSize());
+  ASSERT_EQ(CountDistinctImplType::UnorderedSet,
+            scalar_desc.getCountDistinctDescriptor(0).impl_type_);
+  EXPECT_EQ(size_t{0}, scalar_desc.getCountDistinctSetHeapBytes(cpu));
+  const auto row = scalar->getNextRow(false, false);
+  ASSERT_EQ(size_t{1}, row.size());
+  EXPECT_EQ(int64_t{1}, v<int64_t>(row.front()));
+}
+
+TEST_F(Select, SparseBaselineKeysKeepSmallDistinctBitmap) {
+  SKIP_WITH_TEMP_TABLES();
+  ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline,
+                        whole = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry,
+                        cache = g_use_query_resultset_cache] {
+    g_enable_result_reduction_pipeline = pipeline;
+    g_allow_cpu_retry = whole;
+    g_allow_query_step_cpu_retry = step;
+    g_use_query_resultset_cache = cache;
+  };
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = g_use_query_resultset_cache = false;
+  run_ddl_statement("DROP TABLE IF EXISTS sparse_distinct_groups;");
+  run_ddl_statement(
+      "CREATE TABLE sparse_distinct_groups (k BIGINT NOT NULL, v SMALLINT);");
+  ScopeGuard drop = [] { run_ddl_statement("DROP TABLE sparse_distinct_groups;"); };
+  run_multiple_agg(
+      "INSERT INTO sparse_distinct_groups VALUES "
+      "(-5000000000,1),(-5000000000,1),(-5000000000,NULL),"
+      "(5000000000,1),(5000000000,1000);",
+      ExecutorDeviceType::CPU);
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    for (const bool pipeline : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << dt << " pipeline=" << pipeline);
+      g_enable_result_reduction_pipeline = pipeline;
+      const auto result = run_multiple_agg(
+          "SELECT k, COUNT(DISTINCT v) FROM sparse_distinct_groups GROUP BY k;", dt);
+      ASSERT_EQ(dt, result->getDeviceType());
+      const auto& qmd = result->getQueryMemDesc();
+      EXPECT_EQ(QueryDescriptionType::GroupByBaselineHash, qmd.getQueryDescriptionType());
+      EXPECT_EQ(CountDistinctImplType::Bitmap,
+                qmd.getCountDistinctDescriptor(1).impl_type_);
+      ASSERT_EQ(2u, result->rowCount());
+      std::vector<std::pair<int64_t, int64_t>> rows;
+      for (size_t i = 0; i < 2; ++i) {
+        const auto row = result->getNextRow(false, false);
+        ASSERT_EQ(2u, row.size());
+        rows.emplace_back(v<int64_t>(row[0]), v<int64_t>(row[1]));
+      }
+      std::sort(rows.begin(), rows.end());
+      EXPECT_EQ((std::vector<std::pair<int64_t, int64_t>>{{-5000000000LL, 1},
+                                                          {5000000000LL, 2}}),
+                rows);
+    }
+  }
+}
+
+TEST_F(Select, SmallGroupedDistinctBoundsBaselineSlots) {
+  SKIP_WITH_TEMP_TABLES();
+  ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline,
+                        retry = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry,
+                        cache = g_use_query_resultset_cache] {
+    g_enable_result_reduction_pipeline = pipeline;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step;
+    g_use_query_resultset_cache = cache;
+  };
+  g_enable_result_reduction_pipeline = g_allow_cpu_retry = g_allow_query_step_cpu_retry =
+      g_use_query_resultset_cache = false;
+  run_ddl_statement("DROP TABLE IF EXISTS small_distinct_slots;");
+  run_ddl_statement("CREATE TABLE small_distinct_slots (k BIGINT, x INT, y INT);");
+  ScopeGuard drop = [] { run_ddl_statement("DROP TABLE small_distinct_slots;"); };
+  run_multiple_agg(
+      "INSERT INTO small_distinct_slots VALUES (0,0,0),(100000000000,31,63);",
+      ExecutorDeviceType::CPU);
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    const auto result = run_multiple_agg(
+        "SELECT k,COUNT(DISTINCT x),COUNT(DISTINCT y) FROM small_distinct_slots GROUP BY "
+        "k;",
+        dt);
+    ASSERT_EQ(dt, result->getDeviceType());
+    const auto& qmd = result->getQueryMemDesc();
+    ASSERT_EQ(QueryDescriptionType::GroupByBaselineHash, qmd.getQueryDescriptionType());
+    EXPECT_LE(qmd.getEntryCount(), 4u);
+    EXPECT_EQ(CountDistinctImplType::Bitmap,
+              qmd.getCountDistinctDescriptor(1).impl_type_);
+    EXPECT_EQ(CountDistinctImplType::Bitmap,
+              qmd.getCountDistinctDescriptor(2).impl_type_);
+    ASSERT_EQ(2u, result->rowCount());
+    std::vector<int64_t> keys;
+    for (size_t i = 0; i < 2; ++i) {
+      const auto row = result->getNextRow(false, false);
+      ASSERT_EQ(3u, row.size());
+      keys.push_back(v<int64_t>(row[0]));
+      EXPECT_EQ(1, v<int64_t>(row[1]));
+      EXPECT_EQ(1, v<int64_t>(row[2]));
+    }
+    std::sort(keys.begin(), keys.end());
+    EXPECT_EQ((std::vector<int64_t>{0, 100000000000LL}), keys);
+  }
+}
+
+TEST_F(Select, ApproxCountDistinctBigintRange) {
+  SKIP_WITH_TEMP_TABLES();
+  ScopeGuard restore = [force_exact = g_force_exact_count_for_approx_count_distinct,
+                        bigint_count = g_bigint_count,
+                        retry = g_allow_cpu_retry,
+                        step_retry = g_allow_query_step_cpu_retry,
+                        reuse_result = g_use_query_resultset_cache] {
+    g_force_exact_count_for_approx_count_distinct = force_exact;
+    g_bigint_count = bigint_count;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step_retry;
+    g_use_query_resultset_cache = reuse_result;
+  };
+  g_force_exact_count_for_approx_count_distinct = false;
+  g_bigint_count = false;
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = g_use_query_resultset_cache = false;
+  const std::string table{"approx_distinct_bigint_range"};
+  const auto drop = "DROP TABLE IF EXISTS " + table + ";";
+  run_ddl_statement(drop);
+  ScopeGuard cleanup = [&] { run_ddl_statement(drop); };
+  run_ddl_statement(
+      "CREATE TABLE " + table +
+      " (wide_key BIGINT, narrow_key BIGINT, tag INT) WITH (fragment_size=2);");
+
+  const auto check_counts = [&](const int64_t wide,
+                                const int64_t narrow,
+                                const int64_t row_count) {
+    const auto check = [&](const std::string& agg,
+                           const int64_t expected,
+                           const ExecutorDeviceType dt) {
+      SCOPED_TRACE(::testing::Message() << agg << " device=" << dt);
+      EXPECT_EQ(expected,
+                v<int64_t>(run_simple_agg("SELECT " + agg + " FROM " + table + ";", dt)));
+    };
+    // A wide exact count may need a CPU set; keep it independent of HLL.
+    check("COUNT(DISTINCT wide_key)", wide, ExecutorDeviceType::CPU);
+    check("COUNT(DISTINCT narrow_key)", narrow, ExecutorDeviceType::CPU);
+    for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+      SKIP_NO_GPU();
+      const auto check_bitmap = [&](const std::string& arg,
+                                    const int64_t expected,
+                                    const bool approximate,
+                                    const int64_t bits) {
+        const auto sql = "SELECT APPROX_COUNT_DISTINCT(" + arg + ") FROM " + table + ";";
+        SCOPED_TRACE(::testing::Message()
+                     << sql << " device=" << dt << " input rows=" << row_count);
+        auto rows = run_multiple_agg(sql, dt);
+        if (row_count != 0) {
+          // Empty tables may short-circuit; the populated NULL-only phase cannot.
+          const auto& qmd = rows->getQueryMemDesc();
+          ASSERT_EQ(size_t{1}, qmd.getCountDistinctDescriptorsSize());
+          const auto& desc = qmd.getCountDistinctDescriptor(0);
+          ASSERT_EQ(CountDistinctImplType::Bitmap, desc.impl_type_);
+          ASSERT_EQ(approximate, desc.approximate);
+          ASSERT_EQ(bits, desc.bitmap_sz_bits);
+          EXPECT_EQ(dt, desc.device_type);
+          const auto register_bytes =
+              dt == ExecutorDeviceType::GPU ? sizeof(int32_t) : 1u;
+          EXPECT_EQ(approximate ? (register_bytes << bits) : size_t((bits + 7) / 8),
+                    desc.bitmapSizeBytes());
+          if (row_count == 2) {
+            EXPECT_EQ(size_t{1}, desc.sub_bitmap_count);
+          }
+        }
+        EXPECT_EQ(kBIGINT, rows->getColType(0).get_type());
+        const auto row = rows->getNextRow(true, true);
+        ASSERT_EQ(size_t{1}, row.size());
+        EXPECT_EQ(expected, v<int64_t>(row[0]));
+      };
+      const bool null_only = row_count == 2;
+      check_bitmap("wide_key", wide, !null_only, null_only ? 64 : g_hll_precision_bits);
+      check_bitmap("wide_key, 1", wide, !null_only, null_only ? 64 : 14);
+      check_bitmap("narrow_key", narrow, false, null_only ? 64 : 3);
+      if (null_only) {
+        const auto pair = QR::get()->runSelectQuery(
+            "SELECT APPROX_COUNT_DISTINCT(wide_key), APPROX_COUNT_DISTINCT(tag) FROM " +
+                table + ";",
+            dt,
+            true,
+            true,
+            false);
+        const auto& meta = pair->getTargetsMeta();
+        ASSERT_EQ(2u, meta.size());
+        EXPECT_EQ(kBIGINT, meta[0].get_type_info().get_type());
+        EXPECT_EQ(meta[0].get_type_info(), meta[1].get_type_info());
+        const auto pair_rows = pair->getRows();
+        EXPECT_EQ(kBIGINT, pair_rows->getColType(0).get_type());
+        EXPECT_EQ(pair_rows->getColType(0), pair_rows->getColType(1));
+        const auto counts = pair_rows->getNextRow(true, true);
+        ASSERT_EQ(2u, counts.size());
+        EXPECT_EQ(0, v<int64_t>(counts[0]));
+        EXPECT_EQ(2, v<int64_t>(counts[1]));
+        const auto groups =
+            run_multiple_agg("SELECT tag, APPROX_COUNT_DISTINCT(wide_key) FROM " + table +
+                                 " GROUP BY tag;",
+                             dt);
+        ASSERT_EQ(2u, groups->rowCount());
+        const auto& desc = groups->getQueryMemDesc().getCountDistinctDescriptor(1);
+        ASSERT_EQ(CountDistinctImplType::Bitmap, desc.impl_type_);
+        EXPECT_FALSE(desc.approximate);
+        EXPECT_EQ(dt, desc.device_type);
+        EXPECT_EQ(8u, desc.bitmapPaddedSizeBytes());
+        EXPECT_EQ(kBIGINT, groups->getColType(1).get_type());
+        std::set<int64_t> keys;
+        for (size_t i = 0; i < 2; ++i) {
+          const auto row = groups->getNextRow(true, true);
+          ASSERT_EQ(2u, row.size());
+          keys.insert(v<int64_t>(row[0]));
+          EXPECT_EQ(0, v<int64_t>(row[1]));
+        }
+        EXPECT_EQ((std::set<int64_t>{1, 2}), keys);
+      }
+      check("APPROX_COUNT_DISTINCT(CAST(wide_key AS FLOAT))", wide, dt);
+      check("COUNT(*) - APPROX_COUNT_DISTINCT(wide_key)", row_count - wide, dt);
+    }
+  };
+  check_counts(0, 0, 0);
+  run_multiple_agg("INSERT INTO " + table + " VALUES (NULL, NULL, 1), (NULL, NULL, 2);",
+                   ExecutorDeviceType::CPU);
+  check_counts(0, 0, 2);
+  {
+    const auto cpu = ExecutorDeviceType::CPU;
+    const auto session = QR::get()->getSession();
+    const auto executor = QR::get()->getExecutor();
+    const auto sql = "SELECT APPROX_COUNT_DISTINCT(wide_key) FROM " + table + ";";
+    RelAlgExecutor leaf(executor.get(),
+                        QR::get()->getRelAlgDag(sql),
+                        *session,
+                        QR::create_query_state(session, sql));
+    ScopeGuard finish = [&] { leaf.cleanupPostExecution(); };
+    leaf.prepareLeafExecution(leaf.computeColRangesCache(),
+                              leaf.computeStringDictionaryGenerations(),
+                              leaf.computeTableGenerations());
+    RaExecutionSequence seq(std::make_unique<RaExecutionDesc>(&leaf.getRootRelAlgNode()));
+    const auto step = leaf.executeRelAlgQuerySingleStep(
+        seq, 0, CompilationOptions::defaults(cpu), ExecutionOptions::defaults(), nullptr);
+    const auto rows = step.result.getRows();
+    const auto& desc = rows->getQueryMemDesc().getCountDistinctDescriptor(0);
+    EXPECT_TRUE(desc.approximate);
+    EXPECT_EQ(g_hll_precision_bits, desc.bitmap_sz_bits);
+    const auto row = rows->getNextRow(true, true);
+    ASSERT_EQ(1u, row.size());
+    EXPECT_EQ(0, v<int64_t>(row.front()));
+  }
+  run_multiple_agg(
+      "INSERT INTO " + table +
+          " VALUES (-6000000000000000000, -1, 1), (6000000000000000000, 0, 2),"
+          " (6000000000000000000, 1, 1), (NULL, 1, 2);",
+      ExecutorDeviceType::CPU);
+  check_counts(2, 3, 6);
+}
+
+TEST_F(Select, ExactAndApproxDistinctOnEncodedDate) {
+  SKIP_WITH_TEMP_TABLES();
+  ScopeGuard restore = [force_exact = g_force_exact_count_for_approx_count_distinct,
+                        retry = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry,
+                        reuse = g_use_query_resultset_cache] {
+    g_force_exact_count_for_approx_count_distinct = force_exact;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step;
+    g_use_query_resultset_cache = reuse;
+  };
+  g_force_exact_count_for_approx_count_distinct = false;
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = g_use_query_resultset_cache = false;
+  const std::string table{"distinct_encoded_dates"};
+  const auto drop = "DROP TABLE IF EXISTS " + table + ";";
+  run_ddl_statement(drop);
+  ScopeGuard cleanup = [&] { run_ddl_statement(drop); };
+  run_ddl_statement(
+      "CREATE TABLE " + table +
+      " (d16 DATE ENCODING DAYS(16), d32 DATE ENCODING DAYS(32), tag INT);");
+  run_multiple_agg("INSERT INTO " + table +
+                       " VALUES (NULL,NULL,0), (NULL,NULL,0), "
+                       "('2001-01-01','2001-01-01',1), ('2001-01-01','2001-01-01',1), "
+                       "('2011-01-01','2011-01-01',2);",
+                   ExecutorDeviceType::CPU);
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    for (const std::string col : {"d16", "d32"}) {
+      const auto exact = "COUNT(DISTINCT " + col + ")";
+      const auto approx = "APPROX_COUNT_DISTINCT(" + col + ")";
+      const auto check = [&](const std::string& targets,
+                             const std::string& condition,
+                             const int64_t expected,
+                             const std::vector<bool>& sketches) {
+        const auto sql = "SELECT " + targets + " FROM " + table + condition + ";";
+        SCOPED_TRACE(sql);
+        auto rows = run_multiple_agg(sql, dt);
+        ASSERT_EQ(dt, rows->getDeviceType());
+        const auto& desc = rows->getQueryMemDesc();
+        ASSERT_EQ(sketches.size(), desc.getCountDistinctDescriptorsSize());
+        auto row = rows->getNextRow(true, true);
+        ASSERT_EQ(sketches.size(), row.size());
+        for (size_t i = 0; i < sketches.size(); ++i) {
+          EXPECT_EQ(sketches[i], desc.getCountDistinctDescriptor(i).approximate);
+          EXPECT_EQ(expected, v<int64_t>(row[i]));
+        }
+      };
+      check(exact, "", 2, {false});
+      check(approx, "", 2, {true});
+      check(exact, " WHERE tag = 0", 0, {false});
+      check(approx, " WHERE tag = 0", 0, {true});
+      check(exact + ", " + approx, "", 2, {false, true});
+      check(approx + ", " + exact, "", 2, {true, false});
+      check(exact + ", " + approx, " WHERE tag = 0", 0, {false, true});
+      check(approx + ", " + exact, " WHERE tag = 0", 0, {true, false});
+      check(exact + ", " + approx, " WHERE tag = 1", 1, {false, true});
+    }
+  }
 }
 
 class ForceExactCountTest : public Select {
@@ -8110,6 +8712,346 @@ TEST_F(Select, DropSecondaryDB) {
   run_ddl_statement("DROP DATABASE SECONDARY_DB;");
 }
 
+TEST_F(Select, OrderByFloatBeyondSlot127) {
+  SKIP_WITH_TEMP_TABLES();
+  const std::string drop{"DROP TABLE IF EXISTS wide_float_sort;"};
+  run_ddl_statement(drop);
+  ScopeGuard cleanup = [&] { run_ddl_statement(drop); };
+  std::string columns, values;
+  for (size_t i = 0; i < 128; ++i) {
+    columns += "c" + std::to_string(i) + " INT,";
+    if (i) {
+      values += "0,";
+    }
+  }
+  run_ddl_statement("CREATE TABLE wide_float_sort (" + columns + "f FLOAT);");
+  run_multiple_agg("INSERT INTO wide_float_sort VALUES (1," + values + "1.25),(2," +
+                       values + "-2.5),(3," + values + "-0.5);",
+                   ExecutorDeviceType::CPU);
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    const auto rows = run_multiple_agg("SELECT * FROM wide_float_sort ORDER BY f;", dt);
+    for (const auto id : {2, 3, 1}) {
+      const auto row = rows->getNextRow(true, true);
+      ASSERT_EQ(size_t(129), row.size());
+      EXPECT_EQ(id, v<int64_t>(row.front()));
+      EXPECT_EQ(id == 1 ? 1.25f : (id == 2 ? -2.5f : -0.5f), v<float>(row.back()));
+    }
+    EXPECT_TRUE(rows->getNextRow(true, true).empty());
+  }
+}
+
+TEST_F(Select, SortAfterComputedPointAndUnencodedText) {
+  SKIP_WITH_TEMP_TABLES();
+  const std::string drop{"DROP TABLE IF EXISTS mixed_sort_slots;"};
+  run_ddl_statement(drop);
+  ScopeGuard cleanup = [&] { run_ddl_statement(drop); };
+  run_ddl_statement(
+      "CREATE TABLE mixed_sort_slots (x DOUBLE, s TEXT ENCODING NONE, i INT);");
+  run_multiple_agg(
+      "INSERT INTO mixed_sort_slots VALUES (3,'three',3),(1,'one',1),(2,'two',2);",
+      ExecutorDeviceType::CPU);
+  const auto rows = run_multiple_agg(
+      "SELECT ST_SetSRID(ST_Point(x,x),4326), s, i FROM mixed_sort_slots "
+      "ORDER BY i LIMIT 5;",
+      ExecutorDeviceType::CPU);
+  ASSERT_EQ(size_t(3), rows->rowCount());
+  for (int64_t i = 1; i <= 3; ++i) {
+    const auto row = rows->getNextRow(true, true);
+    ASSERT_EQ(size_t(3), row.size());
+    EXPECT_EQ(i, v<int64_t>(row[2]));
+  }
+}
+
+TEST_F(Select, SampleFloatSortUsesPhysicalWidth) {
+  SKIP_WITH_TEMP_TABLES();
+  const std::string drop{"DROP TABLE IF EXISTS sample_float_sort;"};
+  run_ddl_statement(drop);
+  ScopeGuard cleanup = [&] { run_ddl_statement(drop); };
+  run_ddl_statement("CREATE TABLE sample_float_sort (k INT, f FLOAT);");
+  run_multiple_agg(
+      "INSERT INTO sample_float_sort VALUES "
+      "(1,-2.5),(2,1.25),(3,-0.5),(4,NULL);",
+      ExecutorDeviceType::CPU);
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    const auto rows = run_multiple_agg(
+        "SELECT k, SAMPLE(f) v FROM sample_float_sort GROUP BY k ORDER BY v NULLS LAST;",
+        dt);
+    for (const auto key : {1, 3, 2, 4}) {
+      const auto row = rows->getNextRow(true, true);
+      ASSERT_EQ(size_t(2), row.size());
+      EXPECT_EQ(key, v<int64_t>(row.front()));
+    }
+    EXPECT_TRUE(rows->getNextRow(true, true).empty());
+  }
+}
+
+TEST(JoinKeyNormalization, CoalescesReversedKeysOnlyWhenEnabled) {
+  ScopeGuard restore = [saved = g_enable_join_key_normalization] {
+    g_enable_join_key_normalization = saved;
+  };
+  const auto column = [](int rte, int id) {
+    return makeExpr<Analyzer::ColumnVar>(kINT, shared::ColumnKey(1, rte + 1, id), rte);
+  };
+  const auto a1 = column(0, 1), a2 = column(0, 2);
+  const auto b1 = column(1, 1), b2 = column(1, 2);
+  const auto forward = makeExpr<Analyzer::BinOper>(kBOOLEAN, kEQ, kONE, a1, b1);
+  const auto reverse = makeExpr<Analyzer::BinOper>(kBOOLEAN, kEQ, kONE, b2, a2);
+  for (bool enabled : {false, true}) {
+    g_enable_join_key_normalization = enabled;
+    const auto keys = combine_equi_join_conditions({forward, reverse});
+    if (!enabled) {
+      ASSERT_EQ(size_t(2), keys.size());
+      EXPECT_EQ(forward, keys.front());
+      EXPECT_EQ(reverse, keys.back());
+      continue;
+    }
+    ASSERT_EQ(size_t(1), keys.size());
+    const auto eq = dynamic_cast<const Analyzer::BinOper*>(keys.front().get());
+    ASSERT_TRUE(eq);
+    const auto outer =
+        dynamic_cast<const Analyzer::ExpressionTuple*>(eq->get_left_operand());
+    const auto inner =
+        dynamic_cast<const Analyzer::ExpressionTuple*>(eq->get_right_operand());
+    ASSERT_TRUE(outer);
+    ASSERT_TRUE(inner);
+    ASSERT_EQ(size_t(2), outer->getTuple().size());
+    ASSERT_EQ(size_t(2), inner->getTuple().size());
+    EXPECT_EQ(a1, outer->getTuple()[0]);
+    EXPECT_EQ(a2, outer->getTuple()[1]);
+    EXPECT_EQ(b1, inner->getTuple()[0]);
+    EXPECT_EQ(b2, inner->getTuple()[1]);
+  }
+}
+
+TEST_F(Select, JoinKeyNormalizationPreservesSqlComparisons) {
+  SKIP_WITH_TEMP_TABLES();
+  const auto cpu = ExecutorDeviceType::CPU;
+  ScopeGuard restore = [saved = g_enable_join_key_normalization,
+                        reuse = g_use_query_resultset_cache,
+                        retry = g_allow_cpu_retry,
+                        step_retry = g_allow_query_step_cpu_retry] {
+    g_enable_join_key_normalization = saved;
+    g_use_query_resultset_cache = reuse;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step_retry;
+  };
+  g_use_query_resultset_cache = g_allow_cpu_retry = g_allow_query_step_cpu_retry = false;
+  const auto drop = [] {
+    run_ddl_statement("DROP TABLE IF EXISTS key_policy_a;");
+    run_ddl_statement("DROP TABLE IF EXISTS key_policy_b;");
+  };
+  drop();
+  ScopeGuard cleanup = drop;
+  run_ddl_statement("CREATE TABLE key_policy_a (i INT, k INT, d DATE);");
+  run_ddl_statement(
+      "CREATE TABLE key_policy_b (j BIGINT, k INT, d DOUBLE, ts TIMESTAMP(0));");
+  run_multiple_agg(
+      "INSERT INTO key_policy_a VALUES (1,10,'2020-01-01'),(2,11,'2020-01-02'),"
+      "(2,12,'2020-01-03'),(NULL,12,NULL);",
+      cpu);
+  run_multiple_agg("INSERT INTO key_policy_b VALUES (2,11,1.0,'2020-01-02 00:00:00');",
+                   cpu);
+  const auto both_modes = [&](const std::string& sql, int64_t count) {
+    for (bool enabled : {false, true}) {
+      g_enable_join_key_normalization = enabled;
+      for (auto dt : {cpu, ExecutorDeviceType::GPU}) {
+        SKIP_NO_GPU();
+        VLOG(1) << "Join key normalization test: enabled=" << enabled
+                << " requested_device=" << dt << " sql=" << sql;
+        EXPECT_EQ(count, v<int64_t>(run_simple_agg(sql, dt)))
+            << sql << " enabled=" << enabled;
+      }
+    }
+  };
+  both_modes("SELECT COUNT(*) FROM key_policy_a a, key_policy_b b WHERE a.i=b.d;", 1);
+  both_modes("SELECT COUNT(*) FROM key_policy_a c, key_policy_b e WHERE c.d=e.ts;", 1);
+  both_modes("SELECT COUNT(*) FROM key_policy_a a JOIN key_policy_b b ON a.i=b.d;", 1);
+  const std::string composite =
+      "SELECT COUNT(*) FROM key_policy_a a JOIN key_policy_b b "
+      "ON a.i=b.j AND a.k=b.k;";
+  both_modes(composite, 1);
+  // Independently significant second key, duplicate matches and a BIGINT
+  // whose low 32 bits alias the matching probe value.
+  run_multiple_agg(
+      "INSERT INTO key_policy_b VALUES (2,12,1.5,'2020-01-02 01:00:00'),"
+      "(2,12,NULL,NULL),(4294967298,11,NULL,NULL);",
+      cpu);
+  both_modes(composite, 3);
+  both_modes("SELECT COUNT(*) FROM key_policy_a a, key_policy_b b WHERE a.i=b.d;", 1);
+  both_modes("SELECT COUNT(*) FROM key_policy_a c, key_policy_b e WHERE c.d=e.ts;", 1);
+}
+
+TEST_F(Select, JoinKeyNormalizationMixedTextResidual) {
+  SKIP_WITH_TEMP_TABLES();
+  ScopeGuard restore = [saved = g_enable_join_key_normalization,
+                        threshold = g_trivial_loop_join_threshold,
+                        reuse = g_use_query_resultset_cache,
+                        retry = g_allow_cpu_retry,
+                        step_retry = g_allow_query_step_cpu_retry] {
+    g_enable_join_key_normalization = saved;
+    g_trivial_loop_join_threshold = threshold;
+    g_use_query_resultset_cache = reuse;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step_retry;
+  };
+  g_use_query_resultset_cache = g_allow_cpu_retry = false;
+  // The dictionary decode for the none-encoded comparison requires a CPU step.
+  g_allow_query_step_cpu_retry = true;
+  const std::string candidates =
+      "SELECT COUNT(1) FROM CTX1 S, CTX2 R WHERE R.v3=S.v3 AND R.v4=S.v4";
+  const auto sql = candidates + " AND R.v2=S.v1;";
+  const auto reversed = candidates + " AND S.v1=R.v2;";
+  for (bool enabled : {false, true}) {
+    g_enable_join_key_normalization = enabled;
+    for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+      SKIP_NO_GPU();
+      VLOG(1) << "Join key normalization text test: enabled=" << enabled
+              << " requested_device=" << dt << " sql=" << sql;
+      const auto count = [&](const std::string& query) {
+        auto rows = run_multiple_agg_no_loop_join(query, dt);
+        return v<int64_t>(rows->getNextRow(false, false).at(0));
+      };
+      // With the ordinary threshold the two-row inner table permits a trivial loop.
+      g_trivial_loop_join_threshold = 1000;
+      EXPECT_EQ(int64_t{4}, count(sql));
+      g_trivial_loop_join_threshold = 1;
+      EXPECT_EQ(int64_t{6}, count(candidates + ";"));
+      EXPECT_EQ(int64_t{4}, count(reversed));
+      if (enabled) {
+        EXPECT_EQ(int64_t{4}, count(sql));
+      } else {
+        try {
+          count(sql);
+          ADD_FAILURE() << "Expected the non-trivial loop join to be refused";
+        } catch (const std::runtime_error& e) {
+          EXPECT_NE(std::string::npos,
+                    std::string(e.what()).find(
+                        "Cannot fall back to loop join for non-trivial inner table size"))
+              << e.what();
+        }
+      }
+    }
+  }
+}
+
+TEST_F(Select, UnaryAndDecimalJoinKeysKeepTheirValues) {
+  const auto cpu = ExecutorDeviceType::CPU;
+  run_ddl_statement("CREATE TABLE join_ops_a (id INT, k BIGINT);");
+  ScopeGuard drop_a = [] { run_ddl_statement("DROP TABLE join_ops_a;"); };
+  run_ddl_statement("CREATE TABLE join_ops_b (id INT, k BIGINT, d DECIMAL(8,2));");
+  ScopeGuard drop_b = [] { run_ddl_statement("DROP TABLE join_ops_b;"); };
+  run_multiple_agg("INSERT INTO join_ops_a VALUES (1,-2),(2,2),(3,100),(4,NULL);", cpu);
+  run_multiple_agg("INSERT INTO join_ops_b VALUES (7,2,1.00),(8,-2,2.00),(9,NULL,NULL);",
+                   cpu);
+  ScopeGuard restore = [normalize = g_enable_join_key_normalization,
+                        reuse = g_use_query_resultset_cache] {
+    g_enable_join_key_normalization = normalize;
+    g_use_query_resultset_cache = reuse;
+  };
+  g_use_query_resultset_cache = false;
+  for (bool normalize : {false, true}) {
+    g_enable_join_key_normalization = normalize;
+    for (const auto& [condition, expected] :
+         std::vector<std::pair<std::string, std::vector<int64_t>>>{
+             {"a.k = -b.k", {17, 28}}, {"a.k = CAST(b.d AS BIGINT)", {28}}}) {
+      const auto sql =
+          "SELECT 10*a.id + b.id AS matched FROM join_ops_a a "
+          "JOIN join_ops_b b ON " +
+          condition + " ORDER BY matched;";
+      auto rows = QR::get()->runSQL(sql, cpu, true, true);
+      std::vector<int64_t> actual;
+      for (size_t i = 0; i < rows->rowCount(); ++i) {
+        actual.push_back(v<int64_t>(rows->getNextRow(false, false).at(0)));
+      }
+      EXPECT_EQ(expected, actual) << sql << " normalization=" << normalize;
+    }
+  }
+}
+
+TEST_F(Select, MixedJoinKeysKeepSqlComparisonTypes) {
+  SKIP_WITH_TEMP_TABLES();
+  const auto cpu = ExecutorDeviceType::CPU;
+  const auto drop = [] {
+    run_ddl_statement("DROP TABLE IF EXISTS mixed_key_probe;");
+    run_ddl_statement("DROP TABLE IF EXISTS mixed_key_build;");
+  };
+  drop();
+  ScopeGuard cleanup = drop;
+  run_ddl_statement("CREATE TABLE mixed_key_probe (i INT, d DATE);");
+  run_ddl_statement(
+      "CREATE TABLE mixed_key_build (j BIGINT, s SMALLINT, f DOUBLE, t TIMESTAMP);");
+  run_multiple_agg(
+      "INSERT INTO mixed_key_probe VALUES "
+      "(1,'2020-01-01'),(2,'2020-01-02');",
+      cpu);
+  run_multiple_agg(
+      "INSERT INTO mixed_key_build VALUES "
+      "(1,1,1.5,'2020-01-01 01:00:00'),(2,2,2.0,'2020-01-02 00:00:00');",
+      cpu);
+  const std::string comma{" FROM mixed_key_probe a, mixed_key_build b WHERE "};
+  const std::string join{" FROM mixed_key_probe a JOIN mixed_key_build b ON "};
+  ScopeGuard restore = [old = g_trivial_loop_join_threshold] {
+    g_trivial_loop_join_threshold = old;
+  };
+  for (auto dt : {cpu, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    for (const auto& from : {comma, join}) {
+      for (const auto* pred : {"a.i=b.f", "a.d=b.t"}) {
+        const auto sql = "SELECT COUNT(*)" + from + pred + ";";
+        EXPECT_EQ(int64_t(1), v<int64_t>(run_simple_agg(sql, dt))) << sql;
+      }
+    }
+  }
+  g_trivial_loop_join_threshold = 1;
+  for (auto dt : {cpu, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    for (const auto* pred : {"a.i=b.j", "a.i=b.s", "a.i=b.j AND a.i=b.s"}) {
+      const auto sql = "SELECT COUNT(*)" + comma + pred + ";";
+      const auto rows = run_multiple_agg_no_loop_join(sql, dt);
+      EXPECT_EQ(int64_t(2), v<int64_t>(rows->getNextRow(true, true).at(0))) << sql;
+    }
+#ifdef HAVE_SYSTEM_TFS
+    const auto rows = run_multiple_agg_no_loop_join(
+        "SELECT COUNT(*) FROM mixed_key_probe a JOIN TABLE(generate_series(1,2)) b "
+        "ON a.i=b.generate_series;",
+        dt);
+    EXPECT_EQ(int64_t(2), v<int64_t>(rows->getNextRow(true, true).at(0)));
+#endif
+  }
+}
+
+TEST_F(Select, MixedWidthHashJoinCountsDuplicatesOnBothInputs) {
+  SKIP_WITH_TEMP_TABLES();
+  const auto cpu = ExecutorDeviceType::CPU;
+  const auto drop = [] {
+    run_ddl_statement("DROP TABLE IF EXISTS mixed_many_a;");
+    run_ddl_statement("DROP TABLE IF EXISTS mixed_many_b;");
+  };
+  drop();
+  ScopeGuard cleanup = drop;
+  run_ddl_statement("CREATE TABLE mixed_many_a (k INT);");
+  run_ddl_statement("CREATE TABLE mixed_many_b (k BIGINT);");
+  std::vector<std::string> values;
+  for (int k = 0; k < 3000; ++k) {
+    values.push_back("(" + std::to_string(k) + "),(" + std::to_string(k) + ")");
+    if (values.size() == 250) {
+      const std::string chunk = boost::algorithm::join(values, ",");
+      for (const std::string table : {"mixed_many_a", "mixed_many_b"}) {
+        run_multiple_agg("INSERT INTO " + table + " VALUES " + chunk + ";", cpu);
+      }
+      values.clear();
+    }
+  }
+  for (auto dt : {cpu, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    const auto rows = run_multiple_agg_no_loop_join(
+        "SELECT COUNT(*) FROM mixed_many_a a, mixed_many_b b WHERE a.k=b.k;", dt);
+    EXPECT_EQ(int64_t(12000), v<int64_t>(rows->getNextRow(true, true).at(0)));
+  }
+}
+
 TEST_F(Select, CastDecimalToDecimal) {
   run_ddl_statement("DROP TABLE IF EXISTS decimal_to_decimal_test;");
   run_ddl_statement("create table decimal_to_decimal_test (id INT, val DECIMAL(10,5));");
@@ -9290,6 +10232,194 @@ TEST_F(Select, SkipFragments) {
     ExecutorDeviceType::CPU);
 }
 
+TEST_F(Select, PrefixReuseRequiresExactPhysicalWidth) {
+  const auto cpu = ExecutorDeviceType::CPU;
+  const auto session = QR::get()->getSession();
+  const auto executor = QR::get()->getExecutor();
+  ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline,
+                        reuse = g_use_query_resultset_cache] {
+    g_enable_result_reduction_pipeline = pipeline;
+    g_use_query_resultset_cache = reuse;
+  };
+  g_use_query_resultset_cache = false;
+  run_ddl_statement("CREATE TABLE prefix_width (k INT, v INT);");
+  ScopeGuard drop = [] { run_ddl_statement("DROP TABLE prefix_width;"); };
+  run_multiple_agg("INSERT INTO prefix_width VALUES (4,40),(9,90),(4,41);", cpu);
+
+  const auto project = [](std::shared_ptr<const RelAlgNode> source,
+                          const std::vector<std::string>& fields) {
+    std::vector<std::unique_ptr<const RexScalar>> exprs;
+    for (size_t i = 0; i < fields.size(); ++i) {
+      exprs.push_back(std::make_unique<RexInput>(source.get(), i));
+    }
+    return std::make_shared<RelProject>(exprs, fields, source);
+  };
+  using Rows = std::multiset<std::vector<int64_t>>;
+  const auto check = [](const ExecutionResult& result,
+                        const std::vector<std::string>& names,
+                        const Rows& expected) {
+    const auto& rows = result.getDataPtr();
+    ASSERT_TRUE(rows);
+    ASSERT_EQ(names.size(), rows->colCount());
+    ASSERT_EQ(names.size(), result.getTargetsMeta().size());
+    for (size_t i = 0; i < names.size(); ++i) {
+      EXPECT_EQ(names[i], result.getTargetsMeta()[i].get_resname());
+    }
+    rows->moveToBegin();
+    Rows actual;
+    for (size_t i = 0; i < expected.size(); ++i) {
+      const auto row = rows->getNextRow(false, false);
+      ASSERT_EQ(names.size(), row.size());
+      std::vector<int64_t> values;
+      for (const auto& cell : row) {
+        values.push_back(v<int64_t>(cell));
+      }
+      actual.insert(values);
+    }
+    EXPECT_TRUE(rows->getNextRow(false, false).empty());
+    EXPECT_EQ(expected, actual);
+    rows->moveToBegin();
+  };
+  for (const bool pipeline : {false, true}) {
+    SCOPED_TRACE(::testing::Message() << "pipeline=" << pipeline);
+    g_enable_result_reduction_pipeline = pipeline;
+    const std::string sql = "SELECT k, v FROM prefix_width;";
+    auto dag = QR::get()->getRelAlgDag(sql);
+    std::shared_ptr<const RelScan> scan;
+    for (const auto& node : dag->getNodes()) {
+      if (const auto input = std::dynamic_pointer_cast<const RelScan>(node)) {
+        ASSERT_FALSE(scan);
+        scan = input;
+      }
+    }
+    ASSERT_TRUE(scan);
+    const auto wide = project(scan, {"k", "v"});
+    const auto renamed = project(scan, {"alias_k", "alias_v"});
+    const auto narrow = project(scan, {"only_k"});
+    const auto forward = project(narrow, {"answer"});
+    ASSERT_NE(wide->toHash(), renamed->toHash());
+    RelAlgExecutor leaf(
+        executor.get(), std::move(dag), *session, QR::create_query_state(session, sql));
+    ScopeGuard finish_leaf = [&] { leaf.cleanupPostExecution(); };
+    leaf.prepareLeafExecution(leaf.computeColRangesCache(),
+                              leaf.computeStringDictionaryGenerations(),
+                              leaf.computeTableGenerations());
+    auto co = CompilationOptions::defaults(cpu);
+    co.allow_lazy_fetch = false;
+    const auto run = [&](const RaExecutionSequence& seq, const size_t index) {
+      return leaf.executeRelAlgSubSeq(
+          seq, {index, index + 1}, co, ExecutionOptions::defaults(), false, nullptr, 0);
+    };
+    RaExecutionSequence first(std::make_unique<RaExecutionDesc>(wide.get()));
+    RaExecutionSequence second(std::make_unique<RaExecutionDesc>(renamed.get()));
+    const Rows two{{4, 40}, {9, 90}, {4, 41}};
+    const auto warm = run(first, 0);
+    ASSERT_NO_FATAL_FAILURE(check(warm, {"k", "v"}, two));
+    // Different structural keys and no extracted DAG key: only prefix reuse can hit.
+    ASSERT_EQ(EMPTY_HASHED_PLAN_DAG_KEY, renamed->getQueryPlanDagHash());
+    const auto equal = run(second, 0);
+    EXPECT_EQ(pipeline, warm.getDataPtr() == equal.getDataPtr());
+    ASSERT_NO_FATAL_FAILURE(check(equal, {"alias_k", "alias_v"}, two));
+
+    RaExecutionSequence chain(forward.get(), executor.get(), false);
+    ASSERT_EQ(size_t(2), chain.size());
+    ASSERT_EQ(narrow.get(), chain.getDescriptor(0)->getBody());
+    const auto intermediate = run(chain, 0);
+    ASSERT_NE(warm.getDataPtr(), intermediate.getDataPtr());
+    const Rows one{{4}, {9}, {4}};
+    ASSERT_NO_FATAL_FAILURE(check(intermediate, {"only_k"}, one));
+    ASSERT_NO_FATAL_FAILURE(check(run(chain, 1), {"answer"}, one));
+  }
+}
+
+TEST_F(Select, ReduceLeafPreservesPartialGroupsBeforeTopN) {
+  const auto dt = ExecutorDeviceType::CPU;
+  const auto session = QR::get()->getSession();
+  auto executor = QR::get()->getExecutor();
+  std::map<int64_t, int64_t> merged;
+  for (const int leaf_id : {1, 2}) {
+    const std::string table = "reduce_leaf_" + std::to_string(leaf_id);
+    run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
+    run_ddl_statement("CREATE TABLE " + table + " (g INT, n INT);");
+    ScopeGuard drop_table = [&] { run_ddl_statement("DROP TABLE " + table + ";"); };
+    run_multiple_agg(
+        "INSERT INTO " + table + " VALUES (" + std::to_string(leaf_id) + ",101),(3,100);",
+        dt);
+    const auto sql =
+        "SELECT g, SUM(n) FROM " + table + " GROUP BY g ORDER BY 2 DESC LIMIT 1;";
+    RelAlgExecutor leaf(executor.get(),
+                        QR::get()->getRelAlgDag(sql),
+                        *session,
+                        QR::create_query_state(session, sql));
+    const auto root = leaf.getRootRelAlgNodeShPtr();
+    ASSERT_NE(nullptr, dynamic_cast<const RelSort*>(root.get()));
+    RaExecutionSequence seq(std::make_unique<RaExecutionDesc>(root.get()));
+    ScopeGuard finish_leaf = [&] { leaf.cleanupPostExecution(); };
+    leaf.prepareLeafExecution(leaf.computeColRangesCache(),
+                              leaf.computeStringDictionaryGenerations(),
+                              leaf.computeTableGenerations());
+    const auto result = leaf.executeRelAlgQuerySingleStep(
+        seq, 0, CompilationOptions::defaults(dt), ExecutionOptions::defaults(), nullptr);
+    ASSERT_EQ(MergeType::Reduce, result.merge_type);
+    const auto rows = result.result.getRows();
+    ASSERT_EQ(2U, rows->rowCount());
+    for (size_t i = 0; i < 2; ++i) {
+      auto row = rows->getNextRow(false, false);
+      ASSERT_EQ(2U, row.size());
+      merged[v<int64_t>(row[0])] += v<int64_t>(row[1]);
+    }
+  }
+  const std::map<int64_t, int64_t> expected{{1, 101}, {2, 101}, {3, 200}};
+  EXPECT_EQ(expected, merged);
+}
+
+TEST_F(Select, LeafCleanupRefreshesFragmentsAfterSuccessAndError) {
+  const auto cpu = ExecutorDeviceType::CPU;
+  const auto session = QR::get()->getSession();
+  const auto executor = QR::get()->getExecutor();
+  run_ddl_statement("CREATE TABLE leaf_lifetime (v INT) WITH (fragment_size=1);");
+  ScopeGuard drop = [] { run_ddl_statement("DROP TABLE leaf_lifetime;"); };
+  auto& catalog = session->getCatalog();
+  const shared::TableKey key{catalog.getDatabaseId(),
+                             catalog.getMetadataForTable("leaf_lifetime")->tableId};
+  const auto run_leaf = [&](const std::string& aggregate,
+                            const size_t fragments,
+                            const int64_t expected) {
+    const auto sql = "SELECT " + aggregate + "(v) FROM leaf_lifetime;";
+    RelAlgExecutor leaf(executor.get(),
+                        QR::get()->getRelAlgDag(sql),
+                        *session,
+                        QR::create_query_state(session, sql));
+    ScopeGuard finish_leaf = [&] { leaf.cleanupPostExecution(); };
+    leaf.prepareLeafExecution(leaf.computeColRangesCache(),
+                              leaf.computeStringDictionaryGenerations(),
+                              leaf.computeTableGenerations());
+    ASSERT_EQ(fragments, executor->getTableInfo(key).fragments.size());
+    const auto root = leaf.getRootRelAlgNodeShPtr();
+    RaExecutionSequence seq(std::make_unique<RaExecutionDesc>(root.get()));
+    const auto step = leaf.executeRelAlgQuerySingleStep(
+        seq, 0, CompilationOptions::defaults(cpu), ExecutionOptions::defaults(), nullptr);
+    const auto rows = step.result.getRows();
+    ASSERT_EQ(size_t(1), rows->rowCount());
+    const auto row = rows->getNextRow(false, false);
+    ASSERT_EQ(size_t(1), row.size());
+    EXPECT_EQ(expected, v<int64_t>(row.front()));
+  };
+  run_ddl_statement("INSERT INTO leaf_lifetime VALUES (2);");
+  ASSERT_NO_FATAL_FAILURE(run_leaf("SUM", 1, 2));
+  run_ddl_statement("INSERT INTO leaf_lifetime VALUES (3);");
+  try {
+    run_leaf("SINGLE_VALUE", 2, 0);
+    FAIL() << "Expected SINGLE_VALUE to reject the two distinct values";
+  } catch (const std::runtime_error& e) {
+    ASSERT_NE(std::string::npos,
+              std::string(e.what()).find("Multiple distinct values encountered"))
+        << e.what();
+  }
+  run_ddl_statement("INSERT INTO leaf_lifetime VALUES (5);");
+  ASSERT_NO_FATAL_FAILURE(run_leaf("SUM", 3, 10));
+}
+
 TEST_F(Select, PerDeviceCardinality) {
   for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
     SKIP_NO_GPU();
@@ -9346,6 +10476,311 @@ TEST_F(Select, PerDeviceCardinalityShardedTable) {
     }
   }
   run_ddl_statement("DROP TABLE IF EXISTS pdc_test;");
+}
+
+TEST_F(Select, CompactGpuColumnarProjectionCountsOnlyCopiedRows) {
+  const auto dt = ExecutorDeviceType::GPU;
+  if (skip_tests(dt)) {
+    GTEST_SKIP() << "CUDA device required";
+  }
+  SKIP_WITH_TEMP_TABLES();
+  ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline,
+                        whole = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry,
+                        cache = g_use_query_resultset_cache] {
+    g_enable_result_reduction_pipeline = pipeline;
+    g_allow_cpu_retry = whole;
+    g_allow_query_step_cpu_retry = step;
+    g_use_query_resultset_cache = cache;
+  };
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = g_use_query_resultset_cache = false;
+  run_ddl_statement("DROP TABLE IF EXISTS compact_projection_rows;");
+  run_ddl_statement("CREATE TABLE compact_projection_rows (k INT NOT NULL);");
+  ScopeGuard drop = [] { run_ddl_statement("DROP TABLE compact_projection_rows;"); };
+  run_multiple_agg("INSERT INTO compact_projection_rows VALUES (1),(2),(3),(4),(5);",
+                   ExecutorDeviceType::CPU);
+  for (const bool pipeline : {false, true}) {
+    g_enable_result_reduction_pipeline = pipeline;
+    for (const bool empty : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "pipeline=" << pipeline << " empty=" << empty);
+      auto eo = QR::defaultExecutionOptionsForRunSQL();
+      eo.output_columnar_hint = true;
+      const auto rows = QR::get()->runSQL(
+          std::string("SELECT k + 10 FROM compact_projection_rows WHERE MOD(k, 7) = ") +
+              (empty ? "6;" : "4;"),
+          CompilationOptions::defaults(dt),
+          eo);
+      ASSERT_EQ(empty ? 0u : 1u, rows->rowCount());
+      if (!empty) {
+        ASSERT_EQ(dt, rows->getDeviceType());
+        ASSERT_TRUE(rows->getQueryMemDesc().didOutputColumnar());
+        const auto row = rows->getNextRow(false, false);
+        ASSERT_EQ(1u, row.size());
+        EXPECT_EQ(14, v<int64_t>(row.front()));
+      }
+      EXPECT_TRUE(rows->getNextRow(false, false).empty());
+    }
+  }
+}
+
+TEST_F(Select, FilteredProjectionSizingPreservesRowsAcrossDispatches) {
+  run_ddl_statement("DROP TABLE IF EXISTS pdc_payload;");
+  run_ddl_statement("DROP TABLE IF EXISTS pdc_keys;");
+  run_ddl_statement("CREATE TABLE pdc_payload (id INT, k INT) WITH (FRAGMENT_SIZE=4);");
+  ScopeGuard drop_payload = [] { run_ddl_statement("DROP TABLE pdc_payload;"); };
+  run_ddl_statement("CREATE TABLE pdc_keys (k INT, v INT);");
+  ScopeGuard drop_keys = [] { run_ddl_statement("DROP TABLE pdc_keys;"); };
+  run_multiple_agg(
+      "INSERT INTO pdc_payload VALUES "
+      "(1,1),(2,1),(3,1),(4,1),(5,2),(6,3),(7,3),(8,3);",
+      ExecutorDeviceType::CPU);
+  run_multiple_agg("INSERT INTO pdc_keys VALUES (1,1),(1,2),(1,3),(2,4);",
+                   ExecutorDeviceType::CPU);
+  ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline,
+                        whole = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry] {
+    g_enable_result_reduction_pipeline = pipeline;
+    g_allow_cpu_retry = whole;
+    g_allow_query_step_cpu_retry = step;
+  };
+  g_allow_cpu_retry = false;
+  g_allow_query_step_cpu_retry = false;
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    for (bool pipeline : {false, true}) {
+      g_enable_result_reduction_pipeline = pipeline;
+      const auto check = [&](const std::string& sql,
+                             std::vector<int64_t> expected,
+                             bool multifrag,
+                             bool ordered) {
+        SCOPED_TRACE(::testing::Message() << sql << " device=" << dt << " pipeline="
+                                          << pipeline << " multifrag=" << multifrag);
+        auto eo = QR::defaultExecutionOptionsForRunSQL();
+        eo.allow_multifrag = multifrag;
+        const auto result = QR::get()->runSQL(sql, CompilationOptions::defaults(dt), eo);
+        std::vector<int64_t> actual;
+        for (size_t i = 0; i < result->rowCount(); ++i) {
+          const auto row = result->getNextRow(true, true);
+          ASSERT_EQ(size_t(1), row.size());
+          actual.push_back(v<int64_t>(row.front()));
+        }
+        if (!ordered) {
+          std::sort(actual.begin(), actual.end());
+        }
+        EXPECT_EQ(expected, actual);
+      };
+      check("SELECT id FROM pdc_payload WHERE k<=2;", {1, 2, 3, 4, 5}, false, false);
+      check("SELECT id FROM pdc_payload WHERE k<=2 ORDER BY id DESC;",
+            {5, 4, 3, 2, 1},
+            true,
+            true);
+      check(
+          "SELECT p.id*10+b.v FROM pdc_payload p JOIN pdc_keys b ON p.k=b.k "
+          "WHERE p.k<=2;",
+          {11, 12, 13, 21, 22, 23, 31, 32, 33, 41, 42, 43, 54},
+          true,
+          false);
+    }
+  }
+}
+
+TEST_F(Select, KernelPerFragmentSemiAntiBumpProjection) {
+  if (skip_tests(ExecutorDeviceType::GPU)) {
+    GTEST_SKIP() << "requires native GPU";
+  }
+  run_ddl_statement("CREATE TABLE kpf_o (id INT, k INT) WITH (FRAGMENT_SIZE=2);");
+  ScopeGuard outer = [] { run_ddl_statement("DROP TABLE kpf_o;"); };
+  run_ddl_statement("CREATE TABLE kpf_i (k INT);");
+  ScopeGuard inner = [] { run_ddl_statement("DROP TABLE kpf_i;"); };
+  run_multiple_agg("INSERT INTO kpf_o VALUES (1,1),(2,1),(3,2),(4,3),(5,4);",
+                   ExecutorDeviceType::CPU);
+  run_multiple_agg("INSERT INTO kpf_i VALUES (1),(3),(1);", ExecutorDeviceType::CPU);
+  ScopeGuard restore = [retry = g_enable_gpu_oom_retry_policy,
+                        bump = g_enable_bump_allocator,
+                        cpu = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry,
+                        cache = g_use_query_resultset_cache,
+                        pipeline = g_enable_result_reduction_pipeline] {
+    g_enable_gpu_oom_retry_policy = retry;
+    g_enable_bump_allocator = bump;
+    g_allow_cpu_retry = cpu;
+    g_allow_query_step_cpu_retry = step;
+    g_use_query_resultset_cache = cache;
+    g_enable_result_reduction_pipeline = pipeline;
+  };
+  g_enable_bump_allocator = true;
+  g_enable_result_reduction_pipeline = g_use_query_resultset_cache = g_allow_cpu_retry =
+      g_allow_query_step_cpu_retry = false;
+  auto eo = QR::defaultExecutionOptionsForRunSQL();
+  eo.allow_multifrag = false;
+  eo.output_columnar_hint = false;
+  eo.max_gpu_kernel_concurrency = 1;
+  const auto gpu = ExecutorDeviceType::GPU;
+  const auto co = CompilationOptions::defaults(gpu);
+  // EXISTS can lower to INNER/LEFT, so also execute the actual SEMI/ANTI operators.
+  // The projection references only the probe table and is valid for both join types.
+  auto plan = QR::get()->getCalcitePlan(
+      "SELECT o.id FROM kpf_o o JOIN kpf_i i ON o.k=i.k;", false, true, false);
+  const auto plan_row = plan->getNextRow(true, false);
+  ASSERT_EQ(1u, plan_row.size());
+  rapidjson::Document native;
+  native.Parse(boost::get<std::string>(v<NullableString>(plan_row.front())).c_str());
+  ASSERT_FALSE(native.HasParseError());
+  ASSERT_TRUE(native.HasMember("rels") && native["rels"].IsArray());
+  rapidjson::Value* join_type = nullptr;
+  for (auto& rel : native["rels"].GetArray()) {
+    if (rel.HasMember("joinType")) {
+      ASSERT_EQ(nullptr, join_type);
+      join_type = &rel["joinType"];
+    }
+  }
+  ASSERT_NE(nullptr, join_type);
+  ASSERT_STREQ("inner", join_type->GetString());
+  const auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+  for (const bool retry : {false, true}) {
+    g_enable_gpu_oom_retry_policy = retry;
+    for (const bool anti : {false, true}) {
+      const auto sql = std::string("SELECT o.id FROM kpf_o o WHERE ") +
+                       (anti ? "NOT " : "") +
+                       "EXISTS (SELECT 1 FROM kpf_i i WHERE i.k=o.k);";
+      const auto check = [&](const ResultSetPtr& rows) {
+        ASSERT_EQ(gpu, rows->getDeviceType());
+        ASSERT_EQ(QueryDescriptionType::Projection,
+                  rows->getQueryMemDesc().getQueryDescriptionType());
+        std::vector<int64_t> ids;
+        for (size_t i = 0; i < rows->rowCount(); ++i) {
+          const auto row = rows->getNextRow(false, false);
+          ASSERT_EQ(1u, row.size());
+          ids.push_back(v<int64_t>(row.front()));
+        }
+        std::sort(ids.begin(), ids.end());
+        EXPECT_EQ(anti ? (std::vector<int64_t>{3, 5}) : (std::vector<int64_t>{1, 2, 4}),
+                  ids);
+      };
+      check(QR::get()->runSQL(sql, co, eo));
+      join_type->SetString(anti ? "anti" : "semi", native.GetAllocator());
+      rapidjson::StringBuffer buffer;
+      rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+      native.Accept(writer);
+      RelAlgExecutor ra(executor.get(), buffer.GetString(), *QR::get()->getSession());
+      check(ra.executeRelAlgQuery(co, eo, false, false, nullptr).getRows());
+    }
+  }
+}
+
+TEST_F(Select, HashQualifierOrderUsesFirstEquivalenceUnlessRanked) {
+  run_ddl_statement("CREATE TABLE qual_probe (a INT, b INT);");
+  ScopeGuard drop_probe = [] { run_ddl_statement("DROP TABLE qual_probe;"); };
+  run_ddl_statement("CREATE TABLE qual_build (a INT, b INT);");
+  ScopeGuard drop_build = [] { run_ddl_statement("DROP TABLE qual_build;"); };
+  const auto cpu = ExecutorDeviceType::CPU;
+  run_multiple_agg("INSERT INTO qual_probe VALUES (NULL,20),(1,10),(1,30),(3,30);", cpu);
+  run_multiple_agg("INSERT INTO qual_build VALUES (NULL,20),(1,10),(2,11),(3,30);", cpu);
+  ScopeGuard restore = [ranked = g_enable_ranked_bitmap_hashjoin,
+                        reorder = g_from_table_reordering,
+                        cache = g_use_query_resultset_cache] {
+    g_enable_ranked_bitmap_hashjoin = ranked;
+    g_from_table_reordering = reorder;
+    g_use_query_resultset_cache = cache;
+  };
+  g_from_table_reordering = g_use_query_resultset_cache = false;
+  const std::string sql =
+      "SELECT COUNT(*) FROM qual_probe p JOIN qual_build b "
+      "ON p.a IS NOT DISTINCT FROM b.a AND p.b = b.b;";
+  for (const bool ranked : {false, true}) {
+    g_enable_ranked_bitmap_hashjoin = ranked;
+    auto explain = QR::get()->runSelectQuery(sql, cpu, true, false, true)->getRows();
+    auto row = explain->getNextRow(true, true);
+    ASSERT_EQ(1u, row.size());
+    const auto ir = boost::get<std::string>(v<NullableString>(row.front()));
+    EXPECT_EQ(!ranked, ir.find("@hash_join_idx_bitwise(") != std::string::npos);
+    EXPECT_EQ(3, v<int64_t>(run_simple_agg(sql, cpu)));
+  }
+}
+
+TEST_F(Select, LargestMiddleInputDoesNotSwapLeftJoinSides) {
+  const auto cpu = ExecutorDeviceType::CPU;
+  run_ddl_statement("CREATE TABLE reorder_a (k INT, x INT);");
+  ScopeGuard drop_a = [] { run_ddl_statement("DROP TABLE reorder_a;"); };
+  run_ddl_statement("CREATE TABLE reorder_b (k INT, j INT);");
+  ScopeGuard drop_b = [] { run_ddl_statement("DROP TABLE reorder_b;"); };
+  run_ddl_statement("CREATE TABLE reorder_c (j INT, y INT);");
+  ScopeGuard drop_c = [] { run_ddl_statement("DROP TABLE reorder_c;"); };
+  run_multiple_agg("INSERT INTO reorder_a VALUES (1,10),(2,20);", cpu);
+  run_multiple_agg("INSERT INTO reorder_b VALUES (1,1),(1,2),(2,NULL),(3,1),(4,2);", cpu);
+  run_multiple_agg("INSERT INTO reorder_c VALUES (1,70),(1,71);", cpu);
+  ScopeGuard restore = [reorder = g_from_table_reordering,
+                        cache = g_use_query_resultset_cache] {
+    g_from_table_reordering = reorder;
+    g_use_query_resultset_cache = cache;
+  };
+  g_use_query_resultset_cache = false;
+  for (bool reorder : {false, true}) {
+    g_from_table_reordering = reorder;
+    auto result = run_multiple_agg(
+        "SELECT a.x, COALESCE(c.y,-1) AS y FROM reorder_a a JOIN reorder_b b ON a.k=b.k "
+        "LEFT JOIN reorder_c c ON b.j=c.j ORDER BY a.x,y;",
+        cpu);
+    std::vector<std::pair<int64_t, int64_t>> actual;
+    for (size_t i = 0; i < result->rowCount(); ++i) {
+      const auto row = result->getNextRow(false, false);
+      actual.emplace_back(v<int64_t>(row.at(0)), v<int64_t>(row.at(1)));
+    }
+    EXPECT_EQ((std::vector<std::pair<int64_t, int64_t>>{
+                  {10, -1}, {10, 70}, {10, 71}, {20, -1}}),
+              actual);
+  }
+}
+
+TEST_F(Select, InnerLoopJoinEvaluatesNullableConditionOnce) {
+  run_ddl_statement("CREATE TABLE loop_a (k INT, x INT);");
+  ScopeGuard drop_a = [] { run_ddl_statement("DROP TABLE loop_a;"); };
+  run_ddl_statement("CREATE TABLE loop_b (k INT, y INT);");
+  ScopeGuard drop_b = [] { run_ddl_statement("DROP TABLE loop_b;"); };
+  run_multiple_agg("INSERT INTO loop_a VALUES (1,1),(2,2),(1,NULL);",
+                   ExecutorDeviceType::CPU);
+  run_multiple_agg("INSERT INTO loop_b VALUES (1,2),(2,3),(2,NULL);",
+                   ExecutorDeviceType::CPU);
+  ScopeGuard restore = [early = g_enable_inner_loop_join_condition,
+                        cache = g_use_query_resultset_cache,
+                        whole = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry] {
+    g_enable_inner_loop_join_condition = early;
+    g_use_query_resultset_cache = cache;
+    g_allow_cpu_retry = whole;
+    g_allow_query_step_cpu_retry = step;
+  };
+  g_use_query_resultset_cache = g_allow_cpu_retry = g_allow_query_step_cpu_retry = false;
+  const std::string sql = "SELECT COUNT(*) FROM loop_a a JOIN loop_b b ON a.x < b.y";
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    for (const bool early : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "device=" << dt << " early=" << early);
+      g_enable_inner_loop_join_condition = early;
+      auto run = [dt](const std::string& query, bool explain) {
+        return QR::get()->runSelectQuery(query, dt, true, true, explain)->getRows();
+      };
+      auto row = run(sql, true)->getNextRow(true, true);
+      ASSERT_EQ(1u, row.size());
+      std::istringstream ir(boost::get<std::string>(v<NullableString>(row.front())));
+      std::string function, line;
+      std::vector<std::string> sites;
+      while (std::getline(ir, line)) {
+        if (line.find("define ") == 0) {
+          function = line.substr(line.find('@'), line.find('(') - line.find('@'));
+        } else if (line.find("call ") != std::string::npos &&
+                   line.find("@lt_int32_t_nullable(") != std::string::npos) {
+          sites.push_back(function);
+        }
+      }
+      ASSERT_EQ(1u, sites.size());
+      EXPECT_EQ(0u, sites.front().find(early ? "@row_func" : "@filter_func"));
+      EXPECT_EQ(3, v<int64_t>(run(sql, false)->getNextRow(true, true).at(0)));
+      EXPECT_EQ(
+          2,
+          v<int64_t>(run(sql + " AND a.k = b.k", false)->getNextRow(true, true).at(0)));
+    }
+  }
 }
 
 TEST_F(Select, FilteredCountallWithLimit) {
@@ -9797,6 +11232,9 @@ void import_hash_join_with_composite_text_cols_test() {
   run_multiple_agg("INSERT INTO CTX1 VALUES ('B', 'B', 'B', 'B');",
                    ExecutorDeviceType::CPU);
   run_multiple_agg("INSERT INTO CTX1 VALUES ('B', 'B', 'B', 'B');",
+                   ExecutorDeviceType::CPU);
+  // Matches both CTX2 rows on the dictionary keys, but not on the text comparison.
+  run_multiple_agg("INSERT INTO CTX1 VALUES ('other', 'A', 'A', 'A');",
                    ExecutorDeviceType::CPU);
   run_multiple_agg("INSERT INTO CTX2 VALUES ('A', 'A', 'A', 'A');",
                    ExecutorDeviceType::CPU);
@@ -11340,6 +12778,62 @@ TEST_F(Select, SparseAggregateSortMaterialization) {
   }
 }
 
+TEST_F(Select, GroupedTopNWithProjectedKey) {
+  const std::string table = "grouped_top_n_projected_key";
+  const auto drop = "DROP TABLE IF EXISTS " + table + ";";
+  run_ddl_statement(drop);
+  g_sqlite_comparator.query(drop);
+  ScopeGuard cleanup = [&] {
+    run_ddl_statement(drop);
+    g_sqlite_comparator.query(drop);
+  };
+  const auto create = "CREATE TABLE " + table + " (k INT, v DOUBLE)";
+  run_ddl_statement(create + " WITH (FRAGMENT_SIZE=2);");
+  g_sqlite_comparator.query(create + ";");
+  const auto insert = "INSERT INTO " + table +
+                      " VALUES (0, 1), (0, 2), (31, 10), (31, 20), "
+                      "(127, -5), (127, -6), (255, NULL);";
+  run_multiple_agg(insert, ExecutorDeviceType::CPU);
+  g_sqlite_comparator.query(insert);
+  ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline,
+                        columnar = g_enable_columnar_output,
+                        top_min = g_parallel_top_min,
+                        retry = g_allow_cpu_retry,
+                        step_retry = g_allow_query_step_cpu_retry] {
+    g_enable_result_reduction_pipeline = pipeline;
+    g_enable_columnar_output = columnar;
+    g_parallel_top_min = top_min;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step_retry;
+  };
+  g_enable_columnar_output = false;
+  g_allow_cpu_retry = false;
+  g_allow_query_step_cpu_retry = false;
+  // INT keys beside DOUBLE aggregates exercise the pipeline's projected-key layout.
+  for (const bool pipeline : {false, true}) {
+    g_enable_result_reduction_pipeline = pipeline;
+    for (const size_t top_min : {0, 100000}) {
+      g_parallel_top_min = top_min;
+      for (const auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+        SKIP_NO_GPU();
+        for (const std::string order : {"ASC NULLS FIRST",
+                                        "ASC NULLS LAST",
+                                        "DESC NULLS FIRST",
+                                        "DESC NULLS LAST"}) {
+          for (const int limit : {2, 10}) {
+            SCOPED_TRACE(::testing::Message()
+                         << "pipeline=" << pipeline << " top_min=" << top_min
+                         << " device=" << dt << " order=" << order << " limit=" << limit);
+            c("SELECT k, SUM(v) AS total FROM " + table + " GROUP BY k ORDER BY total " +
+                  order + " LIMIT " + std::to_string(limit) + ";",
+              dt);
+          }
+        }
+      }
+    }
+  }
+}
+
 TEST_F(Select, TopNSortWithWatchdogOn) {
   ScopeGuard reset = [top_min = g_parallel_top_min,
                       top_max = g_parallel_top_max,
@@ -11514,6 +13008,273 @@ TEST_F(Select, GroupByConstrainedByInQueryRewrite) {
       "ORDER BY n DESC;",
       dt);
   }
+}
+
+TEST_F(Select, FilteredCountCacheAgreement) {
+  const auto exec = QR::get()->getExecutor();
+  ScopeGuard restore = [enabled = g_enable_filtered_count_cache] {
+    g_enable_filtered_count_cache = enabled;
+    Executor::clearCardinalityCache();
+  };
+  g_enable_filtered_count_cache = true;
+  Executor::clearCardinalityCache();
+  const RelAlgExecutionUnit unit{
+      {InputDescriptor(1, 1, 0)}, {}, {}, {}, {}, {}, {}, nullptr, SortInfo(), 0};
+  const CardinalityCacheKey key{unit, "test filtered count agreement"};
+  exec->addToFilteredCountCache(key, {3, {{{0, 1}, 3}}});
+  exec->addToFilteredCountCache(key, {3, {{{0}, 1}, {{1}, 2}}});
+  const auto agreed = exec->getCachedFilteredCount(key);
+  ASSERT_TRUE(agreed.first);
+  EXPECT_EQ(size_t(3), agreed.second.count);
+  EXPECT_TRUE(agreed.second.per_device_cardinality.empty());
+
+  exec->addToFilteredCountCache(key, {4, {}});
+  exec->addToFilteredCountCache(key, {3, {}});
+  EXPECT_FALSE(exec->getCachedFilteredCount(key).first);
+  EXPECT_EQ(size_t(0), exec->getNumCachedFilteredCounts());
+  Executor::clearCardinalityCache();
+  exec->addToFilteredCountCache(key, {4, {}});
+  EXPECT_TRUE(exec->getCachedFilteredCount(key).first);
+}
+
+TEST_F(Select, FilteredCountCacheUsesCapturedScanExtent) {
+  SKIP_WITH_TEMP_TABLES();
+  constexpr auto cpu = ExecutorDeviceType::CPU;
+  ScopeGuard restore = [filtered = g_enable_filtered_count_cache] {
+    g_enable_filtered_count_cache = filtered;
+    Executor::clearCardinalityCache();
+    run_ddl_statement("DROP TABLE IF EXISTS count_extent;");
+  };
+  g_enable_filtered_count_cache = true;
+  Executor::clearCardinalityCache();
+  run_ddl_statement("DROP TABLE IF EXISTS count_extent;");
+  run_ddl_statement("CREATE TABLE count_extent (x INT) WITH (FRAGMENT_SIZE=2);");
+  run_multiple_agg("INSERT INTO count_extent VALUES (1),(2),(3);", cpu);
+
+  const auto exec = QR::get()->getExecutor();
+  auto& cat = QR::get()->getSession()->getCatalog();
+  const auto td = cat.getMetadataForTable("count_extent");
+  const auto cd = cat.getMetadataForColumn(td->tableId, "x");
+  const shared::TableKey table{cat.getDatabaseId(), td->tableId};
+  const auto snapshot = [&] {
+    return InputTableInfo{table, build_table_info(cat.getPhysicalTablesDescriptors(td))};
+  };
+  const auto before = snapshot();
+  ASSERT_EQ(size_t(2), before.info.fragments.size());
+  ASSERT_EQ(size_t(2), before.info.fragments[0].getPhysicalNumTuples());
+  ASSERT_EQ(size_t(1), before.info.fragments[1].getPhysicalNumTuples());
+  run_multiple_agg("INSERT INTO count_extent VALUES (4);", cpu);
+  const auto after = snapshot();
+  ASSERT_EQ(size_t(2), after.info.fragments.size());
+  ASSERT_EQ(size_t(2), after.info.fragments[0].getPhysicalNumTuples());
+  ASSERT_EQ(size_t(2), after.info.fragments[1].getPhysicalNumTuples());
+
+  const auto input =
+      std::make_shared<InputColDescriptor>(cd->columnId, table.table_id, table.db_id, 0);
+  const auto x = makeExpr<Analyzer::ColumnVar>(cd->columnType, input->getColumnKey(), 0);
+  Datum d{};
+  d.intval = 1;
+  const auto one = makeExpr<Analyzer::Constant>(SQLTypeInfo(kINT, true), false, d);
+  const auto pred = makeExpr<Analyzer::BinOper>(kBOOLEAN, kGT, kONE, x, one);
+  const RelAlgExecutionUnit unit{{input->getScanDesc()},
+                                 {input},
+                                 {pred},
+                                 {},
+                                 {},
+                                 {nullptr},
+                                 {x.get()},
+                                 nullptr,
+                                 SortInfo(),
+                                 0};
+  const auto count =
+      makeExpr<Analyzer::AggExpr>(SQLTypeInfo(g_bigint_count ? kBIGINT : kINT, false),
+                                  kCOUNT,
+                                  nullptr,
+                                  false,
+                                  nullptr);
+  const auto count_unit = unit.createCountAllExecutionUnit(count.get());
+  const auto key = [&](const InputTableInfo& captured) {
+    return make_filtered_count_cache_key(
+        unit, count_unit, {captured}, CompilationOptions::defaults(cpu), exec.get(), {});
+  };
+
+  // Both keys read the same post-INSERT epoch. Only their captured inputs differ.
+  const auto before_key = key(before);
+  const auto after_key = key(after);
+  ASSERT_TRUE(before_key && after_key);
+  exec->addToFilteredCountCache(*before_key, {2, {}});
+  ASSERT_TRUE(exec->getCachedFilteredCount(*before_key).first);
+  ASSERT_FALSE(exec->getCachedFilteredCount(*after_key).first);
+  exec->addToFilteredCountCache(*after_key, {3, {}});
+  const auto unchanged = key(snapshot());
+  ASSERT_TRUE(unchanged);
+  const auto hit = exec->getCachedFilteredCount(*unchanged);
+  ASSERT_TRUE(hit.first);
+  EXPECT_EQ(size_t(3), hit.second.count);
+
+  // Detached metadata only: equal total to 'before', different fragment extents.
+  auto redistributed = before;
+  redistributed.info.fragments[0].setPhysicalNumTuples(1);
+  redistributed.info.fragments[1].setPhysicalNumTuples(2);
+  const auto redistributed_key = key(redistributed);
+  ASSERT_TRUE(redistributed_key);
+  EXPECT_FALSE(exec->getCachedFilteredCount(*redistributed_key).first);
+}
+
+TEST_F(Select, FilteredCountCachePolicy) {
+  SKIP_WITH_TEMP_TABLES();
+  constexpr auto cpu = ExecutorDeviceType::CPU;
+  const auto exec = QR::get()->getExecutor();
+  ScopeGuard restore = [filtered = g_enable_filtered_count_cache,
+                        estimator = g_use_estimator_result_cache,
+                        reuse = g_use_query_resultset_cache] {
+    g_enable_filtered_count_cache = filtered;
+    g_use_estimator_result_cache = estimator;
+    g_use_query_resultset_cache = reuse;
+    Executor::clearCardinalityCache();
+    run_ddl_statement("DROP TABLE IF EXISTS preflight_policy;");
+    run_ddl_statement("DROP TABLE IF EXISTS preflight_unversioned;");
+  };
+  g_use_query_resultset_cache = false;
+  run_ddl_statement("DROP TABLE IF EXISTS preflight_policy;");
+  run_ddl_statement("DROP TABLE IF EXISTS preflight_unversioned;");
+  run_ddl_statement("CREATE TABLE preflight_policy (x INT);");
+  run_ddl_statement("CREATE TEMPORARY TABLE preflight_unversioned (x INT);");
+  run_multiple_agg("INSERT INTO preflight_policy VALUES (NULL),(1),(2),(3);", cpu);
+  run_multiple_agg("INSERT INTO preflight_unversioned VALUES (2),(3);", cpu);
+  Executor::clearCardinalityCache();
+  const auto check =
+      [&](const char* phase, const char* sql, const std::vector<int64_t>& expected) {
+        LOG(INFO) << "filtered count policy begin: " << phase;
+        const auto result = run_multiple_agg(sql, cpu);
+        std::vector<int64_t> actual;
+        for (;;) {
+          const auto row = result->getNextRow(false, false);
+          if (row.empty()) {
+            break;
+          }
+          ASSERT_EQ(size_t(1), row.size());
+          actual.push_back(v<int64_t>(row.front()));
+        }
+        std::sort(actual.begin(), actual.end());
+        EXPECT_EQ(expected, actual) << phase;
+        LOG(INFO) << "filtered count policy end: " << phase;
+      };
+  constexpr auto projection = "SELECT x FROM preflight_policy WHERE x > 1;";
+  EXPECT_FALSE(g_enable_filtered_count_cache);
+  g_enable_filtered_count_cache = false;
+  g_use_estimator_result_cache = true;
+  check("off-first", projection, {2, 3});
+  check("off-repeat", projection, {2, 3});
+  EXPECT_EQ(size_t(0), exec->getNumCachedFilteredCounts());
+  g_use_estimator_result_cache = false;
+  g_enable_filtered_count_cache = true;
+  check("on-first", projection, {2, 3});
+  check("on-repeat", projection, {2, 3});
+  EXPECT_EQ(size_t(1), exec->getNumCachedFilteredCounts());
+  EXPECT_EQ(size_t(0), exec->getNumCachedCardinality());
+
+  g_enable_filtered_count_cache = false;
+  run_multiple_agg("INSERT INTO preflight_policy VALUES (4);", cpu);
+  g_enable_filtered_count_cache = true;
+  check("after-insert", projection, {2, 3, 4});
+  check("after-insert-repeat", projection, {2, 3, 4});
+  run_multiple_agg("UPDATE preflight_policy SET x = 0 WHERE x = 3;", cpu);
+  check("after-update", projection, {2, 4});
+  check("after-update-repeat", projection, {2, 4});
+
+  Executor::clearCardinalityCache();
+  constexpr auto temporary = "SELECT x FROM preflight_unversioned WHERE x > 1;";
+  check("temp-first", temporary, {2, 3});
+  check("temp-repeat", temporary, {2, 3});
+  EXPECT_EQ(size_t(0), exec->getNumCachedFilteredCounts());
+  check("no-qual-scan", "SELECT x FROM preflight_unversioned;", {2, 3});
+  check("no-qual-product",
+        "SELECT a.x FROM preflight_unversioned a CROSS JOIN preflight_unversioned b;",
+        {2, 2, 3, 3});
+  EXPECT_EQ(size_t(0), exec->getNumCachedFilteredCounts());
+}
+
+TEST_F(Select, EpochResetEvictsEstimatesWithFilteredCountCacheOff) {
+  SKIP_WITH_TEMP_TABLES();
+  constexpr auto cpu = ExecutorDeviceType::CPU;
+  const auto exec = QR::get()->getExecutor();
+  ScopeGuard restore = [filtered = g_enable_filtered_count_cache,
+                        estimator = g_use_estimator_result_cache,
+                        reuse = g_use_query_resultset_cache] {
+    g_enable_filtered_count_cache = filtered;
+    g_use_estimator_result_cache = estimator;
+    g_use_query_resultset_cache = reuse;
+    Executor::clearCardinalityCache();
+    run_ddl_statement("DROP TABLE IF EXISTS count_epoch_a;");
+    run_ddl_statement("DROP TABLE IF EXISTS count_epoch_b;");
+  };
+  g_enable_filtered_count_cache = false;
+  g_use_estimator_result_cache = true;
+  g_use_query_resultset_cache = false;
+  run_ddl_statement("DROP TABLE IF EXISTS count_epoch_a;");
+  run_ddl_statement("DROP TABLE IF EXISTS count_epoch_b;");
+  run_ddl_statement("CREATE TABLE count_epoch_a (x INT) WITH (MAX_ROLLBACK_EPOCHS=2);");
+  run_ddl_statement("CREATE TABLE count_epoch_b (x INT);");
+  run_multiple_agg("INSERT INTO count_epoch_a VALUES (1),(2);", cpu);
+  run_multiple_agg("INSERT INTO count_epoch_b VALUES (1),(2),(3);", cpu);
+
+  const auto product = run_multiple_agg(
+      "SELECT 10*a.x+b.x FROM count_epoch_a a CROSS JOIN count_epoch_b b;", cpu);
+  std::vector<int64_t> pairs;
+  for (auto row = product->getNextRow(false, false); !row.empty();
+       row = product->getNextRow(false, false)) {
+    pairs.push_back(v<int64_t>(row.front()));
+  }
+  std::sort(pairs.begin(), pairs.end());
+  EXPECT_EQ((std::vector<int64_t>{11, 12, 13, 21, 22, 23}), pairs);
+
+  auto& cat = QR::get()->getSession()->getCatalog();
+  const auto db = cat.getDatabaseId();
+  const auto a = cat.getMetadataForTable("count_epoch_a", false)->tableId;
+  const auto b = cat.getMetadataForTable("count_epoch_b", false)->tableId;
+  const auto key = [db](int table_id) {
+    const RelAlgExecutionUnit unit{{InputDescriptor(db, table_id, 0)},
+                                   {},
+                                   {},
+                                   {},
+                                   {},
+                                   {},
+                                   {},
+                                   nullptr,
+                                   SortInfo(),
+                                   0};
+    return CardinalityCacheKey{unit};
+  };
+  const auto affected = key(a);
+  const auto unrelated = key(b);
+  const auto epochs = cat.getTableEpochs(db, a);
+  ASSERT_EQ(size_t(1), epochs.size());
+  Executor::clearCardinalityCache();
+  exec->addToCardinalityCache(unrelated, 17);
+  for (bool batch : {false, true}) {
+    SCOPED_TRACE(batch ? "setTableEpochs" : "setTableEpoch");
+    run_multiple_agg("INSERT INTO count_epoch_a VALUES (9);", cpu);
+    exec->addToCardinalityCache(affected, 13);
+    ASSERT_EQ(std::make_pair(true, size_t(13)), exec->getCachedCardinality(affected));
+    ASSERT_EQ(std::make_pair(true, size_t(17)), exec->getCachedCardinality(unrelated));
+    {
+      // SQL ALTER clears caches before the catalog call; exercise the epoch RPC path.
+      auto schema_lock = lockmgr::TableSchemaLockMgr::getWriteLockForTable({db, a});
+      auto data_lock = lockmgr::TableDataLockMgr::getWriteLockForTable({db, a});
+      if (batch) {
+        cat.setTableEpochs(db, epochs);
+      } else {
+        cat.setTableEpoch(db, a, epochs.front().table_epoch);
+      }
+    }
+    EXPECT_FALSE(exec->getCachedCardinality(affected).first);
+    EXPECT_EQ(std::make_pair(true, size_t(17)), exec->getCachedCardinality(unrelated));
+    EXPECT_EQ(int64_t(3),
+              v<int64_t>(run_simple_agg("SELECT SUM(x) FROM count_epoch_a;", cpu)));
+  }
+  Executor::clearCardinalityCache();
+  EXPECT_FALSE(exec->getCachedCardinality(unrelated).first);
 }
 
 TEST_F(Select, GroupByCardinalityCacheInvalidation) {
@@ -12173,6 +13934,2163 @@ TEST_F(Select, Subqueries) {
   }
 }
 
+namespace {
+
+class ResultReductionPipelineTestMode {
+ public:
+  ResultReductionPipelineTestMode()
+      : orig_result_reduction_pipeline_(g_enable_result_reduction_pipeline)
+      , orig_cpu_retry_(g_allow_cpu_retry)
+      , orig_step_cpu_retry_(g_allow_query_step_cpu_retry) {
+    g_enable_result_reduction_pipeline = true;
+    g_allow_cpu_retry = false;
+    g_allow_query_step_cpu_retry = false;
+  }
+
+  ~ResultReductionPipelineTestMode() {
+    g_enable_result_reduction_pipeline = orig_result_reduction_pipeline_;
+    g_allow_cpu_retry = orig_cpu_retry_;
+    g_allow_query_step_cpu_retry = orig_step_cpu_retry_;
+  }
+
+ private:
+  const bool orig_result_reduction_pipeline_;
+  const bool orig_cpu_retry_;
+  const bool orig_step_cpu_retry_;
+};
+
+class BitmapHashJoinTestMode {
+ public:
+  BitmapHashJoinTestMode() : original_(g_enable_bitmap_hashjoin) {
+    BitmapJoinHashTable::invalidateCache();
+    g_enable_bitmap_hashjoin = true;
+  }
+
+  ~BitmapHashJoinTestMode() {
+    BitmapJoinHashTable::invalidateCache();
+    g_enable_bitmap_hashjoin = original_;
+  }
+
+ private:
+  const bool original_;
+};
+
+class RankedBitmapHashJoinTestMode {
+ public:
+  RankedBitmapHashJoinTestMode() : original_(g_enable_ranked_bitmap_hashjoin) {
+    RankedBitmapJoinHashTable::invalidateCache();
+    g_enable_ranked_bitmap_hashjoin = true;
+  }
+
+  ~RankedBitmapHashJoinTestMode() {
+    RankedBitmapJoinHashTable::invalidateCache();
+    g_enable_ranked_bitmap_hashjoin = original_;
+  }
+
+ private:
+  const bool original_;
+};
+
+class ExperimentalConstraintTrustTestMode {
+ public:
+  ExperimentalConstraintTrustTestMode(const bool enable_rewrites,
+                                      const bool trust_unenforced_constraints)
+      : original_enable_rewrites_(g_enable_experimental_query_rewrites)
+      , original_trust_unenforced_constraints_(g_trust_unenforced_table_constraints) {
+    g_enable_experimental_query_rewrites = enable_rewrites;
+    g_trust_unenforced_table_constraints = trust_unenforced_constraints;
+  }
+
+  ~ExperimentalConstraintTrustTestMode() {
+    g_enable_experimental_query_rewrites = original_enable_rewrites_;
+    g_trust_unenforced_table_constraints = original_trust_unenforced_constraints_;
+  }
+
+ private:
+  const bool original_enable_rewrites_;
+  const bool original_trust_unenforced_constraints_;
+};
+
+void assertInt64RowsEqual(const std::shared_ptr<ResultSet>& rows,
+                          const std::vector<std::vector<int64_t>>& expected);
+void assertInt64RowSetEqual(const std::shared_ptr<ResultSet>& rows,
+                            std::vector<std::vector<int64_t>> expected);
+
+TEST(MultiGpuGroupBy, MergeSplitKeys) {
+#ifndef HAVE_CUDA
+  GTEST_SKIP() << "Requires a CUDA build";
+#else
+  const auto* mgr = QR::get()->getSession()->getCatalog().getDataMgr().getCudaMgr();
+  if (!mgr || mgr->getDeviceCount() < 2) {
+    GTEST_SKIP() << "Requires at least two visible GPUs";
+  }
+  ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline,
+                        partitioned = g_enable_partitioned_baseline_gpu_reduction,
+                        retry = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry,
+                        reuse = g_use_query_resultset_cache,
+                        columnar = g_enable_columnar_output,
+                        devices = g_max_num_gpu_per_query] {
+    g_enable_result_reduction_pipeline = pipeline;
+    g_enable_partitioned_baseline_gpu_reduction = partitioned;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step;
+    g_use_query_resultset_cache = reuse;
+    g_enable_columnar_output = columnar;
+    g_max_num_gpu_per_query = devices;
+  };
+  g_enable_partitioned_baseline_gpu_reduction = false;
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = false;
+  g_use_query_resultset_cache = g_enable_columnar_output = false;
+  g_max_num_gpu_per_query = 2;
+
+  const std::string table{"gpu_merge_split_keys"};
+  const auto drop = "DROP TABLE IF EXISTS " + table + ";";
+  run_ddl_statement(drop);
+  ScopeGuard cleanup = [&] { run_ddl_statement(drop); };
+  run_ddl_statement(
+      "CREATE TABLE " + table +
+      "(k BIGINT NOT NULL, h INT NOT NULL, s INT NOT NULL, v BIGINT NOT NULL)"
+      " WITH (FRAGMENT_SIZE=4);");
+  // (7,11) and (7,22) are common; the other three groups are fragment-local.
+  run_multiple_agg(
+      "INSERT INTO " + table +
+          " VALUES (7,11,0,1),(7,11,0,2),(7,22,20000,4),(1000000007,33,0,8);",
+      ExecutorDeviceType::CPU);
+  run_multiple_agg(
+      "INSERT INTO " + table +
+          " VALUES (7,11,0,16),(7,22,20000,32),(7,44,20000,64),(-1000000007,55,0,128);",
+      ExecutorDeviceType::CPU);
+
+  for (const bool pipeline : {false, true}) {
+    g_enable_result_reduction_pipeline = pipeline;
+    const auto check = [&](const char* label,
+                           const std::string& sql,
+                           QueryDescriptionType layout,
+                           std::vector<std::vector<int64_t>> expected) {
+      SCOPED_TRACE(::testing::Message() << sql << " pipeline=" << pipeline);
+      LOG(INFO) << "MultiGpuGroupBy BEGIN " << label << " pipeline=" << int(pipeline);
+      const auto rows = run_multiple_agg(sql, ExecutorDeviceType::GPU);
+      ASSERT_TRUE(rows);
+      const auto& qmd = rows->getQueryMemDesc();
+      ASSERT_EQ(layout, qmd.getQueryDescriptionType());
+      if (layout == QueryDescriptionType::GroupByBaselineHash) {
+        EXPECT_EQ(2u, qmd.getGroupbyColCount());
+        if (!pipeline) {
+          EXPECT_FALSE(rows->isBaselineHashDenseForReduction());
+        }
+      } else if (layout == QueryDescriptionType::GroupByPerfectHash) {
+        EXPECT_TRUE(qmd.hasKeylessHash());
+        EXPECT_EQ(1u, qmd.getGroupbyColCount());
+        EXPECT_EQ(20000, qmd.getMaxVal() - qmd.getMinVal());
+      }
+      std::vector<ResultSet::DeviceRowwiseBufferFragment> fragments;
+      const bool retained = rows->getDeviceRowwiseBufferFragments(fragments);
+      if (!pipeline) {
+        EXPECT_FALSE(retained);
+      }
+      EXPECT_FALSE(rows->isEmpty());
+      ASSERT_NO_FATAL_FAILURE(assertInt64RowSetEqual(rows, std::move(expected)));
+      EXPECT_TRUE(rows->getNextRow(true, true).empty());
+      LOG(INFO) << "MultiGpuGroupBy END " << label << " pipeline=" << int(pipeline)
+                << " dense=" << rows->isBaselineHashDenseForReduction()
+                << " retained=" << retained << " entries=" << rows->entryCount();
+    };
+    const auto baseline = QueryDescriptionType::GroupByBaselineHash;
+    const auto groups = " FROM " + table + " GROUP BY k,h;";
+    check("all_keys",
+          "SELECT k,h,COUNT(*),SUM(v)" + groups,
+          baseline,
+          {{7, 11, 3, 19},
+           {7, 22, 2, 36},
+           {7, 44, 1, 64},
+           {1000000007, 33, 1, 8},
+           {-1000000007, 55, 1, 128}});
+    check(
+        "hidden_key",
+        "SELECT k,COUNT(*),SUM(v)" + groups,
+        baseline,
+        {{7, 3, 19}, {7, 2, 36}, {7, 1, 64}, {1000000007, 1, 8}, {-1000000007, 1, 128}});
+    check("keyless",
+          "SELECT COUNT(*), SUM(v) FROM " + table + " GROUP BY s;",
+          QueryDescriptionType::GroupByPerfectHash,
+          {{5, 155}, {3, 100}});
+  }
+#endif
+}
+
+TEST_F(Select, GpuSharedMemoryKeyedAndReductionPolicies) {
+  constexpr auto gpu = ExecutorDeviceType::GPU;
+  if (skip_tests(gpu)) {
+    GTEST_SKIP() << "requires a GPU";
+  }
+  ResultReductionPipelineTestMode strict_gpu;
+  ScopeGuard restore = [columnar = g_enable_columnar_output,
+                        reuse = g_use_query_resultset_cache,
+                        grouped = g_enable_smem_group_by,
+                        non_count = g_enable_smem_grouped_non_count_agg,
+                        keyed = g_enable_smem_keyed_group_by,
+                        scalar = g_enable_smem_non_grouped_agg,
+                        threshold = g_gpu_smem_threshold] {
+    g_enable_columnar_output = columnar;
+    g_use_query_resultset_cache = reuse;
+    g_enable_smem_group_by = grouped;
+    g_enable_smem_grouped_non_count_agg = non_count;
+    g_enable_smem_keyed_group_by = keyed;
+    g_enable_smem_non_grouped_agg = scalar;
+    g_gpu_smem_threshold = threshold;
+  };
+  g_enable_columnar_output = g_use_query_resultset_cache = false;
+  g_enable_smem_group_by = g_enable_smem_non_grouped_agg = true;
+  g_gpu_smem_threshold = 0;
+  const std::string table = "test_gpu_smem_policy";
+  run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
+  ScopeGuard drop = [&] { run_ddl_statement("DROP TABLE IF EXISTS " + table + ";"); };
+  run_ddl_statement("CREATE TABLE " + table +
+                    "(k SMALLINT NOT NULL, v BIGINT, j INT NOT NULL);");
+  run_multiple_agg(
+      "INSERT INTO " + table + " VALUES (0,3,17), (0,7,19), (1,NULL,5), (2,-2,11);",
+      ExecutorDeviceType::CPU);
+
+  const auto check = [&](const std::string& sql,
+                         std::optional<bool> keyless,
+                         bool shared,
+                         std::vector<std::vector<int64_t>> expected) {
+    SCOPED_TRACE(sql);
+    const auto rows = run_multiple_agg(sql, gpu);
+    ASSERT_TRUE(rows);
+    ASSERT_EQ(gpu, rows->getDeviceType());
+    const auto& desc = rows->getQueryMemDesc();
+    if (keyless.has_value()) {
+      ASSERT_EQ(QueryDescriptionType::GroupByPerfectHash, desc.getQueryDescriptionType());
+      EXPECT_EQ(*keyless, desc.hasKeylessHash());
+    } else {
+      ASSERT_EQ(QueryDescriptionType::NonGroupedAggregate,
+                desc.getQueryDescriptionType());
+    }
+    EXPECT_EQ(shared, desc.isGpuSharedMemoryUsed());
+    assertInt64RowSetEqual(rows, std::move(expected));
+  };
+  const auto counts = "SELECT COUNT(v), COUNT_IF(v > 0) FROM " + table + " WHERE k < 3;";
+  const auto mixed =
+      "SELECT COUNT_IF(v > 0), SUM(v), COUNT(v) FROM " + table + " WHERE k < 3;";
+  for (bool pipeline : {false, true}) {
+    g_enable_result_reduction_pipeline = pipeline;
+    for (bool keyed : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "pipeline=" << pipeline << " keyed=" << keyed);
+      g_enable_smem_keyed_group_by = keyed;
+      // A group containing only NULL v has a zero COUNT(v); that slot cannot
+      // identify an occupied bin. COUNT(*) can serve as the keyless marker.
+      check("SELECT COUNT(v) FROM " + table + " GROUP BY k;",
+            false,
+            keyed,
+            {{0}, {1}, {2}});
+      check(
+          "SELECT COUNT(*) FROM " + table + " GROUP BY k;", true, true, {{1}, {1}, {2}});
+      check("SELECT COUNT(v) FROM " + table + " WHERE k < 3;", std::nullopt, true, {{3}});
+      check(
+          "SELECT SUM(v) FROM " + table + " WHERE k < 3;", std::nullopt, pipeline, {{8}});
+      check(counts, std::nullopt, true, {{3, 2}});
+      check(mixed, std::nullopt, pipeline, {{2, 8, 3}});
+    }
+    const auto cpu_rows = run_multiple_agg(mixed, ExecutorDeviceType::CPU);
+    ASSERT_TRUE(cpu_rows);
+    EXPECT_EQ(ExecutorDeviceType::CPU, cpu_rows->getDeviceType());
+    EXPECT_FALSE(cpu_rows->getQueryMemDesc().isGpuSharedMemoryUsed());
+    assertInt64RowSetEqual(cpu_rows, {{2, 8, 3}});
+  }
+  // More rows than one CUDA block, with the same key in different blocks.
+  g_enable_smem_grouped_non_count_agg = true;
+  std::string insert = "INSERT INTO " + table + " VALUES (0,3,17)";
+  for (size_t i = 1; i < 2048; ++i) {
+    insert += ",(0,3,17)";
+  }
+  run_multiple_agg(insert + ";", ExecutorDeviceType::CPU);
+  check("SELECT k, COUNT(v) FROM " + table + " GROUP BY k;",
+        false,
+        true,
+        {{0, 2050}, {1, 0}, {2, 1}});
+  check("SELECT k, j, COUNT(v) FROM " + table + " GROUP BY k,j;",
+        false,
+        true,
+        {{0, 17, 2049}, {0, 19, 1}, {1, 5, 0}, {2, 11, 1}});
+}
+
+TEST_F(Select, DictionaryLikeIncludesNewTransientValues) {
+  SKIP_WITH_TEMP_TABLES();
+  ScopeGuard restore = [like_cache = g_enable_query_like_cache,
+                        retry = g_allow_cpu_retry,
+                        step_retry = g_allow_query_step_cpu_retry,
+                        reuse = g_use_query_resultset_cache] {
+    g_enable_query_like_cache = like_cache;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step_retry;
+    g_use_query_resultset_cache = reuse;
+  };
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = g_use_query_resultset_cache = false;
+  const std::string drop{"DROP TABLE IF EXISTS like_transients;"};
+  run_ddl_statement(drop);
+  ScopeGuard cleanup = [&] { run_ddl_statement(drop); };
+  run_ddl_statement("CREATE TABLE like_transients (s TEXT ENCODING DICT(32));");
+  run_multiple_agg("INSERT INTO like_transients VALUES ('abc');",
+                   ExecutorDeviceType::CPU);
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    SCOPED_TRACE(dt == ExecutorDeviceType::CPU ? "CPU" : "GPU");
+    const auto count = [&](const std::string& predicate) {
+      return v<int64_t>(run_simple_agg(
+          "SELECT COUNT(*) FROM like_transients WHERE " + predicate + ";", dt));
+    };
+    for (bool cache : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "query LIKE cache=" << cache);
+      g_enable_query_like_cache = cache;
+      EXPECT_EQ(int64_t(1), count("s LIKE 'A%' OR UPPER(s) LIKE 'A%'"));
+      EXPECT_EQ(int64_t(0), count("s LIKE 'A%'"));
+      EXPECT_EQ(int64_t(1), count("UPPER(s) LIKE 'A%'"));
+      EXPECT_EQ(int64_t(1), count("s ILIKE 'A%'"));
+    }
+  }
+}
+
+TEST_F(Select, SubstringPrefixEqualityOnNotNullDictionaryColumn) {
+  SKIP_WITH_TEMP_TABLES();
+  ScopeGuard restore = [retry = g_allow_cpu_retry,
+                        step_retry = g_allow_query_step_cpu_retry,
+                        reuse = g_use_query_resultset_cache] {
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step_retry;
+    g_use_query_resultset_cache = reuse;
+  };
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = g_use_query_resultset_cache = false;
+  const std::string table{"dict_prefix_equality"};
+  const auto drop_table = [&] {
+    run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
+    g_sqlite_comparator.query("DROP TABLE IF EXISTS " + table + ";");
+  };
+  drop_table();
+  ScopeGuard drop_on_exit = [&] {
+    if (!g_keep_test_data) {
+      drop_table();
+    }
+  };
+  run_ddl_statement("CREATE TABLE " + table + " (id INT, s TEXT NOT NULL);");
+  g_sqlite_comparator.query("CREATE TABLE " + table + " (id INT, s TEXT NOT NULL);");
+  const std::vector<std::string> values{"abc",
+                                        "abcd",
+                                        "ab",
+                                        "abx",
+                                        "ABC",
+                                        "a%c",
+                                        "a_c",
+                                        "xabc",
+                                        "abc",
+                                        "alpha",
+                                        "alphabet",
+                                        "xalph%",
+                                        "a\\c",
+                                        "a\\cd"};
+  for (size_t i = 0; i < values.size(); ++i) {
+    const auto insert_query = "INSERT INTO " + table + " VALUES (" + std::to_string(i) +
+                              ", '" + values[i] + "');";
+    run_multiple_agg(insert_query, ExecutorDeviceType::CPU);
+    g_sqlite_comparator.query(insert_query);
+  }
+
+  const std::vector<std::pair<int, std::string>> prefixes{{1, "a"},
+                                                          {1, "x"},
+                                                          {2, "ab"},
+                                                          {3, "abc"},
+                                                          {4, "abcd"},
+                                                          {3, "ABC"},
+                                                          {3, "a%c"},
+                                                          {3, "a_c"},
+                                                          {3, "a\\c"},
+                                                          {4, "alph"},
+                                                          {5, "zzzzz"}};
+  for (const bool enable_rewrites : {false, true}) {
+    ExperimentalConstraintTrustTestMode rewrites(enable_rewrites, false);
+    for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+      SKIP_NO_GPU();
+      c("SELECT id FROM " + table +
+            " WHERE SUBSTRING(s, 1, 2) = 'ab' OR SUBSTRING(s, 1, 1) = 'x' ORDER BY id;",
+        "SELECT id FROM " + table +
+            " WHERE SUBSTR(s, 1, 2) = 'ab' OR SUBSTR(s, 1, 1) = 'x' ORDER BY id;",
+        dt);
+    }
+    for (const auto& [length, prefix] : prefixes) {
+      const auto predicate = [&](const std::string& substring_function) {
+        return substring_function + "(s, 1, " + std::to_string(length) + ") = '" +
+               prefix + "'";
+      };
+      for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+        SKIP_NO_GPU();
+        SCOPED_TRACE(::testing::Message() << predicate("SUBSTRING") << " device=" << dt);
+        c("SELECT id FROM " + table + " WHERE " + predicate("SUBSTRING") +
+              " ORDER BY id;",
+          "SELECT id FROM " + table + " WHERE " + predicate("SUBSTR") + " ORDER BY id;",
+          dt);
+      }
+    }
+  }
+}
+
+TEST_F(Select, PipelinedHavingOnFloatGroupKeyFiltersMatchingEntries) {
+  ResultReductionPipelineTestMode pipeline_mode;
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    c("SELECT f, COUNT(*) FROM test GROUP BY f HAVING f > 1.25;", dt);
+    c("SELECT f, SUM(x) FROM test GROUP BY f HAVING f > 1.25;", dt);
+    c("SELECT f FROM test GROUP BY f HAVING f > 1.25;", dt);
+    c("SELECT f, COUNT(*) FROM test GROUP BY f HAVING f < 1.15;", dt);
+    c("SELECT f, COUNT(*) FROM test GROUP BY f HAVING f > 1.15 AND f < 1.25;", dt);
+    c("SELECT COUNT(*), f FROM test GROUP BY f HAVING f > 1.25;", dt);
+  }
+}
+
+TEST_F(Select, PipelinedHavingOnUnsupportedEntryFilterTargetsKeepsRows) {
+  ResultReductionPipelineTestMode pipeline_mode;
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    c("SELECT f, AVG(x) FROM test GROUP BY f HAVING AVG(x) > 7.2;", dt);
+    c("SELECT f, AVG(x) FROM test GROUP BY f HAVING AVG(x) > 7.5;", dt);
+    c("SELECT f, MAX(m) FROM test GROUP BY f HAVING MAX(m) > '2014-12-13 22:23:16';", dt);
+    c("SELECT f, MAX(o) FROM test GROUP BY f HAVING MAX(o) > '1999-09-08' AND "
+      "MAX(o) < '1999-09-10' AND f > 1.25;",
+      dt);
+    c("SELECT f, MAX(n) FROM test GROUP BY f HAVING MAX(n) > '15:13:13' AND f > 1.25;",
+      dt);
+  }
+}
+
+TEST_F(Select, SegmentedTemporaryColumnsRespectFetchPlan) {
+  SKIP_WITH_TEMP_TABLES();
+  const std::string table_name{"segmented_column_fetch_plan_test"};
+  ResultReductionPipelineTestMode pipeline_mode;
+  ExperimentalConstraintTrustTestMode rewrite_mode(false, false);
+  ScopeGuard restore_output = [columnar = g_enable_columnar_output] {
+    g_enable_columnar_output = columnar;
+  };
+  for (const int fragment_size : {2, 1024}) {
+    run_ddl_statement("DROP TABLE IF EXISTS " + table_name + ";");
+    run_ddl_statement("CREATE TABLE " + table_name +
+                      " (id BIGINT NOT NULL) WITH (FRAGMENT_SIZE=" +
+                      std::to_string(fragment_size) + ");");
+    ScopeGuard drop_table = [&] {
+      if (!g_keep_test_data) {
+        run_ddl_statement("DROP TABLE IF EXISTS " + table_name + ";");
+      }
+    };
+    run_multiple_agg("INSERT INTO " + table_name +
+                         " VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9);",
+                     ExecutorDeviceType::CPU);
+    const auto scalar_input = [&](const std::string& aggregate,
+                                  const std::string& filter = "id > 2") {
+      return "SELECT " + aggregate + " AS val FROM " + table_name + " WHERE " + filter;
+    };
+    const std::vector<std::pair<std::string, std::vector<int64_t>>> inputs{
+        {scalar_input("COUNT(*)"), {7}},
+        {scalar_input("SUM(id)"), {42}},
+        {scalar_input("MIN(id)"), {3}},
+        {scalar_input("MAX(id)"), {9}},
+        {scalar_input("COUNT(*)", "id < 0"), {0}},
+        {scalar_input("MIN(id)", "id < 0"), {inline_int_null_value<int64_t>()}},
+        {"SELECT SUM(id) AS val FROM " + table_name + " GROUP BY MOD(id, 3)",
+         {12, 15, 18}},
+        {"SELECT id AS val FROM " + table_name + " ORDER BY id LIMIT 4", {1, 2, 3, 4}}};
+    for (const bool pipeline : {false, true}) {
+      g_enable_result_reduction_pipeline = pipeline;
+      for (const bool columnar : {false, true}) {
+        g_enable_columnar_output = columnar;
+        for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+          SKIP_NO_GPU();
+          for (const auto& [input, values] : inputs) {
+            for (const bool column_first : {false, true}) {
+              SCOPED_TRACE(::testing::Message()
+                           << "fragment_size=" << fragment_size << " pipeline="
+                           << pipeline << " columnar=" << columnar << " device=" << dt
+                           << " input=" << input << " column_first=" << column_first);
+              const std::string expression{"CASE WHEN n.val > 5 THEN 20 ELSE 50 END"};
+              const auto targets =
+                  column_first ? "n.val, " + expression : expression + ", n.val";
+              // CASE scopes its decoded-value cache. Both projection orders must
+              // honor the input layout even when a column is already marked fetched.
+              const auto query = "WITH n AS (" + input + ") SELECT a.id, " + targets +
+                                 " FROM " + table_name + " a, n WHERE a.id > 2;";
+              std::vector<std::vector<int64_t>> expected;
+              for (int64_t id = 3; id <= 9; ++id) {
+                for (const auto value : values) {
+                  const int64_t branch_value = value > 5 ? 20 : 50;
+                  expected.push_back(column_first
+                                         ? std::vector<int64_t>{id, value, branch_value}
+                                         : std::vector<int64_t>{id, branch_value, value});
+                }
+              }
+              ASSERT_NO_FATAL_FAILURE(
+                  assertInt64RowSetEqual(run_multiple_agg(query, dt), expected));
+            }
+          }
+        }
+      }
+    }
+  }
+}
+TEST_F(Select, ScalarCountDistinctRewritePreservesNullAndEmptyInputs) {
+  const std::string table_name{"scalar_count_distinct_rewrite_test"};
+  run_ddl_statement("DROP TABLE IF EXISTS " + table_name + ";");
+  run_ddl_statement("CREATE TABLE " + table_name +
+                    "(k INT NOT NULL, v INT, f DOUBLE, nn INT NOT NULL) "
+                    "WITH (FRAGMENT_SIZE=2);");
+  ScopeGuard drop_table = [&] {
+    if (!g_keep_test_data) {
+      run_ddl_statement("DROP TABLE IF EXISTS " + table_name + ";");
+    }
+  };
+  // GPU assertions must exercise the requested plan, not a CPU retry.
+  ResultReductionPipelineTestMode pipeline_mode;
+  for (const bool populated : {false, true}) {
+    if (populated) {
+      run_multiple_agg("INSERT INTO " + table_name +
+                           " VALUES (1, 10, 1.25, 10), (1, 10, 1.25, 10), "
+                           "(1, NULL, NULL, 10), (2, NULL, NULL, 20), "
+                           "(2, NULL, NULL, 20), (3, 20, 2.5, 30), "
+                           "(3, 30, 2.5, 30), (3, NULL, NULL, 30);",
+                       ExecutorDeviceType::CPU);
+    }
+    for (const bool rewrites : {false, true}) {
+      ExperimentalConstraintTrustTestMode rewrite_mode(rewrites, false);
+      for (const bool pipeline : {false, true}) {
+        g_enable_result_reduction_pipeline = pipeline;
+        for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+          SKIP_NO_GPU();
+          SCOPED_TRACE(::testing::Message()
+                       << "populated=" << populated << " rewrites=" << rewrites
+                       << " pipeline=" << pipeline << " device=" << dt);
+          for (const std::string column :
+               {"v", "nn", "CAST(v AS BIGINT)", "CAST(v AS DECIMAL(10, 2))"}) {
+            ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(
+                run_multiple_agg(
+                    "SELECT COUNT(DISTINCT " + column + ") FROM " + table_name + ";", dt),
+                {{populated ? 3 : 0}}));
+          }
+          ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(
+              run_multiple_agg(
+                  "SELECT COUNT(DISTINCT v) FROM " + table_name + " WHERE k = 2;", dt),
+              {{0}}));
+          ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(
+              run_multiple_agg(
+                  "SELECT COUNT(DISTINCT v) FROM " + table_name + " WHERE k = 99;", dt),
+              {{0}}));
+          if (rewrites || dt == ExecutorDeviceType::CPU) {
+            for (const std::string filter : {"", " WHERE k = 2", " WHERE k = 99"}) {
+              ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(
+                  run_multiple_agg(
+                      "SELECT COUNT(DISTINCT f) FROM " + table_name + filter + ";", dt),
+                  {{populated && filter.empty() ? 2 : 0}}));
+            }
+          }
+          if (populated) {
+            ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(
+                run_multiple_agg("SELECT k, COUNT(DISTINCT v) FROM " + table_name +
+                                     " GROUP BY k ORDER BY k;",
+                                 dt),
+                {{1, 1}, {2, 0}, {3, 2}}));
+            ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(
+                run_multiple_agg("SELECT k, COUNT(DISTINCT nn) FROM " + table_name +
+                                     " GROUP BY k ORDER BY k;",
+                                 dt),
+                {{1, 1}, {2, 1}, {3, 1}}));
+          }
+        }
+      }
+    }
+  }
+}
+
+void assertInt64RowsEqual(const ResultSet& rows,
+                          const std::vector<std::vector<int64_t>>& expected) {
+  ASSERT_EQ(rows.rowCount(), expected.size());
+  rows.moveToBegin();
+  for (size_t row_idx = 0; row_idx < expected.size(); ++row_idx) {
+    const auto row = rows.getNextRow(true, true);
+    ASSERT_EQ(row.size(), expected[row_idx].size());
+    for (size_t col_idx = 0; col_idx < expected[row_idx].size(); ++col_idx) {
+      EXPECT_EQ(v<int64_t>(row[col_idx]), expected[row_idx][col_idx])
+          << "row_idx=" << row_idx << " col_idx=" << col_idx;
+    }
+  }
+}
+
+void assertInt64RowsEqual(const std::shared_ptr<ResultSet>& rows,
+                          const std::vector<std::vector<int64_t>>& expected) {
+  ASSERT_TRUE(rows);
+  ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(*rows, expected));
+}
+
+void assertInt64RowSetEqual(const std::shared_ptr<ResultSet>& rows,
+                            std::vector<std::vector<int64_t>> expected) {
+  ASSERT_TRUE(rows);
+  ASSERT_EQ(rows->rowCount(), expected.size());
+  std::vector<std::vector<int64_t>> actual;
+  rows->moveToBegin();
+  for (size_t row_idx = 0; row_idx < rows->rowCount(); ++row_idx) {
+    const auto row = rows->getNextRow(true, true);
+    std::vector<int64_t> actual_row;
+    actual_row.reserve(row.size());
+    for (const auto& datum : row) {
+      actual_row.push_back(v<int64_t>(datum));
+    }
+    actual.emplace_back(std::move(actual_row));
+  }
+  std::sort(actual.begin(), actual.end());
+  std::sort(expected.begin(), expected.end());
+  EXPECT_EQ(actual, expected);
+}
+
+}  // namespace
+TEST_F(Select, ExistenceCountPreservesDuplicatesNullsAndEmptyInputs) {
+  SKIP_WITH_TEMP_TABLES();
+
+  const std::string probe_table{"existence_count_probe"};
+  const std::string build_table{"existence_count_build"};
+  run_ddl_statement("DROP TABLE IF EXISTS " + probe_table + ";");
+  run_ddl_statement("DROP TABLE IF EXISTS " + build_table + ";");
+  ScopeGuard drop_tables = [&] {
+    if (!g_keep_test_data) {
+      run_ddl_statement("DROP TABLE IF EXISTS " + probe_table + ";");
+      run_ddl_statement("DROP TABLE IF EXISTS " + build_table + ";");
+    }
+  };
+  run_ddl_statement("CREATE TABLE " + probe_table +
+                    " (k INT, bucket INT NOT NULL) WITH (FRAGMENT_SIZE=2);");
+  run_ddl_statement("CREATE TABLE " + build_table +
+                    " (k INT, allowed INT NOT NULL) WITH (FRAGMENT_SIZE=2);");
+
+  // Disable CPU retry so GPU assertions cannot silently exercise another path.
+  ResultReductionPipelineTestMode pipeline_mode;
+  BitmapHashJoinTestMode bitmap_mode;
+  for (int state = 0; state < 4; ++state) {
+    if (state == 1) {
+      run_multiple_agg("INSERT INTO " + probe_table +
+                           " VALUES (1, 0), (1, 0), (2, 0), (3, 1), "
+                           "(3, 1), (NULL, 1), (4, 1), (5, 2);",
+                       ExecutorDeviceType::CPU);
+    } else if (state == 2) {
+      run_multiple_agg("INSERT INTO " + build_table + " VALUES (NULL, 1), (NULL, 1);",
+                       ExecutorDeviceType::CPU);
+    } else if (state == 3) {
+      run_multiple_agg("INSERT INTO " + build_table +
+                           " VALUES (1, 1), (1, 1), (2, 0), (3, 1), (3, 1), (9, 1);",
+                       ExecutorDeviceType::CPU);
+    }
+    for (const bool rewrites : {false, true}) {
+      ExperimentalConstraintTrustTestMode rewrite_mode(rewrites, false);
+      for (const bool bitmap : {false, true}) {
+        g_enable_bitmap_hashjoin = bitmap;
+        for (const bool pipeline : {false, true}) {
+          g_enable_result_reduction_pipeline = pipeline;
+          for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+            SKIP_NO_GPU();
+            SCOPED_TRACE(::testing::Message()
+                         << "state=" << state << " rewrites=" << rewrites << " bitmap="
+                         << bitmap << " pipeline=" << pipeline << " device=" << dt);
+            const bool matches = state == 3;
+            const auto membership = " FROM " + probe_table +
+                                    " p WHERE p.k IN "
+                                    "(SELECT k FROM " +
+                                    build_table + " WHERE allowed = 1)";
+            ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(
+                run_multiple_agg("SELECT COUNT(*)" + membership + ";", dt),
+                {{matches ? 4 : 0}}));
+            ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(
+                run_multiple_agg("SELECT COUNT(*)" + membership + " AND p.bucket = 1;",
+                                 dt),
+                {{matches ? 2 : 0}}));
+            ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(
+                run_multiple_agg("SELECT COUNT(*)" + membership + " AND p.bucket = 99;",
+                                 dt),
+                {{0}}));
+            ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(
+                run_multiple_agg("SELECT bucket, COUNT(*)" + membership +
+                                     " GROUP BY bucket ORDER BY bucket;",
+                                 dt),
+                matches ? std::vector<std::vector<int64_t>>{{0, 2}, {1, 2}}
+                        : std::vector<std::vector<int64_t>>{}));
+            ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(
+                run_multiple_agg("SELECT COUNT(*) FROM " + probe_table +
+                                     " p JOIN (SELECT k, MIN(TRUE) AS marker FROM " +
+                                     build_table +
+                                     " WHERE allowed = 1 GROUP BY k) b "
+                                     "ON p.k = b.k;",
+                                 dt),
+                {{matches ? 4 : 0}}));
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST_F(Select, SparsePerfectHashBinsAreNotResultRows) {
+  SKIP_WITH_TEMP_TABLES();
+  const std::string drop{"DROP TABLE IF EXISTS sparse_perfect_bins;"};
+  run_ddl_statement(drop);
+  ScopeGuard cleanup = [&] { run_ddl_statement(drop); };
+  run_ddl_statement("CREATE TABLE sparse_perfect_bins (k INT);");
+  run_multiple_agg("INSERT INTO sparse_perfect_bins VALUES (0),(20000),(0);",
+                   ExecutorDeviceType::CPU);
+  ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline] {
+    g_enable_result_reduction_pipeline = pipeline;
+  };
+  for (const bool pipeline : {false, true}) {
+    g_enable_result_reduction_pipeline = pipeline;
+    for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+      SKIP_NO_GPU();
+      const auto rows =
+          run_multiple_agg("SELECT COUNT(*) FROM sparse_perfect_bins GROUP BY k;", dt);
+      EXPECT_EQ(size_t(2), rows->rowCount());
+      EXPECT_EQ(int64_t(2),
+                v<int64_t>(run_simple_agg("SELECT COUNT(*) FROM (SELECT k, COUNT(*) FROM "
+                                          "sparse_perfect_bins GROUP BY k) g;",
+                                          dt)));
+    }
+  }
+}
+
+TEST_F(Select, PerfectHashHavingAfterFinalMerge) {
+  SKIP_WITH_TEMP_TABLES();
+  constexpr auto dt = ExecutorDeviceType::GPU;
+  SKIP_NO_GPU_P(dt);
+  ResultReductionPipelineTestMode mode;
+  ScopeGuard restore = [columnar = g_enable_columnar_output,
+                        cache = g_use_query_resultset_cache] {
+    g_enable_columnar_output = columnar;
+    g_use_query_resultset_cache = cache;
+  };
+  g_enable_columnar_output = g_use_query_resultset_cache = false;
+  const std::string drop{"DROP TABLE IF EXISTS retained_having;"};
+  run_ddl_statement(drop);
+  ScopeGuard cleanup = [&] { run_ddl_statement(drop); };
+  run_ddl_statement(
+      "CREATE TABLE retained_having (k BIGINT NOT NULL, v BIGINT NOT NULL)"
+      " WITH (FRAGMENT_SIZE=4);");
+  for (int fragment = 0; fragment < 2; ++fragment) {
+    run_multiple_agg("INSERT INTO retained_having VALUES (0,2),(1,5),(0,2),(1,5);",
+                     ExecutorDeviceType::CPU);
+  }
+  constexpr int64_t scale = int64_t{1} << 22;
+  for (const bool pipeline : {false, true}) {
+    g_enable_result_reduction_pipeline = pipeline;
+    for (const int threshold : {15, 21}) {
+      SCOPED_TRACE(::testing::Message() << "pipeline=" << pipeline << " > " << threshold);
+      const auto rows = run_multiple_agg("SELECT k * " + std::to_string(scale) +
+                                             " AS g, SUM(v) FROM retained_having"
+                                             " GROUP BY g HAVING SUM(v) > " +
+                                             std::to_string(threshold) + ";",
+                                         dt);
+      ASSERT_TRUE(rows);
+      if (pipeline) {
+        RecordProperty("returned_perfect_filter_" + std::to_string(threshold),
+                       rows->isEntryFilterApplied() ? 1 : 0);
+      }
+      EXPECT_EQ(rows->rowCount(), threshold == 15 ? 1u : 0u);
+      for (int read = 0; read < 2; ++read) {
+        rows->moveToBegin();
+        if (threshold == 15) {
+          // Neither fragment passes HAVING alone. Only their sum at this bin does.
+          const auto row = rows->getNextRow(false, false);
+          ASSERT_EQ(row.size(), size_t(2));
+          EXPECT_EQ(v<int64_t>(row[0]), scale);
+          EXPECT_EQ(v<int64_t>(row[1]), 20);
+        }
+        EXPECT_TRUE(rows->getNextRow(false, false).empty());
+      }
+    }
+  }
+}
+
+TEST_F(Select, JoinHashSizeHintOnColdAndReusedTables) {
+  SKIP_WITH_TEMP_TABLES();
+  ScopeGuard restore = [bitmap = g_enable_bitmap_hashjoin,
+                        ranked = g_enable_ranked_bitmap_hashjoin,
+                        recycler = g_enable_data_recycler,
+                        cache = g_use_hashtable_cache,
+                        results = g_use_query_resultset_cache,
+                        retry = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry] {
+    g_enable_bitmap_hashjoin = bitmap;
+    g_enable_ranked_bitmap_hashjoin = ranked;
+    g_enable_data_recycler = recycler;
+    g_use_hashtable_cache = cache;
+    g_use_query_resultset_cache = results;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step;
+  };
+  g_enable_bitmap_hashjoin = g_enable_ranked_bitmap_hashjoin = false;
+  g_enable_data_recycler = true;
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = g_use_query_resultset_cache = false;
+  const auto drop = [] {
+    run_ddl_statement("DROP TABLE IF EXISTS cap_left;");
+    run_ddl_statement("DROP TABLE IF EXISTS cap_right;");
+  };
+  drop();
+  ScopeGuard cleanup = drop;
+  run_ddl_statement("CREATE TABLE cap_left(k INT);");
+  run_ddl_statement("CREATE TABLE cap_right(k INT);");
+  run_multiple_agg("INSERT INTO cap_left VALUES (1),(2);", ExecutorDeviceType::CPU);
+  run_multiple_agg("INSERT INTO cap_right VALUES (1),(3);", ExecutorDeviceType::CPU);
+  const auto count = [](const std::string& hint, ExecutorDeviceType dt) {
+    return run_multiple_agg(
+        "SELECT /*+ " + hint +
+            " */ COUNT(*) FROM cap_left a JOIN cap_right b ON a.k=b.k;",
+        dt);
+  };
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    for (const bool recycle : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << dt << " recycle=" << recycle);
+      g_use_hashtable_cache = recycle;
+      const bool check_cpu_hit = dt == ExecutorDeviceType::CPU && recycle;
+      if (check_cpu_hit) {
+        QR::get()->clearCpuMemory();
+      }
+      // A perfect one-to-one table for build keys 1 and 3 needs three 4-byte slots.
+      const auto rows = count("max_join_hashtable_size(12)", dt);
+      ASSERT_EQ(dt, rows->getDeviceType());
+      ASSERT_EQ(1u, rows->rowCount());
+      const auto row = rows->getNextRow(true, true);
+      ASSERT_EQ(1u, row.size());
+      EXPECT_EQ(1, v<int64_t>(row[0]));
+      std::shared_ptr<CacheItemMetric> metric;
+      size_t hits_before = 0;
+      if (check_cpu_hit) {
+        constexpr auto type = CacheItemType::PERFECT_HT;
+        constexpr auto device = DataRecyclerUtil::CPU_DEVICE_IDENTIFIER;
+        std::set<QueryPlanHash> visited;
+        const auto cached =
+            QR::get()->getCachedHashtableWithoutCacheKey(visited, type, device);
+        ASSERT_TRUE(std::get<1>(cached));
+        metric = QR::get()->getCacheItemMetric(std::get<0>(cached), type, device);
+        ASSERT_TRUE(metric);
+        hits_before = metric->getRefCount();
+      }
+      EXPECT_THROW(count("max_join_hashtable_size(1)", dt), JoinHashTableTooBig);
+      if (metric) {
+        EXPECT_GT(metric->getRefCount(), hits_before);
+      }
+      EXPECT_THROW(count("g_max_join_hashtable_size(1)", dt), JoinHashTableTooBig);
+    }
+  }
+}
+
+TEST(BitmapCachePolicy, UsesDmlTablePrefixAndSupportedGpuOrdinals) {
+  EXPECT_EQ(boost::hash_value(ChunkKey{12, 34}),
+            DataRecyclerUtil::tableInvalidationKey({12, 34}));
+  EXPECT_FALSE(DataRecyclerUtil::supportsGpuOrdinal(-1));
+  EXPECT_TRUE(DataRecyclerUtil::supportsGpuOrdinal(0));
+  EXPECT_TRUE(DataRecyclerUtil::supportsGpuOrdinal(
+      DataRecyclerUtil::MAX_GPU_CACHE_DEVICE_COUNT - 1));
+  EXPECT_FALSE(
+      DataRecyclerUtil::supportsGpuOrdinal(DataRecyclerUtil::MAX_GPU_CACHE_DEVICE_COUNT));
+}
+
+TEST_F(Select, BitmapJoinsMatchSqliteForNullsDuplicatesAndRanges) {
+  SKIP_WITH_TEMP_TABLES();
+  BitmapHashJoinTestMode bitmap_mode;
+  RankedBitmapHashJoinTestMode ranked_bitmap_mode;
+
+  const std::vector<std::string> tables{
+      "bitmap_probe", "bitmap_build", "bitmap_empty", "bitmap_nulls", "bitmap_sparse"};
+  for (const auto& table : tables) {
+    run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
+    g_sqlite_comparator.query("DROP TABLE IF EXISTS " + table + ";");
+  }
+  ScopeGuard drop_tables = [&] {
+    if (!g_keep_test_data) {
+      for (const auto& table : tables) {
+        run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
+        g_sqlite_comparator.query("DROP TABLE IF EXISTS " + table + ";");
+      }
+    }
+  };
+  const auto create_table = [](const std::string& table,
+                               const std::string& columns,
+                               const std::string& heavy_options) {
+    run_ddl_statement("CREATE TABLE " + table + " (" + columns + ")" + heavy_options +
+                      ";");
+    g_sqlite_comparator.query("CREATE TABLE " + table + " (" + columns + ");");
+  };
+  create_table("bitmap_probe",
+               "id INT, k INT, k8 SMALLINT, kb BIGINT",
+               " WITH (FRAGMENT_SIZE=200)");
+  create_table("bitmap_build", "k INT, k8 SMALLINT, kb BIGINT, v INT", "");
+  create_table("bitmap_empty", "k INT", "");
+  create_table("bitmap_nulls", "k INT", "");
+  create_table("bitmap_sparse", "k BIGINT", "");
+
+  const auto insert_rows = [](const std::string& table,
+                              const std::vector<std::string>& rows) {
+    for (size_t begin = 0; begin < rows.size(); begin += 100) {
+      std::string values;
+      for (size_t i = begin; i < std::min(rows.size(), begin + 100); ++i) {
+        values += (values.empty() ? "" : ",") + rows[i];
+      }
+      const std::string insert_query{"INSERT INTO " + table + " VALUES " + values + ";"};
+      run_multiple_agg(insert_query, ExecutorDeviceType::CPU);
+      g_sqlite_comparator.query(insert_query);
+    }
+  };
+  const auto value_or_null = [](const bool is_null, const int64_t value) {
+    return is_null ? std::string("NULL") : std::to_string(value);
+  };
+  std::vector<std::string> probe_rows;
+  for (int64_t i = 1; i <= 600; ++i) {
+    probe_rows.push_back("(" + std::to_string(i) + "," +
+                         value_or_null(i % 13 == 0, (i * 37) % 1700 - 400) + "," +
+                         value_or_null(i % 17 == 0, (i * 7) % 201 - 100) + "," +
+                         value_or_null(i % 19 == 0, (i * 104729) % 3000) + ")");
+  }
+  insert_rows("bitmap_probe", probe_rows);
+  std::vector<std::string> build_rows;
+  for (int64_t i = 1; i <= 150; ++i) {
+    build_rows.push_back("(" + value_or_null(i % 29 == 0, (i * 53) % 1500 - 300) + "," +
+                         value_or_null(i % 31 == 0, (i * 11) % 161 - 80) + "," +
+                         value_or_null(i % 37 == 0, (i * 7919) % 3000) + "," +
+                         std::to_string(i) + ")");
+  }
+  // Both build rows match probe id 1, but carry different payloads.
+  build_rows.emplace_back("(-363,-93,2729,151)");
+  build_rows.emplace_back("(-363,-93,2729,152)");
+  insert_rows("bitmap_build", build_rows);
+  insert_rows("bitmap_nulls", {"(NULL)", "(NULL)"});
+  insert_rows("bitmap_sparse", {"(1)", "(2)", "(9000000000)", "(-9000000000)"});
+
+  const std::string membership_query =
+      "SELECT COUNT(*) FROM bitmap_probe WHERE k IN (SELECT k FROM bitmap_build);";
+  const std::string payload_query =
+      "SELECT b.v FROM bitmap_probe p JOIN bitmap_build b ON p.k = b.k "
+      "WHERE p.id = 1 ORDER BY b.v;";
+  const std::vector<std::string> queries{
+      membership_query,
+      payload_query,
+      "SELECT COUNT(*) FROM bitmap_probe WHERE k NOT IN (SELECT k FROM bitmap_build);",
+      "SELECT COUNT(*) FROM bitmap_probe WHERE EXISTS (SELECT 1 FROM bitmap_build b "
+      "WHERE b.k = bitmap_probe.k);",
+      "SELECT COUNT(*) FROM bitmap_probe WHERE NOT EXISTS (SELECT 1 FROM bitmap_build "
+      "b WHERE b.k = bitmap_probe.k);",
+      "SELECT COUNT(*) FROM bitmap_probe WHERE EXISTS (SELECT 1 FROM bitmap_build b "
+      "WHERE b.k = bitmap_probe.k AND b.v < 60);",
+      "SELECT COUNT(*) FROM bitmap_probe WHERE NOT EXISTS (SELECT 1 FROM bitmap_build "
+      "b WHERE b.k = bitmap_probe.k AND b.v < 60);",
+      "SELECT COUNT(*) FROM bitmap_probe WHERE EXISTS (SELECT 1 FROM bitmap_build b "
+      "WHERE b.k8 = bitmap_probe.k8);",
+      "SELECT COUNT(*) FROM bitmap_probe WHERE NOT EXISTS (SELECT 1 FROM bitmap_build "
+      "b WHERE b.kb = bitmap_probe.kb);",
+      "SELECT COUNT(*) FROM bitmap_probe WHERE EXISTS (SELECT 1 FROM bitmap_build b "
+      "WHERE b.k = bitmap_probe.k8);",
+      "SELECT COUNT(*) FROM bitmap_probe WHERE k IN (SELECT k FROM bitmap_empty);",
+      "SELECT COUNT(*) FROM bitmap_probe WHERE NOT EXISTS (SELECT 1 FROM bitmap_empty "
+      "e WHERE e.k = bitmap_probe.k);",
+      "SELECT COUNT(*) FROM bitmap_probe WHERE NOT EXISTS (SELECT 1 FROM bitmap_nulls "
+      "n WHERE n.k = bitmap_probe.k);",
+      "SELECT COUNT(*) FROM bitmap_probe WHERE EXISTS (SELECT 1 FROM bitmap_sparse s "
+      "WHERE s.k = bitmap_probe.kb);",
+      "SELECT COUNT(*) FROM bitmap_probe WHERE NOT EXISTS (SELECT 1 FROM "
+      "bitmap_sparse s WHERE s.k = bitmap_probe.kb);",
+      "SELECT id FROM bitmap_probe WHERE NOT EXISTS (SELECT 1 FROM bitmap_build b "
+      "WHERE b.k = bitmap_probe.k) AND id < 120 ORDER BY id;",
+      "SELECT COUNT(*), SUM(b.v) FROM bitmap_probe p JOIN bitmap_build b ON p.k = b.k;",
+      "SELECT COUNT(*) FROM bitmap_probe p JOIN bitmap_build b ON p.kb = b.kb;",
+      "SELECT p.k8, COUNT(*) FROM bitmap_probe p JOIN bitmap_build b ON p.k8 = b.k8 "
+      "GROUP BY p.k8 ORDER BY p.k8;",
+      "SELECT COUNT(*) FROM bitmap_probe p JOIN bitmap_build b ON p.k = b.k AND b.v > "
+      "90;",
+      "SELECT p.id, b.v FROM bitmap_probe p JOIN bitmap_build b ON p.k = b.k WHERE "
+      "p.id < 80 ORDER BY p.id, b.v;",
+      "SELECT COUNT(*) FROM bitmap_probe p LEFT JOIN bitmap_build b ON p.k = b.k;",
+      "SELECT COUNT(*) FROM bitmap_probe p JOIN bitmap_nulls n ON p.k = n.k;"};
+  for (const bool bitmaps : {false, true}) {
+    ExperimentalConstraintTrustTestMode default_planner(false, false);
+    g_enable_bitmap_hashjoin = bitmaps;
+    g_enable_ranked_bitmap_hashjoin = bitmaps;
+    for (const auto& query : queries) {
+      for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+        SKIP_NO_GPU();
+        SCOPED_TRACE(::testing::Message()
+                     << query << " device=" << dt << " bitmaps=" << bitmaps);
+        c(query, dt);
+      }
+    }
+  }
+#ifdef HAVE_CUDA
+  if (QR::get()->gpusPresent() && g_enable_data_recycler && g_use_hashtable_cache) {
+    ScopeGuard restore = [retry = g_allow_cpu_retry,
+                          step_retry = g_allow_query_step_cpu_retry,
+                          reuse_result = g_use_query_resultset_cache] {
+      g_allow_cpu_retry = retry;
+      g_allow_query_step_cpu_retry = step_retry;
+      g_use_query_resultset_cache = reuse_result;
+    };
+    g_allow_cpu_retry = g_allow_query_step_cpu_retry = g_use_query_resultset_cache =
+        false;
+    const auto gpu_entries = [](const auto* cache, const CacheItemType type) {
+      size_t count = 0;
+      for (int id = 1; id <= DataRecyclerUtil::MAX_GPU_CACHE_DEVICE_COUNT; ++id) {
+        count += cache->getCurrentNumCachedItems(type, id);
+      }
+      return count;
+    };
+    // The ranked layout must retrieve both payloads for a duplicate build key.
+    // The plain layout needs only membership in the rewritten SEMI join.
+    for (const bool semi_join : {false, true}) {
+      ExperimentalConstraintTrustTestMode planner(semi_join, false);
+      for (const bool enable_layout : {false, true}) {
+        SCOPED_TRACE(::testing::Message()
+                     << "semi_join=" << semi_join << " enable_layout=" << enable_layout);
+        g_enable_bitmap_hashjoin = semi_join && enable_layout;
+        g_enable_ranked_bitmap_hashjoin = !semi_join && enable_layout;
+        BitmapJoinHashTable::invalidateCache();
+        RankedBitmapJoinHashTable::invalidateCache();
+        const auto& sql = semi_join ? membership_query : payload_query;
+        const auto capped = [&](const size_t bytes) {
+          return "SELECT /*+ g_max_join_hashtable_size(" + std::to_string(bytes) +
+                 ") */" + sql.substr(sizeof("SELECT") - 1);
+        };
+        c(capped(1 << 20), sql, ExecutorDeviceType::GPU);
+        EXPECT_EQ(g_enable_bitmap_hashjoin,
+                  gpu_entries(BitmapJoinHashTable::getHashTableCache(),
+                              CacheItemType::BITMAP_HT) > 0);
+        EXPECT_EQ(g_enable_ranked_bitmap_hashjoin,
+                  gpu_entries(RankedBitmapJoinHashTable::getHashTableCache(),
+                              CacheItemType::RANKED_BITMAP_HT) > 0);
+        if (enable_layout) {
+          EXPECT_THROW(run_multiple_agg(capped(1), ExecutorDeviceType::GPU),
+                       JoinHashTableTooBig);
+        }
+      }
+    }
+
+    BitmapJoinHashTable::invalidateCache();
+    RankedBitmapJoinHashTable::invalidateCache();
+    const auto check_rows = [&] {
+      for (const bool semi : {true, false}) {
+        ExperimentalConstraintTrustTestMode planner(semi, false);
+        g_enable_bitmap_hashjoin = semi;
+        g_enable_ranked_bitmap_hashjoin = !semi;
+        c(semi ? membership_query
+               : "SELECT p.id, b.v FROM bitmap_probe p JOIN bitmap_build b ON p.k = b.k "
+                 "WHERE p.id IN (1,2,3) ORDER BY p.id, b.v;",
+          ExecutorDeviceType::GPU);
+      }
+    };
+    const auto clean_entries = [](const bool ranked) {
+      auto* cache = ranked ? RankedBitmapJoinHashTable::getHashTableCache()
+                           : BitmapJoinHashTable::getHashTableCache();
+      size_t n = 0;
+      for (int id = 1; id <= DataRecyclerUtil::MAX_GPU_CACHE_DEVICE_COUNT; ++id) {
+        n += cache->getCurrentNumCleanCachedItems(
+            ranked ? CacheItemType::RANKED_BITMAP_HT : CacheItemType::BITMAP_HT, id);
+      }
+      return n;
+    };
+    check_rows();
+    // Neither key changes the build range. A range-only cache key would miss the edit.
+    for (const auto* dml : {"INSERT INTO bitmap_build VALUES (-326,0,0,9001);",
+                            "UPDATE bitmap_build SET k=-289 WHERE v=9001;",
+                            "DELETE FROM bitmap_build WHERE v=9001;"}) {
+      SCOPED_TRACE(dml);
+      ASSERT_GT(clean_entries(false), size_t(0));
+      ASSERT_GT(clean_entries(true), size_t(0));
+      run_multiple_agg(dml, ExecutorDeviceType::CPU);
+      g_sqlite_comparator.query(dml);
+      EXPECT_EQ(size_t(0), clean_entries(false));
+      EXPECT_EQ(size_t(0), clean_entries(true));
+      check_rows();
+    }
+  }
+#endif
+}
+
+TEST_F(Select, ShardedNullSafeEqualityKeepsTheNullPair) {
+  SKIP_WITH_TEMP_TABLES();
+  const auto shard_count = choose_shard_count();
+  const std::array<std::string, 2> tables{"shard_eq_probe", "shard_eq_build"};
+  for (const auto& table : tables) {
+    run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
+  }
+  ScopeGuard cleanup = [&] {
+    for (const auto& table : tables) {
+      run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
+    }
+  };
+  for (const auto& table : tables) {
+    run_ddl_statement("CREATE TABLE " + table +
+                      " (k INT, SHARD KEY (k)) WITH (shard_count=" +
+                      std::to_string(shard_count) + ");");
+    run_multiple_agg("INSERT INTO " + table + " VALUES (1),(2),(3),(4),(NULL);",
+                     ExecutorDeviceType::CPU);
+  }
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    const std::string from{" FROM shard_eq_probe p JOIN shard_eq_build b ON p.k "};
+    EXPECT_EQ(int64_t(4),
+              v<int64_t>(run_simple_agg("SELECT COUNT(*)" + from + "= b.k;", dt)));
+    EXPECT_EQ(int64_t(5),
+              v<int64_t>(run_simple_agg(
+                  "SELECT COUNT(*)" + from + "IS NOT DISTINCT FROM b.k;", dt)));
+  }
+}
+
+TEST_F(Select, OrderedBuildSubqueryKeepsTheSelectedRow) {
+  SKIP_WITH_TEMP_TABLES();
+  ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline,
+                        bitmap = g_enable_bitmap_hashjoin,
+                        ranked = g_enable_ranked_bitmap_hashjoin] {
+    g_enable_result_reduction_pipeline = pipeline;
+    g_enable_bitmap_hashjoin = bitmap;
+    g_enable_ranked_bitmap_hashjoin = ranked;
+  };
+  run_ddl_statement("DROP TABLE IF EXISTS ordered_probe;");
+  run_ddl_statement("DROP TABLE IF EXISTS ordered_source;");
+  run_ddl_statement("CREATE TABLE ordered_probe(id INT, a INT);");
+  run_ddl_statement("CREATE TABLE ordered_source(z INT);");
+  ScopeGuard cleanup = [] {
+    run_ddl_statement("DROP TABLE ordered_probe;");
+    run_ddl_statement("DROP TABLE ordered_source;");
+  };
+  run_multiple_agg("INSERT INTO ordered_probe VALUES (11,1),(33,3),(55,5);",
+                   ExecutorDeviceType::CPU);
+  run_multiple_agg("INSERT INTO ordered_source VALUES (1),(3),(5);",
+                   ExecutorDeviceType::CPU);
+  for (bool enabled : {false, true}) {
+    g_enable_result_reduction_pipeline = enabled;
+    g_enable_bitmap_hashjoin = enabled;
+    g_enable_ranked_bitmap_hashjoin = enabled;
+    for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+      SKIP_NO_GPU();
+      for (bool desc : {false, true, false}) {
+        const auto query = std::string(
+                               "SELECT f.id, f.a FROM ordered_probe f JOIN "
+                               "(SELECT x.z AS m FROM ordered_source x ORDER BY x.z ") +
+                           (desc ? "DESC" : "ASC") + " LIMIT 1) e ON f.a=e.m;";
+        ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(run_multiple_agg(query, dt),
+                                                     {{desc ? 55 : 11, desc ? 5 : 1}}));
+      }
+      EXPECT_EQ(int64_t(0),
+                v<int64_t>(run_simple_agg("SELECT COUNT(*) FROM ordered_probe f JOIN "
+                                          "(SELECT z FROM ordered_source WHERE MOD(z, 2) "
+                                          "= 0 GROUP BY z) e ON f.a=e.z;",
+                                          dt)));
+    }
+  }
+}
+
+TEST_F(Select, RankedBitmapJoinWithBuildKeysUpdatedToNull) {
+  SKIP_WITH_TEMP_TABLES();
+  RankedBitmapHashJoinTestMode ranked_bitmap_mode;
+
+  const std::vector<std::string> tables{"ranked_null_probe", "ranked_null_build"};
+  for (const auto& table : tables) {
+    run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
+    g_sqlite_comparator.query("DROP TABLE IF EXISTS " + table + ";");
+  }
+  ScopeGuard drop_tables = [&] {
+    if (!g_keep_test_data) {
+      for (const auto& table : tables) {
+        run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
+        g_sqlite_comparator.query("DROP TABLE IF EXISTS " + table + ";");
+      }
+    }
+  };
+  for (const auto& table : tables) {
+    run_ddl_statement("CREATE TABLE " + table + " (k INT, v INT);");
+    g_sqlite_comparator.query("CREATE TABLE " + table + " (k INT, v INT);");
+    for (size_t begin = 0; begin < 300; begin += 100) {
+      std::string values;
+      for (size_t i = begin; i < begin + 100; ++i) {
+        values += (values.empty() ? "" : ",") + std::string("(") + std::to_string(i) +
+                  "," + std::to_string(i) + ")";
+      }
+      const std::string insert_query{"INSERT INTO " + table + " VALUES " + values + ";"};
+      run_multiple_agg(insert_query, ExecutorDeviceType::CPU);
+      g_sqlite_comparator.query(insert_query);
+    }
+  }
+  const auto restore_retries =
+      ScopeGuard([whole = g_allow_cpu_retry, step = g_allow_query_step_cpu_retry] {
+        g_allow_cpu_retry = whole;
+        g_allow_query_step_cpu_retry = step;
+      });
+  g_allow_cpu_retry = false;
+  g_allow_query_step_cpu_retry = false;
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    c("SELECT COUNT(*) FROM ranked_null_probe p JOIN ranked_null_build b ON p.k = b.k;",
+      dt);
+  }
+  const std::string update_query{"UPDATE ranked_null_build SET k = NULL;"};
+  run_multiple_agg(update_query, ExecutorDeviceType::CPU);
+  g_sqlite_comparator.query(update_query);
+
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    SCOPED_TRACE(::testing::Message() << "device=" << dt);
+    c("SELECT COUNT(*) FROM ranked_null_probe p JOIN ranked_null_build b ON p.k = b.k;",
+      dt);
+    c("SELECT COUNT(*) FROM ranked_null_build b JOIN ranked_null_probe p ON p.k = b.k;",
+      dt);
+  }
+}
+
+TEST_F(Select, CorrelatedExistsPreservesEmptyInputs) {
+  SKIP_WITH_TEMP_TABLES();
+
+  const std::string probe_table{"empty_exists_probe"};
+  const std::string build_table{"empty_exists_build"};
+  run_ddl_statement("DROP TABLE IF EXISTS " + probe_table + ";");
+  run_ddl_statement("DROP TABLE IF EXISTS " + build_table + ";");
+  ScopeGuard drop_tables = [&] {
+    if (!g_keep_test_data) {
+      run_ddl_statement("DROP TABLE IF EXISTS " + probe_table + ";");
+      run_ddl_statement("DROP TABLE IF EXISTS " + build_table + ";");
+    }
+  };
+  run_ddl_statement("CREATE TABLE " + probe_table +
+                    " (k INT, bucket INT NOT NULL) WITH (FRAGMENT_SIZE=2);");
+  run_ddl_statement("CREATE TABLE " + build_table +
+                    " (k INT, allowed INT NOT NULL) WITH (FRAGMENT_SIZE=2);");
+
+  ResultReductionPipelineTestMode pipeline_mode;
+  BitmapHashJoinTestMode bitmap_mode;
+  // Cover both empty, empty build, populated inputs, then empty probe only.
+  for (int state = 0; state < 4; ++state) {
+    if (state == 1) {
+      run_multiple_agg("INSERT INTO " + probe_table +
+                           " VALUES (1, 0), (1, 0), (2, 0), (3, 1), "
+                           "(3, 1), (NULL, 1), (4, 1), (5, 2);",
+                       ExecutorDeviceType::CPU);
+    } else if (state == 2) {
+      run_multiple_agg("INSERT INTO " + build_table +
+                           " VALUES (NULL, 1), (1, 1), (1, 1), (2, 0), "
+                           "(3, 1), (3, 1), (9, 1);",
+                       ExecutorDeviceType::CPU);
+    } else if (state == 3) {
+      run_ddl_statement("TRUNCATE TABLE " + probe_table + ";");
+    }
+    for (const bool rewrites : {false, true}) {
+      ExperimentalConstraintTrustTestMode rewrite_mode(rewrites, false);
+      for (const bool bitmap : {false, true}) {
+        g_enable_bitmap_hashjoin = bitmap;
+        for (const bool pipeline : {false, true}) {
+          g_enable_result_reduction_pipeline = pipeline;
+          for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+            SKIP_NO_GPU();
+            SCOPED_TRACE(::testing::Message()
+                         << "state=" << state << " rewrites=" << rewrites << " bitmap="
+                         << bitmap << " pipeline=" << pipeline << " device=" << dt);
+            const bool matches = state == 2;
+            const auto subquery = "EXISTS (SELECT 1 FROM " + build_table +
+                                  " b WHERE b.k = p.k AND b.allowed = 1)";
+            const auto from = " FROM " + probe_table + " p WHERE ";
+            ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(
+                run_multiple_agg("SELECT COUNT(*)" + from + subquery + ";", dt),
+                {{matches ? 4 : 0}}));
+            ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(
+                run_multiple_agg("SELECT COUNT(*)" + from + "NOT " + subquery + ";", dt),
+                {{state == 1 ? 8
+                  : matches  ? 4
+                             : 0}}));
+            ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(
+                run_multiple_agg(
+                    "SELECT COUNT(*)" + from + subquery + " AND p.bucket = 1;", dt),
+                {{matches ? 2 : 0}}));
+            ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(
+                run_multiple_agg(
+                    "SELECT COUNT(*)" + from + subquery + " AND p.bucket = 99;", dt),
+                {{0}}));
+            ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(
+                run_multiple_agg("SELECT bucket, COUNT(*)" + from + subquery +
+                                     " GROUP BY bucket ORDER BY bucket;",
+                                 dt),
+                matches ? std::vector<std::vector<int64_t>>{{0, 2}, {1, 2}}
+                        : std::vector<std::vector<int64_t>>{}));
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST_F(Select, NullSafePerfectJoinPreservesNullOnlyKeys) {
+  SKIP_WITH_TEMP_TABLES();
+  BitmapHashJoinTestMode bitmap_mode;
+  RankedBitmapHashJoinTestMode ranked_bitmap_mode;
+  g_enable_bitmap_hashjoin = false;
+  g_enable_ranked_bitmap_hashjoin = false;
+  ExperimentalConstraintTrustTestMode rewrite_mode(false, false);
+  ResultReductionPipelineTestMode pipeline_mode;
+
+  const std::string probe{"null_safe_probe"};
+  const std::string build{"null_safe_build"};
+  for (const auto& table : {probe, build}) {
+    run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
+    run_ddl_statement("CREATE TABLE " + table +
+                      " (id INT NOT NULL, k INT) WITH (FRAGMENT_SIZE=2);");
+  }
+  ScopeGuard drop_tables = [&] {
+    if (!g_keep_test_data) {
+      run_ddl_statement("DROP TABLE IF EXISTS " + probe + ";");
+      run_ddl_statement("DROP TABLE IF EXISTS " + build + ";");
+    }
+  };
+  run_multiple_agg("INSERT INTO " + probe + " VALUES (1,NULL),(2,NULL),(3,5),(4,6);",
+                   ExecutorDeviceType::CPU);
+  const auto query = "SELECT p.id, b.id FROM " + probe + " p JOIN " + build +
+                     " b ON p.k IS NOT DISTINCT FROM b.k ORDER BY p.id, b.id;";
+  for (const bool null_only : {false, true}) {
+    for (const bool duplicate : {false, true}) {
+      run_ddl_statement("TRUNCATE TABLE " + build + ";");
+      run_multiple_agg("INSERT INTO " + build + " VALUES " +
+                           (null_only ? "(10,NULL);" : "(10,NULL),(11,5),(12,6);"),
+                       ExecutorDeviceType::CPU);
+      if (duplicate) {
+        run_multiple_agg("INSERT INTO " + build + " VALUES (13,NULL);",
+                         ExecutorDeviceType::CPU);
+      }
+      std::vector<std::vector<int64_t>> expected =
+          duplicate
+              ? std::vector<std::vector<int64_t>>{{1, 10}, {1, 13}, {2, 10}, {2, 13}}
+              : std::vector<std::vector<int64_t>>{{1, 10}, {2, 10}};
+      if (!null_only) {
+        expected.push_back({3, 11});
+        expected.push_back({4, 12});
+      }
+      for (const bool pipeline : {false, true}) {
+        g_enable_result_reduction_pipeline = pipeline;
+        for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+          SKIP_NO_GPU();
+          SCOPED_TRACE(::testing::Message()
+                       << "null_only=" << null_only << " duplicate=" << duplicate
+                       << " pipeline=" << pipeline << " device=" << dt);
+          ASSERT_NO_FATAL_FAILURE(
+              assertInt64RowsEqual(run_multiple_agg(query, dt), expected));
+        }
+      }
+    }
+  }
+}
+
+TEST_F(Select, PipelinedGroupedExtremaPreserveNullableValues) {
+  SKIP_WITH_TEMP_TABLES();
+  ResultReductionPipelineTestMode pipeline_mode;
+  ExperimentalConstraintTrustTestMode rewrite_mode(false, false);
+  ScopeGuard restore_columnar = [columnar = g_enable_columnar_output] {
+    g_enable_columnar_output = columnar;
+  };
+  const std::string table{"grouped_extrema_nulls"};
+  run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
+  ScopeGuard drop_table = [&] {
+    if (!g_keep_test_data) {
+      run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
+    }
+  };
+  for (const auto fragment_size : {2, 100}) {
+    run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
+    run_ddl_statement("CREATE TABLE " + table +
+                      " (id INT NOT NULL, k INT, v INT) WITH (FRAGMENT_SIZE=" +
+                      std::to_string(fragment_size) + ");");
+    // The nullable key range ends at 7, so 8 is the translated NULL key, but it
+    // remains a valid aggregate value for k = 3.
+    run_multiple_agg("INSERT INTO " + table +
+                         " VALUES (1,1,1),(2,1,2),(3,2,NULL),(4,NULL,7),"
+                         "(5,3,8),(6,3,8),(7,4,NULL),(8,4,NULL),(9,7,-3);",
+                     ExecutorDeviceType::CPU);
+    for (const bool pipeline : {false, true}) {
+      g_enable_result_reduction_pipeline = pipeline;
+      for (const bool columnar : {false, true}) {
+        g_enable_columnar_output = columnar;
+        for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+          SKIP_NO_GPU();
+          for (const std::string aggregate : {"MIN", "MAX"}) {
+            SCOPED_TRACE(::testing::Message()
+                         << "fragment_size=" << fragment_size << " pipeline=" << pipeline
+                         << " columnar=" << columnar << " device=" << dt
+                         << " aggregate=" << aggregate);
+            const auto rows = run_multiple_agg(
+                "SELECT " + aggregate + "(v) FROM " + table + " GROUP BY k;", dt);
+            ASSERT_TRUE(rows);
+            EXPECT_EQ(rows->rowCount(), size_t(6));
+            std::vector<int64_t> actual;
+            rows->moveToBegin();
+            for (auto row = rows->getNextRow(true, true); !row.empty();
+                 row = rows->getNextRow(true, true)) {
+              ASSERT_EQ(row.size(), size_t(1));
+              actual.push_back(v<int64_t>(row[0]));
+            }
+            std::sort(actual.begin(), actual.end());
+            const std::vector<int64_t> expected{inline_int_null_value<int32_t>(),
+                                                inline_int_null_value<int32_t>(),
+                                                -3,
+                                                aggregate == "MIN" ? 1 : 2,
+                                                7,
+                                                8};
+            EXPECT_EQ(actual, expected);
+            ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(
+                run_multiple_agg("SELECT p.id FROM " + table + " p JOIN (SELECT " +
+                                     aggregate + "(v) AS val FROM " + table +
+                                     " GROUP BY k) n ON p.v = n.val ORDER BY p.id;",
+                                 dt),
+                {{aggregate == "MIN" ? 1 : 2}, {4}, {5}, {6}, {9}}));
+            ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(
+                run_multiple_agg("SELECT k, " + aggregate + "(v) FROM " + table +
+                                     " GROUP BY k ORDER BY k NULLS FIRST;",
+                                 dt),
+                {{inline_int_null_value<int32_t>(), 7},
+                 {1, aggregate == "MIN" ? 1 : 2},
+                 {2, inline_int_null_value<int32_t>()},
+                 {3, 8},
+                 {4, inline_int_null_value<int32_t>()},
+                 {7, -3}}));
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST_F(Select, EmptyDictionaryTextSortsBeforeNonemptyText) {
+  const std::string table{"dict_text_sort_order"};
+  run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
+  run_ddl_statement("CREATE TABLE " + table +
+                    " (id INT, s TEXT NOT NULL ENCODING DICT(32), "
+                    "nullable_s TEXT ENCODING DICT(32));");
+  ScopeGuard drop_table = [&] { run_ddl_statement("DROP TABLE " + table + ";"); };
+  run_multiple_agg(
+      "INSERT INTO " + table + " VALUES (1,'b','b'),(2,'',NULL),(3,'a','a');",
+      ExecutorDeviceType::CPU);
+
+  for (const auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    const auto expect_ids = [&](const std::string& relation,
+                                const std::string& order,
+                                const std::vector<int64_t>& expected) {
+      const auto sql = "SELECT id FROM " + relation + " ORDER BY " + order + ";";
+      SCOPED_TRACE(::testing::Message() << dt << ": " << sql);
+      const auto rows = run_multiple_agg(sql, dt);
+      std::vector<int64_t> actual;
+      for (auto row = rows->getNextRow(false, false); !row.empty();
+           row = rows->getNextRow(false, false)) {
+        actual.push_back(v<int64_t>(row.front()));
+      }
+      EXPECT_EQ(expected, actual);
+    };
+    expect_ids(table, "s ASC NULLS LAST, id", {2, 3, 1});
+    expect_ids(table, "s DESC NULLS FIRST, id", {1, 3, 2});
+    expect_ids(table, "s, id LIMIT 1", {2});
+    expect_ids(table, "s DESC, id LIMIT 1", {1});
+    expect_ids(table, "nullable_s ASC NULLS LAST, id", {3, 1, 2});
+    expect_ids(table, "nullable_s DESC NULLS FIRST, id", {2, 1, 3});
+    expect_ids(table, "CASE WHEN id=1 OR id=3 THEN s ELSE '' END, id", {2, 3, 1});
+    expect_ids("(SELECT id,s FROM " + table + " WHERE id=2 UNION ALL SELECT id,s FROM " +
+                   table + " WHERE id<>2) u",
+               "s ASC NULLS LAST, id",
+               {2, 3, 1});
+    expect_ids("(SELECT id,s FROM " + table +
+                   " WHERE id=1 UNION ALL SELECT id,nullable_s FROM " + table +
+                   " WHERE id<>1) u",
+               "s ASC NULLS LAST, id",
+               {3, 1, 2});
+    const std::string left =
+        "SELECT CASE WHEN id=2 THEN 4 ELSE id END AS id,s AS v FROM " + table +
+        " WHERE id<3";
+    const std::string right = "SELECT id,nullable_s AS v FROM " + table + " WHERE id<>1";
+    for (const auto& arms :
+         {left + " UNION ALL " + right, right + " UNION ALL " + left}) {
+      const auto relation = "(" + arms + ") u";
+      expect_ids(relation, "v ASC NULLS LAST, id", {4, 3, 1, 2});
+      expect_ids(relation, "v DESC NULLS FIRST, id", {2, 1, 3, 4});
+      expect_ids(relation, "v ASC NULLS LAST, id LIMIT 1", {4});
+      const auto rows =
+          run_multiple_agg("SELECT id,v FROM " + relation + " ORDER BY id;", dt);
+      const std::vector<std::optional<std::string>> expected{"b", std::nullopt, "a", ""};
+      for (size_t i = 0; i < expected.size(); ++i) {
+        const auto row = rows->getNextRow(true, false);
+        ASSERT_EQ(2u, row.size());
+        EXPECT_EQ(static_cast<int64_t>(i + 1), v<int64_t>(row.front()));
+        const auto value = v<NullableString>(row.back());
+        const auto* text = boost::get<std::string>(&value);
+        EXPECT_EQ(expected[i], text ? std::make_optional(*text) : std::nullopt);
+      }
+      EXPECT_TRUE(rows->getNextRow(true, false).empty());
+    }
+  }
+}
+
+TEST_F(Select, LeftJoinDistinguishesMatchedEmptyTextFromNull) {
+  const std::string t{"dict_text_outer_join"};
+  run_ddl_statement("DROP TABLE IF EXISTS " + t + ";");
+  run_ddl_statement("CREATE TABLE " + t +
+                    " (id INT NOT NULL, s TEXT NOT NULL ENCODING DICT(32), "
+                    "n TEXT ENCODING DICT(32), s2 TEXT NOT NULL ENCODING DICT(8)) "
+                    "WITH (FRAGMENT_SIZE=2);");
+  ScopeGuard cleanup = [&] { run_ddl_statement("DROP TABLE " + t + ";"); };
+  run_multiple_agg("INSERT INTO " + t +
+                       " VALUES (1,'b',NULL,'a'),(2,'','x',''),"
+                       "(3,'a','a','b'),(4,'',NULL,'');",
+                   ExecutorDeviceType::CPU);
+  const auto join = " FROM " + t + " x LEFT JOIN " + t + " y ON x.id=y.id+1";
+  for (const auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    SCOPED_TRACE(::testing::Message() << dt);
+    const auto results =
+        run_multiple_agg("SELECT x.id,y.s" + join + " ORDER BY x.id;", dt);
+    const std::vector<std::optional<std::string>> expected{std::nullopt, "b", "", "a"};
+    for (size_t i = 0; i < expected.size(); ++i) {
+      const auto row = results->getNextRow(true, false);
+      ASSERT_EQ(2u, row.size());
+      EXPECT_EQ(static_cast<int64_t>(i + 1), v<int64_t>(row.front()));
+      const auto value = v<NullableString>(row.back());
+      const auto* str = boost::get<std::string>(&value);
+      EXPECT_EQ(expected[i], str ? std::make_optional(*str) : std::nullopt);
+    }
+    EXPECT_TRUE(results->getNextRow(true, false).empty());
+    assertInt64RowsEqual(
+        run_multiple_agg(
+            "SELECT x.id" + join + " ORDER BY y.s ASC NULLS LAST,x.id LIMIT 1;", dt),
+        {{3}});
+    assertInt64RowsEqual(
+        run_multiple_agg("SELECT x.id" + join + " WHERE y.s IS NULL ORDER BY x.id;", dt),
+        {{1}});
+    assertInt64RowsEqual(
+        run_multiple_agg("SELECT x.id" + join + " WHERE y.n IS NULL ORDER BY x.id;", dt),
+        {{1}, {2}});
+    assertInt64RowsEqual(
+        run_multiple_agg("SELECT COUNT(y.s),COUNT(DISTINCT y.s)" + join + ";", dt),
+        {{3, 3}});
+    for (const std::string pred : {"x.s=y.s", "y.s=x.s"}) {
+      assertInt64RowsEqual(
+          run_multiple_agg("SELECT x.id FROM " + t + " x LEFT JOIN " + t +
+                               " y ON x.id=y.id WHERE " + pred + " ORDER BY x.id;",
+                           dt),
+          {{1}, {2}, {3}, {4}});
+    }
+    assertInt64RowsEqual(
+        run_multiple_agg("SELECT x.id FROM " + t + " x LEFT JOIN " + t +
+                             " y ON x.id=y.id WHERE y.s=x.s2 ORDER BY x.id;",
+                         dt),
+        {{2}, {4}});
+  }
+}
+
+TEST_F(Select, DistinctDictionaryGroupKeysPreserveEmptyText) {
+  ResultReductionPipelineTestMode mode;
+  const std::string t{"distinct_dictionary_keys"};
+  for (const int bits : {8, 16, 32}) {
+    const auto encoding = " ENCODING DICT(" + std::to_string(bits) + ")";
+    run_ddl_statement("DROP TABLE IF EXISTS " + t + ";");
+    run_ddl_statement("CREATE TABLE " + t + " (id INT NOT NULL,s TEXT NOT NULL" +
+                      encoding + ",n TEXT" + encoding + ") WITH (FRAGMENT_SIZE=2);");
+    ScopeGuard cleanup = [&] { run_ddl_statement("DROP TABLE " + t + ";"); };
+    run_multiple_agg("INSERT INTO " + t +
+                         " VALUES (1,'b','b'),(2,'',NULL),(3,'a','a'),"
+                         "(4,'',NULL),(1,'b','b'),(2,'',NULL);",
+                     ExecutorDeviceType::CPU);
+    for (const auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+      SKIP_NO_GPU();
+      for (const bool pipeline : {false, true}) {
+        g_enable_result_reduction_pipeline = pipeline;
+        SCOPED_TRACE(::testing::Message()
+                     << bits << " bits, " << dt << ", pipeline=" << pipeline);
+        for (const bool nullable : {false, true}) {
+          const std::string col = nullable ? "n" : "s";
+          const auto rows = run_multiple_agg(
+              "SELECT DISTINCT id," + col + " FROM " + t + " ORDER BY id;", dt);
+          const auto empty = nullable ? std::nullopt : std::make_optional(std::string{});
+          const std::vector<std::optional<std::string>> want{"b", empty, "a", empty};
+          for (size_t i = 0; i < want.size(); ++i) {
+            const auto row = rows->getNextRow(true, false);
+            ASSERT_EQ(2u, row.size());
+            EXPECT_EQ(static_cast<int64_t>(i + 1), v<int64_t>(row.front()));
+            const auto value = v<NullableString>(row.back());
+            const auto* s = boost::get<std::string>(&value);
+            EXPECT_EQ(want[i], s ? std::make_optional(*s) : std::nullopt);
+          }
+          EXPECT_TRUE(rows->getNextRow(true, false).empty());
+        }
+        assertInt64RowsEqual(
+            run_multiple_agg(
+                "SELECT COUNT(*) FROM (SELECT DISTINCT id,s FROM " + t + ") d;", dt),
+            {{4}});
+        assertInt64RowsEqual(run_multiple_agg("SELECT COUNT(*),MIN(id) FROM " + t +
+                                                  " GROUP BY s ORDER BY MIN(id);",
+                                              dt),
+                             {{2, 1}, {3, 2}, {1, 3}});
+        assertInt64RowsEqual(
+            run_multiple_agg(
+                "SELECT id FROM (SELECT DISTINCT id,s FROM " + t + ") d ORDER BY s,id;",
+                dt),
+            {{2}, {4}, {3}, {1}});
+        {
+          ScopeGuard restore = [old = g_baseline_groupby_threshold] {
+            g_baseline_groupby_threshold = old;
+          };
+          g_baseline_groupby_threshold = 0;
+          const auto baseline =
+              run_multiple_agg("SELECT id,s FROM " + t + " GROUP BY id,s;", dt);
+          ASSERT_EQ(QueryDescriptionType::GroupByBaselineHash,
+                    baseline->getQueryMemDesc().getQueryDescriptionType());
+          std::map<int64_t, std::string> actual;
+          for (auto row = baseline->getNextRow(true, false); !row.empty();
+               row = baseline->getNextRow(true, false)) {
+            ASSERT_EQ(2u, row.size());
+            const auto str = v<NullableString>(row[1]);
+            const auto* value = boost::get<std::string>(&str);
+            ASSERT_NE(nullptr, value);
+            ASSERT_TRUE(actual.emplace(v<int64_t>(row[0]), *value).second);
+          }
+          const std::map<int64_t, std::string> expected{
+              {1, "b"}, {2, ""}, {3, "a"}, {4, ""}};
+          EXPECT_EQ(expected, actual);
+        }
+      }
+    }
+  }
+}
+
+TEST_F(Select, GroupedCaseKeepsPresentEmptyLiteral) {
+  const auto cpu = ExecutorDeviceType::CPU;
+  run_ddl_statement(
+      "CREATE TABLE grouped_case_literal (id INT, s TEXT ENCODING DICT(32)) "
+      "WITH (fragment_size=2);");
+  ScopeGuard cleanup = [] { run_ddl_statement("DROP TABLE grouped_case_literal;"); };
+  run_multiple_agg(
+      "INSERT INTO grouped_case_literal VALUES "
+      "(1,'apple'),(2,'pear'),(3,NULL),(4,'apple'),(5,'');",
+      cpu);
+  const auto text = [](const TargetValue& cell) -> std::optional<std::string> {
+    const auto value = v<NullableString>(cell);
+    const auto* str = boost::get<std::string>(&value);
+    return str ? std::make_optional(*str) : std::nullopt;
+  };
+  const std::string projection = "SELECT CASE WHEN id=1 THEN '' ELSE s END AS c,";
+  const auto groups = run_multiple_agg(
+      projection + "COUNT(*) AS n FROM grouped_case_literal GROUP BY c;", cpu);
+  std::map<std::optional<std::string>, int64_t> counts;
+  for (auto row = groups->getNextRow(true, false); !row.empty();
+       row = groups->getNextRow(true, false)) {
+    ASSERT_EQ(2u, row.size());
+    ASSERT_TRUE(counts.emplace(text(row[0]), v<int64_t>(row[1])).second);
+  }
+  const decltype(counts) expected{{"", 1}, {"apple", 1}, {"pear", 1}, {std::nullopt, 2}};
+  ASSERT_EQ(expected, counts);
+
+  const auto pairs = run_multiple_agg(
+      projection +
+          "id,COUNT(*) AS n FROM grouped_case_literal GROUP BY c,id ORDER BY id;",
+      cpu);
+  const std::vector<std::optional<std::string>> values{
+      "", "pear", std::nullopt, "apple", std::nullopt};
+  for (size_t i = 0; i < values.size(); ++i) {
+    const auto row = pairs->getNextRow(true, false);
+    ASSERT_EQ(3u, row.size());
+    EXPECT_EQ(values[i], text(row[0]));
+    EXPECT_EQ(static_cast<int64_t>(i + 1), v<int64_t>(row[1]));
+    EXPECT_EQ(1, v<int64_t>(row[2]));
+  }
+  EXPECT_TRUE(pairs->getNextRow(true, false).empty());
+}
+
+TEST_F(Select, DictionaryGroupDistinguishesStoredKeysFromComputedNulls) {
+  ResultReductionPipelineTestMode mode;
+  g_enable_result_reduction_pipeline = false;
+  const auto cpu = ExecutorDeviceType::CPU;
+  run_ddl_statement(
+      "CREATE TABLE dict_group_origin (id INT NOT NULL, s TEXT NOT NULL "
+      "ENCODING DICT(8), j TEXT NOT NULL ENCODING DICT(32));");
+  ScopeGuard drop = [] { run_ddl_statement("DROP TABLE dict_group_origin;"); };
+  run_multiple_agg(
+      R"(INSERT INTO dict_group_origin VALUES (1,'b','{"k":"v"}'),(100000000,'','{}');)",
+      cpu);
+  const auto grouped = run_multiple_agg(
+      "SELECT DISTINCT id,s,JSON_VALUE(j,'$.k') FROM dict_group_origin ORDER BY id;",
+      cpu);
+  const auto first = grouped->getNextRow(true, false);
+  ASSERT_EQ(3u, first.size());
+  EXPECT_EQ("v", boost::get<std::string>(v<NullableString>(first[2])));
+  const auto second = grouped->getNextRow(true, false);
+  ASSERT_EQ(3u, second.size());
+  EXPECT_EQ(100000000, v<int64_t>(second[0]));
+  EXPECT_EQ("", boost::get<std::string>(v<NullableString>(second[1])));
+  const auto value = v<NullableString>(second[2]);
+  const auto missing = boost::get<void*>(&value);
+  EXPECT_TRUE(missing && !*missing);
+  EXPECT_TRUE(grouped->getNextRow(true, false).empty());
+
+  const auto regrouped = run_multiple_agg(
+      "SELECT s,COUNT(*) FROM (SELECT DISTINCT id,s FROM dict_group_origin) a "
+      "GROUP BY s ORDER BY s;",
+      cpu);
+  const auto empty = regrouped->getNextRow(true, false);
+  ASSERT_EQ(2u, empty.size());
+  EXPECT_EQ("", boost::get<std::string>(v<NullableString>(empty[0])));
+  EXPECT_EQ(1, v<int64_t>(empty[1]));
+}
+
+TEST_F(Select, PerfectHashReservesStoredDictionaryMarkerBeforeEmptyInsert) {
+  ResultReductionPipelineTestMode mode;
+  ScopeGuard restore_cache = [old = g_use_query_resultset_cache] {
+    g_use_query_resultset_cache = old;
+  };
+  g_use_query_resultset_cache = false;
+  const auto cpu = ExecutorDeviceType::CPU;
+  const std::string table{"dict_group_marker_slot"};
+  const std::string query = "SELECT s,COUNT(*) FROM " + table + " GROUP BY s;";
+  for (const int bits : {8, 16, 32}) {
+    SCOPED_TRACE(bits);
+    run_ddl_statement("CREATE TABLE " + table + " (s TEXT NOT NULL ENCODING DICT(" +
+                      std::to_string(bits) + "));");
+    ScopeGuard drop = [&] { run_ddl_statement("DROP TABLE " + table + ";"); };
+    run_multiple_agg("INSERT INTO " + table + " VALUES ('a'),('b'),('b');", cpu);
+    // Prove that both plans reserve a third slot before storing an empty value.
+    for (const bool pipeline : {false, true}) {
+      SCOPED_TRACE(pipeline);
+      g_enable_result_reduction_pipeline = pipeline;
+      const auto rows = run_multiple_agg(query, cpu);
+      const auto& desc = rows->getQueryMemDesc();
+      ASSERT_EQ(QueryDescriptionType::GroupByPerfectHash, desc.getQueryDescriptionType());
+      ASSERT_TRUE(desc.hasNulls());
+      ASSERT_GE(desc.getEntryCount(), 3u);
+    }
+    run_multiple_agg("INSERT INTO " + table + " VALUES (''),(''),('');", cpu);
+    run_ddl_statement("OPTIMIZE TABLE " + table + ";");
+    for (const bool pipeline : {false, true}) {
+      SCOPED_TRACE(pipeline);
+      g_enable_result_reduction_pipeline = pipeline;
+      const auto rows = run_multiple_agg(query, cpu);
+      std::map<std::string, int64_t> actual;
+      for (auto row = rows->getNextRow(true, false); !row.empty();
+           row = rows->getNextRow(true, false)) {
+        ASSERT_EQ(2u, row.size());
+        const auto key = v<NullableString>(row[0]);
+        const auto* s = boost::get<std::string>(&key);
+        ASSERT_NE(nullptr, s);
+        ASSERT_TRUE(actual.emplace(*s, v<int64_t>(row[1])).second);
+      }
+      const std::map<std::string, int64_t> expected{{"", 3}, {"a", 1}, {"b", 2}};
+      EXPECT_EQ(expected, actual);
+    }
+  }
+}
+
+TEST_F(Select, PipelinedSampleStringsPreserveDictionaryIds) {
+  SKIP_WITH_TEMP_TABLES();
+  ResultReductionPipelineTestMode pipeline_mode;
+  ExperimentalConstraintTrustTestMode rewrite_mode(false, false);
+  ScopeGuard restore_columnar = [columnar = g_enable_columnar_output,
+                                 reuse = g_use_query_resultset_cache] {
+    g_enable_columnar_output = columnar;
+    g_use_query_resultset_cache = reuse;
+  };
+  g_use_query_resultset_cache = false;
+  const std::string table{"sample_string_nulls"};
+  ScopeGuard drop_table = [&] {
+    if (!g_keep_test_data) {
+      run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
+    }
+  };
+  using Strings = std::vector<std::optional<std::string>>;
+  for (const bool notnull : {false, true}) {
+    for (const auto fragment_size : {2, 64}) {
+      run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
+      run_ddl_statement(
+          "CREATE TABLE " + table + " (k INT, s TEXT " + (notnull ? "NOT NULL " : "") +
+          "ENCODING DICT(32)) WITH (FRAGMENT_SIZE=" + std::to_string(fragment_size) +
+          ");");
+      // The NULL key is represented by 2, which is also the valid ID of mango.
+      run_multiple_agg("INSERT INTO " + table +
+                           " VALUES (0,'alpha'),(1,'zulu'),(NULL,'mango'),"
+                           "(0,'alpha'),(1,'zulu'),(NULL,'mango');",
+                       ExecutorDeviceType::CPU);
+      ASSERT_EQ(int64_t(2),
+                v<int64_t>(run_simple_agg("SELECT KEY_FOR_STRING(s) FROM " + table +
+                                              " WHERE k IS NULL LIMIT 1;",
+                                          ExecutorDeviceType::CPU)));
+      run_multiple_agg(
+          "INSERT INTO " + table + " VALUES (-1," + (notnull ? "''" : "NULL") + ");",
+          ExecutorDeviceType::CPU);
+      for (const bool pipeline : {false, true}) {
+        g_enable_result_reduction_pipeline = pipeline;
+        const std::optional<std::string> empty_value =
+            notnull && pipeline ? std::make_optional(std::string{}) : std::nullopt;
+        for (const bool columnar : {false, true}) {
+          g_enable_columnar_output = columnar;
+          for (const auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+            SKIP_NO_GPU();
+            SCOPED_TRACE(::testing::Message()
+                         << "notnull=" << notnull << " fragment_size=" << fragment_size
+                         << " pipeline=" << pipeline << " columnar=" << columnar
+                         << " device=" << dt);
+            const auto assert_strings =
+                [&](const std::string& query, Strings expected, const bool ordered) {
+                  SCOPED_TRACE(query);
+                  const auto rows = run_multiple_agg(query, dt);
+                  ASSERT_TRUE(rows);
+                  Strings actual;
+                  rows->moveToBegin();
+                  for (auto row = rows->getNextRow(true, true); !row.empty();
+                       row = rows->getNextRow(true, true)) {
+                    const auto value = v<NullableString>(row.back());
+                    const auto* text = boost::get<std::string>(&value);
+                    actual.push_back(text ? std::make_optional(*text) : std::nullopt);
+                  }
+                  if (!ordered) {
+                    std::sort(actual.begin(), actual.end());
+                    std::sort(expected.begin(), expected.end());
+                  }
+                  EXPECT_EQ(actual, expected);
+                };
+            for (const bool project_key : {false, true}) {
+              const auto grouped = std::string("SELECT ") + (project_key ? "k," : "") +
+                                   "SAMPLE(s) AS label FROM " + table + " GROUP BY k";
+              assert_strings(
+                  grouped + ";", {empty_value, "alpha", "mango", "zulu"}, false);
+              assert_strings(grouped + " ORDER BY label NULLS FIRST;",
+                             {empty_value, "alpha", "mango", "zulu"},
+                             true);
+              assert_strings(grouped + " ORDER BY label NULLS LAST;",
+                             empty_value ? Strings{empty_value, "alpha", "mango", "zulu"}
+                                         : Strings{"alpha", "mango", "zulu", empty_value},
+                             true);
+              assert_strings(grouped + " ORDER BY label DESC NULLS LAST LIMIT 2;",
+                             {"zulu", "mango"},
+                             true);
+            }
+            assert_strings("SELECT SAMPLE(s) AS label FROM " + table +
+                               " WHERE k IS NULL OR k>=0 GROUP BY k "
+                               "ORDER BY label LIMIT 1;",
+                           {"alpha"},
+                           true);
+            assert_strings("SELECT SAMPLE(s) FROM " + table + " WHERE k = 99;",
+                           {std::nullopt},
+                           true);
+            assert_strings("SELECT s FROM " + table + " WHERE k = -1;",
+                           {notnull ? std::make_optional(std::string{}) : std::nullopt},
+                           true);
+            // The scalar slot alone cannot distinguish one NULL_INT input from none.
+            assert_strings("SELECT SAMPLE(s) FROM " + table + " WHERE k = -1;",
+                           {std::nullopt},
+                           true);
+            assert_strings("SELECT SAMPLE(b.s) FROM " + table + " a LEFT JOIN " + table +
+                               " b ON a.k = b.k + 10 WHERE a.k = 1 GROUP BY a.k;",
+                           {std::nullopt},
+                           true);
+            assert_strings(
+                "SELECT s FROM " + table + " GROUP BY s ORDER BY s NULLS FIRST;",
+                {notnull ? std::make_optional(std::string{}) : std::nullopt,
+                 "alpha",
+                 "mango",
+                 "zulu"},
+                true);
+            if (!notnull) {
+              auto keys = run_multiple_agg(
+                  "SELECT s FROM " + table + " GROUP BY s ORDER BY s NULLS FIRST;", dt);
+              const auto first = keys->getNextRow(false, false);
+              ASSERT_EQ(1u, first.size());
+              EXPECT_EQ(int64_t(NULL_INT), v<int64_t>(first.front()));
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST_F(Select, CorrelatedHavingPreservesNullKeys) {
+  SKIP_WITH_TEMP_TABLES();
+
+  ResultReductionPipelineTestMode pipeline_mode;
+  BitmapHashJoinTestMode bitmap_mode;
+  RankedBitmapHashJoinTestMode ranked_bitmap_mode;
+  g_enable_bitmap_hashjoin = false;
+  g_enable_ranked_bitmap_hashjoin = false;
+  ScopeGuard restore_columnar = [columnar = g_enable_columnar_output] {
+    g_enable_columnar_output = columnar;
+  };
+  const std::string probe{"having_null_probe"};
+  const std::string build{"having_null_build"};
+  for (const auto& table : {probe, build}) {
+    run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
+    run_ddl_statement("CREATE TABLE " + table +
+                      " (id INT NOT NULL, k INT, v INT) WITH (FRAGMENT_SIZE=2);");
+  }
+  ScopeGuard drop_tables = [&] {
+    if (!g_keep_test_data) {
+      run_ddl_statement("DROP TABLE IF EXISTS " + probe + ";");
+      run_ddl_statement("DROP TABLE IF EXISTS " + build + ";");
+    }
+  };
+  run_multiple_agg("INSERT INTO " + probe +
+                       " VALUES (1,1,3),(2,1,4),(3,2,5),(4,NULL,8),(5,3,NULL),"
+                       "(6,3,2),(7,4,4),(8,4,4),(9,5,-1),(10,NULL,NULL),(11,6,8);",
+                   ExecutorDeviceType::CPU);
+  run_multiple_agg("INSERT INTO " + build +
+                       " VALUES (1,1,1),(2,1,2),(3,2,NULL),(4,NULL,7),"
+                       "(5,3,8),(6,3,8),(7,4,NULL),(8,4,NULL),(9,7,-3);",
+                   ExecutorDeviceType::CPU);
+  const auto from = " FROM " + probe + " p WHERE ";
+  const auto empty_group =
+      "EXISTS (SELECT COUNT(*) FROM " + build + " b WHERE b.k = p.k HAVING COUNT(*) = 0)";
+  for (const bool rewrites : {false, true}) {
+    ExperimentalConstraintTrustTestMode rewrite_mode(rewrites, false);
+    for (const bool pipeline : {false, true}) {
+      g_enable_result_reduction_pipeline = pipeline;
+      for (const bool columnar : {false, true}) {
+        g_enable_columnar_output = columnar;
+        for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+          SKIP_NO_GPU();
+          SCOPED_TRACE(::testing::Message()
+                       << "rewrites=" << rewrites << " pipeline=" << pipeline
+                       << " columnar=" << columnar << " device=" << dt);
+          ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(
+              run_multiple_agg("SELECT id" + from + "EXISTS (SELECT SUM(v) FROM " +
+                                   build +
+                                   " b WHERE b.k = p.k HAVING SUM(v) > 2) ORDER BY id;",
+                               dt),
+              {{1}, {2}, {5}, {6}}));
+          ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(
+              run_multiple_agg("SELECT id" + from + empty_group + " ORDER BY id;", dt),
+              {{4}, {9}, {10}, {11}}));
+          ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(
+              run_multiple_agg(
+                  "SELECT id" + from + "NOT " + empty_group + " ORDER BY id;", dt),
+              {{1}, {2}, {3}, {5}, {6}, {7}, {8}}));
+        }
+      }
+    }
+  }
+}
+
+TEST_F(Select, MaterializedDictionaryGroupDoesNotExportItsBucketAsAnId) {
+  ResultReductionPipelineTestMode mode;
+  run_ddl_statement("CREATE TABLE dict_range_review (v TEXT NOT NULL ENCODING DICT(8));");
+  ScopeGuard drop = [] { run_ddl_statement("DROP TABLE dict_range_review;"); };
+  const auto cpu = ExecutorDeviceType::CPU;
+  run_multiple_agg("INSERT INTO dict_range_review VALUES (''),('b');", cpu);
+  run_ddl_statement(
+      "CREATE TABLE dict_range_owner (v TEXT NOT NULL, "
+      "SHARED DICTIONARY(v) REFERENCES dict_range_review(v));");
+  ScopeGuard drop_peer = [] { run_ddl_statement("DROP TABLE dict_range_owner;"); };
+  run_multiple_agg("INSERT INTO dict_range_owner VALUES ('c');", cpu);
+  assertInt64RowsEqual(
+      run_multiple_agg("SELECT KEY_FOR_STRING(v) FROM dict_range_owner;", cpu), {{1}});
+  const std::string sql = "SELECT DISTINCT v FROM dict_range_review ORDER BY v;";
+  for (const bool pipeline : {false, true}) {
+    g_enable_result_reduction_pipeline = pipeline;
+    const auto rows = run_multiple_agg(sql, cpu);
+    ASSERT_EQ(2u, rows->rowCount());
+    const auto row = rows->getNextRow(false, false);
+    ASSERT_EQ(1u, row.size());
+    EXPECT_EQ(NULL_INT, v<int64_t>(row[0]));
+    const auto executor = QR::get()->getExecutor();
+    const auto session = QR::get()->getSession();
+    RelAlgExecutor leaf(executor.get(),
+                        QR::get()->getRelAlgDag(sql),
+                        *session,
+                        QR::create_query_state(session, sql));
+    ScopeGuard finish = [&] { leaf.cleanupPostExecution(); };
+    leaf.prepareLeafExecution(
+        {}, leaf.computeStringDictionaryGenerations(), leaf.computeTableGenerations());
+    InputTableInfo table{{0, -1}, {}};
+    auto& f = table.info.fragments.emplace_back();
+    f.resultSet = rows.get();
+    f.resultSetMutex = std::make_shared<std::mutex>();
+    const Analyzer::ColumnVar col(rows->getColType(0), {0, -1, 0}, 0);
+    const auto r = getExpressionRange(&col, {table}, executor.get());
+    ASSERT_EQ(ExpressionRangeType::Integer, r.getType());
+    auto ty = get_logical_type_info(rows->getColType(0));
+    ty.setUsesFlatBuffer(rows->getColType(0).supportsFlatBuffer());
+    rows->moveToBegin();
+    ColumnarResults materialized(
+        rows->getRowSetMemOwner(), *rows, 1, {ty}, executor->getExecutorId(), 0);
+    ASSERT_EQ(2u, materialized.size());
+    ASSERT_EQ(4, ty.get_size());
+    std::array<int32_t, 2> keys{};
+    std::memcpy(keys.data(), materialized.getColumnBuffers().at(0), sizeof(keys));
+    const auto* dict = executor->getStringDictionaryProxy(
+        ty.getStringDictKey(), executor->getRowSetMemoryOwner(), true);
+    ASSERT_EQ("c", dict->getString(1));
+    // A string from another table owns ID 1, the first group's internal bucket.
+    EXPECT_EQ(NULL_INT, keys[0]);
+    EXPECT_EQ(0, keys[1]);
+    EXPECT_TRUE(r.hasNulls());
+    EXPECT_LE(r.getIntMin(), keys[1]);
+    EXPECT_GE(r.getIntMax(), keys[1]);
+  }
+}
+
+TEST_F(Select, TemporaryDictionaryKeyDomainPreservesNullsAndTransients) {
+  SKIP_WITH_TEMP_TABLES();
+  const auto cpu = ExecutorDeviceType::CPU;
+  ResultReductionPipelineTestMode pipeline_mode;
+  run_ddl_statement(
+      "CREATE TABLE temp_dict_domain (n TEXT ENCODING DICT(32), "
+      "v TEXT NOT NULL ENCODING DICT(32));");
+  ScopeGuard drop = [] { run_ddl_statement("DROP TABLE temp_dict_domain;"); };
+  run_multiple_agg("INSERT INTO temp_dict_domain VALUES (NULL, 'stored');", cpu);
+  const std::string sql = "SELECT n,v FROM temp_dict_domain;";
+  const auto rows = run_multiple_agg(sql, cpu);
+  ASSERT_EQ(1u, rows->rowCount());
+  const auto row = rows->getNextRow(true, false);
+  ASSERT_EQ(2u, row.size());
+  const auto nullable = v<NullableString>(row[0]);
+  const auto* null_ptr = boost::get<void*>(&nullable);
+  ASSERT_TRUE(null_ptr && !*null_ptr);
+  ASSERT_EQ("stored", boost::get<std::string>(v<NullableString>(row[1])));
+
+  const auto executor = QR::get()->getExecutor();
+  const auto session = QR::get()->getSession();
+  RelAlgExecutor leaf(executor.get(),
+                      QR::get()->getRelAlgDag(sql),
+                      *session,
+                      QR::create_query_state(session, sql));
+  ScopeGuard finish = [&] { leaf.cleanupPostExecution(); };
+  leaf.prepareLeafExecution(
+      {}, leaf.computeStringDictionaryGenerations(), leaf.computeTableGenerations());
+  InputTableInfo table{{0, -1}, {}};
+  auto& fragment = table.info.fragments.emplace_back();
+  fragment.resultSet = rows.get();
+  fragment.resultSetMutex = std::make_shared<std::mutex>();
+  for (int i = 0; i < 2; ++i) {
+    const auto ti = rows->getColType(i);
+    ASSERT_TRUE(ti.is_dict_encoded_string());
+    auto* proxy = executor->getStringDictionaryProxy(ti.getStringDictKey(), true);
+    ASSERT_EQ(static_cast<size_t>(i), proxy->storageEntryCount());
+    ASSERT_EQ(0u, proxy->transientEntryCount());
+    const Analyzer::ColumnVar column(ti, {0, -1, i}, 0);
+    const auto check_range = [&](int64_t lo, int64_t hi) {
+      const auto range = getExpressionRange(&column, {table}, executor.get());
+      ASSERT_EQ(ExpressionRangeType::Integer, range.getType());
+      EXPECT_EQ(lo, range.getIntMin());
+      EXPECT_EQ(hi, range.getIntMax());
+      // In the absence of observed bounds, NOT NULL does not rule out the
+      // physical marker for a stored empty string.
+      EXPECT_TRUE(range.hasNulls());
+    };
+    check_range(0, i == 0 ? -1 : 0);
+    ASSERT_EQ(-2, proxy->getOrAddTransient(std::string("first")));
+    ASSERT_EQ(-3, proxy->getOrAddTransient(std::string("second")));
+    check_range(-3, i == 0 ? -2 : 0);
+  }
+}
+
+TEST_F(Select, InSubqueryPreservesEmptySetNullSemantics) {
+  SKIP_WITH_TEMP_TABLES();
+
+  ResultReductionPipelineTestMode pipeline_mode;
+  BitmapHashJoinTestMode bitmap_mode;
+  RankedBitmapHashJoinTestMode ranked_bitmap_mode;
+  ScopeGuard restore_modes = [columnar = g_enable_columnar_output,
+                              hoist = g_hoist_literals] {
+    g_enable_columnar_output = columnar;
+    g_hoist_literals = hoist;
+  };
+  g_enable_bitmap_hashjoin = false;
+  g_enable_ranked_bitmap_hashjoin = false;
+
+  const std::string probe_table{"empty_in_probe"};
+  const std::string build_table{"empty_in_build"};
+  for (const bool dictionary : {false, true}) {
+    run_ddl_statement("DROP TABLE IF EXISTS " + probe_table + ";");
+    run_ddl_statement("DROP TABLE IF EXISTS " + build_table + ";");
+    ScopeGuard drop_tables = [&] {
+      if (!g_keep_test_data) {
+        run_ddl_statement("DROP TABLE IF EXISTS " + probe_table + ";");
+        run_ddl_statement("DROP TABLE IF EXISTS " + build_table + ";");
+      }
+    };
+    const std::string key_type = dictionary ? "TEXT ENCODING DICT(32)" : "INT";
+    for (const auto& table : {probe_table, build_table}) {
+      run_ddl_statement("CREATE TABLE " + table + " (id INT NOT NULL, k " + key_type +
+                        ") WITH (FRAGMENT_SIZE=2);");
+    }
+    const auto key = [dictionary](const int value) {
+      return dictionary ? "'" + std::to_string(value) + "'" : std::to_string(value);
+    };
+    run_multiple_agg("INSERT INTO " + probe_table + " VALUES (0, NULL), (1, " + key(1) +
+                         "), (2, " + key(2) + "), (3, NULL), (4, " + key(3) + ");",
+                     ExecutorDeviceType::CPU);
+
+    // Empty table, disjoint keys, NULL-only, mixed, non-NULL, and filtered-empty RHS.
+    for (int state = 0; state < 6; ++state) {
+      if (state > 0 && state < 5) {
+        run_ddl_statement("TRUNCATE TABLE " + build_table + ";");
+        const auto values =
+            state == 1 ? "(1, " + key(9) + "), (2, " + key(10) + "), (3, " + key(11) +
+                             "), (4, " + key(12) + ")"
+            : state == 2 ? std::string{"(1, NULL), (2, NULL)"}
+            : state == 3
+                ? "(1, " + key(2) + "), (2, " + key(2) + "), (3, NULL), (4, " + key(9) +
+                      ")"
+                : "(1, " + key(2) + "), (2, " + key(2) + "), (3, " + key(9) + ")";
+        run_multiple_agg("INSERT INTO " + build_table + " VALUES " + values + ";",
+                         ExecutorDeviceType::CPU);
+      }
+      const auto rhs =
+          "(SELECT k FROM " + build_table + (state == 5 ? " WHERE id < 0)" : ")");
+      const bool empty_rhs = state == 0 || state == 5;
+      const bool matches = state == 3 || state == 4;
+      const bool rhs_has_null = state == 2 || state == 3;
+      for (const bool rewrites : {false, true}) {
+        ExperimentalConstraintTrustTestMode rewrite_mode(rewrites, false);
+        for (const bool pipeline : {false, true}) {
+          g_enable_result_reduction_pipeline = pipeline;
+          for (const bool columnar : {false, true}) {
+            g_enable_columnar_output = columnar;
+            for (const bool hoist : {true, false}) {
+              g_hoist_literals = hoist;
+              for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+                SKIP_NO_GPU();
+                SCOPED_TRACE(::testing::Message()
+                             << "dictionary=" << dictionary << " state=" << state
+                             << " rewrites=" << rewrites << " pipeline=" << pipeline
+                             << " columnar=" << columnar << " hoist=" << hoist
+                             << " device=" << dt);
+                ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(
+                    run_multiple_agg("SELECT COUNT(*) FROM " + probe_table +
+                                         " WHERE k IN " + rhs + ";",
+                                     dt),
+                    {{matches ? 1 : 0}}));
+                ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(
+                    run_multiple_agg("SELECT COUNT(*) FROM " + probe_table +
+                                         " WHERE k NOT IN " + rhs + ";",
+                                     dt),
+                    {{empty_rhs      ? 5
+                      : rhs_has_null ? 0
+                      : matches      ? 2
+                                     : 3}}));
+                std::vector<std::vector<int64_t>> expected;
+                for (int id = 0; id < 5; ++id) {
+                  const auto value = empty_rhs                            ? 0
+                                     : matches && id == 2                 ? 1
+                                     : rhs_has_null || id == 0 || id == 3 ? -1
+                                                                          : 0;
+                  expected.push_back({id, value});
+                }
+                ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(
+                    run_multiple_agg("SELECT id, CASE WHEN k IN " + rhs +
+                                         " THEN 1 WHEN k NOT IN " + rhs +
+                                         " THEN 0 ELSE -1 END FROM " + probe_table +
+                                         " ORDER BY id;",
+                                     dt),
+                    expected));
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 TEST_F(Select, Export_Via_Query_Having_Scalar_Subquery) {
   // EXPORT stmt needs "validation_query" to gather some info from the query
   // before doing the actual data export
@@ -12551,21 +16469,293 @@ TEST_F(Select, Joins_AvoidLoopJoin) {
   drop_tables();
 }
 
+TEST(HashJoinFallback, RoutesTypedBuildErrors) {
+  using Action = hash_join::QualifierFailure;
+  const HashJoinOutOfMemory oom("hash build allocation");
+  const HashJoinFail unsupported("not a hash key");
+  const TooManyHashEntries range;
+  const JoinHashTableTooBig size(12, 1);
+  const TooBigHashTableForBoundingBoxIntersect spatial(1);
+  const std::runtime_error unexpected("other error");
+  for (bool enabled : {false, true}) {
+    for (bool cap : {false, true}) {
+      EXPECT_TRUE(hash_join::retryPerfectAsBaseline(range, enabled, cap));
+      EXPECT_EQ(enabled, hash_join::retryPerfectAsBaseline(unsupported, enabled, cap));
+      EXPECT_EQ(enabled && !cap, hash_join::retryPerfectAsBaseline(size, enabled, cap));
+      EXPECT_FALSE(hash_join::retryPerfectAsBaseline(oom, enabled, cap));
+      EXPECT_FALSE(hash_join::retryPerfectAsBaseline(unexpected, enabled, cap));
+      for (bool gpu : {false, true}) {
+        for (bool cpu_retry : {false, true}) {
+          const auto route = [&](const std::exception& e) {
+            return hash_join::routeQualifierFailure(e, enabled, cap, gpu, cpu_retry);
+          };
+          EXPECT_EQ(
+              enabled && gpu && cpu_retry ? Action::RequestCpu : Action::RejectCandidate,
+              route(oom));
+          EXPECT_EQ(Action::RejectCandidate, route(unsupported));
+          EXPECT_EQ(Action::Rethrow, route(unexpected));
+          EXPECT_EQ(cap ? Action::Rethrow : Action::RejectCandidate, route(spatial));
+          const auto bounded =
+              enabled && !cap ? Action::RejectCandidate : Action::Rethrow;
+          EXPECT_EQ(bounded, route(size));
+          EXPECT_EQ(bounded, route(range));
+        }
+      }
+    }
+  }
+}
+
 TEST_F(Select, Joins_Fragmented_SelfJoin_And_LoopJoin) {
+  ScopeGuard restore = [fallback = g_enable_hash_join_layout_fallback,
+                        threshold = g_trivial_loop_join_threshold,
+                        cache = g_use_query_resultset_cache,
+                        whole = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry] {
+    g_enable_hash_join_layout_fallback = fallback;
+    g_trivial_loop_join_threshold = threshold;
+    g_use_query_resultset_cache = cache;
+    g_allow_cpu_retry = whole;
+    g_allow_query_step_cpu_retry = step;
+  };
+  g_use_query_resultset_cache = g_allow_cpu_retry = g_allow_query_step_cpu_retry = false;
+  const std::string same_input =
+      "SELECT COUNT(*) FROM test a, test b WHERE b.x = b.x AND b.y = b.y;";
   for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
     SKIP_NO_GPU();
+    g_enable_hash_join_layout_fallback = false;
+    g_trivial_loop_join_threshold = 1000;
     (c("SELECT COUNT(*) FROM test a, test b WHERE b.x = b.x;", dt));
     (c("SELECT COUNT(*) FROM test a, test b, test c WHERE b.x = b.x;", dt));
     (c("SELECT COUNT(*) FROM test a, test b, test c WHERE c.x = c.x;", dt));
-    // We can't fold b.y = b.y b/c y is nullable
-    EXPECT_THROW(
-        run_multiple_agg(
-            "SELECT COUNT(*) FROM test a, test b WHERE b.x = b.x AND b.y = b.y;", dt),
-        std::runtime_error);
+    for (bool enabled : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "fallback=" << enabled << " device=" << dt);
+      g_enable_hash_join_layout_fallback = enabled;
+      g_trivial_loop_join_threshold = 1000;
+      if (enabled) {
+        c(same_input, dt);
+      } else {
+        try {
+          run_multiple_agg(same_input, dt);
+          FAIL() << "missing unsupported self-join diagnostic";
+        } catch (const std::runtime_error& e) {
+          EXPECT_NE(std::string::npos,
+                    std::string(e.what()).find("not supported self-join pattern"));
+        }
+      }
+      g_trivial_loop_join_threshold = 1;
+      EXPECT_THROW(run_multiple_agg_no_loop_join(same_input, dt), std::runtime_error);
+      c("SELECT a.x, COUNT(*) FROM test a JOIN test b ON a.x=b.x AND a.y=b.y "
+        "GROUP BY a.x ORDER BY a.x;",
+        dt);
+    }
     ASSERT_EQ(
         int64_t(-95),
         v<int64_t>(run_simple_agg(
             "SELECT t1.x-t2.z FROM test t1, test t2 ORDER BY t1.x-t2.z LIMIT 1;", dt)));
+  }
+}
+
+TEST_F(Select, LeftJoinEvaluatesSameInnerPredicate) {
+  const auto cpu = ExecutorDeviceType::CPU;
+  ScopeGuard restore = [fallback = g_enable_hash_join_layout_fallback,
+                        threshold = g_trivial_loop_join_threshold,
+                        cache = g_use_query_resultset_cache] {
+    g_enable_hash_join_layout_fallback = fallback;
+    g_trivial_loop_join_threshold = threshold;
+    g_use_query_resultset_cache = cache;
+  };
+  g_enable_hash_join_layout_fallback = g_use_query_resultset_cache = false;
+  g_trivial_loop_join_threshold = 1000;
+  const auto drop = [] {
+    run_ddl_statement("DROP TABLE IF EXISTS sj_left_probe;");
+    run_ddl_statement("DROP TABLE IF EXISTS sj_left_build;");
+  };
+  drop();
+  ScopeGuard cleanup = drop;
+  run_ddl_statement("CREATE TABLE sj_left_probe (k INT, d1 DOUBLE, d2 DOUBLE);");
+  run_ddl_statement("CREATE TABLE sj_left_build (k INT, d1 DOUBLE, d2 DOUBLE);");
+  run_multiple_agg(
+      "INSERT INTO sj_left_probe VALUES (1,1.0,1.5),(2,2.0,2.5),(3,3.0,3.5);", cpu);
+  run_multiple_agg(
+      "INSERT INTO sj_left_build VALUES (1,4.0,4.0),(2,5.0,5.5),(4,6.0,6.5);", cpu);
+
+  const std::string from = " FROM sj_left_probe a LEFT JOIN sj_left_build b ON ";
+  for (const auto& [on, matched] : std::vector<std::pair<std::string, int64_t>>{
+           {"b.d1=b.d2", 3}, {"a.k=b.k AND b.k=b.k", 2}}) {
+    SCOPED_TRACE(on);
+    const auto count = [&](const std::string& arg) {
+      return v<int64_t>(
+          run_multiple_agg_no_loop_join("SELECT COUNT(" + arg + ")" + from + on, cpu)
+              ->getNextRow(false, false)
+              .at(0));
+    };
+    EXPECT_EQ(int64_t(3), count("*"));
+    EXPECT_EQ(matched, count("b.k"));
+  }
+  // A permitted predicate is not permission for a nontrivial nested loop.
+  g_trivial_loop_join_threshold = 1;
+  try {
+    run_multiple_agg_no_loop_join("SELECT COUNT(*)" + from + "b.d1=b.d2", cpu);
+    FAIL() << "missing loop-admission error";
+  } catch (const std::runtime_error& e) {
+    EXPECT_NE(std::string::npos,
+              std::string(e.what()).find("Cannot fall back to loop join"));
+  }
+}
+
+TEST_F(Select, InnerJoinEvaluatesSameInputNonHashablePredicates) {
+  ScopeGuard restore = [fallback = g_enable_hash_join_layout_fallback,
+                        threshold = g_trivial_loop_join_threshold,
+                        cache = g_use_query_resultset_cache,
+                        whole = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry] {
+    g_enable_hash_join_layout_fallback = fallback;
+    g_trivial_loop_join_threshold = threshold;
+    g_use_query_resultset_cache = cache;
+    g_allow_cpu_retry = whole;
+    g_allow_query_step_cpu_retry = step;
+  };
+  g_use_query_resultset_cache = g_allow_cpu_retry = g_allow_query_step_cpu_retry = false;
+  const auto drop = [] {
+    run_ddl_statement("DROP TABLE IF EXISTS sj_bool_outer;");
+    run_ddl_statement("DROP TABLE IF EXISTS sj_bool_inner;");
+  };
+  drop();
+  ScopeGuard cleanup = drop;
+  run_ddl_statement("CREATE TABLE sj_bool_outer (k INT NOT NULL);");
+  run_ddl_statement(
+      "CREATE TABLE sj_bool_inner "
+      "(k INT NOT NULL, i INT, j INT, x BOOLEAN, y BOOLEAN, d1 DOUBLE, d2 DOUBLE, "
+      "n1 TEXT ENCODING NONE, n2 TEXT ENCODING NONE, p BIGINT, q BIGINT, f1 FLOAT, "
+      "wide_i BIGINT, day1 DATE, day2 DATE);");
+  const auto cpu = ExecutorDeviceType::CPU;
+  run_multiple_agg("INSERT INTO sj_bool_outer VALUES (1),(2),(3);", cpu);
+  run_multiple_agg(
+      "INSERT INTO sj_bool_inner VALUES "
+      "(1,1,1,TRUE,TRUE,4.0,4.0,'red','red',9223372036854775807,9223372036854775807,"
+      "4.0,1,'2020-01-01','2020-01-01'),"
+      "(2,2,3,FALSE,TRUE,5.0,5.5,'blue','red',"
+      "9223372036854775806,9223372036854775807,5.0,3,'2020-01-02','2020-01-03'),"
+      "(4,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL);",
+      cpu);
+  constexpr auto hi = std::numeric_limits<int64_t>::max();
+  ASSERT_NO_FATAL_FAILURE(assertInt64RowSetEqual(
+      run_multiple_agg("SELECT COUNT(*), COUNT(p), MIN(p), MAX(p), COUNT(q), "
+                       "MIN(q), MAX(q) FROM sj_bool_inner;",
+                       cpu),
+      {{3, 2, hi - 1, hi, 2, hi, hi}}));
+  const std::string join = "sj_bool_outer a JOIN sj_bool_inner b ON ";
+  const std::string comma = "sj_bool_outer a, sj_bool_inner b WHERE ";
+  const std::string aliases = "sj_bool_inner a JOIN sj_bool_inner b ON ";
+  const std::vector<std::vector<int64_t>> ordinary{{1, 1}, {2, 1}, {3, 1}};
+  const std::vector<std::vector<int64_t>> null_safe{
+      {1, 1}, {2, 1}, {3, 1}, {1, 4}, {2, 4}, {3, 4}};
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    const auto pairs = [&](const std::string& from,
+                           const std::vector<std::vector<int64_t>>& expected) {
+      SCOPED_TRACE(from);
+      assertInt64RowSetEqual(
+          run_multiple_agg_no_loop_join("SELECT a.k,b.k FROM " + from + ";", dt),
+          expected);
+    };
+    const auto expect_refusal = [&](const std::string& predicate,
+                                    const char* reason,
+                                    const std::string& hint = "") {
+      try {
+        run_multiple_agg_no_loop_join(
+            "SELECT " + hint + "COUNT(*) FROM " + join + predicate + ";", dt);
+        FAIL() << "expected " << reason << " for " << predicate;
+      } catch (const std::runtime_error& e) {
+        EXPECT_NE(std::string::npos, std::string(e.what()).find(reason)) << e.what();
+      }
+    };
+    for (bool fallback : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "fallback=" << fallback << " device=" << dt);
+      g_enable_hash_join_layout_fallback = fallback;
+      g_trivial_loop_join_threshold = 1000;
+      for (const auto& from : {join, comma}) {
+        assertInt64RowSetEqual(run_multiple_agg_no_loop_join(
+                                   "SELECT COUNT(*) FROM " + from + "b.x=b.y;", dt),
+                               {{3}});
+      }
+      pairs(join + "b.x=b.y", ordinary);
+      pairs(join + "b.x IS NOT DISTINCT FROM b.y", null_safe);
+      pairs(join + "CAST(b.i AS BIGINT)=b.wide_i", ordinary);
+      pairs(join + "b.day1=b.day2", ordinary);
+      // The dense range fits ordinary equality but cannot reserve max+1 for NULL.
+      pairs(join + "b.p IS NOT DISTINCT FROM b.q", null_safe);
+      pairs(join + "b.q IS NOT DISTINCT FROM b.p", null_safe);
+      if (!fallback) {
+        expect_refusal("b.p=b.q", "not supported self-join pattern");
+        // A generous cap does not make a same-input INT key a legal probe.
+        expect_refusal("b.i=b.j",
+                       "not supported self-join pattern",
+                       "/*+ max_join_hashtable_size(1048576) */ ");
+      }
+      pairs(aliases + "b.x=b.y", {{1, 1}, {2, 1}, {4, 1}});
+      pairs("sj_bool_outer a LEFT JOIN sj_bool_inner b ON b.i=b.j", ordinary);
+      // The final ON condition cannot supply a row index for c.
+      assertInt64RowSetEqual(run_multiple_agg_no_loop_join(
+                                 "SELECT a.k, COALESCE(c.k,-1) FROM sj_bool_outer a "
+                                 "LEFT JOIN sj_bool_inner b ON a.k=b.k "
+                                 "LEFT JOIN sj_bool_outer c ON b.i=b.j;",
+                                 dt),
+                             {{1, 1}, {1, 2}, {1, 3}, {2, -1}, {3, -1}});
+      pairs(join + "b.x=b.y AND b.d1=b.d2", ordinary);
+      // An INT member alone does not make the (INT, BOOLEAN) tuple a hash key.
+      pairs(join + "b.i=b.j AND b.x=b.y", ordinary);
+      pairs(join + "b.x=b.y AND b.i=b.j", ordinary);
+      pairs(join + "b.i=b.j AND CAST(b.f1 AS DOUBLE)=b.d2", ordinary);
+      pairs(join + "CAST(b.f1 AS DOUBLE)=b.d2 AND b.i=b.j", ordinary);
+      if (!fallback) {
+        ScopeGuard restore_normalization = [saved = g_enable_join_key_normalization] {
+          g_enable_join_key_normalization = saved;
+        };
+        g_enable_join_key_normalization = true;
+        pairs(join + "b.i=b.j AND b.x=b.y", ordinary);
+        pairs(join + "CAST(b.f1 AS DOUBLE)=b.d2 AND b.i=b.j", ordinary);
+        g_trivial_loop_join_threshold = 1;
+        expect_refusal("b.i=b.j AND b.x=b.y", "Cannot fall back to loop join");
+        pairs(join + "b.x=b.y AND b.k=a.k", {{1, 1}});
+        g_trivial_loop_join_threshold = 1000;
+      }
+      if (!fallback) {
+        // A decomposed INT candidate must not veto the original mixed tuple.
+        RankedBitmapHashJoinTestMode ranked;
+        pairs(join + "b.i=b.j AND b.x=b.y", ordinary);
+        g_trivial_loop_join_threshold = 1;
+        expect_refusal("b.i=b.j AND b.x=b.y", "Cannot fall back to loop join");
+        g_trivial_loop_join_threshold = 1000;
+      }
+      pairs(join + "b.x=b.y AND b.k=4", {});
+      // Raw text is also not a hash key. Do not rely on GPU-to-CPU string fallback.
+      if (dt == cpu) {
+        pairs(join + "b.n1=b.n2", ordinary);
+        pairs(join + "b.n1 IS NOT DISTINCT FROM b.n2", null_safe);
+      }
+      g_trivial_loop_join_threshold = 1;
+      // The cap still applies to a real cross-input build, even when loops are barred.
+      EXPECT_THROW(run_multiple_agg_no_loop_join(
+                       "SELECT /*+ max_join_hashtable_size(1) */ COUNT(*) FROM " + join +
+                           "a.k=b.k;",
+                       dt),
+                   JoinHashTableTooBig);
+      assertInt64RowSetEqual(
+          run_multiple_agg_no_loop_join("SELECT /*+ max_join_hashtable_size(1048576) */ "
+                                        "COUNT(*) FROM " +
+                                            join + "a.k=b.k;",
+                                        dt),
+          {{2}});
+      pairs(join + "b.x=b.y AND a.k=b.k", {{1, 1}});
+      pairs(join + "a.k=b.k AND b.x=b.y", {{1, 1}});
+      // The actual join key must win in either order, even when loops are barred.
+      pairs(join + "b.i=b.j AND a.k=b.k", {{1, 1}});
+      pairs(join + "a.k=b.k AND b.i=b.j", {{1, 1}});
+      for (const auto* predicate : {"b.x=b.y", "b.i=b.j AND b.x=b.y"}) {
+        expect_refusal(predicate, "Cannot fall back to loop join");
+      }
+    }
   }
 }
 
@@ -14254,6 +18444,194 @@ TEST_F(Select, CalciteNullRejectionRuleCastIssue) {
   const auto explain_str = boost::get<std::string>(v<NullableString>(crt_row[0]));
   EXPECT_TRUE(explain_str.find("LogicalJoin") != std::string::npos);
   run_ddl_statement("DROP TABLE IF EXISTS left_join_geo1;");
+}
+
+TEST(UnionTranslationOwner, ReusesOnlyTheCurrentSourceDomain) {
+  constexpr auto cpu = ExecutorDeviceType::CPU;
+  ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline] {
+    g_enable_result_reduction_pipeline = pipeline;
+    run_ddl_statement("DROP TABLE IF EXISTS union_map_source;");
+  };
+  g_enable_result_reduction_pipeline = true;
+  run_ddl_statement("DROP TABLE IF EXISTS union_map_source;");
+  run_ddl_statement("CREATE TABLE union_map_source (s TEXT ENCODING DICT(32));");
+  run_multiple_agg("INSERT INTO union_map_source VALUES ('alpha');", cpu);
+  const auto cat = QR::get()->getCatalog();
+  const auto td = cat->getMetadataForTable("union_map_source");
+  ASSERT_TRUE(td);
+  const auto cd = cat->getMetadataForColumn(td->tableId, "s");
+  ASSERT_TRUE(cd);
+  const shared::StringDictKey src{cat->getDatabaseId(), cd->columnType.get_comp_param()};
+  const shared::StringDictKey dst{-1, 1};
+  const auto make_owner = [&](const size_t generation) {
+    auto owner = std::make_shared<RowSetMemoryOwner>(65536, 0);
+    owner->getStringDictionaryGenerations().setGeneration(src, generation);
+    owner->addStringDict(
+        std::make_shared<StringDictionary>(dst, "", true, false), dst, 0);
+    return owner;
+  };
+  const auto exec = QR::get()->getExecutor();
+  const auto map = [&](const auto& owner, int64_t n) {
+    Datum start{}, length{};
+    start.bigintval = 1;
+    length.bigintval = n;
+    return exec->getStringProxyTranslationMap(
+        src,
+        dst,
+        RowSetMemoryOwner::StringTranslationType::SOURCE_UNION,
+        {StringOps_Namespace::StringOpInfo(
+            SqlStringOpKind::SUBSTRING,
+            SQLTypeInfo(kTEXT),
+            {{1, {kBIGINT, start}}, {2, {kBIGINT, length}}})},
+        owner,
+        true);
+  };
+  const auto check = [&](const auto* snapshot,
+                         const auto& owner,
+                         const int32_t source_id,
+                         const std::string& expected) {
+    ASSERT_GE(source_id, snapshot->domainStart());
+    ASSERT_LT(source_id, snapshot->domainEnd());
+    const auto dest_id = (*snapshot)[source_id];
+    const auto dest = owner->getStringDictProxy(dst);
+    ASSERT_TRUE(dest->canDecodeStringId(dest_id));
+    EXPECT_EQ(expected, dest->getString(dest_id));
+  };
+  auto first = make_owner(1);
+  const auto src_first = exec->getStringDictionaryProxy(src, first, true);
+  const auto alpha = src_first->getIdOfString("alpha");
+  ASSERT_GE(alpha, 0);
+  const auto initial = map(first, 2);
+  check(initial, first, alpha, "al");
+  first->getStringDictProxy(dst)->getOrAddTransient(std::string("other"));
+  for (int i = 0; i < 16; ++i) {
+    ASSERT_EQ(initial, map(first, 2));
+  }
+  const auto wider = map(first, 3);
+  ASSERT_NE(initial, wider);
+  check(wider, first, alpha, "alp");
+
+  auto second = make_owner(1);
+  second->getStringDictProxy(dst)->getOrAddTransient(std::string("reserved"));
+  const auto independent = map(second, 2);
+  ASSERT_NE(independent, initial);
+  check(independent, second, alpha, "al");
+  EXPECT_NE(second->getStringDictProxy(dst)->getIdOfString("al"),
+            first->getStringDictProxy(dst)->getIdOfString("al"));
+  const auto beta = src_first->getOrAddTransient(std::string("beta"));
+  const auto extended = map(first, 2);
+  ASSERT_NE(extended, initial);
+  check(extended, first, beta, "be");
+  const auto zeta = exec->getStringDictionaryProxy(src, second, true)
+                        ->getOrAddTransient(std::string("zeta"));
+  ASSERT_EQ(beta, zeta);
+  const auto second_extended = map(second, 2);
+  ASSERT_EQ(extended->size(), second_extended->size());
+  check(second_extended, second, zeta, "ze");
+  check(extended, first, beta, "be");
+  check(initial, first, alpha, "al");
+  check(wider, first, alpha, "alp");
+
+  run_multiple_agg("INSERT INTO union_map_source VALUES ('gamma');", cpu);
+  auto later = make_owner(2);
+  const auto gamma =
+      exec->getStringDictionaryProxy(src, later, true)->getIdOfString("gamma");
+  ASSERT_GE(gamma, 0);
+  check(map(later, 2), later, gamma, "ga");
+  first.reset();
+  check(independent, second, alpha, "al");
+  check(second_extended, second, zeta, "ze");
+}
+
+TEST_F(Select, UnionTranslationLiterals) {
+  ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline,
+                        recycle = g_use_query_resultset_cache] {
+    g_enable_result_reduction_pipeline = pipeline;
+    g_use_query_resultset_cache = recycle;
+    run_ddl_statement("DROP TABLE IF EXISTS union_map_literals;");
+  };
+  g_use_query_resultset_cache = false;
+  constexpr auto cpu = ExecutorDeviceType::CPU;
+  run_ddl_statement("DROP TABLE IF EXISTS union_map_literals;");
+  run_ddl_statement("CREATE TABLE union_map_literals (s TEXT ENCODING DICT(32));");
+  run_multiple_agg("INSERT INTO union_map_literals VALUES ('alpha'),('beta'),('alpha');",
+                   cpu);
+  for (bool pipeline : {false, true}) {
+    g_enable_result_reduction_pipeline = pipeline;
+    const auto query = [&](const std::string& expression) {
+      return run_multiple_agg("SELECT " + expression + " FROM union_map_literals;", cpu);
+    };
+    const auto check = [](const auto& result, const std::vector<std::string>& expected) {
+      std::vector<std::string> actual;
+      for (size_t i = 0; i < result->rowCount(); ++i) {
+        const auto row = result->getNextRow(true, true);
+        ASSERT_EQ(size_t(1), row.size());
+        const auto str = v<NullableString>(row.front());
+        const auto p = boost::get<std::string>(&str);
+        ASSERT_TRUE(p);
+        actual.push_back(*p);
+      }
+      std::sort(actual.begin(), actual.end());
+      EXPECT_EQ(expected, actual);
+    };
+    const auto prefix = query("SUBSTRING(s, 1, 2)");
+    const auto middle = query("SUBSTRING(s, 2, 2)");
+    const auto first = query("REPLACE(s, 'a', 'X')");
+    const auto second = query("REPLACE(s, 'a', 'Y')");
+    check(second, {"YlphY", "YlphY", "betY"});
+    check(first, {"XlphX", "XlphX", "betX"});
+    check(middle, {"et", "lp", "lp"});
+    check(prefix, {"al", "al", "be"});
+  }
+}
+
+TEST_F(Select, StringOperatorJoinKeysAcrossDictionariesUseHashJoin) {
+  SKIP_WITH_TEMP_TABLES();
+  // Keep tiny tables from falling back to a loop join, so that the hash join must
+  // handle string operators over columns with different dictionaries.
+  const auto saved_trivial_loop_join_threshold = g_trivial_loop_join_threshold;
+  g_trivial_loop_join_threshold = 1;
+  ScopeGuard restore_threshold = [&] {
+    g_trivial_loop_join_threshold = saved_trivial_loop_join_threshold;
+  };
+
+  const std::string left{"string_op_join_left"};
+  const std::string right{"string_op_join_right"};
+  run_ddl_statement("DROP TABLE IF EXISTS " + left + ";");
+  run_ddl_statement("DROP TABLE IF EXISTS " + right + ";");
+  run_ddl_statement("CREATE TABLE " + left + " (s TEXT ENCODING DICT(32));");
+  run_ddl_statement("CREATE TABLE " + right + " (t TEXT ENCODING DICT(32));");
+  ScopeGuard drop_tables = [&] {
+    if (!g_keep_test_data) {
+      run_ddl_statement("DROP TABLE IF EXISTS " + left + ";");
+      run_ddl_statement("DROP TABLE IF EXISTS " + right + ";");
+    }
+  };
+  run_multiple_agg("INSERT INTO " + left + " VALUES ('abc'),('Def'),('ghi'),('abc');",
+                   ExecutorDeviceType::CPU);
+  run_multiple_agg("INSERT INTO " + right + " VALUES ('ABC'),('DEF'),('abc'),('xyz');",
+                   ExecutorDeviceType::CPU);
+
+  const std::vector<std::pair<std::string, int64_t>> join_conditions{
+      {"UPPER(l.s) = r.t", 3},
+      {"l.s || 'x' = r.t || 'x'", 2},
+      {"l.s = LOWER(r.t)", 4},
+      {"UPPER(l.s) = UPPER(r.t)", 5},
+      {"SUBSTRING(l.s, 1, 2) = SUBSTRING(r.t, 1, 2)", 2}};
+  for (const auto& [join_condition, expected_count] : join_conditions) {
+    for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+      SKIP_NO_GPU();
+      SCOPED_TRACE(::testing::Message()
+                   << "join condition: " << join_condition << " device=" << dt);
+      const auto rows =
+          run_multiple_agg_no_loop_join("SELECT COUNT(*) FROM " + left + " l JOIN " +
+                                            right + " r ON " + join_condition + ";",
+                                        dt);
+      const auto row = rows->getNextRow(true, true);
+      ASSERT_EQ(size_t(1), row.size());
+      EXPECT_EQ(expected_count, v<int64_t>(row[0]));
+    }
+  }
 }
 
 TEST_F(Select, Joins_MultiCompositeColumns) {
@@ -20206,6 +24584,150 @@ TEST(Update, TextEncodingDict8) {
   }
 }
 
+namespace {
+std::vector<int64_t> temp_update_keys(const std::string& table,
+                                      const std::string& column) {
+  const auto rows = run_multiple_agg(
+      "SELECT KEY_FOR_STRING(" + column + ") FROM " + table + " ORDER BY id;",
+      ExecutorDeviceType::CPU);
+  std::vector<int64_t> keys;
+  for (auto row = rows->getNextRow(false, false); !row.empty();
+       row = rows->getNextRow(false, false)) {
+    keys.push_back(v<int64_t>(row.front()));
+  }
+  return keys;
+}
+}  // namespace
+
+TEST(Update, TemporaryDictionaryAssignmentKeys) {
+  const std::string t = "temp_assign_keys";
+  ScopeGuard drop = [&] { run_ddl_statement("DROP TABLE IF EXISTS " + t + ";"); };
+  const auto sql = [](const std::string& s) {
+    return run_multiple_agg(s, ExecutorDeviceType::CPU);
+  };
+  for (const int width : {8, 16, 32}) {
+    SCOPED_TRACE(width);
+    run_ddl_statement("DROP TABLE IF EXISTS " + t + ";");
+    const auto enc = " ENCODING DICT(" + std::to_string(width) + ")";
+    run_ddl_statement("CREATE TEMPORARY TABLE " + t + " (id INT, s TEXT NOT NULL" + enc +
+                      ", n TEXT" + enc + ") WITH (FRAGMENT_SIZE=2);");
+    sql("INSERT INTO " + t +
+        " VALUES (1,'a','b'),(2,'','a'),(3,'b',NULL),(4,'c','new');");
+    const int64_t empty = width == 8 ? 255 : width == 16 ? 65535 : NULL_INT;
+    const std::vector<int64_t> initial{0, empty, 1, 2};
+    ASSERT_EQ(initial, temp_update_keys(t, "s"));
+    // A rejected NULL in the last fragment must not publish the first fragment.
+    EXPECT_THROW(sql("UPDATE " + t +
+                     " SET s=CASE WHEN id=1 THEN 'unused' WHEN id=4 "
+                     "THEN CAST(NULL AS TEXT) ELSE s END;"),
+                 std::runtime_error);
+    ASSERT_EQ(initial, temp_update_keys(t, "s"));
+    sql("UPDATE " + t + " SET s=CASE WHEN id=1 THEN 'b' ELSE s END;");
+    EXPECT_EQ((std::vector<int64_t>{1, empty, 1, 2}), temp_update_keys(t, "s"));
+    // Source key 2 denotes 'new' in n but 'c' in s. The new destination key is 3:
+    // the rejected expression above must not have interned 'unused'.
+    sql("UPDATE " + t + " SET s=n WHERE id=4;");
+    ASSERT_EQ((std::vector<int64_t>{1, empty, 1, 3}), temp_update_keys(t, "s"));
+    sql("UPDATE " + t + " SET n=NULL WHERE id=2;");
+    EXPECT_EQ((std::vector<int64_t>{0, NULL_INT, NULL_INT, 2}), temp_update_keys(t, "n"));
+    sql("UPDATE " + t + " SET s=CASE WHEN id=1 THEN 'b' ELSE 'a' END;");
+    EXPECT_EQ((std::vector<int64_t>{1, 0, 0, 0}), temp_update_keys(t, "s"));
+    sql("UPDATE " + t + " SET s='c' WHERE n='new';");
+    EXPECT_EQ((std::vector<int64_t>{1, 0, 0, 2}), temp_update_keys(t, "s"));
+    sql("UPDATE " + t + " SET s='' WHERE n='new';");
+    EXPECT_EQ((std::vector<int64_t>{1, 0, 0, empty}), temp_update_keys(t, "s"));
+  }
+}
+
+TEST(Update, TemporaryDictionaryAssignmentLiterals) {
+  const std::string t = "temp_assign_literals";
+  ScopeGuard drop = [&] { run_ddl_statement("DROP TABLE IF EXISTS " + t + ";"); };
+  const auto sql = [](const std::string& s) {
+    return run_multiple_agg(s, ExecutorDeviceType::CPU);
+  };
+  for (const int width : {8, 16, 32}) {
+    SCOPED_TRACE(width);
+    run_ddl_statement("DROP TABLE IF EXISTS " + t + ";");
+    // With no deleted column and no WHERE, the entire projection is a literal.
+    run_ddl_statement("CREATE TEMPORARY TABLE " + t +
+                      " (id INT,s TEXT NOT NULL ENCODING DICT(" + std::to_string(width) +
+                      ")) WITH (VACUUM='IMMEDIATE');");
+    sql("INSERT INTO " + t + " VALUES (1,'x'),(2,'y');");
+    sql("UPDATE " + t + " SET s='';");
+    const int64_t empty = width == 8 ? 255 : width == 16 ? 65535 : NULL_INT;
+    const std::vector<int64_t> expected{empty, empty};
+    ASSERT_EQ(expected, temp_update_keys(t, "s"));
+    EXPECT_THROW(sql("UPDATE " + t + " SET s=NULL;"), std::runtime_error);
+    EXPECT_EQ(expected, temp_update_keys(t, "s"));
+  }
+}
+
+TEST(Update, TemporaryDictionaryAssignmentDeletedRows) {
+  const std::string t = "temp_assign_deleted";
+  const auto cpu = ExecutorDeviceType::CPU;
+  run_ddl_statement("DROP TABLE IF EXISTS " + t + ";");
+  ScopeGuard drop = [&] { run_ddl_statement("DROP TABLE IF EXISTS " + t + ";"); };
+  run_ddl_statement("CREATE TEMPORARY TABLE " + t +
+                    " (id INT NOT NULL,s TEXT NOT NULL ENCODING DICT(32)) "
+                    "WITH (VACUUM='DELAYED',FRAGMENT_SIZE=10);");
+  run_multiple_agg("INSERT INTO " + t + " VALUES (2,'two');", cpu);
+  run_multiple_agg("INSERT INTO " + t + " VALUES (1,'one');", cpu);
+  run_multiple_agg("DELETE FROM " + t + " WHERE id=2;", cpu);
+  const auto check_survivor = [&] {
+    const auto rs =
+        run_multiple_agg("SELECT rowid,id,KEY_FOR_STRING(s),s FROM " + t + ";", cpu);
+    const auto row = rs->getNextRow(true, false);
+    ASSERT_EQ(size_t(4), row.size());
+    EXPECT_EQ(int64_t(1), v<int64_t>(row[0]));  // The deleted slot was not vacuumed.
+    EXPECT_EQ(int64_t(1), v<int64_t>(row[1]));
+    EXPECT_EQ(int64_t(1), v<int64_t>(row[2]));
+    EXPECT_EQ("one", boost::get<std::string>(v<NullableString>(row[3])));
+    EXPECT_TRUE(rs->getNextRow(true, false).empty());
+  };
+  ASSERT_NO_FATAL_FAILURE(check_survivor());
+  run_multiple_agg(
+      "UPDATE " + t + " SET s=CASE WHEN id=2 THEN CAST(NULL AS TEXT) ELSE s END;", cpu);
+  ASSERT_NO_FATAL_FAILURE(check_survivor());
+  EXPECT_THROW(run_multiple_agg("UPDATE " + t +
+                                    " SET s=CASE WHEN id=1 THEN CAST(NULL AS TEXT) "
+                                    "ELSE s END;",
+                                cpu),
+               std::runtime_error);
+  check_survivor();
+}
+
+TEST(Update, TemporaryDictionaryAssignmentBounds) {
+  const std::string t = "temp_assign_bounds";
+  const auto cpu = ExecutorDeviceType::CPU;
+  run_ddl_statement("DROP TABLE IF EXISTS " + t + ";");
+  ScopeGuard drop = [&] { run_ddl_statement("DROP TABLE IF EXISTS " + t + ";"); };
+  run_ddl_statement("CREATE TEMPORARY TABLE " + t +
+                    " (id INT,s TEXT NOT NULL ENCODING DICT(8),w TEXT ENCODING DICT(16)) "
+                    "WITH (FRAGMENT_SIZE=64);");
+  std::string values;
+  for (int i = 0; i <= 255; ++i) {
+    values += (i ? ",(" : "(") + std::to_string(i) + ",'s" + std::to_string(i % 255) +
+              "','w" + std::to_string(i) + "')";
+  }
+  run_multiple_agg("INSERT INTO " + t + " VALUES " + values + ";", cpu);
+  const auto initial = temp_update_keys(t, "s");
+  ASSERT_EQ(size_t(256), initial.size());
+  ASSERT_EQ(int64_t(254), initial[254]);
+  ASSERT_EQ(int64_t(255), temp_update_keys(t, "w").at(255));
+  // Existing wide key 255 is legal; it must not be copied as DICT(8)'s empty marker.
+  EXPECT_THROW(
+      run_multiple_agg(
+          "UPDATE " + t +
+              " SET s=CASE WHEN id=0 THEN 's1' WHEN id=255 THEN 'new' ELSE s END;",
+          cpu),
+      std::runtime_error);
+  EXPECT_EQ(initial, temp_update_keys(t, "s"));
+  run_multiple_agg("UPDATE " + t + " SET s='s254' WHERE id=0;", cpu);
+  EXPECT_EQ(int64_t(254), temp_update_keys(t, "s").front());
+  run_multiple_agg("UPDATE " + t + " SET w='w255' WHERE id=0;", cpu);
+  EXPECT_EQ(int64_t(255), temp_update_keys(t, "w").front());
+}
+
 TEST(Update, MultiColumnInteger) {
   for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
     SKIP_NO_GPU();
@@ -22018,11 +26540,12 @@ TEST(Join, MultiCompositeColumns) {
       "join_test.dup_str IS NULL)) AND (test.x = join_test.x OR (test.x IS NULL AND "
       "join_test.x IS NULL));",
       dt);
-    // a composite keys having text columns
-    EXPECT_ANY_THROW(
-        run_multiple_agg("SELECT COUNT(1) FROM CTX1 S, CTX2 R WHERE R.v3 = S.v3 AND R.v4 "
-                         "= S.v4 AND R.v2 = S.v1;",
-                         dt));
+    // Composite text keys with mixed dictionary and none-encoded text columns are
+    // supported; CTX1 has two matching A rows and CTX2 has two matching A rows.
+    EXPECT_EQ(static_cast<int64_t>(4),
+              v<int64_t>(run_simple_agg("SELECT COUNT(1) FROM CTX1 S, CTX2 R WHERE R.v3 "
+                                        "= S.v3 AND R.v4 = S.v4 AND R.v2 = S.v1;",
+                                        dt)));
     EXPECT_EQ(static_cast<int64_t>(0),
               v<int64_t>(run_simple_agg("SELECT COUNT(1) FROM CTX3 S, CTX4 R WHERE R.v3 "
                                         "= S.v3 AND R.v4 = S.v4 AND R.v2 = S.v2;",
@@ -23229,6 +27752,125 @@ TEST_F(Select, WindowFunctionJoins) {
   }
 }
 
+TEST_F(Select, WindowExtremaUseSelectedDeviceOnPopulatedAndEmptyInput) {
+  const auto gpu = ExecutorDeviceType::GPU;
+  const auto mgr = QR::get()->getSession()->getCatalog().getDataMgr().getCudaMgr();
+  if (!mgr || mgr->getDeviceCount() != 1) {
+    GTEST_SKIP() << "Requires one visible GPU";
+  }
+  ScopeGuard restore = [retry = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry,
+                        pipeline = g_enable_result_reduction_pipeline,
+                        cache = g_use_query_resultset_cache] {
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step;
+    g_enable_result_reduction_pipeline = pipeline;
+    g_use_query_resultset_cache = cache;
+  };
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = false;
+  g_use_query_resultset_cache = false;
+  run_ddl_statement("DROP TABLE IF EXISTS window_extrema_device;");
+  run_ddl_statement("CREATE TABLE window_extrema_device(y INT,x BIGINT,d DOUBLE);");
+  ScopeGuard cleanup = [] { run_ddl_statement("DROP TABLE window_extrema_device;"); };
+  for (const bool populated : {false, true}) {
+    if (populated) {
+      run_multiple_agg(
+          "INSERT INTO window_extrema_device VALUES "
+          "(1,-7,1.5),(2,-3,8.5),(1,11,-2.5);",
+          ExecutorDeviceType::CPU);
+    }
+    for (const bool pipeline : {false, true}) {
+      g_enable_result_reduction_pipeline = pipeline;
+      for (const bool min_double : {false, true}) {
+        const std::string sql = std::string("SELECT y, ") +
+                                (min_double ? "MIN(d)" : "MAX(x)") +
+                                " OVER (PARTITION BY y) FROM window_extrema_device" +
+                                (populated ? " ORDER BY y;" : ";");
+        SCOPED_TRACE(::testing::Message()
+                     << sql << " populated=" << populated << " pipeline=" << pipeline);
+        // An empty projection can return a host-side placeholder regardless of
+        // compilation device. Inspect native IR for this single window step.
+        const auto explain = QR::get()
+                                 ->runSelectQuery(sql,
+                                                  gpu,
+                                                  /*hoist_literals=*/true,
+                                                  /*allow_loop_joins=*/false,
+                                                  /*just_explain=*/true)
+                                 ->getRows();
+        const auto row = explain->getNextRow(true, true);
+        ASSERT_EQ(1u, row.size());
+        const auto ir = boost::get<std::string>(v<NullableString>(row[0]));
+        ASSERT_EQ(0u, ir.find(pipeline ? "IR for the GPU:" : "IR for the CPU:"))
+            << ir.substr(0, 64);
+
+        const auto rows = run_multiple_agg(sql, gpu);
+        ASSERT_EQ(populated ? 3u : 0u, rows->rowCount());
+        if (populated) {
+          ASSERT_EQ(pipeline ? gpu : ExecutorDeviceType::CPU, rows->getDeviceType());
+          for (const int y : {1, 1, 2}) {
+            const auto result = rows->getNextRow(true, true);
+            ASSERT_EQ(2u, result.size());
+            EXPECT_EQ(y, v<int64_t>(result[0]));
+            if (min_double) {
+              EXPECT_EQ(y == 1 ? -2.5 : 8.5, v<double>(result[1]));
+            } else {
+              EXPECT_EQ(y == 1 ? 11 : -3, v<int64_t>(result[1]));
+            }
+          }
+        }
+      }
+      if (populated) {
+        for (const auto requested : {ExecutorDeviceType::CPU, gpu}) {
+          SCOPED_TRACE(::testing::Message() << "ranking pipeline=" << pipeline
+                                            << " request=" << ::toString(requested));
+          const auto rows = run_multiple_agg(
+              "SELECT x, RANK() OVER (PARTITION BY y ORDER BY x) "
+              "FROM window_extrema_device;",
+              requested);
+          ASSERT_EQ(pipeline ? requested : ExecutorDeviceType::CPU,
+                    rows->getDeviceType());
+          assertInt64RowSetEqual(rows, {{-7, 1}, {11, 2}, {-3, 1}});
+        }
+      }
+    }
+  }
+}
+
+TEST_F(Select, WindowCountIncludesStoredEmptyText) {
+  const auto cpu = ExecutorDeviceType::CPU;
+  const std::string table{"window_count_empty_text"};
+  for (const auto width : {8, 16, 32}) {
+    SCOPED_TRACE(width);
+    const auto encoding = " ENCODING DICT(" + std::to_string(width) + ")";
+    run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
+    run_ddl_statement("CREATE TABLE " + table +
+                      " (i INT NOT NULL, p INT NOT NULL, "
+                      "s TEXT NOT NULL" +
+                      encoding + ", n TEXT" + encoding + ");");
+    ScopeGuard drop = [&] { run_ddl_statement("DROP TABLE " + table + ";"); };
+    run_multiple_agg("INSERT INTO " + table +
+                         " VALUES (1,1,'','a'),(2,1,'b',NULL),"
+                         "(3,1,'',NULL),(4,2,'a','a'),(5,2,'b',NULL);",
+                     cpu);
+    assertInt64RowsEqual(
+        run_multiple_agg("SELECT i, COUNT(s) OVER (), COUNT(s) OVER (PARTITION BY p "
+                         "ORDER BY i), COUNT(n) OVER (PARTITION BY p ORDER BY i) FROM " +
+                             table + " ORDER BY i;",
+                         cpu),
+        {{1, 5, 1, 1}, {2, 5, 2, 1}, {3, 5, 3, 1}, {4, 5, 1, 1}, {5, 5, 2, 1}});
+    assertInt64RowsEqual(
+        run_multiple_agg("SELECT i, COUNT(s) OVER () FROM (SELECT DISTINCT i,s FROM " +
+                             table + " ORDER BY i DESC LIMIT 3) d ORDER BY i;",
+                         cpu),
+        {{3, 3}, {4, 3}, {5, 3}});
+    assertInt64RowsEqual(
+        run_multiple_agg("SELECT l.i, COUNT(r.s) OVER (ORDER BY l.i) FROM " + table +
+                             " l LEFT JOIN " + table + " r ON l.i=r.i+1 ORDER BY l.i;",
+                         cpu),
+        {{1, 0}, {2, 1}, {3, 2}, {4, 3}, {5, 4}});
+  }
+}
+
 TEST_F(Select, WindowFunctionOneRowPartitions) {
   auto dt = ExecutorDeviceType::CPU;
   for (std::string table_name : {"test_window_func", "test_window_func_multi_frag"}) {
@@ -23914,6 +28556,68 @@ TEST_F(Select, WindowFunctionAggregate) {
   run_ddl_statement("DROP TABLE IF EXISTS empty_tbl;");
 }
 
+TEST_F(Select, WindowFunctionRankGpuOrderColumnTypes) {
+  const auto dt = ExecutorDeviceType::GPU;
+  SKIP_NO_GPU_P(dt);
+
+  const std::string table{"window_rank_gpu_types"};
+  const auto drop = "DROP TABLE IF EXISTS " + table + ";";
+  run_ddl_statement(drop);
+  g_sqlite_comparator.query(drop);
+  ScopeGuard cleanup = [&] {
+    run_ddl_statement(drop);
+    g_sqlite_comparator.query(drop);
+  };
+  run_ddl_statement(
+      "CREATE TABLE " + table +
+      " (id INT, p INT, q INT, i INT, i8 INT ENCODING FIXED(8), i16 INT ENCODING "
+      "FIXED(16), s SMALLINT, s8 SMALLINT ENCODING FIXED(8), t TINYINT, k BIGINT, c "
+      "BIGINT ENCODING FIXED(32));");
+  g_sqlite_comparator.query(
+      "CREATE TABLE " + table +
+      " (id INT, p INT, q INT, i INT, i8 INT, i16 INT, s SMALLINT, s8 SMALLINT, t "
+      "TINYINT, k BIGINT, c BIGINT);");
+  // p has two partitions larger than one warp and q has partitions that fit in one.
+  for (int id = 0; id < 80; ++id) {
+    const auto value =
+        id % 11 == 0 ? std::string{"NULL"} : std::to_string(id * 7 % 13 - 6);
+    std::string row = "INSERT INTO " + table + " VALUES (" + std::to_string(id) + "," +
+                      std::to_string(id % 2) + "," + std::to_string(id / 8);
+    for (int col = 0; col < 8; ++col) {
+      row += "," + value;
+    }
+    row += ");";
+    run_multiple_agg(row, ExecutorDeviceType::CPU);
+    g_sqlite_comparator.query(row);
+  }
+  ScopeGuard restore_flags = [retry = g_allow_cpu_retry,
+                              step_retry = g_allow_query_step_cpu_retry,
+                              pipeline = g_enable_result_reduction_pipeline] {
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step_retry;
+    g_enable_result_reduction_pipeline = pipeline;
+  };
+  g_allow_cpu_retry = false;
+  g_allow_query_step_cpu_retry = false;
+  g_enable_result_reduction_pipeline = true;
+
+  for (const auto& column : {"i", "i8", "i16", "s", "s8", "t", "k", "c"}) {
+    for (const auto& partition : {"p", "q"}) {
+      for (const auto& order :
+           {"ASC NULLS FIRST", "ASC NULLS LAST", "DESC NULLS FIRST", "DESC NULLS LAST"}) {
+        SCOPED_TRACE(::testing::Message() << "column=" << column << " partition="
+                                          << partition << " order=" << order);
+        const std::string over = std::string{"OVER (PARTITION BY "} + partition +
+                                 " ORDER BY " + column + " " + order + ")";
+        const auto query = "SELECT id, RANK() " + over + ", DENSE_RANK() " + over +
+                           " FROM " + table + " ORDER BY id;";
+        c(query, query, ExecutorDeviceType::CPU);
+        c(query, query, dt);
+      }
+    }
+  }
+}
+
 TEST_F(Select, WindowFunctionAggregateNoOrder) {
   auto dt = ExecutorDeviceType::CPU;
   for (std::string table_name : {"test_window_func", "test_window_func_multi_frag"}) {
@@ -24008,6 +28712,94 @@ TEST_F(Select, WindowFunctionAggregateNoOrder) {
       std::string query = "SELECT y, COUNT(d) OVER (PARTITION BY y) m FROM " +
                           table_name + " ORDER BY y ASC";
       c(query + " NULLS FIRST, m ASC NULLS FIRST;", query + ", m ASC;", dt);
+    }
+  }
+}
+
+TEST_F(Select, WindowFunctionPartitionExtremaGpuEligibility) {
+  const auto dt = ExecutorDeviceType::GPU;
+  SKIP_NO_GPU_P(dt);
+
+  const std::string table{"window_extrema_eligibility"};
+  const auto drop = "DROP TABLE IF EXISTS " + table + ";";
+  run_ddl_statement(drop);
+  g_sqlite_comparator.query(drop);
+  ScopeGuard cleanup = [&] {
+    run_ddl_statement(drop);
+    g_sqlite_comparator.query(drop);
+  };
+  const auto columns =
+      " (id INT, p INT, k BIGINT, i INT, s SMALLINT, t TINYINT, f FLOAT, d DOUBLE, c ";
+  run_ddl_statement("CREATE TABLE " + table + columns +
+                    "BIGINT ENCODING FIXED(32)) WITH (FRAGMENT_SIZE=2);");
+  g_sqlite_comparator.query("CREATE TABLE " + table + columns + "BIGINT);");
+  for (const auto& row : {"(0,0,5,5,5,5,2.5,2.5,5)",
+                          "(1,0,3,3,3,3,0.5,0.5,3)",
+                          "(2,0,NULL,NULL,NULL,NULL,NULL,NULL,NULL)",
+                          "(3,1,-2,-2,-2,-2,-1.25,-1.25,-2)",
+                          "(4,1,-5,-5,-5,-5,-3.5,-3.5,-5)",
+                          "(5,2,NULL,NULL,NULL,NULL,NULL,NULL,NULL)",
+                          "(6,NULL,7,7,7,7,8.0,8.0,7)",
+                          "(7,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL)"}) {
+    const auto insert = "INSERT INTO " + table + " VALUES " + row + ";";
+    run_multiple_agg(insert, ExecutorDeviceType::CPU);
+    g_sqlite_comparator.query(insert);
+  }
+  ScopeGuard restore_flags = [retry = g_allow_cpu_retry,
+                              step_retry = g_allow_query_step_cpu_retry,
+                              pipeline = g_enable_result_reduction_pipeline,
+                              columnar = g_enable_columnar_output] {
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step_retry;
+    g_enable_result_reduction_pipeline = pipeline;
+    g_enable_columnar_output = columnar;
+  };
+  g_allow_cpu_retry = false;
+  g_allow_query_step_cpu_retry = false;
+  g_enable_result_reduction_pipeline = true;
+
+  for (const bool columnar : {false, true}) {
+    g_enable_columnar_output = columnar;
+    for (const auto& arg : {"i", "s", "t", "f", "c", "k + 1"}) {
+      for (const auto& window : {"PARTITION BY p", ""}) {
+        SCOPED_TRACE(::testing::Message()
+                     << "columnar=" << columnar << " arg=" << arg << " over=" << window);
+        const auto extrema = std::string{"MIN("} + arg + ") OVER (" + window + "), MAX(" +
+                             arg + ") OVER (" + window + ")";
+        const auto query = "SELECT id, " + extrema + " FROM " + table + " ORDER BY id;";
+        c(query, query, ExecutorDeviceType::CPU);
+        c(query, query, dt);
+      }
+    }
+
+    // Unsupported types must select CPU before codegen, without needing a retry.
+    const auto cpu_selected =
+        run_multiple_agg("SELECT MIN(i) OVER (PARTITION BY p) FROM " + table + ";", dt);
+    ASSERT_EQ(ExecutorDeviceType::CPU, cpu_selected->getDeviceType());
+
+    // Keep supported 64-bit whole-partition extrema on GPU, including explicit frames.
+    for (const auto& arg : {"k", "d"}) {
+      for (const auto& window :
+           {"PARTITION BY p",
+            "PARTITION BY p ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING"}) {
+        SCOPED_TRACE(::testing::Message()
+                     << "columnar=" << columnar << " arg=" << arg << " over=" << window);
+        const auto extrema = std::string{"MIN("} + arg + ") OVER (" + window + "), MAX(" +
+                             arg + ") OVER (" + window + ")";
+        const auto query = "SELECT id, " + extrema + " FROM " + table + " ORDER BY id;";
+        c(query, query, dt);
+        const auto gpu_selected =
+            run_multiple_agg("SELECT " + extrema + " FROM " + table + ";", dt);
+        ASSERT_EQ(ExecutorDeviceType::GPU, gpu_selected->getDeviceType());
+      }
+    }
+    for (const auto& window :
+         {"PARTITION BY p ORDER BY id",
+          "PARTITION BY p ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW"}) {
+      const auto query = "SELECT id, MIN(k) OVER (" + std::string{window} +
+                         "), MAX(k) OVER (" + window + ") FROM " + table +
+                         " ORDER BY id;";
+      c(query, query, dt);
     }
   }
 }
@@ -24327,6 +29119,24 @@ INSTANTIATE_TEST_SUITE_P(
                                            2,
                                            true})),
     WindowFunctionLiteralArg::testName);
+
+TEST_F(Select, WindowFrameRejectsUnsupportedTextBeforeTreeAllocation) {
+  const auto cpu = ExecutorDeviceType::CPU;
+  const std::string table{"window_frame_input_type"};
+  run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
+  run_ddl_statement("CREATE TABLE " + table + " (i INT, s TEXT ENCODING DICT(32));");
+  ScopeGuard drop = [&] { run_ddl_statement("DROP TABLE " + table + ";"); };
+  run_multiple_agg("INSERT INTO " + table + " VALUES (1,'a'),(2,'b');", cpu);
+  const auto frame = " OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM " +
+                     table + " ORDER BY i;";
+  try {
+    run_multiple_agg("SELECT COUNT(s)" + frame, cpu);
+    FAIL() << "Expected the text frame argument to be rejected";
+  } catch (const std::runtime_error& e) {
+    EXPECT_NE(std::string::npos, std::string(e.what()).find("TEXT is not supported"));
+  }
+  assertInt64RowsEqual(run_multiple_agg("SELECT SUM(i)" + frame, cpu), {{1}, {3}});
+}
 
 TEST_F(Select, WindowFunctionFraming) {
   auto dt = ExecutorDeviceType::CPU;
@@ -26398,6 +31208,383 @@ TEST_F(Select, DISABLED_Interop) {
   g_enable_interop = false;
 }
 
+TEST_F(Select, MaterializedDictionaryJoinKeysPreserveEmptyAndNull) {
+  ScopeGuard restore = [reorder = g_from_table_reordering,
+                        cache = g_use_query_resultset_cache,
+                        limit = g_trivial_loop_join_threshold,
+                        retry = g_allow_cpu_retry,
+                        step_retry = g_allow_query_step_cpu_retry] {
+    g_from_table_reordering = reorder;
+    g_use_query_resultset_cache = cache;
+    g_trivial_loop_join_threshold = limit;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step_retry;
+  };
+  g_from_table_reordering = g_use_query_resultset_cache = false;
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = false;
+  g_trivial_loop_join_threshold = 0;
+
+  const std::string a{"dict_join_keys_a"}, b{"dict_join_keys_b"},
+      gate{"dict_join_gate_ids"}, nullable_keys{"dict_join_shared_nullable"};
+  for (const auto& table : {nullable_keys, a, b, gate}) {
+    run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
+  }
+  ScopeGuard cleanup = [&] {
+    for (const auto& table : {nullable_keys, a, b, gate}) {
+      run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
+    }
+  };
+  for (const auto& table : {a, b}) {
+    run_ddl_statement("CREATE TABLE " + table +
+                      " (id INT NOT NULL, s TEXT NOT NULL ENCODING DICT(32), "
+                      "g INT NOT NULL);");
+  }
+  run_multiple_agg(
+      "INSERT INTO " + a + " VALUES (0,'skip',0),(1,'',0),(2,'x',0),(3,'y',1),(4,'z',0);",
+      ExecutorDeviceType::CPU);
+  run_multiple_agg("INSERT INTO " + b +
+                       " VALUES (0,'y',1),(1,'',0),(2,'y',0),(3,'x',1),(4,'b-only',1);",
+                   ExecutorDeviceType::CPU);
+  run_ddl_statement("CREATE TABLE " + gate +
+                    " (id INT NOT NULL, s TEXT ENCODING DICT(32), "
+                    "nonempty TEXT NOT NULL ENCODING DICT(32));");
+  run_multiple_agg("INSERT INTO " + gate +
+                       " VALUES (1,NULL,'X'),(2,NULL,'Y'),(3,'y','X'),(4,NULL,'Y');",
+                   ExecutorDeviceType::CPU);
+  run_ddl_statement("CREATE TABLE " + nullable_keys +
+                    " (id INT NOT NULL,s TEXT,SHARED DICTIONARY (s) REFERENCES " + a +
+                    "(s));");
+  run_multiple_agg("INSERT INTO " + nullable_keys + " VALUES (8,NULL),(9,'x');",
+                   ExecutorDeviceType::CPU);
+  const auto logical = [](int null_id) {
+    return "CASE WHEN id=" + std::to_string(null_id) +
+           " THEN CAST(NULL AS TEXT) ELSE s END";
+  };
+  const auto left = [&](const std::string& key) {
+    return "(SELECT id,g," + key + " AS k FROM " + a + " ORDER BY id DESC LIMIT 4) p";
+  };
+  const auto right = [](const std::string& table, const std::string& key) {
+    return "(SELECT id,g," + key + " AS k FROM " + table + " ORDER BY id LIMIT 4) q";
+  };
+  const auto p = left(logical(0));
+  const auto p_null = left(logical(4));
+  const auto arm = "SELECT id," + logical(4) + " AS k FROM " + a;
+  const auto through_join = "(SELECT x.id,x.k FROM (" + arm +
+                            " ORDER BY id DESC LIMIT 4) x JOIN " + gate +
+                            " g ON x.id=g.id ORDER BY x.id LIMIT 4) p";
+  const auto union_keys =
+      [](const std::string& first, const std::string& second, const std::string& alias) {
+        return "(SELECT u.id,u.k FROM (" + first + " UNION ALL " + second +
+               ") u ORDER BY u.id LIMIT 4) " + alias;
+      };
+  const auto first = arm + " WHERE id BETWEEN 1 AND 2";
+  const auto through_union = union_keys(first, arm + " WHERE id BETWEEN 3 AND 4", "p");
+  const auto nullable_union =
+      union_keys(first, "SELECT id,s AS k FROM " + gate + " WHERE id IN (3,4)", "p");
+  const auto raw_arm = "SELECT id,s AS k FROM " + b;
+  const auto raw_union =
+      union_keys(raw_arm + " WHERE id<2", raw_arm + " WHERE id>=2", "q");
+  const auto raw_empty_and_x = raw_arm + " WHERE id IN (1,3)";
+  const auto lower_y =
+      "SELECT id,LOWER(nonempty) AS k FROM " + gate + " WHERE id IN (2,4)";
+  const auto mixed = union_keys(raw_empty_and_x, lower_y, "q");
+  const auto case_over_mixed =
+      "(SELECT q.id,CASE WHEN q.id=4 THEN CAST(NULL AS TEXT) ELSE q.k END AS k FROM " +
+      mixed + " ORDER BY q.id LIMIT 4) q";
+  const auto key_rows = run_multiple_agg_no_loop_join(
+      "SELECT KEY_FOR_STRING(q.k) FROM " + mixed + " WHERE q.id=1;",
+      ExecutorDeviceType::CPU);
+  ASSERT_EQ(1u, key_rows->rowCount());
+  const auto key_row = key_rows->getNextRow(false, false);
+  ASSERT_EQ(1u, key_row.size());
+  const auto empty_key = v<int64_t>(key_row.front());
+  EXPECT_NE(empty_key, StringDictionary::INVALID_STR_ID);
+  EXPECT_NE(empty_key, inline_int_null_value<int32_t>());
+  for (const auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    SCOPED_TRACE(::testing::Message() << dt);
+    const auto shared_where = "SELECT n.id,t.id FROM " + nullable_keys + " n," + a +
+                              " t WHERE n.s IS NOT DISTINCT FROM t.s;";
+    assertInt64RowSetEqual(run_multiple_agg_no_loop_join(shared_where, dt), {{9, 2}});
+    const auto raw = right(b, "s");
+    // Only the join key is normalized. The INNER join still exposes the stored key.
+    const auto key_sql = "SELECT q.id,KEY_FOR_STRING(q.k) FROM " + p + " JOIN " + raw +
+                         " ON p.k=q.k WHERE q.id=1;";
+    assertInt64RowsEqual(run_multiple_agg_no_loop_join(key_sql, dt),
+                         {{1, inline_int_null_value<int32_t>()}});
+    // Same dictionary, different inputs: an empty key differs from a nonempty
+    // key in either direction, but not from itself. The selected NULL never matches.
+    const auto unequal = "SELECT p.id,q.id FROM " + p_null + " JOIN " + a +
+                         " q ON p.g=q.g WHERE p.k<>q.s;";
+    assertInt64RowSetEqual(run_multiple_agg_no_loop_join(unequal, dt),
+                           {{1, 0}, {1, 2}, {1, 4}, {2, 0}, {2, 1}, {2, 4}});
+    for (const bool null_safe : {false, true}) {
+      const std::string eq = null_safe ? " IS NOT DISTINCT FROM " : " = ";
+      using Pairs = std::vector<std::vector<int64_t>>;
+      const auto pairs = [&](const std::string& sql, const Pairs& expected) {
+        SCOPED_TRACE(sql);
+        assertInt64RowSetEqual(run_multiple_agg_no_loop_join(sql, dt), expected);
+      };
+      const auto check = [&](const std::string& from,
+                             const Pairs& expected,
+                             const std::string& hint = "",
+                             const std::string& extra = "") {
+        const auto sql = "SELECT " + hint + " p.id,q.id FROM " + from + " ON p.k" + eq +
+                         "q.k" + extra + ";";
+        pairs(sql, expected);
+      };
+      const Pairs cross_pairs{{1, 1}, {2, 3}, {3, 0}, {3, 2}};
+      check(p + " JOIN " + raw, cross_pairs);
+      const auto nested = left(
+          "CASE WHEN id=0 THEN CAST(NULL AS TEXT) ELSE "
+          "CASE WHEN id=3 THEN 'y' ELSE s END END");
+      check(nested + " JOIN " + raw, cross_pairs);
+      const auto with_upper = left(
+          "CASE WHEN id=4 THEN CAST(NULL AS TEXT) "
+          "WHEN id=3 THEN UPPER(s) ELSE s END");
+      check(with_upper + " JOIN " + raw, {{1, 1}, {2, 3}});
+      check("(SELECT id,k,g FROM " + p + " GROUP BY id,k,g) p JOIN " + raw, cross_pairs);
+      check(p + " JOIN (SELECT id,k,g FROM " + raw + " GROUP BY id,k,g) q", cross_pairs);
+      const auto comma =
+          "SELECT p.id,q.id FROM " + p + ", " + raw + " WHERE p.k" + eq + "q.k";
+      pairs(comma + ";", cross_pairs);
+      pairs(comma + " AND p.id+q.id <> 3;", {{1, 1}, {2, 3}, {3, 2}});
+      const auto by_g = "SELECT p.id,q.id FROM " + p + " JOIN " + raw + " ON p.g=q.g";
+      pairs(by_g + " WHERE p.k" + eq + "q.k;", {{1, 1}, {3, 0}});
+      // Different dictionaries require CPU string decoding in this OR residual.
+      const auto residual = " AND (p.k" + eq + "q.k OR (p.id=4 AND q.id=2));";
+      if (dt == ExecutorDeviceType::CPU) {
+        pairs(by_g + residual, {{1, 1}, {3, 0}, {4, 2}});
+      } else {
+        pairs("SELECT p.id,q.id FROM " + p + " JOIN " + right(a, "s") + " ON p.g=q.g" +
+                  residual,
+              {{1, 1}, {2, 2}, {3, 3}, {4, 2}});
+      }
+      check(p_null + " LEFT JOIN " + raw,
+            {{1, 1}, {2, 3}, {3, 0}, {3, 2}, {4, inline_int_null_value<int32_t>()}});
+      Pairs both_nullable{{1, 1}, {2, 3}, {3, 2}};
+      if (null_safe) {
+        both_nullable.push_back({4, 0});
+      }
+      check(p_null + " JOIN " + right(b, logical(0)), both_nullable);
+      // Each producer carries both a stored empty (id 1) and a selected NULL (id 4).
+      for (const auto& source : {through_join, through_union}) {
+        check(source + " JOIN " + raw, cross_pairs);
+        check(raw + " JOIN " + source, cross_pairs, "/*+ force_baseline_hash_join */");
+        check(source + " JOIN " + right(b, logical(0)), both_nullable);
+      }
+      check(p_null + " JOIN " + raw_union, cross_pairs);
+      check(nullable_union + " JOIN " + raw, cross_pairs);
+      const Pairs mixed_pairs{{1, 1}, {2, 3}, {3, 2}, {3, 4}};
+      check(p_null + " JOIN " + mixed, mixed_pairs);
+      pairs("SELECT p.id,q.id FROM " + a + " p JOIN " + mixed + " ON p.s" + eq + "q.k;",
+            mixed_pairs);
+      pairs("SELECT p.id,q.id FROM " + a + " p JOIN " + case_over_mixed + " ON p.s" + eq +
+                "q.k;",
+            {{1, 1}, {2, 3}, {3, 2}});
+
+      const auto same = right(a, "s");
+      const Pairs same_pairs{{1, 1}, {2, 2}, {3, 3}};
+      check(p_null + " JOIN " + same, same_pairs, "/*+ force_baseline_hash_join */");
+      check(same + " JOIN " + p_null, same_pairs, "/*+ force_baseline_hash_join */");
+      // The integer predicate admits (4,1); a real NULL must not join a stored empty.
+      check(p_null + " JOIN " + same, same_pairs, "", " AND p.g=q.g");
+    }
+  }
+}
+
+TEST_F(Select, StoredDictionaryJoinKeysPreserveEmptyAndNull) {
+  ScopeGuard restore = [retry = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry,
+                        limit = g_trivial_loop_join_threshold,
+                        cache = g_use_query_resultset_cache] {
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step;
+    g_trivial_loop_join_threshold = limit;
+    g_use_query_resultset_cache = cache;
+  };
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = g_use_query_resultset_cache = false;
+  g_trivial_loop_join_threshold = 0;
+  const std::string a = "stored_dict_join_a", b = "stored_dict_join_b";
+  const auto drop = [&] {
+    for (const auto& table : {a, b}) {
+      run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
+    }
+  };
+  drop();
+  ScopeGuard cleanup = drop;
+  for (const auto& table : {a, b}) {
+    run_ddl_statement("CREATE TABLE " + table +
+                      " (id INT NOT NULL,s TEXT NOT NULL ENCODING DICT(32),"
+                      "n TEXT ENCODING DICT(32),s8 TEXT NOT NULL ENCODING DICT(8),"
+                      "g INT);");
+  }
+  run_multiple_agg("INSERT INTO " + a +
+                       " VALUES (1,'',NULL,'',7),(2,'x','x','x',NULL),"
+                       "(3,'left','left','left',8);",
+                   ExecutorDeviceType::CPU);
+  run_multiple_agg(
+      "INSERT INTO " + b +
+          " VALUES "
+          "(10,'right','right','right',8),(11,'',NULL,'',7),(12,'x','x','x',NULL);",
+      ExecutorDeviceType::CPU);
+
+  for (const auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    SCOPED_TRACE(::testing::Message() << dt);
+    using Pairs = std::vector<std::vector<int64_t>>;
+    const auto check = [&](const std::string& join,
+                           const Pairs& expected,
+                           const std::string& hint = "") {
+      const auto sql = "SELECT " + hint + "l.id,r.id FROM " + a + " l " + join + ";";
+      SCOPED_TRACE(sql);
+      assertInt64RowSetEqual(run_multiple_agg_no_loop_join(sql, dt), expected);
+    };
+    const auto peer = "JOIN " + b + " r ON ";
+    // Pair (1,11) has two stored empty strings in s, but two SQL NULLs in n.
+    const Pairs paired_ids{{1, 11}, {2, 12}};
+    check(peer + "l.s=r.s", paired_ids);
+    check(peer + "l.s IS NOT DISTINCT FROM r.s", paired_ids);
+    check(peer + "l.s=r.s8", paired_ids);
+    const std::string baseline = "/*+ force_baseline_hash_join */ ";
+    check(peer + "l.s8=r.s", paired_ids, baseline);
+    // Empty text with g=7 must match; 'x' with two NULL integer keys must not.
+    check(peer + "l.s=r.s8 AND l.g=r.g", {{1, 11}}, baseline);
+    check(peer + "l.n=r.n", {{2, 12}});
+    check(peer + "l.n IS NOT DISTINCT FROM r.n", paired_ids);
+    check(peer + "l.s IS NOT DISTINCT FROM r.n", {{2, 12}});
+    check(peer + "l.n IS NOT DISTINCT FROM r.s", {{2, 12}});
+    check("JOIN " + a + " r ON l.s=r.s", {{1, 1}, {2, 2}, {3, 3}});
+    check("LEFT " + peer + "l.s=r.s",
+          {{1, 11}, {2, 12}, {3, inline_int_null_value<int32_t>()}});
+  }
+}
+
+TEST_F(Select, MaterializedSplitPartJoinsStoredDictionaryKeys) {
+  ScopeGuard restore = [retry = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry,
+                        limit = g_trivial_loop_join_threshold,
+                        cache = g_use_query_resultset_cache] {
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step;
+    g_trivial_loop_join_threshold = limit;
+    g_use_query_resultset_cache = cache;
+  };
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = g_use_query_resultset_cache = false;
+  g_trivial_loop_join_threshold = 0;
+  const auto drop = [] {
+    run_ddl_statement("DROP TABLE IF EXISTS split_join_input;");
+    run_ddl_statement("DROP TABLE IF EXISTS split_join_stored;");
+  };
+  drop();
+  ScopeGuard cleanup = drop;
+  run_ddl_statement(
+      "CREATE TABLE split_join_input "
+      "(id INT NOT NULL,s TEXT NOT NULL ENCODING DICT(32));");
+  run_ddl_statement(
+      "CREATE TABLE split_join_stored "
+      "(id INT NOT NULL,s TEXT NOT NULL ENCODING DICT(32),geom POLYGON);");
+  run_multiple_agg("INSERT INTO split_join_input VALUES (1,'a..b'),(2,'a.x'),(3,'solo');",
+                   ExecutorDeviceType::CPU);
+  run_multiple_agg(
+      "INSERT INTO split_join_stored VALUES "
+      "(10,'','POLYGON((0 0,5 0,5 5,0 0))'),"
+      "(11,'x','POLYGON((0 0,2 0,2 2,0 0))');",
+      ExecutorDeviceType::CPU);
+  const std::string logical =
+      "(SELECT id,SPLIT_PART(s,'.',2) AS v FROM split_join_input "
+      "ORDER BY id DESC LIMIT 3) x";
+  const std::string stored = "split_join_stored p";
+  for (const auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    SCOPED_TRACE(::testing::Message() << dt);
+    const auto check = [&](const std::string& sql,
+                           const std::vector<std::vector<int64_t>>& expected) {
+      SCOPED_TRACE(sql);
+      assertInt64RowSetEqual(run_multiple_agg_no_loop_join(sql, dt), expected);
+    };
+    check("SELECT x.id FROM " + logical + " WHERE x.v IS NULL;", {{3}});
+    for (const std::string hint : {"", "/*+ force_baseline_hash_join */ "}) {
+      const auto select = "SELECT " + hint + "x.id,p.id FROM ";
+      for (const std::string op : {" = ", " IS NOT DISTINCT FROM "}) {
+        check(select + logical + " JOIN " + stored + " ON x.v" + op + "p.s;",
+              {{1, 10}, {2, 11}});
+        check(select + stored + " JOIN " + logical + " ON p.s" + op + "x.v;",
+              {{1, 10}, {2, 11}});
+      }
+    }
+    check("SELECT x.id,CAST(ST_XMax(p.geom) AS INT) FROM " + logical + " JOIN " + stored +
+              " ON x.v=p.s WHERE x.id=2;",
+          {{2, 2}});
+  }
+}
+
+TEST_F(Select, KeepResultDictionaryJoinKeysRespectQueryOwners) {
+  SKIP_WITH_TEMP_TABLES();
+  ScopeGuard restore = [recycle = g_enable_data_recycler,
+                        reuse = g_use_query_resultset_cache,
+                        automatic = g_allow_auto_resultset_caching,
+                        skip = g_allow_query_step_skipping,
+                        limit = g_trivial_loop_join_threshold] {
+    g_enable_data_recycler = recycle;
+    g_use_query_resultset_cache = reuse;
+    g_allow_auto_resultset_caching = automatic;
+    g_allow_query_step_skipping = skip;
+    g_trivial_loop_join_threshold = limit;
+  };
+  g_enable_data_recycler = g_use_query_resultset_cache = g_allow_query_step_skipping =
+      true;
+  g_allow_auto_resultset_caching = false;
+  g_trivial_loop_join_threshold = 0;
+  const auto cpu = ExecutorDeviceType::CPU;
+  const std::string table{"dict_join_cache_domains"};
+  const auto drop = "DROP TABLE IF EXISTS " + table + ";";
+  run_ddl_statement(drop);
+  ScopeGuard cleanup = [&] { run_ddl_statement(drop); };
+  run_ddl_statement(
+      "CREATE TABLE " + table +
+      " (id INT NOT NULL, s TEXT NOT NULL ENCODING DICT(32), g INT NOT NULL);");
+  run_multiple_agg("INSERT INTO " + table +
+                       " VALUES (0,'skip',0),(1,'',0),(2,'x',0),(3,'y',1),(4,'z',1);",
+                   cpu);
+
+  const auto producer = [&](const std::string& literal, const std::string& alias) {
+    return "(SELECT /*+ keep_result */ id,g,CASE WHEN id=0 THEN CAST(NULL AS TEXT) "
+           "WHEN id=4 THEN '" +
+           literal + "' ELSE s END AS k FROM " + table + " ORDER BY id LIMIT 5) " + alias;
+  };
+  const auto p = producer("left-only", "p");
+  const auto q = producer("right-only", "q");
+  // Each warmup has its own proxy. The numeric ID of a literal isn't its identity.
+  for (const auto& input : {p, q}) {
+    const auto warm = run_multiple_agg(
+        "SELECT id,KEY_FOR_STRING(k) FROM " + input + " ORDER BY id;", cpu);
+    ASSERT_EQ(5u, warm->rowCount());
+  }
+  const auto join = "SELECT p.id,q.id FROM " + p + " JOIN " + q + " ON p.k ";
+  assertInt64RowSetEqual(run_multiple_agg_no_loop_join(join + "= q.k;", cpu),
+                         {{1, 1}, {2, 2}, {3, 3}});
+  assertInt64RowSetEqual(
+      run_multiple_agg_no_loop_join(join + "IS NOT DISTINCT FROM q.k;", cpu),
+      {{0, 0}, {1, 1}, {2, 2}, {3, 3}});
+
+  // An all-integer result is still reusable. Measure an actual hit for this key.
+  const auto control = "SELECT /*+ keep_result */ SUM(id) FROM " + table + ";";
+  const auto first = run_multiple_agg(control, cpu);
+  assertInt64RowsEqual(first, {{10}});
+  auto recycler = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID)
+                      ->getResultSetRecyclerHolder()
+                      .getResultSetRecycler();
+  const auto metric =
+      recycler->getCachedItemMetric(CacheItemType::QUERY_RESULTSET,
+                                    DataRecyclerUtil::CPU_DEVICE_IDENTIFIER,
+                                    first->getQueryPlanHash());
+  ASSERT_TRUE(metric);
+  const auto refs = metric->getRefCount();
+  assertInt64RowsEqual(run_multiple_agg(control, cpu), {{10}});
+  EXPECT_GT(metric->getRefCount(), refs);
+}
+
 // Test https://github.com/omnisci/omniscidb/issues/463
 TEST_F(Select, LeftJoinDictionaryGenerationIssue463) {
   for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
@@ -27083,6 +32270,102 @@ TEST_F(Select, ResultsetRecyclingForSortQuery) {
     ref_count = new_metric->getRefCount();
   }
   clearCache();
+}
+
+TEST_F(Select, CachedGpuGroupSortUsesCurrentExecution) {
+  const auto gpu = ExecutorDeviceType::GPU;
+  if (skip_tests(gpu) || g_use_temporary_tables) {
+    GTEST_SKIP() << "Requires a GPU and a persistent table for result recycling";
+  }
+  ScopeGuard restore = [recycle = g_enable_data_recycler,
+                        cache = g_use_query_resultset_cache,
+                        automatic = g_allow_auto_resultset_caching,
+                        pipeline = g_enable_result_reduction_pipeline,
+                        retry = g_allow_cpu_retry,
+                        step_retry = g_allow_query_step_cpu_retry] {
+    g_enable_data_recycler = recycle;
+    g_use_query_resultset_cache = cache;
+    g_allow_auto_resultset_caching = automatic;
+    g_enable_result_reduction_pipeline = pipeline;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step_retry;
+  };
+  g_enable_data_recycler = g_use_query_resultset_cache = true;
+  g_allow_auto_resultset_caching = g_enable_result_reduction_pipeline = false;
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = false;
+  const auto drop = [] {
+    run_ddl_statement("DROP TABLE IF EXISTS recycled_gpu_groups;");
+  };
+  drop();
+  run_ddl_statement("CREATE TABLE recycled_gpu_groups(k INT,v INT);");
+  ScopeGuard cleanup = drop;
+  const auto cpu = ExecutorDeviceType::CPU;
+  for (int first = 0; first < 20480; first += 512) {
+    std::ostringstream insert;
+    insert << "INSERT INTO recycled_gpu_groups VALUES ";
+    for (int k = first; k < first + 512; ++k) {
+      insert << (k == first ? "" : ",") << "(" << k << "," << k << ")";
+    }
+    run_multiple_agg(insert.str() + ";", cpu);
+  }
+  run_multiple_agg(
+      "INSERT INTO recycled_gpu_groups VALUES (7,7),(7,7),(7,7),"
+      "(3,3),(3,3),(9,9);",
+      cpu);
+  const auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+  const auto recycler = executor->getResultSetRecyclerHolder().getResultSetRecycler();
+  recycler->clearCache();
+  const std::string query =
+      "SELECT /*+ keep_result */ k,COUNT(*) AS c,SUM(v) FROM recycled_gpu_groups "
+      "GROUP BY k ORDER BY c DESC LIMIT 3;";
+  const auto check_rows = [&](const auto& result) {
+    ASSERT_EQ(gpu, result->getDeviceType());
+    ASSERT_TRUE(result->getQueryMemDesc().sortOnGpu());
+    ASSERT_EQ(3u, result->rowCount());
+    result->moveToBegin();
+    for (const auto& expected :
+         std::vector<std::vector<int64_t>>{{7, 4, 28}, {3, 3, 9}, {9, 2, 18}}) {
+      const auto row = result->getNextRow(false, false);
+      ASSERT_EQ(expected.size(), row.size());
+      for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_EQ(expected[i], v<int64_t>(row[i]));
+      }
+    }
+  };
+  check_rows(run_multiple_agg(query, gpu));
+
+  const auto host = DataRecyclerUtil::CPU_DEVICE_IDENTIFIER;
+  const auto item = CacheItemType::QUERY_RESULTSET;
+  ASSERT_EQ(1u, recycler->getCurrentNumCachedItems(item, host));
+  std::set<QueryPlanHash> visited;
+  const auto [key, stored, meta] =
+      recycler->getCachedResultSetWithoutCacheKey(visited, host);
+  ASSERT_TRUE(stored);
+  ASSERT_FALSE(stored->hasDeviceBufferOwnership());
+  const auto bytes = stored->getQueryMemDesc().getBufferSizeBytes(gpu);
+  ASSERT_GT(bytes, 0u);
+  ASSERT_EQ(bytes, stored->getStorageBufferSizeBytes());
+  // Inspect a private copy, not the cursor in the shared cache entry. A LIMIT
+  // applied to the stored order without sorting cannot produce the winning group.
+  {
+    const auto unsorted = stored->copyForCacheRetrieval();
+    ASSERT_TRUE(unsorted);
+    ASSERT_EQ(20480u, unsorted->rowCount());
+    unsorted->moveToBegin();
+    const auto first = unsorted->getNextRow(false, false);
+    ASSERT_EQ(3u, first.size());
+    ASSERT_NE(7, v<int64_t>(first[0]));
+  }
+  const auto metric = recycler->getCachedItemMetric(item, host, key);
+  ASSERT_TRUE(metric);
+  const auto refs = metric->getRefCount();
+  const auto hit = run_multiple_agg(query, gpu);
+  ASSERT_TRUE(hit->isCached());
+  EXPECT_GT(metric->getRefCount(), refs);
+  EXPECT_NE(hit.get(), stored.get());
+  EXPECT_EQ(bytes, hit->getStorageBufferSizeBytes());
+  EXPECT_FALSE(hit->hasDeviceBufferOwnership());
+  check_rows(hit);
 }
 
 TEST_F(Select, ChunkMetadataCacheFromSubQuery) {
@@ -31007,6 +36290,10 @@ int main(int argc, char** argv) {
                          ->default_value(g_enable_columnar_output)
                          ->implicit_value(true),
                      "Enable/disable using columnar output format.");
+  desc.add_options()(
+      "enable-scalable-decimal-ops",
+      po::value<bool>(&g_enable_scalable_decimal_ops)->implicit_value(true),
+      "Enable scalable DECIMAL operations at startup.");
   desc.add_options()("enable-bump-allocator",
                      po::value<bool>(&g_enable_bump_allocator)
                          ->default_value(g_enable_bump_allocator)

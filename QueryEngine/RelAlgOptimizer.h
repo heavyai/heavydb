@@ -18,6 +18,9 @@ class RexSubQuery;
 extern bool g_enable_experimental_query_rewrites;
 extern bool g_trust_unenforced_table_constraints;
 
+void project_logical_dictionary_join_keys(
+    std::vector<std::shared_ptr<RelAlgNode>>& nodes);
+
 std::unordered_map<const RelAlgNode*, std::unordered_set<const RelAlgNode*>> build_du_web(
     const std::vector<std::shared_ptr<RelAlgNode>>& nodes) noexcept;
 void eliminate_identical_copy(std::vector<std::shared_ptr<RelAlgNode>>& nodes) noexcept;

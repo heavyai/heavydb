@@ -347,13 +347,22 @@ Datum Hash::numericEval(const std::string_view str) const {
   }
 }
 
+namespace {
+NullableStrType case_result(std::string value, const StringOpInfo& op) {
+  if (value.empty() && !isNullableCaseTransform(op.getOpKind(), op.getReturnType())) {
+    return {};
+  }
+  return NullableStrType::present(std::move(value));
+}
+}  // namespace
+
 NullableStrType Lower::operator()(const std::string& str) const {
   std::string output_str(str);
   std::transform(
       output_str.begin(), output_str.end(), output_str.begin(), [](unsigned char c) {
         return std::tolower(c);
       });
-  return output_str;
+  return case_result(std::move(output_str), getOpInfo());
 }
 
 NullableStrType Upper::operator()(const std::string& str) const {
@@ -362,7 +371,7 @@ NullableStrType Upper::operator()(const std::string& str) const {
       output_str.begin(), output_str.end(), output_str.begin(), [](unsigned char c) {
         return std::toupper(c);
       });
-  return output_str;
+  return case_result(std::move(output_str), getOpInfo());
 }
 
 NullableStrType InitCap::operator()(const std::string& str) const {
@@ -553,44 +562,39 @@ NullableStrType Replace::operator()(const std::string& str) const {
 }
 
 NullableStrType SplitPart::operator()(const std::string& str) const {
-  // If split_part_ is negative then it is taken as the number
-  // of split parts from the end of the string
-
-  if (delimiter_ == "") {
-    return str;
+  if (delimiter_.empty()) {
+    return NullableStrType::present(str);
   }
 
-  const size_t str_len = str.size();
-  size_t delimiter_pos = reverse_ ? str_len : 0UL;
-  size_t last_delimiter_pos;
-  size_t delimiter_idx = 0UL;
-
-  do {
-    last_delimiter_pos = delimiter_pos;
-    delimiter_pos = reverse_ ? str.rfind(delimiter_, delimiter_pos - 1UL)
-                             : str.find(delimiter_, delimiter_pos + delimiter_length_);
-  } while (delimiter_pos != std::string::npos && ++delimiter_idx < split_part_);
-
-  if (delimiter_idx == 0UL && split_part_ == 1UL) {
-    // No delimiter was found, but the first match is requested, which here is
-    // the whole string
-    return str;
+  size_t target = split_part_;
+  const bool from_end = reverse_ && delimiter_length_ == 1;
+  if (reverse_ && !from_end) {
+    // Overlapping delimiter matches need not partition the string the same way
+    // from the right. Resolve this ordinal against the forward partition.
+    size_t fields = 1;
+    for (auto pos = str.find(delimiter_); pos != std::string::npos;
+         pos = str.find(delimiter_, pos + delimiter_length_)) {
+      ++fields;
+    }
+    if (target > fields) {
+      return {};
+    }
+    target = fields - target + 1;
   }
-
-  if (delimiter_pos == std::string::npos &&
-      (delimiter_idx < split_part_ - 1UL || delimiter_idx < 1UL)) {
-    // split_part_ was out of range
-    return NullableStrType();  // null string
-  }
-
-  if (reverse_) {
-    const size_t substr_start =
-        delimiter_pos == std::string::npos ? 0UL : delimiter_pos + delimiter_length_;
-    return str.substr(substr_start, last_delimiter_pos - substr_start);
-  } else {
-    const size_t substr_start =
-        split_part_ == 1UL ? 0UL : last_delimiter_pos + delimiter_length_;
-    return str.substr(substr_start, delimiter_pos - substr_start);
+  std::string_view remaining(str);
+  for (size_t part = 1;; ++part) {
+    const auto pos = from_end ? remaining.rfind(delimiter_) : remaining.find(delimiter_);
+    if (part == target) {
+      const auto field = from_end && pos != std::string_view::npos
+                             ? remaining.substr(pos + delimiter_length_)
+                             : remaining.substr(0, pos);
+      return NullableStrType::present(std::string(field));
+    }
+    if (pos == std::string_view::npos) {
+      return {};  // No subsequent field.
+    }
+    remaining =
+        from_end ? remaining.substr(0, pos) : remaining.substr(pos + delimiter_length_);
   }
 }
 
@@ -673,22 +677,21 @@ NullableStrType RegexpSubstr::operator()(const std::string& str) const {
   std::string::const_iterator search_start(str.cbegin() + wrapped_start);
   boost::smatch match;
   while (boost::regex_search(search_start, str.cend(), match, regex_pattern_)) {
-    if (match_idx++ == occurrence_) {
-      if (sub_match_info_.first) {
-        return RegexpSubstr::get_sub_match(match, sub_match_info_);
+    const bool selected = match_idx++ == occurrence_;
+    if (selected || occurrence_ < 0) {
+      auto value =
+          sub_match_info_.first ? get_sub_match(match, sub_match_info_) : match.str();
+      if (selected) {
+        return value;
       }
-      return NullableStrType(match[0]);
+      regex_matches.emplace_back(std::move(value));
     }
-    regex_matches.emplace_back(match[0]);
     search_start =
         match.suffix().first;  // Move to position after last char of matched string
   }
   const int64_t wrapped_match = occurrence_ >= 0 ? occurrence_ : match_idx + occurrence_;
   if (wrapped_match < 0 || wrapped_match >= match_idx) {
     return NullableStrType();
-  }
-  if (sub_match_info_.first) {
-    return RegexpSubstr::get_sub_match(match, sub_match_info_);
   }
   return regex_matches[wrapped_match];
 }
@@ -859,7 +862,8 @@ NullableStrType JsonValue::operator()(const std::string& str) const {
   }
   // Now get value as string
   if (json_val.IsString()) {
-    return NullableStrType(std::string(json_val.GetString()));
+    return NullableStrType::present(
+        std::string(json_val.GetString(), json_val.GetStringLength()));
   } else if (json_val.IsNumber()) {
     if (json_val.IsDouble()) {
       return NullableStrType(std::to_string(json_val.GetDouble()));
@@ -1119,17 +1123,39 @@ NullableStrType LLMTransform::operator()(const std::string& str_val) const {
 }
 
 std::string StringOps::operator()(const std::string& str) const {
+  return evalNullable(str).str;
+}
+
+namespace {
+bool distinguishes_empty_string(const StringOpInfo& op) {
+  const auto kind = op.getOpKind();
+  return kind == SqlStringOpKind::JSON_VALUE || kind == SqlStringOpKind::SPLIT_PART ||
+         isNullableCaseTransform(kind, op.getReturnType());
+}
+}  // namespace
+
+bool StringOps::canReturnEmptyString() const {
+  return !string_ops_.empty() &&
+         distinguishes_empty_string(string_ops_.back()->getOpInfo());
+}
+
+bool needsPresentEmptyInput(const std::vector<StringOpInfo>& infos) {
+  return std::any_of(infos.begin(), infos.end(), distinguishes_empty_string);
+}
+
+NullableStrType StringOps::evalNullable(std::string_view str) const {
   NullableStrType modified_str(str);
-  if (modified_str.is_null) {
-    return "";  // How we currently represent dictionary-encoded nulls
+  if (needs_present_empty_input_ && str.empty()) {
+    // An actual dictionary entry is a present input, even when its length is zero.
+    modified_str.is_null = false;
   }
   for (const auto& string_op : string_ops_) {
-    modified_str = string_op->operator()(modified_str.str);
     if (modified_str.is_null) {
-      return "";  // How we currently represent dictionary-encoded nulls
+      break;
     }
+    modified_str = string_op->operator()(modified_str.str);
   }
-  return modified_str.str;
+  return modified_str;
 }
 
 std::string StringOps::multi_input_eval(const std::string_view str1,
@@ -1148,28 +1174,24 @@ std::string StringOps::multi_input_eval(const std::string_view str1,
   return modified_str1.str;
 }
 
-std::string_view StringOps::operator()(const std::string_view sv,
-                                       std::string& sv_storage) const {
-  sv_storage = sv;
-  NullableStrType nullable_str(sv);
-  for (const auto& string_op : string_ops_) {
-    nullable_str = string_op->operator()(nullable_str.str);
-    if (nullable_str.is_null) {
-      return "";
-    }
-  }
-  sv_storage = nullable_str.str;
-  return sv_storage;
-}
-
-std::string_view StringOps::evalViewOrCopy(const std::string_view sv,
-                                           std::string& sv_storage) const {
+std::optional<std::string_view> StringOps::evalViewOrCopy(const std::string_view sv,
+                                                          std::string& sv_storage) const {
   if (string_ops_.size() == 1) {
     if (const auto view_result = string_ops_.front()->tryStringViewEval(sv)) {
-      return *view_result;
+      return view_result->empty() ? std::nullopt : view_result;
     }
   }
   return operator()(sv, sv_storage);
+}
+
+std::optional<std::string_view> StringOps::operator()(std::string_view sv,
+                                                      std::string& sv_storage) const {
+  auto result = evalNullable(sv);
+  if (result.is_null) {
+    return std::nullopt;
+  }
+  sv_storage = std::move(result.str);
+  return sv_storage;
 }
 
 Datum StringOps::numericEval(const std::string_view str) const {
@@ -1510,6 +1532,11 @@ std::pair<std::string, bool /* is null */> apply_string_op_to_literals(
     return std::make_pair(null_str, true);
   }
   const auto string_op = gen_string_op(string_op_info);
+  if (isNullableCaseTransform(string_op_info.getOpKind(),
+                              string_op_info.getReturnType())) {
+    // SQL NULL was handled above. A zero-length input literal here is present.
+    return (*string_op)(string_op->getVarStringLiteral()).toPair();
+  }
   return string_op->operator()().toPair();
 }
 

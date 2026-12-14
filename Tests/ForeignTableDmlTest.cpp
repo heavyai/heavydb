@@ -6631,6 +6631,41 @@ TEST_P(MetadataStatsTest, ParquetWithEmptyStringDictionaryNotNullable) {
   EXPECT_EQ(stats.min.intval, 0);
 }
 
+TEST_F(SelectQueryTest, ParquetNotNullEmptySurvivesNullableDictionaryUnion) {
+  sql(createForeignTableQuery({{"txt", "TEXT NOT NULL ENCODING DICT(32)"}},
+                              getDataFilesPath() + "strings_w_empty.parquet",
+                              "parquet"));
+  sql("DROP TABLE IF EXISTS union_nullable_text;");
+  sql("CREATE TABLE union_nullable_text(tag INT NOT NULL, txt TEXT ENCODING DICT(32));");
+  ScopeGuard cleanup = [&] { sql("DROP TABLE IF EXISTS union_nullable_text;"); };
+  sql("INSERT INTO union_nullable_text VALUES (2,NULL),(3,'a');");
+
+  // The four foreign values are 'a', '', 'b', 'c'. Tag 'a' so its translated
+  // key can be compared with the native 'a' without assuming dictionary order.
+  const auto foreign_arm =
+      "SELECT CASE WHEN txt='a' THEN 1 ELSE 0 END AS tag, txt FROM " + default_table_name;
+  const std::string native_arm = "SELECT tag, txt FROM union_nullable_text";
+  for (const bool foreign_first : {false, true}) {
+    SCOPED_TRACE(foreign_first);
+    const auto arms = foreign_first ? foreign_arm + " UNION ALL " + native_arm
+                                    : native_arm + " UNION ALL " + foreign_arm;
+    TQueryResult result;
+    sql(result,
+        "SELECT tag, txt IS NULL, KEY_FOR_STRING(txt) FROM (SELECT tag,txt FROM (" +
+            arms + ") u ORDER BY tag LIMIT 6) t ORDER BY tag;");
+    const auto& cols = result.row_set.columns;
+    ASSERT_EQ(cols.size(), 3U);
+    EXPECT_EQ(cols[0].data.int_col, (std::vector<int64_t>{0, 0, 0, 1, 2, 3}));
+    EXPECT_EQ(cols[1].data.int_col, (std::vector<int64_t>{0, 0, 0, 0, 1, 0}));
+    EXPECT_EQ(cols[2].nulls,
+              (std::vector<bool>{false, false, false, false, true, false}));
+    const auto& keys = cols[2].data.int_col;
+    ASSERT_EQ(keys.size(), 6U);
+    EXPECT_EQ(std::set<int64_t>(keys.begin(), keys.begin() + 4).size(), 4U);
+    EXPECT_EQ(keys[3], keys[5]);
+  }
+}
+
 TEST_P(MetadataStatsTest, ParquetWithEmptyStringNoneEncodedNullable) {
   sql(createForeignTableQuery(
       {

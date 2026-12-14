@@ -31,6 +31,7 @@
 #include <vector>
 
 extern bool g_enable_string_functions;
+extern bool g_enable_extended_fragment_skipping;
 
 namespace Analyzer {
 class Expr;
@@ -442,6 +443,11 @@ class BinOper : public Expr {
       , right_operand(r) {}
   SQLOps get_optype() const { return optype; }
   bool is_bbox_intersect_oper() const { return optype == kBBOX_INTERSECT; }
+  static bool supports_wide_decimal_product(const Expr* left, const Expr* right);
+  static const BinOper* narrow_decimal_cast_operand(const Expr*);
+  static bool is_wide_decimal_aggregate_arg(const Expr*);
+  static std::shared_ptr<BinOper> make_wide_decimal_product(std::shared_ptr<Expr> left,
+                                                            std::shared_ptr<Expr> right);
   SQLQualifier get_qualifier() const { return qualifier; }
   const Expr* get_left_operand() const { return left_operand.get(); }
   const Expr* get_right_operand() const { return right_operand.get(); }

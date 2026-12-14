@@ -45,7 +45,7 @@ class TableFunctionCompilationContext {
 
   std::shared_ptr<CompilationContext> finalize(
       bool emit_only_preflight_fn,
-      std::chrono::steady_clock::time_point& compile_start_timer);
+      CodeGenerator::GpuCompileStart compile_start);
 
   llvm::Function* entry_point_func_;
   llvm::Function* kernel_func_;

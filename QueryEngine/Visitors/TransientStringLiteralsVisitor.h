@@ -6,9 +6,12 @@
 #pragma once
 
 #include "Logger/Logger.h"
+#include "QueryEngine/ResultSetDictionaryKey.h"
 #include "QueryEngine/ScalarExprVisitor.h"
 #include "Shared/DbObjectKeys.h"
 #include "StringOps/StringOps.h"
+
+extern bool g_enable_query_like_cache;
 
 class TransientStringLiteralsVisitor : public ScalarExprVisitor<void*> {
  public:
@@ -20,9 +23,25 @@ class TransientStringLiteralsVisitor : public ScalarExprVisitor<void*> {
   void* visitConstant(const Analyzer::Constant* constant) const override {
     if (constant->get_type_info().is_string() && !constant->get_is_null()) {
       CHECK(constant->get_constval().stringval);
-      sdp_->getOrAddTransient(*constant->get_constval().stringval);
+      addPresentLiteral(*constant->get_constval().stringval);
     }
     return defaultResult();
+  }
+
+  void flushStringLiterals() const {
+    if (pending_string_literals_.empty()) {
+      return;
+    }
+    const auto& first = pending_string_literals_.front();
+    // Bulk lookup checks length and can avoid recovering the stored hash table.
+    if (pending_string_literals_.size() == 1 &&
+        !g_enable_lazy_string_dictionary_hash_recovery &&
+        first.size() <= StringDictionary::MAX_STRLEN) {
+      sdp_->getOrAddTransient(first);
+    } else {
+      sdp_->getOrAddTransientBulk(pending_string_literals_);
+    }
+    pending_string_literals_.clear();
   }
 
   // visitUOper is for handling casts between dictionary encoded text
@@ -35,6 +54,8 @@ class TransientStringLiteralsVisitor : public ScalarExprVisitor<void*> {
     if (!(uoper->get_optype() == kCAST && uoper_ti.is_dict_encoded_string())) {
       return defaultResult();
     }
+    // Reserve the logical empty ID before a consuming map captures its source domain.
+    stored_empty_id_for_logical_cast(uoper, executor_);
     const bool outputs_target_sdp = uoper_ti.getStringDictKey() == sdp_->getDictKey();
 
     if (!parent_feeds_sdp_ && !outputs_target_sdp) {
@@ -57,6 +78,7 @@ class TransientStringLiteralsVisitor : public ScalarExprVisitor<void*> {
 
     if (operand_ti.is_dict_encoded_string() &&
         uoper_ti.getStringDictKey() != operand_ti.getStringDictKey()) {
+      flushStringLiterals();
       executor_->getStringProxyTranslationMap(
           operand_ti.getStringDictKey(),
           uoper_ti.getStringDictKey(),
@@ -108,6 +130,7 @@ class TransientStringLiteralsVisitor : public ScalarExprVisitor<void*> {
         string_op_infos.emplace_back(string_op_info);
       }
 
+      flushStringLiterals();
       executor_->getStringProxyTranslationMap(
           str_operand_ti.getStringDictKey(),
           string_oper_ti.getStringDictKey(),
@@ -126,12 +149,8 @@ class TransientStringLiteralsVisitor : public ScalarExprVisitor<void*> {
       CHECK_EQ(string_op_info.numLiterals(), string_oper->getArity());
       const auto str_result_and_null_status =
           StringOps_Namespace::apply_string_op_to_literals(string_op_info);
-      if (string_oper->get_type_info().is_string() &&
-          !str_result_and_null_status.second &&
-          !str_result_and_null_status.first
-               .empty()) {  // Todo(todd): Is there a central/non-magic function/constant
-                            // to determine if a none-encoded string is null
-        sdp_->getOrAddTransient(str_result_and_null_status.first);
+      if (!str_result_and_null_status.second) {
+        addPresentLiteral(str_result_and_null_status.first);
       }
     }
     return defaultResult();
@@ -141,9 +160,27 @@ class TransientStringLiteralsVisitor : public ScalarExprVisitor<void*> {
   void* defaultResult() const override { return nullptr; }
 
  private:
+  void addPresentLiteral(const std::string& text) const {
+    if (text.empty()) {
+      // Stored bulk lookup treats zero bytes as NULL. This literal is a value:
+      // register it in the proxy, in encounter order, before sizing groups.
+      flushStringLiterals();
+      sdp_->getOrAddTransientEmpty();
+    } else if (g_enable_query_like_cache ||
+               g_enable_lazy_string_dictionary_hash_recovery) {
+      pending_string_literals_.push_back(text);
+    } else if (text.size() <= StringDictionary::MAX_STRLEN) {
+      sdp_->getOrAddTransient(text);
+    } else {
+      // Preserve bulk lookup's treatment of overlength literals.
+      sdp_->getOrAddTransientBulk({text});
+    }
+  }
+
   mutable StringDictionaryProxy* sdp_;
   mutable Executor* executor_;
   mutable bool parent_feeds_sdp_{false};
+  mutable std::vector<std::string> pending_string_literals_;
 };
 
 class TransientDictIdVisitor : public ScalarExprVisitor<shared::StringDictKey> {

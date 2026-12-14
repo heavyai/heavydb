@@ -314,6 +314,7 @@ class CudaMgr {
   int getDeviceNumFromDevicePtr(CUdeviceptr cu_device_ptr,
                                 const size_t allocated_mem_bytes);
   bool isDeviceMemoryPointer(CUdeviceptr cu_device_ptr, const size_t allocated_mem_bytes);
+  std::optional<DeviceMemoryAllocationMap::Extent> findAllocationExtent(CUdeviceptr ptr);
 #endif
 
  private:

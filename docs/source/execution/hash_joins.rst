@@ -26,6 +26,46 @@ While it takes time and memory for the hash table to be generated, this up-front
 
 A failed hash join can sometimes automatically fall back to a loop join, such as when there isn't enough memory for the hash table to be built.
 
+Choosing and limiting a hash table
+----------------------------------
+
+With ranked bitmap joins disabled (the default), hash-key candidates at a join
+level are tried in the order supplied by the planner. The first usable candidate
+wins; any remaining conditions still have to match. This is not a guarantee that
+the optimizer preserves the textual order of SQL predicates or joins.
+
+Use ``max_join_hashtable_size(N)`` to limit a join hash table to ``N`` bytes.
+The limit is checked per device, not against the sum of all devices' allocations.
+It applies to a freshly built table and to a reusable table from an earlier
+query. For a perfect hash table the charge is its logical layout size, not the
+GPU allocator's rounded reservation. For example:
+
+.. code-block:: sql
+
+  SELECT /*+ max_join_hashtable_size(12) */ COUNT(*)
+  FROM cap_left a JOIN cap_right b ON a.k = b.k;
+
+If this join uses a one-to-one perfect table with three four-byte slots for build
+keys 1 and 3, twelve bytes fit exactly. A one-byte hint refuses that same table
+even after the twelve-byte query has warmed the cache.
+
+Scope of join hints
+-------------------
+
+A local hash-table hint in one subquery does not apply to a sibling subquery.
+For example, if two subqueries each join points to polygons with
+``ST_Contains``, putting ``/*+ bbox_intersect_no_cache */`` in just one
+subquery leaves the other join eligible to cache its bounding-box table.
+Use a ``g_`` hint, such as ``g_max_join_hashtable_size(N)``, to apply the
+setting throughout the query. An explicit global value takes precedence over a
+local value for the same setting.
+
+This scope does not depend on experimental query rewrites. When several binary
+joins become one left-deep join, a hash hint attached to an original join stays
+with that join level. The executor does not reorder the inputs of that
+left-deep join if doing so would detach a local hash hint from its owner.
+Without such a hint, ordinary input reordering remains eligible.
+
 =================
 Hash Join Buffers
 =================

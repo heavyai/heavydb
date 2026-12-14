@@ -4,8 +4,10 @@
  */
 
 #include "../Shared/DateConverters.h"
+#include "ArrowDecimalTarget.h"
 #include "ArrowResultSet.h"
 #include "Execute.h"
+#include "ResultSetDictionaryKey.h"
 #include "arrow/ipc/dictionary.h"
 #include "arrow/ipc/options.h"
 
@@ -784,6 +786,7 @@ std::shared_ptr<arrow::RecordBatch> ArrowResultSetConverter::getArrowBatch(
               create_or_append_validity<int64_t>(
                   *scalar_value, column.col_type, null_bitmap_seg[j], local_entry_count);
               break;
+            case kNUMERIC:
             case kDECIMAL:
               create_or_append_value<int64_t, int64_t>(
                   *scalar_value, value_seg[j], local_entry_count);
@@ -834,6 +837,14 @@ std::shared_ptr<arrow::RecordBatch> ArrowResultSetConverter::getArrowBatch(
               throw std::runtime_error(column.col_type.get_type_name() +
                                        " is not supported in Arrow result sets.");
           }
+        } else if (const auto* exact =
+                       boost::get<result_set::FinalizedDecimalTarget>(&row[j])) {
+          using Decimals = std::vector<result_set::FinalizedDecimalTarget>;
+          if (!value_seg[j]) {
+            value_seg[j] = std::make_shared<ValueArray>(Decimals{});
+            boost::get<Decimals>(*value_seg[j]).reserve(local_entry_count);
+          }
+          boost::get<Decimals>(*value_seg[j]).push_back(*exact);
         } else if (auto array = boost::get<ArrayTargetValue>(&row[j])) {
           // array := Boost::optional<std::vector<ScalarTargetValue>>
           const auto& column = builders[j];
@@ -939,12 +950,22 @@ std::shared_ptr<arrow::RecordBatch> ArrowResultSetConverter::getArrowBatch(
   const bool multithreaded = entry_count > 10000 && !results_->isTruncated();
   // Don't believe we ever output directly from a table function, but this
   // might be possible with a future query plan optimization
-  bool use_columnar_converter = results_->isDirectColumnarConversionPossible() &&
+  // The direct column converter expects one physical slot per logical target.
+  const auto has_wide = [&] {
+    for (size_t col = 0; col < results_->getTargetInfos().size(); ++col) {
+      if (results_->hasWideDecimalColumn(col)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  bool use_columnar_converter = entry_count == results_->entryCount() &&
+                                results_->isDirectColumnarConversionPossible() &&
                                 (results_->getQueryMemDesc().getQueryDescriptionType() ==
                                      QueryDescriptionType::Projection ||
                                  results_->getQueryMemDesc().getQueryDescriptionType() ==
                                      QueryDescriptionType::TableFunction) &&
-                                entry_count == results_->entryCount();
+                                !has_wide();
   std::vector<bool> non_lazy_cols;
   if (use_columnar_converter) {
     auto timer = DEBUG_TIMER("columnar converter");
@@ -960,6 +981,9 @@ std::shared_ptr<arrow::RecordBatch> ArrowResultSetConverter::getArrowBatch(
       // Currently column converter cannot handle some data types.
       // Treat them as lazy.
       switch (builders[i].physical_type) {
+        // Even a one-slot coefficient needs widening to Arrow's Decimal128.
+        case kNUMERIC:
+        case kDECIMAL:
         case kBOOLEAN:
         case kTIME:
         case kDATE:
@@ -1235,6 +1259,12 @@ void ArrowResultSetConverter::initializeColumnBuilder(
     auto timer = DEBUG_TIMER("Translate string dictionary to Arrow dictionary");
     if (!col_type.is_array()) {
       column_builder.builder.reset(new arrow::StringDictionary32Builder());
+      column_builder.has_stored_empty_key =
+          !field->nullable() &&
+          is_empty_dictionary_result(col_type,
+                                     results_->getTargetInfos()[results_col_slot_idx],
+                                     results_->getQueryMemDesc(),
+                                     NULL_INT);
     }
     // add values to the builder
     const auto& dict_key = col_type.getStringDictKey();
@@ -1396,13 +1426,21 @@ void appendToColumnBuilder<arrow::Decimal128Builder, int64_t>(
     ArrowResultSetConverter::ColumnBuilder& column_builder,
     const ValueArray& values,
     const std::shared_ptr<std::vector<bool>>& is_valid) {
-  std::vector<int64_t> vals = boost::get<std::vector<int64_t>>(values);
   auto typed_builder =
       dynamic_cast<arrow::Decimal128Builder*>(column_builder.builder.get());
   CHECK(typed_builder);
-  CHECK_EQ(is_valid->size(), vals.size());
+  if (const auto* exact =
+          boost::get<std::vector<result_set::FinalizedDecimalTarget>>(&values)) {
+    for (const auto& value : *exact) {
+      ARROW_THROW_NOT_OK(result_set::appendFinalizedDecimal(
+          *typed_builder, value, column_builder.field->nullable()));
+    }
+    return;
+  }
+  const auto& vals = boost::get<std::vector<int64_t>>(values);
   if (column_builder.field->nullable()) {
     CHECK(is_valid.get());
+    CHECK_EQ(is_valid->size(), vals.size());
     for (size_t i = 0; i < vals.size(); i++) {
       const auto v = vals[i];
       const auto valid = (*is_valid)[i];
@@ -1458,11 +1496,24 @@ void appendToColumnBuilder<arrow::StringDictionary32Builder, int32_t>(
   // remap negative values if ArrowStringRemapMode == ONLY_TRANSIENT_STRINGS_REMAPPED or
   // everything if ALL_STRINGS_REMAPPED
   CHECK(column_builder.string_remap_mode != ArrowStringRemapMode::INVALID);
+  size_t begin = 0;
+  CHECK(!is_valid || is_valid->size() == vals.size());
   for (size_t i = 0; i < vals.size(); i++) {
     auto& val = vals[i];
+    if (column_builder.has_stored_empty_key && val == NULL_INT) {
+      // Append the value through Arrow's memo. This also reuses an ordinary
+      // dictionary entry for empty text if one was already serialized.
+      if (i != begin) {
+        ARROW_THROW_NOT_OK(typed_builder->AppendIndices(vals.data() + begin, i - begin));
+      }
+      ARROW_THROW_NOT_OK(typed_builder->Append(""));
+      begin = i + 1;
+      continue;
+    }
+    const bool valid = !is_valid || (*is_valid)[i];
     if ((column_builder.string_remap_mode == ArrowStringRemapMode::ALL_STRINGS_REMAPPED ||
          val < 0) &&
-        (*is_valid)[i]) {
+        valid) {
       vals[i] = column_builder.string_remapping.at(val);
     }
   }
@@ -1479,9 +1530,9 @@ void appendToColumnBuilder<arrow::StringDictionary32Builder, int32_t>(
 
     ARROW_THROW_NOT_OK(typed_builder->AppendIndices(
         vals.data(), static_cast<int64_t>(vals.size()), transformed_bitmap.data()));
-  } else {
+  } else if (begin < vals.size()) {
     ARROW_THROW_NOT_OK(
-        typed_builder->AppendIndices(vals.data(), static_cast<int64_t>(vals.size())));
+        typed_builder->AppendIndices(vals.data() + begin, vals.size() - begin));
   }
 }
 
@@ -1616,6 +1667,7 @@ void ArrowResultSetConverter::append(
       appendToColumnBuilder<arrow::Int64Builder, int64_t>(
           column_builder, values, is_valid);
       break;
+    case kNUMERIC:
     case kDECIMAL:
       appendToColumnBuilder<arrow::Decimal128Builder, int64_t>(
           column_builder, values, is_valid);
