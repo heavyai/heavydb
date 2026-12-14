@@ -1982,7 +1982,10 @@ class ForeignKeyReferenceColumnsTest
       public testing::WithParamInterface<std::tuple<bool, bool>> {};
 
 TEST_P(ForeignKeyReferenceColumnsTest, RequiresExplicitColumnsBeforeCatalogMutation) {
-  const auto [alter, named] = GetParam();
+  // Clang < 16 cannot capture a structured binding in a lambda; copy them first.
+  const auto [alter_param, named_param] = GetParam();
+  const bool alter = alter_param;
+  const bool named = named_param;
   sql("CREATE TABLE reference_columns_parent (id INT, PRIMARY KEY(id));");
   if (alter) {
     sql("CREATE TABLE reference_columns_child (id INT);");
@@ -2330,7 +2333,8 @@ class AlterAddColumnConstraintTest
       public testing::WithParamInterface<std::tuple<bool, std::string>> {};
 
 TEST_P(AlterAddColumnConstraintTest, RejectsNonColumnElementsBeforeMutation) {
-  const auto& [parenthesized, definition] = GetParam();
+  const auto& [parenthesized_param, definition] = GetParam();
+  const bool parenthesized = parenthesized_param;  // Clang < 16: no binding capture
   const auto column_list = [parenthesized](const std::string& elements) {
     return parenthesized ? "(" + elements + ")" : elements;
   };
@@ -3208,7 +3212,9 @@ TEST_F(TableConstraintTest, RowCountsRequireRewritesAndExcludeViews) {
   sql("CREATE TABLE constraint_review_parent (id INT);");
   sql("INSERT INTO constraint_review_parent VALUES(1),(2);");
   sql("CREATE VIEW constraint_review_view AS SELECT id FROM constraint_review_parent;");
-  auto [handler, session] = getDbHandlerAndSessionId();
+  auto [handler_binding, session_binding] = getDbHandlerAndSessionId();
+  auto& handler = handler_binding;  // Clang < 16: no binding capture
+  auto& session = session_binding;
   const auto details = [&](const std::string& table) {
     TTableDetails result;
     handler->get_internal_table_details_for_database(
