@@ -585,6 +585,26 @@ if(ENABLE_CODE_COVERAGE)
   set(CMAKE_CXX_OUTPUT_EXTENSION_REPLACE ON)
   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${COVERAGE_FLAGS}")
   set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${COVERAGE_FLAGS}")
+
+  # `make coverage_report`: run the selected tests and print/write per-component
+  # coverage (scripts/ci/coverage_report.py). Select tests with
+  # -DCOVERAGE_CTEST_ARGS="-L;_sanity_" (ctest arguments, ;-separated). The default
+  # is every registered test except the StoragePerfTest benchmark.
+  set(COVERAGE_CTEST_ARGS "-E;StoragePerfTest" CACHE STRING "ctest arguments selecting the tests coverage_report runs")
+  set(COVERAGE_REPORT_ARGS "" CACHE STRING "extra coverage_report.py arguments, e.g. --per-test")
+  get_filename_component(_COVERAGE_LLVM_BIN_DIR "${CMAKE_CXX_COMPILER}" DIRECTORY)
+  find_program(_COVERAGE_PYTHON NAMES python3)
+  if(_COVERAGE_PYTHON)
+    add_custom_target(coverage_report
+      COMMAND ${_COVERAGE_PYTHON} -I ${CMAKE_SOURCE_DIR}/scripts/ci/coverage_report.py
+              --build-dir ${CMAKE_BINARY_DIR} --source-root ${CMAKE_SOURCE_DIR}
+              --out-dir ${CMAKE_BINARY_DIR}/coverage
+              --llvm-bin-dir ${_COVERAGE_LLVM_BIN_DIR}
+              ${COVERAGE_REPORT_ARGS}
+              -- ${COVERAGE_CTEST_ARGS}
+      VERBATIM
+      USES_TERMINAL)
+  endif()
 endif()
 
 option(ENABLE_DECODERS_BOUNDS_CHECKING "Enable bounds checking for column decoding" OFF)

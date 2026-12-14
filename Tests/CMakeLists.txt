@@ -1178,6 +1178,15 @@ add_custom_target(all_tests
     DEPENDS init_test_dir ${SANITY_TEST_PROGRAMS} ${INSANITY_TEST_PROGRAMS} ${ALL_TEST_EXTRA_PROGRAMS}
     USES_TERMINAL)
 
+# Builds every test program all_tests runs (sanity, insanity and the extras that
+# carry no _sanity_ label, such as UtilTest and StringTransformTest) without
+# running it. Benchmarks and RunQueryLoop are left out. Used by the coverage
+# variants, whose selections must not depend on the _sanity_ label.
+set(_ALL_TESTS_BUILD_ONLY_EXTRAS ${ALL_TEST_EXTRA_PROGRAMS})
+list(REMOVE_ITEM _ALL_TESTS_BUILD_ONLY_EXTRAS StoragePerfTest RunQueryLoop ${CUDA_BENCHMARK_PROGRAMS})
+add_custom_target(all_tests_build_only
+    DEPENDS init_test_dir ${SANITY_TEST_PROGRAMS} ${INSANITY_TEST_PROGRAMS} ${_ALL_TESTS_BUILD_ONLY_EXTRAS})
+
 add_custom_target(storage_perf_tests
     COMMAND ${CMAKE_CTEST_COMMAND} --verbose --tests-regex "\"(StoragePerfTest)\""
     DEPENDS init_test_dir StoragePerfTest)

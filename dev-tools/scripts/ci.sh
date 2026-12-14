@@ -72,10 +72,24 @@ cmd_test() {
   # On the host: resolve deps image and re-invoke inside the deps container.
   : "${build_dir:=$REPO_ROOT/build}"
 
+  # A variant that sets SELF_CONFIGURE=true (e.g. the coverage variants) brings its
+  # own cmake flags (CMAKE_TEST_FLAGS) and configures the build dir itself, so
+  # no prior 'build heavydb' is needed.
+  local cfg_self_configure
+  cfg_self_configure=$(
+    cfg_path="$(require_config "$variant" test)"
+    # shellcheck disable=SC1090
+    source "$cfg_path"
+    printf '%s' "${SELF_CONFIGURE:-false}"
+  )
   if [ ! -f "$build_dir/CMakeCache.txt" ]; then
-    echo "ERROR: no completed build found at $build_dir (missing CMakeCache.txt)" >&2
-    echo "Run 'dev-tools/dev.sh build heavydb' first." >&2
-    exit 1
+    if [ "$cfg_self_configure" = "true" ]; then
+      mkdir -p "$build_dir"
+    else
+      echo "ERROR: no completed build found at $build_dir (missing CMakeCache.txt)" >&2
+      echo "Run 'dev-tools/dev.sh build heavydb' first." >&2
+      exit 1
+    fi
   fi
 
   # All three dimensions needed for deps image auto-detection come from the
@@ -89,6 +103,10 @@ cmd_test() {
     | cut -d= -f2 || true)
   [ "$cache_prefer_static" = "OFF" ] && cache_lib_type="shared"
 
+  # A build configured outside 'build heavydb' (SELF_CONFIGURE variants) leaves
+  # MAPD_PACKAGE_DISTRO_NAME at cmake's default ("Linux"); only trust a known
+  # distro, otherwise let _resolve_deps_image pick the only/newest local image.
+  cache_distro=$(_parse_distro "$cache_distro")
   if [ -z "$deps_image" ]; then
     deps_image=$(_resolve_deps_image "$cache_lib_type" "$cache_distro" "$cache_cuda_version")
     echo "Auto-detected deps image: $deps_image" >&2
@@ -168,8 +186,12 @@ _cmd_test_inner() {
   )
 
   # Initialise the heavydb storage directory and create the Tests/tmp symlink
-  # so fixture paths resolve correctly (see scripts/ci/init_heavy.sh).
-  "$SCRIPTS_DIR/ci/init_heavy.sh"
+  # so fixture paths resolve correctly (see scripts/ci/init_heavy.sh). A variant
+  # that needs no data directory (e.g. unit tests, which must not build the
+  # initheavy binary) sets SKIP_INIT_HEAVY=true.
+  if [ "${SKIP_INIT_HEAVY:-false}" != "true" ]; then
+    "$SCRIPTS_DIR/ci/init_heavy.sh"
+  fi
   exec "$runner_script"
 }
 
