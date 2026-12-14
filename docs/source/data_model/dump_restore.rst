@@ -44,7 +44,13 @@ types and encodings must be compatible.
 Do not use a table archive to move data that still depends on sidecar-only
 metadata, including GDeflate chunks, to a new table or database ID. The
 required sidecar records refer to the original chunk IDs; RESTORE does not
-remap them. This applies even if the table's current policy is ``PAGES``.
+remap them. RESTORE checks the archived storage version before swapping table
+directories and refuses a v3 archive if database, table, or column IDs would
+change. This applies even if the table's current policy is ``PAGES``. An
+advisory sidecar cache on a page-backed table has no such restriction.
+Older GDeflate dumps also omit the explicit ``STORAGE_METADATA='SIDECAR_ONLY'``
+option now required by CREATE. Editing the archived schema does not make the
+data portable.
 
 For migration, use a binary that can read the source at its original IDs:
 export the rows with ``COPY (SELECT * FROM source_table) TO 'rows.csv'``,

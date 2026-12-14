@@ -6,6 +6,7 @@
 #include "TableOptimizer.h"
 
 #include "Analyzer/Analyzer.h"
+#include "DataMgr/FileMgr/FileBuffer.h"
 #include "LockMgr/LockMgr.h"
 #include "Logger/Logger.h"
 #include "QueryEngine/Execute.h"
@@ -451,6 +452,24 @@ void TableOptimizer::vacuumDeletedRows() const {
     cat_.getDataMgr().getGlobalFileMgr()->compactDataFiles(cat_.getDatabaseId(),
                                                            shard->tableId);
   }
+}
+
+void TableOptimizer::rewriteStoragePayloads(
+    const File_Namespace::NativeStorageCompressionConfig& compression_config) const {
+  auto timer = DEBUG_TIMER(__func__);
+  heavyai::unique_lock<heavyai::shared_mutex> execute_lock(executor_->execute_mutex_);
+  const auto db_id = cat_.getDatabaseId();
+  const auto table_lock =
+      lockmgr::TableDataLockMgr::getWriteLockForTable({db_id, td_->tableId});
+  const auto total = cat_.rewriteTableStorage(td_->tableId, compression_config);
+
+  LOG(INFO) << "Rewrote native storage payloads for " << td_->tableName
+            << " chunks_seen=" << total.chunks_seen
+            << " chunks_rewritten=" << total.chunks_rewritten
+            << " chunks_already_compressed=" << total.chunks_already_compressed
+            << " logical_bytes=" << total.logical_bytes
+            << " old_physical_bytes=" << total.old_physical_bytes
+            << " new_physical_bytes=" << total.new_physical_bytes;
 }
 
 namespace {

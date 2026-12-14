@@ -602,16 +602,43 @@ ExpressionRange getLeafColumnRange(const Analyzer::ColumnVar* col_expr,
       std::optional<ExpressionRange> bounds;
       std::optional<bool> native_disk_table;
       bool saw_null_range = false;
+      const ResultSet* last_rows = nullptr;
+      std::shared_ptr<ChunkMetadata> observed;
       for (const auto& fragment : fragments) {
         if (fragment.isEmptyPhysicalFragment()) {
           continue;
         }
-        const auto& metadata = fragment.getChunkMetadataMap();
-        const auto it = metadata.find(col_id);
-        if (it == metadata.end() || !it->second) {
+        const ChunkMetadata* meta = nullptr;
+        if (const auto rows = fragment.resultSet;
+            rows && !fragment.hasValidChunkMetadataMap() &&
+            rows->getQueryDescriptionType() != QueryDescriptionType::TableFunction &&
+            !can_synthesize_fragment_bounds(*rows)) {
+          if (rows->definitelyHasNoRows()) {
+            continue;
+          }
+          // Result fragments can refer to the same complete ResultSet. Keep these
+          // single-column bounds local; they are not a fragment metadata map.
+          if (rows != last_rows) {
+            observed = synthesize_integer_projection_bounds(*rows, col_id, executor);
+            last_rows = rows;
+          }
+          meta = observed.get();
+          // A NOT NULL computed integer can contain the sentinel bit pattern as
+          // a value. An encoder that classified it as NULL cannot bound that key.
+          if (meta && meta->sqlType.get_notnull() && meta->chunkStats.has_nulls) {
+            return ExpressionRange::makeInvalidRange();
+          }
+        } else {
+          const auto& metadata = fragment.getChunkMetadataMap();
+          const auto it = metadata.find(col_id);
+          if (it != metadata.end()) {
+            meta = it->second.get();
+          }
+        }
+        if (!meta) {
           return ExpressionRange::makeInvalidRange();
         }
-        const auto& chunk = *it->second;
+        const auto& chunk = *meta;
         const auto* stats_type = &chunk.sqlType;
         const auto& table_key = col_expr->getTableKey();
         // RESTORE moves a native column's dictionary and data together. Its

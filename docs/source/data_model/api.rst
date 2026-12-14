@@ -58,6 +58,20 @@ Each client supports the transports implemented by that client; the presence
 of a server listener does not imply that every client exposes a switch for it.
 Consult the client's ``--help`` output or its own documentation.
 
+Concurrent table loads
+----------------------
+
+The native bulk-load methods (``load_table``, ``load_table_binary``,
+``load_table_binary_columnar``, and ``load_table_binary_arrow``) hold a schema
+read lock on the destination table throughout the load. On a single instance,
+requests for the same table can validate and convert their input into
+request-local buffers concurrently. Dictionary encoding, insertion, and
+checkpointing remain serialized by the table's insert lock.
+
+In multi-instance mode, acquiring the insert lock can refresh dictionaries
+changed by another instance. HeavyDB therefore takes that lock before the
+loader looks up the dictionaries and holds it through the write.
+
 Internal Thrift Services
 ========================
 

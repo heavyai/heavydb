@@ -59,10 +59,8 @@ TEST(RankedBitmapHashTableHost, OverflowingResizePreservesOriginalLayout) {
 namespace {
 
 void init_storage_buffer(int8_t* buffer,
-                         const std::vector<TargetInfo>& targets,
+                         const std::vector<int64_t>& init_agg_vals,
                          const QueryMemoryDescriptor& query_mem_desc) {
-  // get the initial values for all the aggregate columns
-  const auto init_agg_vals = init_agg_val_vec(targets, query_mem_desc);
   CHECK(!query_mem_desc.didOutputColumnar());
   CHECK(query_mem_desc.getQueryDescriptionType() ==
         QueryDescriptionType::GroupByPerfectHash);
@@ -619,13 +617,14 @@ std::vector<std::unique_ptr<ResultSet>> create_and_fill_input_result_sets(
     std::shared_ptr<RowSetMemoryOwner> row_set_mem_owner,
     const QueryMemoryDescriptor& query_mem_desc,
     const std::vector<TargetInfo>& target_infos,
+    const std::vector<int64_t>& init_agg_vals,
     std::vector<StrideNumberGenerator>& generators,
     const std::vector<size_t>& steps) {
   std::vector<std::unique_ptr<ResultSet>> result_sets;
   for (size_t i = 0; i < num_input_buffers; i++) {
     result_sets.push_back(std::make_unique<ResultSet>(
         target_infos, ExecutorDeviceType::CPU, query_mem_desc, row_set_mem_owner, 0, 0));
-    const auto storage = result_sets.back()->allocateStorage();
+    const auto storage = result_sets.back()->allocateStorage(init_agg_vals);
     fill_storage_buffer(storage->getUnderlyingBuffer(),
                         target_infos,
                         query_mem_desc,
@@ -638,20 +637,21 @@ std::vector<std::unique_ptr<ResultSet>> create_and_fill_input_result_sets(
 std::pair<std::unique_ptr<ResultSet>, std::unique_ptr<ResultSet>>
 create_and_init_output_result_sets(std::shared_ptr<RowSetMemoryOwner> row_set_mem_owner,
                                    const QueryMemoryDescriptor& query_mem_desc,
-                                   const std::vector<TargetInfo>& target_infos) {
+                                   const std::vector<TargetInfo>& target_infos,
+                                   const std::vector<int64_t>& init_agg_vals) {
   // CPU result set, will eventually host CPU reduciton results for validations
   auto cpu_result_set = std::make_unique<ResultSet>(
       target_infos, ExecutorDeviceType::CPU, query_mem_desc, row_set_mem_owner, 0, 0);
-  auto cpu_storage_result = cpu_result_set->allocateStorage();
+  auto cpu_storage_result = cpu_result_set->allocateStorage(init_agg_vals);
   init_storage_buffer(
-      cpu_storage_result->getUnderlyingBuffer(), target_infos, query_mem_desc);
+      cpu_storage_result->getUnderlyingBuffer(), init_agg_vals, query_mem_desc);
 
   // GPU result set, will eventually host GPU reduction results
   auto gpu_result_set = std::make_unique<ResultSet>(
       target_infos, ExecutorDeviceType::GPU, query_mem_desc, row_set_mem_owner, 0, 0);
-  auto gpu_storage_result = gpu_result_set->allocateStorage();
+  auto gpu_storage_result = gpu_result_set->allocateStorage(init_agg_vals);
   init_storage_buffer(
-      gpu_storage_result->getUnderlyingBuffer(), target_infos, query_mem_desc);
+      gpu_storage_result->getUnderlyingBuffer(), init_agg_vals, query_mem_desc);
   return std::make_pair(std::move(cpu_result_set), std::move(gpu_result_set));
 }
 void perform_reduction_on_cpu(std::vector<std::unique_ptr<ResultSet>>& result_sets,
@@ -750,23 +750,23 @@ void perform_test_and_verify_results(TestInputData input) {
   std::vector<StrideNumberGenerator> generators(
       input.num_input_buffers, StrideNumberGenerator(1, input.step_size));
   std::vector<size_t> steps(input.num_input_buffers, input.step_size);
+  // The CPU reducer reads storage metadata. Give it the same physical sentinels
+  // used to initialize the output rows and generate the GPU reduction.
+  const auto init_agg_vals = init_agg_val_vec(input.target_infos, query_mem_desc);
   auto input_result_sets = create_and_fill_input_result_sets(input.num_input_buffers,
                                                              row_set_mem_owner,
                                                              query_mem_desc,
                                                              input.target_infos,
+                                                             init_agg_vals,
                                                              generators,
                                                              steps);
 
   const auto [cpu_result_set, gpu_result_set] = create_and_init_output_result_sets(
-      row_set_mem_owner, query_mem_desc, input.target_infos);
+      row_set_mem_owner, query_mem_desc, input.target_infos, init_agg_vals);
 
   // performing reduciton using the GPU reduction code:
-  GpuReductionTester gpu_smem_tester(module,
-                                     context,
-                                     query_mem_desc,
-                                     input.target_infos,
-                                     init_agg_val_vec(input.target_infos, query_mem_desc),
-                                     cuda_mgr.get());
+  GpuReductionTester gpu_smem_tester(
+      module, context, query_mem_desc, input.target_infos, init_agg_vals, cuda_mgr.get());
   gpu_smem_tester.codegen();  // generate code for gpu reduciton and initialization
   gpu_smem_tester.codegenWrapperKernel();
   gpu_smem_tester.performReductionTest(

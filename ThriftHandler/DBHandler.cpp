@@ -22,13 +22,17 @@
 #include "gen-cpp/CalciteServer.h"
 
 #include "QueryEngine/ErrorHandling.h"
+#include "QueryEngine/JoinHashTable/BitmapJoinHashTable.h"
+#include "QueryEngine/JoinHashTable/RankedBitmapJoinHashTable.h"
 #include "QueryEngine/RelAlgExecutor.h"
-#include "QueryEngine/RelAlgOptimizer.h"
 
 #include "Catalog/Catalog.h"
 #include "Catalog/DdlCommandExecutor.h"
 #include "DataMgr/BufferMgr/CpuBufferMgr/CpuBufferMgr.h"
+#include "DataMgr/FileMgr/FileInfo.h"
+#include "DataMgr/ForeignStorage/ForeignStorageMgr.h"
 #include "DataMgr/ForeignStorage/PassThroughBuffer.h"
+#include "DataMgr/PersistentStorageMgr/PersistentStorageMgr.h"
 #include "Fragmenter/InsertOrderFragmenter.h"
 #include "Geospatial/ColumnNames.h"
 #include "Geospatial/Compression.h"
@@ -46,6 +50,7 @@
 #include "QueryEngine/JoinFilterPushDown.h"
 #include "QueryEngine/JsonAccessors.h"
 #include "QueryEngine/QueryDispatchQueue.h"
+#include "QueryEngine/RelAlgOptimizer.h"
 #include "QueryEngine/ResultSetBuilder.h"
 #include "QueryEngine/TableFunctions/TableFunctionsFactory.h"
 #include "QueryEngine/TableOptimizer.h"
@@ -103,6 +108,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <random>
 #include <string>
 #include <thread>
@@ -361,6 +367,13 @@ void DBHandler::init_executor_resource_mgr() {
       !g_use_cpu_mem_pool_for_output_buffers &&
           g_executor_resource_mgr_allow_cpu_result_mem_oversubscription_concurrency,
       g_executor_resource_mgr_max_available_resource_use_ratio);
+}
+
+void DBHandler::startBackgroundGpuTransferWarmup() {
+  auto* cuda_mgr = data_mgr_ ? data_mgr_->getCudaMgr() : nullptr;
+  if (cuda_mgr) {
+    cuda_mgr->startBackgroundJumpBufferAllocation();
+  }
 }
 
 void DBHandler::initialize(const bool is_new_db) {
@@ -1116,43 +1129,45 @@ TDatum DBHandler::value_to_thrift(const TargetValue& tv, const SQLTypeInfo& ti) 
 
     switch (ti.get_type()) {
       case kBOOLEAN:
-        datum.is_null = (datum.val.int_val == NULL_BOOLEAN);
+        datum.is_null = !ti.get_notnull() && (data == NULL_BOOLEAN);
         break;
       case kTINYINT:
-        datum.is_null = (datum.val.int_val == NULL_TINYINT);
+        datum.is_null = !ti.get_notnull() && (data == NULL_TINYINT);
         break;
       case kSMALLINT:
-        datum.is_null = (datum.val.int_val == NULL_SMALLINT);
+        datum.is_null = !ti.get_notnull() && (data == NULL_SMALLINT);
         break;
       case kINT:
-        datum.is_null = (datum.val.int_val == NULL_INT);
+        datum.is_null = !ti.get_notnull() && (data == NULL_INT);
         break;
       case kDECIMAL:
       case kNUMERIC:
       case kBIGINT:
-        datum.is_null = (datum.val.int_val == NULL_BIGINT);
+        datum.is_null = !ti.get_notnull() && (data == NULL_BIGINT);
         break;
       case kTIME:
       case kTIMESTAMP:
       case kDATE:
       case kINTERVAL_DAY_TIME:
       case kINTERVAL_YEAR_MONTH:
-        datum.is_null = (datum.val.int_val == NULL_BIGINT);
+        datum.is_null = !ti.get_notnull() && (data == NULL_BIGINT);
         break;
       default:
         datum.is_null = false;
     }
   } else if (boost::get<double>(scalar_tv)) {
-    datum.val.real_val = *(boost::get<double>(scalar_tv));
+    const auto data = *(boost::get<double>(scalar_tv));
+    datum.val.real_val = data;
     if (ti.get_type() == kFLOAT) {
-      datum.is_null = (datum.val.real_val == NULL_FLOAT);
+      datum.is_null = !ti.get_notnull() && (data == NULL_FLOAT);
     } else {
-      datum.is_null = (datum.val.real_val == NULL_DOUBLE);
+      datum.is_null = !ti.get_notnull() && (data == NULL_DOUBLE);
     }
   } else if (boost::get<float>(scalar_tv)) {
     CHECK_EQ(kFLOAT, ti.get_type());
-    datum.val.real_val = *(boost::get<float>(scalar_tv));
-    datum.is_null = (datum.val.real_val == NULL_FLOAT);
+    const auto data = *(boost::get<float>(scalar_tv));
+    datum.val.real_val = data;
+    datum.is_null = !ti.get_notnull() && (data == NULL_FLOAT);
   } else if (boost::get<NullableString>(scalar_tv)) {
     auto s_n = boost::get<NullableString>(scalar_tv);
     auto s = boost::get<std::string>(s_n);
@@ -3272,12 +3287,14 @@ std::vector<int> column_ids_by_names(const std::list<const ColumnDescriptor*>& d
 struct CacheMemoryUsage {
   size_t query_resultset{0};
   size_t hash_tables{0};
+  size_t gpu_bitmap_hash_tables{0};
+  size_t gpu_ranked_bitmap_hash_tables{0};
   size_t chunk_metadata{0};
   size_t query_plan_dag{0};
   size_t compiled_gpu_code{0};
   size_t string_dictionary{0};
 
-  size_t total() const {
+  size_t hostTotal() const {
     return query_resultset + hash_tables + chunk_metadata + query_plan_dag +
            compiled_gpu_code + string_dictionary;
   }
@@ -3287,6 +3304,8 @@ std::ostream& operator<<(std::ostream& os, const CacheMemoryUsage& mu) {
   return os << "\"CacheMemoryUsage\": {"
             << "\"query_resultset\": " << mu.query_resultset
             << ", \"hash_tables\": " << mu.hash_tables
+            << ", \"gpu_bitmap_hash_tables\": " << mu.gpu_bitmap_hash_tables
+            << ", \"gpu_ranked_bitmap_hash_tables\": " << mu.gpu_ranked_bitmap_hash_tables
             << ", \"chunk_metadata\": " << mu.chunk_metadata
             << ", \"query_plan_dag\": " << mu.query_plan_dag
             << ", \"compiled_GPU_code\": " << mu.compiled_gpu_code
@@ -3322,6 +3341,16 @@ CacheMemoryUsage get_cache_size() {
       BoundingBoxIntersectJoinHashTable::getBoundingBoxIntersectTuningParamCache()
           ->getCurrentCacheSizeForDevice(CacheItemType::BBOX_INTERSECT_AUTO_TUNER_PARAM,
                                          DataRecyclerUtil::CPU_DEVICE_IDENTIFIER);
+  for (int device_identifier = 1;
+       device_identifier <= DataRecyclerUtil::MAX_GPU_CACHE_DEVICE_COUNT;
+       ++device_identifier) {
+    cmu.gpu_bitmap_hash_tables +=
+        BitmapJoinHashTable::getHashTableCache()->getCurrentCacheSizeForDevice(
+            CacheItemType::BITMAP_HT, device_identifier);
+    cmu.gpu_ranked_bitmap_hash_tables +=
+        RankedBitmapJoinHashTable::getHashTableCache()->getCurrentCacheSizeForDevice(
+            CacheItemType::RANKED_BITMAP_HT, device_identifier);
+  }
   cmu.hash_tables = perfect_join_ht_cache_size + baseline_join_ht_cache_size +
                     bbox_intersect_ht_cache_size + bbox_intersect_ht_tuner_cache_size;
 
@@ -3339,10 +3368,7 @@ CacheMemoryUsage get_cache_size() {
   cmu.compiled_gpu_code = QueryEngine::getInstance()->gpu_code_accessor->getCacheSize();
 
   // 4. String Dictionary
-  cmu.string_dictionary = 0;
-  for (const auto& cat : SysCatalog::instance().getCatalogsForAllDbs()) {
-    cmu.string_dictionary += cat->getTotalMemorySizeForDictionariesForDatabase();
-  }
+  cmu.string_dictionary = SysCatalog::instance().getDictionaryCacheSize();
   return cmu;
 }
 
@@ -3366,8 +3392,8 @@ void log_system_cpu_memory_status(std::string const& query,
       oss << ", " << cpu_mgr_mem << ", " << string_dict_mem << ", " << import_buf_mem
           << ", \"num_queued_imports\": " << num_imports_in_queue;
       oss << ", \"total_MB\": "
-          << (cpu_mgr_mem.allocated + cache_mem.total() + import_buf_mem.fixed_length +
-              string_dict_mem.total()) /
+          << (cpu_mgr_mem.allocated + cache_mem.hostTotal() +
+              import_buf_mem.fixed_length + string_dict_mem.total()) /
                  (1024 * 1024);
     }
     oss << "}";
@@ -3482,7 +3508,7 @@ void DBHandler::load_table_binary(const TSessionId& session_id_or_json,
     const auto execute_read_lock = legacylockmgr::getExecuteReadLock();
     std::unique_ptr<import_export::Loader> loader;
     std::vector<std::unique_ptr<import_export::TypedImportBuffer>> import_buffers;
-    auto schema_read_lock = prepare_loader_generic(*session_ptr,
+    auto load_table_locks = prepare_loader_generic(*session_ptr,
                                                    table_name,
                                                    rows.front().cols.size(),
                                                    &loader,
@@ -3531,18 +3557,13 @@ void DBHandler::load_table_binary(const TSessionId& session_id_or_json,
                        desc_id_to_column_id,
                        rows_completed,
                        table_name);
-    auto insert_data_lock = lockmgr::InsertDataLockMgr::getWriteLockForTable(
-        session_ptr->getCatalog(), table_name);
-    if (!loader->load(import_buffers, rows.size(), session_ptr.get())) {
-      THROW_DB_EXCEPTION(loader->getErrorMessage());
-    }
+    load_table_locks.load(*loader, import_buffers, rows.size(), *session_ptr);
   } catch (const std::exception& e) {
     THROW_DB_EXCEPTION(std::string(e.what()));
   }
 }
 
-std::unique_ptr<lockmgr::AbstractLockContainer<const TableDescriptor*>>
-DBHandler::prepare_loader_generic(
+DBHandler::LoadTableLocks DBHandler::prepare_loader_generic(
     const Catalog_Namespace::SessionInfo& session_info,
     const std::string& table_name,
     size_t num_cols,
@@ -3558,11 +3579,20 @@ DBHandler::prepare_loader_generic(
   auto td_with_lock =
       std::make_unique<lockmgr::TableSchemaLockContainer<lockmgr::ReadLock>>(
           lockmgr::TableSchemaLockContainer<lockmgr::ReadLock>::acquireTableDescriptor(
-              cat, table_name, true));
+              cat, table_name, /*populate_fragmenter=*/false));
   const auto td = (*td_with_lock)();
   CHECK(td);
 
-  check_table_load_privileges(session_info, *td);
+  check_table_load_allowed(session_info, *td);
+
+  const ChunkKey table_key{cat.getDatabaseId(), td->tableId};
+  lockmgr::WriteLockBase insert_lock(
+      *lockmgr::InsertDataLockMgr::instance().getTableMutex(table_key), std::defer_lock);
+  if (g_multi_instance) {
+    // A peer write can cause lock acquisition to reload dictionaries. Do that before
+    // Loader saves dictionary pointers, and keep them valid through the insert.
+    insert_lock.lock();
+  }
 
   loader->reset(new import_export::Loader(cat, td));
 
@@ -3589,8 +3619,27 @@ DBHandler::prepare_loader_generic(
   }
 
   *import_buffers = import_export::setup_column_loaders(td, loader->get());
-  return std::move(td_with_lock);
+  return {std::move(td_with_lock), std::move(insert_lock)};
 }
+
+void DBHandler::LoadTableLocks::load(
+    import_export::Loader& loader,
+    const std::vector<std::unique_ptr<import_export::TypedImportBuffer>>& buffers,
+    size_t num_rows,
+    const Catalog_Namespace::SessionInfo& session) {
+  if (!insert_data_lock.owns_lock()) {
+    insert_data_lock.lock();
+  }
+  // A preceding writer can reset the fragmenter on rollback. Populate it only
+  // after acquiring the insert lock, with the original descriptor still pinned.
+  const auto* td = (*schema_read_lock)();
+  const auto* target = loader.getCatalog().getMetadataForTable(td->tableId, true);
+  CHECK_EQ(target, td);
+  if (!loader.load(buffers, num_rows, &session)) {
+    THROW_DB_EXCEPTION(loader.getErrorMessage());
+  }
+}
+
 namespace {
 
 size_t get_column_size(const TColumn& column) {
@@ -3621,7 +3670,7 @@ void DBHandler::load_table_binary_columnar(const TSessionId& session_id_or_json,
   const auto execute_read_lock = legacylockmgr::getExecuteReadLock();
   std::unique_ptr<import_export::Loader> loader;
   std::vector<std::unique_ptr<import_export::TypedImportBuffer>> import_buffers;
-  auto schema_read_lock = prepare_loader_generic(*session_ptr,
+  auto load_table_locks = prepare_loader_generic(*session_ptr,
                                                  table_name,
                                                  cols.size(),
                                                  &loader,
@@ -3697,11 +3746,7 @@ void DBHandler::load_table_binary_columnar(const TSessionId& session_id_or_json,
                      desc_id_to_column_id,
                      num_rows,
                      table_name);
-  auto insert_data_lock = lockmgr::InsertDataLockMgr::getWriteLockForTable(
-      session_ptr->getCatalog(), table_name);
-  if (!loader->load(import_buffers, num_rows, session_ptr.get())) {
-    THROW_DB_EXCEPTION(loader->getErrorMessage());
-  }
+  load_table_locks.load(*loader, import_buffers, num_rows, *session_ptr);
 }
 
 using RecordBatchVector = std::vector<std::shared_ptr<arrow::RecordBatch>>;
@@ -3773,7 +3818,7 @@ void DBHandler::load_table_binary_arrow(const TSessionId& session_id_or_json,
     column_names = batch->schema()->field_names();
   }
   const auto execute_read_lock = legacylockmgr::getExecuteReadLock();
-  auto schema_read_lock =
+  auto load_table_locks =
       prepare_loader_generic(*session_ptr,
                              table_name,
                              static_cast<size_t>(batch->num_columns()),
@@ -3850,11 +3895,7 @@ void DBHandler::load_table_binary_arrow(const TSessionId& session_id_or_json,
                      desc_id_to_column_id,
                      num_rows,
                      table_name);
-  auto insert_data_lock = lockmgr::InsertDataLockMgr::getWriteLockForTable(
-      session_ptr->getCatalog(), table_name);
-  if (!loader->load(import_buffers, num_rows, session_ptr.get())) {
-    THROW_DB_EXCEPTION(loader->getErrorMessage());
-  }
+  load_table_locks.load(*loader, import_buffers, num_rows, *session_ptr);
 }
 
 void DBHandler::load_table(const TSessionId& session_id_or_json,
@@ -3884,7 +3925,7 @@ void DBHandler::load_table(const TSessionId& session_id_or_json,
     const auto execute_read_lock = legacylockmgr::getExecuteReadLock();
     std::unique_ptr<import_export::Loader> loader;
     std::vector<std::unique_ptr<import_export::TypedImportBuffer>> import_buffers;
-    auto schema_read_lock =
+    auto load_table_locks =
         prepare_loader_generic(*session_ptr,
                                table_name,
                                static_cast<size_t>(rows.front().cols.size()),
@@ -3976,11 +4017,7 @@ void DBHandler::load_table(const TSessionId& session_id_or_json,
                        desc_id_to_column_id,
                        rows_completed,
                        table_name);
-    auto insert_data_lock = lockmgr::InsertDataLockMgr::getWriteLockForTable(
-        session_ptr->getCatalog(), table_name);
-    if (!loader->load(import_buffers, rows_completed, session_ptr.get())) {
-      THROW_DB_EXCEPTION(loader->getErrorMessage());
-    }
+    load_table_locks.load(*loader, import_buffers, rows_completed, *session_ptr);
 
   } catch (const std::exception& e) {
     THROW_DB_EXCEPTION(std::string(e.what()));
@@ -5462,7 +5499,7 @@ void DBHandler::import_table(const TSessionId& session_id_or_json,
             cat, table_name);
     const auto td = td_with_lock();
     CHECK(td);
-    check_table_load_privileges(*session_ptr, *td);
+    check_table_load_allowed(*session_ptr, *td);
 
     std::string copy_from_source;
     import_export::CopyParams copy_params = thrift_to_copyparams(cp);
@@ -5977,7 +6014,7 @@ void DBHandler::importGeoTableSingle(const TSessionId& session_id,
     }
 
     try {
-      check_table_load_privileges(*session_ptr, *td);
+      check_table_load_allowed(*session_ptr, *td);
     } catch (const std::exception& e) {
       // capture the error and abort this layer
       caught_exception_messages.emplace_back(e.what());
@@ -6318,7 +6355,7 @@ std::shared_ptr<Catalog_Namespace::SessionInfo> DBHandler::get_session_ptr(
   return ptr;
 }
 
-void DBHandler::check_table_load_privileges(
+void DBHandler::check_table_load_allowed(
     const Catalog_Namespace::SessionInfo& session_info,
     const TableDescriptor& table) {
   auto user_metadata = session_info.get_currentUser();
@@ -6334,7 +6371,7 @@ void DBHandler::check_table_load_privileges(
                        " has no insert privileges for table " + table.tableName + ".");
   }
   try {
-    table.checkStorageMetadataWriteAllowed();
+    table.checkStorageCompressionWriteAllowed();
   } catch (const std::runtime_error& e) {
     THROW_DB_EXCEPTION(e.what());
   }
@@ -7014,11 +7051,19 @@ bool check_and_reset_in_memory_system_table(const Catalog& catalog,
           lockmgr::TableSchemaLockMgr::getWriteLockForTable(catalog, td.tableName);
       auto table_data_lock =
           lockmgr::TableDataLockMgr::getWriteLockForTable(catalog, td.tableName);
-      catalog.removeFragmenterForTable(td.tableId);
 
       const auto foreign_table = dynamic_cast<const foreign_storage::ForeignTable*>(&td);
       CHECK(foreign_table);
       CHECK(foreign_table->foreign_server);
+      Executor::clearExternalCaches(true, foreign_table, catalog.getDatabaseId());
+      const ChunkKey table_key{catalog.getDatabaseId(), td.tableId};
+      catalog.getDataMgr().deleteChunksWithPrefix(table_key, Data_Namespace::CPU_LEVEL);
+      catalog.getDataMgr().deleteChunksWithPrefix(table_key, Data_Namespace::GPU_LEVEL);
+      catalog.removeFragmenterForTable(td.tableId);
+      auto foreign_storage_mgr =
+          catalog.getDataMgr().getPersistentStorageMgr()->getForeignStorageMgr();
+      CHECK(foreign_storage_mgr);
+      foreign_storage_mgr->refreshTable(table_key, true);
       if (foreign_table->foreign_server->data_wrapper_type ==
           foreign_storage::DataWrapperType::INTERNAL_MEMORY_STATS) {
         Catalog_Namespace::SysCatalog::instance().getDataMgr().takeMemoryInfoSnapshot(

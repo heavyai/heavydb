@@ -76,7 +76,9 @@ class TableArchiver;
 
 namespace File_Namespace {
 struct FileMgrParams;
-}
+struct StorageRewriteStats;
+struct NativeStorageCompressionConfig;
+}  // namespace File_Namespace
 namespace Catalog_Namespace {
 struct TableEpochInfo {
   int32_t table_id, table_epoch;
@@ -180,6 +182,10 @@ class Catalog final {
   void invalidateCachesForTable(const int table_id);
   void markTableStatisticsDirty(int table_id) const;
   void removeFragmenterForTable(const int table_id) const;
+  File_Namespace::StorageRewriteStats rewriteTableStorage(
+      const int table_id,
+      const File_Namespace::NativeStorageCompressionConfig& config) const;
+  void rewriteTableStorageMetadata(int32_t table_id) const;
   std::vector<TableConstraint> getTableConstraints(const TableDescriptor* td) const;
   std::vector<std::pair<std::string, TableConstraint>> getReferencingConstraints(
       int parent_id) const;
@@ -311,8 +317,8 @@ class Catalog final {
   int32_t getTableEpoch(const int32_t db_id, const int32_t table_id) const;
   void setTableEpoch(const int db_id, const int table_id, const int new_epoch);
   void setMaxRollbackEpochs(const int32_t table_id, const int32_t max_rollback_epochs);
+  void setStorageCompression(int32_t table_id, const std::string& codec);
   void setStorageMetadata(int32_t table_id, File_Namespace::TableMetadataPolicy policy);
-  void rewriteTableStorageMetadata(int32_t table_id) const;
   void setMaxRows(const int32_t table_id, const int64_t max_rows);
 
   std::vector<TableEpochInfo> getTableEpochs(const int32_t db_id,
@@ -881,8 +887,8 @@ class Catalog final {
       const std::map<int32_t, std::string>& user_name_by_user_id);
   void refreshDictionaryCachesForTableUnlocked(const TableDescriptor& td);
   void buildTablesMapUnlocked();
-  void publishTableStorageMetadata(const TableDescriptor& td) const;
-  void clearTableStorageMetadata(int32_t table_id) const;
+  void publishTableStoragePolicies(const TableDescriptor& td) const;
+  void clearTableStoragePolicies(int32_t table_id) const;
   void validateStorageForRollback(const TableDescriptor* td) const;
   void buildColumnsMapUnlocked();
   void updateViewsInMapUnlocked();

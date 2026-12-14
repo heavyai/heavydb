@@ -318,7 +318,7 @@ TEST(ReductionInterrupt, WatchdogCancellationSurvivesKernelOnOwningReduction) {
   }
 }
 
-TEST(ReductionInterrupt, UnitaryWatchdogNeedsTheNamedSubmissionsResultOwner) {
+static void check_unitary_reduction_interrupt(const bool watchdog) {
   constexpr auto id = Executor::UNITARY_EXECUTOR_ID;
   const auto ex = Executor::getExecutor(id);
   const std::string session = "unitary-ctas", other = "unitary-other", t = "submission";
@@ -330,25 +330,34 @@ TEST(ReductionInterrupt, UnitaryWatchdogNeedsTheNamedSubmissionsResultOwner) {
     g_enable_dynamic_watchdog = watchdog;
     g_enable_non_kernel_time_query_interrupt = nonkernel;
   };
-  g_enable_dynamic_watchdog = g_enable_non_kernel_time_query_interrupt = true;
-  ASSERT_FALSE(ex->registerUnitaryReductionWatchdog(session, t));
+  g_enable_dynamic_watchdog = watchdog;
+  g_enable_non_kernel_time_query_interrupt = true;
+  ASSERT_FALSE(ex->registerUnitaryReductionInterrupt(session, t));
   ex->enrollQuerySession(
       session, "SELECT", t, id, QuerySessionStatus::RUNNING_QUERY_KERNEL);
-  ASSERT_FALSE(ex->registerUnitaryReductionWatchdog(session, "other submission"));
-  auto token = ex->registerUnitaryReductionWatchdog(session, t);
+  ASSERT_FALSE(ex->registerUnitaryReductionInterrupt(session, "other submission"));
+  auto token = ex->registerUnitaryReductionInterrupt(session, t);
   ASSERT_TRUE(token);
   auto named = std::make_shared<RowSetMemoryOwner>(65536, id);
   auto unowned = std::make_shared<RowSetMemoryOwner>(65536, id);
-  named->setUnitaryReductionWatchdog(token);
-  {
+  named->setUnitaryReductionInterrupt(token);
+  if (watchdog) {
     auto kernel = ex->registerCpuKernelInterrupt(true, true);
     ex->interrupt(session, session);
   }
-  ASSERT_TRUE(token->load());
   ex->updateQuerySessionStatus(session, t, QuerySessionStatus::RUNNING_REDUCTION);
   ex->enrollQuerySession(
       other, "SELECT", t, id, QuerySessionStatus::RUNNING_QUERY_KERNEL);
-  ex->clearQuerySessionStatus(other, t);
+  auto peer_token = ex->registerUnitaryReductionInterrupt(other, t);
+  ASSERT_TRUE(peer_token);
+  auto peer = std::make_shared<RowSetMemoryOwner>(65536, id);
+  peer->setUnitaryReductionInterrupt(peer_token);
+  if (!watchdog) {
+    ASSERT_EQ(std::vector<size_t>{id}, ex->getExecutorIdsRunningQuery(session));
+    ex->interrupt(session, other);
+  }
+  ASSERT_TRUE(token->load());
+  ASSERT_FALSE(peer_token->load());
   ASSERT_FALSE(ex->checkNonKernelTimeInterrupted());
   const std::vector<TargetInfo> targets{
       {true, kCOUNT, SQLTypeInfo(kBIGINT, false), SQLTypeInfo(kNULLT), true, false}};
@@ -363,7 +372,9 @@ TEST(ReductionInterrupt, UnitaryWatchdogNeedsTheNamedSubmissionsResultOwner) {
       ResultSetReductionJIT jit(desc, targets, dst->getTargetInitVals(), id);
       const auto code = jit.codegen();
       ASSERT_EQ(!columnar, code.func_ptr != nullptr);
-      ASSERT_NE(0u, dynamic_watchdog_init(60000));
+      if (watchdog) {
+        ASSERT_NE(0u, dynamic_watchdog_init(60000));
+      }
       if (expect_stop) {
         ResultSetManager manager;
         std::vector<ResultSet*> inputs{dst.get(), src.get()};
@@ -371,10 +382,12 @@ TEST(ReductionInterrupt, UnitaryWatchdogNeedsTheNamedSubmissionsResultOwner) {
           manager.reduce(inputs, reduce_id);
           FAIL() << "Named cancelled submission completed a merge";
         } catch (const std::runtime_error& e) {
-          EXPECT_STREQ(
-              "Query execution has exceeded the time limit or was interrupted "
-              "during result set reduction",
-              e.what());
+          const char* expected =
+              watchdog ? "Query execution has exceeded the time limit or was interrupted "
+                         "during result set reduction"
+              : columnar ? "Query execution was interrupted during result set reduction"
+                         : "Query execution has interrupted during result set reduction";
+          EXPECT_STREQ(expected, e.what());
         }
         return;
       }
@@ -387,13 +400,24 @@ TEST(ReductionInterrupt, UnitaryWatchdogNeedsTheNamedSubmissionsResultOwner) {
     std::async(std::launch::async, [&] {
       run(named, id, true);
       CpuKernelInterruptScope outer({nullptr, token.get()});
+      run(peer, id, false);
       run(unowned, id, false);
       run(named, Executor::INVALID_EXECUTOR_ID, false);
-      EXPECT_EQ(0u, dynamic_watchdog_init(DW_DEADLINE));
+      if (watchdog) {
+        EXPECT_EQ(0u, dynamic_watchdog_init(DW_DEADLINE));
+      }
     }).get();
   }
   token.reset();
-  EXPECT_FALSE(named->getUnitaryReductionWatchdog());
+  EXPECT_FALSE(named->getUnitaryReductionInterrupt());
+}
+
+TEST(ReductionInterrupt, UnitaryWatchdogNeedsTheNamedSubmissionsResultOwner) {
+  check_unitary_reduction_interrupt(true);
+}
+
+TEST(ReductionInterrupt, UnitaryCancellationDuringReductionWithoutWatchdog) {
+  check_unitary_reduction_interrupt(false);
 }
 
 TEST(HashJoinSizing, SparseResultOccupancyIsNotSlotCapacity) {
@@ -487,9 +511,11 @@ TEST(SparseArrowDictionary, StoredAndTransientIdsAcrossSegments) {
   const TargetInfo target{false, kMIN, text, SQLTypeInfo(kNULLT), false, false};
   QueryMemoryDescriptor desc(QueryDescriptionType::Projection, 0, 0, false, {8});
   desc.setEntryCount(n);
+  desc.setAvailableCpuThreads(2);
   desc.addColSlotInfo({{4, 8}});
   desc.addColSlotInfo({{4, 8}});
-  auto rows = std::make_shared<ResultSet>(std::vector<TargetInfo>{target, target},
+  desc.addColSlotInfo({{4, 8}});
+  auto rows = std::make_shared<ResultSet>(std::vector<TargetInfo>{target, target, target},
                                           ExecutorDeviceType::CPU,
                                           desc,
                                           owner,
@@ -501,6 +527,7 @@ TEST(SparseArrowDictionary, StoredAndTransientIdsAcrossSegments) {
     write_int(row, r, 8);
     write_int(row + desc.getColOffInBytes(0), r % 2 ? transient : stored, 8);
     write_int(row + desc.getColOffInBytes(1), r % 3 ? stored : null_id, 8);
+    write_int(row + desc.getColOffInBytes(2), transient, 8);
   }
   for (const bool pipeline : {false, true}) {
     SCOPED_TRACE(pipeline);
@@ -522,19 +549,19 @@ TEST(SparseArrowDictionary, StoredAndTransientIdsAcrossSegments) {
       }
       EXPECT_TRUE(expected.empty());
     }
-    // Force the sparse path for both columns even though the dictionary is tiny.
+    // Force three sparse builders with a worker allowance of two.
     ArrowResultSetConverter converter(rows,
                                       nullptr,
                                       ExecutorDeviceType::CPU,
                                       0,
-                                      {"a", "b"},
+                                      {"a", "b", "c"},
                                       -1,
                                       ArrowTransport::WIRE,
                                       std::numeric_limits<size_t>::max(),
                                       0.0);
     const auto batch = converter.convertToArrow();
     ASSERT_EQ(static_cast<int64_t>(n), batch->num_rows());
-    for (int c = 0; c < 2; ++c) {
+    for (int c = 0; c < 3; ++c) {
       const auto col =
           std::dynamic_pointer_cast<arrow::DictionaryArray>(batch->column(c));
       ASSERT_TRUE(col);
@@ -543,13 +570,14 @@ TEST(SparseArrowDictionary, StoredAndTransientIdsAcrossSegments) {
       ASSERT_TRUE(values);
       ASSERT_EQ(c ? 1 : 2, values->length());
       for (size_t r = 0; r < n; ++r) {
-        const bool is_null = c && r % 3 == 0;
+        const bool is_null = c == 1 && r % 3 == 0;
         ASSERT_EQ(is_null, col->IsNull(r));
         if (!is_null) {
           const auto idx = col->GetValueIndex(r);
           ASSERT_GE(idx, 0);
           ASSERT_LT(idx, values->length());
-          ASSERT_EQ(!c && r % 2 ? "transient" : "stored", values->GetString(idx));
+          ASSERT_EQ(c == 2 || (c == 0 && r % 2) ? "transient" : "stored",
+                    values->GetString(idx));
         }
       }
     }
@@ -891,6 +919,77 @@ TEST(TemporaryColumnRange, UsesProducerTypeAndRequiresCompleteBounds) {
   EXPECT_EQ(1.25, fp_range.getFpMin());
   EXPECT_EQ(3.75, fp_range.getFpMax());
   EXPECT_EQ(ExpressionRangeType::Invalid, range(wide_type, {fp_meta}).getType());
+}
+
+TEST(TemporaryColumnRange, MixedProjectionHonorsNullabilityAndInterruptPolicy) {
+  const auto executor = Executor::getExecutor(1);
+  const SQLTypeInfo nullable_key(kINT, false), required_key(kINT, true);
+  const std::vector<TargetInfo> targets{
+      {false, kMIN, SQLTypeInfo(kTEXT, false), SQLTypeInfo(kNULLT), false, false},
+      {false, kMIN, nullable_key, SQLTypeInfo(kNULLT), false, false},
+      {false, kMIN, required_key, SQLTypeInfo(kNULLT), false, false}};
+  const std::array<int32_t, 3> keys{-7, 9, INT32_MIN};
+  const std::string label = "payload";
+  QueryMemoryDescriptor desc(QueryDescriptionType::Projection, 0, 0, false, {8});
+  desc.setEntryCount(keys.size());
+  desc.addColSlotInfo({{8, 8}, {8, 8}});
+  desc.addColSlotInfo({{4, 8}});
+  desc.addColSlotInfo({{4, 8}});
+  auto owner = std::make_shared<RowSetMemoryOwner>(65536, executor->getExecutorId());
+  ResultSet rows(targets, ExecutorDeviceType::CPU, desc, owner, 0, 0);
+  auto* buffer = rows.allocateStorage({0, 0, 0, 0})->getUnderlyingBuffer();
+  for (size_t i = 0; i < keys.size(); ++i) {
+    auto* row = buffer + i * desc.getRowSize();
+    write_int(row, i, 8);
+    write_int(row + desc.getColOffInBytes(0), reinterpret_cast<int64_t>(label.data()), 8);
+    write_int(row + desc.getColOffInBytes(1), label.size(), 8);
+    write_int(row + desc.getColOffInBytes(2), keys[i], 8);
+    write_int(row + desc.getColOffInBytes(3), keys[i], 8);
+  }
+  ASSERT_EQ(keys.size(), rows.rowCount());
+  ASSERT_FALSE(can_synthesize_fragment_bounds(rows));
+  std::vector<InputTableInfo> inputs{{{0, -1}, {}}};
+  auto& fragment = inputs.front().info.fragments.emplace_back();
+  fragment.resultSet = &rows;
+  fragment.resultSetMutex = std::make_shared<std::mutex>();
+  fragment.setPhysicalNumTuples(keys.size());
+  const auto range = [&](int col) {
+    const Analyzer::ColumnVar key(rows.getColType(col), {0, -1, col}, 0);
+    return getLeafColumnRange(&key, inputs, executor.get(), false);
+  };
+  // INT32_MIN cannot safely be discarded as a NULL from a NOT NULL key.
+  EXPECT_EQ(ExpressionRangeType::Invalid, range(2).getType());
+
+  const std::string session = "mixed-key-range", submitted = "submission";
+  ScopeGuard restore = [&,
+                        runtime = g_enable_runtime_query_interrupt,
+                        nonkernel = g_enable_non_kernel_time_query_interrupt] {
+    executor->clearQuerySessionStatus(session, submitted);
+    g_enable_runtime_query_interrupt = runtime;
+    g_enable_non_kernel_time_query_interrupt = nonkernel;
+  };
+  g_enable_runtime_query_interrupt = true;
+  g_enable_non_kernel_time_query_interrupt = false;
+  executor->enrollQuerySession(session,
+                               "SELECT",
+                               submitted,
+                               executor->getExecutorId(),
+                               QuerySessionStatus::RUNNING_QUERY_KERNEL);
+  executor->interrupt(session, session);
+  ASSERT_TRUE(executor->checkNonKernelTimeInterrupted());
+  const auto bounds = range(1);
+  ASSERT_EQ(ExpressionRangeType::Integer, bounds.getType());
+  EXPECT_EQ(-7, bounds.getIntMin());
+  EXPECT_EQ(9, bounds.getIntMax());
+  EXPECT_TRUE(bounds.hasNulls());
+  g_enable_non_kernel_time_query_interrupt = true;
+  try {
+    range(1);
+    FAIL() << "Expected the marked session to interrupt the key scan";
+  } catch (const QueryExecutionError& e) {
+    EXPECT_TRUE(e.hasErrorCode(ErrorCode::INTERRUPTED));
+  }
+  EXPECT_FALSE(fragment.hasValidChunkMetadataMap());
 }
 
 TEST(ResultSet, RowwiseProjectionBufferSizeUsesFragmentCount) {
