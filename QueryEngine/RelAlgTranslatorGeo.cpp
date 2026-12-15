@@ -1055,10 +1055,7 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateBinaryGeoConstructor(
   auto srid = ti.get_output_srid();
   // Build the typeinfo of the constructed geometry
   SQLTypeInfo arg_ti = arg0_ti;
-  arg_ti.set_type(
-      func_resolve(rex_function->getName(), "ST_ReducePrecision"sv, "ST_Densify"sv)
-          ? arg0_ti.get_type()
-          : kMULTIPOLYGON);
+  arg_ti.set_type(kMULTIPOLYGON);
   arg_ti.set_subtype(kGEOMETRY);
   arg_ti.set_compression(kENCODING_NONE);  // Constructed geometries are not compressed
   arg_ti.set_comp_param(0);
@@ -1160,14 +1157,7 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateUnaryGeoConstructor(
   auto srid = ti.get_output_srid();
   // Build the typeinfo of the constructed geometry
   SQLTypeInfo arg_ti = arg0_ti;
-  arg_ti.set_type(
-      func_resolve(rex_function->getName(),
-                   "ST_OrientedEnvelope"sv,
-                   "ST_MinimumBoundingCircle"sv)
-          ? kPOLYGON
-          : func_resolve(rex_function->getName(), "ST_RemoveRepeatedPoints"sv)
-                ? arg0_ti.get_type()
-                : kMULTIPOLYGON);
+  arg_ti.set_type(kMULTIPOLYGON);
   arg_ti.set_subtype(kGEOMETRY);
   arg_ti.set_compression(kENCODING_NONE);  // Constructed geometries are not compressed
   arg_ti.set_comp_param(0);

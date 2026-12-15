@@ -250,12 +250,8 @@ std::vector<llvm::Value*> CodeGenerator::codegenGeoUOper(
     auto result_srid = cgen_state_->llInt(geo_expr->get_type_info().get_output_srid());
 
     static constexpr bool kNeedsGeos = true;
-    return codegenGeoConstructorCall(func,
-                                     geo_expr->get_type_info().get_type(),
-                                     kNeedsGeos,
-                                     argument_list,
-                                     result_srid,
-                                     co);
+    return codegenGeoConstructorCall(
+        func, kMULTIPOLYGON, kNeedsGeos, argument_list, result_srid, co);
   }
 
   throw std::runtime_error("Unsupported unary geo operation.");
