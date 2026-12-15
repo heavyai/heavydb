@@ -450,6 +450,14 @@ endif()
 # which gets baked into CTestTestfile.cmake; that path no longer exists
 # once we run from a packed pr-build image (built at /__w/..., run at
 # /workspace/...), and ctest reports "Not Run" with an empty command.
+if(ENABLE_CUDA)
+  # Scalable decimal operations must be enabled at process startup.
+  add_test(ExecuteTestKeyedDecimal ExecuteTest
+           "--gtest_output=xml:../ExecuteTestKeyedDecimal.xml"
+           "--gtest_filter=Device/DecimalProduct.KeyedBlocksMergeDecimalSumAndAverage/*"
+           "--enable-scalable-decimal-ops=true")
+  list(APPEND SANITY_TESTS ExecuteTestKeyedDecimal)
+endif()
 add_test(ExecuteTestTemporaryTables ExecuteTest ${TEST_ARGS} "--use-temporary-tables")
 add_test(ExecuteTestExecutorResourceMgr ExecuteTest ${TEST_ARGS} "--enable-executor-resource-mgr")
 list(APPEND INSANITY_TEST_PROGRAMS ExecuteTest)
