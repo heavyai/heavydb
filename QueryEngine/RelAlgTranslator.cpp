@@ -2163,7 +2163,11 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateFunction(
     CHECK_EQ(rex_function->size(), size_t(1));
     return translateUnaryGeoFunction(rex_function);
   }
-  if (func_resolve(rex_function->getName(), "ST_ConvexHull"sv)) {
+  if (func_resolve(rex_function->getName(),
+                   "ST_ConvexHull"sv,
+                   "ST_OrientedEnvelope"sv,
+                   "ST_MinimumBoundingCircle"sv,
+                   "ST_RemoveRepeatedPoints"sv)) {
     CHECK_EQ(rex_function->size(), size_t(1));
     SQLTypeInfo ti;
     return translateUnaryGeoConstructor(rex_function, ti, false);
@@ -2230,7 +2234,9 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateFunction(
                    "ST_Difference"sv,
                    "ST_Union"sv,
                    "ST_Buffer"sv,
-                   "ST_ConcaveHull"sv)) {
+                   "ST_ConcaveHull"sv,
+                   "ST_ReducePrecision"sv,
+                   "ST_Densify"sv)) {
     CHECK_EQ(rex_function->size(), size_t(2));
     SQLTypeInfo ti;
     return translateBinaryGeoConstructor(rex_function, ti, false);

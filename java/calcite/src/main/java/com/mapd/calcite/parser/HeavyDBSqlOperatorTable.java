@@ -251,6 +251,11 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
     addOperator(new ST_Buffer());
     addOperator(new ST_ConcaveHull());
     addOperator(new ST_ConvexHull());
+    addOperator(new ST_OrientedEnvelope());
+    addOperator(new ST_MinimumBoundingCircle());
+    addOperator(new ST_RemoveRepeatedPoints());
+    addOperator(new ST_ReducePrecision());
+    addOperator(new ST_Densify());
     addOperator(new ST_Intersection());
     addOperator(new ST_Union());
     addOperator(new ST_Difference());
@@ -3212,6 +3217,128 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
               new java.util.ArrayList<SqlTypeFamily>();
       st_convexhull_sig.add(SqlTypeFamily.ANY);
       return st_convexhull_sig;
+    }
+  }
+
+  static class ST_OrientedEnvelope extends SqlFunction {
+    ST_OrientedEnvelope() {
+      super("ST_OrientedEnvelope",
+              SqlKind.OTHER_FUNCTION,
+              null,
+              null,
+              OperandTypes.family(signature()),
+              SqlFunctionCategory.SYSTEM);
+    }
+
+    @Override
+    public RelDataType inferReturnType(SqlOperatorBinding opBinding) {
+      assert opBinding.getOperandCount() == 1;
+      final RelDataTypeFactory typeFactory = opBinding.getTypeFactory();
+      return typeFactory.createSqlType(SqlTypeName.INTEGER);
+    }
+
+    private static java.util.List<SqlTypeFamily> signature() {
+      java.util.List<SqlTypeFamily> st_sig = new java.util.ArrayList<SqlTypeFamily>();
+      st_sig.add(SqlTypeFamily.ANY);
+      return st_sig;
+    }
+  }
+
+  static class ST_MinimumBoundingCircle extends SqlFunction {
+    ST_MinimumBoundingCircle() {
+      super("ST_MinimumBoundingCircle",
+              SqlKind.OTHER_FUNCTION,
+              null,
+              null,
+              OperandTypes.family(signature()),
+              SqlFunctionCategory.SYSTEM);
+    }
+
+    @Override
+    public RelDataType inferReturnType(SqlOperatorBinding opBinding) {
+      assert opBinding.getOperandCount() == 1;
+      final RelDataTypeFactory typeFactory = opBinding.getTypeFactory();
+      return typeFactory.createSqlType(SqlTypeName.INTEGER);
+    }
+
+    private static java.util.List<SqlTypeFamily> signature() {
+      java.util.List<SqlTypeFamily> st_sig = new java.util.ArrayList<SqlTypeFamily>();
+      st_sig.add(SqlTypeFamily.ANY);
+      return st_sig;
+    }
+  }
+
+  static class ST_RemoveRepeatedPoints extends SqlFunction {
+    ST_RemoveRepeatedPoints() {
+      super("ST_RemoveRepeatedPoints",
+              SqlKind.OTHER_FUNCTION,
+              null,
+              null,
+              OperandTypes.family(signature()),
+              SqlFunctionCategory.SYSTEM);
+    }
+
+    @Override
+    public RelDataType inferReturnType(SqlOperatorBinding opBinding) {
+      assert opBinding.getOperandCount() == 1;
+      final RelDataTypeFactory typeFactory = opBinding.getTypeFactory();
+      return typeFactory.createSqlType(SqlTypeName.INTEGER);
+    }
+
+    private static java.util.List<SqlTypeFamily> signature() {
+      java.util.List<SqlTypeFamily> st_sig = new java.util.ArrayList<SqlTypeFamily>();
+      st_sig.add(SqlTypeFamily.ANY);
+      return st_sig;
+    }
+  }
+
+  static class ST_ReducePrecision extends SqlFunction {
+    ST_ReducePrecision() {
+      super("ST_ReducePrecision",
+              SqlKind.OTHER_FUNCTION,
+              null,
+              null,
+              OperandTypes.family(signature()),
+              SqlFunctionCategory.SYSTEM);
+    }
+
+    @Override
+    public RelDataType inferReturnType(SqlOperatorBinding opBinding) {
+      assert opBinding.getOperandCount() == 2;
+      final RelDataTypeFactory typeFactory = opBinding.getTypeFactory();
+      return typeFactory.createSqlType(SqlTypeName.INTEGER);
+    }
+
+    private static java.util.List<SqlTypeFamily> signature() {
+      java.util.List<SqlTypeFamily> st_sig = new java.util.ArrayList<SqlTypeFamily>();
+      st_sig.add(SqlTypeFamily.ANY);
+      st_sig.add(SqlTypeFamily.NUMERIC);
+      return st_sig;
+    }
+  }
+
+  static class ST_Densify extends SqlFunction {
+    ST_Densify() {
+      super("ST_Densify",
+              SqlKind.OTHER_FUNCTION,
+              null,
+              null,
+              OperandTypes.family(signature()),
+              SqlFunctionCategory.SYSTEM);
+    }
+
+    @Override
+    public RelDataType inferReturnType(SqlOperatorBinding opBinding) {
+      assert opBinding.getOperandCount() == 2;
+      final RelDataTypeFactory typeFactory = opBinding.getTypeFactory();
+      return typeFactory.createSqlType(SqlTypeName.INTEGER);
+    }
+
+    private static java.util.List<SqlTypeFamily> signature() {
+      java.util.List<SqlTypeFamily> st_sig = new java.util.ArrayList<SqlTypeFamily>();
+      st_sig.add(SqlTypeFamily.ANY);
+      st_sig.add(SqlTypeFamily.NUMERIC);
+      return st_sig;
     }
   }
 

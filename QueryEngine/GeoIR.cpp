@@ -238,7 +238,10 @@ std::vector<llvm::Value*> CodeGenerator::codegenGeoUOper(
     return codegenGeosPredicateCall(func, argument_list, co);
   }
 
-  if (geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kCONVEXHULL) {
+  if (geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kCONVEXHULL ||
+      geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kORIENTEDENVELOPE ||
+      geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kMINIMUMBOUNDINGCIRCLE ||
+      geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kREMOVEREPEATEDPOINTS) {
     func += "_double"s;  // Use same interface as ST_ConcaveHull, with a dummy double
 
     // Insert that dummy double arg
@@ -336,7 +339,9 @@ std::vector<llvm::Value*> CodeGenerator::codegenGeoBinOper(
     // Append geo expr output srid
     arg1_list.insert(arg1_list.end(),
                      cgen_state_->llInt(geo_expr->getTypeInfo1().get_output_srid()));
-  } else if (geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kBUFFER) {
+  } else if (geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kBUFFER ||
+             geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kREDUCEPRECISION ||
+             geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kDENSIFY) {
     // Extra argument in this case is double
     func += "_double"s;
   } else if (geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kCONCAVEHULL) {

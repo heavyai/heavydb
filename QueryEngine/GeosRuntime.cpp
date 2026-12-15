@@ -390,6 +390,19 @@ extern "C" RUNTIME_EXPORT bool Geos_Wkb_double(
 #endif
     } else if (static_cast<GeoBase::GeoOp>(op) == GeoBase::GeoOp::kCONVEXHULL) {
       g = GEOSConvexHull_r(context, g1);
+    } else if (static_cast<GeoBase::GeoOp>(op) ==
+               GeoBase::GeoOp::kORIENTEDENVELOPE) {
+      g = GEOSMinimumRotatedRectangle_r(context, g1);
+    } else if (static_cast<GeoBase::GeoOp>(op) ==
+               GeoBase::GeoOp::kMINIMUMBOUNDINGCIRCLE) {
+      g = GEOSMinimumBoundingCircle_r(context, g1, nullptr, nullptr);
+    } else if (static_cast<GeoBase::GeoOp>(op) ==
+               GeoBase::GeoOp::kREMOVEREPEATEDPOINTS) {
+      g = GEOSRemoveRepeatedPoints_r(context, g1, arg2);
+    } else if (static_cast<GeoBase::GeoOp>(op) == GeoBase::GeoOp::kREDUCEPRECISION) {
+      g = GEOSGeom_setPrecision_r(context, g1, arg2, 0);
+    } else if (static_cast<GeoBase::GeoOp>(op) == GeoBase::GeoOp::kDENSIFY) {
+      g = GEOSDensify_r(context, g1, arg2);
     }
     g = postprocess(context, g);
     if (g) {
