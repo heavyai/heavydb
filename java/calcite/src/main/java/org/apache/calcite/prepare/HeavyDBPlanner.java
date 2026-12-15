@@ -553,6 +553,7 @@ public class HeavyDBPlanner extends PlannerImpl {
                     .addRuleInstance(HeavyDBJoinTreeKeysetReductionRule.PROJECT_INSTANCE)
                     .addRuleInstance(HeavyDBJoinTreeKeysetReductionRule.FILTER_INSTANCE)
                     .addRuleInstance(HeavyDBJoinTreeKeysetReductionRule.INSTANCE)
+                    .addRuleInstance(HeavyDBJoinTreeKeysetReductionRule.FILTERED_LOOKUPS)
                     .addRuleInstance(HeavyDBRedundantSemiJoinPruneRule.INSTANCE)
                     .addRuleInstance(HeavyDBOuterJoinMultiJoinDecomposeRule.INSTANCE)
                     // Lower graphs declined by the specialized rules before serialization.

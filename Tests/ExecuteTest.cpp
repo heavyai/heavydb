@@ -15008,6 +15008,82 @@ TEST_F(Select, UnenforcedForeignKeyDoesNotEliminateJoinWithoutExplicitTrust) {
   }
 }
 
+TEST_F(Select, FilteredLookupPreservesRowsAndRange) {
+  const auto drop = [] {
+    for (const auto* table :
+         {"fl_fk", "fl_fact", "fl_a", "fl_b", "fl_c", "fl_d", "fl_e"}) {
+      run_ddl_statement(std::string("DROP TABLE IF EXISTS ") + table + ";");
+    }
+  };
+  drop();
+  ScopeGuard cleanup = [&] { drop(); };
+  constexpr auto cpu = ExecutorDeviceType::CPU;
+  run_ddl_statement("CREATE TABLE fl_fact(i INT, a INT, b INT, c INT, d INT, e INT);");
+  for (const auto* table : {"fl_a", "fl_b", "fl_c", "fl_d", "fl_e"}) {
+    run_ddl_statement(std::string("CREATE TABLE ") + table +
+                      "(id INT NOT NULL, tag INT, PRIMARY KEY(id));");
+  }
+  run_multiple_agg("INSERT INTO fl_a VALUES (1,11);", cpu);
+  run_multiple_agg("INSERT INTO fl_b VALUES (1,7),(2,4),(3,NULL),(4,7);", cpu);
+  run_multiple_agg("INSERT INTO fl_c VALUES (1,15),(2,25),(3,35);", cpu);
+  run_multiple_agg("INSERT INTO fl_d VALUES (1,41),(2,42);", cpu);
+  run_multiple_agg("INSERT INTO fl_e VALUES (1,51),(2,52);", cpu);
+  // Duplicate fact, both endpoints, failed range, and missing or NULL keys.
+  run_multiple_agg(
+      "INSERT INTO fl_fact VALUES "
+      "(1,1,1,1,1,1),(1,1,1,1,1,1),(2,1,4,2,2,1),(3,1,1,3,1,1),"
+      "(4,1,2,1,1,1),(5,1,3,1,1,1),(6,1,9,1,1,1),(7,1,NULL,1,1,1);",
+      cpu);
+  const std::string sql =
+      "SELECT f.i,a.tag,b.id,c.tag,d.tag,e.tag FROM fl_fact f,fl_a a,fl_b b,"
+      "fl_c c,fl_d d,fl_e e WHERE f.a=a.id AND f.b=b.id AND f.c=c.id "
+      "AND f.d=d.id AND f.e=e.id AND b.tag=7 AND c.tag BETWEEN 15 AND 25;";
+  const auto no_matches = boost::replace_first_copy(sql, "b.tag=7", "b.tag=8");
+  // Both foreign keys exist, but only one survives the lookup filter. Later
+  // join elimination must preserve that restriction even without a payload.
+  run_ddl_statement(
+      "CREATE TABLE fl_fk(i INT, a INT, b INT NOT NULL, c INT, d INT, e INT, "
+      "CONSTRAINT fl_fk_b FOREIGN KEY (b) REFERENCES fl_b (id));");
+  run_multiple_agg(
+      "INSERT INTO fl_fk VALUES (1,1,1,1,1,1),(2,1,2,1,1,1),"
+      "(3,1,1,3,1,1),(4,1,1,3,1,1),(5,1,1,3,1,1);",
+      cpu);
+  const auto fk_from =
+      boost::replace_first_copy(sql.substr(sql.find(" FROM ")), "fl_fact", "fl_fk");
+  for (const bool rewrites : {false, true}) {
+    for (const bool trust : {false, true}) {
+      ExperimentalConstraintTrustTestMode mode(rewrites, trust);
+      if (rewrites) {
+        const auto row =
+            QR::get()->getCalcitePlan(sql, false, false, false)->getNextRow(true, false);
+        ASSERT_EQ(size_t(1), row.size());
+        const auto plan = boost::get<std::string>(v<NullableString>(row[0]));
+        const auto fact = plan.find("fl_fact]]");
+        ASSERT_NE(fact, std::string::npos) << plan;
+        const auto unfiltered = plan.find("fl_a]]", fact);
+        const auto filtered = plan.find("fl_b]]", fact);
+        ASSERT_NE(unfiltered, std::string::npos) << plan;
+        ASSERT_NE(filtered, std::string::npos) << plan;
+        // QueryRunner's direct catalog supplies keys but no row counts.
+        // Even trusted keys must not enable a size-dependent move here.
+        EXPECT_LT(unfiltered, filtered) << plan;
+      }
+      for (const auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+        SKIP_NO_GPU();
+        ASSERT_NO_FATAL_FAILURE(assertInt64RowSetEqual(
+            run_multiple_agg(sql, dt),
+            {{1, 11, 1, 15, 41, 51}, {1, 11, 1, 15, 41, 51}, {2, 11, 4, 25, 42, 51}}));
+        ASSERT_NO_FATAL_FAILURE(
+            assertInt64RowSetEqual(run_multiple_agg(no_matches, dt), {}));
+        ASSERT_NO_FATAL_FAILURE(assertInt64RowSetEqual(
+            run_multiple_agg("SELECT COUNT(*)" + fk_from, dt), {{1}}));
+        ASSERT_NO_FATAL_FAILURE(assertInt64RowSetEqual(
+            run_multiple_agg("SELECT DISTINCT f.i" + fk_from, dt), {{1}}));
+      }
+    }
+  }
+}
+
 TEST_F(Select, ForeignKeyJoinEliminationPreservesLimitedKeyDomain) {
   constexpr auto dt = ExecutorDeviceType::CPU;
   const std::string parent_table{"limited_fk_parent"};
