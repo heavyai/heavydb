@@ -769,6 +769,18 @@ std::string get_malformed_config_error_message(const std::string& config_key) {
 
 void validate_expanded_file_path(const std::string& file_path,
                                  const std::vector<std::string>& whitelisted_root_paths) {
+  if (boost::istarts_with(file_path, "/vsi")) {
+    // GDAL VSI paths have no local filesystem meaning: canonical() would throw.
+    // Validate by direct prefix match against whitelisted roots (which are
+    // stored verbatim for /vsi entries).
+    for (const auto& root_path : whitelisted_root_paths) {
+      if (boost::istarts_with(file_path, root_path)) {
+        return;
+      }
+    }
+    throw std::runtime_error{"File or directory path \"" + file_path +
+                             "\" is not whitelisted."};
+  }
   const auto& canonical_file_path = boost::filesystem::canonical(file_path);
   for (const auto& root_path : whitelisted_root_paths) {
     if (boost::istarts_with(canonical_file_path.string(), root_path)) {
@@ -789,7 +801,12 @@ std::vector<std::string> get_expanded_file_paths(
     const DataTransferType data_transfer_type) {
   std::vector<std::string> file_paths;
   if (data_transfer_type == DataTransferType::IMPORT) {
-    file_paths = shared::local_glob_filter_sort_files(file_path, {});
+    if (boost::istarts_with(file_path, "/vsi")) {
+      // GDAL VSI paths cannot be globbed locally; pass through verbatim.
+      file_paths = {file_path};
+    } else {
+      file_paths = shared::local_glob_filter_sort_files(file_path, {});
+    }
   } else {
     std::string path;
     if (!boost::filesystem::exists(file_path)) {
@@ -852,6 +869,12 @@ void set_whitelisted_paths(const std::string& config_key,
   for (const auto& root_path : whitelisted_root_paths.GetArray()) {
     if (!root_path.IsString()) {
       throw std::runtime_error{get_malformed_config_error_message(config_key)};
+    }
+    if (boost::istarts_with(root_path.GetString(), "/vsi")) {
+      // GDAL VSI roots have no local filesystem existence; store verbatim
+      // so /vsi import paths can prefix-match against them.
+      whitelisted_paths.emplace_back(std::string{root_path.GetString()});
+      continue;
     }
     if (!boost::filesystem::exists(root_path.GetString())) {
       throw std::runtime_error{"Whitelisted root path \"" +
@@ -917,6 +940,9 @@ void FilePathBlacklist::addToBlacklist(const std::string& path) {
 }
 
 bool FilePathBlacklist::isBlacklistedPath(const std::string& path) {
+  if (blacklisted_paths_.empty() || boost::istarts_with(path, "/vsi")) {
+    return false;
+  }
   const auto canonical_path = boost::filesystem::canonical(path).string();
   for (const auto& blacklisted_path : blacklisted_paths_) {
     std::string full_path;
