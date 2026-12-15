@@ -106,6 +106,7 @@ class CudaAllocator : public DeviceAllocator {
 
  private:
   std::vector<Data_Namespace::AbstractBuffer*> owned_buffers_;
+  std::vector<int8_t*> owned_device_ptrs_;
 
   Data_Namespace::DataMgr* data_mgr_;
   int device_id_;

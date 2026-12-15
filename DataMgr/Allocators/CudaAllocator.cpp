@@ -113,6 +113,15 @@ CudaAllocator::~CudaAllocator() {
   for (auto& buffer_ptr : owned_buffers_) {
     data_mgr_->free(buffer_ptr);
   }
+#ifdef HAVE_CUDA
+  // Stream-ordered frees: safe even if device work referencing these buffers
+  // is still in flight on cuda_stream_ (e.g. during teardown the frees land
+  // after the enqueued kernels).
+  const auto cuda_mgr = data_mgr_->getCudaMgr();
+  for (auto* device_ptr : owned_device_ptrs_) {
+    cuda_mgr->freeDeviceMemAsync(device_ptr, device_id_, cuda_stream_);
+  }
+#endif
 }
 
 Data_Namespace::AbstractBuffer* CudaAllocator::allocGpuAbstractBuffer(
@@ -136,9 +145,26 @@ Data_Namespace::AbstractBuffer* CudaAllocator::allocGpuAbstractBuffer(
 
 int8_t* CudaAllocator::alloc(const size_t num_bytes) {
   CHECK(data_mgr_);
+#ifdef HAVE_CUDA
+  // Scratch allocations go through the device's CUmemoryPool rather than the
+  // DataMgr slab machinery: they never appear in the buffer manager's chunk
+  // index, so query scratch can no longer evict cached chunks.
+  const auto cuda_mgr = data_mgr_->getCudaMgr();
+  CHECK(cuda_mgr);
+  auto* device_ptr = cuda_mgr->allocateDeviceMemAsync(num_bytes, device_id_, cuda_stream_);
+  // Make the allocation valid on every stream, not just cuda_stream_: pool
+  // allocs are stream-ordered, and the executor's streams are
+  // CU_STREAM_NON_BLOCKING so there is no implicit default-stream ordering.
+  // This keeps the same universal-validity contract the synchronous VMM
+  // allocation provided.
+  CHECK_EQ(cuStreamSynchronize(cuda_stream_), CUDA_SUCCESS);
+  owned_device_ptrs_.push_back(device_ptr);
+  return device_ptr;
+#else
   owned_buffers_.emplace_back(
       CudaAllocator::allocGpuAbstractBuffer(data_mgr_, num_bytes, device_id_));
   return owned_buffers_.back()->getMemoryPtr();
+#endif
 }
 
 void CudaAllocator::free(Data_Namespace::AbstractBuffer* ab) const {

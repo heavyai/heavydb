@@ -203,6 +203,17 @@ int8_t* CudaMgr::allocateDeviceMem(const size_t num_bytes,
 void CudaMgr::freeDeviceMem(int8_t* device_ptr) {
   CHECK(false);
 }
+int8_t* CudaMgr::allocateDeviceMemAsync(const size_t num_bytes,
+                                        const int device_num,
+                                        CUstream cuda_stream) {
+  CHECK(false);
+  return nullptr;
+}
+void CudaMgr::freeDeviceMemAsync(int8_t* device_ptr,
+                                 const int device_num,
+                                 CUstream cuda_stream) {
+  CHECK(false);
+}
 void CudaMgr::zeroDeviceMem(int8_t* device_ptr,
                             const size_t num_bytes,
                             const int device_num,
