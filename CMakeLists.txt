@@ -589,12 +589,12 @@ if(ENABLE_CODE_COVERAGE)
   # `make coverage_report`: run the selected tests and print/write per-component
   # coverage (scripts/ci/coverage_report.py). Select tests with
   # -DCOVERAGE_CTEST_ARGS="-L;_sanity_" (ctest arguments, ;-separated). The default
-  # is every registered test except the StoragePerfTest benchmark, S3SelectClientTest
-  # (needs an S3/MinIO bucket) and MultiInstanceTest (fails on master). The target
-  # runs the tests that are already built; it deliberately depends on no test
-  # target (build what you want covered first, e.g. all_tests_build_only).
-  set(COVERAGE_CTEST_ARGS "-E;StoragePerfTest|S3SelectClientTest|MultiInstanceTest" CACHE STRING "ctest arguments selecting the tests coverage_report runs")
-  set(COVERAGE_REPORT_ARGS "" CACHE STRING "extra coverage_report.py arguments, e.g. --per-test")
+  # is every registered test except those listed in DEFAULT_EXCLUDE in
+  # coverage_report.py, which is applied to any selection. The target runs the
+  # tests that are already built; it deliberately depends on no test target
+  # (build what you want covered first, e.g. all_tests_build_only).
+  set(COVERAGE_CTEST_ARGS "" CACHE STRING "ctest arguments selecting the tests coverage_report runs (;-separated); DEFAULT_EXCLUDE in coverage_report.py is always added")
+  set(COVERAGE_REPORT_ARGS "" CACHE STRING "extra coverage_report.py arguments, ;-separated, e.g. --per-test;--depth;2")
   # Resolve symlinks: /usr/bin/clang++ is often a link into the LLVM install
   # whose bin/ holds llvm-cov and llvm-profdata unversioned.
   get_filename_component(_COVERAGE_CXX_REAL "${CMAKE_CXX_COMPILER}" REALPATH)

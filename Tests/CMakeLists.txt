@@ -1182,10 +1182,15 @@ add_custom_target(all_tests
 # carry no _sanity_ label, such as UtilTest and StringTransformTest) without
 # running it. Benchmarks and RunQueryLoop are left out. Used by the coverage
 # variants, whose selections must not depend on the _sanity_ label.
+# heavydb and mapd_java_components are listed explicitly: the tests that start
+# the server through scripts/ci/run_server.sh (ArrowIpcIntegrationTest and its
+# variants) need bin/heavydb and the Calcite jar, and no test target depends on
+# them except MultiInstanceTest.
 set(_ALL_TESTS_BUILD_ONLY_EXTRAS ${ALL_TEST_EXTRA_PROGRAMS})
 list(REMOVE_ITEM _ALL_TESTS_BUILD_ONLY_EXTRAS StoragePerfTest RunQueryLoop ${CUDA_BENCHMARK_PROGRAMS})
 add_custom_target(all_tests_build_only
-    DEPENDS init_test_dir ${SANITY_TEST_PROGRAMS} ${INSANITY_TEST_PROGRAMS} ${_ALL_TESTS_BUILD_ONLY_EXTRAS})
+    DEPENDS init_test_dir heavydb mapd_java_components
+            ${SANITY_TEST_PROGRAMS} ${INSANITY_TEST_PROGRAMS} ${_ALL_TESTS_BUILD_ONLY_EXTRAS})
 
 add_custom_target(storage_perf_tests
     COMMAND ${CMAKE_CTEST_COMMAND} --verbose --tests-regex "\"(StoragePerfTest)\""

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Test variant: per-component coverage of every registered test except the StoragePerfTest benchmark, Clang source-based coverage.
+# Test variant: per-component coverage of every registered test (minus DEFAULT_EXCLUDE in scripts/ci/coverage_report.py), Clang source-based coverage.
 #
 #   dev-tools/dev.sh test coverage-full --build-dir=<dir>
 #
@@ -20,10 +20,9 @@
 #
 # There is deliberately no -L filter: ExecuteTest and friends carry _insanity_,
 # and UtilTest and StringTransformTest carry no label, so a _sanity_ selection
-# would drop them. StoragePerfTest is a benchmark, and S3SelectClientTest needs
-# an S3/MinIO bucket (it fails with NoSuchBucket without one). MultiInstanceTest is excluded
-# because ImportTableTest.ThriftImport fails on plain master too ("no such table:
-# mapd_tables"); re-enable it once that is fixed.
+# would drop them. A few tests cannot run on a plain checkout and are left out by
+# DEFAULT_EXCLUDE in scripts/ci/coverage_report.py (the one place that list is
+# kept, with the reason for each).
 #
 # This is a long job: the instrumented fat test binaries are large and slow, so
 # run it on a CI or nightly machine. Each test gets a 4h ctest timeout; a test
@@ -33,16 +32,16 @@
 export PARENT_CONFIG=coverage
 export RUNNER=coverage
 
-# dev.sh test: configure the build dir from CMAKE_TEST_FLAGS if it is new.
+# dev.sh test: configure the build dir from CMAKE_TEST_FLAGS if it is new. The
+# flags come from the coverage build config (CMAKE_FLAGS there), the one
+# definition of them, plus the compiler: the CI path gets it from CC/CXX, here it
+# is passed to cmake.
+source "$(dirname "${BASH_SOURCE[0]}")/../coverage.sh"
 export SELF_CONFIGURE=true
-export CMAKE_TEST_FLAGS="-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
--DENABLE_CODE_COVERAGE=ON -DENABLE_CUDA=ON -DENABLE_RENDERING=OFF \
--DENABLE_RENDER_TESTS=OFF -DCMAKE_BUILD_TYPE=Release -DPREFER_STATIC_LIBS=ON \
--DMAPD_IMMERSE_DOWNLOAD=OFF -DHEAVYIQ_DOWNLOAD=OFF"
+export CMAKE_TEST_FLAGS="-DCMAKE_C_COMPILER=${CC} -DCMAKE_CXX_COMPILER=${CXX} ${CMAKE_FLAGS}"
 
 export MAKE_TARGETS="all_tests_build_only"
-export SKIP_INIT_HEAVY=false
-export COVERAGE_CTEST_ARGS="-E StoragePerfTest|S3SelectClientTest|MultiInstanceTest --timeout 14400"
+export COVERAGE_CTEST_ARGS="--timeout 14400"
 export COVERAGE_REPORT_ARGS="--per-test"
 # Output goes to <build dir>/$COVERAGE_OUT_NAME.
 export COVERAGE_OUT_NAME="coverage-full"

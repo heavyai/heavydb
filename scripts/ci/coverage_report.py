@@ -11,12 +11,13 @@ function, region and branch coverage aggregated per top-level source component
 Usage (from a coverage build directory's Tests/ dir or anywhere):
 
   scripts/ci/coverage_report.py --build-dir build --source-root . \\
-      --out-dir build/coverage -- -E StoragePerfTest
+      --out-dir build/coverage -- --timeout 14400
 
-Everything after `--` is passed to ctest to select the tests (default:
--E "StoragePerfTest|S3SelectClientTest|MultiInstanceTest", i.e. every registered
-test except the benchmark, the test that needs an S3 bucket and the one that
-currently fails on master).
+Everything after `--` is passed to ctest to select the tests and set its options.
+With no selection, every registered test runs except those in DEFAULT_EXCLUDE
+below (a benchmark, a test that needs an S3 bucket and one that currently fails
+on master). DEFAULT_EXCLUDE is always applied: it is joined with any -E you pass,
+and --no-default-exclude turns it off. It is the only place the list is kept.
 Use --no-run to re-aggregate profiles from an earlier run without re-running
 the tests. Outputs, in --out-dir:
 
@@ -31,10 +32,12 @@ Notes:
     QueryEngine) unless --depth 2 is given.
   * llvm-cov/llvm-profdata are looked up next to the compiler (--llvm-bin-dir),
     then on PATH; override with --llvm-cov / --llvm-profdata.
-  * Only the test executables that ctest runs are read for coverage mappings.
-    Child processes they start (for example bin/heavydb, launched by
-    MultiInstanceTest) still write profiles, but code that exists only in that
-    binary is not reported unless it is passed with --extra-object.
+  * The test executables that ctest runs (those inside the build dir) are read
+    for coverage mappings. When a selected test is started through run_server.sh
+    (ArrowIpcIntegrationTest and its variants), bin/heavydb is read too, since
+    that test runs its code in the server, not in the test binary. Other child
+    processes still write profiles, but code that exists only in their binary
+    is not reported unless it is passed with --extra-object.
   * Exit status is 1 if any test failed or timed out (the report is still
     written first); --allow-test-failures makes that exit 0.
 """
@@ -51,8 +54,36 @@ import sys
 EXCLUDED_TOP_LEVEL = {"ThirdParty", "Tests", "build"}
 # Not run by default: StoragePerfTest is a benchmark; S3SelectClientTest needs an
 # S3/MinIO bucket that a plain checkout does not have; MultiInstanceTest fails
-# (ImportTableTest.ThriftImport, "no such table: mapd_tables") on plain master.
+# one test (ImportTableTest.ThriftImport, "no such table: mapd_tables") when run
+# by plain ctest in a freshly initialised build. The cause was not investigated:
+# scripts/ci/run_ctest_gpu_lanes.py runs it specially (no catalog reset), so it
+# may depend on how it is set up. Re-enable it once that is understood.
 DEFAULT_EXCLUDE = "StoragePerfTest|S3SelectClientTest|MultiInstanceTest"
+
+
+def effective_ctest_args(ctest_args, use_default_exclude):
+    """The ctest arguments with DEFAULT_EXCLUDE applied.
+
+    ctest honors a single -E, so an -E in ctest_args is extended with the
+    default list instead of being given a second one.
+    """
+    if not use_default_exclude:
+        return list(ctest_args)
+    out, merged, i = [], False, 0
+    while i < len(ctest_args):
+        a = ctest_args[i]
+        if a in ("-E", "--exclude-regex") and i + 1 < len(ctest_args):
+            out += [a, f"{ctest_args[i + 1]}|{DEFAULT_EXCLUDE}"]
+            merged = True
+            i += 2
+            continue
+        if a.startswith("--exclude-regex="):
+            out.append(f"{a}|{DEFAULT_EXCLUDE}")
+            merged = True
+        else:
+            out.append(a)
+        i += 1
+    return out if merged else ["-E", DEFAULT_EXCLUDE] + out
 
 
 def run_tool(cmd, **kw):
@@ -84,10 +115,14 @@ def ctest_binaries(build_dir, ctest_args):
         sys.exit("error: ctest selected no tests; check the arguments after '--'")
     binaries = []
     names = [t["name"] for t in tests]
+    build_real = os.path.realpath(build_dir)
+    uses_server = False
     for t in tests:
         cmd = t.get("command") or []
         if not cmd:
             continue
+        if any(os.path.basename(a) == "run_server.sh" for a in cmd):
+            uses_server = True
         workdir = build_dir
         for prop in t.get("properties", []):
             if prop.get("name") == "WORKING_DIRECTORY":
@@ -95,10 +130,21 @@ def ctest_binaries(build_dir, ctest_args):
         cands = [cmd[0], os.path.join(workdir, cmd[0]),
                  os.path.join(build_dir, "Tests", cmd[0])]
         for c in cands:
-            if os.path.isabs(c) and os.path.isfile(c) and os.access(c, os.X_OK):
+            # Only binaries built here: a test registered as
+            # `cmake -E env ... run_server.sh` has cmake as its command.
+            if (os.path.isabs(c) and os.path.isfile(c) and os.access(c, os.X_OK)
+                    and os.path.realpath(c).startswith(build_real + os.sep)):
                 if c not in binaries:
                     binaries.append(c)
                 break
+    # Tests started through run_server.sh execute most of their code in the
+    # server. Add it only for those: in a build tree that has bin/heavydb, a
+    # narrow selection (e.g. unit tests) must not pull the whole product into
+    # the denominators.
+    server = os.path.join(build_dir, "bin", "heavydb")
+    if (uses_server and os.path.isfile(server) and os.access(server, os.X_OK)
+            and server not in binaries):
+        binaries.append(server)
     if not binaries:
         sys.exit("error: could not resolve any test executables from ctest")
     return binaries, names
@@ -191,7 +237,11 @@ def main():
                     help="also merge .profraw files under DIR (repeatable), e.g. "
                          "the profraw/ of an earlier run, to combine runs: "
                          "--no-run --extra-profraw run1/profraw "
-                         "--extra-profraw run2/profraw -- -E StoragePerfTest|S3SelectClientTest|MultiInstanceTest")
+                         "--extra-profraw run2/profraw")
+    ap.add_argument("--no-default-exclude", action="store_true",
+                    help="do not add DEFAULT_EXCLUDE (the benchmark and the tests "
+                         "that cannot pass on a plain checkout) to the ctest "
+                         "selection")
     ap.add_argument("--allow-test-failures", action="store_true",
                     help="exit 0 even if some tests failed or timed out (they "
                          "are still listed in failed_tests.txt and coverage.json)")
@@ -209,7 +259,7 @@ def main():
     build_dir = os.path.abspath(args.build_dir)
     out_dir = os.path.abspath(args.out_dir)
     profraw_dir = os.path.join(out_dir, "profraw")
-    ctest_args = args.ctest_args or ["-E", DEFAULT_EXCLUDE]
+    ctest_args = effective_ctest_args(args.ctest_args, not args.no_default_exclude)
     llvm_cov = args.llvm_cov or find_tool("llvm-cov", args.llvm_bin_dir)
     llvm_profdata = args.llvm_profdata or find_tool("llvm-profdata", args.llvm_bin_dir)
 

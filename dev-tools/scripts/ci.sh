@@ -217,12 +217,8 @@ _cmd_test_inner() {
   )
 
   # Initialise the heavydb storage directory and create the Tests/tmp symlink
-  # so fixture paths resolve correctly (see scripts/ci/init_heavy.sh). A variant
-  # that needs no data directory, and so must not build the initheavy binary,
-  # sets SKIP_INIT_HEAVY=true.
-  if [ "${SKIP_INIT_HEAVY:-false}" != "true" ]; then
-    "$SCRIPTS_DIR/ci/init_heavy.sh"
-  fi
+  # so fixture paths resolve correctly (see scripts/ci/init_heavy.sh).
+  "$SCRIPTS_DIR/ci/init_heavy.sh"
   exec "$runner_script"
 }
 
