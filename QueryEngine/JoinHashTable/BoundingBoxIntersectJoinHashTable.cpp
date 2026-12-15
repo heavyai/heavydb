@@ -597,6 +597,12 @@ void BoundingBoxIntersectJoinHashTable::reifyWithLayout(const HashType layout) {
                "parameters for this query";
     skip_hashtable_caching = true;
   }
+  if (inner_outer_pairs_.front().first->getTableKey().table_id < 0) {
+    // Temporary (negative-id) tables are ephemeral per query: the plan-dag
+    // cache key cannot distinguish one query's temp table from another's,
+    // so a cached table may serve a different query's inner data.
+    skip_hashtable_caching = true;
+  }
   if (query_hints_.isHintRegistered(QueryHint::kBBoxIntersectKeysPerBin)) {
     VLOG(1) << "User requests to change a threshold \'bbox_intersect_keys_per_bin\' via "
                "query "
@@ -750,10 +756,13 @@ void BoundingBoxIntersectJoinHashTable::reifyWithLayout(const HashType layout) {
       }
     }
 
-    auto cached_bucket_threshold = auto_tuner_cache_->getItemFromCache(
-        hashtable_cache_key_.begin()->second,
-        CacheItemType::BBOX_INTERSECT_AUTO_TUNER_PARAM,
-        DataRecyclerUtil::CPU_DEVICE_IDENTIFIER);
+    auto cached_bucket_threshold =
+        skip_hashtable_caching
+            ? std::nullopt
+            : auto_tuner_cache_->getItemFromCache(
+                  hashtable_cache_key_.begin()->second,
+                  CacheItemType::BBOX_INTERSECT_AUTO_TUNER_PARAM,
+                  DataRecyclerUtil::CPU_DEVICE_IDENTIFIER);
     if (cached_bucket_threshold) {
       bbox_intersect_bucket_threshold = cached_bucket_threshold->bucket_threshold;
       auto inverse_bucket_sizes = cached_bucket_threshold->bucket_sizes;
@@ -1044,10 +1053,14 @@ std::pair<size_t, size_t> BoundingBoxIntersectJoinHashTable::approximateTupleCou
   if (effective_memory_level == Data_Namespace::MemoryLevel::CPU_LEVEL) {
     // Note that this path assumes each device has the same hash table (for GPU hash
     // join w/ hash table built on CPU)
+    const bool skip_caching =
+        inner_outer_pairs_.front().first->getTableKey().table_id < 0;
     const auto cached_count_info =
-        getApproximateTupleCountFromCache(hashtable_cache_key_.begin()->second,
-                                          CacheItemType::BBOX_INTERSECT_HT,
-                                          DataRecyclerUtil::CPU_DEVICE_IDENTIFIER);
+        skip_caching ? std::nullopt
+                     : getApproximateTupleCountFromCache(
+                           hashtable_cache_key_.begin()->second,
+                           CacheItemType::BBOX_INTERSECT_HT,
+                           DataRecyclerUtil::CPU_DEVICE_IDENTIFIER);
     if (cached_count_info) {
       VLOG(1) << "Using a cached tuple count: " << cached_count_info->first
               << ", emitted keys count: " << cached_count_info->second;
@@ -1336,10 +1349,11 @@ std::shared_ptr<BaselineHashTable> BoundingBoxIntersectJoinHashTable::initHashTa
   CHECK(!join_bucket_info.empty());
   std::lock_guard<std::mutex> cpu_hash_table_buff_lock(cpu_hash_table_buff_mutex_);
   auto const hash_table_layout = hash_table_entry_info.getHashTableLayout();
-  if (auto generic_hash_table =
-          initHashTableOnCpuFromCache(hashtable_cache_key_.begin()->second,
-                                      CacheItemType::BBOX_INTERSECT_HT,
-                                      DataRecyclerUtil::CPU_DEVICE_IDENTIFIER)) {
+  if (!skip_hashtable_caching) {
+    if (auto generic_hash_table =
+            initHashTableOnCpuFromCache(hashtable_cache_key_.begin()->second,
+                                        CacheItemType::BBOX_INTERSECT_HT,
+                                        DataRecyclerUtil::CPU_DEVICE_IDENTIFIER)) {
     if (auto hash_table =
             std::dynamic_pointer_cast<BaselineHashTable>(generic_hash_table)) {
       VLOG(1) << "Using cached CPU hash table for initialization.";
@@ -1354,6 +1368,7 @@ std::shared_ptr<BaselineHashTable> BoundingBoxIntersectJoinHashTable::initHashTa
       if (hash_table_layout == hash_table->getLayout()) {
         return hash_table;
       }
+    }
     }
   }
   CHECK(layoutRequiresAdditionalBuffers(hash_table_layout));
@@ -1668,43 +1683,77 @@ HashJoinMatchingSet BoundingBoxIntersectJoinHashTable::codegenMatchingSet(
     one_to_many_ptr =
         LL_BUILDER.CreateAdd(one_to_many_ptr, LL_INT(composite_key_dict_size));
 
-    const auto arr_type = get_int_array_type(32, kMaxBBoxOverlapsCount, LL_CONTEXT);
-    const auto out_arr_lv = LL_BUILDER.CreateAlloca(arr_type);
-    out_arr_lv->setName("out_arr");
+    llvm::Value* rowid_ptr_i32{nullptr};
+    llvm::Value* error_code_lv{nullptr};
+    llvm::Value* candidate_count_lv{nullptr};
+    if (co.device_type == ExecutorDeviceType::GPU) {
+      // GPU keeps the fixed-size stack array: device local memory cannot
+      // back a growable buffer. Sized one past the cap because
+      // insert_sorted writes the would-be element before the cap check.
+      const auto arr_type =
+          get_int_array_type(32, kMaxBBoxOverlapsCount + 1, LL_CONTEXT);
+      const auto out_arr_lv = LL_BUILDER.CreateAlloca(arr_type);
+      out_arr_lv->setName("out_arr");
 
-    const auto casted_out_arr_lv =
-        LL_BUILDER.CreatePointerCast(out_arr_lv, arr_type->getPointerTo());
+      const auto casted_out_arr_lv =
+          LL_BUILDER.CreatePointerCast(out_arr_lv, arr_type->getPointerTo());
 
-    const auto element_ptr = LL_BUILDER.CreateGEP(arr_type, casted_out_arr_lv, LL_INT(0));
+      const auto element_ptr =
+          LL_BUILDER.CreateGEP(arr_type, casted_out_arr_lv, LL_INT(0));
 
-    auto rowid_ptr_i32 =
-        LL_BUILDER.CreatePointerCast(element_ptr, llvm::Type::getInt32PtrTy(LL_CONTEXT));
+      rowid_ptr_i32 =
+          LL_BUILDER.CreatePointerCast(element_ptr, llvm::Type::getInt32PtrTy(LL_CONTEXT));
 
-    const auto error_code_ptr = LL_BUILDER.CreateAlloca(
-        get_int_type(32, LL_CONTEXT), nullptr, "candidate_rows_error_code");
-    LL_BUILDER.CreateStore(LL_INT(int32_t(0)), error_code_ptr);
+      const auto error_code_ptr = LL_BUILDER.CreateAlloca(
+          get_int_type(32, LL_CONTEXT), nullptr, "candidate_rows_error_code");
+      LL_BUILDER.CreateStore(LL_INT(int32_t(0)), error_code_ptr);
 
-    const auto candidate_count_lv = executor_->cgen_state_->emitExternalCall(
-        "get_candidate_rows",
-        llvm::Type::getInt64Ty(LL_CONTEXT),
-        {rowid_ptr_i32,
-         error_code_ptr,
-         LL_INT(kMaxBBoxOverlapsCount),
-         many_to_many_args[1],
-         LL_INT(0),
-         LL_FP(inverse_bucket_sizes_for_dimension_[0]),
-         LL_FP(inverse_bucket_sizes_for_dimension_[1]),
-         many_to_many_args[0],
-         LL_INT(key_component_count),                // key_component_count
-         composite_key_dict,                         // ptr to hash table
-         LL_INT(getEntryCount()),                    // entry_count
-         LL_INT(composite_key_dict_size),            // offset_buffer_ptr_offset
-         LL_INT(getEntryCount() * sizeof(int32_t)),  // sub_buff_size
-         LL_INT(int32_t(heavyai::ErrorCode::BBOX_OVERLAPS_LIMIT_EXCEEDED))});
+      candidate_count_lv = executor_->cgen_state_->emitExternalCall(
+          "get_candidate_rows",
+          llvm::Type::getInt64Ty(LL_CONTEXT),
+          {rowid_ptr_i32,
+           error_code_ptr,
+           LL_INT(kMaxBBoxOverlapsCount),
+           many_to_many_args[1],
+           LL_INT(0),
+           LL_FP(inverse_bucket_sizes_for_dimension_[0]),
+           LL_FP(inverse_bucket_sizes_for_dimension_[1]),
+           many_to_many_args[0],
+           LL_INT(key_component_count),                // key_component_count
+           composite_key_dict,                         // ptr to hash table
+           LL_INT(getEntryCount()),                    // entry_count
+           LL_INT(composite_key_dict_size),            // offset_buffer_ptr_offset
+           LL_INT(getEntryCount() * sizeof(int32_t)),  // sub_buff_size
+           LL_INT(int32_t(heavyai::ErrorCode::BBOX_OVERLAPS_LIMIT_EXCEEDED))});
+
+      error_code_lv = LL_BUILDER.CreateLoad(
+          error_code_ptr->getType()->getPointerElementType(), error_code_ptr);
+    } else {
+      // CPU: the runtime manages a growable per-thread buffer and
+      // publishes its address via an i32** out-param; there is no
+      // per-row candidate cap and no error path.
+      const auto cand_arr_slot =
+          LL_BUILDER.CreateAlloca(llvm::Type::getInt32PtrTy(LL_CONTEXT),
+                                  nullptr,
+                                  "cand_arr_slot");
+      candidate_count_lv = executor_->cgen_state_->emitExternalCall(
+          "get_candidate_rows_dynamic_buffer",
+          llvm::Type::getInt64Ty(LL_CONTEXT),
+          {cand_arr_slot,
+           many_to_many_args[1],
+           LL_FP(inverse_bucket_sizes_for_dimension_[0]),
+           LL_FP(inverse_bucket_sizes_for_dimension_[1]),
+           LL_INT(key_component_count),                // key_component_count
+           composite_key_dict,                         // ptr to hash table
+           LL_INT(getEntryCount()),                    // entry_count
+           LL_INT(composite_key_dict_size),            // offset_buffer_ptr_offset
+           LL_INT(getEntryCount() * sizeof(int32_t))});  // sub_buff_size
+      rowid_ptr_i32 = LL_BUILDER.CreateLoad(
+          llvm::Type::getInt32PtrTy(LL_CONTEXT), cand_arr_slot);
+      error_code_lv = LL_INT(int32_t(0));
+    }
 
     const auto slot_lv = LL_INT(int64_t(0));
-    auto error_code_lv = LL_BUILDER.CreateLoad(
-        error_code_ptr->getType()->getPointerElementType(), error_code_ptr);
     return {rowid_ptr_i32, candidate_count_lv, slot_lv, error_code_lv};
   } else {
     VLOG(1) << "Building codegenMatchingSet for Baseline";
