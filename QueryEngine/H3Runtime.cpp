@@ -20,6 +20,9 @@ extern "C" RUNTIME_EXPORT bool H3_CellToBoundary_POLYGON(
     int32_t** result_ring_sizes,
     int64_t* result_ring_sizes_size) {
 #ifndef __CUDACC__
+  if (!Geospatial::H3_IsValidCell(cell)) {
+    return false;
+  }
   // fetch coords and determine ring size
   auto const coords = Geospatial::H3_CellToBoundary_POLYGON(cell);
   auto const num_points = coords.size() / 2;
@@ -63,6 +66,9 @@ extern "C" RUNTIME_EXPORT bool H3_CellToPoint(const int64_t cell,
                                               int8_t** result_coords,
                                               int64_t* result_coords_size) {
 #ifndef __CUDACC__
+  if (!Geospatial::H3_IsValidCell(cell)) {
+    return false;
+  }
   // coords
   auto const lon_lat = Geospatial::H3_CellToLonLat(cell);
   const std::array<double, 2> coords = {lon_lat.first, lon_lat.second};
