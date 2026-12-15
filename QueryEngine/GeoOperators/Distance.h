@@ -151,14 +151,19 @@ class Distance : public Codegen {
     const bool is_geodesic = first_operand_ti.get_subtype() == kGEOGRAPHY &&
                              first_operand_ti.get_output_srid() == 4326;
 
-    if (is_geodesic && !((first_operand_ti.get_type() == kPOINT &&
-                          second_operand_ti.get_type() == kPOINT) ||
-                         (first_operand_ti.get_type() == kLINESTRING &&
-                          second_operand_ti.get_type() == kPOINT) ||
-                         (first_operand_ti.get_type() == kPOINT &&
-                          second_operand_ti.get_type() == kLINESTRING))) {
+    const auto supported_geo_type = [](const SQLTypes t) {
+      return t == kPOINT || t == kLINESTRING || t == kPOLYGON || t == kMULTIPOLYGON;
+    };
+    // ST_MaxDistance has a geodesic implementation for points only.
+    const bool supported_pair =
+        getName() == "ST_MaxDistance"
+            ? (first_operand_ti.get_type() == kPOINT &&
+               second_operand_ti.get_type() == kPOINT)
+            : supported_geo_type(first_operand_ti.get_type()) &&
+                  supported_geo_type(second_operand_ti.get_type());
+    if (is_geodesic && !supported_pair) {
       throw std::runtime_error(getName() +
-                               " currently doesn't accept non-POINT geographies");
+                               " doesn't accept this geography type combination");
     }
 
     bool unsupported_args = false;
