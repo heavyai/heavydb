@@ -105,6 +105,37 @@ public class HeavyDBJoinShapeContractTest {
   }
 
   @Test
+  public void exposesScalarKeyAndProjectedCrossJoinOnlyWhenEnabled() {
+    for (boolean reversed : new boolean[] {false, true}) {
+      b.scan("a").scan("b").join(JoinRelType.INNER, b.literal(true));
+      b.project(b.fields(), b.peek().getRowType().getFieldNames(), true);
+      b.scan("c").aggregate(b.groupKey(), b.max("extreme", b.field("v")));
+      b.join(JoinRelType.LEFT, b.literal(true));
+      b.filter(b.equals(b.field(0), b.field(2)),
+              b.equals(b.field(reversed ? 4 : 3), b.field(reversed ? 3 : 4)));
+      RelNode input = b.build();
+      RelNode off = new HeavyDBPlanner(config).optimizeRATree(
+              input, true, false, false, true, true);
+      assertEquals(RelOptUtil.toString(input), RelOptUtil.toString(off));
+      RelNode result = optimize(input);
+      String plan = RelOptUtil.toString(result);
+      assertEquals(2, checkLeftDeep(result));
+      assertFalse(plan, plan.contains("joinType=[left]"));
+      assertFalse(plan, plan.contains("LogicalJoin(condition=[true]"));
+    }
+  }
+
+  @Test
+  public void leavesNullAcceptingScalarFilterAboveLeftJoin() {
+    b.scan("a").scan("b").aggregate(b.groupKey(), b.max("extreme", b.field("v")));
+    b.join(JoinRelType.LEFT, b.literal(true));
+    b.filter(b.or(b.isNull(b.field(2)), b.equals(b.field(1), b.field(2))));
+    String plan = RelOptUtil.toString(optimize(b.build()));
+    assertTrue(plan, plan.contains("joinType=[left]"));
+    assertTrue(plan, plan.contains("condition=[true]"));
+  }
+
+  @Test
   public void keepsVisibleProjectionAboveScalarCrossProduct() {
     b.scan("a").aggregate(b.groupKey(), b.sum(false, "s", b.field("v")));
     b.scan("b").aggregate(b.groupKey(), b.max("m", b.field("v")));
