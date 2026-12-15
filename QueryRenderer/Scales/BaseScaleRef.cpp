@@ -134,7 +134,9 @@ void BaseScaleRef::initScalePtr(const ScaleDomainRangeDataShPtr& domainDataPtr,
 
       auto data_table =
           std::dynamic_pointer_cast<BaseQueryDataTableSQLJSON>(getDataTablePtr());
-      CHECK(data_table);
+      RUNTIME_EX_ASSERT(data_table,
+                        std::string(*this) +
+                            "Scale reference data table is not a SQL data table.");
       auto const& data_table_sql = data_table->getQuerySQL();
 
       bool has_override = scale_->hasDomainOverride();

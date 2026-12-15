@@ -269,8 +269,10 @@ bool SqlQueryLineDataTableJSON::updateFromJSONObjInternal(const JSONLocation& js
 
   if (format_loc.isObject()) {
     auto format_type_loc = format_loc.getMember(JSONSchema_v1::Data::kTypeProp);
-    CHECK(format_type_loc.isValid());
-    CHECK(format_type_loc.isString());
+    RUNTIME_EX_ASSERT(format_type_loc.isValid() && format_type_loc.isString(),
+                      RapidJSONUtils::createJsonParseError(
+                          format_loc,
+                          "Line data format must have a \"type\" string property."));
 
     switch (get_data_format_from_string(to_lower(format_type_loc.getString()))) {
       case DataFormatType::kCrossSection1d:
@@ -282,7 +284,10 @@ bool SqlQueryLineDataTableJSON::updateFromJSONObjInternal(const JSONLocation& js
       case DataFormatType::kRasterMesh2d:
       case DataFormatType::kCrossSection2d:
       case DataFormatType::kUnknown:
-        CHECK(false) << format_type_loc.getString();
+        THROW_RUNTIME_EX(RapidJSONUtils::createJsonParseError(
+            format_type_loc,
+            "Data format type \"" + std::string(format_type_loc.getString()) +
+                "\" is not supported for a line data table."));
         break;
     }
     return do_execute_query;
