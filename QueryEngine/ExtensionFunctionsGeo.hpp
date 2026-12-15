@@ -641,9 +641,15 @@ DEVICE ALWAYS_INLINE bool point_in_polygon_winding_number(const int8_t* poly,
 
     auto get_epsilon = [=]() -> T {
       if constexpr (std::is_floating_point<T>::value) {
-        const T edge_vec_magnitude =
-            (e1x - e0x) * (e1x - e0x) + (e1y - e0y) * (e1y - e0y);
-        return 0.003 * edge_vec_magnitude;
+        // is_left() returns |edge| * point-to-line perpendicular distance,
+        // so the on-edge cross-product tolerance must scale with edge
+        // LENGTH, not its square. The old 0.003*|edge|^2 tolerated points
+        // up to 0.003*|edge| from the line — long edges (county borders)
+        // swallowed interior points as "on edge", making ST_Within/Covers
+        // false-negative while ST_Intersects stayed true.
+        const T edge_length =
+            sqrt((e1x - e0x) * (e1x - e0x) + (e1y - e0y) * (e1y - e0y));
+        return static_cast<T>(tol(ic1)) * edge_length;
       } else {
         return T(0);
       }
