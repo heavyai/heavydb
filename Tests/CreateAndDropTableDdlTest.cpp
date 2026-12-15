@@ -644,6 +644,69 @@ TEST_F(JoinRewriteRowsTest, ComputedSumUsesOnlyMatchingFactRows) {
   }
 }
 
+TEST_F(JoinRewriteRowsTest, ComputedSumRequiresCompleteDimensionLookups) {
+  sql("CREATE TABLE rw_region (id INT NOT NULL, label INT, PRIMARY KEY(id));");
+  sql("CREATE TABLE rw_store (id INT NOT NULL, region INT NOT NULL, alt_region INT, "
+      "PRIMARY KEY(id), FOREIGN KEY(region) REFERENCES rw_region(id), "
+      "FOREIGN KEY(alt_region) REFERENCES rw_region(id));");
+  sql("CREATE TABLE rw_sales (store INT NOT NULL, alt INT, other_id INT NOT NULL, "
+      "amount INT, units INT, "
+      "FOREIGN KEY(store) REFERENCES rw_store(id), FOREIGN KEY(alt) REFERENCES "
+      "rw_store(id));");
+  sql("INSERT INTO rw_region VALUES (1,10),(2,20);");
+  sql("INSERT INTO rw_store VALUES (3,1,1),(4,2,NULL);");
+  sql("INSERT INTO rw_sales VALUES (3,3,3,12,3),(3,3,3,6,2),(4,NULL,99,10,2);");
+  const auto query = [](const std::string& key, const std::string& region_join) {
+    return "SELECT s.id, r.label, SUM(f.amount/f.units) FROM rw_sales f "
+           "JOIN rw_store s ON s.id=f." +
+           key + " JOIN rw_region r ON " + region_join +
+           " GROUP BY s.id,r.label ORDER BY s.id";
+  };
+  const auto complete = query("store", "s.region=r.id");
+  const auto nullable = query("alt", "s.region=r.id");
+  const auto unrelated = query("other_id", "s.region=r.id");
+  const auto second_nullable = query("store", "s.alt_region=r.id");
+  const auto filtered = query("store", "s.region=r.id WHERE r.label=10");
+  const auto filtered_on = query("store", "s.region=r.id AND r.label=10");
+  const auto rewrites = system_parameters_.enable_experimental_query_rewrites;
+  const auto trust = system_parameters_.trust_unenforced_table_constraints;
+  ScopeGuard restore = [&] {
+    system_parameters_.enable_experimental_query_rewrites = rewrites;
+    system_parameters_.trust_unenforced_table_constraints = trust;
+  };
+  for (const bool enabled : {false, true}) {
+    system_parameters_.enable_experimental_query_rewrites = enabled;
+    for (const bool trusted : {false, true}) {
+      system_parameters_.trust_unenforced_table_constraints = trusted;
+      for (const auto& statement :
+           {complete, nullable, unrelated, second_nullable, filtered, filtered_on}) {
+        SCOPED_TRACE(statement);
+        TQueryResult result;
+        sql(result, "EXPLAIN CALCITE " + statement);
+        const auto& plan = result.row_set.columns.at(0).data.str_col.at(0);
+        const bool pushed = plan.find("aggregate_key0=") != std::string::npos;
+        // A filter may keep SUM above the join. If pushed, only a complete
+        // lookup can omit the match check.
+        if (statement != filtered && statement != filtered_on) {
+          EXPECT_EQ(enabled && trusted, pushed) << plan;
+        }
+        EXPECT_EQ(pushed && statement != complete,
+                  plan.find("joinType=[semi]") != std::string::npos)
+            << plan;
+      }
+      sqlAndCompareResult(complete, {{i(3), i(10), i(7)}, {i(4), i(20), i(5)}});
+    }
+  }
+  // Only the complete lookup admits the row with the zero divisor.
+  sql("INSERT INTO rw_sales VALUES (4,NULL,99,5,0);");
+  checkResults(nullable, {{i(3), i(10), i(7)}});
+  checkResults(unrelated, {{i(3), i(10), i(7)}});
+  checkResults(second_nullable, {{i(3), i(10), i(7)}});
+  checkResults(filtered, {{i(3), i(10), i(7)}});
+  checkResults(filtered_on, {{i(3), i(10), i(7)}});
+  EXPECT_THROW(sql(complete), TDBException);
+}
+
 TEST_F(JoinRewriteRowsTest, DivisionCanProduceNullMembershipKeys) {
   const bool old = g_null_div_by_zero;
   ScopeGuard restore = [&] { g_null_div_by_zero = old; };

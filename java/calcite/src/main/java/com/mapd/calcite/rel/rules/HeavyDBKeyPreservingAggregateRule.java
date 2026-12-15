@@ -28,6 +28,7 @@ import org.apache.calcite.plan.RelOptRuleCall;
 import org.apache.calcite.plan.RelOptUtil;
 import org.apache.calcite.plan.hep.HepRelVertex;
 import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.rel.RelReferentialConstraint;
 import org.apache.calcite.rel.core.Aggregate;
 import org.apache.calcite.rel.core.AggregateCall;
 import org.apache.calcite.rel.core.Filter;
@@ -48,9 +49,11 @@ import org.apache.calcite.rex.RexShuttle;
 import org.apache.calcite.rex.RexUtil;
 import org.apache.calcite.schema.Table;
 import org.apache.calcite.sql.SqlKind;
+import org.apache.calcite.sql.type.SqlTypeUtil;
 import org.apache.calcite.tools.RelBuilder;
 import org.apache.calcite.tools.RelBuilderFactory;
 import org.apache.calcite.util.ImmutableBitSet;
+import org.apache.calcite.util.mapping.IntPair;
 
 import com.google.common.collect.ImmutableList;
 
@@ -720,6 +723,72 @@ public class HeavyDBKeyPreservingAggregateRule extends RelOptRule {
             aggregateCall);
   }
 
+  // Every edge must extend a matched row to a new, unfiltered scan occurrence.
+  // Counting the edges rules out extra predicates, including filters and cycles.
+  private static boolean hasCompleteLookup(FlattenedJoin flattened, Rewrite rewrite) {
+    if (rewrite.factKeyFlatRefs.size() != 1 ||
+            rewrite.dimensionConditions.size() + 1 != rewrite.dimensionLeaves.cardinality()) {
+      return false;
+    }
+    final int key = rewrite.dimensionKeyFlatRefs.get(0);
+    if (!hasNonNullForeignKey(flattened, rewrite.factKeyFlatRefs.get(0), key)) {
+      return false;
+    }
+    final BitSet reached = new BitSet();
+    reached.set(flattened.inputForField(key).index);
+    final List<EquiCondition> edges = equiConditions(rewrite.dimensionConditions);
+    while (!reached.equals(rewrite.dimensionLeaves)) {
+      final int before = reached.cardinality();
+      for (EquiCondition edge : edges) {
+        final int left = flattened.inputForField(edge.leftRef).index;
+        final int right = flattened.inputForField(edge.rightRef).index;
+        if (reached.get(left) == reached.get(right)) {
+          continue;
+        }
+        final boolean fromLeft = reached.get(left);
+        if (!hasNonNullForeignKey(flattened,
+                    fromLeft ? edge.leftRef : edge.rightRef,
+                    fromLeft ? edge.rightRef : edge.leftRef)) {
+          return false;
+        }
+        reached.set(fromLeft ? right : left);
+      }
+      if (before == reached.cardinality()) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static boolean hasNonNullForeignKey(
+          FlattenedJoin flattened, int sourceRef, int targetRef) {
+    final FlatInput source = flattened.inputForField(sourceRef);
+    final FlatInput target = flattened.inputForField(targetRef);
+    if (!(source.rel instanceof TableScan) || !(target.rel instanceof TableScan)) {
+      return false;
+    }
+    final int from = sourceRef - source.start;
+    final int to = targetRef - target.start;
+    final RelDataType type = source.rel.getRowType().getFieldList().get(from).getType();
+    if (type.isNullable() || !SqlTypeUtil.isIntType(type) ||
+            !type.equals(target.rel.getRowType().getFieldList().get(to).getType())) {
+      return false;
+    }
+    final List<RelReferentialConstraint> constraints =
+            source.rel.getTable().getReferentialConstraints();
+    if (constraints == null) {
+      return false;
+    }
+    for (RelReferentialConstraint constraint : constraints) {
+      if (source.rel.getTable().getQualifiedName().equals(constraint.getSourceQualifiedName()) &&
+              target.rel.getTable().getQualifiedName().equals(constraint.getTargetQualifiedName()) &&
+              constraint.getColumnPairs().equals(ImmutableList.of(IntPair.of(from, to)))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private static RelNode createReplacement(RelBuilder relBuilder,
           Aggregate aggregate,
           Rewrite rewrite,
@@ -775,7 +844,8 @@ public class HeavyDBKeyPreservingAggregateRule extends RelOptRule {
     factProjects.add(factRevenue);
     factProjectNames.add("aggregate_value");
     relBuilder.push(fact.rel);
-    if (!(rewrite.sumExpression instanceof RexInputRef)) {
+    if (!(rewrite.sumExpression instanceof RexInputRef) &&
+            !hasCompleteLookup(flattened, rewrite)) {
       // A unique dimension prevents duplicate matches, not missing matches.
       // Evaluate a computed argument only on rows the original join admits.
       relBuilder.push(dimension.rel).semiJoin(RelOptUtil.createEquiJoinCondition(
