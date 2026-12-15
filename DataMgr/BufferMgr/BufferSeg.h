@@ -26,7 +26,12 @@ struct BufferSeg {
   int slab_num;
 
   BufferSeg()
-      : mem_status(FREE), pin_count(0), slab_num(-1), last_touched(0), buffer(nullptr) {}
+      : mem_status(FREE)
+      , pin_count(0)
+      , slab_num(-1)
+      , last_touched(0)
+      , buffer(nullptr)
+      , pending_delete(false) {}
 
   BufferSeg(const int start_page, const size_t num_pages)
       : start_page(start_page)
@@ -35,7 +40,8 @@ struct BufferSeg {
       , pin_count(0)
       , slab_num(-1)
       , last_touched(0)
-      , buffer(nullptr) {}
+      , buffer(nullptr)
+      , pending_delete(false) {}
 
   BufferSeg(const int start_page, const size_t num_pages, const MemStatus mem_status)
       : start_page(start_page)
@@ -44,7 +50,8 @@ struct BufferSeg {
       , pin_count(0)
       , slab_num(-1)
       , last_touched(0)
-      , buffer(nullptr) {}
+      , buffer(nullptr)
+      , pending_delete(false) {}
 
   BufferSeg(const int start_page,
             const size_t num_pages,
@@ -56,7 +63,8 @@ struct BufferSeg {
       , pin_count(0)
       , slab_num(-1)
       , last_touched(last_touched)
-      , buffer(nullptr) {}
+      , buffer(nullptr)
+      , pending_delete(false) {}
 
   BufferSeg(const BufferSeg& buffer_seg)
       : start_page(buffer_seg.start_page)
@@ -66,7 +74,8 @@ struct BufferSeg {
       , pin_count(buffer_seg.pin_count)
       , slab_num(buffer_seg.slab_num)
       , last_touched(buffer_seg.last_touched)
-      , buffer(buffer_seg.buffer) {}
+      , buffer(buffer_seg.buffer)
+      , pending_delete(buffer_seg.pending_delete) {}
 
   void setBuffer(Buffer* buffer_ptr) {
     std::unique_lock<std::shared_mutex> buffer_lock(buffer_mutex);
@@ -87,6 +96,12 @@ struct BufferSeg {
     std::shared_lock<std::shared_mutex> lock(last_touched_mutex);
     return last_touched;
   }
+
+  // True when this segment's chunk key has been removed from the chunk index by a
+  // prefix delete while the buffer was still pinned: the segment (and its buffer)
+  // stays alive for the current pin holder but must never be re-indexed or used to
+  // resolve the key, which may already belong to a newer generation.
+  bool pending_delete;
 
  private:
   uint32_t last_touched;
