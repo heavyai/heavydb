@@ -346,7 +346,9 @@ TEST_P(TableStatisticsTest, PlannerDefersRowCountWhileWriterOwnsTable) {
   if (std::get<0>(GetParam())) {
     writer_tables.push_back(shards.back()->tableId);
   }
-  auto [handler, session] = getDbHandlerAndSessionId();
+  auto [handler_binding, session_binding] = getDbHandlerAndSessionId();
+  auto& handler = handler_binding;  // Clang < 16: no binding capture
+  auto& session = session_binding;
   for (int writer_table : writer_tables) {
     SCOPED_TRACE(writer_table);
     std::future<TTableDetails> metadata;
@@ -383,7 +385,9 @@ TEST_P(TableStatisticsTest, ShardMetadataUsesBothSchemaLocks) {
   auto& cat = getCatalog();
   const auto* logical = cat.getMetadataForTable("statistics_maintenance", false);
   const auto* shard = cat.getPhysicalTablesDescriptors(logical, false).front();
-  auto [handler, session] = getDbHandlerAndSessionId();
+  auto [handler_binding, session_binding] = getDbHandlerAndSessionId();
+  auto& handler = handler_binding;  // Clang < 16: no binding capture
+  auto& session = session_binding;
   for (bool changing_shard : {false, true}) {
     auto* target = changing_shard ? logical : shard;
     auto* changing = changing_shard ? shard : logical;

@@ -539,7 +539,11 @@ _cmake_enable_tests() {
       _xerces_ver_arg=("-DXercesC_VERSION=${_maj}.${_min}.${_rev}")
   fi
 
+  # CMAKE_TEST_FLAGS (set by a test variant, e.g. coverage) adds cmake flags
+  # such as -DENABLE_CODE_COVERAGE=ON; word splitting is intentional.
+  # shellcheck disable=SC2086
   cmake -DENABLE_TESTS=ON -DCCACHE_EXE=CCACHE_EXE-NOTFOUND \
+    ${CMAKE_TEST_FLAGS:-} \
     "${_xerces_ver_arg[@]}" "$src_dir"
 }
 

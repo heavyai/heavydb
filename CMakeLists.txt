@@ -585,6 +585,32 @@ if(ENABLE_CODE_COVERAGE)
   set(CMAKE_CXX_OUTPUT_EXTENSION_REPLACE ON)
   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${COVERAGE_FLAGS}")
   set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${COVERAGE_FLAGS}")
+
+  # `make coverage_report`: run the selected tests and print/write per-component
+  # coverage (scripts/ci/coverage_report.py). Select tests with
+  # -DCOVERAGE_CTEST_ARGS="-L;_sanity_" (ctest arguments, ;-separated). The default
+  # is every registered test except those listed in DEFAULT_EXCLUDE in
+  # coverage_report.py, which is applied to any selection. The target runs the
+  # tests that are already built; it deliberately depends on no test target
+  # (build what you want covered first, e.g. all_tests_build_only).
+  set(COVERAGE_CTEST_ARGS "" CACHE STRING "ctest arguments selecting the tests coverage_report runs (;-separated); DEFAULT_EXCLUDE in coverage_report.py is always added")
+  set(COVERAGE_REPORT_ARGS "" CACHE STRING "extra coverage_report.py arguments, ;-separated, e.g. --per-test;--depth;2")
+  # Resolve symlinks: /usr/bin/clang++ is often a link into the LLVM install
+  # whose bin/ holds llvm-cov and llvm-profdata unversioned.
+  get_filename_component(_COVERAGE_CXX_REAL "${CMAKE_CXX_COMPILER}" REALPATH)
+  get_filename_component(_COVERAGE_LLVM_BIN_DIR "${_COVERAGE_CXX_REAL}" DIRECTORY)
+  find_program(_COVERAGE_PYTHON NAMES python3)
+  if(_COVERAGE_PYTHON)
+    add_custom_target(coverage_report
+      COMMAND ${_COVERAGE_PYTHON} -I ${CMAKE_SOURCE_DIR}/scripts/ci/coverage_report.py
+              --build-dir ${CMAKE_BINARY_DIR} --source-root ${CMAKE_SOURCE_DIR}
+              --out-dir ${CMAKE_BINARY_DIR}/coverage
+              --llvm-bin-dir ${_COVERAGE_LLVM_BIN_DIR}
+              ${COVERAGE_REPORT_ARGS}
+              -- ${COVERAGE_CTEST_ARGS}
+      VERBATIM
+      USES_TERMINAL)
+  endif()
 endif()
 
 option(ENABLE_DECODERS_BOUNDS_CHECKING "Enable bounds checking for column decoding" OFF)

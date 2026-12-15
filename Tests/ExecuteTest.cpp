@@ -14780,7 +14780,9 @@ TEST_F(Select, SubstringPrefixEqualityOnNotNullDictionaryColumn) {
             " WHERE SUBSTR(s, 1, 2) = 'ab' OR SUBSTR(s, 1, 1) = 'x' ORDER BY id;",
         dt);
     }
-    for (const auto& [length, prefix] : prefixes) {
+    for (const auto& [length_binding, prefix_binding] : prefixes) {
+      const auto& length = length_binding;  // Clang < 16: no binding capture
+      const auto& prefix = prefix_binding;
       const auto predicate = [&](const std::string& substring_function) {
         return substring_function + "(s, 1, " + std::to_string(length) + ") = '" +
                prefix + "'";
@@ -18323,7 +18325,7 @@ TEST_F(Select, PayloadFreeRankedBitmapAllreducePreservesGlobalMembership) {
   }
 
   auto duplicate_hash_tables = make_hash_tables();
-  std::vector<std::vector<size_t>> duplicate_keys(device_count, {{17}});
+  std::vector<std::vector<size_t>> duplicate_keys(device_count, std::vector<size_t>{17});
   seed_bitmaps(duplicate_hash_tables, duplicate_keys);
   EXPECT_THROW(allreduce_payload_free_ranked_bitmaps_for_test(
                    device_ids, duplicate_hash_tables, data_mgr, device_count),
@@ -19019,10 +19021,12 @@ TEST_F(Select, NativeStorageMetadataRejectsInvalidPolicies) {
   drop();
   ScopeGuard cleanup = drop;
   auto& cat = QR::get()->getSession()->getCatalog();
-  for (const auto& [policy, reason] : std::vector<std::pair<std::string, std::string>>{
+  for (const auto& [policy_binding, reason] :
+       std::vector<std::pair<std::string, std::string>>{
            {"SIDECAR_CACHE", "enable-file-mgr-manifests"},
            {"SIDECAR_ONLY", "enable-file-buffer-metadata-sidecar-only"},
            {"CURRENT", "Invalid STORAGE_METADATA"}}) {
+    const auto& policy = policy_binding;  // Clang < 16: no binding capture
     SCOPED_TRACE(policy);
     ASSERT_NO_FATAL_FAILURE(assertStoragePolicyRejected<std::exception>(
         [&] {
@@ -19262,7 +19266,7 @@ TEST_F(Select, NativeStorageRewriteRetainsValuesAndPublishedEpoch) {
 TEST_F(Select, NativeStorageRewriteRejectsUnsupportedTablesBeforeMutation) {
   SKIP_WITH_TEMP_TABLES();
   auto& enabled = File_Namespace::g_enable_native_storage_compression;
-  ScopeGuard restore = [&enabled, saved = enabled] { enabled = saved; };
+  ScopeGuard restore = [saved = enabled] { enabled = saved; };
   enabled = true;
   const std::string sharded{"rewrite_rejected_shards"};
   const std::string temp{"rewrite_rejected_temp"};
@@ -20701,8 +20705,9 @@ TEST_F(Select, LeftJoinEvaluatesSameInnerPredicate) {
       "INSERT INTO sj_left_build VALUES (1,4.0,4.0),(2,5.0,5.5),(4,6.0,6.5);", cpu);
 
   const std::string from = " FROM sj_left_probe a LEFT JOIN sj_left_build b ON ";
-  for (const auto& [on, matched] : std::vector<std::pair<std::string, int64_t>>{
+  for (const auto& [on_binding, matched] : std::vector<std::pair<std::string, int64_t>>{
            {"b.d1=b.d2", 3}, {"a.k=b.k AND b.k=b.k", 2}}) {
+    const auto& on = on_binding;  // Clang < 16: no binding capture
     SCOPED_TRACE(on);
     const auto count = [&](const std::string& arg) {
       return v<int64_t>(
