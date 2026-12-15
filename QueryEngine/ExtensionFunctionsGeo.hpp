@@ -242,11 +242,11 @@ DEVICE ALWAYS_INLINE double distance_point_point_squared(double p1x,
   auto y = p1y - p2y;
   auto x2 = x * x;
   auto y2 = y * y;
-  auto d2 = x2 + y2;
-  if (tol_zero(d2, TOLERANCE_DEFAULT_SQUARED)) {
-    return 0.0;
-  }
-  return d2;
+  // This used to snap d2 <= TOLERANCE_DEFAULT_SQUARED (1e-18) to 0 — the
+  // measured cause of distances like (0,0)-(0,1e-9) reporting exactly 0
+  // while PostGIS reports 1e-9. Sub-epsilon distance is a real
+  // measurement, not contact; sqrt handles any d2 >= 0.
+  return x2 + y2;
 }
 
 // Cartesian distance between points
@@ -324,13 +324,113 @@ DEVICE ALWAYS_INLINE bool on_segment(double px,
           tol_le(qy, fmax(py, ry)) && tol_ge(qy, fmin(py, ry)));
 }
 
+// ---- Exact-sign escalation (Phase 4.1) ----
+// These predicates historically SNAPPED to an answer inside tolerance bands
+// (tol_zero/is_left with absolute 1e-9 or 0.003*|e|^2 relative epsilons).
+// Corpus-measured consequence: a point 1e-9 inside an edge read as
+// on-boundary (contains=FALSE, intersects=TRUE) and the yray vertex-touch
+// check swallowed real crossings, losing strictly-interior points near
+// vertices (PostGIS oracle: exact arithmetic, opposite answers).
+// Now: tolerance remains only as a fast-path filter; inside the band the
+// sign is recovered exactly via error-free transformations (TwoProdFMA +
+// TwoSum folds). Everything is plain double arithmetic — device-safe,
+// deterministic, no long double (collapses to double under nvcc anyway)
+// and no library dependencies.
+
+// Error term of s = a + b (Knuth TwoSum): a + b == s + err exactly.
+DEVICE ALWAYS_INLINE double two_sum_err(const double a, const double b,
+                                        const double s) {
+  const double bp = s - a;
+  return (a - (s - bp)) + (b - bp);
+}
+
+// Exact sign of a*b - c*d for double inputs.
+// a*b == p1 + e1 and c*d == p2 + e2 exactly (fma), so
+// a*b - c*d == (p1 - p2) + (e1 - e2) == s + es + e1 - e2 exactly.
+// The four representable components {s, es, e1, -e2} are folded pairwise;
+// the surviving head's sign is the true sign except in a ~2^-100 residual
+// band where the deterministic tail decides.
+DEVICE ALWAYS_INLINE int exact_sign_ad_minus_cd(const double a, const double b,
+                                                const double c, const double d) {
+  const double p1 = a * b;
+  const double e1 = fma(a, b, -p1);
+  const double p2 = c * d;
+  const double e2 = fma(c, d, -p2);
+  const double s = p1 - p2;
+  const double es = two_sum_err(p1, -p2, s);
+  // Fold the small terms: (r1, l1) = es + e1 exactly; (r2, l2) = r1 - e2.
+  const double r1 = es + e1;
+  const double l1 = two_sum_err(es, e1, r1);
+  const double r2 = r1 - e2;
+  const double l2 = two_sum_err(r1, -e2, r2);
+  // value = s + r2 + l1 + l2 exactly. Head first:
+  const double h = s + r2;
+  const double lh = two_sum_err(s, r2, h);
+  // |h| clears the tail bound -> certain; else fold the tail once more.
+  const double tail = lh + l1 + l2;
+  if (h != 0.0 && fabs(h) > fabs(tail)) {
+    return (h > 0.0) ? 1 : -1;
+  }
+  const double v = h + tail;
+  return (v > 0.0) - (v < 0.0);
+}
+
+// Sign of a*b - c*d, exact for compressed (integer) inputs: operands are
+// int32-valued coordinates so products fit int64 without rounding.
+template <typename T>
+DEVICE ALWAYS_INLINE int orientation_sign_exact(const T a, const T b, const T c,
+                                                const T d) {
+  if constexpr (std::is_floating_point<T>::value) {
+    return exact_sign_ad_minus_cd(a, b, c, d);
+  } else {
+    const T v = a * b - c * d;
+    return (v > T(0)) - (v < T(0));
+  }
+}
+
+// Exact on-segment test: is (px,py) on the closed segment (e0,e1)?
+// Boundary membership is an exact predicate — no tolerance. This single
+// helper replaces THREE historical bug sites:
+//  (1) the winding-number on-segment early-out was gated to
+//      kIncludePointOnEdge only, so contains-mode never saw boundary
+//      points on edges horizontal at py (pip.on_edge read TRUE);
+//  (2) the xray covers impl asked tol_zero(distance_point_line) — a 1e-9
+//      absolute snap that pulled strictly-exterior points onto the edge;
+//  (3) both paths disagreed with each other (hole-edge contradiction).
+template <typename T>
+DEVICE ALWAYS_INLINE bool point_on_segment_exact(const T px, const T py,
+                                                 const T e0x, const T e0y,
+                                                 const T e1x, const T e1y) {
+  const T ex = e1x - e0x;
+  const T ey = e1y - e0y;
+  const T m2 = ex * ex + ey * ey;
+  if (m2 <= T(0)) {
+    return px == e0x && py == e0y;  // degenerate edge: coincident vertex only
+  }
+  const T dx = px - e0x;
+  const T dy = py - e0y;
+  if (orientation_sign_exact(ex, dy, dx, ey) != 0) {
+    return false;  // ex*dy - dx*ey != 0 -> strictly off the line
+  }
+  const T dot = dx * ex + dy * ey;
+  return dot >= T(0) && dot <= m2;
+}
+
 DEVICE ALWAYS_INLINE int16_t
 orientation(double px, double py, double qx, double qy, double rx, double ry) {
   auto val = ((qy - py) * (rx - qx) - (qx - px) * (ry - qy));
+  int sgn;
   if (tol_zero(val)) {
+    // Inside the tolerance band: recover the exact sign (Phase 4.1) rather
+    // than snapping to colinear — a point 1e-9 off the line is strictly off.
+    sgn = exact_sign_ad_minus_cd(qy - py, rx - qx, qx - px, ry - qy);
+  } else {
+    sgn = (val > 0.0) - (val < 0.0);
+  }
+  if (sgn == 0) {
     return 0;  // Points p, q and r are colinear
   }
-  if (val > 0.0) {
+  if (sgn > 0) {
     return 1;  // Clockwise point orientation
   }
   return 2;  // Counterclockwise point orientation
@@ -628,6 +728,8 @@ DEVICE ALWAYS_INLINE bool point_in_polygon_winding_number(const int8_t* poly,
 
   int64_t e1_index;
   T e1x, e1y;
+  bool saw_nondegenerate_edge = false;
+  bool saw_degenerate_vertex = false;
 
   for (int64_t edge = 1; edge <= num_edges; edge++) {
     DEBUG_STMT(printf("Edge %ld\n", edge));
@@ -653,31 +755,50 @@ DEVICE ALWAYS_INLINE bool point_in_polygon_winding_number(const int8_t* poly,
     const T epsilon = get_epsilon();
     DEBUG_STMT(printf("using epsilon value %e\n", (double)epsilon));
 
-    if constexpr (include_point_on_edge) {
-      const T xp = (px - e1x) * (e0y - e1y) - (py - e1y) * (e0x - e1x);
-      const T pt_vec_magnitude = (px - e0x) * (px - e0x) + (py - e0y) * (py - e0y);
-      const T edge_vec_magnitude = (e1x - e0x) * (e1x - e0x) + (e1y - e0y) * (e1y - e0y);
-      if (tol_zero_template(xp, epsilon) && (pt_vec_magnitude <= edge_vec_magnitude)) {
-        DEBUG_STMT(printf("point is on edge: %e && %e <= %e\n",
-                          (double)xp,
-                          (double)pt_vec_magnitude,
-                          (double)edge_vec_magnitude));
+    // On-segment test — runs in BOTH edge modes (this is the fix for
+    // pip.on_edge contains=TRUE): for kExcludePointOnEdge an on-boundary
+    // point must report "not inside" just as clearly. Two prior bugs sat
+    // here: the check was gated `if constexpr (include_point_on_edge)` so
+    // contains-mode skipped it entirely, AND it lived inside the crossing
+    // branches which never engage for edges horizontal at py — the point
+    // fell through and the winding count scored it as interior.
+    // Membership is exact (cross==0 via point_on_segment_exact): an early
+    // version reused the 0.003*|e|^2 relative epsilon here and swallowed
+    // strictly-interior points up to ~3% of edge length from the boundary.
+    const T ex = e1x - e0x;
+    const T ey = e1y - e0y;
+    const T edge_vec_magnitude = ex * ex + ey * ey;
+    if (point_on_segment_exact(px, py, e0x, e0y, e1x, e1y)) {
+      if (edge_vec_magnitude > T(0)) {
         return include_point_on_edge;
       }
+      // Zero-length edge (repeated vertex): record, decide after the loop —
+      // a fully-degenerate ring resolves as empty.
+      saw_degenerate_vertex = true;
     }
+    saw_nondegenerate_edge |= (edge_vec_magnitude > T(0));
 
     if (e0y <= py) {
       if (e1y > py) {
         // upward crossing
         DEBUG_STMT(printf("upward crossing\n"));
         const auto is_left_val = is_left(e0x, e0y, e1x, e1y, px, py);
-        DEBUG_STMT(printf("Left val %f and tol zero left val %d\n",
+        // The epsilon is a fast-path filter, NOT a snap: inside the band,
+        // recover the exact orientation sign. The old code returned
+        // "on edge" here — that is what lost pip.near_vertex_in (a point
+        // 1e-9 inside, treated as boundary -> contains FALSE) and inverted
+        // tri.hyp_eps_in/out on the slanted edge.
+        const int is_left_sgn =
+            tol_zero_template(is_left_val, epsilon)
+                ? orientation_sign_exact(ex, py - e0y, px - e0x, ey)
+                : (is_left_val > T(0) ? 1 : (is_left_val < T(0) ? -1 : 0));
+        DEBUG_STMT(printf("Left val %f sgn %d\n",
                           (double)is_left_val,
-                          tol_zero_template(is_left_val, epsilon)));
-        if (UNLIKELY(tol_zero_template(is_left_val, epsilon))) {
-          // p is on the edge
+                          is_left_sgn));
+        if (UNLIKELY(is_left_sgn == 0)) {
+          // p is exactly on the edge
           return include_point_on_edge;
-        } else if (is_left_val > T(0)) {  // p left of edge
+        } else if (is_left_sgn > 0) {  // p left of edge
           // valid up intersection
           DEBUG_STMT(printf("++wn\n"));
           ++wn;
@@ -687,13 +808,18 @@ DEVICE ALWAYS_INLINE bool point_in_polygon_winding_number(const int8_t* poly,
       // downward crossing
       DEBUG_STMT(printf("downward crossing\n"));
       const auto is_left_val = is_left(e0x, e0y, e1x, e1y, px, py);
-      DEBUG_STMT(printf("Left val %f and tol zero left val %d\n",
+      // Same filter-then-escalate pattern as the upward branch.
+      const int is_left_sgn =
+          tol_zero_template(is_left_val, epsilon)
+              ? orientation_sign_exact(ex, py - e0y, px - e0x, ey)
+              : (is_left_val > T(0) ? 1 : (is_left_val < T(0) ? -1 : 0));
+      DEBUG_STMT(printf("Left val %f sgn %d\n",
                         (double)is_left_val,
-                        tol_zero_template(is_left_val, epsilon)));
-      if (UNLIKELY(tol_zero_template(is_left_val, epsilon))) {
-        // p is on the edge
+                        is_left_sgn));
+      if (UNLIKELY(is_left_sgn == 0)) {
+        // p is exactly on the edge
         return include_point_on_edge;
-      } else if (is_left_val < T(0)) {  // p right of edge
+      } else if (is_left_sgn < 0) {  // p right of edge
         // valid down intersection
         DEBUG_STMT(printf("--wn\n"));
         --wn;
@@ -705,8 +831,75 @@ DEVICE ALWAYS_INLINE bool point_in_polygon_winding_number(const int8_t* poly,
     e0y = e1y;
   }
   DEBUG_STMT(printf("wn: %d\n", wn));
+  if (!saw_nondegenerate_edge) {
+    // Fully-degenerate ring (all edges zero-length): the polygon has no
+    // boundary to sit on and no interior — classify as empty.
+    // (deg.point_ring: PostGIS answers intersects=FALSE; heavydb used to
+    // report the coincident vertex as a boundary hit -> TRUE.)
+    // Note: ST_Disjoint on such input answers TRUE via the translator's
+    // !ST_Intersects rewrite — PostGIS itself answers disjoint=FALSE here,
+    // an incoherent pair (intersects=FALSE ∧ disjoint=FALSE) that no
+    // consistent semantics reproduces; documented divergence.
+    return false;
+  }
+  if (saw_degenerate_vertex) {
+    // Point coincides with a repeated-vertex on an otherwise real ring —
+    // that vertex is boundary, resolve by edge behavior.
+    return include_point_on_edge;
+  }
   // wn == 0 --> P is outside the polygon
   return !(wn == 0);
+}
+
+// Hole-aware point-in-polygon test. kIncludePointOnEdge answers "in interior
+// or on boundary" (the polygon's closure); kExcludePointOnEdge answers
+// "strictly inside the interior". A point strictly inside a hole is outside;
+// a point on a hole edge is on the polygon's boundary and resolves to the
+// edge behavior.
+// This function is the fix for the cataloged hole contradiction
+// (hole.on_hole_edge: contains=TRUE AND intersects=FALSE simultaneously):
+// previously each predicate walked rings independently — contains ran the
+// exclude-mode winding for shell AND holes, so a point on a hole edge read
+// "not-in-hole" -> not excluded -> contains=TRUE, while the include-mode
+// read gave intersects=FALSE. The dual-mode loop below detects the hole
+// edge explicitly (in-hole under include but not under exclude => on the
+// hole's boundary) so all four predicates answer from ONE test.
+template <typename T, EdgeBehavior TEdgeBehavior>
+DEVICE ALWAYS_INLINE bool point_in_polygon_impl(const int8_t* poly_coords,
+                                                const int64_t poly_coords_size,
+                                                const int32_t* poly_ring_sizes,
+                                                const int64_t poly_num_rings,
+                                                const T px,
+                                                const T py,
+                                                const int32_t ic1,
+                                                const int32_t isr1,
+                                                const int32_t osr) {
+  const auto poly_num_coords = poly_coords_size / compression_unit_size(ic1);
+  auto exterior_ring_num_coords =
+      poly_num_rings > 0 ? poly_ring_sizes[0] * 2 : poly_num_coords;
+
+  auto poly = poly_coords;
+  if (!point_in_polygon_winding_number<T, TEdgeBehavior>(
+          poly, exterior_ring_num_coords, px, py, ic1, isr1, osr)) {
+    return false;
+  }
+  // Inside the exterior ring — check that no hole's interior has the point.
+  poly += exterior_ring_num_coords * compression_unit_size(ic1);
+  for (auto r = 1; r < poly_num_rings; r++) {
+    const int64_t interior_ring_num_coords = poly_ring_sizes[r] * 2;
+    if (point_in_polygon_winding_number<T, EdgeBehavior::kIncludePointOnEdge>(
+            poly, interior_ring_num_coords, px, py, ic1, isr1, osr)) {
+      if (point_in_polygon_winding_number<T, EdgeBehavior::kExcludePointOnEdge>(
+              poly, interior_ring_num_coords, px, py, ic1, isr1, osr)) {
+        // Strictly inside a hole: outside the polygon.
+        return false;
+      }
+      // On a hole edge: on the polygon's boundary — resolve per edge behavior.
+      return TEdgeBehavior == EdgeBehavior::kIncludePointOnEdge;
+    }
+    poly += interior_ring_num_coords * compression_unit_size(ic1);
+  }
+  return true;
 }
 
 // Checks if a simple polygon (no holes) contains a point.
@@ -739,8 +932,12 @@ DEVICE ALWAYS_INLINE bool polygon_contains_point(const int8_t* poly,
   for (int64_t i = 0; i < poly_num_coords; i += 2) {
     Point2D e2 = get_point(poly, i, ic1, isr1, osr);
 
-    // Check if point sits on an edge.
-    if (tol_zero(distance_point_line(px, py, e1.x, e1.y, e2.x, e2.y))) {
+    // Check if point sits on an edge — exact membership (Phase 4.1): the
+    // old tol_zero(distance_point_line) snapped points within ~1e-9 of an
+    // edge onto the boundary, which made distance-to-polygon report 0 for
+    // strictly-exterior points (pip.eps_out.distance measured 0 vs
+    // oracle 1e-9).
+    if (point_on_segment_exact(px, py, e1.x, e1.y, e2.x, e2.y)) {
       return true;
     }
 
@@ -751,7 +948,10 @@ DEVICE ALWAYS_INLINE bool polygon_contains_point(const int8_t* poly,
     // - Next edge that diverges from xray at (e1,e1y) will register intersection
     // - Can have several horizontal edges, one after the other, keep moving though
     //   in 'xray_touch' state without flipping the switch
-    horizontal_edge = (xray_touch != 0) && tol_eq(py, e1.y) && tol_eq(py, e2.y);
+    // "Edge lies on the xray" is an exact predicate — e.y == py, not
+    // tol_eq. The old tol_eq(1e-9 band) flagged near-ray edges as
+    // horizontal and silently skipped their intersections.
+    horizontal_edge = (xray_touch != 0) && (e1.y == py) && (e2.y == py);
 
     // Main probe: xray
     // Overshoot the xray to detect an intersection if there is one.
@@ -771,7 +971,13 @@ DEVICE ALWAYS_INLINE bool polygon_contains_point(const int8_t* poly,
 
       // Adjust for special cases
       if (xray_touch == 0) {
-        if (tol_zero(distance_point_line(e2.x, e2.y, px, py, xray + 1.0, py))) {
+        // Xray goes through the edge's second vertex — exact test:
+        // e2.y == py AND e2 inside the ray's extent (e2.x <= xray holds
+        // by construction). The old tol_zero(distance_point_line) test
+        // snapped vertices up to 1e-9 off the ray height onto it, which
+        // un-registered REAL crossings and classified pip.near_vertex_in
+        // as outside (distance 1e-9 vs oracle 0).
+        if (e2.y == py && e2.x >= px) {
           // Xray goes through the edge's second vertex, unregister intersection -
           // that vertex will be crossed again when we look at the following edge(s)
           result = !result;
@@ -833,33 +1039,150 @@ DEVICE ALWAYS_INLINE bool polygon_contains_point(const int8_t* poly,
   return result;
 }
 
-// Returns true if simple polygon (no holes) contains a linestring
-DEVICE
-bool polygon_contains_linestring(int8_t* poly,
-                                 int32_t poly_num_coords,
-                                 int8_t* l,
-                                 int64_t lnum_coords,
-                                 int32_t ic1,
-                                 int32_t isr1,
-                                 int32_t ic2,
-                                 int32_t isr2,
-                                 int32_t osr) {
-  // Check that the first point is in the polygon
-  Point2D l1 = get_point(l, 0, ic2, isr2, osr);
-  if (!polygon_contains_point(poly, poly_num_coords, l1.x, l1.y, ic1, isr1, osr)) {
-    return false;
-  }
+// True iff segment l1->l2 crosses segment e1->e2 transversally (a "proper"
+// crossing). Endpoint touches and collinear overlaps do not count: a curve
+// hugging the polygon boundary does not escape it.
+DEVICE ALWAYS_INLINE bool line_properly_crosses_line(const double l1x,
+                                                     const double l1y,
+                                                     const double l2x,
+                                                     const double l2y,
+                                                     const double e1x,
+                                                     const double e1y,
+                                                     const double e2x,
+                                                     const double e2y) {
+  const auto o1 = orientation(l1x, l1y, l2x, l2y, e1x, e1y);
+  const auto o2 = orientation(l1x, l1y, l2x, l2y, e2x, e2y);
+  const auto o3 = orientation(e1x, e1y, e2x, e2y, l1x, l1y);
+  const auto o4 = orientation(e1x, e1y, e2x, e2y, l2x, l2y);
+  return o1 != 0 && o2 != 0 && o3 != 0 && o4 != 0 && o1 != o2 && o3 != o4;
+}
 
-  // Go through line segments and check if there are no intersections with poly edges,
-  // i.e. linestring doesn't escape
-  for (int32_t i = 2; i < lnum_coords; i += 2) {
+// True iff segment l1->l2 properly crosses any edge of any polygon ring.
+DEVICE ALWAYS_INLINE bool polygon_rings_properly_crossed_by_line(
+    const int8_t* poly_coords,
+    const int64_t poly_num_coords,
+    const int32_t* poly_ring_sizes,
+    const int64_t poly_num_rings,
+    const double l1x,
+    const double l1y,
+    const double l2x,
+    const double l2y,
+    const int32_t ic1,
+    const int32_t isr1,
+    const int32_t osr) {
+  auto ring = poly_coords;
+  const int64_t num_rings = poly_num_rings > 0 ? poly_num_rings : 1;
+  for (auto r = 0; r < num_rings; r++) {
+    const int64_t ring_num_coords =
+        poly_num_rings > 0 ? poly_ring_sizes[r] * 2 : poly_num_coords;
+    Point2D e1 = get_point(ring, ring_num_coords - 2, ic1, isr1, osr);
+    for (int64_t i = 0; i < ring_num_coords; i += 2) {
+      Point2D e2 = get_point(ring, i, ic1, isr1, osr);
+      if (line_properly_crosses_line(
+              l1x, l1y, l2x, l2y, e1.x, e1.y, e2.x, e2.y)) {
+        return true;
+      }
+      e1 = e2;
+    }
+    ring += ring_num_coords * compression_unit_size(ic1);
+  }
+  return false;
+}
+
+// The curve lies in the polygon's closure: every vertex is inside or on the
+// boundary (holes-aware), and no segment properly crosses a ring edge.
+// interior_hit reports whether the curve also reaches the strict interior —
+// OGC Contains requires it for curves, which can lie entirely on the boundary
+// (a polygon's own ring as the curve needs no such check: its interior is
+// then automatically enclosed).
+DEVICE
+bool polygon_covers_linestring(const int8_t* poly_coords,
+                               const int64_t poly_coords_size,
+                               const int32_t* poly_ring_sizes,
+                               const int64_t poly_num_rings,
+                               int8_t* l,
+                               const int64_t lnum_coords,
+                               const int32_t ic1,
+                               const int32_t isr1,
+                               const int32_t ic2,
+                               const int32_t isr2,
+                               const int32_t osr,
+                               bool* interior_hit) {
+  const auto poly_num_coords = poly_coords_size / compression_unit_size(ic1);
+  bool hit = false;
+  Point2D l1 = get_point(l, 0, ic2, isr2, osr);
+  for (int64_t i = 0; i < lnum_coords; i += 2) {
     Point2D l2 = get_point(l, i, ic2, isr2, osr);
-    if (ring_intersects_line(
-            poly, poly_num_coords, l1.x, l1.y, l2.x, l2.y, ic1, isr1, osr)) {
+    if (!point_in_polygon_impl<double, EdgeBehavior::kIncludePointOnEdge>(
+            poly_coords,
+            poly_coords_size,
+            poly_ring_sizes,
+            poly_num_rings,
+            l2.x,
+            l2.y,
+            ic1,
+            isr1,
+            osr)) {
       return false;
+    }
+    if (!hit && point_in_polygon_impl<double, EdgeBehavior::kExcludePointOnEdge>(
+                    poly_coords,
+                    poly_coords_size,
+                    poly_ring_sizes,
+                    poly_num_rings,
+                    l2.x,
+                    l2.y,
+                    ic1,
+                    isr1,
+                    osr)) {
+      hit = true;
+    }
+    if (i > 0) {
+      if (polygon_rings_properly_crossed_by_line(poly_coords,
+                                                 poly_num_coords,
+                                                 poly_ring_sizes,
+                                                 poly_num_rings,
+                                                 l1.x,
+                                                 l1.y,
+                                                 l2.x,
+                                                 l2.y,
+                                                 ic1,
+                                                 isr1,
+                                                 osr)) {
+        return false;
+      }
+      // Midpoint must be in closure too — guards escapes through a ring
+      // vertex, which transversal-crossing tests cannot see.
+      const double mx = (l1.x + l2.x) / 2.0;
+      const double my = (l1.y + l2.y) / 2.0;
+      if (!point_in_polygon_impl<double, EdgeBehavior::kIncludePointOnEdge>(
+              poly_coords,
+              poly_coords_size,
+              poly_ring_sizes,
+              poly_num_rings,
+              mx,
+              my,
+              ic1,
+              isr1,
+              osr)) {
+        return false;
+      }
+      if (!hit && point_in_polygon_impl<double, EdgeBehavior::kExcludePointOnEdge>(
+                      poly_coords,
+                      poly_coords_size,
+                      poly_ring_sizes,
+                      poly_num_rings,
+                      mx,
+                      my,
+                      ic1,
+                      isr1,
+                      osr)) {
+        hit = true;
+      }
     }
     l1 = l2;
   }
+  *interior_hit = hit;
   return true;
 }
 
@@ -1258,10 +1581,21 @@ double ST_Perimeter_Polygon(int8_t* poly,
     return 0.0;
   }
 
-  auto exterior_ring_num_coords = poly_ring_sizes[0] * 2;
-  auto exterior_ring_coords_size = exterior_ring_num_coords * compression_unit_size(ic);
-
-  return length_linestring(poly, exterior_ring_coords_size, ic, isr, osr, false, true);
+  // Perimeter counts every ring, outer and inner (PostGIS convention).
+  // Two prior bugs: the old code measured only poly_ring_sizes[0] (the
+  // shell — unary.hole_area answered 40 vs oracle 48), and it read that
+  // size through the int8_t* parameter directly, so rings with >127
+  // vertices produced a garbage ring size.
+  double perimeter = 0.0;
+  auto ring_coords = poly;
+  auto ring_sizes = reinterpret_cast<int32_t*>(poly_ring_sizes);
+  for (auto r = 0; r < poly_num_rings; r++) {
+    auto ring_coords_size = ring_sizes[r] * 2 * compression_unit_size(ic);
+    perimeter +=
+        length_linestring(ring_coords, ring_coords_size, ic, isr, osr, false, true);
+    ring_coords += ring_coords_size;
+  }
+  return perimeter;
 }
 
 EXTENSION_NOINLINE
@@ -1277,10 +1611,15 @@ double ST_Perimeter_Polygon_Geodesic(int8_t* poly,
   }
 
   auto poly_ring_sizes = reinterpret_cast<int32_t*>(poly_ring_sizes_in);
-  auto exterior_ring_num_coords = poly_ring_sizes[0] * 2;
-  auto exterior_ring_coords_size = exterior_ring_num_coords * compression_unit_size(ic);
 
-  return length_linestring(poly, exterior_ring_coords_size, ic, isr, osr, true, true);
+  double perimeter = 0.0;
+  auto ring_coords = poly;
+  for (auto r = 0; r < poly_num_rings; r++) {
+    auto ring_coords_size = poly_ring_sizes[r] * 2 * compression_unit_size(ic);
+    perimeter += length_linestring(ring_coords, ring_coords_size, ic, isr, osr, true, true);
+    ring_coords += ring_coords_size;
+  }
+  return perimeter;
 }
 
 DEVICE ALWAYS_INLINE double perimeter_multipolygon(int8_t* mpoly_coords,
@@ -1317,11 +1656,14 @@ DEVICE ALWAYS_INLINE double perimeter_multipolygon(int8_t* mpoly_coords,
     auto poly_coords_size = poly_num_coords * compression_unit_size(ic);
     next_poly_coords += poly_coords_size;
 
-    auto exterior_ring_num_coords = poly_ring_sizes[0] * 2;
-    auto exterior_ring_coords_size = exterior_ring_num_coords * compression_unit_size(ic);
-
-    perimeter += length_linestring(
-        poly_coords, exterior_ring_coords_size, ic, isr, osr, geodesic, true);
+    // Count every ring of the polygon, outer and inner.
+    auto ring_coords = poly_coords;
+    for (int32_t r = 0; r < poly_num_rings; r++) {
+      auto ring_coords_size = poly_ring_sizes[r] * 2 * compression_unit_size(ic);
+      perimeter +=
+          length_linestring(ring_coords, ring_coords_size, ic, isr, osr, geodesic, true);
+      ring_coords += ring_coords_size;
+    }
   }
 
   return perimeter;
@@ -4103,27 +4445,15 @@ DEVICE ALWAYS_INLINE bool Contains_Polygon_Point_Impl(const int8_t* poly_coords,
   const T py = get_y_coord();
   DEBUG_STMT(printf("pt: %f, %f\n", (double)px, (double)py));
 
-  const auto poly_num_coords = poly_coords_size / compression_unit_size(ic1);
-  auto exterior_ring_num_coords =
-      poly_num_rings > 0 ? poly_ring_sizes[0] * 2 : poly_num_coords;
-
-  auto poly = poly_coords;
-  if (point_in_polygon_winding_number<T, TEdgeBehavior>(
-          poly, exterior_ring_num_coords, px, py, ic1, isr1, osr)) {
-    // Inside exterior ring
-    poly += exterior_ring_num_coords * compression_unit_size(ic1);
-    // Check that none of the polygon's holes contain that point
-    for (int64_t r = 1; r < poly_num_rings; r++) {
-      const int64_t interior_ring_num_coords = poly_ring_sizes[r] * 2;
-      if (point_in_polygon_winding_number<T, TEdgeBehavior>(
-              poly, interior_ring_num_coords, px, py, ic1, isr1, osr)) {
-        return false;
-      }
-      poly += interior_ring_num_coords * compression_unit_size(ic1);
-    }
-    return true;
-  }
-  return false;
+  return point_in_polygon_impl<T, TEdgeBehavior>(poly_coords,
+                                                 poly_coords_size,
+                                                 poly_ring_sizes,
+                                                 poly_num_rings,
+                                                 px,
+                                                 py,
+                                                 ic1,
+                                                 isr1,
+                                                 osr);
 }
 
 EXTENSION_NOINLINE bool ST_Contains_Polygon_Point(const int8_t* poly_coords,
@@ -4200,10 +4530,6 @@ bool ST_Contains_Polygon_LineString(int8_t* poly_coords,
                                     int32_t ic2,
                                     int32_t isr2,
                                     int32_t osr) {
-  if (poly_num_rings > 1) {
-    return false;  // TODO: support polygons with interior rings
-  }
-
   // Bail out if poly bounding box doesn't contain linestring bounding box
   if (poly_bounds && lbounds) {
     if (!box_contains_box(poly_bounds, poly_bounds_size, lbounds, lbounds_size)) {
@@ -4211,13 +4537,32 @@ bool ST_Contains_Polygon_LineString(int8_t* poly_coords,
     }
   }
 
-  const auto poly_num_coords = poly_coords_size / compression_unit_size(ic1);
   const auto lnum_coords = lsize / compression_unit_size(ic2);
-
-  return polygon_contains_linestring(
-      poly_coords, poly_num_coords, l, lnum_coords, ic1, isr1, ic2, isr2, osr);
+  bool interior_hit = false;
+  return polygon_covers_linestring(poly_coords,
+                                   poly_coords_size,
+                                   poly_ring_sizes,
+                                   poly_num_rings,
+                                   l,
+                                   lnum_coords,
+                                   ic1,
+                                   isr1,
+                                   ic2,
+                                   isr2,
+                                   osr,
+                                   &interior_hit) &&
+         interior_hit;
 }
 
+// Rewritten for OGC contains (Phase 3.2). The old implementation
+// decomposed poly2 into segments and asked "does any segment properly
+// intersect a ring edge" plus a single pip probe — it could not express
+// covers-vs-contains, answered FALSE for identical/reversed-ring polygons
+// (pp.identical divergence), and bailed `poly1_num_rings > 1 -> false`,
+// so holed poly1 could never contain anything. The current test:
+// covers(poly2.exterior-ring in poly1's closure, endpoint+midpoint per
+// segment + no proper crossing) AND no hole-ring vertex/midpoint of
+// poly1 strictly inside interior(poly2).
 EXTENSION_NOINLINE
 bool ST_Contains_Polygon_Polygon(int8_t* poly1_coords,
                                  int64_t poly1_coords_size,
@@ -4236,12 +4581,6 @@ bool ST_Contains_Polygon_Polygon(int8_t* poly1_coords,
                                  int32_t ic2,
                                  int32_t isr2,
                                  int32_t osr) {
-  // TODO: needs to be extended, cover more cases
-  // Right now only checking if simple poly1 (no holes) contains poly2's exterior shape
-  if (poly1_num_rings > 1) {
-    return false;  // TODO: support polygons with interior rings
-  }
-
   if (poly1_bounds && poly2_bounds) {
     if (!box_contains_box(
             poly1_bounds, poly1_bounds_size, poly2_bounds, poly2_bounds_size)) {
@@ -4249,26 +4588,67 @@ bool ST_Contains_Polygon_Polygon(int8_t* poly1_coords,
     }
   }
 
-  int64_t poly2_exterior_ring_coords_size = poly2_coords_size;
-  if (poly2_num_rings > 0) {
-    poly2_exterior_ring_coords_size =
-        2 * poly2_ring_sizes[0] * compression_unit_size(ic2);
+  // poly2's exterior ring must lie in poly1's closure. For a valid polygon
+  // operand this implies interior containment — no strict-interior hit is
+  // required (an identical or boundary-sharing polygon is contained).
+  const int64_t poly2_exterior_ring_num_coords =
+      poly2_num_rings > 0 ? 2 * poly2_ring_sizes[0]
+                          : poly2_coords_size / compression_unit_size(ic2);
+  bool interior_hit = false;
+  if (!polygon_covers_linestring(poly1_coords,
+                                 poly1_coords_size,
+                                 poly1_ring_sizes,
+                                 poly1_num_rings,
+                                 poly2_coords,
+                                 poly2_exterior_ring_num_coords,
+                                 ic1,
+                                 isr1,
+                                 ic2,
+                                 isr2,
+                                 osr,
+                                 &interior_hit)) {
+    return false;
   }
-  return ST_Contains_Polygon_LineString(poly1_coords,
-                                        poly1_coords_size,
-                                        poly1_ring_sizes,
-                                        poly1_num_rings,
-                                        poly1_bounds,
-                                        poly1_bounds_size,
-                                        poly2_coords,
-                                        poly2_exterior_ring_coords_size,
-                                        poly2_bounds,
-                                        poly2_bounds_size,
-                                        ic1,
-                                        isr1,
-                                        ic2,
-                                        isr2,
-                                        osr);
+
+  // interior(poly2) must not cover any hole of poly1: a hole-ring vertex or
+  // edge midpoint strictly inside interior(poly2) puts exterior(poly1)
+  // points inside interior(poly2).
+  if (poly1_num_rings > 1) {
+    auto hole_ring =
+        poly1_coords + poly1_ring_sizes[0] * 2 * compression_unit_size(ic1);
+    for (int64_t r = 1; r < poly1_num_rings; r++) {
+      const int64_t hole_num_coords = poly1_ring_sizes[r] * 2;
+      Point2D h1 = get_point(hole_ring, hole_num_coords - 2, ic1, isr1, osr);
+      for (int64_t i = 0; i < hole_num_coords; i += 2) {
+        Point2D h2 = get_point(hole_ring, i, ic1, isr1, osr);
+        if (point_in_polygon_impl<double, EdgeBehavior::kExcludePointOnEdge>(
+                poly2_coords,
+                poly2_coords_size,
+                poly2_ring_sizes,
+                poly2_num_rings,
+                h2.x,
+                h2.y,
+                ic2,
+                isr2,
+                osr) ||
+            point_in_polygon_impl<double, EdgeBehavior::kExcludePointOnEdge>(
+                poly2_coords,
+                poly2_coords_size,
+                poly2_ring_sizes,
+                poly2_num_rings,
+                (h1.x + h2.x) / 2.0,
+                (h1.y + h2.y) / 2.0,
+                ic2,
+                isr2,
+                osr)) {
+          return false;
+        }
+        h1 = h2;
+      }
+      hole_ring += hole_num_coords * compression_unit_size(ic1);
+    }
+  }
+  return true;
 }
 
 //
@@ -5089,6 +5469,180 @@ bool ST_cIntersects_Polygon_Point(int8_t* poly,
       osr);
 }
 
+// ---------------------------------------------------------------------------
+// Covering-classified polygon/point predicates (Phase 4.2 step-4).
+//
+// The translator appends a plan-time S2 covering of a polygon LITERAL to these
+// variants: two sorted BIGINT cell-id arrays + the covering level. Each row's
+// point maps to exactly one level-L cell, so classification is a pair of
+// binary searches:
+//   inside_ids hit  -> point lies strictly inside an interior cell -> TRUE
+//                      (contains/intersects both), no refine needed
+//   maybe_ids hit   -> boundary cell -> fall through to the exact refine
+//   neither         -> cell absent from the covering -> disjoint -> FALSE
+//
+// The builder only marks a cell "inside" when it has zero boundary contact,
+// so verdicts are exact — the three classes are airtight, not a heuristic.
+DEVICE ALWAYS_INLINE int32_t s2_covering_find(const int64_t cell,
+                                              const int64_t* ids,
+                                              const int64_t nids) {
+  int64_t lo = 0, hi = nids - 1;
+  while (lo <= hi) {
+    const int64_t mid = (lo + hi) >> 1;
+    const int64_t v = ids[mid];
+    if (v == cell) {
+      return 1;
+    }
+    if (v < cell) {
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return 0;
+}
+
+// 1 = inside an interior cell, -1 = outside the covering, 0 = boundary cell.
+DEVICE ALWAYS_INLINE int32_t s2_covering_classify_point(
+    const int8_t* p,
+    const int32_t ic2,
+    const int32_t isr2,
+    const int32_t osr,
+    const int8_t* cover_inside,
+    const int64_t cover_inside_size,
+    const int8_t* cover_maybe,
+    const int64_t cover_maybe_size,
+    const int32_t cover_level) {
+  // Coverings are only built for geographic (4326) literals; bail to refine
+  // on anything else or on a degenerate covering.
+  if (cover_level < 0 || osr != 4326) {
+    return 0;
+  }
+  // The id arrays arrive as TINYINT byte constants — literal-array codegen
+  // has no BIGINT subtype — reinterpreted here exactly like compressed
+  // coord literals are read through get_coord. Byte-count sizes; an empty
+  // array constant may carry a null pointer — treat it as size 0.
+  const int64_t* const inside_ids = reinterpret_cast<const int64_t*>(cover_inside);
+  const int64_t* const maybe_ids = reinterpret_cast<const int64_t*>(cover_maybe);
+  const int64_t ni = cover_inside ? (cover_inside_size >> 3) : int64_t(0);
+  const int64_t nm = cover_maybe ? (cover_maybe_size >> 3) : int64_t(0);
+  if (ni == 0 && nm == 0) {
+    return 0;
+  }
+  const Point2D pt = get_point(p, 0, ic2, isr2, osr);
+  const int64_t cell = S2_LonLatToCell(pt.x, pt.y, cover_level);
+  if (cell == inline_null_value<int64_t>()) {
+    return 0;
+  }
+  if (s2_covering_find(cell, inside_ids, ni)) {
+    return 1;
+  }
+  if (s2_covering_find(cell, maybe_ids, nm)) {
+    return 0;
+  }
+  return -1;
+}
+
+EXTENSION_NOINLINE
+bool ST_CVR_Contains_Polygon_Point(int8_t* poly,
+                                   int64_t polysize,
+                                   int32_t* poly_ring_sizes,
+                                   int64_t poly_num_rings,
+                                   double* poly_bounds,
+                                   int64_t poly_bounds_size,
+                                   int8_t* p,
+                                   int64_t psize,
+                                   int32_t ic1,
+                                   int32_t isr1,
+                                   int32_t ic2,
+                                   int32_t isr2,
+                                   int32_t osr,
+                                   int8_t* cover_inside,
+                                   int64_t cover_inside_size,
+                                   int8_t* cover_maybe,
+                                   int64_t cover_maybe_size,
+                                   int32_t cover_level) {
+  const int32_t cls = s2_covering_classify_point(p,
+                                                 ic2,
+                                                 isr2,
+                                                 osr,
+                                                 cover_inside,
+                                                 cover_inside_size,
+                                                 cover_maybe,
+                                                 cover_maybe_size,
+                                                 cover_level);
+  if (cls > 0) {
+    return true;
+  }
+  if (cls < 0) {
+    return false;
+  }
+  return Contains_Polygon_Point_Impl<double, EdgeBehavior::kExcludePointOnEdge>(
+      poly,
+      polysize,
+      poly_ring_sizes,
+      poly_num_rings,
+      poly_bounds,
+      poly_bounds_size,
+      p,
+      psize,
+      ic1,
+      isr1,
+      ic2,
+      isr2,
+      osr);
+}
+
+EXTENSION_NOINLINE
+bool ST_CVR_Intersects_Polygon_Point(int8_t* poly,
+                                     int64_t polysize,
+                                     int32_t* poly_ring_sizes,
+                                     int64_t poly_num_rings,
+                                     double* poly_bounds,
+                                     int64_t poly_bounds_size,
+                                     int8_t* p,
+                                     int64_t psize,
+                                     int32_t ic1,
+                                     int32_t isr1,
+                                     int32_t ic2,
+                                     int32_t isr2,
+                                     int32_t osr,
+                                     int8_t* cover_inside,
+                                     int64_t cover_inside_size,
+                                     int8_t* cover_maybe,
+                                     int64_t cover_maybe_size,
+                                     int32_t cover_level) {
+  const int32_t cls = s2_covering_classify_point(p,
+                                                 ic2,
+                                                 isr2,
+                                                 osr,
+                                                 cover_inside,
+                                                 cover_inside_size,
+                                                 cover_maybe,
+                                                 cover_maybe_size,
+                                                 cover_level);
+  if (cls > 0) {
+    return true;
+  }
+  if (cls < 0) {
+    return false;
+  }
+  return Contains_Polygon_Point_Impl<double, EdgeBehavior::kIncludePointOnEdge>(
+      poly,
+      polysize,
+      poly_ring_sizes,
+      poly_num_rings,
+      poly_bounds,
+      poly_bounds_size,
+      p,
+      psize,
+      ic1,
+      isr1,
+      ic2,
+      isr2,
+      osr);
+}
+
 EXTENSION_INLINE
 bool ST_Intersects_Polygon_LineString(int8_t* poly,
                                       int64_t polysize,
@@ -5798,6 +6352,1064 @@ EXTENSION_NOINLINE TextEncodingNone ST_AsWkb__GeoPolygon__cpu_(RowFunctionManage
 EXTENSION_NOINLINE TextEncodingNone
 ST_AsWkb__GeoMultiPolygon__cpu_(RowFunctionManager& mgr, GeoMultiPolygon& p) {
   return ST_AsBinary__GeoMultiPolygon__cpu_(mgr, p);
+}
+
+/*
+  Return the geometry as a GeoJSON "geometry" element.
+
+  Reference
+  ---------
+  https://postgis.net/docs/ST_AsGeoJSON.html
+*/
+EXTENSION_NOINLINE TextEncodingNone
+ST_AsGeoJSON__GeoPoint__cpu_(RowFunctionManager& mgr, GeoPoint& p) {
+  Geospatial::GeoPoint point = to_Geospatial_GeoPoint(p);
+  return TextEncodingNone(mgr, point.getGeoJSONString());
+}
+
+EXTENSION_NOINLINE TextEncodingNone
+ST_AsGeoJSON__GeoMultiPoint__cpu_(RowFunctionManager& mgr, GeoMultiPoint& mp) {
+  Geospatial::GeoMultiPoint multipoint = to_Geospatial_GeoMultiPoint(mp);
+  return TextEncodingNone(mgr, multipoint.getGeoJSONString());
+}
+
+EXTENSION_NOINLINE TextEncodingNone
+ST_AsGeoJSON__GeoLineString__cpu_(RowFunctionManager& mgr, GeoLineString& l) {
+  Geospatial::GeoLineString linestring = to_Geospatial_GeoLineString(l);
+  return TextEncodingNone(mgr, linestring.getGeoJSONString());
+}
+
+EXTENSION_NOINLINE TextEncodingNone
+ST_AsGeoJSON__GeoMultiLineString__cpu_(RowFunctionManager& mgr,
+                                       GeoMultiLineString& ml) {
+  Geospatial::GeoMultiLineString multilinestring = to_Geospatial_GeoMultiLineString(ml);
+  return TextEncodingNone(mgr, multilinestring.getGeoJSONString());
+}
+
+EXTENSION_NOINLINE TextEncodingNone
+ST_AsGeoJSON__GeoPolygon__cpu_(RowFunctionManager& mgr, GeoPolygon& p) {
+  Geospatial::GeoPolygon polygon = to_Geospatial_GeoPolygon(p);
+  return TextEncodingNone(mgr, polygon.getGeoJSONString());
+}
+
+EXTENSION_NOINLINE TextEncodingNone
+ST_AsGeoJSON__GeoMultiPolygon__cpu_(RowFunctionManager& mgr, GeoMultiPolygon& mp) {
+  Geospatial::GeoMultiPolygon multipolygon = to_Geospatial_GeoMultiPolygon(mp);
+  return TextEncodingNone(mgr, multipolygon.getGeoJSONString());
+}
+
+/*
+  Return the geometry type of the argument as a PostGIS-style type
+  name ('ST_Point', 'ST_LineString', ...). The result depends only on
+  the overload's argument type, so no geometry decoding is needed.
+
+  Reference
+  ---------
+  https://postgis.net/docs/ST_GeometryType.html
+*/
+EXTENSION_NOINLINE TextEncodingNone
+ST_GeometryType__GeoPoint__cpu_(RowFunctionManager& mgr, GeoPoint&) {
+  return TextEncodingNone(mgr, "ST_Point");
+}
+
+EXTENSION_NOINLINE TextEncodingNone
+ST_GeometryType__GeoMultiPoint__cpu_(RowFunctionManager& mgr, GeoMultiPoint&) {
+  return TextEncodingNone(mgr, "ST_MultiPoint");
+}
+
+EXTENSION_NOINLINE TextEncodingNone
+ST_GeometryType__GeoLineString__cpu_(RowFunctionManager& mgr, GeoLineString&) {
+  return TextEncodingNone(mgr, "ST_LineString");
+}
+
+EXTENSION_NOINLINE TextEncodingNone
+ST_GeometryType__GeoMultiLineString__cpu_(RowFunctionManager& mgr,
+                                          GeoMultiLineString&) {
+  return TextEncodingNone(mgr, "ST_MultiLineString");
+}
+
+EXTENSION_NOINLINE TextEncodingNone
+ST_GeometryType__GeoPolygon__cpu_(RowFunctionManager& mgr, GeoPolygon&) {
+  return TextEncodingNone(mgr, "ST_Polygon");
+}
+
+EXTENSION_NOINLINE TextEncodingNone
+ST_GeometryType__GeoMultiPolygon__cpu_(RowFunctionManager& mgr, GeoMultiPolygon&) {
+  return TextEncodingNone(mgr, "ST_MultiPolygon");
+}
+
+/*
+  Return the topological dimension of the geometry (0 for points,
+  1 for lines, 2 for polygons), matching PostGIS ST_Dimension for
+  OGC geometry types.
+
+  Reference
+  ---------
+  https://postgis.net/docs/ST_Dimension.html
+*/
+EXTENSION_NOINLINE int32_t ST_Dimension__GeoPoint__cpu_(GeoPoint&) {
+  return 0;
+}
+
+EXTENSION_NOINLINE int32_t ST_Dimension__GeoMultiPoint__cpu_(GeoMultiPoint&) {
+  return 0;
+}
+
+EXTENSION_NOINLINE int32_t ST_Dimension__GeoLineString__cpu_(GeoLineString&) {
+  return 1;
+}
+
+EXTENSION_NOINLINE int32_t ST_Dimension__GeoMultiLineString__cpu_(GeoMultiLineString&) {
+  return 1;
+}
+
+EXTENSION_NOINLINE int32_t ST_Dimension__GeoPolygon__cpu_(GeoPolygon&) {
+  return 2;
+}
+
+EXTENSION_NOINLINE int32_t ST_Dimension__GeoMultiPolygon__cpu_(GeoMultiPolygon&) {
+  return 2;
+}
+
+/*
+  Return the coordinate dimension of the geometry. HeavyDB geometries
+  are always 2-dimensional (no Z or M support).
+
+  Reference
+  ---------
+  https://postgis.net/docs/ST_CoordDim.html
+*/
+EXTENSION_NOINLINE int32_t ST_CoordDim__GeoPoint__cpu_(GeoPoint&) {
+  return 2;
+}
+
+EXTENSION_NOINLINE int32_t ST_CoordDim__GeoMultiPoint__cpu_(GeoMultiPoint&) {
+  return 2;
+}
+
+EXTENSION_NOINLINE int32_t ST_CoordDim__GeoLineString__cpu_(GeoLineString&) {
+  return 2;
+}
+
+EXTENSION_NOINLINE int32_t ST_CoordDim__GeoMultiLineString__cpu_(GeoMultiLineString&) {
+  return 2;
+}
+
+EXTENSION_NOINLINE int32_t ST_CoordDim__GeoPolygon__cpu_(GeoPolygon&) {
+  return 2;
+}
+
+EXTENSION_NOINLINE int32_t ST_CoordDim__GeoMultiPolygon__cpu_(GeoMultiPolygon&) {
+  return 2;
+}
+
+/* OGC IsClosed / NumInteriorRings / NumPoints accessors.
+
+   Closure is checked on RAW stored coords — first==last is exact under
+   geoint compression too (compression is deterministic per coordinate),
+   so no decompression is needed. Element width is 4 bytes under
+   COMPRESSION_GEOINT32, 8 otherwise.
+*/
+
+namespace {
+DEVICE int32_t geo_coord_elem_size(const int32_t compression) {
+  return compression == COMPRESSION_GEOINT32 ? 4 : 8;
+}
+}  // namespace
+
+EXTENSION_NOINLINE bool ST_IsClosed__GeoLineString__cpu_(GeoLineString& l) {
+  const int32_t esz = geo_coord_elem_size(l.getCompression());
+  const int64_t n = l.getSize() / esz;
+  if (n < 4) {  // fewer than two points cannot be closed (open by definition)
+    return false;
+  }
+  if (esz == 4) {
+    const int32_t* c = reinterpret_cast<const int32_t*>(l.ptr);
+    return c[0] == c[n - 2] && c[1] == c[n - 1];
+  }
+  const double* c = reinterpret_cast<const double*>(l.ptr);
+  return c[0] == c[n - 2] && c[1] == c[n - 1];
+}
+
+EXTENSION_NOINLINE bool ST_IsClosed__GeoMultiLineString__cpu_(GeoMultiLineString& ml) {
+  const int32_t esz = geo_coord_elem_size(ml.getCompression());
+  const int32_t* sizes =
+      reinterpret_cast<const int32_t*>(ml.getLineStringSizes());
+  const int32_t nparts = ml.getNumLineStrings();
+  // OGC: every part must be closed
+  int64_t off = 0;
+  for (int32_t i = 0; i < nparts; ++i) {
+    const int64_t n = static_cast<int64_t>(sizes[i]) * 2;  // points -> ordinates
+    if (n < 4) {
+      return false;
+    }
+    if (esz == 4) {
+      const int32_t* c = reinterpret_cast<const int32_t*>(ml.getCoords());
+      if (!(c[off] == c[off + n - 2] && c[off + 1] == c[off + n - 1])) {
+        return false;
+      }
+    } else {
+      const double* c = reinterpret_cast<const double*>(ml.getCoords());
+      if (!(c[off] == c[off + n - 2] && c[off + 1] == c[off + n - 1])) {
+        return false;
+      }
+    }
+    off += n;
+  }
+  return nparts > 0;
+}
+
+EXTENSION_NOINLINE int32_t ST_NumInteriorRings__GeoPolygon__cpu_(GeoPolygon& p) {
+  const int32_t n = p.getNumRings();
+  return n > 0 ? n - 1 : 0;
+}
+
+EXTENSION_NOINLINE int32_t ST_NumInteriorRings__GeoMultiPolygon__cpu_(
+    GeoMultiPolygon& mp) {
+  // interior rings = total rings - one exterior ring per polygon part
+  const int32_t n = mp.getNumRings() - mp.getNumPolygons();
+  return n > 0 ? n : 0;
+}
+
+EXTENSION_NOINLINE int32_t ST_NumPoints__GeoLineString__cpu_(GeoLineString& l) {
+  return l.getSize() / geo_coord_elem_size(l.getCompression()) / 2;
+}
+
+EXTENSION_NOINLINE int32_t ST_NumPoints__GeoMultiLineString__cpu_(
+    GeoMultiLineString& ml) {
+  return ml.getCoordsSize() / geo_coord_elem_size(ml.getCompression()) / 2;
+}
+
+/* MultiPoint/MultiLineString predicate type-pairs (OGC conformance batch 4).
+
+   Intersects kernels reduce to the codebase's own idiom — tol_zero(distance)
+   — reusing the existing distance matrix (MultiPoint is fully covered).
+   MultiLineString x Polygon-family combos lack distance kernels, so those
+   iterate parts and reuse the per-part LineString intersection kernels;
+   part subranges are valid same-format coord arrays, and the sub-kernels
+   null-check their bounds args. Contains(Polygon, MultiPoint) is strict
+   per-point containment — a point exactly on the boundary fails strict
+   contains, which is slightly stricter than OGC semantics (documented).
+*/
+
+EXTENSION_INLINE
+bool ST_Intersects_MultiPoint_Point(int8_t* mp,
+                                    int64_t mpsize,
+                                    double* mp_bounds,
+                                    int64_t mp_bounds_size,
+                                    int8_t* p,
+                                    int64_t psize,
+                                    int32_t ic1,
+                                    int32_t isr1,
+                                    int32_t ic2,
+                                    int32_t isr2,
+                                    int32_t osr) {
+  return tol_zero(ST_Distance_MultiPoint_Point(
+      mp, mpsize, p, psize, ic1, isr1, ic2, isr2, osr, 0.0));
+}
+
+EXTENSION_INLINE
+bool ST_Intersects_Point_MultiPoint(int8_t* p,
+                                    int64_t psize,
+                                    int8_t* mp,
+                                    int64_t mpsize,
+                                    double* mp_bounds,
+                                    int64_t mp_bounds_size,
+                                    int32_t ic1,
+                                    int32_t isr1,
+                                    int32_t ic2,
+                                    int32_t isr2,
+                                    int32_t osr) {
+  return tol_zero(ST_Distance_Point_MultiPoint(
+      p, psize, mp, mpsize, ic1, isr1, ic2, isr2, osr, 0.0));
+}
+
+EXTENSION_INLINE
+bool ST_Intersects_MultiPoint_MultiPoint(int8_t* mp1,
+                                         int64_t mp1size,
+                                         double* mp1_bounds,
+                                         int64_t mp1_bounds_size,
+                                         int8_t* mp2,
+                                         int64_t mp2size,
+                                         double* mp2_bounds,
+                                         int64_t mp2_bounds_size,
+                                         int32_t ic1,
+                                         int32_t isr1,
+                                         int32_t ic2,
+                                         int32_t isr2,
+                                         int32_t osr) {
+  if (mp1_bounds && mp2_bounds) {
+    if (!box_overlaps_box(mp1_bounds, mp1_bounds_size, mp2_bounds, mp2_bounds_size)) {
+      return false;
+    }
+  }
+  return tol_zero(ST_Distance_MultiPoint_MultiPoint(
+      mp1, mp1size, mp2, mp2size, ic1, isr1, ic2, isr2, osr, 0.0));
+}
+
+EXTENSION_INLINE
+bool ST_Intersects_MultiPoint_LineString(int8_t* mp,
+                                         int64_t mpsize,
+                                         double* mp_bounds,
+                                         int64_t mp_bounds_size,
+                                         int8_t* l,
+                                         int64_t lsize,
+                                         double* lbounds,
+                                         int64_t lbounds_size,
+                                         int32_t ic1,
+                                         int32_t isr1,
+                                         int32_t ic2,
+                                         int32_t isr2,
+                                         int32_t osr) {
+  if (mp_bounds && lbounds) {
+    if (!box_overlaps_box(mp_bounds, mp_bounds_size, lbounds, lbounds_size)) {
+      return false;
+    }
+  }
+  return tol_zero(ST_Distance_MultiPoint_LineString(
+      mp, mpsize, l, lsize, ic1, isr1, ic2, isr2, osr, 0.0));
+}
+
+EXTENSION_INLINE
+bool ST_Intersects_LineString_MultiPoint(int8_t* l,
+                                         int64_t lsize,
+                                         double* lbounds,
+                                         int64_t lbounds_size,
+                                         int8_t* mp,
+                                         int64_t mpsize,
+                                         double* mp_bounds,
+                                         int64_t mp_bounds_size,
+                                         int32_t ic1,
+                                         int32_t isr1,
+                                         int32_t ic2,
+                                         int32_t isr2,
+                                         int32_t osr) {
+  return ST_Intersects_MultiPoint_LineString(mp,
+                                             mpsize,
+                                             mp_bounds,
+                                             mp_bounds_size,
+                                             l,
+                                             lsize,
+                                             lbounds,
+                                             lbounds_size,
+                                             ic2,
+                                             isr2,
+                                             ic1,
+                                             isr1,
+                                             osr);
+}
+
+EXTENSION_INLINE
+bool ST_Intersects_MultiPoint_MultiLineString(int8_t* mp,
+                                              int64_t mpsize,
+                                              double* mp_bounds,
+                                              int64_t mp_bounds_size,
+                                              int8_t* mls,
+                                              int64_t mls_size,
+                                              int32_t* mls_ls_sizes,
+                                              int64_t mls_ls_num,
+                                              double* mls_bounds,
+                                              int64_t mls_bounds_size,
+                                              int32_t ic1,
+                                              int32_t isr1,
+                                              int32_t ic2,
+                                              int32_t isr2,
+                                              int32_t osr) {
+  if (mp_bounds && mls_bounds) {
+    if (!box_overlaps_box(mp_bounds, mp_bounds_size, mls_bounds, mls_bounds_size)) {
+      return false;
+    }
+  }
+  return tol_zero(ST_Distance_MultiPoint_MultiLineString(mp,
+                                                         mpsize,
+                                                         mls,
+                                                         mls_size,
+                                                         mls_ls_sizes,
+                                                         mls_ls_num,
+                                                         ic1,
+                                                         isr1,
+                                                         ic2,
+                                                         isr2,
+                                                         osr,
+                                                         0.0));
+}
+
+EXTENSION_INLINE
+bool ST_Intersects_MultiLineString_MultiPoint(int8_t* mls,
+                                              int64_t mls_size,
+                                              int32_t* mls_ls_sizes,
+                                              int64_t mls_ls_num,
+                                              double* mls_bounds,
+                                              int64_t mls_bounds_size,
+                                              int8_t* mp,
+                                              int64_t mpsize,
+                                              double* mp_bounds,
+                                              int64_t mp_bounds_size,
+                                              int32_t ic1,
+                                              int32_t isr1,
+                                              int32_t ic2,
+                                              int32_t isr2,
+                                              int32_t osr) {
+  return ST_Intersects_MultiPoint_MultiLineString(mp,
+                                                  mpsize,
+                                                  mp_bounds,
+                                                  mp_bounds_size,
+                                                  mls,
+                                                  mls_size,
+                                                  mls_ls_sizes,
+                                                  mls_ls_num,
+                                                  mls_bounds,
+                                                  mls_bounds_size,
+                                                  ic2,
+                                                  isr2,
+                                                  ic1,
+                                                  isr1,
+                                                  osr);
+}
+
+EXTENSION_INLINE
+bool ST_Intersects_MultiPoint_Polygon(int8_t* mp,
+                                      int64_t mpsize,
+                                      double* mp_bounds,
+                                      int64_t mp_bounds_size,
+                                      int8_t* poly,
+                                      int64_t polysize,
+                                      int32_t* poly_ring_sizes,
+                                      int64_t poly_num_rings,
+                                      double* poly_bounds,
+                                      int64_t poly_bounds_size,
+                                      int32_t ic1,
+                                      int32_t isr1,
+                                      int32_t ic2,
+                                      int32_t isr2,
+                                      int32_t osr) {
+  if (mp_bounds && poly_bounds) {
+    if (!box_overlaps_box(mp_bounds, mp_bounds_size, poly_bounds, poly_bounds_size)) {
+      return false;
+    }
+  }
+  return tol_zero(ST_Distance_MultiPoint_Polygon(
+      mp, mpsize, poly, polysize, poly_ring_sizes, poly_num_rings, ic1, isr1, ic2, isr2, osr, 0.0));
+}
+
+EXTENSION_INLINE
+bool ST_Intersects_Polygon_MultiPoint(int8_t* poly,
+                                      int64_t polysize,
+                                      int32_t* poly_ring_sizes,
+                                      int64_t poly_num_rings,
+                                      double* poly_bounds,
+                                      int64_t poly_bounds_size,
+                                      int8_t* mp,
+                                      int64_t mpsize,
+                                      double* mp_bounds,
+                                      int64_t mp_bounds_size,
+                                      int32_t ic1,
+                                      int32_t isr1,
+                                      int32_t ic2,
+                                      int32_t isr2,
+                                      int32_t osr) {
+  return ST_Intersects_MultiPoint_Polygon(mp,
+                                          mpsize,
+                                          mp_bounds,
+                                          mp_bounds_size,
+                                          poly,
+                                          polysize,
+                                          poly_ring_sizes,
+                                          poly_num_rings,
+                                          poly_bounds,
+                                          poly_bounds_size,
+                                          ic2,
+                                          isr2,
+                                          ic1,
+                                          isr1,
+                                          osr);
+}
+
+EXTENSION_INLINE
+bool ST_Intersects_MultiPoint_MultiPolygon(int8_t* mp,
+                                           int64_t mpsize,
+                                           double* mp_bounds,
+                                           int64_t mp_bounds_size,
+                                           int8_t* mpoly,
+                                           int64_t mpoly_size,
+                                           int32_t* mpoly_ring_sizes,
+                                           int64_t mpoly_num_rings,
+                                           int32_t* mpoly_poly_sizes,
+                                           int64_t mpoly_num_polys,
+                                           double* mpoly_bounds,
+                                           int64_t mpoly_bounds_size,
+                                           int32_t ic1,
+                                           int32_t isr1,
+                                           int32_t ic2,
+                                           int32_t isr2,
+                                           int32_t osr) {
+  if (mp_bounds && mpoly_bounds) {
+    if (!box_overlaps_box(mp_bounds, mp_bounds_size, mpoly_bounds, mpoly_bounds_size)) {
+      return false;
+    }
+  }
+  return tol_zero(ST_Distance_MultiPoint_MultiPolygon(mp,
+                                                      mpsize,
+                                                      mpoly,
+                                                      mpoly_size,
+                                                      mpoly_ring_sizes,
+                                                      mpoly_num_rings,
+                                                      mpoly_poly_sizes,
+                                                      mpoly_num_polys,
+                                                      ic1,
+                                                      isr1,
+                                                      ic2,
+                                                      isr2,
+                                                      osr,
+                                                      0.0));
+}
+
+EXTENSION_INLINE
+bool ST_Intersects_MultiPolygon_MultiPoint(int8_t* mpoly,
+                                           int64_t mpoly_size,
+                                           int32_t* mpoly_ring_sizes,
+                                           int64_t mpoly_num_rings,
+                                           int32_t* mpoly_poly_sizes,
+                                           int64_t mpoly_num_polys,
+                                           double* mpoly_bounds,
+                                           int64_t mpoly_bounds_size,
+                                           int8_t* mp,
+                                           int64_t mpsize,
+                                           double* mp_bounds,
+                                           int64_t mp_bounds_size,
+                                           int32_t ic1,
+                                           int32_t isr1,
+                                           int32_t ic2,
+                                           int32_t isr2,
+                                           int32_t osr) {
+  return ST_Intersects_MultiPoint_MultiPolygon(mp,
+                                               mpsize,
+                                               mp_bounds,
+                                               mp_bounds_size,
+                                               mpoly,
+                                               mpoly_size,
+                                               mpoly_ring_sizes,
+                                               mpoly_num_rings,
+                                               mpoly_poly_sizes,
+                                               mpoly_num_polys,
+                                               mpoly_bounds,
+                                               mpoly_bounds_size,
+                                               ic2,
+                                               isr2,
+                                               ic1,
+                                               isr1,
+                                               osr);
+}
+
+EXTENSION_INLINE
+bool ST_Intersects_MultiLineString_Point(int8_t* mls,
+                                         int64_t mls_size,
+                                         int32_t* mls_ls_sizes,
+                                         int64_t mls_ls_num,
+                                         double* mls_bounds,
+                                         int64_t mls_bounds_size,
+                                         int8_t* p,
+                                         int64_t psize,
+                                         int32_t ic1,
+                                         int32_t isr1,
+                                         int32_t ic2,
+                                         int32_t isr2,
+                                         int32_t osr) {
+  return tol_zero(ST_Distance_MultiLineString_Point(mls,
+                                                    mls_size,
+                                                    mls_ls_sizes,
+                                                    mls_ls_num,
+                                                    p,
+                                                    psize,
+                                                    ic1,
+                                                    isr1,
+                                                    ic2,
+                                                    isr2,
+                                                    osr,
+                                                    0.0));
+}
+
+EXTENSION_INLINE
+bool ST_Intersects_Point_MultiLineString(int8_t* p,
+                                         int64_t psize,
+                                         int8_t* mls,
+                                         int64_t mls_size,
+                                         int32_t* mls_ls_sizes,
+                                         int64_t mls_ls_num,
+                                         double* mls_bounds,
+                                         int64_t mls_bounds_size,
+                                         int32_t ic1,
+                                         int32_t isr1,
+                                         int32_t ic2,
+                                         int32_t isr2,
+                                         int32_t osr) {
+  return tol_zero(ST_Distance_Point_MultiLineString(p,
+                                                    psize,
+                                                    mls,
+                                                    mls_size,
+                                                    mls_ls_sizes,
+                                                    mls_ls_num,
+                                                    ic1,
+                                                    isr1,
+                                                    ic2,
+                                                    isr2,
+                                                    osr,
+                                                    0.0));
+}
+
+EXTENSION_INLINE
+bool ST_Intersects_MultiLineString_MultiLineString(int8_t* mls1,
+                                                   int64_t mls1_size,
+                                                   int32_t* mls1_ls_sizes,
+                                                   int64_t mls1_ls_num,
+                                                   double* mls1_bounds,
+                                                   int64_t mls1_bounds_size,
+                                                   int8_t* mls2,
+                                                   int64_t mls2_size,
+                                                   int32_t* mls2_ls_sizes,
+                                                   int64_t mls2_ls_num,
+                                                   double* mls2_bounds,
+                                                   int64_t mls2_bounds_size,
+                                                   int32_t ic1,
+                                                   int32_t isr1,
+                                                   int32_t ic2,
+                                                   int32_t isr2,
+                                                   int32_t osr) {
+  if (mls1_bounds && mls2_bounds) {
+    if (!box_overlaps_box(mls1_bounds, mls1_bounds_size, mls2_bounds, mls2_bounds_size)) {
+      return false;
+    }
+  }
+  return tol_zero(ST_Distance_MultiLineString_MultiLineString(mls1,
+                                                              mls1_size,
+                                                              mls1_ls_sizes,
+                                                              mls1_ls_num,
+                                                              mls2,
+                                                              mls2_size,
+                                                              mls2_ls_sizes,
+                                                              mls2_ls_num,
+                                                              ic1,
+                                                              isr1,
+                                                              ic2,
+                                                              isr2,
+                                                              osr,
+                                                              0.0));
+}
+
+// MultiLineString x LineString / polygon-family: iterate parts reusing the
+// single-linestring kernels. Part subranges of the flat coord array are
+// valid same-format linestring coord arrays; per-part bounds are not
+// available, so null is passed (sub-kernels null-check bounds).
+EXTENSION_INLINE
+bool ST_Intersects_MultiLineString_LineString(int8_t* mls,
+                                              int64_t mls_size,
+                                              int32_t* mls_ls_sizes,
+                                              int64_t mls_ls_num,
+                                              double* mls_bounds,
+                                              int64_t mls_bounds_size,
+                                              int8_t* l,
+                                              int64_t lsize,
+                                              double* lbounds,
+                                              int64_t lbounds_size,
+                                              int32_t ic1,
+                                              int32_t isr1,
+                                              int32_t ic2,
+                                              int32_t isr2,
+                                              int32_t osr) {
+  if (mls_bounds && lbounds) {
+    if (!box_overlaps_box(mls_bounds, mls_bounds_size, lbounds, lbounds_size)) {
+      return false;
+    }
+  }
+  const int32_t unit = compression_unit_size(ic1);
+  int64_t point_offset = 0;
+  for (int64_t i = 0; i < mls_ls_num; ++i) {
+    const int64_t part_points = mls_ls_sizes[i];
+    int8_t* part = mls + point_offset * 2 * unit;
+    if (ST_Intersects_LineString_Linestring(part,
+                                            part_points * 2 * unit,
+                                            nullptr,
+                                            0,
+                                            l,
+                                            lsize,
+                                            lbounds,
+                                            lbounds_size,
+                                            ic1,
+                                            isr1,
+                                            ic2,
+                                            isr2,
+                                            osr)) {
+      return true;
+    }
+    point_offset += part_points;
+  }
+  return false;
+}
+
+EXTENSION_INLINE
+bool ST_Intersects_LineString_MultiLineString(int8_t* l,
+                                              int64_t lsize,
+                                              double* lbounds,
+                                              int64_t lbounds_size,
+                                              int8_t* mls,
+                                              int64_t mls_size,
+                                              int32_t* mls_ls_sizes,
+                                              int64_t mls_ls_num,
+                                              double* mls_bounds,
+                                              int64_t mls_bounds_size,
+                                              int32_t ic1,
+                                              int32_t isr1,
+                                              int32_t ic2,
+                                              int32_t isr2,
+                                              int32_t osr) {
+  return ST_Intersects_MultiLineString_LineString(mls,
+                                                  mls_size,
+                                                  mls_ls_sizes,
+                                                  mls_ls_num,
+                                                  mls_bounds,
+                                                  mls_bounds_size,
+                                                  l,
+                                                  lsize,
+                                                  lbounds,
+                                                  lbounds_size,
+                                                  ic2,
+                                                  isr2,
+                                                  ic1,
+                                                  isr1,
+                                                  osr);
+}
+
+EXTENSION_INLINE
+bool ST_Intersects_MultiLineString_Polygon(int8_t* mls,
+                                           int64_t mls_size,
+                                           int32_t* mls_ls_sizes,
+                                           int64_t mls_ls_num,
+                                           double* mls_bounds,
+                                           int64_t mls_bounds_size,
+                                           int8_t* poly,
+                                           int64_t polysize,
+                                           int32_t* poly_ring_sizes,
+                                           int64_t poly_num_rings,
+                                           double* poly_bounds,
+                                           int64_t poly_bounds_size,
+                                           int32_t ic1,
+                                           int32_t isr1,
+                                           int32_t ic2,
+                                           int32_t isr2,
+                                           int32_t osr) {
+  if (mls_bounds && poly_bounds) {
+    if (!box_overlaps_box(mls_bounds, mls_bounds_size, poly_bounds, poly_bounds_size)) {
+      return false;
+    }
+  }
+  const int32_t unit = compression_unit_size(ic1);
+  int64_t point_offset = 0;
+  for (int64_t i = 0; i < mls_ls_num; ++i) {
+    const int64_t part_points = mls_ls_sizes[i];
+    int8_t* part = mls + point_offset * 2 * unit;
+    if (ST_Intersects_LineString_Polygon(part,
+                                         part_points * 2 * unit,
+                                         nullptr,
+                                         0,
+                                         poly,
+                                         polysize,
+                                         poly_ring_sizes,
+                                         poly_num_rings,
+                                         poly_bounds,
+                                         poly_bounds_size,
+                                         ic1,
+                                         isr1,
+                                         ic2,
+                                         isr2,
+                                         osr)) {
+      return true;
+    }
+    point_offset += part_points;
+  }
+  return false;
+}
+
+EXTENSION_INLINE
+bool ST_Intersects_Polygon_MultiLineString(int8_t* poly,
+                                           int64_t polysize,
+                                           int32_t* poly_ring_sizes,
+                                           int64_t poly_num_rings,
+                                           double* poly_bounds,
+                                           int64_t poly_bounds_size,
+                                           int8_t* mls,
+                                           int64_t mls_size,
+                                           int32_t* mls_ls_sizes,
+                                           int64_t mls_ls_num,
+                                           double* mls_bounds,
+                                           int64_t mls_bounds_size,
+                                           int32_t ic1,
+                                           int32_t isr1,
+                                           int32_t ic2,
+                                           int32_t isr2,
+                                           int32_t osr) {
+  return ST_Intersects_MultiLineString_Polygon(mls,
+                                               mls_size,
+                                               mls_ls_sizes,
+                                               mls_ls_num,
+                                               mls_bounds,
+                                               mls_bounds_size,
+                                               poly,
+                                               polysize,
+                                               poly_ring_sizes,
+                                               poly_num_rings,
+                                               poly_bounds,
+                                               poly_bounds_size,
+                                               ic2,
+                                               isr2,
+                                               ic1,
+                                               isr1,
+                                               osr);
+}
+
+EXTENSION_INLINE
+bool ST_Intersects_MultiLineString_MultiPolygon(int8_t* mls,
+                                                int64_t mls_size,
+                                                int32_t* mls_ls_sizes,
+                                                int64_t mls_ls_num,
+                                                double* mls_bounds,
+                                                int64_t mls_bounds_size,
+                                                int8_t* mpoly,
+                                                int64_t mpoly_size,
+                                                int32_t* mpoly_ring_sizes,
+                                                int64_t mpoly_num_rings,
+                                                int32_t* mpoly_poly_sizes,
+                                                int64_t mpoly_num_polys,
+                                                double* mpoly_bounds,
+                                                int64_t mpoly_bounds_size,
+                                                int32_t ic1,
+                                                int32_t isr1,
+                                                int32_t ic2,
+                                                int32_t isr2,
+                                                int32_t osr) {
+  if (mls_bounds && mpoly_bounds) {
+    if (!box_overlaps_box(mls_bounds, mls_bounds_size, mpoly_bounds, mpoly_bounds_size)) {
+      return false;
+    }
+  }
+  const int32_t unit = compression_unit_size(ic1);
+  int64_t point_offset = 0;
+  for (int64_t i = 0; i < mls_ls_num; ++i) {
+    const int64_t part_points = mls_ls_sizes[i];
+    int8_t* part = mls + point_offset * 2 * unit;
+    if (ST_Intersects_LineString_MultiPolygon(part,
+                                              part_points * 2 * unit,
+                                              nullptr,
+                                              0,
+                                              mpoly,
+                                              mpoly_size,
+                                              mpoly_ring_sizes,
+                                              mpoly_num_rings,
+                                              mpoly_poly_sizes,
+                                              mpoly_num_polys,
+                                              mpoly_bounds,
+                                              mpoly_bounds_size,
+                                              ic1,
+                                              isr1,
+                                              ic2,
+                                              isr2,
+                                              osr)) {
+      return true;
+    }
+    point_offset += part_points;
+  }
+  return false;
+}
+
+EXTENSION_INLINE
+bool ST_Intersects_MultiPolygon_MultiLineString(int8_t* mpoly,
+                                                int64_t mpoly_size,
+                                                int32_t* mpoly_ring_sizes,
+                                                int64_t mpoly_num_rings,
+                                                int32_t* mpoly_poly_sizes,
+                                                int64_t mpoly_num_polys,
+                                                double* mpoly_bounds,
+                                                int64_t mpoly_bounds_size,
+                                                int8_t* mls,
+                                                int64_t mls_size,
+                                                int32_t* mls_ls_sizes,
+                                                int64_t mls_ls_num,
+                                                double* mls_bounds,
+                                                int64_t mls_bounds_size,
+                                                int32_t ic1,
+                                                int32_t isr1,
+                                                int32_t ic2,
+                                                int32_t isr2,
+                                                int32_t osr) {
+  return ST_Intersects_MultiLineString_MultiPolygon(mls,
+                                                    mls_size,
+                                                    mls_ls_sizes,
+                                                    mls_ls_num,
+                                                    mls_bounds,
+                                                    mls_bounds_size,
+                                                    mpoly,
+                                                    mpoly_size,
+                                                    mpoly_ring_sizes,
+                                                    mpoly_num_rings,
+                                                    mpoly_poly_sizes,
+                                                    mpoly_num_polys,
+                                                    mpoly_bounds,
+                                                    mpoly_bounds_size,
+                                                    ic2,
+                                                    isr2,
+                                                    ic1,
+                                                    isr1,
+                                                    osr);
+}
+
+// Contains(Polygon, MultiPoint): strict per-point containment — every point
+// must satisfy strict point-in-polygon contains. Deviation from strict OGC
+// semantics: a point exactly on the boundary fails here, whereas OGC
+// contains tolerates boundary points when at least one interior point of
+// the multipoint lies in the polygon interior.
+EXTENSION_INLINE
+bool ST_Contains_Polygon_MultiPoint(int8_t* poly,
+                                    int64_t polysize,
+                                    int32_t* poly_ring_sizes,
+                                    int64_t poly_num_rings,
+                                    double* poly_bounds,
+                                    int64_t poly_bounds_size,
+                                    int8_t* mp,
+                                    int64_t mpsize,
+                                    double* mp_bounds,
+                                    int64_t mp_bounds_size,
+                                    int32_t ic1,
+                                    int32_t isr1,
+                                    int32_t ic2,
+                                    int32_t isr2,
+                                    int32_t osr) {
+  if (mp_bounds && poly_bounds) {
+    if (!box_overlaps_box(mp_bounds, mp_bounds_size, poly_bounds, poly_bounds_size)) {
+      return false;
+    }
+  }
+  const int32_t unit = compression_unit_size(ic2);
+  const int64_t num_coords = mpsize / unit;
+  if (num_coords < 2) {
+    return false;
+  }
+  const int64_t point_bytes = 2 * unit;
+  // OGC contains: no point of the multipoint in the polygon exterior
+  // (in-closure test passes), AND at least one point strictly interior.
+  bool any_interior = false;
+  for (int64_t i = 0; i < num_coords; i += 2) {
+    const int8_t* pt = mp + i * unit;
+    const bool in_closure =
+        Contains_Polygon_Point_Impl<double, EdgeBehavior::kIncludePointOnEdge>(
+            poly,
+            polysize,
+            poly_ring_sizes,
+            poly_num_rings,
+            poly_bounds,
+            poly_bounds_size,
+            pt,
+            point_bytes,
+            ic1,
+            isr1,
+            ic2,
+            isr2,
+            osr);
+    if (!in_closure) {
+      return false;
+    }
+    if (!any_interior) {
+      any_interior =
+          Contains_Polygon_Point_Impl<double, EdgeBehavior::kExcludePointOnEdge>(
+              poly,
+              polysize,
+              poly_ring_sizes,
+              poly_num_rings,
+              poly_bounds,
+              poly_bounds_size,
+              pt,
+              point_bytes,
+              ic1,
+              isr1,
+              ic2,
+              isr2,
+              osr);
+    }
+  }
+  return any_interior;
+}
+
+EXTENSION_INLINE
+bool ST_Contains_MultiPolygon_MultiPoint(int8_t* mpoly,
+                                         int64_t mpoly_size,
+                                         int32_t* mpoly_ring_sizes,
+                                         int64_t mpoly_num_rings,
+                                         int32_t* mpoly_poly_sizes,
+                                         int64_t mpoly_num_polys,
+                                         double* mpoly_bounds,
+                                         int64_t mpoly_bounds_size,
+                                         int8_t* mp,
+                                         int64_t mpsize,
+                                         double* mp_bounds,
+                                         int64_t mp_bounds_size,
+                                         int32_t ic1,
+                                         int32_t isr1,
+                                         int32_t ic2,
+                                         int32_t isr2,
+                                         int32_t osr) {
+  if (mp_bounds && mpoly_bounds) {
+    if (!box_overlaps_box(mp_bounds, mp_bounds_size, mpoly_bounds, mpoly_bounds_size)) {
+      return false;
+    }
+  }
+  const int32_t unit = compression_unit_size(ic2);
+  const int64_t num_coords = mpsize / unit;
+  if (num_coords < 2) {
+    return false;
+  }
+  const int64_t point_bytes = 2 * unit;
+  bool any_interior = false;
+  for (int64_t i = 0; i < num_coords; i += 2) {
+    const int8_t* pt = mp + i * unit;
+    const bool in_closure =
+        Contains_MultiPolygon_Point_Impl<double, EdgeBehavior::kIncludePointOnEdge>(
+            mpoly,
+            mpoly_size,
+            mpoly_ring_sizes,
+            mpoly_num_rings,
+            mpoly_poly_sizes,
+            mpoly_num_polys,
+            mpoly_bounds,
+            mpoly_bounds_size,
+            pt,
+            point_bytes,
+            ic1,
+            isr1,
+            ic2,
+            isr2,
+            osr);
+    if (!in_closure) {
+      return false;
+    }
+    if (!any_interior) {
+      any_interior =
+          Contains_MultiPolygon_Point_Impl<double, EdgeBehavior::kExcludePointOnEdge>(
+              mpoly,
+              mpoly_size,
+              mpoly_ring_sizes,
+              mpoly_num_rings,
+              mpoly_poly_sizes,
+              mpoly_num_polys,
+              mpoly_bounds,
+              mpoly_bounds_size,
+              pt,
+              point_bytes,
+              ic1,
+              isr1,
+              ic2,
+              isr2,
+              osr);
+    }
+  }
+  return any_interior;
 }
 
 #endif  // #ifndef __CUDACC__

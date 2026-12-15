@@ -40,26 +40,53 @@ class AreaPerimeter : public Codegen {
     std::vector<llvm::Value*> operand_lvs;
     // iterate over column inputs
     if (dynamic_cast<const Analyzer::ColumnVar*>(operand)) {
-      for (size_t i = 0; i < arg_lvs.size(); i++) {
-        auto lv = arg_lvs[i];
-        operand_lvs.push_back(
-            cgen_state->emitExternalCall("array_buff",
-                                         llvm::Type::getInt8PtrTy(cgen_state->context_),
-                                         {lv, pos_lvs.front()}));
-        const auto ptr_type = llvm::dyn_cast_or_null<llvm::PointerType>(lv->getType());
-        CHECK(ptr_type);
-        const auto elem_type = ptr_type->getPointerElementType();
-        CHECK(elem_type);
-        auto const is_coords = (i == 0);
-        auto const shift = log2_bytes(is_coords ? 1 : 4);
-        std::vector<llvm::Value*> array_sz_args{
-            lv, pos_lvs.front(), cgen_state->llInt(shift)};
-        if (is_nullable_) {  // TODO: should we do this for all arguments, or just points?
-          array_sz_args.push_back(
-              cgen_state->llInt(static_cast<int32_t>(inline_int_null_value<int32_t>())));
+      if (operand_ti.usesFlatBuffer()) {
+        // flatbuffer operand arrives as a single lv; decode each component slot
+        CHECK_EQ(arg_lvs.size(), size_t(1));
+        const auto fb_lv = arg_lvs.front();
+        const auto num_slots = operand_ti.get_physical_coord_cols();
+        for (int64_t i = 0; i < num_slots; i++) {
+          operand_lvs.push_back(cgen_state->emitExternalCall(
+              "flatbuffer_geo_buff",
+              llvm::Type::getInt8PtrTy(cgen_state->context_),
+              {fb_lv, pos_lvs.front(), cgen_state->llInt(i)}));
+          std::vector<llvm::Value*> array_sz_args{
+              fb_lv,
+              pos_lvs.front(),
+              cgen_state->llInt(i),
+              cgen_state->llInt(log2_bytes(i == 0 ? 1 : 4))};
+          if (is_nullable_) {
+            array_sz_args.push_back(cgen_state->llInt(
+                static_cast<int32_t>(inline_int_null_value<int32_t>())));
+          }
+          operand_lvs.push_back(cgen_state->emitExternalCall(
+              is_nullable_ ? "flatbuffer_geo_size_nullable" : "flatbuffer_geo_size",
+              get_int_type(32, cgen_state->context_),
+              array_sz_args));
         }
-        operand_lvs.push_back(cgen_state->emitExternalCall(
-            size_fn_name, get_int_type(32, cgen_state->context_), array_sz_args));
+      } else {
+        for (size_t i = 0; i < arg_lvs.size(); i++) {
+          auto lv = arg_lvs[i];
+          operand_lvs.push_back(
+              cgen_state->emitExternalCall("array_buff",
+                                           llvm::Type::getInt8PtrTy(cgen_state->context_),
+                                           {lv, pos_lvs.front()}));
+          const auto ptr_type = llvm::dyn_cast_or_null<llvm::PointerType>(lv->getType());
+          CHECK(ptr_type);
+          const auto elem_type = ptr_type->getPointerElementType();
+          CHECK(elem_type);
+          auto const is_coords = (i == 0);
+          auto const shift = log2_bytes(is_coords ? 1 : 4);
+          std::vector<llvm::Value*> array_sz_args{
+              lv, pos_lvs.front(), cgen_state->llInt(shift)};
+          if (is_nullable_) {  // TODO: should we do this for all arguments, or just
+                               // points?
+            array_sz_args.push_back(cgen_state->llInt(
+                static_cast<int32_t>(inline_int_null_value<int32_t>())));
+          }
+          operand_lvs.push_back(cgen_state->emitExternalCall(
+              size_fn_name, get_int_type(32, cgen_state->context_), array_sz_args));
+        }
       }
     } else {
       operand_lvs = arg_lvs;

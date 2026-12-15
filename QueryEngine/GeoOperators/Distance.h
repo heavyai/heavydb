@@ -46,6 +46,45 @@ class Distance : public Codegen {
       // iterate over column inputs
       bool is_coords_lv{true};
       if (dynamic_cast<const Analyzer::ColumnVar*>(operand)) {
+        if (operand_ti.usesFlatBuffer()) {
+          // flatbuffer operand arrives as a single lv; decode each component
+          // slot into the same (ptr, size) shape
+          CHECK_LT(arg_lvs_index, arg_lvs.size());
+          const auto fb_lv = arg_lvs[arg_lvs_index++];
+          for (int64_t j = 0; j < static_cast<int64_t>(num_physical_coord_lvs); j++) {
+            auto slot_buff_lv = cgen_state->emitExternalCall(
+                "flatbuffer_geo_buff",
+                llvm::Type::getInt8PtrTy(cgen_state->context_),
+                {fb_lv, pos_lvs[i], cgen_state->llInt(j)});
+            if (j > 0) {
+              slot_buff_lv = builder.CreateBitCast(
+                  slot_buff_lv, llvm::Type::getInt32PtrTy(cgen_state->context_));
+            }
+            operand_lvs.push_back(slot_buff_lv);
+            std::vector<llvm::Value*> array_sz_args{
+                fb_lv,
+                pos_lvs[i],
+                cgen_state->llInt(j),
+                cgen_state->llInt(log2_bytes(j == 0 ? 1 : 4))};
+            if (is_nullable_) {
+              array_sz_args.push_back(cgen_state->llInt(
+                  static_cast<int32_t>(inline_int_null_value<int32_t>())));
+            }
+            operand_lvs.push_back(cgen_state->emitExternalCall(
+                is_nullable_ ? "flatbuffer_geo_size_nullable" : "flatbuffer_geo_size",
+                get_int_type(32, cgen_state->context_),
+                array_sz_args));
+            if (is_nullable_ && is_coords_lv) {
+              auto operand_is_null_lv = cgen_state->emitExternalCall(
+                  "flatbuffer_geo_is_null",
+                  llvm::Type::getInt1Ty(cgen_state->context_),
+                  {fb_lv, pos_lvs[i]});
+              is_null = builder.CreateOr(is_null, operand_is_null_lv);
+            }
+            is_coords_lv = false;
+          }
+          continue;
+        }
         for (size_t j = 0; j < num_physical_coord_lvs; j++) {
           CHECK_LT(arg_lvs_index, arg_lvs.size());
           auto lv = arg_lvs[arg_lvs_index++];

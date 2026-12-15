@@ -332,19 +332,38 @@ llvm::Value* CodeGenerator::codegenFunctionOper(
       for (size_t i = 0; i < arg_lvs.size(); i++) {
         auto arr = arg_lvs[i++];
         auto size = arg_lvs[i];
+        if (size->getType() != llvm::Type::getInt32Ty(cgen_state_->context_)) {
+          size = cgen_state_->ir_builder_.CreateTrunc(
+              size, llvm::Type::getInt32Ty(cgen_state_->context_));
+        }
         orig_arg_lvs.push_back(arr);
         const_arr_size[arr] = size;
       }
     } else if (geo_expr_arg && geo_expr_arg->get_type_info().is_geometry()) {
-      CHECK(geo_expr_arg->get_type_info().get_type() == kPOINT);
-      CHECK_EQ(arg_lvs.size(), size_t(2));
-      for (size_t j = 0; j < arg_lvs.size(); j++) {
-        orig_arg_lvs.push_back(arg_lvs[j]);
+      CHECK_EQ(2 * static_cast<size_t>(arg_ti.get_physical_coord_cols()), arg_lvs.size());
+      for (size_t j = 0; j < arg_lvs.size(); j += 2) {
+        auto arr = arg_lvs[j];
+        auto size = arg_lvs[j + 1];
+        if (size->getType() != llvm::Type::getInt32Ty(cgen_state_->context_)) {
+          size = cgen_state_->ir_builder_.CreateTrunc(
+              size, llvm::Type::getInt32Ty(cgen_state_->context_));
+        }
+        orig_arg_lvs.push_back(arr);
+        const_arr_size[arr] = size;
       }
     } else if (arg_ti.is_geometry()) {
-      CHECK_EQ(static_cast<size_t>(arg_ti.get_physical_coord_cols()), arg_lvs.size());
-      for (size_t j = 0; j < arg_lvs.size(); j++) {
-        orig_arg_lvs.push_back(arg_lvs[j]);
+      if (arg_ti.usesFlatBuffer()) {
+        // Flatbuffer-encoded geometry operand (e.g. a geo-typed table function
+        // output column): arrives as a single pointer rather than per-physical-
+        // column buffers. Components are decoded slot-wise downstream.
+        CHECK_EQ(arg_lvs.size(), size_t(1));
+        orig_arg_lvs.push_back(arg_lvs.front());
+      } else {
+        CHECK_EQ(static_cast<size_t>(arg_ti.get_physical_coord_cols()),
+                 arg_lvs.size());
+        for (size_t j = 0; j < arg_lvs.size(); j++) {
+          orig_arg_lvs.push_back(arg_lvs[j]);
+        }
       }
     } else if (arg_ti.is_text_encoding_none()) {
       if (arg_lvs.size() == 3) {
@@ -550,6 +569,16 @@ llvm::Value* CodeGenerator::endArgsNullcheck(
       cgen_state_->ir_builder_.CreateStore(
           llvm::ConstantInt::get(get_int_type(64, cgen_state_->context_), 0),
           arr_null_size);
+
+      // The data ptr must be a real nullptr, not leftover alloca bytes:
+      // downstream null probes (IS NULL, text-eq arg checks) read field 0
+      // directly and would otherwise deref garbage.
+      const auto arr_null_data =
+          cgen_state_->ir_builder_.CreateStructGEP(arr_struct_ty, null_array_ptr, 0);
+      cgen_state_->ir_builder_.CreateStore(
+          llvm::ConstantPointerNull::get(
+              llvm::cast<llvm::PointerType>(arr_struct_ty->getElementType(0))),
+          arr_null_data);
     }
     ext_call_phi->addIncoming(fn_ret_lv, bbs.args_notnull_bb);
     ext_call_phi->addIncoming(func_ti.is_buffer() ? null_array_ptr : null_lv,
@@ -658,22 +687,48 @@ llvm::Value* CodeGenerator::codegenFunctionOperNullArg(
        ++i, j += std::max(size_t(1), physical_coord_cols)) {
     const auto arg = function_oper->getArg(i);
     const auto& arg_ti = arg->get_type_info();
-    physical_coord_cols = arg_ti.get_physical_coord_cols();
+    // flatbuffer-encoded geo column operands occupy a single orig_arg_lvs
+    // slot. Restrict the flag check to real column operands — a geo
+    // expression derived from a flatbuffer-backed column may carry the flag
+    // on its type info without being blob-backed.
+    physical_coord_cols =
+        (arg_ti.usesFlatBuffer() && dynamic_cast<const Analyzer::ColumnVar*>(arg))
+            ? 1
+            : arg_ti.get_physical_coord_cols();
     if (arg_ti.get_notnull()) {
       continue;
     }
     auto geo_expr_arg = dynamic_cast<const Analyzer::GeoExpr*>(arg);
     if (geo_expr_arg && arg_ti.is_geometry()) {
-      CHECK(arg_ti.get_type() == kPOINT);
-      auto is_null_lv = cgen_state_->ir_builder_.CreateICmp(
-          llvm::CmpInst::ICMP_EQ,
-          orig_arg_lvs[j],
-          llvm::ConstantPointerNull::get(  // TODO: centralize logic; in geo expr?
-              arg_ti.get_compression() == kENCODING_GEOINT
-                  ? llvm::Type::getInt32PtrTy(cgen_state_->context_)
-                  : llvm::Type::getDoublePtrTy(cgen_state_->context_)));
-      one_arg_null = cgen_state_->ir_builder_.CreateOr(one_arg_null, is_null_lv);
-      physical_coord_cols = 2;  // number of lvs to advance
+      if (arg_ti.get_type() == kPOINT) {
+        auto is_null_lv = cgen_state_->ir_builder_.CreateICmp(
+            llvm::CmpInst::ICMP_EQ,
+            orig_arg_lvs[j],
+            llvm::ConstantPointerNull::get(  // TODO: centralize logic; in geo expr?
+                arg_ti.get_compression() == kENCODING_GEOINT
+                    ? llvm::Type::getInt32PtrTy(cgen_state_->context_)
+                    : llvm::Type::getDoublePtrTy(cgen_state_->context_)));
+        one_arg_null = cgen_state_->ir_builder_.CreateOr(one_arg_null, is_null_lv);
+      }
+      continue;
+    }
+    if (arg_ti.is_geometry() &&
+        (dynamic_cast<const Analyzer::GeoUOper*>(arg) ||
+         dynamic_cast<const Analyzer::GeoBinOper*>(arg))) {
+      // Computed-geo operand (GeoUOper/GeoBinOper ctor result): null inputs
+      // materialize null result coords (set_null_geo_result emits
+      // coords=nullptr), so a direct pointer check IS the null probe.
+      // Without it the UDF body decompresses {nullptr, NULL_INT} and dies
+      // inside vector resize — a server crash in row context.
+      const auto coords_lv = orig_arg_lvs[j];
+      if (coords_lv->getType()->isPointerTy()) {
+        auto is_null_lv = cgen_state_->ir_builder_.CreateICmp(
+            llvm::CmpInst::ICMP_EQ,
+            coords_lv,
+            llvm::ConstantPointerNull::get(
+                llvm::cast<llvm::PointerType>(coords_lv->getType())));
+        one_arg_null = cgen_state_->ir_builder_.CreateOr(one_arg_null, is_null_lv);
+      }
       continue;
     }
 #ifdef ENABLE_GEOS
@@ -701,10 +756,21 @@ llvm::Value* CodeGenerator::codegenFunctionOperNullArg(
     if (arg_ti.is_buffer() || arg_ti.is_geometry()) {
       // POINT [un]compressed coord check requires custom checker and chunk iterator
       // Non-POINT NULL geographies will have a normally encoded null coord array
-      auto fname =
-          (arg_ti.get_type() == kPOINT) ? "point_coord_array_is_null" : "array_is_null";
-      auto is_null_lv = cgen_state_->emitExternalCall(
-          fname, get_int_type(1, cgen_state_->context_), {orig_arg_lvs[j], posArg(arg)});
+      llvm::Value* is_null_lv;
+      if (arg_ti.usesFlatBuffer() &&
+          dynamic_cast<const Analyzer::ColumnVar*>(arg)) {
+        is_null_lv = cgen_state_->emitExternalCall(
+            "flatbuffer_geo_is_null",
+            get_int_type(1, cgen_state_->context_),
+            {orig_arg_lvs[j], posArg(arg)});
+      } else {
+        auto fname = (arg_ti.get_type() == kPOINT) ? "point_coord_array_is_null"
+                                                  : "array_is_null";
+        is_null_lv = cgen_state_->emitExternalCall(
+            fname,
+            get_int_type(1, cgen_state_->context_),
+            {orig_arg_lvs[j], posArg(arg)});
+      }
       one_arg_null = cgen_state_->ir_builder_.CreateOr(one_arg_null, is_null_lv);
       continue;
     }
@@ -1488,18 +1554,6 @@ std::vector<llvm::Value*> CodeGenerator::codegenFunctionOperCastArgs(
       }
 
     } else if (arg_ti.is_geometry()) {
-      auto geo_expr_arg = dynamic_cast<const Analyzer::GeoExpr*>(arg);
-      if (geo_expr_arg) {
-        auto ptr_lv = cgen_state_->ir_builder_.CreateBitCast(
-            orig_arg_lvs[k], llvm::Type::getInt8PtrTy(cgen_state_->context_));
-        args.push_back(ptr_lv);
-        // TODO: remove when we normalize extension functions geo sizes to int32
-        auto size_lv = cgen_state_->ir_builder_.CreateSExt(
-            orig_arg_lvs[k + 1], llvm::Type::getInt64Ty(cgen_state_->context_));
-        args.push_back(size_lv);
-        j++;
-        continue;
-      }
       // Coords
       bool const_arr = (const_arr_size.count(orig_arg_lvs[k]) > 0);
       // NOTE(adb): We're generating code to handle the TINYINT array only -- the actual
@@ -1514,8 +1568,41 @@ std::vector<llvm::Value*> CodeGenerator::codegenFunctionOperCastArgs(
                                .get_elem_type();
       llvm::Value* ptr_lv;
       llvm::Value* len_lv;
+      // The flatbuffer bit is a column-storage property: geo expressions
+      // derived from a flatbuffer-backed column may carry the flag on their
+      // type info but are not blob-backed (their lvs are component pointers),
+      // so restrict blob decoding to real column operands.
+      const bool uses_flatbuffer = arg_ti.usesFlatBuffer() &&
+                                   dynamic_cast<const Analyzer::ColumnVar*>(arg);
+      // Decodes the `slot`-th component (0 = coords, 1.. = int32 meta arrays
+      // in physical-column order) of a flatbuffer-encoded geo operand into the
+      // same (buff, size) shape that codegenArrayBuff produces for physical
+      // column ChunkIters.
+      auto fb_component = [&](const int64_t slot, const bool cast_and_extend) {
+        auto buff = cgen_state_->emitExternalCall(
+            "flatbuffer_geo_buff",
+            llvm::Type::getInt32PtrTy(cgen_state_->context_),
+            {orig_arg_lvs[k], posArg(arg), cgen_state_->llInt(slot)});
+        auto len = cgen_state_->emitExternalCall(
+            "flatbuffer_geo_size",
+            get_int_type(32, cgen_state_->context_),
+            {orig_arg_lvs[k],
+             posArg(arg),
+             cgen_state_->llInt(slot),
+             cgen_state_->llInt(2)});
+        if (cast_and_extend) {
+          buff = castArrayPointer(
+              buff,
+              SQLTypeInfo(
+                  SQLTypes::kARRAY, 0, 0, false, EncodingType::kENCODING_NONE, 0, SQLTypes::kINT)
+                  .get_elem_type());
+          len = cgen_state_->ir_builder_.CreateZExt(
+              len, get_int_type(64, cgen_state_->context_));
+        }
+        return std::make_pair(buff, len);
+      };
       int32_t fixlen = -1;
-      if (arg_ti.get_type() == kPOINT) {
+      if (!uses_flatbuffer && arg_ti.get_type() == kPOINT) {
         const auto col_var = dynamic_cast<const Analyzer::ColumnVar*>(arg);
         if (col_var) {
           const auto coords_cd = executor()->getPhysicalColumnDescriptor(col_var, 1);
@@ -1524,7 +1611,19 @@ std::vector<llvm::Value*> CodeGenerator::codegenFunctionOperCastArgs(
           }
         }
       }
-      if (fixlen > 0) {
+      if (uses_flatbuffer) {
+        ptr_lv = cgen_state_->emitExternalCall(
+            "flatbuffer_geo_buff",
+            llvm::Type::getInt8PtrTy(cgen_state_->context_),
+            {orig_arg_lvs[k], posArg(arg), cgen_state_->llInt(int64_t(0))});
+        len_lv = cgen_state_->emitExternalCall(
+            "flatbuffer_geo_size",
+            get_int_type(32, cgen_state_->context_),
+            {orig_arg_lvs[k],
+             posArg(arg),
+             cgen_state_->llInt(int64_t(0)),
+             cgen_state_->llInt(log2_bytes(elem_ti.get_logical_size()))});
+      } else if (fixlen > 0) {
         ptr_lv =
             cgen_state_->emitExternalCall("fast_fixlen_array_buff",
                                           llvm::Type::getInt8PtrTy(cgen_state_->context_),
@@ -1546,6 +1645,19 @@ std::vector<llvm::Value*> CodeGenerator::codegenFunctionOperCastArgs(
                             posArg(arg),
                             cgen_state_->llInt(log2_bytes(elem_ti.get_logical_size()))});
       }
+
+      auto geo_component_buff = [&](size_t idx) {
+        if (uses_flatbuffer) {
+          return fb_component(static_cast<int64_t>(idx - k),
+                              /*cast_and_extend=*/false);
+        }
+        auto component = orig_arg_lvs[idx];
+        if (const_arr_size.count(component)) {
+          return std::make_pair(component, const_arr_size.at(component));
+        }
+        return codegenArrayBuff(
+            component, posArg(arg), SQLTypes::kINT, /*cast_and_extend=*/false);
+      };
 
       if (is_ext_arg_type_geo(ext_func_arg)) {
         if (arg_ti.get_type() == kPOINT || arg_ti.get_type() == kLINESTRING ||
@@ -1608,10 +1720,7 @@ std::vector<llvm::Value*> CodeGenerator::codegenFunctionOperCastArgs(
             auto output_srid_val = cgen_state_->llInt(arg_ti.get_output_srid());
 
             auto [linestring_sizes, linestring_sizes_size] =
-                codegenArrayBuff(orig_arg_lvs[k + 1],
-                                 posArg(arg),
-                                 SQLTypes::kINT,
-                                 /*cast_and_extend=*/false);
+                geo_component_buff(k + 1);
             CHECK_EQ(k, ij);
             codegenGeoMultiLineStringArgs(ext_func_sig->getName(),
                                           ij + dj,
@@ -1625,18 +1734,27 @@ std::vector<llvm::Value*> CodeGenerator::codegenFunctionOperCastArgs(
                                           args);
           } else {
             CHECK(ext_func_arg == ExtArgumentType::PInt8);
-            // Linestring Sizes
-            auto const_arr = const_arr_size.count(orig_arg_lvs[k + 1]) > 0;
-            auto [linestring_sizes, linestring_sizes_size] =
-                (const_arr) ? std::make_pair(orig_arg_lvs[k + 1],
+            // Linestring Sizes — only when the bound signature actually
+            // carries the component slots. Coords-only accessor signatures
+            // (e.g. ST_XMin) let self-contained operands (flatbuffer columns,
+            // geo expressions) bind just the coordinate pair.
+            if (ij + 3 < ext_func_args.size() &&
+                ext_func_args[ij + 2] == ExtArgumentType::PInt8 &&
+                ext_func_args[ij + 3] == ExtArgumentType::Int64) {
+              auto [linestring_sizes, linestring_sizes_size] =
+                  (uses_flatbuffer)
+                      ? fb_component(1, /*cast_and_extend=*/true)
+                      : (const_arr_size.count(orig_arg_lvs[k + 1]) > 0)
+                            ? std::make_pair(orig_arg_lvs[k + 1],
                                              const_arr_size.at(orig_arg_lvs[k + 1]))
                             : codegenArrayBuff(orig_arg_lvs[k + 1],
                                                posArg(arg),
                                                SQLTypes::kINT,
                                                /*cast_and_extend=*/true);
-            args.push_back(linestring_sizes);
-            args.push_back(linestring_sizes_size);
-            j += 2;
+              args.push_back(linestring_sizes);
+              args.push_back(linestring_sizes_size);
+              j += 2;
+            }
           }
           break;
         }
@@ -1647,11 +1765,7 @@ std::vector<llvm::Value*> CodeGenerator::codegenFunctionOperCastArgs(
             auto input_srid_val = cgen_state_->llInt(arg_ti.get_input_srid());
             auto output_srid_val = cgen_state_->llInt(arg_ti.get_output_srid());
 
-            auto [ring_size_buff, ring_size] =
-                codegenArrayBuff(orig_arg_lvs[k + 1],
-                                 posArg(arg),
-                                 SQLTypes::kINT,
-                                 /*cast_and_extend=*/false);
+            auto [ring_size_buff, ring_size] = geo_component_buff(k + 1);
             CHECK_EQ(k, ij);
             codegenGeoPolygonArgs(ext_func_sig->getName(),
                                   ij + dj,
@@ -1665,18 +1779,25 @@ std::vector<llvm::Value*> CodeGenerator::codegenFunctionOperCastArgs(
                                   args);
           } else {
             CHECK(ext_func_arg == ExtArgumentType::PInt8);
-            // Ring Sizes
-            auto const_arr = const_arr_size.count(orig_arg_lvs[k + 1]) > 0;
-            auto [ring_size_buff, ring_size] =
-                (const_arr) ? std::make_pair(orig_arg_lvs[k + 1],
+            // Ring Sizes — only when the bound signature carries the
+            // component slots (see kMULTILINESTRING above).
+            if (ij + 3 < ext_func_args.size() &&
+                ext_func_args[ij + 2] == ExtArgumentType::PInt32 &&
+                ext_func_args[ij + 3] == ExtArgumentType::Int64) {
+              auto [ring_size_buff, ring_size] =
+                  (uses_flatbuffer)
+                      ? fb_component(1, /*cast_and_extend=*/true)
+                      : (const_arr_size.count(orig_arg_lvs[k + 1]) > 0)
+                            ? std::make_pair(orig_arg_lvs[k + 1],
                                              const_arr_size.at(orig_arg_lvs[k + 1]))
                             : codegenArrayBuff(orig_arg_lvs[k + 1],
                                                posArg(arg),
                                                SQLTypes::kINT,
                                                /*cast_and_extend=*/true);
-            args.push_back(ring_size_buff);
-            args.push_back(ring_size);
-            j += 2;
+              args.push_back(ring_size_buff);
+              args.push_back(ring_size);
+              j += 2;
+            }
           }
           break;
         }
@@ -1687,17 +1808,8 @@ std::vector<llvm::Value*> CodeGenerator::codegenFunctionOperCastArgs(
             auto input_srid_val = cgen_state_->llInt(arg_ti.get_input_srid());
             auto output_srid_val = cgen_state_->llInt(arg_ti.get_output_srid());
 
-            auto [ring_size_buff, ring_size] =
-                codegenArrayBuff(orig_arg_lvs[k + 1],
-                                 posArg(arg),
-                                 SQLTypes::kINT,
-                                 /*cast_and_extend=*/false);
-
-            auto [poly_bounds_buff, poly_bounds_size] =
-                codegenArrayBuff(orig_arg_lvs[k + 2],
-                                 posArg(arg),
-                                 SQLTypes::kINT,
-                                 /*cast_and_extend=*/false);
+            auto [ring_size_buff, ring_size] = geo_component_buff(k + 1);
+            auto [poly_bounds_buff, poly_bounds_size] = geo_component_buff(k + 2);
             CHECK_EQ(k, ij);
             codegenGeoMultiPolygonArgs(ext_func_sig->getName(),
                                        ij + dj,
@@ -1713,39 +1825,67 @@ std::vector<llvm::Value*> CodeGenerator::codegenFunctionOperCastArgs(
                                        args);
           } else {
             CHECK(ext_func_arg == ExtArgumentType::PInt8);
-            // Ring Sizes
-            {
-              auto const_arr = const_arr_size.count(orig_arg_lvs[k + 1]) > 0;
-              auto [ring_size_buff, ring_size] =
-                  (const_arr) ? std::make_pair(orig_arg_lvs[k + 1],
+            // Ring Sizes + Poly Rings — only when the bound signature
+            // carries the component slots (see kMULTILINESTRING above).
+            if (ij + 5 < ext_func_args.size() &&
+                ext_func_args[ij + 2] == ExtArgumentType::PInt32 &&
+                ext_func_args[ij + 3] == ExtArgumentType::Int64 &&
+                ext_func_args[ij + 4] == ExtArgumentType::PInt32 &&
+                ext_func_args[ij + 5] == ExtArgumentType::Int64) {
+              {
+                auto [ring_size_buff, ring_size] =
+                    (uses_flatbuffer)
+                        ? fb_component(1, /*cast_and_extend=*/true)
+                        : (const_arr_size.count(orig_arg_lvs[k + 1]) > 0)
+                              ? std::make_pair(orig_arg_lvs[k + 1],
                                                const_arr_size.at(orig_arg_lvs[k + 1]))
                               : codegenArrayBuff(orig_arg_lvs[k + 1],
                                                  posArg(arg),
                                                  SQLTypes::kINT,
                                                  /*cast_and_extend=*/true);
 
-              args.push_back(ring_size_buff);
-              args.push_back(ring_size);
-            }
-            // Poly Rings
-            {
-              auto const_arr = const_arr_size.count(orig_arg_lvs[k + 2]) > 0;
-              auto [poly_bounds_buff, poly_bounds_size] =
-                  (const_arr)
-                      ? std::make_pair(orig_arg_lvs[k + 2],
-                                       const_arr_size.at(orig_arg_lvs[k + 2]))
-                      : codegenArrayBuff(
-                            orig_arg_lvs[k + 2], posArg(arg), SQLTypes::kINT, true);
+                args.push_back(ring_size_buff);
+                args.push_back(ring_size);
+              }
+              {
+                auto [poly_bounds_buff, poly_bounds_size] =
+                    (uses_flatbuffer)
+                        ? fb_component(2, /*cast_and_extend=*/true)
+                        : (const_arr_size.count(orig_arg_lvs[k + 2]) > 0)
+                              ? std::make_pair(orig_arg_lvs[k + 2],
+                                               const_arr_size.at(orig_arg_lvs[k + 2]))
+                              : codegenArrayBuff(orig_arg_lvs[k + 2],
+                                                 posArg(arg),
+                                                 SQLTypes::kINT,
+                                                 /*cast_and_extend=*/true);
 
-              args.push_back(poly_bounds_buff);
-              args.push_back(poly_bounds_size);
+                args.push_back(poly_bounds_buff);
+                args.push_back(poly_bounds_size);
+              }
+              j += 4;
             }
-            j += 4;
           }
           break;
         }
         default:
           CHECK(false);
+      }
+      if (uses_flatbuffer && arg_ti.has_bounds() &&
+          !is_ext_arg_type_geo(ext_func_arg)) {
+        // The flatbuffer operand absorbed an optional trailing bounds
+        // (PDouble, Int64) signature pair at bind time: flatbuffers do not
+        // store bounds, so emit NULL. Runtime impls guard on `if (bounds)`
+        // and fall back to a coordinate scan (same as the __nobounds
+        // variants).
+        const size_t next_ij = i + 1 + j;
+        if (next_ij + 1 < ext_func_args.size() &&
+            ext_func_args[next_ij] == ExtArgumentType::PDouble &&
+            ext_func_args[next_ij + 1] == ExtArgumentType::Int64) {
+          args.push_back(llvm::ConstantPointerNull::get(
+              llvm::Type::getDoublePtrTy(cgen_state_->context_)));
+          args.push_back(cgen_state_->llInt(static_cast<int64_t>(0)));
+          j += 2;
+        }
       }
     } else {
       CHECK(is_ext_arg_type_scalar(ext_func_arg));

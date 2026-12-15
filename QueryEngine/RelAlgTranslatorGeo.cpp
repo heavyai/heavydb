@@ -12,6 +12,7 @@
 #include "QueryEngine/ExpressionRewrite.h"
 #include "QueryEngine/GeoOperators/Transform.h"
 #include "QueryEngine/RelAlgTranslator.h"
+#include "QueryEngine/S2Covering.h"
 
 extern bool g_enable_geo_ops_on_uncompressed_coords;
 
@@ -258,6 +259,136 @@ SQLTypes get_ti_from_geo(const Geospatial::GeoBase* geo) {
   }
 }
 
+// Returns true if `rex` is an EMPTY geometry literal operand, e.g.
+// ST_GeomFromText('POINT EMPTY') or ST_SetSRID(ST_GeomFromText('POINT EMPTY'),0).
+// EMPTY literals have no physical-column representation — getGeoColumns throws
+// on them — but PostGIS/OGC fix their predicate semantics independent of the
+// other operand (intersects/contains/within/equals FALSE, disjoint TRUE,
+// distances NULL), so callers fold them to constants at plan time instead of
+// leaking an unrepresentable value into codegen.
+bool is_empty_geo_literal(const RexScalar* rex) {
+  bool from_text = false;
+  const RexLiteral* lit = dynamic_cast<const RexLiteral*>(rex);
+  if (!lit) {
+    const auto fn = dynamic_cast<const RexFunctionOperator*>(rex);
+    if (!fn) {
+      return false;
+    }
+    if (func_resolve(fn->getName(), "ST_SetSRID"sv, "ST_Transform"sv) &&
+        fn->size() >= size_t(1)) {
+      return is_empty_geo_literal(fn->getOperand(0));
+    }
+    from_text = is_wkt_geo_ctor(fn->getName());
+    const bool from_wkb =
+        func_resolve(fn->getName(), "ST_GeomFromWKB"sv, "ST_GeomFromEWKB"sv);
+    if ((!from_text && !from_wkb) || fn->size() < size_t(1)) {
+      return false;
+    }
+    lit = dynamic_cast<const RexLiteral*>(fn->getOperand(0));
+  }
+  if (!lit || lit->getType() != kTEXT) {
+    return false;
+  }
+  const std::string wkt = lit->getVal<std::string>();
+  if (from_text || dynamic_cast<const RexLiteral*>(rex)) {
+    // Fast reject for the common case: EMPTY carries a case-insensitive
+    // "EMPTY" body marker. (WKB hex can't contain it, so FromWKB skips this.)
+    size_t end = wkt.size();
+    while (end > 0 && (wkt[end - 1] == ' ' || wkt[end - 1] == '\t')) {
+      --end;
+    }
+    if (end < size_t(5)) {
+      return false;
+    }
+    for (size_t k = 0; k < 5; ++k) {
+      if ((wkt[end - 5 + k] | 0x20) != "empty"[k]) {
+        return false;
+      }
+    }
+  }
+  try {
+    return Geospatial::GeoTypesFactory::createGeoType(
+               wkt, /*validate_with_geos_if_available=*/false)
+        ->isEmpty();
+  } catch (const std::exception&) {
+    // Unparseable literal — not empty; the normal path reports the error.
+    return false;
+  }
+}
+
+// Unwrap a geo literal operand to its WKT text. Handles the shapes a literal
+// takes at predicate sites: bare TEXT literal, ST_GeomFromText/ST_GeogFromText
+// wrapper, or either under ST_SetSRID. ST_Transform is deliberately excluded —
+// its stored WKT no longer matches the translated coordinates — as are the
+// WKB/GeoJSON wrappers (not WKT). Anything else (columns, computed exprs)
+// yields nullopt.
+std::optional<std::string> extract_geo_literal_wkt(const RexScalar* rex) {
+  const RexLiteral* lit = dynamic_cast<const RexLiteral*>(rex);
+  if (!lit) {
+    const auto fn = dynamic_cast<const RexFunctionOperator*>(rex);
+    if (!fn || fn->size() < size_t(1)) {
+      return std::nullopt;
+    }
+    if (fn->getName() == "ST_SetSRID"sv) {
+      return extract_geo_literal_wkt(fn->getOperand(0));
+    }
+    if (!is_wkt_geo_ctor(fn->getName())) {
+      return std::nullopt;
+    }
+    lit = dynamic_cast<const RexLiteral*>(fn->getOperand(0));
+  }
+  if (!lit || lit->getType() != kTEXT) {
+    return std::nullopt;
+  }
+  return lit->getVal<std::string>();
+}
+
+// String-level WKT single->multi rewrap for ST_Multi literal folding.
+// POINT(x y)->MULTIPOINT(x y) (flat member form OGR accepts);
+// LINESTRING(...)->MULTILINESTRING((...)); POLYGON->MULTIPOLYGON likewise.
+// Already-multi inputs pass through (PostGIS ST_Multi is idempotent).
+std::string wrap_wkt_to_multi(const std::string& wkt) {
+  const auto open = wkt.find('(');
+  const std::string head =
+      open == std::string::npos ? wkt : wkt.substr(0, open);
+  const std::string body = open == std::string::npos ? "" : wkt.substr(open);
+  // EMPTY forms: "POINT EMPTY" -> "MULTIPOINT EMPTY"
+  if (open == std::string::npos) {
+    const auto pos = wkt.find("EMPTY");
+    if (pos != std::string::npos) {
+      const auto type = wkt.substr(0, pos);
+      if (type.find("MULTI") != std::string::npos ||
+          type.find("GEOMETRYCOLLECTION") != std::string::npos) {
+        return wkt;
+      }
+      if (type.find("POINT") != std::string::npos) {
+        return "MULTIPOINT EMPTY";
+      }
+      if (type.find("LINESTRING") != std::string::npos) {
+        return "MULTILINESTRING EMPTY";
+      }
+      if (type.find("POLYGON") != std::string::npos) {
+        return "MULTIPOLYGON EMPTY";
+      }
+    }
+    throw QueryNotSupported("ST_Multi: unsupported literal '" + wkt + "'");
+  }
+  if (head.find("MULTI") != std::string::npos ||
+      head.find("GEOMETRYCOLLECTION") != std::string::npos) {
+    return wkt;
+  }
+  if (head.find("POINT") != std::string::npos) {
+    return "MULTIPOINT" + body;
+  }
+  if (head.find("LINESTRING") != std::string::npos) {
+    return "MULTILINESTRING(" + body + ")";
+  }
+  if (head.find("POLYGON") != std::string::npos) {
+    return "MULTIPOLYGON(" + body + ")";
+  }
+  throw QueryNotSupported("ST_Multi: unsupported literal '" + wkt + "'");
+}
+
 }  // namespace
 
 std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoFunctionArg(
@@ -278,7 +409,10 @@ std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoFunct
     if (!column || !column->get_type_info().is_geometry()) {
       throw QueryNotSupported("Geo function is expecting a geo column argument");
     }
-    if (use_geo_expressions) {
+    if (use_geo_expressions || column->get_type_info().usesFlatBuffer()) {
+      // Flatbuffer-encoded geo columns (e.g. table function outputs) have no
+      // physical sub-columns to expand; a GeoColumnVar keeps them as a single
+      // operand which codegen decodes slot-wise.
       arg_ti = column->get_type_info();
       return {makeExpr<Analyzer::GeoColumnVar>(column, with_bounds)};
     }
@@ -321,6 +455,8 @@ std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoFunct
                                         "ST_Intersection"sv,
                                         "ST_Difference"sv,
                                         "ST_Union"sv,
+                                        "ST_Collect"sv,
+                                        "ST_SymDifference"sv,
                                         "ST_Buffer"sv,
                                         "ST_ConcaveHull"sv,
                                         "ST_ConvexHull"sv)) {
@@ -419,8 +555,10 @@ std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoFunct
                                 ": unexpected input SRID, unable to transform");
       }
       return arg0;
-    } else if (func_resolve(
-                   rex_function->getName(), "ST_GeomFromText"sv, "ST_GeogFromText"sv)) {
+    } else if (is_wkt_geo_ctor(rex_function->getName()) ||
+               func_resolve(rex_function->getName(),
+                            "ST_GeomFromWKB"sv,
+                            "ST_GeomFromGeoJSON"sv)) {
       CHECK(rex_function->size() == size_t(1) || rex_function->size() == size_t(2));
       if (use_geo_expressions) {
         int32_t srid = 0;
@@ -451,10 +589,18 @@ std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoFunct
                                     std::to_string(srid));
           }
         }
+        // Geography is geodetic by definition (PostGIS semantics): an omitted
+        // SRID means 4326, not planar. Without this, the geodesic dispatch
+        // (which keys on output_srid == 4326) silently falls through to
+        // planar-degree math for default-SRID literals while the identical
+        // query with an explicit 4326 goes geodesic — a silent unit flip.
+        if (srid == 0 && is_wkt_geog_ctor(rex_function->getName())) {
+          srid = 4326;
+        }
         arg_ti.set_input_srid(srid);  // Input SRID
         // leave the output srid unset in case a transform was above us
 
-        if (rex_function->getName() == "ST_GeogFromText"sv) {
+        if (is_wkt_geog_ctor(rex_function->getName())) {
           arg_ti.set_subtype(kGEOGRAPHY);
         } else {
           arg_ti.set_subtype(kGEOMETRY);
@@ -498,6 +644,11 @@ std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoFunct
                                   std::to_string(srid));
         }
       }
+      // Geography is geodetic by definition (PostGIS semantics): omitted SRID
+      // means 4326, not planar — same silent-unit-flip fix as the expressions path.
+      if (srid == 0 && is_wkt_geog_ctor(rex_function->getName())) {
+        srid = 4326;
+      }
       arg_ti.set_input_srid(srid);   // Input SRID
       arg_ti.set_output_srid(srid);  // Output SRID is the same - no transform
 
@@ -508,8 +659,8 @@ std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoFunct
                                 " expects a string literal as first argument");
       }
       auto arg0 = translateGeoLiteral(rex_literal, arg_ti, with_bounds);
-      arg_ti.set_subtype((rex_function->getName() == "ST_GeogFromText"sv) ? kGEOGRAPHY
-                                                                          : kGEOMETRY);
+      arg_ti.set_subtype(is_wkt_geog_ctor(rex_function->getName()) ? kGEOGRAPHY
+                                                                   : kGEOMETRY);
       return arg0;
     } else if (rex_function->getName() == "ST_PointN"sv) {
       // uses geo expressions
@@ -681,7 +832,57 @@ std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoFunct
       }
       arg_ti.set_subtype(kGEOGRAPHY);
       return arg0;
-    } else if (rex_function->getName() == "ST_Point"sv) {
+    } else if (rex_function->getName() == "ST_Force2D"sv) {
+      // heavydb geometry storage is 2D-only, so Force2D is an identity
+      // passthrough: translate the operand exactly as if bare.
+      CHECK_EQ(size_t(1), rex_function->size());
+      const auto rex_scalar0 =
+          dynamic_cast<const RexScalar*>(rex_function->getOperand(0));
+      if (!rex_scalar0) {
+        throw QueryNotSupported(rex_function->getName() +
+                                ": expects scalar as first argument");
+      }
+      return translateGeoFunctionArg(rex_scalar0,
+                                     arg_ti,
+                                     with_bounds,
+                                     expand_geo_col,
+                                     is_projection,
+                                     use_geo_expressions,
+                                     try_to_compress);
+    } else if (rex_function->getName() == "ST_Multi"sv) {
+      // Literal-fold only for now: physical layouts differ between the
+      // single and multi types (e.g. POINT has 1 phys col, MULTIPOINT 2),
+      // so column-level multi-ification needs real materialization.
+      CHECK_EQ(size_t(1), rex_function->size());
+      const auto wkt = extract_geo_literal_wkt(rex_function->getOperand(0));
+      if (!wkt) {
+        throw QueryNotSupported(
+            "ST_Multi on non-literal geometry args is not yet supported");
+      }
+      const auto inner_fn =
+          dynamic_cast<const RexFunctionOperator*>(rex_function->getOperand(0));
+      if (inner_fn && is_wkt_geog_ctor(inner_fn->getName())) {
+        throw QueryNotSupported(
+            "ST_Multi over a geography literal is not yet supported");
+      }
+      int32_t srid = 0;
+      if (inner_fn && inner_fn->size() == size_t(2)) {
+        const auto srid_lit =
+            dynamic_cast<const RexLiteral*>(inner_fn->getOperand(1));
+        if (srid_lit) {
+          const auto e = translateLiteral(srid_lit);
+          auto ce = std::dynamic_pointer_cast<Analyzer::Constant>(e);
+          if (ce && e->get_type_info().get_type() == kINT) {
+            srid = ce->get_constval().intval;
+          }
+        }
+      }
+      const auto multi_wkt = wrap_wkt_to_multi(*wkt);
+      arg_ti.set_input_srid(srid);
+      arg_ti.set_output_srid(srid);
+      RexLiteral rex_literal{multi_wkt, kTEXT, kNULLT, 0, 0, 0, 0};
+      return translateGeoLiteral(&rex_literal, arg_ti, with_bounds);
+    } else if (func_resolve(rex_function->getName(), "ST_Point"sv, "ST_MakePoint"sv)) {
       CHECK_EQ(size_t(2), rex_function->size());
       arg_ti.set_type(kPOINT);
       arg_ti.set_subtype(kGEOMETRY);
@@ -719,7 +920,7 @@ std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoFunct
         }
         return {makeExpr<Analyzer::GeoOperator>(
             arg_ti,
-            rex_function->getName(),
+            std::string("ST_Point"),  // MakePoint aliases the same codegen name
             std::vector<std::shared_ptr<Analyzer::Expr>>{folded_coord1, folded_coord2})};
       }
       // Couldn't fold to geo literal, construct [and compress] on the fly
@@ -745,6 +946,203 @@ std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoFunct
       SQLTypeInfo tia_ti = da_ti;
       tia_ti.set_subtype(kTINYINT);
       return {makeExpr<Analyzer::UOper>(tia_ti, false, kCAST, ae)};
+    } else if (rex_function->getName() == "ST_MakeEnvelope"sv) {
+      // ST_MakeEnvelope(xmin, ymin, xmax, ymax [, srid]) -> POLYGON
+      CHECK(rex_function->size() == size_t(4) || rex_function->size() == size_t(5));
+      arg_ti.set_type(kPOLYGON);
+      arg_ti.set_subtype(kGEOMETRY);
+      arg_ti.set_compression(kENCODING_NONE);
+
+      int32_t srid = 0;
+      if (rex_function->size() == 5) {
+        const auto rex_literal =
+            dynamic_cast<const RexLiteral*>(rex_function->getOperand(4));
+        if (!rex_literal) {
+          throw QueryNotSupported(rex_function->getName() +
+                                  ": fifth argument is expected to be a literal");
+        }
+        const auto e = translateLiteral(rex_literal);
+        auto ce = std::dynamic_pointer_cast<Analyzer::Constant>(e);
+        if (!ce || !e->get_type_info().is_integer()) {
+          throw QueryNotSupported(rex_function->getName() + ": expecting integer SRID");
+        }
+        if (e->get_type_info().get_type() == kSMALLINT) {
+          srid = static_cast<int32_t>(ce->get_constval().smallintval);
+        } else if (e->get_type_info().get_type() == kTINYINT) {
+          srid = static_cast<int32_t>(ce->get_constval().tinyintval);
+        } else if (e->get_type_info().get_type() == kINT) {
+          srid = static_cast<int32_t>(ce->get_constval().intval);
+        } else {
+          throw QueryNotSupported(rex_function->getName() + " expecting integer SRID");
+        }
+        if (srid < 0) {
+          throw QueryNotSupported(rex_function->getName() + ": negative SRID " +
+                                  std::to_string(srid));
+        }
+      }
+      arg_ti.set_input_srid(srid);
+      arg_ti.set_output_srid(srid);
+
+      // Fold the four bounds to constants when possible (geo-literal path).
+      // Runtime bounds (post-aggregate doubles from an ST_Extent expansion,
+      // or column-driven envelopes) go through the Geos_4d scalar-args ctor.
+      std::shared_ptr<Analyzer::Constant> bounds[4];
+      Analyzer::ExpressionPtrVector bound_exprs;
+      bool all_const{true};
+      for (size_t i = 0; i < 4; ++i) {
+        auto coord = translateScalarRex(rex_function->getOperand(i));
+        auto cast_coord = coord->add_cast(SQLTypeInfo(kDOUBLE, false));
+        auto folded = fold_expr(cast_coord.get());
+        bounds[i] = std::dynamic_pointer_cast<Analyzer::Constant>(folded);
+        bound_exprs.push_back(folded);
+        if (!bounds[i]) {
+          all_const = false;
+        } else {
+          CHECK(bounds[i]->get_type_info().get_type() == kDOUBLE);
+        }
+      }
+      if (!all_const) {
+        arg_ti.set_notnull(false);
+        const SQLTypeInfo scalar_ti(kDOUBLE, false);
+        return {makeExpr<Analyzer::GeoBinOper>(
+            Geospatial::GeoBase::GeoOp::kMAKEENVELOPE,
+            arg_ti,
+            scalar_ti,
+            scalar_ti,
+            bound_exprs,
+            Analyzer::ExpressionPtrVector{})};
+      }
+      const auto& xmin = bounds[0]->get_constval().doubleval;
+      const auto& ymin = bounds[1]->get_constval().doubleval;
+      const auto& xmax = bounds[2]->get_constval().doubleval;
+      const auto& ymax = bounds[3]->get_constval().doubleval;
+      std::ostringstream ss;
+      ss << std::setprecision(std::numeric_limits<double>::digits10 + 1) << std::fixed;
+      ss << "POLYGON((" << xmin << " " << ymin << "," << xmax << " " << ymin << ","
+         << xmax << " " << ymax << "," << xmin << " " << ymax << "," << xmin << " "
+         << ymin << "))";
+      if (use_geo_expressions) {
+        // Expression context consumers (ST_Area, ST_Perimeter, ...) require a
+        // single GeoConstant — the physical array form violates their
+        // CHECK_EQ(geoargs.size(), 1).
+        const bool validate_with_geos_if_available = false;
+        auto geospatial_base = Geospatial::GeoTypesFactory::createGeoType(
+            ss.str(), validate_with_geos_if_available);
+        CHECK(geospatial_base);
+        SQLTypeInfo ti;
+        ti.set_type(get_ti_from_geo(geospatial_base.get()));
+        ti.set_subtype(kGEOMETRY);
+        ti.set_input_srid(arg_ti.get_input_srid());
+        ti.set_output_srid(arg_ti.get_output_srid());
+        if (ti.get_output_srid() == 4326 ||
+            arg_ti.get_compression() == kENCODING_GEOINT) {
+          ti.set_compression(kENCODING_GEOINT);
+          ti.set_comp_param(32);
+        }
+        ti.set_notnull(true);
+        arg_ti = ti;
+        return {makeExpr<Analyzer::GeoConstant>(std::move(geospatial_base), ti)};
+      }
+      RexLiteral rex_literal{ss.str(), kTEXT, kNULLT, 0, 0, 0, 0};
+      auto args = translateGeoLiteral(&rex_literal, arg_ti, false);
+      CHECK(arg_ti.get_type() == kPOLYGON);
+      return args;
+    } else if (rex_function->getName() == "ST_MakeLine"sv) {
+      // ST_MakeLine(pt, pt) -> LINESTRING. Operands must be literal points in
+      // any supported form: ST_Point/ST_MakePoint calls with constant args,
+      // text literals carrying point WKT/WKB-hex/GeoJSON, or ST_GeomFrom*
+      // wrappers around such literals. Column-driven point expressions would
+      // need a linestring constructor codegen that does not exist.
+      CHECK_EQ(size_t(2), rex_function->size());
+      auto point_xy = [this](const RexScalar* rex)
+          -> std::optional<std::pair<double, double>> {
+        auto from_text = [](const std::string& s)
+            -> std::optional<std::pair<double, double>> {
+          SQLTypeInfo tti(kGEOMETRY, kGEOMETRY, true);
+          std::vector<double> coords;
+          std::vector<double> bounds;
+          std::vector<int> ring_sizes;
+          std::vector<int> poly_rings;
+          if (!Geospatial::GeoTypesFactory::getGeoColumns(
+                  s, tti, coords, bounds, ring_sizes, poly_rings, false)) {
+            return std::nullopt;
+          }
+          if (tti.get_type() != kPOINT || coords.size() < 2) {
+            return std::nullopt;
+          }
+          return std::make_pair(coords[0], coords[1]);
+        };
+        if (const auto lit = dynamic_cast<const RexLiteral*>(rex)) {
+          if (lit->getType() != kTEXT) {
+            return std::nullopt;
+          }
+          return from_text(lit->getVal<std::string>());
+        }
+        if (const auto fn = dynamic_cast<const RexFunctionOperator*>(rex)) {
+          if (func_resolve(fn->getName(), "ST_Point"sv, "ST_MakePoint"sv) &&
+              fn->size() == size_t(2)) {
+            double xy[2];
+            for (size_t i = 0; i < 2; ++i) {
+              auto coord = translateScalarRex(fn->getOperand(i));
+              auto cast_coord = coord->add_cast(SQLTypeInfo(kDOUBLE, false));
+              auto folded = fold_expr(cast_coord.get());
+              auto cc = std::dynamic_pointer_cast<Analyzer::Constant>(folded);
+              if (!cc || cc->get_type_info().get_type() != kDOUBLE) {
+                return std::nullopt;
+              }
+              xy[i] = cc->get_constval().doubleval;
+            }
+            return std::make_pair(xy[0], xy[1]);
+          }
+          if ((is_wkt_geo_ctor(fn->getName()) ||
+               func_resolve(fn->getName(),
+                            "ST_GeomFromWKB"sv,
+                            "ST_GeomFromGeoJSON"sv)) &&
+              fn->size() >= size_t(1)) {
+            const auto lit = dynamic_cast<const RexLiteral*>(fn->getOperand(0));
+            if (!lit || lit->getType() != kTEXT) {
+              return std::nullopt;
+            }
+            return from_text(lit->getVal<std::string>());
+          }
+        }
+        return std::nullopt;
+      };
+      auto p1 = point_xy(rex_function->getOperand(0));
+      auto p2 = point_xy(rex_function->getOperand(1));
+      if (!p1 || !p2) {
+        throw QueryNotSupported(
+            rex_function->getName() + ": operands must be literal points");
+      }
+      arg_ti.set_type(kLINESTRING);
+      arg_ti.set_subtype(kGEOMETRY);
+      arg_ti.set_input_srid(0);
+      arg_ti.set_output_srid(0);
+      arg_ti.set_compression(kENCODING_NONE);
+      std::ostringstream ss;
+      ss << std::setprecision(std::numeric_limits<double>::digits10 + 1) << std::fixed;
+      ss << "LINESTRING(" << p1->first << " " << p1->second << "," << p2->first << " "
+         << p2->second << ")";
+      if (use_geo_expressions) {
+        // Same GeoConstant requirement as ST_MakeEnvelope — expression
+        // context consumers CHECK_EQ(geoargs.size(), 1).
+        const bool validate_with_geos_if_available = false;
+        auto geospatial_base = Geospatial::GeoTypesFactory::createGeoType(
+            ss.str(), validate_with_geos_if_available);
+        CHECK(geospatial_base);
+        SQLTypeInfo ti;
+        ti.set_type(get_ti_from_geo(geospatial_base.get()));
+        ti.set_subtype(kGEOMETRY);
+        ti.set_input_srid(arg_ti.get_input_srid());
+        ti.set_output_srid(arg_ti.get_output_srid());
+        ti.set_notnull(true);
+        arg_ti = ti;
+        return {makeExpr<Analyzer::GeoConstant>(std::move(geospatial_base), ti)};
+      }
+      RexLiteral rex_literal{ss.str(), kTEXT, kNULLT, 0, 0, 0, 0};
+      auto args = translateGeoLiteral(&rex_literal, arg_ti, false);
+      CHECK(arg_ti.get_type() == kLINESTRING);
+      return args;
     } else if (func_resolve(rex_function->getName(),
                             "H3_CellToBoundary_POLYGON"sv,
                             "H3_CellToPoint"sv)) {
@@ -796,7 +1194,17 @@ std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoFunct
           std::vector<std::shared_ptr<Analyzer::Expr>>{geoargs.front()},
           legacy_transform_srid > 0 ? std::make_optional<int>(legacy_transform_srid)
                                     : std::nullopt)};
-    } else if (func_resolve(rex_function->getName(), "ST_ConvexHull"sv)) {
+    } else if (func_resolve(rex_function->getName(),
+                            "ST_ConvexHull"sv,
+                            "ST_Boundary"sv,
+                            "ST_PointOnSurface"sv,
+                            "ST_Envelope"sv,
+                            "ST_ExteriorRing"sv,
+                            "ST_MakeValid"sv,
+                            "ST_UnaryUnion"sv,
+                            "ST_LineMerge"sv,
+                            "ST_Polygonize"sv,
+                            "ST_Reverse"sv)) {
       CHECK_EQ(size_t(1), rex_function->size());
       // What geo type will the constructor return? Could be anything.
       return {translateUnaryGeoConstructor(rex_function, arg_ti, with_bounds)};
@@ -804,15 +1212,51 @@ std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoFunct
                             "ST_Intersection"sv,
                             "ST_Difference"sv,
                             "ST_Union"sv,
+                            "ST_Collect"sv,
+                            "ST_SymDifference"sv,
                             "ST_Buffer"sv,
-                            "ST_ConcaveHull"sv)) {
+                            "ST_ConcaveHull"sv,
+                            "ST_InteriorRingN"sv,
+                            "ST_Simplify"sv,
+                            "ST_SimplifyPreserveTopology"sv,
+                            "ST_Rotate"sv,
+                            "ST_SnapToGrid"sv,
+                            "ST_Expand"sv,
+                            "ST_LineInterpolatePoint"sv,
+                            "ST_GeometryN"sv)) {
       CHECK_EQ(size_t(2), rex_function->size());
       // What geo type will the constructor return? Could be anything.
       return {translateBinaryGeoConstructor(rex_function, arg_ti, with_bounds)};
-    } else if (func_resolve(rex_function->getName(), "ST_IsEmpty"sv, "ST_IsValid"sv)) {
+    } else if (rex_function->getName() == "ST_CollectionExtract"sv) {
+      CHECK(size_t(1) == rex_function->size() || size_t(2) == rex_function->size());
+      // 1-arg form defaults to polygon extract (PostGIS) via the unary
+      // ctor path; 2-arg takes the explicit member-type scalar.
+      if (rex_function->size() == size_t(1)) {
+        return {translateUnaryGeoConstructor(rex_function, arg_ti, with_bounds)};
+      }
+      return {translateBinaryGeoConstructor(rex_function, arg_ti, with_bounds)};
+    } else if (func_resolve(rex_function->getName(),
+                            "ST_Translate"sv,
+                            "ST_Scale"sv)) {
+      CHECK_EQ(size_t(3), rex_function->size());
+      return {translateBinaryGeoConstructor(rex_function, arg_ti, with_bounds)};
+    } else if (func_resolve(rex_function->getName(), "ST_Affine"sv)) {
+      CHECK_EQ(size_t(7), rex_function->size());
+      return {translateBinaryGeoConstructor(rex_function, arg_ti, with_bounds)};
+    } else if (func_resolve(rex_function->getName(),
+                            "ST_IsEmpty"sv,
+                            "ST_IsValid"sv,
+                            "ST_IsSimple"sv,
+                            "ST_IsRing"sv)) {
       CHECK_EQ(size_t(1), rex_function->size());
       return {translateUnaryGeoPredicate(rex_function, arg_ti, with_bounds)};
-    } else if (func_resolve(rex_function->getName(), "ST_Equals"sv)) {
+    } else if (func_resolve(rex_function->getName(),
+                            "ST_Equals"sv,
+                            "ST_Touches"sv,
+                            "ST_Crosses"sv,
+                            "ST_Overlaps"sv,
+                            "ST_Covers"sv,
+                            "ST_CoveredBy"sv)) {
       CHECK_EQ(size_t(2), rex_function->size());
       return {translateBinaryGeoPredicate(rex_function, arg_ti, with_bounds)};
     } else {
@@ -882,9 +1326,19 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateGeoProjection(
     const bool with_bounds) const {
   // note that this is a bit of a misnomer, as ST_SetSRID embedded in a transform will
   // eventually use geo expressions -- just not here
-  const bool use_geo_projections = !(rex_function->getName() == "ST_GeomFromText" ||
-                                     rex_function->getName() == "ST_GeogFromText" ||
-                                     rex_function->getName() == "ST_SetSRID");
+  // Literal-producing constructors (parsed literals and constant-folding
+  // constructors like MakeEnvelope/MakeLine) resolve to compressed-coord
+  // Constant arrays, not GeoExprs — they must take the GeoUOper literal path
+  // below rather than the geo-expressions path.
+  const bool use_geo_projections =
+      !(is_wkt_geo_ctor(rex_function->getName()) ||
+        rex_function->getName() == "ST_GeomFromWKB" ||
+        rex_function->getName() == "ST_GeomFromGeoJSON" ||
+        rex_function->getName() == "ST_MakeEnvelope" ||
+        rex_function->getName() == "ST_MakeLine" ||
+        rex_function->getName() == "ST_SetSRID" ||
+        rex_function->getName() == "ST_Force2D" ||
+        rex_function->getName() == "ST_Multi");
   auto geoargs = translateGeoFunctionArg(rex_function,
                                          ti,
                                          /*with_bounds=*/false,
@@ -910,9 +1364,25 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateGeoProjection(
                                       "ST_Intersection"sv,
                                       "ST_Difference"sv,
                                       "ST_Union"sv,
+                                      "ST_Collect"sv,
+                                      "ST_SymDifference"sv,
                                       "ST_Buffer"sv,
                                       "ST_ConcaveHull"sv,
-                                      "ST_ConvexHull"sv)) {
+                                      "ST_ConvexHull"sv,
+                                      "ST_Rotate"sv,
+                                      "ST_SnapToGrid"sv,
+                                      "ST_Expand"sv,
+                                      "ST_Translate"sv,
+                                      "ST_Scale"sv,
+                                      "ST_Affine"sv,
+                                      "ST_MakeValid"sv,
+                                      "ST_UnaryUnion"sv,
+                                      "ST_LineMerge"sv,
+                                      "ST_Polygonize"sv,
+                                      "ST_LineInterpolatePoint"sv,
+                                      "ST_GeometryN"sv,
+                                      "ST_CollectionExtract"sv,
+                                      "ST_Reverse"sv)) {
       // Allow projection of gdal-transformed geos outputs
       allow_gdal_transform = true;
     }
@@ -972,10 +1442,38 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateBinaryGeoConstructor(
     op = Geospatial::GeoBase::GeoOp::kDIFFERENCE;
   } else if (rex_function->getName() == "ST_Union"sv) {
     op = Geospatial::GeoBase::GeoOp::kUNION;
+  } else if (rex_function->getName() == "ST_Collect"sv) {
+    op = Geospatial::GeoBase::GeoOp::kCOLLECT;
   } else if (rex_function->getName() == "ST_Buffer"sv) {
     op = Geospatial::GeoBase::GeoOp::kBUFFER;
   } else if (rex_function->getName() == "ST_ConcaveHull"sv) {
     op = Geospatial::GeoBase::GeoOp::kCONCAVEHULL;
+  } else if (rex_function->getName() == "ST_SymDifference"sv) {
+    op = Geospatial::GeoBase::GeoOp::kSYMDIFFERENCE;
+  } else if (rex_function->getName() == "ST_InteriorRingN"sv) {
+    op = Geospatial::GeoBase::GeoOp::kINTERIORRINGN;
+  } else if (rex_function->getName() == "ST_Simplify"sv) {
+    op = Geospatial::GeoBase::GeoOp::kSIMPLIFY;
+  } else if (rex_function->getName() == "ST_SimplifyPreserveTopology"sv) {
+    op = Geospatial::GeoBase::GeoOp::kSIMPLIFYPRESERVETOPOLOGY;
+  } else if (rex_function->getName() == "ST_Rotate"sv) {
+    op = Geospatial::GeoBase::GeoOp::kROTATE;
+  } else if (rex_function->getName() == "ST_SnapToGrid"sv) {
+    op = Geospatial::GeoBase::GeoOp::kSNAPTOGRID;
+  } else if (rex_function->getName() == "ST_Expand"sv) {
+    op = Geospatial::GeoBase::GeoOp::kEXPAND;
+  } else if (rex_function->getName() == "ST_Translate"sv) {
+    op = Geospatial::GeoBase::GeoOp::kTRANSLATE;
+  } else if (rex_function->getName() == "ST_Scale"sv) {
+    op = Geospatial::GeoBase::GeoOp::kSCALE;
+  } else if (rex_function->getName() == "ST_Affine"sv) {
+    op = Geospatial::GeoBase::GeoOp::kAFFINE;
+  } else if (rex_function->getName() == "ST_LineInterpolatePoint"sv) {
+    op = Geospatial::GeoBase::GeoOp::kLINEINTERPOLATEPOINT;
+  } else if (rex_function->getName() == "ST_GeometryN"sv) {
+    op = Geospatial::GeoBase::GeoOp::kGEOMETRYN;
+  } else if (rex_function->getName() == "ST_CollectionExtract"sv) {
+    op = Geospatial::GeoBase::GeoOp::kCOLLECTIONEXTRACT;
   }
 
   Analyzer::ExpressionPtrVector geoargs0{};
@@ -986,8 +1484,22 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateBinaryGeoConstructor(
                    "ST_Intersection"sv,
                    "ST_Difference"sv,
                    "ST_Union"sv,
+                   "ST_Collect"sv,
+                   "ST_SymDifference"sv,
                    "ST_Buffer"sv,
-                   "ST_ConcaveHull"sv)) {
+                   "ST_ConcaveHull"sv,
+                   "ST_InteriorRingN"sv,
+                   "ST_Simplify"sv,
+                   "ST_SimplifyPreserveTopology"sv,
+                   "ST_Rotate"sv,
+                   "ST_SnapToGrid"sv,
+                   "ST_Expand"sv,
+                   "ST_Translate"sv,
+                   "ST_Scale"sv,
+                   "ST_Affine"sv,
+                   "ST_LineInterpolatePoint"sv,
+                   "ST_GeometryN"sv,
+                   "ST_CollectionExtract"sv)) {
     // First arg: geometry
     geoargs0 = translateGeoFunctionArg(rex_function->getOperand(0),
                                        arg0_ti,
@@ -1001,7 +1513,9 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateBinaryGeoConstructor(
   if (func_resolve(rex_function->getName(),
                    "ST_Intersection"sv,
                    "ST_Difference"sv,
-                   "ST_Union"sv)) {
+                   "ST_Union"sv,
+                   "ST_Collect"sv,
+                   "ST_SymDifference"sv)) {
     // Second arg: geometry
     geoargs1 = translateGeoFunctionArg(rex_function->getOperand(1),
                                        arg1_ti,
@@ -1015,21 +1529,126 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateBinaryGeoConstructor(
       throw QueryNotSupported(rex_function->getName() +
                               " geo constructor requires arguments with matching srids");
     }
-  } else if (func_resolve(rex_function->getName(), "ST_Buffer"sv, "ST_ConcaveHull"sv)) {
-    // Second arg: double scalar
-    auto param_expr = translateScalarRex(rex_function->getOperand(1));
+  } else if (func_resolve(rex_function->getName(),
+                            "ST_Buffer"sv,
+                            "ST_ConcaveHull"sv,
+                            "ST_InteriorRingN"sv,
+                            "ST_Simplify"sv,
+                            "ST_SimplifyPreserveTopology"sv,
+                            "ST_Rotate"sv,
+                            "ST_SnapToGrid"sv,
+                            "ST_Expand"sv,
+                            "ST_Translate"sv,
+                            "ST_Scale"sv,
+                            "ST_Affine"sv,
+                            "ST_LineInterpolatePoint"sv,
+                            "ST_GeometryN"sv,
+                            "ST_CollectionExtract"sv)) {
+    // Trailing args: double scalars. Most ops take one; ST_Translate/ST_Scale
+    // take two (x,y). All are packed into geoargs1 — codegenGeoArgs emits
+    // them as consecutive doubles matching the runtime ABI.
     arg1_ti = SQLTypeInfo(kDOUBLE, false);
-    if (param_expr->get_type_info().get_type() != kDOUBLE) {
-      param_expr = param_expr->add_cast(arg1_ti);
+    for (size_t i = 1; i < rex_function->size(); ++i) {
+      auto param_expr = translateScalarRex(rex_function->getOperand(i));
+      if (param_expr->get_type_info().get_type() != kDOUBLE) {
+        param_expr = param_expr->add_cast(arg1_ti);
+      }
+      geoargs1.push_back(param_expr);
     }
-    geoargs1 = {param_expr};
   }
 
   // Record the optional transform request that can be sent by an ecompassing TRANSFORM
   auto srid = ti.get_output_srid();
-  // Build the typeinfo of the constructed geometry
+  // Build the typeinfo of the constructed geometry. Output type fidelity
+  // (batch-5): affine/grid/simplify ops preserve the input type exactly;
+  // InteriorRingN yields LINESTRING. Exception: POINT inputs stay
+  // MULTIPOLYGON-declared for type stability (a degenerate-result
+  // accommodation; fromWkb honors declared non-polygon types but the
+  // static-type system's declared-vs-actual contract is kept simple here).
+  // Set ops and the buffer family keep MULTIPOLYGON — their output type is
+  // input-dependent.
   SQLTypeInfo arg_ti = arg0_ti;
   arg_ti.set_type(kMULTIPOLYGON);
+  if (func_resolve(rex_function->getName(),
+                   "ST_Rotate"sv,
+                   "ST_SnapToGrid"sv,
+                   "ST_Expand"sv,
+                   "ST_Translate"sv,
+                   "ST_Scale"sv,
+                   "ST_Affine"sv,
+                   "ST_Simplify"sv,
+                   "ST_SimplifyPreserveTopology"sv)) {
+    if (arg0_ti.get_type() != kPOINT) {
+      arg_ti.set_type(arg0_ti.get_type());
+    }
+  } else if (func_resolve(rex_function->getName(), "ST_InteriorRingN"sv)) {
+    arg_ti.set_type(kLINESTRING);
+  } else if (func_resolve(rex_function->getName(), "ST_Collect"sv)) {
+    // Pairwise collect: same geometry family -> flat MULTI* of that family.
+    // Mixed families would need GEOMETRYCOLLECTION output — not
+    // representable in this type system.
+    const auto family = [](SQLTypes t) -> SQLTypes {
+      switch (t) {
+        case kPOINT:
+        case kMULTIPOINT:
+          return kMULTIPOINT;
+        case kLINESTRING:
+        case kMULTILINESTRING:
+          return kMULTILINESTRING;
+        case kPOLYGON:
+        case kMULTIPOLYGON:
+          return kMULTIPOLYGON;
+        default:
+          return kNULLT;
+      }
+    };
+    const auto out_type = family(arg0_ti.get_type());
+    if (out_type == kNULLT || family(arg1_ti.get_type()) != out_type) {
+      throw QueryNotSupported(
+          "ST_Collect requires arguments of the same geometry family "
+          "(GEOMETRYCOLLECTION output is not supported)");
+    }
+    arg_ti.set_type(out_type);
+  } else if (func_resolve(rex_function->getName(), "ST_GeometryN"sv)) {
+    // Member type follows the input's multi family; single inputs return
+    // themselves (n=1) so the input type holds there too. GeometryN is
+    // postprocess-bypassed, so honest POINT results are declared as such.
+    if (arg0_ti.get_type() == kMULTIPOINT) {
+      arg_ti.set_type(kPOINT);
+    } else if (arg0_ti.get_type() == kMULTILINESTRING) {
+      arg_ti.set_type(kLINESTRING);
+    } else if (arg0_ti.get_type() == kMULTIPOLYGON) {
+      arg_ti.set_type(kPOLYGON);
+    } else {
+      arg_ti.set_type(arg0_ti.get_type());
+    }
+  } else if (func_resolve(rex_function->getName(), "ST_CollectionExtract"sv)) {
+    // Requested member type -> output multi family. The type scalar is a
+    // literal in virtually all real usage; non-literal defaults to the
+    // PostGIS 1-arg polygon form's declaration.
+    int32_t member_type = 3;
+    if (const auto rex_literal =
+            dynamic_cast<const RexLiteral*>(rex_function->getOperand(1))) {
+      const auto e = translateLiteral(rex_literal);
+      auto ce = std::dynamic_pointer_cast<Analyzer::Constant>(e);
+      if (ce) {
+        if (e->get_type_info().get_type() == kINT) {
+          member_type = ce->get_constval().intval;
+        } else if (e->get_type_info().get_type() == kSMALLINT) {
+          member_type = ce->get_constval().smallintval;
+        } else if (e->get_type_info().get_type() == kTINYINT) {
+          member_type = ce->get_constval().tinyintval;
+        }
+      }
+    }
+    if (member_type == 1) {
+      arg_ti.set_type(kMULTIPOINT);
+    } else if (member_type == 2) {
+      arg_ti.set_type(kMULTILINESTRING);
+    }
+  } else if (func_resolve(rex_function->getName(), "ST_LineInterpolatePoint"sv)) {
+    arg_ti.set_type(kPOINT);
+  }
   arg_ti.set_subtype(kGEOMETRY);
   arg_ti.set_compression(kENCODING_NONE);  // Constructed geometries are not compressed
   arg_ti.set_comp_param(0);
@@ -1056,6 +1675,16 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateUnaryGeoPredicate(
     const RexFunctionOperator* rex_function,
     SQLTypeInfo& ti,
     const bool with_bounds) const {
+  // EMPTY-literal fold (see is_empty_geo_literal): ST_IsEmpty on an EMPTY
+  // literal is TRUE by definition — no GEOS or physical columns needed.
+  // The other unary predicates keep the controlled literal-parse error.
+  if (rex_function->getName() == "ST_IsEmpty"sv &&
+      is_empty_geo_literal(rex_function->getOperand(0))) {
+    ti = SQLTypeInfo(kBOOLEAN, false);
+    Datum d;
+    d.boolval = true;
+    return makeExpr<Analyzer::Constant>(ti, /*is_null=*/false, d);
+  }
 #ifndef ENABLE_GEOS
   throw QueryNotSupported(rex_function->getName() +
                           " geo predicate requires enabled GEOS support");
@@ -1064,9 +1693,16 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateUnaryGeoPredicate(
   auto geoargs =
       translateGeoFunctionArg(rex_function->getOperand(0), arg_ti, false, true, true);
   ti = SQLTypeInfo(kBOOLEAN, false);
-  auto op = (rex_function->getName() == "ST_IsEmpty"sv)
-                ? Geospatial::GeoBase::GeoOp::kISEMPTY
-                : Geospatial::GeoBase::GeoOp::kISVALID;
+  Geospatial::GeoBase::GeoOp op;
+  if (rex_function->getName() == "ST_IsEmpty"sv) {
+    op = Geospatial::GeoBase::GeoOp::kISEMPTY;
+  } else if (rex_function->getName() == "ST_IsValid"sv) {
+    op = Geospatial::GeoBase::GeoOp::kISVALID;
+  } else if (rex_function->getName() == "ST_IsSimple"sv) {
+    op = Geospatial::GeoBase::GeoOp::kISSIMPLE;
+  } else {
+    op = Geospatial::GeoBase::GeoOp::kISRING;
+  }
   return makeExpr<Analyzer::GeoUOper>(op, ti, arg_ti, geoargs);
 }
 
@@ -1074,8 +1710,35 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateBinaryGeoPredicate(
     const RexFunctionOperator* rex_function,
     SQLTypeInfo& ti,
     const bool with_bounds) const {
-  if (rex_function->getName() != "ST_Equals"sv) {
+  Geospatial::GeoBase::GeoOp op;
+  if (rex_function->getName() == "ST_Equals"sv) {
+    op = Geospatial::GeoBase::GeoOp::kEQUALS;
+  } else if (rex_function->getName() == "ST_Touches"sv) {
+    op = Geospatial::GeoBase::GeoOp::kTOUCHES;
+  } else if (rex_function->getName() == "ST_Crosses"sv) {
+    op = Geospatial::GeoBase::GeoOp::kCROSSES;
+  } else if (rex_function->getName() == "ST_Overlaps"sv) {
+    op = Geospatial::GeoBase::GeoOp::kOVERLAPS;
+  } else if (rex_function->getName() == "ST_Covers"sv) {
+    op = Geospatial::GeoBase::GeoOp::kCOVERS;
+  } else if (rex_function->getName() == "ST_CoveredBy"sv) {
+    op = Geospatial::GeoBase::GeoOp::kCOVEREDBY;
+  } else if (rex_function->getName() == "ST_Relate"sv) {
+    op = Geospatial::GeoBase::GeoOp::kRELATE;
+  } else {
     throw QueryNotSupported(rex_function->getName() + " geo predicate is not supported");
+  }
+  // EMPTY-literal fold (see is_empty_geo_literal): every GEOS binary
+  // predicate here is FALSE against an EMPTY operand per PostGIS. ST_Relate
+  // is excluded — its DE-9IM against EMPTY is pattern-dependent, so it keeps
+  // the controlled literal-parse error below.
+  if (op != Geospatial::GeoBase::GeoOp::kRELATE &&
+      (is_empty_geo_literal(rex_function->getOperand(0)) ||
+       is_empty_geo_literal(rex_function->getOperand(1)))) {
+    ti = SQLTypeInfo(kBOOLEAN, false);
+    Datum d;
+    d.boolval = false;
+    return makeExpr<Analyzer::Constant>(ti, /*is_null=*/false, d);
   }
 #ifndef ENABLE_GEOS
   throw QueryNotSupported(rex_function->getName() +
@@ -1087,8 +1750,20 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateBinaryGeoPredicate(
   SQLTypeInfo arg1_ti;
   auto geoargs1 =
       translateGeoFunctionArg(rex_function->getOperand(1), arg1_ti, false, true, true);
+  if (op == Geospatial::GeoBase::GeoOp::kRELATE) {
+    CHECK_EQ(rex_function->size(), size_t(3));
+    // DE-9IM pattern: must be a string literal — it is embedded into the
+    // generated code as a global string constant at codegen time.
+    auto pattern_expr = translateScalarRex(rex_function->getOperand(2));
+    const auto pattern_const = dynamic_cast<const Analyzer::Constant*>(pattern_expr.get());
+    if (!pattern_const || !pattern_const->get_type_info().is_string() ||
+        !pattern_const->get_constval().stringval) {
+      throw QueryNotSupported(
+          "ST_Relate requires a string-literal DE-9IM pattern (e.g. 'T*F**FFF*')");
+    }
+    geoargs1.push_back(pattern_expr);
+  }
   ti = SQLTypeInfo(kBOOLEAN, false);
-  auto op = Geospatial::GeoBase::GeoOp::kEQUALS;
   return makeExpr<Analyzer::GeoBinOper>(op, ti, arg0_ti, arg1_ti, geoargs0, geoargs1);
 }
 
@@ -1101,10 +1776,42 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateUnaryGeoConstructor(
                           " geo constructor requires enabled GEOS support");
 #endif
   Geospatial::GeoBase::GeoOp op = Geospatial::GeoBase::GeoOp::kCONVEXHULL;
+  if (rex_function->getName() == "ST_Boundary"sv) {
+    op = Geospatial::GeoBase::GeoOp::kBOUNDARY;
+  } else if (rex_function->getName() == "ST_PointOnSurface"sv) {
+    op = Geospatial::GeoBase::GeoOp::kPOINTONSURFACE;
+  } else if (rex_function->getName() == "ST_Envelope"sv) {
+    op = Geospatial::GeoBase::GeoOp::kENVELOPE;
+  } else if (rex_function->getName() == "ST_ExteriorRing"sv) {
+    op = Geospatial::GeoBase::GeoOp::kEXTERIORRING;
+  } else if (rex_function->getName() == "ST_MakeValid"sv) {
+    op = Geospatial::GeoBase::GeoOp::kMAKEVALID;
+  } else if (rex_function->getName() == "ST_UnaryUnion"sv) {
+    op = Geospatial::GeoBase::GeoOp::kUNARYUNION;
+  } else if (rex_function->getName() == "ST_LineMerge"sv) {
+    op = Geospatial::GeoBase::GeoOp::kLINEMERGE;
+  } else if (rex_function->getName() == "ST_Polygonize"sv) {
+    op = Geospatial::GeoBase::GeoOp::kPOLYGONIZE;
+  } else if (rex_function->getName() == "ST_CollectionExtract"sv) {
+    op = Geospatial::GeoBase::GeoOp::kCOLLECTIONEXTRACT;
+  } else if (rex_function->getName() == "ST_Reverse"sv) {
+    op = Geospatial::GeoBase::GeoOp::kREVERSE;
+  }
 
   Analyzer::ExpressionPtrVector geoargs0{};
   SQLTypeInfo arg0_ti;
-  if (func_resolve(rex_function->getName(), "ST_ConvexHull"sv)) {
+  if (func_resolve(rex_function->getName(),
+                   "ST_ConvexHull"sv,
+                   "ST_Boundary"sv,
+                   "ST_PointOnSurface"sv,
+                   "ST_Envelope"sv,
+                   "ST_ExteriorRing"sv,
+                   "ST_MakeValid"sv,
+                   "ST_UnaryUnion"sv,
+                   "ST_LineMerge"sv,
+                   "ST_Polygonize"sv,
+                   "ST_CollectionExtract"sv,
+                   "ST_Reverse"sv)) {
     // First arg: geometry
     geoargs0 = translateGeoFunctionArg(rex_function->getOperand(0),
                                        arg0_ti,
@@ -1121,6 +1828,18 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateUnaryGeoConstructor(
   // Build the typeinfo of the constructed geometry
   SQLTypeInfo arg_ti = arg0_ti;
   arg_ti.set_type(kMULTIPOLYGON);
+  if (rex_function->getName() == "ST_ExteriorRing"sv) {
+    arg_ti.set_type(kLINESTRING);
+  } else if (rex_function->getName() == "ST_LineMerge"sv &&
+             IS_GEO_LINE(arg0_ti.get_type())) {
+    // LineMerge preserves the line family: LINESTRING->LINESTRING; a
+    // LINESTRING result under a MULTILINESTRING declaration is the
+    // degenerate multi-of-1 the static-type system already accommodates.
+    arg_ti.set_type(arg0_ti.get_type());
+  } else if (rex_function->getName() == "ST_Reverse"sv) {
+    // Reverse preserves the input type exactly (vertex order only).
+    arg_ti.set_type(arg0_ti.get_type());
+  }
   arg_ti.set_subtype(kGEOMETRY);
   arg_ti.set_compression(kENCODING_NONE);  // Constructed geometries are not compressed
   arg_ti.set_comp_param(0);
@@ -1164,9 +1883,13 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateUnaryGeoFunction(
                               " expects a POLYGON or MULTIPOLYGON");
     }
     CHECK_EQ(geoargs.size(), size_t(1));
-    arg_ti = rex_function->getType();  // TODO: remove
+    // Operand-derived nullability: computed geo (constructors, transforms)
+    // can carry NULL since the Phase 3.2 null-propagation ruling, and
+    // Calcite's inferred return type treats those operands as NOT NULL.
+    auto expr_ti = rex_function->getType();
+    expr_ti.set_notnull(arg_ti.get_notnull());
     return makeExpr<Analyzer::GeoOperator>(
-        rex_function->getType(),
+        expr_ti,
         rex_function->getName(),
         std::vector<std::shared_ptr<Analyzer::Expr>>{geoargs.front()});
   } else if (rex_function->getName() == "ST_NumGeometries"sv) {
@@ -1181,9 +1904,10 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateUnaryGeoFunction(
       throw QueryNotSupported(rex_function->getName() + " expects a geo parameter");
     }
     CHECK_EQ(geoargs.size(), size_t(1));
-    arg_ti = rex_function->getType();  // TODO: remove
+    auto expr_ti = rex_function->getType();
+    expr_ti.set_notnull(arg_ti.get_notnull());
     return makeExpr<Analyzer::GeoOperator>(
-        rex_function->getType(),
+        expr_ti,
         rex_function->getName(),
         std::vector<std::shared_ptr<Analyzer::Expr>>{geoargs.front()});
   } else if (rex_function->getName() == "ST_NPoints"sv) {
@@ -1223,8 +1947,11 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateUnaryGeoFunction(
       throw QueryNotSupported(rex_function->getName() +
                               " expects a POLYGON or MULTIPOLYGON");
     }
+    // Operand-derived nullability (see ST_NRings above).
+    auto expr_ti = rex_function->getType();
+    expr_ti.set_notnull(arg_ti.get_notnull());
     return makeExpr<Analyzer::GeoOperator>(
-        rex_function->getType(),
+        expr_ti,
         rex_function->getName(),
         std::vector<std::shared_ptr<Analyzer::Expr>>{geoargs.front()},
         legacy_transform_srid > 0 ? std::make_optional<int>(legacy_transform_srid)
@@ -1266,13 +1993,9 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateUnaryGeoFunction(
       throw QueryNotSupported(rex_function->getName() + " expects a POINT");
     }
     auto function_ti = rex_function->getType();
-    if (std::dynamic_pointer_cast<Analyzer::GeoOperator>(new_geoargs.front())) {
-      function_ti.set_notnull(false);
-    }
-    if (std::dynamic_pointer_cast<Analyzer::GeoConstant>(new_geoargs.front())) {
-      // TODO(adb): fixup null handling
-      function_ti.set_notnull(true);
-    }
+    // Operand-derived nullability: GeoOperator/GeoBinOper/GeoUOper operands
+    // may carry NULL (Phase 3.2); GeoConstant operands report notnull here.
+    function_ti.set_notnull(arg_expr_ti.get_notnull());
     return makeExpr<Analyzer::GeoOperator>(
         function_ti,
         rex_function->getName(),
@@ -1363,6 +2086,30 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateBinaryGeoFunction(
   auto function_name = rex_function->getName();
   auto return_type = rex_function->getType();
 
+  // EMPTY-literal fold (see is_empty_geo_literal): with an EMPTY operand,
+  // OGC/PostGIS fix the result regardless of the other argument — all
+  // positive predicates (contains/intersects/within/equals/dwithin/
+  // dfullwithin/approx_overlaps/touches-adjacent ops) are FALSE, disjoint
+  // is TRUE, and distances are NULL. Folding to a constant also covers the
+  // ST_Within→Contains, ST_Disjoint→!Intersects, and ST_Equals→Distance
+  // rewrites below, which preserve those outcomes.
+  if (rex_function->size() >= 2 &&
+      (is_empty_geo_literal(rex_function->getOperand(0)) ||
+       is_empty_geo_literal(rex_function->getOperand(1)))) {
+    if (func_resolve(function_name,
+                     "ST_Distance"sv,
+                     "ST_MaxDistance"sv,
+                     "ST_Azimuth"sv,
+                     "ST_LineLocatePoint"sv)) {
+      return makeExpr<Analyzer::Constant>(kDOUBLE, /*is_null=*/true);
+    }
+    Datum d;
+    d.boolval = (function_name == "ST_Disjoint"sv);
+    return makeExpr<Analyzer::Constant>(SQLTypeInfo(kBOOLEAN, /*not_null=*/false),
+                                        /*is_null=*/false,
+                                        d);
+  }
+
   if (function_name == "ST_IntersectsBox"sv) {
     // Bounding box intersection is the only implementation supported for now, only
     // translate bounds
@@ -1421,6 +2168,150 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateBinaryGeoFunction(
         args,
         legacy_transform_srid > 0 ? std::make_optional<int>(legacy_transform_srid)
                                   : std::nullopt);
+  }
+
+  if (function_name == "ST_Azimuth"sv) {
+    // PostGIS contract: both inputs must be POINTs ("Argument must be POINT
+    // geometries"), NULL on coincident inputs, azimuth normalized to
+    // [0, 2*pi) clockwise from the +Y axis. Rewritten over the proven
+    // ST_X/ST_Y operand path:
+    //   az  = Atan2(x_b - x_a, y_b - y_a)
+    //   res = CASE WHEN x_a = x_b AND y_a = y_b THEN NULL
+    //         ELSE az - Floor(az / (2*pi)) * (2*pi) END
+    // NULL operand rows propagate as NULL through ST_X/ST_Y, matching
+    // PostGIS. GEOGRAPHY inputs are rejected: the spheroid azimuth is a
+    // different algorithm, not this planar formula.
+    CHECK_EQ(size_t(2), rex_function->size());
+    std::vector<std::shared_ptr<Analyzer::Expr>> pt_args;
+    std::vector<SQLTypeInfo> pt_tis;
+    for (size_t i = 0; i < 2; i++) {
+      SQLTypeInfo arg_ti;
+      auto exprs = translateGeoFunctionArg(rex_function->getOperand(i),
+                                           arg_ti,
+                                           /*with_bounds=*/false,
+                                           /*expand_geo_col=*/true,
+                                           /*is_projection=*/true,
+                                           /*use_geo_expressions=*/true);
+      if (exprs.size() != size_t(1) || !exprs.front() ||
+          exprs.front()->get_type_info().get_type() != kPOINT) {
+        if (exprs.size() == size_t(1) && exprs.front() &&
+            exprs.front()->get_type_info().get_type() == kNULLT) {
+          // PostGIS: ST_Azimuth(NULL, p) is NULL, not a type error.
+          return makeExpr<Analyzer::Constant>(kDOUBLE, /*is_null=*/true);
+        }
+        throw QueryNotSupported(rex_function->getName() +
+                                " is only valid for point inputs");
+      }
+      pt_args.push_back(exprs.front());
+      pt_tis.push_back(arg_ti);
+    }
+    if ((pt_tis[0].get_subtype() == kGEOGRAPHY) !=
+        (pt_tis[1].get_subtype() == kGEOGRAPHY)) {
+      throw QueryNotSupported(rex_function->getName() +
+                              " accepts either two GEOGRAPHY or two GEOMETRY arguments");
+    }
+    if (pt_tis[0].get_subtype() == kGEOGRAPHY) {
+      throw QueryNotSupported("ST_Azimuth over GEOGRAPHY is not yet supported");
+    }
+    if ((pt_tis[0].get_output_srid() > 0 || pt_tis[1].get_output_srid() > 0) &&
+        pt_tis[0].get_output_srid() != pt_tis[1].get_output_srid()) {
+      throw QueryNotSupported(rex_function->getName() + " cannot accept different SRIDs");
+    }
+    const SQLTypeInfo dbl_ti(kDOUBLE, /*not_null=*/false);
+    auto point_coord = [&](const size_t index, const std::string& coord_name) {
+      return makeExpr<Analyzer::GeoOperator>(
+          dbl_ti,
+          coord_name,
+          std::vector<std::shared_ptr<Analyzer::Expr>>{pt_args[index]});
+    };
+    const auto x_a = point_coord(0, "ST_X");
+    const auto y_a = point_coord(0, "ST_Y");
+    const auto x_b = point_coord(1, "ST_X");
+    const auto y_b = point_coord(1, "ST_Y");
+    const auto azimuth = makeExpr<Analyzer::FunctionOper>(
+        dbl_ti,
+        "Atan2",
+        std::vector<std::shared_ptr<Analyzer::Expr>>{
+            makeExpr<Analyzer::BinOper>(kDOUBLE, kMINUS, kONE, x_b, x_a),
+            makeExpr<Analyzer::BinOper>(kDOUBLE, kMINUS, kONE, y_b, y_a)});
+    Datum two_pi_d;
+    two_pi_d.doubleval = 6.2831853071795864769;
+    const auto two_pi =
+        makeExpr<Analyzer::Constant>(dbl_ti, /*is_null=*/false, two_pi_d);
+    const auto full_turns = makeExpr<Analyzer::FunctionOper>(
+        dbl_ti,
+        "Floor",
+        std::vector<std::shared_ptr<Analyzer::Expr>>{makeExpr<Analyzer::BinOper>(
+            kDOUBLE, kDIVIDE, kONE, azimuth, two_pi)});
+    const auto normalized = makeExpr<Analyzer::BinOper>(
+        kDOUBLE,
+        kMINUS,
+        kONE,
+        azimuth,
+        makeExpr<Analyzer::BinOper>(kDOUBLE, kMULTIPLY, kONE, full_turns, two_pi));
+    const auto coincident = makeExpr<Analyzer::BinOper>(
+        kBOOLEAN,
+        kAND,
+        kONE,
+        makeExpr<Analyzer::BinOper>(kBOOLEAN, kEQ, kONE, x_a, x_b),
+        makeExpr<Analyzer::BinOper>(kBOOLEAN, kEQ, kONE, y_a, y_b));
+    std::list<std::pair<std::shared_ptr<Analyzer::Expr>,
+                        std::shared_ptr<Analyzer::Expr>>>
+        when_list;
+    when_list.emplace_back(coincident,
+                           makeExpr<Analyzer::Constant>(kDOUBLE, /*is_null=*/true));
+    return makeExpr<Analyzer::CaseExpr>(
+        dbl_ti, /*has_agg=*/false, when_list, normalized);
+  }
+
+  if (function_name == "ST_LineLocatePoint"sv) {
+    // PostGIS contract: LINESTRING x POINT -> fraction of the line's
+    // length [0,1] where the point's nearest on-line location lies.
+    // Rides the geo x geo -> scalar Geos_Wkb_Wkb_Scalar entry
+    // (GEOSProjectNormalized); NULL input rows write NULL_DOUBLE.
+    CHECK_EQ(size_t(2), rex_function->size());
+    SQLTypeInfo arg0_ti;
+    SQLTypeInfo arg1_ti;
+    auto geoargs0 = translateGeoFunctionArg(rex_function->getOperand(0),
+                                            arg0_ti,
+                                            /*with_bounds=*/false,
+                                            /*expand_geo_col=*/true,
+                                            /*is_projection=*/true,
+                                            /*use_geo_expressions=*/false);
+    auto geoargs1 = translateGeoFunctionArg(rex_function->getOperand(1),
+                                            arg1_ti,
+                                            /*with_bounds=*/false,
+                                            /*expand_geo_col=*/true,
+                                            /*is_projection=*/true,
+                                            /*use_geo_expressions=*/false);
+    if (arg0_ti.get_type() == kNULLT || arg1_ti.get_type() == kNULLT) {
+      // PostGIS: NULL operand -> NULL, not a type error.
+      return makeExpr<Analyzer::Constant>(kDOUBLE, /*is_null=*/true);
+    }
+    if (arg0_ti.get_type() != kLINESTRING || arg1_ti.get_type() != kPOINT) {
+      throw QueryNotSupported(rex_function->getName() +
+                              " is only valid for LINESTRING and POINT inputs");
+    }
+    if ((arg0_ti.get_subtype() == kGEOGRAPHY) !=
+        (arg1_ti.get_subtype() == kGEOGRAPHY)) {
+      throw QueryNotSupported(rex_function->getName() +
+                              " accepts either two GEOGRAPHY or two GEOMETRY arguments");
+    }
+    if (arg0_ti.get_subtype() == kGEOGRAPHY) {
+      throw QueryNotSupported(
+          "ST_LineLocatePoint over GEOGRAPHY is not yet supported");
+    }
+    if ((arg0_ti.get_output_srid() > 0 || arg1_ti.get_output_srid() > 0) &&
+        arg0_ti.get_output_srid() != arg1_ti.get_output_srid()) {
+      throw QueryNotSupported(rex_function->getName() + " cannot accept different SRIDs");
+    }
+    return makeExpr<Analyzer::GeoBinOper>(
+        Geospatial::GeoBase::GeoOp::kLINELOCATEPOINT,
+        SQLTypeInfo(kDOUBLE, /*not_null=*/false),
+        arg0_ti,
+        arg1_ti,
+        geoargs0,
+        geoargs1);
   }
 
   bool swap_args = false;
@@ -1550,6 +2441,67 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateBinaryGeoFunction(
                             " currently doesn't support this argument combination");
   }
 
+  // Plan-time S2 covering for polygon-literal x point predicates (Phase 4.2
+  // step-4): rasterize the literal into inside/maybe cell-id sets at one S2
+  // level and dispatch to the ST_CVR_* kernel variants, which map each row's
+  // point to its level-L cell and binary-search the two sorted arrays before
+  // deciding whether the exact refine must run. A cell is only "inside" with
+  // zero boundary contact, so verdicts are identical to the uncovered path.
+  heavydb::S2Covering s2_covering;
+  bool use_covering = false;
+  if (func_resolve(function_name, "ST_Contains"sv, "ST_Intersects"sv)) {
+    // After the Within swap above, arg0 is the container slot. For symmetric
+    // Intersects a literal at arg1 is normalized to arg0 below. Restricted to
+    // GEOMETRY at 4326 — the covering grid is a lon/lat tessellation and the
+    // geography subtype has no cartesian predicate to refine through anyway.
+    int lit_pos = -1;
+    for (int i = 0; i < 2; ++i) {
+      const auto& ti = (i == 0) ? arg0_ti : arg1_ti;
+      if (ti.get_type() == kPOLYGON && ti.get_subtype() != kGEOGRAPHY &&
+          ti.get_output_srid() == 4326 &&
+          ti.get_input_srid() == ti.get_output_srid() &&
+          extract_geo_literal_wkt(
+              rex_function->getOperand(swap_args ? 1 - i : i))) {
+        lit_pos = i;
+        break;
+      }
+    }
+    const int pt_pos = 1 - lit_pos;
+    const auto& pt_ti = (pt_pos == 0) ? arg0_ti : arg1_ti;
+    if (lit_pos >= 0 && pt_ti.get_type() == kPOINT &&
+        (lit_pos == 0 || function_name == "ST_Intersects"sv)) {
+      const auto wkt = extract_geo_literal_wkt(
+          rex_function->getOperand(swap_args ? 1 - lit_pos : lit_pos));
+      CHECK(wkt);
+      if (lit_pos == 1) {
+        // Intersects is symmetric — move the literal into the arg0 slot the
+        // covering kernels expect (mirrors the compressed-coords swap below).
+        std::swap(geoargs0, geoargs1);
+        std::swap(arg0_ti, arg1_ti);
+        geoargs.clear();
+        geoargs.insert(geoargs.end(), geoargs0.begin(), geoargs0.end());
+        geoargs.insert(geoargs.end(), geoargs1.begin(), geoargs1.end());
+      }
+      std::vector<double> coords;
+      std::vector<double> bounds;
+      std::vector<int> ring_sizes;
+      std::vector<int> poly_rings;
+      SQLTypeInfo cov_ti;
+      cov_ti.set_output_srid(arg0_ti.get_output_srid());
+      if (Geospatial::GeoTypesFactory::getGeoColumns(
+              *wkt,
+              cov_ti,
+              coords,
+              bounds,
+              ring_sizes,
+              poly_rings,
+              /*validate_with_geos_if_available=*/false)) {
+        use_covering = heavydb::s2_covering_build(
+            coords, ring_sizes, /*max_cells=*/512, s2_covering);
+      }
+    }
+  }
+
   auto can_use_compressed_coords = [](const SQLTypeInfo& i0_ti,
                                       const Analyzer::ExpressionPtrVector& i0_operands,
                                       const SQLTypeInfo& i1_ti,
@@ -1566,13 +2518,15 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateBinaryGeoFunction(
             i0_ti.get_compression() == i1_ti.get_compression() &&
             i1_ti.get_input_srid() == i1_ti.get_output_srid());
   };
-  if (g_enable_geo_ops_on_uncompressed_coords && function_name == "ST_Contains"sv) {
+  if (!use_covering && g_enable_geo_ops_on_uncompressed_coords &&
+      function_name == "ST_Contains"sv) {
     if (can_use_compressed_coords(arg0_ti, geoargs0, arg1_ti, geoargs1)) {
       // Switch to Contains implementation working directly on uncompressed coords
       function_name = "ST_cContains";
     }
   }
-  if (g_enable_geo_ops_on_uncompressed_coords && function_name == "ST_Intersects"sv) {
+  if (!use_covering && g_enable_geo_ops_on_uncompressed_coords &&
+      function_name == "ST_Intersects"sv) {
     if (can_use_compressed_coords(arg0_ti, geoargs0, arg1_ti, geoargs1)) {
       // Switch to Intersects implementation working directly on uncompressed coords
       function_name = "ST_cIntersects";
@@ -1590,6 +2544,12 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateBinaryGeoFunction(
 
   std::string specialized_geofunc{function_name + suffix(arg0_ti.get_type()) +
                                   suffix(arg1_ti.get_type())};
+  if (use_covering) {
+    // "ST_Contains" -> "ST_CVR_Contains_Polygon_Point" — fixed shape because
+    // the covering path always normalizes to literal POLYGON arg0 x POINT arg1.
+    specialized_geofunc =
+        "ST_CVR_"s + function_name.substr(3) + "_Polygon_Point"s;
+  }
 
   if (arg0_ti.get_subtype() == kGEOGRAPHY && arg0_ti.get_output_srid() == 4326) {
     // Need to call geodesic runtime functions
@@ -1639,6 +2599,33 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateBinaryGeoFunction(
   output_srid.intval = arg0_ti.get_output_srid();
   geoargs.push_back(makeExpr<Analyzer::Constant>(kINT, false, output_srid));
 
+  if (use_covering) {
+    // Trailing ST_CVR_* args: sorted cell-id arrays (inside, maybe) packed
+    // as TINYINT bytes + the covering level. These ride the same
+    // array-constant codegen path as the literal's coord/ring arrays.
+    for (const auto* ids : {&s2_covering.inside_ids, &s2_covering.maybe_ids}) {
+      // Literal-array codegen supports no BIGINT subtype — pack each 64-bit
+      // cell id as 8 TINYINT bytes (little-endian, the same byte-level
+      // convention compressed-coord literals use); the kernel reinterprets.
+      std::list<std::shared_ptr<Analyzer::Expr>> id_exprs;
+      for (const auto id : *ids) {
+        const auto* bytes = reinterpret_cast<const uint8_t*>(&id);
+        for (size_t b = 0; b < sizeof(int64_t); ++b) {
+          Datum d;
+          d.tinyintval = static_cast<int8_t>(bytes[b]);
+          id_exprs.push_back(makeExpr<Analyzer::Constant>(kTINYINT, false, d));
+        }
+      }
+      SQLTypeInfo arr_ti = SQLTypeInfo(kARRAY, true);
+      arr_ti.set_subtype(kTINYINT);
+      arr_ti.set_size(ids->size() * sizeof(int64_t));
+      geoargs.push_back(makeExpr<Analyzer::Constant>(arr_ti, false, id_exprs));
+    }
+    Datum lvl;
+    lvl.intval = s2_covering.level;
+    geoargs.push_back(makeExpr<Analyzer::Constant>(kINT, false, lvl));
+  }
+
   // Some geo distance functions will be injected with a short-circuit threshold.
   // Threshold value would come from Geo comparison operations or from other outer
   // geo operations, e.g. ST_DWithin
@@ -1675,6 +2662,20 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateBinaryGeoFunction(
 std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateTernaryGeoFunction(
     const RexFunctionOperator* rex_function) const {
   CHECK_EQ(size_t(3), rex_function->size());
+
+  // EMPTY-literal fold (see is_empty_geo_literal): ST_DWithin/ST_DFullyWithin
+  // against an EMPTY geometry are FALSE per PostGIS. Folded here — not in
+  // translateBinaryGeoFunction — because this caller wraps the distance in a
+  // numeric comparison and a folded bool would type-mismatch it.
+  if (func_resolve(rex_function->getName(), "ST_DWithin"sv, "ST_DFullyWithin"sv) &&
+      (is_empty_geo_literal(rex_function->getOperand(0)) ||
+       is_empty_geo_literal(rex_function->getOperand(1)))) {
+    Datum d;
+    d.boolval = false;
+    return makeExpr<Analyzer::Constant>(SQLTypeInfo(kBOOLEAN, /*not_null=*/false),
+                                        /*is_null=*/false,
+                                        d);
+  }
 
   auto distance_expr = translateScalarRex(rex_function->getOperand(2));
   const auto& distance_ti = SQLTypeInfo(kDOUBLE, false);

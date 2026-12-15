@@ -29,25 +29,36 @@ class StartEndPoint : public Codegen {
     CHECK_EQ(pos_lvs.size(), size());
     // TODO: add null handling
     if (arg_lvs.size() == size_t(1)) {
-      // col byte stream from column on disk
+      // col byte stream from column on disk, or flatbuffer operand blob
       auto operand = getOperand(0);
       CHECK(operand);
       const auto& geo_ti = operand->get_type_info();
       CHECK(geo_ti.get_type() == kLINESTRING);
 
+      const bool uses_flatbuffer = geo_ti.usesFlatBuffer();
       std::vector<llvm::Value*> array_operand_lvs;
-      array_operand_lvs.push_back(
-          cgen_state->emitExternalCall("array_buff",
-                                       llvm::Type::getInt8PtrTy(cgen_state->context_),
-                                       {arg_lvs.front(), pos_lvs.front()}));
+      std::vector<llvm::Value*> buff_args{arg_lvs.front(), pos_lvs.front()};
+      if (uses_flatbuffer) {
+        buff_args.push_back(cgen_state->llInt(int64_t(0)));
+      }
+      array_operand_lvs.push_back(cgen_state->emitExternalCall(
+          uses_flatbuffer ? "flatbuffer_geo_buff" : "array_buff",
+          llvm::Type::getInt8PtrTy(cgen_state->context_),
+          buff_args));
       const bool is_nullable = !geo_ti.get_notnull();
-      std::string size_fn_name = "array_size";
+      std::string size_fn_name = uses_flatbuffer ? "flatbuffer_geo_size" : "array_size";
       if (is_nullable) {
         size_fn_name += "_nullable";
       }
       uint32_t elem_sz = 1;  // TINYINT coords array
-      std::vector<llvm::Value*> array_sz_args{
-          arg_lvs.front(), pos_lvs.front(), cgen_state->llInt(log2_bytes(elem_sz))};
+      std::vector<llvm::Value*> array_sz_args{arg_lvs.front(), pos_lvs.front()};
+      if (uses_flatbuffer) {
+        // (buf, pos, slot, elem_log_sz[, null_val])
+        array_sz_args.push_back(cgen_state->llInt(int64_t(0)));
+        array_sz_args.push_back(cgen_state->llInt(int32_t(0)));
+      } else {
+        array_sz_args.push_back(cgen_state->llInt(log2_bytes(elem_sz)));
+      }
       if (is_nullable) {
         array_sz_args.push_back(
             cgen_state->llInt(static_cast<int32_t>(inline_int_null_value<int32_t>())));
@@ -82,11 +93,16 @@ class StartEndPoint : public Codegen {
     }
     CHECK_GT(elem_size_bytes, 0);
     const bool is_end_point = getName() == "ST_EndPoint";
-    const auto num_elements_lv =
-        builder.CreateSDiv(args.back(), cgen_state->llInt(elem_size_bytes));
+    // args.back() is the coord byte size: i32 for on-disk/literal streams
+    // but i64 for computed-geometry results — emit constants in its type or
+    // the sdiv/sub operands mismatch and module verification aborts.
+    const auto size_ty = args.back()->getType();
+    const auto num_elements_lv = builder.CreateSDiv(
+        args.back(), llvm::ConstantInt::get(size_ty, elem_size_bytes));
     const auto index_lv =
-        is_end_point ? builder.CreateSub(num_elements_lv, cgen_state->llInt(int32_t(2)))
-                     : cgen_state->llInt(int32_t(0));
+        is_end_point
+            ? builder.CreateSub(num_elements_lv, llvm::ConstantInt::get(size_ty, 2))
+            : llvm::ConstantInt::get(size_ty, 0);
     auto array_offset_lv = builder.CreateGEP(
         array_buff_cast->getType()->getScalarType()->getPointerElementType(),
         array_buff_cast,
