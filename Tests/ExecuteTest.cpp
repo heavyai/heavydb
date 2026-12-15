@@ -15037,6 +15037,85 @@ TEST_F(Select, ForeignKeyJoinEliminationPreservesLimitedKeyDomain) {
   ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(run_multiple_agg(query, dt), {{1}}));
 }
 
+TEST_F(Select, PairedStatsCountsOnlyKeyPreservingLookups) {
+  const auto drop = [] {
+    for (const auto* table :
+         {"psc_fact", "psc_value", "psc_region", "psc_key", "psc_many", "psc_regions"}) {
+      run_ddl_statement(std::string("DROP TABLE IF EXISTS ") + table + ";");
+    }
+  };
+  drop();
+  ScopeGuard cleanup = [&] { drop(); };
+  run_ddl_statement("CREATE TABLE psc_fact(k INT, v INT, a INT, b INT);");
+  run_ddl_statement(
+      "CREATE TABLE psc_value(v INT NOT NULL, region_id INT, g INT, allowed INT, "
+      "CONSTRAINT psc_value_pk PRIMARY KEY (v));");
+  run_ddl_statement(
+      "CREATE TABLE psc_region(id INT NOT NULL, ok INT, "
+      "CONSTRAINT psc_region_pk PRIMARY KEY (id));");
+  run_ddl_statement(
+      "CREATE TABLE psc_key(k INT NOT NULL, ok INT, "
+      "CONSTRAINT psc_key_pk PRIMARY KEY (k));");
+  run_ddl_statement("CREATE TABLE psc_many(k INT, ok INT);");
+  run_ddl_statement("CREATE TABLE psc_regions(id INT, ok INT);");
+  constexpr auto cpu = ExecutorDeviceType::CPU;
+  run_multiple_agg("INSERT INTO psc_value VALUES (10,1,7,5),(20,2,8,5),(30,1,9,4);", cpu);
+  run_multiple_agg("INSERT INTO psc_region VALUES (1,1),(2,0);", cpu);
+  run_multiple_agg("INSERT INTO psc_regions VALUES (1,1),(1,1),(2,0);", cpu);
+  run_multiple_agg("INSERT INTO psc_key VALUES (1,1),(2,1),(3,1),(4,0),(5,1),(7,1);",
+                   cpu);
+  run_multiple_agg(
+      "INSERT INTO psc_many VALUES (1,1),(1,1),(2,1),(3,1),(4,0),(5,1),(7,1);", cpu);
+  // Key 1 has two qualifying rows, plus a NULL value. Key 2 has a second
+  // qualifying value even though its region fails the outer filter. Key 3 has
+  // no other value, 4 fails the key filter, 5 contributes once, 6 is absent
+  // from the key table and 7 fails only the region filter.
+  run_multiple_agg(
+      "INSERT INTO psc_fact VALUES "
+      "(1,10,5,0),(1,10,6,0),(1,20,0,0),(1,NULL,5,0),"
+      "(2,10,5,0),(2,20,5,0),(3,10,5,0),"
+      "(4,10,5,0),(4,20,0,0),(5,30,5,0),(5,10,0,0),"
+      "(6,30,5,0),(6,20,0,0),(7,20,5,0),(7,10,0,0);",
+      cpu);
+
+  const auto check = [](const std::string& keys,
+                        const std::string& regions,
+                        const std::string& extra,
+                        bool fused,
+                        const std::vector<std::vector<int64_t>>& expected) {
+    const std::string sql =
+        "SELECT d.g, COUNT(*) FROM psc_value d, psc_fact x, " + keys + " p, " + regions +
+        " r WHERE d.v=x.v AND p.k=x.k AND p.ok=1 "
+        "AND x.a>x.b AND d.region_id=r.id AND r.ok=1 " +
+        extra +
+        " AND EXISTS (SELECT 1 FROM psc_fact y WHERE y.k=x.k AND y.v<>x.v)"
+        " AND NOT EXISTS (SELECT 1 FROM psc_fact z WHERE z.k=x.k AND z.v<>x.v "
+        "AND z.a>z.b) GROUP BY d.g;";
+    SCOPED_TRACE(sql);
+    const auto row =
+        QR::get()->getCalcitePlan(sql, false, false, false)->getNextRow(true, false);
+    ASSERT_EQ(size_t(1), row.size());
+    const auto plan = boost::get<std::string>(v<NullableString>(row[0]));
+    EXPECT_EQ(fused, plan.find("filtered_count=[SUM(") != std::string::npos) << plan;
+    for (const auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+      SKIP_NO_GPU();
+      ASSERT_NO_FATAL_FAILURE(
+          assertInt64RowSetEqual(run_multiple_agg(sql, dt), expected));
+    }
+  };
+  for (const bool rewrites : {false, true}) {
+    for (const bool trust : {false, true}) {
+      ExperimentalConstraintTrustTestMode mode(rewrites, trust);
+      check("psc_key", "psc_region", "", rewrites && trust, {{7, 2}, {9, 1}});
+    }
+  }
+  ExperimentalConstraintTrustTestMode mode(true, true);
+  check("psc_many", "psc_region", "", false, {{7, 4}, {9, 1}});
+  check("psc_key", "psc_regions", "", false, {{7, 4}, {9, 2}});
+  check("psc_key", "psc_region", "AND x.a=5", false, {{7, 1}, {9, 1}});
+  check("psc_key", "psc_region", "AND x.a=d.allowed", false, {{7, 1}});
+}
+
 class ResultReductionPipelineTimeoutTestMode {
  public:
   ResultReductionPipelineTimeoutTestMode()

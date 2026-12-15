@@ -53,6 +53,7 @@ import org.apache.calcite.rex.RexUtil;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.fun.SqlStdOperatorTable;
 import org.apache.calcite.sql.type.SqlTypeName;
+import org.apache.calcite.sql.type.SqlTypeUtil;
 import org.apache.calcite.schema.Table;
 import org.apache.calcite.tools.RelBuilder;
 import org.apache.calcite.tools.RelBuilderFactory;
@@ -61,10 +62,13 @@ import org.apache.calcite.util.ImmutableBitSet;
 import com.google.common.collect.ImmutableList;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * Merges paired different-value existence tests into one per-key stats join.
@@ -682,7 +686,9 @@ public class HeavyDBPairedDifferentValueStatsRule extends RelOptRule {
           Project project,
           PairedDifferentValueShape shape) {
     final ValueLookup valueLookup = createValueLookup(shape);
-    if (valueLookup == null || !baseRowsMatchFilteredPredicate(shape, valueLookup) ||
+    if (valueLookup == null ||
+            !(baseRowsMatchFilteredPredicate(shape, valueLookup) ||
+                    lookupJoinsPreserveFilteredCount(shape, valueLookup)) ||
             !areColumnsUnique(valueLookup.rel, ImmutableBitSet.of(valueLookup.keyIndex))) {
       return null;
     }
@@ -872,6 +878,11 @@ public class HeavyDBPairedDifferentValueStatsRule extends RelOptRule {
     if (!joined) {
       return false;
     }
+    return sameFilteredPredicates(shape, local);
+  }
+
+  private static boolean sameFilteredPredicates(
+          PairedDifferentValueShape shape, List<RexNode> local) {
     final RexNode basePredicate = RexUtil.composeConjunction(
             shape.statsScan.getCluster().getRexBuilder(), local, false);
     final RexNode requiredPredicate = RexUtil.composeConjunction(
@@ -882,6 +893,102 @@ public class HeavyDBPairedDifferentValueStatsRule extends RelOptRule {
     return basePredicate != null &&
             conjunctionContainsAll(basePredicate, requiredPredicate) &&
             conjunctionContainsAll(requiredPredicate, basePredicate);
+  }
+
+  // The key set witnesses at least one surviving candidate. When the filtered
+  // extrema agree, all counted rows for that key have the same non-null value.
+  // They therefore match the same lookup rows, provided those rows are unique
+  // and the remaining predicates depend only on this (key, value) pair.
+  private static boolean lookupJoinsPreserveFilteredCount(
+          PairedDifferentValueShape shape, ValueLookup lookup) {
+    final TableScan fact = candidateStatsScan(shape);
+    final RelNode base = unwrap(shape.baseRel);
+    if (fact == null || !(base instanceof Filter) || !(lookup.root instanceof TableScan)) {
+      return false;
+    }
+    final Filter filter = (Filter) base;
+    final RelNode input = filter.getInput();
+    final Set<TableScan> remaining = Collections.newSetFromMap(new IdentityHashMap<>());
+    if (!collectProductScans(input, remaining) || !remaining.remove(fact)) {
+      return false;
+    }
+    final List<RexNode> local = new ArrayList<>();
+    final List<ColumnPair> edges = new ArrayList<>();
+    boolean matchesValue = false;
+    for (RexNode term : RelOptUtil.conjunctions(filter.getCondition())) {
+      final RexNode predicate = rewriteRexToExactScan(term, input, fact);
+      if (predicate != null) {
+        local.add(predicate);
+        continue;
+      }
+      final RexInputRef[] pair = equalityInputRefs(term);
+      final boolean integerEquality = pair != null &&
+              SqlTypeUtil.isIntType(pair[0].getType()) &&
+              pair[0].getType().getSqlTypeName() == pair[1].getType().getSqlTypeName();
+      // A lookup-only filter is constant for a fixed pair. A mixed term
+      // must be a direct equality on the fact key or value.
+      for (int index : RelOptUtil.InputFinder.bits(term)) {
+        final ColumnSource source = traceColumn(input, index);
+        if (source == null) {
+          return false;
+        }
+        final boolean keyOrValue =
+                index == shape.baseKeyIndex || index == shape.baseValueIndex;
+        if (source.scan == fact && !(integerEquality && keyOrValue)) {
+          return false;
+        }
+      }
+      if (!integerEquality) {
+        continue;
+      }
+      final ColumnSource left = traceColumn(input, pair[0].getIndex());
+      final ColumnSource right = traceColumn(input, pair[1].getIndex());
+      edges.add(new ColumnPair(left, right));
+      matchesValue |= (pair[0].getIndex() == shape.baseValueIndex &&
+                              sameColumn(right, lookup.source)) ||
+              (pair[1].getIndex() == shape.baseValueIndex &&
+                      sameColumn(left, lookup.source));
+    }
+    if (!matchesValue || !sameFilteredPredicates(shape, local)) {
+      return false;
+    }
+    // Propagate from the fact scan only across edges with a unique far end.
+    int previous;
+    do {
+      previous = remaining.size();
+      for (ColumnPair edge : edges) {
+        final boolean needLeft = remaining.contains(edge.left.scan);
+        if (needLeft == remaining.contains(edge.right.scan)) {
+          continue;
+        }
+        final ColumnSource next = needLeft ? edge.left : edge.right;
+        if (areColumnsUnique(next.scan, ImmutableBitSet.of(next.index))) {
+          remaining.remove(next.scan);
+        }
+      }
+    } while (remaining.size() < previous && !remaining.isEmpty());
+    return remaining.isEmpty();
+  }
+
+  private static boolean collectProductScans(RelNode rel, Set<TableScan> scans) {
+    final RelNode node = unwrap(rel);
+    if (node instanceof TableScan) {
+      return scans.add((TableScan) node);
+    }
+    if (!(node instanceof MultiJoin)) {
+      return false;
+    }
+    final MultiJoin join = (MultiJoin) node;
+    if (!isInnerEquivalenceMultiJoin(join) || !hasConcatenatedInputRowType(join) ||
+            !allMultiJoinPredicates(join).isEmpty()) {
+      return false;
+    }
+    for (RelNode child : join.getInputs()) {
+      if (!collectProductScans(child, scans)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   private static TableScan candidateStatsScan(PairedDifferentValueShape shape) {
