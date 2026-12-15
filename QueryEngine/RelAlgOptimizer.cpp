@@ -1215,16 +1215,16 @@ std::optional<size_t> pick_always_live_col_idx(const RelAlgNode* node) {
     auto rex_ins = collector.visit(join->getCondition());
     if (!rex_ins.empty()) {
       const auto lhs = join->getInput(0);
-      const auto rhs = join->getInput(1);
+      const bool semi_or_anti =
+          join->getJoinType() == JoinType::SEMI || join->getJoinType() == JoinType::ANTI;
       std::optional<size_t> first;
       for (const auto& ref : rex_ins) {
         const auto source = ref.getSourceNode();
-        if (source != lhs && (source != rhs || join->getJoinType() == JoinType::SEMI ||
-                              join->getJoinType() == JoinType::ANTI)) {
+        if (semi_or_anti && source != lhs) {
           continue;
         }
-        const size_t idx = (source == lhs ? 0 : lhs->size()) + ref.getIndex();
-        if (!first || idx < *first) {
+        const auto idx = input_column_to_join_output(join, source, ref.getIndex());
+        if (idx && (!first || *idx < *first)) {
           first = idx;
         }
       }
