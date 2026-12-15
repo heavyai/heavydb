@@ -421,6 +421,119 @@ TEST_F(JoinNormalizationTest, ForeignKeyRemovalRebindsTheNextJoinOrKeepsBothUnio
   }
 }
 
+TEST_F(JoinNormalizationTest, FilterPreservesColumnOrderAcrossChainedProjects) {
+  auto& catalog = getCatalog();
+  auto scan =
+      std::make_shared<RelScan>(catalog.getMetadataForTable("join_norm_dim", false),
+                                std::vector<std::string>{"id", "z", "h"},
+                                catalog);
+  const auto project = [](const std::shared_ptr<RelAlgNode>& input,
+                          std::initializer_list<size_t> indices,
+                          const std::vector<std::string>& fields) {
+    std::vector<std::unique_ptr<const RexScalar>> exprs;
+    for (auto index : indices) {
+      exprs.emplace_back(std::make_unique<RexInput>(input.get(), index));
+    }
+    return std::make_shared<RelProject>(exprs, fields, input);
+  };
+  const std::vector<std::string> order{"h", "id", "z"};
+  const auto filter_not_null = [](const std::shared_ptr<RelAlgNode>& input, size_t col) {
+    std::vector<std::unique_ptr<const RexScalar>> args;
+    args.emplace_back(std::make_unique<RexInput>(input.get(), col));
+    std::unique_ptr<const RexScalar> condition =
+        std::make_unique<RexOperator>(kISNOTNULL, args, SQLTypeInfo(kBOOLEAN, true));
+    return std::make_shared<RelFilter>(condition, input);
+  };
+  const auto check_filter =
+      [](const RelFilter* filter, const RelAlgNode* source, size_t col) {
+        ASSERT_EQ(source, filter->getInput(0));
+        const auto* op = dynamic_cast<const RexOperator*>(filter->getCondition());
+        ASSERT_NE(nullptr, op);
+        const auto* ref = dynamic_cast<const RexInput*>(op->getOperand(0));
+        ASSERT_NE(nullptr, ref);
+        EXPECT_EQ(source, ref->getSourceNode());
+        EXPECT_EQ(col, ref->getIndex());
+      };
+  for (int copies : {0, 1, 2}) {
+    SCOPED_TRACE(copies);
+    std::vector<std::shared_ptr<RelAlgNode>> nodes{scan, project(scan, {2, 0, 1}, order)};
+    for (int i = 0; i < copies; ++i) {
+      nodes.push_back(project(nodes.back(), {0, 1, 2}, order));
+    }
+    auto filter = filter_not_null(nodes.back(), 2);
+    auto result = project(filter, {1, 0}, {"id", "h"});
+    nodes.push_back(filter);
+    nodes.push_back(result);
+
+    eliminate_identical_copy(nodes);
+
+    check_filter(filter.get(), scan.get(), 1);
+    for (size_t i = 0; i < 2; ++i) {
+      const auto* ref = dynamic_cast<const RexInput*>(result->getProjectAt(i));
+      ASSERT_NE(nullptr, ref);
+      EXPECT_EQ(filter.get(), ref->getSourceNode());
+      EXPECT_EQ(i == 0 ? 0u : 2u, ref->getIndex());
+    }
+  }
+
+  // A filter between projects passes the permutation on to the copy.
+  for (bool sort : {false, true}) {
+    SCOPED_TRACE(sort);
+    auto reorder = project(scan, {2, 0, 1}, order);
+    auto first = filter_not_null(reorder, 0);
+    auto copy = project(first, {0, 1, 2}, order);
+    std::vector<std::shared_ptr<RelAlgNode>> nodes{scan, reorder, first, copy};
+    if (sort) {
+      std::vector<SortField> keys{
+          {0, SortDirection::Ascending, NullSortedPosition::Last}};
+      auto sorted = std::make_shared<RelSort>(keys, std::nullopt, 0, copy);
+      nodes.push_back(sorted);
+      eliminate_identical_copy(nodes);
+      EXPECT_EQ(copy.get(), sorted->getInput(0));
+      const auto* h = dynamic_cast<const RexInput*>(copy->getProjectAt(0));
+      ASSERT_NE(nullptr, h);
+      EXPECT_EQ(2u, h->getIndex());
+    } else {
+      auto second = filter_not_null(copy, 2);
+      auto result = project(second, {1}, {"id"});
+      nodes.push_back(second);
+      nodes.push_back(result);
+      eliminate_identical_copy(nodes);
+      check_filter(second.get(), first.get(), 1);
+      const auto* id = dynamic_cast<const RexInput*>(result->getProjectAt(0));
+      ASSERT_NE(nullptr, id);
+      EXPECT_EQ(0u, id->getIndex());
+    }
+    check_filter(first.get(), scan.get(), 2);
+  }
+
+  // GROUP BY uses the leading column; keep a project to put h there.
+  auto reorder = project(scan, {2, 0, 1}, order);
+  auto copy = project(reorder, {0, 1, 2}, order);
+  std::vector<std::unique_ptr<const RexAgg>> aggs;
+  auto group =
+      std::make_shared<RelAggregate>(1, aggs, std::vector<std::string>{"h"}, copy);
+  std::vector<std::shared_ptr<RelAlgNode>> nodes{scan, reorder, copy, group};
+  eliminate_identical_copy(nodes);
+  const auto* input = dynamic_cast<const RelProject*>(group->getInput(0));
+  ASSERT_NE(nullptr, input);
+  const auto* h = dynamic_cast<const RexInput*>(input->getProjectAt(0));
+  ASSERT_NE(nullptr, h);
+  EXPECT_EQ(scan.get(), h->getSourceNode());
+  EXPECT_EQ(2u, h->getIndex());
+}
+
+TEST_F(JoinNormalizationTest, FilteredReorderedColumnsReturnTheirOwnValues) {
+  for (bool rewrites : {false, true}) {
+    SCOPED_TRACE(rewrites);
+    setRewrites(rewrites);
+    sqlAndCompareResult(
+        "SELECT id, h FROM (SELECT * FROM (SELECT h, id, z FROM join_norm_dim) d) c "
+        "WHERE z IN (100, 301, 500) ORDER BY id;",
+        {{i(1), "u"}, {i(3), "v"}, {i(5), "w"}});
+  }
+}
+
 TEST_F(JoinNormalizationTest, EmptyProjectionKeepsOnlyRightCardinalityInput) {
   auto& catalog = getCatalog();
   const std::vector<std::string> fields{"id", "z"};
