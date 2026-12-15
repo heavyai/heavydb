@@ -97,7 +97,7 @@ public class HeavyDBKeyPreservingAggregateRule extends RelOptRule {
           new HeavyDBKeyPreservingAggregateRule(RelFactories.LOGICAL_BUILDER);
 
   public HeavyDBKeyPreservingAggregateRule(RelBuilderFactory relBuilderFactory) {
-    super(operand(Aggregate.class, operand(Project.class, operand(Join.class, any()))),
+    super(operand(Aggregate.class, operand(Project.class, any())),
             relBuilderFactory,
             "HeavyDBKeyPreservingAggregateRule");
   }
@@ -106,14 +106,29 @@ public class HeavyDBKeyPreservingAggregateRule extends RelOptRule {
   public void onMatch(RelOptRuleCall call) {
     final Aggregate aggregate = call.rel(0);
     final Project project = call.rel(1);
-    final Join join = call.rel(2);
+    final RelNode input = unwrap(project.getInput());
+    final Filter filter = input instanceof Filter ? (Filter) input : null;
+    final Join join;
+    if (input instanceof Join) {
+      join = (Join) input;
+    } else if (filter != null && project.getHints().isEmpty()
+            && project.getVariablesSet().isEmpty() && aggregate.getHints().isEmpty()) {
+      join = HeavyDBJoinTreeKeysetReductionRule.joinBelowSeed(filter,
+              c -> SqlKind.BINARY_COMPARISON.contains(c.getKind()) ||
+                      c.getKind() == SqlKind.SEARCH);
+      if (join == null || join.getJoinType() != JoinRelType.INNER) {
+        return;
+      }
+    } else {
+      return;
+    }
     if (!RelOptUtil.getVariablesUsed(aggregate).isEmpty() ||
             !isDeterministicRel(aggregate)) {
       return;
     }
 
     final PrecomputedRewrite precomputedRewrite =
-            analyzePrecomputedAggregate(aggregate, project, join);
+            filter == null ? analyzePrecomputedAggregate(aggregate, project, join) : null;
     if (precomputedRewrite != null) {
       final RelNode replacement = createPrecomputedReplacement(
               call.builder(), aggregate, precomputedRewrite, call.getMetadataQuery());
@@ -123,13 +138,25 @@ public class HeavyDBKeyPreservingAggregateRule extends RelOptRule {
       }
     }
 
-    final Rewrite rewrite = analyze(call.getMetadataQuery(), aggregate, project, join);
-    if (rewrite == null) {
+    final FlattenedJoin flattened = flatten(join);
+    if (flattened == null || flattened.inputs.size() < 2) {
+      return;
+    }
+    if (filter != null) {
+      // Only identity projections were crossed. Preserve the original ordinals
+      // and let the same join analysis assign each predicate to its input.
+      flattened.conditions.addAll(RelOptUtil.conjunctions(filter.getCondition()));
+    }
+    final Rewrite rewrite = analyze(call.getMetadataQuery(), aggregate, project, flattened);
+    // Only computed arguments get the pre-aggregation semi join below. Without
+    // it a selective dimension filter could leave unrelated fact groups in SUM.
+    if (rewrite == null || (filter != null && rewrite.sumExpression instanceof RexInputRef)) {
       return;
     }
 
     final RelNode replacement =
-            createReplacement(call.builder(), aggregate, rewrite, call.getMetadataQuery());
+            createReplacement(call.builder(), aggregate, rewrite, flattened,
+                    call.getMetadataQuery());
     if (replacement != null) {
       call.transformTo(replacement);
     }
@@ -471,7 +498,7 @@ public class HeavyDBKeyPreservingAggregateRule extends RelOptRule {
   private static Rewrite analyze(RelMetadataQuery mq,
           Aggregate aggregate,
           Project project,
-          Join join) {
+          FlattenedJoin flattened) {
     if (aggregate.getGroupType() != Aggregate.Group.SIMPLE ||
             aggregate.getGroupCount() < 2 ||
             aggregate.getAggCallList().size() != 1) {
@@ -491,11 +518,6 @@ public class HeavyDBKeyPreservingAggregateRule extends RelOptRule {
 
     final int sumProjectIndex = aggregateCall.getArgList().get(0);
     if (sumProjectIndex < 0 || sumProjectIndex >= project.getProjects().size()) {
-      return null;
-    }
-
-    final FlattenedJoin flattened = flatten(join);
-    if (flattened == null || flattened.inputs.size() < 2) {
       return null;
     }
 
@@ -723,13 +745,8 @@ public class HeavyDBKeyPreservingAggregateRule extends RelOptRule {
   private static RelNode createReplacement(RelBuilder relBuilder,
           Aggregate aggregate,
           Rewrite rewrite,
+          FlattenedJoin flattened,
           RelMetadataQuery mq) {
-    final Project aggregateProject = (Project) unwrap(aggregate.getInput());
-    final FlattenedJoin flattened = flatten((Join) unwrap(aggregateProject.getInput()));
-    if (flattened == null) {
-      return null;
-    }
-
     final SubJoin dimension = buildSubJoin(relBuilder,
             flattened,
             rewrite.dimensionLeaves,

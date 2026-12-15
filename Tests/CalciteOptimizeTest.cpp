@@ -1077,6 +1077,32 @@ TEST_F(PlannerRuleCoverage, ScalarExtremaJoinOrdersTheBuildInput) {
   }
 }
 
+TEST_F(PlannerRuleCoverage, LiteralLikeSeedsKeysetWithoutPayloadJoin) {
+  const auto statement = [](const std::string& measure, const std::string& pattern) {
+    return "SELECT " + measure +
+           " FROM planner_lineitem f,planner_customer_pk a,planner_customer_pk b,"
+           "planner_customer_pk c,planner_customer_pk d,planner_orders o "
+           "WHERE f.l_orderkey=o.o_orderkey AND f.l_suppkey=a.c_custkey "
+           "AND f.l_receiptdate=b.c_custkey AND f.l_commitdate=c.c_custkey "
+           "AND o.o_custkey=d.c_custkey AND a.c_name LIKE '" +
+           pattern + "'";
+  };
+  const auto query = statement("SUM(f.l_receiptdate)", "%green%");
+  const auto ordinary = calcite_explain_plan(query, false, false);
+  EXPECT_EQ(std::string::npos, ordinary.find("joinType=[semi]")) << ordinary;
+  const auto reduced = calcite_explain_plan(query);
+  expect_join_type(reduced, "semi");
+  // Other dimensions may also be reduced using the same filtered keyset.
+  // Only the original, unprojected dimension may lose its payload join.
+  EXPECT_EQ(size_t{4}, count_occurrences(reduced, "joinType=[inner]")) << reduced;
+  const auto untrusted = calcite_explain_plan(query, true, false);
+  EXPECT_EQ(size_t{5}, count_occurrences(untrusted, "joinType=[inner]")) << untrusted;
+  const auto broad = calcite_explain_plan(statement("SUM(f.l_receiptdate)", "%_"));
+  EXPECT_EQ(std::string::npos, broad.find("joinType=[semi]")) << broad;
+  const auto retained = calcite_explain_plan(statement("MAX(a.c_custkey)", "%green%"));
+  EXPECT_EQ(size_t{5}, count_occurrences(retained, "joinType=[inner]")) << retained;
+}
+
 TEST_F(PlannerRuleCoverage, KeyPreservingAggregateRequiresUniqueDimensionKey) {
   const std::string constrained_plan = calcite_explain_plan(R"sql(
       SELECT c.c_custkey, c.c_name, SUM(o.o_orderkey) AS total_orderkey
@@ -1100,6 +1126,33 @@ TEST_F(PlannerRuleCoverage, KeyPreservingAggregateRequiresUniqueDimensionKey) {
       GROUP BY c.c_custkey, c.c_name
   )sql");
   expect_plan_order(unconstrained_plan, "LogicalAggregate(", "LogicalJoin(");
+}
+
+TEST_F(PlannerRuleCoverage, FilteredSumJoinsPayloadAfterGrouping) {
+  const std::string query = R"sql(
+      SELECT c.c_custkey, c.c_name, SUM(l.l_receiptdate * l.l_suppkey) AS total
+      FROM planner_customer_pk c, planner_orders o, planner_lineitem l
+      WHERE c.c_custkey = o.o_custkey AND o.o_orderkey = l.l_orderkey
+        AND o.o_orderkey >= 10 AND o.o_orderkey < 20 AND l.l_commitdate = 7
+      GROUP BY c.c_custkey, c.c_name
+  )sql";
+  for (const bool trust : {false, true}) {
+    const auto plan = calcite_explain_plan(query, true, trust);
+    if (trust) {
+      expect_plan_order(plan, "LogicalJoin(", "LogicalAggregate(");
+      expect_join_type(plan, "semi");
+    } else {
+      expect_plan_order(plan, "LogicalAggregate(", "LogicalJoin(");
+    }
+  }
+  const auto plain = calcite_explain_plan(R"sql(
+      SELECT c.c_custkey, c.c_name, SUM(l.l_receiptdate)
+      FROM planner_customer_pk c, planner_orders o, planner_lineitem l
+      WHERE c.c_custkey = o.o_custkey AND o.o_orderkey = l.l_orderkey
+        AND o.o_orderkey >= 10 AND o.o_orderkey < 20 AND c.c_name = 'A'
+      GROUP BY c.c_custkey, c.c_name
+  )sql");
+  expect_plan_order(plain, "LogicalAggregate(", "LogicalJoin(");
 }
 
 TEST_F(PlannerRuleCoverage, KeyPreservingAggregateTracksCompositeKeys) {
