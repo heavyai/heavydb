@@ -736,6 +736,40 @@ TEST_F(JoinRewriteRowsTest, DistinctWindowCountsCrossJoinRows) {
   }
 }
 
+TEST_F(JoinRewriteRowsTest, FilteredMinimumRetainsTies) {
+  ScopeGuard restore = [cache = g_use_query_resultset_cache] {
+    g_use_query_resultset_cache = cache;
+  };
+  g_use_query_resultset_cache = false;
+  sql("CREATE TABLE rw_customer (k INT NOT NULL, x INT, PRIMARY KEY(k));");
+  sql("CREATE TABLE rw_orders (id INT, customer_id INT);");
+  sql("CREATE TABLE rw_detail (order_id INT, seq INT, cost INT, region INT);");
+  sql("INSERT INTO rw_customer VALUES (1,1),(2,0),(3,1);");
+  sql("INSERT INTO rw_orders VALUES (10,1),(11,1),(20,2),(30,3),(40,NULL);");
+  sql("INSERT INTO rw_detail VALUES (10,1,5,7),(11,2,5,7),(10,3,6,7),"
+      "(10,4,1,8),(20,5,1,7),(30,6,NULL,7),(40,7,1,7);");
+  checkResults(
+      "SELECT c.k,l.seq FROM rw_customer c,rw_orders o,rw_detail l "
+      "WHERE c.k=o.customer_id AND o.id=l.order_id AND c.x=1 AND l.region=7 "
+      "AND l.cost=(SELECT MIN(li.cost) FROM rw_orders oi,rw_detail li "
+      "WHERE oi.customer_id=c.k AND oi.id=li.order_id AND li.region=7) ORDER BY l.seq",
+      {{i(1), i(1)}, {i(1), i(2)}});
+
+  // Duplicate outer keys must repeat output rows without multiplying aggregate inputs.
+  sql("CREATE TABLE rw_candidates (k INT, x INT);");
+  sql("INSERT INTO rw_candidates VALUES (1,1),(1,1),(2,0),(NULL,1);");
+  checkResults(
+      "SELECT o.id,g.total,g.n FROM rw_candidates c,rw_orders o,"
+      "(SELECT oi.customer_id AS k,SUM(li.cost) AS total,COUNT(*) AS n "
+      "FROM rw_orders oi JOIN rw_detail li ON oi.id=li.order_id "
+      "WHERE li.region=7 GROUP BY oi.customer_id) g "
+      "WHERE c.x=1 AND c.k=o.customer_id AND c.k=g.k ORDER BY o.id",
+      {{i(10), i(16), i(3)},
+       {i(10), i(16), i(3)},
+       {i(11), i(16), i(3)},
+       {i(11), i(16), i(3)}});
+}
+
 TEST_F(JoinRewriteRowsTest, AggregateKeysetDoesNotTrimWindowInput) {
   sql("CREATE TABLE rw_fact (k INT, g INT, v INT);");
   sql("INSERT INTO rw_fact VALUES (1, 1, 10), (2, 1, 20);");

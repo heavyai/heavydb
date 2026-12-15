@@ -397,6 +397,9 @@ public class HeavyDBPlanner extends PlannerImpl {
             .addRuleInstance(CoreRules.AGGREGATE_UNION_TRANSPOSE)
             .addRuleInstance(CoreRules.JOIN_PUSH_EXPRESSIONS);
     if (enableExperimentalQueryRewrites) {
+      // Reordering can separate a grouped input from the filtered keys that
+      // bound its groups. Try the reduction while the join is still intact.
+      firstOptPhaseProgram.addRuleInstance(HeavyDBAggregateJoinReductionRule.BEFORE_REORDER);
       addExperimentalFirstPhaseRules(firstOptPhaseProgram);
     }
     if (!viewOptimizationEnabled) {

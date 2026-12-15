@@ -19,6 +19,9 @@ import org.apache.calcite.rel.RelReferentialConstraint;
 import org.apache.calcite.rel.RelReferentialConstraintImpl;
 import org.apache.calcite.rel.core.Aggregate;
 import org.apache.calcite.rel.core.JoinRelType;
+import org.apache.calcite.rel.hint.HintPredicates;
+import org.apache.calcite.rel.hint.HintStrategyTable;
+import org.apache.calcite.rel.hint.RelHint;
 import org.apache.calcite.rel.logical.LogicalAggregate;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
@@ -36,6 +39,51 @@ import org.junit.Test;
 import java.util.Collections;
 
 public class HeavyDBAggregateJoinReductionRuleTest {
+  @Test
+  public void earlyReductionTracesOnlyTheFilteredLeafAcrossJoinTrees() {
+    final RelBuilder b = reductionSafetyRelBuilder();
+    b.scan("replacement_source");
+    b.filter(b.equals(b.field("payload"), b.literal(7)));
+    b.scan("target");
+    b.join(JoinRelType.INNER, b.equals(b.field(2, 0, "id"), b.field(2, 1, "id")));
+    b.scan("target");
+    b.scan("existing_source");
+    b.join(JoinRelType.INNER, b.equals(b.field(2, 0, "id"), b.field(2, 1, "id")));
+    b.aggregate(b.groupKey(b.field("id")), b.sum(b.field("payload")));
+    b.join(JoinRelType.INNER, b.equals(b.field(2, 0, "id"), b.field(2, 1, "id")));
+
+    final RelNode original = b.build();
+    final RelNode result =
+            optimize(original, HeavyDBAggregateJoinReductionRule.BEFORE_REORDER);
+    final String grouped = RelOptUtil.toString(result.getInput(1));
+    assertTrue(grouped, grouped.contains("LogicalFilter(condition=[=($1, 7)]"));
+    assertEquals(grouped, 1, countOccurrences(grouped, "table=[[replacement_source]]"));
+    assertEquals(grouped, 1, countOccurrences(grouped, "table=[[target]]"));
+
+    b.getCluster().setHintStrategies(HintStrategyTable.builder()
+            .hintStrategy("keep_result", HintPredicates.JOIN)
+            .build());
+    final RelNode hinted =
+            b.push(original).hints(RelHint.builder("keep_result").build()).build();
+    final RelNode unchanged =
+            optimize(hinted, HeavyDBAggregateJoinReductionRule.BEFORE_REORDER);
+    assertEquals(RelOptUtil.toString(hinted), RelOptUtil.toString(unchanged));
+  }
+
+  @Test
+  public void earlyReductionLeavesSingleTableAggregatesForTheLaterPass() {
+    final RelBuilder b = q17RelBuilder();
+    pushFilteredPartLineitemJoin(b);
+    b.scan("lineitem");
+    b.aggregate(b.groupKey(b.field("l_partkey")), b.sum(b.field("l_quantity")));
+    b.join(JoinRelType.INNER,
+            b.equals(b.field(2, 0, "p_partkey"), b.field(2, 1, "l_partkey")));
+    final RelNode original = b.build();
+    final RelNode result =
+            optimize(original, HeavyDBAggregateJoinReductionRule.BEFORE_REORDER);
+    assertEquals(RelOptUtil.toString(original), RelOptUtil.toString(result));
+  }
+
   @Test
   public void prefersTracedFilteredKeySourceOverFullOuterJoin() {
     final RelBuilder relBuilder = q17RelBuilder();
