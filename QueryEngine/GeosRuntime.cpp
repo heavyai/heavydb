@@ -395,7 +395,7 @@ extern "C" RUNTIME_EXPORT bool Geos_Wkb_double(
       g = GEOSMinimumRotatedRectangle_r(context, g1);
     } else if (static_cast<GeoBase::GeoOp>(op) ==
                GeoBase::GeoOp::kMINIMUMBOUNDINGCIRCLE) {
-      g = GEOSMinimumBoundingCircle_r(context, g1);
+      g = GEOSMinimumBoundingCircle_r(context, g1, nullptr, nullptr);
     } else if (static_cast<GeoBase::GeoOp>(op) ==
                GeoBase::GeoOp::kREMOVEREPEATEDPOINTS) {
       g = GEOSRemoveRepeatedPoints_r(context, g1, arg2);
