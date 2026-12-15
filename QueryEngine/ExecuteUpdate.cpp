@@ -139,7 +139,8 @@ TableUpdateMetadata Executor::executeUpdate(
                                   outer_fragments[fragment_index],
                                   ra_exe_unit.simple_quals,
                                   frag_offsets,
-                                  fragment_index);
+                                  fragment_index,
+                                  ra_exe_unit.geo_bbox_windows);
     if (skip_frag.first) {
       VLOG(2) << "Update/delete skipping fragment with table id: "
               << outer_fragments[fragment_index].physicalTableId

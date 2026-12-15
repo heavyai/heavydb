@@ -3085,11 +3085,26 @@ std::list<std::shared_ptr<Analyzer::Expr>> translate_groupby_exprs(
 }
 
 QualsConjunctiveForm translate_quals(const RelCompound* compound,
-                                     const RelAlgTranslator& translator) {
+                                     const RelAlgTranslator& translator,
+                                     std::vector<GeoBBoxWindow>& geo_bbox_windows) {
   const auto filter_rex = compound->getFilterExpr();
+  std::vector<std::shared_ptr<Analyzer::Expr>> prefilter_quals;
+  if (filter_rex) {
+    geo_bbox_windows =
+        translator.extractGeoBBoxWindows(filter_rex, &prefilter_quals);
+  }
   const auto filter_expr = filter_rex ? translator.translate(filter_rex) : nullptr;
-  return filter_expr ? qual_to_conjunctive_form(fold_expr(filter_expr.get()))
-                     : QualsConjunctiveForm{};
+  const auto quals_cf = filter_expr
+                            ? qual_to_conjunctive_form(fold_expr(filter_expr.get()))
+                            : QualsConjunctiveForm{};
+  // Injected row-level bbox prefilter quals are scalar range comparisons over
+  // physical geo columns — place them in quals (not simple_quals) so they are
+  // evaluated as cheap primary quals ahead of deferred geo predicate kernels
+  // without perturbing the simple-qual normalization contract.
+  auto merged_quals = quals_cf.quals;
+  merged_quals.insert(merged_quals.end(), prefilter_quals.begin(),
+                      prefilter_quals.end());
+  return {quals_cf.simple_quals, merged_quals};
 }
 
 std::vector<Analyzer::Expr*> translate_targets(
@@ -4892,23 +4907,28 @@ RelAlgExecutor::WorkUnit RelAlgExecutor::createSortInputWorkUnit(
   sort->setOutputMetainfo(source->getOutputMetainfo());
   // NB: the `body` field of the returned `WorkUnit` needs to be the `source` node,
   // not the `sort`.
-  return {RelAlgExecutionUnit{source_exe_unit.input_descs,
-                              std::move(source_exe_unit.input_col_descs),
-                              source_exe_unit.simple_quals,
-                              source_exe_unit.quals,
-                              source_exe_unit.join_quals,
-                              source_exe_unit.groupby_exprs,
-                              source_exe_unit.target_exprs,
-                              nullptr,
-                              {sort_info.order_entries, sort_algorithm, limit, offset},
-                              scan_total_limit,
-                              source_exe_unit.query_hint,
-                              source_exe_unit.query_plan_dag_hash,
-                              source_exe_unit.hash_table_build_plan_dag,
-                              source_exe_unit.table_id_to_node_map,
-                              source_exe_unit.use_bump_allocator,
-                              source_exe_unit.union_all,
-                              source_exe_unit.query_state},
+  auto sort_exe_unit = RelAlgExecutionUnit{source_exe_unit.input_descs,
+                                           std::move(source_exe_unit.input_col_descs),
+                                           source_exe_unit.simple_quals,
+                                           source_exe_unit.quals,
+                                           source_exe_unit.join_quals,
+                                           source_exe_unit.groupby_exprs,
+                                           source_exe_unit.target_exprs,
+                                           nullptr,
+                                           {sort_info.order_entries,
+                                            sort_algorithm,
+                                            limit,
+                                            offset},
+                                           scan_total_limit,
+                                           source_exe_unit.query_hint,
+                                           source_exe_unit.query_plan_dag_hash,
+                                           source_exe_unit.hash_table_build_plan_dag,
+                                           source_exe_unit.table_id_to_node_map,
+                                           source_exe_unit.use_bump_allocator,
+                                           source_exe_unit.union_all,
+                                           source_exe_unit.query_state};
+  sort_exe_unit.geo_bbox_windows = source_exe_unit.geo_bbox_windows;
+  return {std::move(sort_exe_unit),
           source,
           max_groups_buffer_entry_guess,
           std::move(source_work_unit.query_rewriter),
@@ -7704,7 +7724,8 @@ RelAlgExecutor::WorkUnit RelAlgExecutor::createCompoundWorkUnit(
   }
   RelAlgTranslator translator(
       query_state_, executor_, input_to_nest_level, join_types, now_, eo.just_explain);
-  const auto quals_cf = translate_quals(compound, translator);
+  std::vector<GeoBBoxWindow> geo_bbox_windows;
+  const auto quals_cf = translate_quals(compound, translator, geo_bbox_windows);
   const auto quals = rewrite_quals(quals_cf.quals);
   const auto scalar_sources =
       translate_scalar_sources(compound, translator, eo.executor_type);
@@ -7727,7 +7748,7 @@ RelAlgExecutor::WorkUnit RelAlgExecutor::createCompoundWorkUnit(
 
   auto query_hint = get_query_hint_for_work_unit(query_dag_.get(), compound);
   CHECK_EQ(compound->size(), target_exprs.size());
-  const RelAlgExecutionUnit exe_unit = {input_descs,
+  RelAlgExecutionUnit exe_unit = {input_descs,
                                         input_col_descs,
                                         quals_cf.simple_quals,
                                         quals,
@@ -7745,6 +7766,7 @@ RelAlgExecutor::WorkUnit RelAlgExecutor::createCompoundWorkUnit(
                                         false,
                                         std::nullopt,
                                         query_state_};
+  exe_unit.geo_bbox_windows = std::move(geo_bbox_windows);
   auto query_rewriter = std::make_unique<QueryRewriter>(query_infos, executor_);
   auto rewritten_exe_unit = query_rewriter->rewrite(exe_unit);
   const auto targets_meta = get_targets_meta(compound, rewritten_exe_unit.target_exprs);
@@ -8787,6 +8809,9 @@ RelAlgExecutor::WorkUnit RelAlgExecutor::createFilterWorkUnit(const RelFilter* f
       query_state_, executor_, input_to_nest_level, {join_type}, now_, just_explain);
   std::tie(in_metainfo, target_exprs_owned) =
       get_inputs_meta(filter, translator, used_inputs_owned, input_to_nest_level);
+  std::vector<std::shared_ptr<Analyzer::Expr>> prefilter_quals;
+  auto geo_bbox_windows =
+      translator.extractGeoBBoxWindows(filter->getCondition(), &prefilter_quals);
   const auto filter_expr = translator.translate(filter->getCondition());
   const auto query_infos = get_table_infos(input_descs, executor_);
 
@@ -8802,21 +8827,30 @@ RelAlgExecutor::WorkUnit RelAlgExecutor::createFilterWorkUnit(const RelFilter* f
       filter, std::nullopt, getLeftDeepJoinTreesInfo(), executor_);
   auto table_id_to_node_map = join_info.table_id_to_node_map;
   addTemporaryTableSourceNodes(table_id_to_node_map);
-  return {{input_descs,
-           input_col_descs,
-           {},
-           {rewritten_qual ? rewritten_qual : qual},
-           {},
-           {nullptr},
-           target_exprs,
-           nullptr,
-           sort_info,
-           0,
-           query_hint,
-           QueryPlanDagExtractor::applyLimitClauseToCacheKey(
-               filter->getQueryPlanDagHash(), sort_info),
-           join_info.hash_table_plan_dag,
-           table_id_to_node_map},
+  std::list<std::shared_ptr<Analyzer::Expr>> filter_quals{rewritten_qual
+                                                            ? rewritten_qual
+                                                            : qual};
+  // Same cascade as the compound path: injected bbox range quals are cheap
+  // scalar comparisons evaluated ahead of the deferred geo predicate kernel.
+  filter_quals.insert(filter_quals.end(), prefilter_quals.begin(),
+                      prefilter_quals.end());
+  RelAlgExecutionUnit filter_exe_unit{input_descs,
+                                      input_col_descs,
+                                      {},
+                                      filter_quals,
+                                      {},
+                                      {nullptr},
+                                      target_exprs,
+                                      nullptr,
+                                      sort_info,
+                                      0,
+                                      query_hint,
+                                      QueryPlanDagExtractor::applyLimitClauseToCacheKey(
+                                          filter->getQueryPlanDagHash(), sort_info),
+                                      join_info.hash_table_plan_dag,
+                                      table_id_to_node_map};
+  filter_exe_unit.geo_bbox_windows = std::move(geo_bbox_windows);
+  return {std::move(filter_exe_unit),
           filter,
           g_default_max_groups_buffer_entry_guess,
           nullptr};

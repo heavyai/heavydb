@@ -207,6 +207,8 @@ extern bool g_enable_ml_functions;
 extern bool g_restrict_ml_model_metadata_to_superusers;
 extern bool g_enable_dev_table_functions;
 extern bool g_enable_geo_ops_on_uncompressed_coords;
+extern bool g_enable_geo_bbox_fragment_pruning;
+extern bool g_enable_geo_row_prefilter;
 extern bool g_allow_memory_status_log;
 extern int g_max_num_gpu_per_query;
 

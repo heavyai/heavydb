@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <iostream>
+#include <vector>
 
 #include "Logger/Logger.h"
 #include "Shared/StringTransform.h"
@@ -125,6 +126,9 @@ struct ChunkMetadata {
   size_t numElements;
   ChunkStats chunkStats;
   RasterTileInfo rasterTile;
+  std::vector<double> positionalMin;
+  std::vector<double> positionalMax;
+  bool positionalStatsValid{true};
 
   ChunkMetadata(const SQLTypeInfo& sql_type,
                 const size_t num_bytes,
@@ -159,7 +163,9 @@ struct ChunkMetadata {
                       that.chunkStats.max,
                       sqlType.is_array() ? sqlType.get_elem_type() : sqlType) &&
            chunkStats.has_nulls == that.chunkStats.has_nulls &&
-           rasterTile == that.rasterTile;
+           rasterTile == that.rasterTile && positionalMin == that.positionalMin &&
+           positionalMax == that.positionalMax &&
+           positionalStatsValid == that.positionalStatsValid;
   }
 
   bool isPlaceholder() const {
@@ -215,7 +221,8 @@ inline std::ostream& operator<<(std::ostream& out, const ChunkMetadata& chunk_me
       << ", numBytes: " << chunk_metadata.numBytes << ", numElements "
       << chunk_metadata.numElements << ", min: " << min << ", max: " << max
       << ", has_nulls: " << std::to_string(chunk_metadata.chunkStats.has_nulls)
-      << ", rasterTile: (" << chunk_metadata.rasterTile << ")";
+      << ", rasterTile: (" << chunk_metadata.rasterTile << ")"
+      << ", positionalStats: " << chunk_metadata.positionalMin.size();
   return out;
 }
 

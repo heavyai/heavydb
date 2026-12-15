@@ -134,7 +134,12 @@ class DateDaysOverflowValidator {
 
 class Encoder {
  public:
-  enum MetadataVersion : int32_t { kBase = 0, kRaster, kNativeStorageCompression };
+  enum MetadataVersion : int32_t {
+    kBase = 0,
+    kRaster,
+    kNativeStorageCompression,
+    kGeoPositional
+  };
 
   static Encoder* Create(Data_Namespace::AbstractBuffer* buffer,
                          const SQLTypeInfo sqlType);
@@ -287,10 +292,17 @@ class Encoder {
   void setNumElems(const size_t num_elems) { num_elems_ = num_elems; }
   RasterTileInfo getRasterTileInfo() const { return raster_tile_; }
   void setRasterTileInfo(const RasterTileInfo& tile) { raster_tile_ = tile; }
+  const std::vector<double>& getPositionalMinStats() const {
+    return positional_min_values_;
+  }
+  const std::vector<double>& getPositionalMaxStats() const {
+    return positional_max_values_;
+  }
+  bool getPositionalStatsValid() const { return positional_stats_valid_; }
   void setMetadata(const ChunkMetadata& meta);
 
   static inline constexpr int32_t metadata_version_ =
-      MetadataVersion::kNativeStorageCompression;
+      MetadataVersion::kGeoPositional;
 
  protected:
   class MetadataRollbackGuard {
@@ -312,8 +324,15 @@ class Encoder {
     bool committed_{false};
   };
 
+  void updatePositionalStats(const size_t position, const double value);
+  void resetPositionalStats();
+  void invalidatePositionalStats();
+
   size_t num_elems_;
   RasterTileInfo raster_tile_;
+  std::vector<double> positional_min_values_;
+  std::vector<double> positional_max_values_;
+  bool positional_stats_valid_{true};
 
   Data_Namespace::AbstractBuffer* buffer_;
 

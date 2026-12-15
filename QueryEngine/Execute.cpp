@@ -17,9 +17,11 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
+#include <cmath>
 #include <ctime>
 #include <exception>
 #include <future>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -35,6 +37,7 @@
 #include "CudaMgr/CudaMgr.h"
 #include "DataMgr/BufferMgr/BufferMgr.h"
 #include "DataMgr/ForeignStorage/FsiChunkUtils.h"
+#include "Geospatial/CompressionRuntime.h"
 #include "Parser/ParserNode.h"
 #include "QueryEngine/AggregateUtils.h"
 #include "QueryEngine/AggregatedColRange.h"
@@ -129,6 +132,8 @@ bool g_enable_ml_functions{true};
 bool g_restrict_ml_model_metadata_to_superusers{false};
 bool g_enable_dev_table_functions{false};
 bool g_enable_geo_ops_on_uncompressed_coords{true};
+bool g_enable_geo_bbox_fragment_pruning{true};
+bool g_enable_geo_row_prefilter{true};
 bool g_enable_rf_prop_table_functions{true};
 bool g_allow_memory_status_log{true};
 size_t g_max_memory_allocation_size{2000000000};  // set to max slab size
@@ -9623,18 +9628,152 @@ FragmentSkipStatus Executor::canSkipFragmentForFpQual(
   return FragmentSkipStatus::NOT_SKIPPABLE;
 }
 
+namespace {
+
+bool finite_ordered_extent(const double min_x,
+                           const double min_y,
+                           const double max_x,
+                           const double max_y) {
+  return std::isfinite(min_x) && std::isfinite(min_y) && std::isfinite(max_x) &&
+         std::isfinite(max_y) && min_x <= max_x && min_y <= max_y;
+}
+
+bool bbox_disjoint(const double min_x,
+                   const double min_y,
+                   const double max_x,
+                   const double max_y,
+                   const GeoBBoxWindow& window) {
+  return max_x < window.xmin || min_x > window.xmax || max_y < window.ymin ||
+         min_y > window.ymax;
+}
+
+bool compressed_positional_value(const double encoded, int32_t& decoded) {
+  if (!std::isfinite(encoded) || encoded < std::numeric_limits<int32_t>::min() ||
+      encoded > std::numeric_limits<int32_t>::max() ||
+      std::floor(encoded) != encoded) {
+    return false;
+  }
+  decoded = static_cast<int32_t>(encoded);
+  return true;
+}
+
+bool can_skip_fragment_for_geo_bbox_window(
+    const GeoBBoxWindow& window,
+    const Fragmenter_Namespace::FragmentInfo& fragment) {
+  const auto chunk_meta_it =
+      fragment.getChunkMetadataMap().find(window.stats_column_key.column_id);
+  if (chunk_meta_it == fragment.getChunkMetadataMap().end()) {
+    return false;
+  }
+  const auto& positional_min = chunk_meta_it->second->positionalMin;
+  const auto& positional_max = chunk_meta_it->second->positionalMax;
+  if (!chunk_meta_it->second->positionalStatsValid ||
+      positional_min.size() != positional_max.size()) {
+    VLOG(1) << "Geo bbox pruning positional stats invalid or inconsistent for column id: "
+            << window.stats_column_key.column_id
+            << ", valid: " << chunk_meta_it->second->positionalStatsValid
+            << ", min positions: " << positional_min.size()
+            << ", max positions: " << positional_max.size();
+    return false;
+  }
+
+  double fragment_min_x{0.0};
+  double fragment_min_y{0.0};
+  double fragment_max_x{0.0};
+  double fragment_max_y{0.0};
+  if (window.stats_kind == GeoBBoxStatsKind::kBounds) {
+    if (positional_min.size() < size_t(4)) {
+      VLOG(1) << "Geo bbox pruning bounds stats missing for column id: "
+              << window.stats_column_key.column_id
+              << ", positions: " << positional_min.size();
+      return false;
+    }
+    fragment_min_x = positional_min[0];
+    fragment_min_y = positional_min[1];
+    fragment_max_x = positional_max[2];
+    fragment_max_y = positional_max[3];
+    if (window.compressed_coords) {
+      constexpr double longitude_quantum = 180.0 / 2147483647.0;
+      constexpr double latitude_quantum = 90.0 / 2147483647.0;
+      constexpr double quantization_safety_factor = 1.0 + 1e-6;
+      fragment_min_x -= longitude_quantum * quantization_safety_factor;
+      fragment_max_x += longitude_quantum * quantization_safety_factor;
+      fragment_min_y -= latitude_quantum * quantization_safety_factor;
+      fragment_max_y += latitude_quantum * quantization_safety_factor;
+    }
+  } else {
+    if (positional_min.size() < size_t(2)) {
+      VLOG(1) << "Geo bbox pruning point stats missing for column id: "
+              << window.stats_column_key.column_id
+              << ", positions: " << positional_min.size();
+      return false;
+    }
+    if (window.compressed_coords) {
+      int32_t min_x_encoded{0};
+      int32_t min_y_encoded{0};
+      int32_t max_x_encoded{0};
+      int32_t max_y_encoded{0};
+      if (!compressed_positional_value(positional_min[0], min_x_encoded) ||
+          !compressed_positional_value(positional_min[1], min_y_encoded) ||
+          !compressed_positional_value(positional_max[0], max_x_encoded) ||
+          !compressed_positional_value(positional_max[1], max_y_encoded)) {
+        return false;
+      }
+      constexpr double longitude_quantum = 180.0 / 2147483647.0;
+      constexpr double latitude_quantum = 90.0 / 2147483647.0;
+      constexpr double quantization_safety_factor = 1.0 + 1e-6;
+      fragment_min_x = Geospatial::decompress_longitude_coord_geoint32(min_x_encoded) -
+                       longitude_quantum * quantization_safety_factor;
+      fragment_max_x = Geospatial::decompress_longitude_coord_geoint32(max_x_encoded) +
+                       longitude_quantum * quantization_safety_factor;
+      fragment_min_y = Geospatial::decompress_latitude_coord_geoint32(min_y_encoded) -
+                       latitude_quantum * quantization_safety_factor;
+      fragment_max_y = Geospatial::decompress_latitude_coord_geoint32(max_y_encoded) +
+                       latitude_quantum * quantization_safety_factor;
+    } else {
+      fragment_min_x = positional_min[0];
+      fragment_min_y = positional_min[1];
+      fragment_max_x = positional_max[0];
+      fragment_max_y = positional_max[1];
+    }
+  }
+
+  if (!finite_ordered_extent(
+          fragment_min_x, fragment_min_y, fragment_max_x, fragment_max_y) ||
+      !finite_ordered_extent(window.xmin, window.ymin, window.xmax, window.ymax)) {
+    return false;
+  }
+  return bbox_disjoint(
+      fragment_min_x, fragment_min_y, fragment_max_x, fragment_max_y, window);
+}
+
+}  // namespace
+
 std::pair<bool, int64_t> Executor::skipFragment(
     const InputDescriptor& table_desc,
     const Fragmenter_Namespace::FragmentInfo& fragment,
     const std::list<std::shared_ptr<Analyzer::Expr>>& simple_quals,
     const std::vector<uint64_t>& frag_offsets,
-    const size_t frag_idx) {
+    const size_t frag_idx,
+    const std::vector<GeoBBoxWindow>& geo_bbox_windows) {
   const auto& table_key = table_desc.getTableKey();
   const bool intermediate = table_key.db_id <= 0 || table_key.table_id <= 0;
   if (intermediate &&
       (g_enable_extended_fragment_skipping || simple_quals.empty() ||
        (fragment.resultSet && !can_synthesize_fragment_bounds(*fragment.resultSet)))) {
     return {false, -1};
+  }
+  if (g_enable_geo_bbox_fragment_pruning) {
+    for (const auto& window : geo_bbox_windows) {
+      if (window.rte_idx == table_desc.getNestLevel() &&
+          window.column_key.db_id == table_key.db_id &&
+          window.column_key.table_id == table_key.table_id &&
+          can_skip_fragment_for_geo_bbox_window(window, fragment)) {
+        VLOG(1) << "Geo bbox pruning skipping fragment with table id: "
+                << fragment.physicalTableId << ", fragment id: " << frag_idx;
+        return {true, -1};
+      }
+    }
   }
 
   // First check to see if all of fragment is deleted, in which case we know we can skip
@@ -9878,8 +10017,12 @@ std::pair<bool, int64_t> Executor::skipFragmentInnerJoins(
                                      temp_qual.simple_quals.begin(),
                                      temp_qual.simple_quals.end());
     }
-    auto temp_skip_frag = skipFragment(
-        table_desc, fragment, inner_join_simple_quals, frag_offsets, frag_idx);
+    auto temp_skip_frag = skipFragment(table_desc,
+                                       fragment,
+                                       inner_join_simple_quals,
+                                       frag_offsets,
+                                       frag_idx,
+                                       ra_exe_unit.geo_bbox_windows);
     if (temp_skip_frag.second != -1) {
       skip_frag.second = temp_skip_frag.second;
       return skip_frag;
