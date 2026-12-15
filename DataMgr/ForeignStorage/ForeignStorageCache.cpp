@@ -52,6 +52,8 @@ void ForeignStorageCache::checkpoint(const int32_t db_id, const int32_t tb_id) {
 
 File_Namespace::FileBuffer* ForeignStorageCache::getCachedChunkIfExists(
     const ChunkKey& chunk_key) {
+  // Buffers returned by getBufferIfExists are pinned; the pin on a returned
+  // buffer transfers to the caller, all other pins are released here.
   auto buf = caching_file_mgr_->getBufferIfExists(chunk_key);
 
   if (buf) {
@@ -70,10 +72,16 @@ File_Namespace::FileBuffer* ForeignStorageCache::getCachedChunkIfExists(
       auto index_chunk_key = chunk_key;
       index_chunk_key[CHUNK_KEY_VARLEN_IDX] = 2;
       auto index_buffer = caching_file_mgr_->getBufferIfExists(index_chunk_key);
-      if (index_buffer && (*index_buffer)->hasDataPages() && (*buf)->size() == 0) {
-        return *buf;
+      if (index_buffer) {
+        const bool varlen_cached =
+            (*index_buffer)->hasDataPages() && (*buf)->size() == 0;
+        (*index_buffer)->unPin();
+        if (varlen_cached) {
+          return *buf;
+        }
       }
     }
+    (*buf)->unPin();
   }
   // 3. Otherwise this chunk hasn't been cached.
   return nullptr;
@@ -82,7 +90,9 @@ File_Namespace::FileBuffer* ForeignStorageCache::getCachedChunkIfExists(
 bool ForeignStorageCache::isMetadataCached(const ChunkKey& chunk_key) const {
   auto buf = caching_file_mgr_->getBufferIfExists(chunk_key);
   if (buf) {
-    return (*buf)->hasEncoder();
+    const bool is_cached = (*buf)->hasEncoder();
+    (*buf)->unPin();
+    return is_cached;
   }
   return false;
 }
@@ -95,6 +105,10 @@ void ForeignStorageCache::cacheMetadataVec(const ChunkMetadataVector& metadata_v
   auto first_chunk_key = metadata_vec.begin()->first;
   for (auto& [chunk_key, metadata] : metadata_vec) {
     CHECK(in_same_table(chunk_key, first_chunk_key));
+    // getBuffer returns pinned buffers (createBuffer does not); release the pins
+    // once the per-key work is done.
+    bool buf_pinned{false};
+    bool index_buffer_pinned{false};
     AbstractBuffer* buf;
     AbstractBuffer* index_buffer = nullptr;
     ChunkKey index_chunk_key;
@@ -118,10 +132,12 @@ void ForeignStorageCache::cacheMetadataVec(const ChunkMetadataVector& metadata_v
       }
     } else {
       buf = caching_file_mgr_->getBuffer(chunk_key);
+      buf_pinned = true;
 
       if (!index_chunk_key.empty()) {
         CHECK(caching_file_mgr_->isBufferOnDevice(index_chunk_key));
         index_buffer = caching_file_mgr_->getBuffer(index_chunk_key);
+        index_buffer_pinned = true;
         CHECK(index_buffer);
       }
 
@@ -135,6 +151,16 @@ void ForeignStorageCache::cacheMetadataVec(const ChunkMetadataVector& metadata_v
 
     if (!chunk_in_cache) {
       buf->setMetadata(*metadata);
+      // A pinned buffer's pages cannot be reclaimed, so the pins we hold must be
+      // released before eraseChunk can free the chunk's data pages.
+      if (buf_pinned) {
+        buf->unPin();
+        buf_pinned = false;
+      }
+      if (index_buffer_pinned) {
+        index_buffer->unPin();
+        index_buffer_pinned = false;
+      }
       eraseChunk(chunk_key);
 
       if (!index_chunk_key.empty()) {
@@ -142,6 +168,12 @@ void ForeignStorageCache::cacheMetadataVec(const ChunkMetadataVector& metadata_v
         index_buffer->setUpdated();
         eraseChunk(index_chunk_key);
       }
+    }
+    if (buf_pinned) {
+      buf->unPin();
+    }
+    if (index_buffer_pinned) {
+      index_buffer->unPin();
     }
   }
   caching_file_mgr_->checkpoint(first_chunk_key[CHUNK_KEY_DB_IDX],
@@ -218,6 +250,8 @@ void ForeignStorageCache::validatePath(const std::string& base_path) const {
 
 ChunkToBufferMap ForeignStorageCache::getChunkBuffersForCaching(
     const std::set<ChunkKey>& keys) const {
+  // The returned buffers are pinned; callers must unPin each once population
+  // has finished.
   ChunkToBufferMap chunk_buffer_map;
   for (const auto& key : keys) {
     CHECK(caching_file_mgr_->isBufferOnDevice(key));
@@ -236,11 +270,15 @@ AbstractBuffer* ForeignStorageCache::getChunkBufferForPrecaching(
     const ChunkKey& chunk_key,
     bool is_new_buffer) {
   if (!is_new_buffer) {
+    // Returned buffer is pinned; the caller releases the pin when the precache
+    // scan's chunk objects are reset.
     CHECK(caching_file_mgr_->isBufferOnDevice(chunk_key));
     return caching_file_mgr_->getBuffer(chunk_key);
   } else {
     CHECK(!caching_file_mgr_->isBufferOnDevice(chunk_key));
-    return caching_file_mgr_->createBuffer(chunk_key);
+    auto* buffer = caching_file_mgr_->createBuffer(chunk_key);
+    buffer->pin();
+    return buffer;
   }
 }
 
