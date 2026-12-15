@@ -46,6 +46,7 @@
 #include <functional>
 #include <future>
 #include <iterator>
+#include <map>
 #include <numeric>
 #include <queue>
 #include <set>
@@ -4545,17 +4546,35 @@ ResultSet::getUniqueStringsForDictEncodedTargetCols(
           }
         }
       };
+  // String ids in the row buffers live in the dictionary namespace of the
+  // storage that produced each row, which is not necessarily the output
+  // column's dict key (e.g. UNION ALL results keep per-branch storages in
+  // appended_storage_, each with its own dict key, while the merged column
+  // type can advertise a different key). Group ids by the producing
+  // storage's dict key and resolve each group against its own proxy,
+  // matching the per-storage routing used by getString().
+  using IdsByDictKey =
+      std::map<shared::StringDictKey, robin_hood::unordered_flat_set<int32_t>>;
+  using StringIdsByColumn = std::vector<IdsByDictKey>;
   std::vector<UniqueStringsForDictEncodedTargetCol> unique_strings;
   unique_strings.reserve(col_indices.size());
   const bool pipeline = g_enable_result_reduction_pipeline;
-  const auto decode = [&](const size_t i, const auto& ids) {
-    std::vector<int32_t> unique_ids(ids.begin(), ids.end());
-    if (pipeline) {
-      std::sort(unique_ids.begin(), unique_ids.end());
+  const auto decode = [&](const size_t i, const IdsByDictKey& ids_by_key) {
+    std::vector<int32_t> unique_ids;
+    std::vector<std::string> strings;
+    for (const auto& [dict_key, id_set] : ids_by_key) {
+      std::vector<int32_t> ids(id_set.begin(), id_set.end());
+      if (pipeline) {
+        std::sort(ids.begin(), ids.end());
+      }
+      auto* proxy = getStringDictionaryProxy(dict_key);
+      CHECK(proxy);
+      auto strs = proxy->getStrings(ids);
+      unique_ids.insert(unique_ids.end(), ids.begin(), ids.end());
+      strings.insert(strings.end(),
+                     std::make_move_iterator(strs.begin()),
+                     std::make_move_iterator(strs.end()));
     }
-    auto* proxy = getStringDictionaryProxy(col_types[i].getStringDictKey());
-    CHECK(proxy);
-    auto strings = proxy->getStrings(unique_ids);
     unique_strings.emplace_back(std::move(unique_ids), std::move(strings));
   };
   const size_t num_entries = entryCount();
@@ -4563,11 +4582,14 @@ ResultSet::getUniqueStringsForDictEncodedTargetCols(
     for (size_t i = 0; i < col_indices.size(); ++i) {
       const auto col = col_indices[i];
       targets_to_skip[col] = false;
-      std::unordered_set<int32_t> ids;
+      IdsByDictKey ids;
       for (size_t r = 0; r < num_entries; ++r) {
         const auto row = getRowAtNoTranslations(r, targets_to_skip);
         if (!row.empty()) {
-          collect_value(ids, row[col], null_values[i]);
+          const auto& dict_key = findStorage(r)
+                                     .storage_ptr->targets_[col]
+                                     .sql_type.getStringDictKey();
+          collect_value(ids[dict_key], row[col], null_values[i]);
         }
       }
       decode(i, ids);
@@ -4579,8 +4601,6 @@ ResultSet::getUniqueStringsForDictEncodedTargetCols(
   for (const auto col : col_indices) {
     targets_to_skip[col] = false;
   }
-  using SegmentIds = robin_hood::unordered_flat_set<int32_t>;
-  using StringIdsByColumn = std::vector<SegmentIds>;
   const auto collect_string_ids =
       [&](const size_t begin, const size_t end, StringIdsByColumn& string_ids_by_column) {
         for (size_t row_idx = begin; row_idx < end; ++row_idx) {
@@ -4588,10 +4608,13 @@ ResultSet::getUniqueStringsForDictEncodedTargetCols(
           if (result_row.empty()) {
             continue;
           }
+          const auto* storage = findStorage(row_idx).storage_ptr;
           for (size_t selected_col_idx = 0; selected_col_idx < col_indices.size();
                ++selected_col_idx) {
             const auto result_col_idx = col_indices[selected_col_idx];
-            collect_value(string_ids_by_column[selected_col_idx],
+            const auto& dict_key =
+                storage->targets_[result_col_idx].sql_type.getStringDictKey();
+            collect_value(string_ids_by_column[selected_col_idx][dict_key],
                           result_row[result_col_idx],
                           null_values[selected_col_idx]);
           }
@@ -4632,13 +4655,11 @@ ResultSet::getUniqueStringsForDictEncodedTargetCols(
 
   for (size_t selected_col_idx = 0; selected_col_idx < col_indices.size();
        ++selected_col_idx) {
-    SegmentIds combined;
+    IdsByDictKey combined;
     for (auto& segment : string_id_segments) {
-      auto ids = std::move(segment[selected_col_idx]);
-      if (combined.empty()) {
-        combined = std::move(ids);
-      } else {
-        combined.insert(ids.begin(), ids.end());
+      for (auto& [dict_key, ids] : segment[selected_col_idx]) {
+        auto& dest = combined[dict_key];
+        dest.insert(ids.begin(), ids.end());
       }
     }
     decode(selected_col_idx, combined);
