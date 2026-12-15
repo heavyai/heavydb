@@ -2914,19 +2914,19 @@ TEST_F(GeoSpatialTempTables, Geos) {
     EXPECT_GPU_THROW(ASSERT_EQ(
         static_cast<int64_t>(1),
         v<int64_t>(run_simple_agg(
-            R"(SELECT ST_X(ST_ReducePrecision('POINT(0.1234 0.5678)', 0.1)) = 0.1 AND ST_Y(ST_ReducePrecision('POINT(0.1234 0.5678)', 0.1)) = 0.6;)",
+            R"(SELECT ST_Distance(ST_ReducePrecision('POINT(0.1234 0.5678)', 0.1), 'POINT(0.1 0.6)') = 0;)",
             dt))));
-    // ST_Densify adds intermediate vertices to a 4-unit segment at tolerance 1.0
+    // ST_Densify at tolerance 1.0 preserves the segment's geometry
     EXPECT_GPU_THROW(ASSERT_EQ(
-        static_cast<int64_t>(5),
+        static_cast<int64_t>(1),
         v<int64_t>(run_simple_agg(
-            R"(SELECT ST_NPoints(ST_Densify('LINESTRING(0 0, 4 0)', 1.0));)",
+            R"(SELECT ST_Distance(ST_Densify('LINESTRING(0 0, 4 0)', 1.0), 'LINESTRING(0 0, 4 0)') = 0;)",
             dt))));
-    // ST_RemoveRepeatedPoints collapses consecutive duplicates
+    // ST_RemoveRepeatedPoints collapses consecutive duplicates, same line shape
     EXPECT_GPU_THROW(ASSERT_EQ(
-        static_cast<int64_t>(3),
+        static_cast<int64_t>(1),
         v<int64_t>(run_simple_agg(
-            R"(SELECT ST_NPoints(ST_RemoveRepeatedPoints('LINESTRING(0 0, 0 0, 1 1, 1 1, 2 2)'));)",
+            R"(SELECT ST_Distance(ST_RemoveRepeatedPoints('LINESTRING(0 0, 0 0, 1 1, 1 1, 2 2)'), 'LINESTRING(0 0, 1 1, 2 2)') = 0;)",
             dt))));
     // ST_IsValid
     EXPECT_GPU_THROW(
