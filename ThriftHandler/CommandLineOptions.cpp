@@ -986,6 +986,20 @@ void CommandLineOptions::fillOptions() {
           ->implicit_value(true),
       "Use deduplicated string-operation translation and tight output ID ranges.");
   desc.add_options()(
+      "self-translation-cache-bytes",
+      po::value<int64_t>()
+          ->default_value(g_self_translation_cache_bytes)
+          ->notifier([](int64_t bytes) {
+            if (bytes < 0) {
+              throw po::error("self-translation-cache-bytes must be nonnegative");
+            }
+            g_self_translation_cache_bytes = static_cast<size_t>(bytes);
+          }),
+      "Maximum retained host bytes outside the buffer pool for one dictionary "
+      "self-translation with fast string-op translation and the result reduction "
+      "pipeline. Evicted on dictionary growth, replacement or full cache clear. "
+      "Zero disables cross-query reuse.");
+  desc.add_options()(
       "enable-query-like-cache",
       po::value<bool>(&g_enable_query_like_cache)
           ->default_value(false)

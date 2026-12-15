@@ -503,6 +503,7 @@ class Executor {
         DeleteTriggeredCacheInvalidator::invalidateCaches();
       }
       Executor::clearCardinalityCache();
+      StringDictionary::clearSelfTranslationCache();
     }
   }
 
@@ -549,6 +550,7 @@ class Executor {
         execute_mutex_);  // don't want native code to vanish while executing
     heavyai::unique_lock<heavyai::shared_mutex> lock(executors_cache_mutex_);
     executors_.clear();
+    StringDictionary::clearSelfTranslationCache();
   }
 
   static void clearMemory(const Data_Namespace::MemoryLevel memory_level);

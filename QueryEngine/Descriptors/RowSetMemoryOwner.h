@@ -621,6 +621,8 @@ class RowSetMemoryOwner final : public SimpleAllocator, boost::noncopyable {
       str_proxy_intersection_translation_maps_owned_;
   std::map<std::string, StringDictionaryProxy::IdMap>
       str_proxy_union_translation_maps_owned_;
+  std::map<std::string, std::shared_ptr<const StringDictionaryProxy::IdMap>>
+      self_translations_;
   std::map<std::string, StringDictionaryProxy::TranslationMap<Datum>>
       str_proxy_numeric_translation_maps_owned_;
   std::map<std::tuple<uintptr_t, int, size_t>,
