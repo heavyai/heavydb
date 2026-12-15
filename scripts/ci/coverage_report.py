@@ -29,6 +29,12 @@ Notes:
     QueryEngine) unless --depth 2 is given.
   * llvm-cov/llvm-profdata are looked up next to the compiler (--llvm-bin-dir),
     then on PATH; override with --llvm-cov / --llvm-profdata.
+  * Only the test executables that ctest runs are read for coverage mappings.
+    Child processes they start (for example bin/heavydb, launched by
+    MultiInstanceTest) still write profiles, but code that exists only in that
+    binary is not reported unless it is passed with --extra-object.
+  * Exit status is 1 if any test failed or timed out (the report is still
+    written first); --allow-test-failures makes that exit 0.
 """
 
 import argparse
