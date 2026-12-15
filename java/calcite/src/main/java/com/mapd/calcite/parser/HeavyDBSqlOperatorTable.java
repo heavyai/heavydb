@@ -2583,7 +2583,7 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
               SqlKind.OTHER_FUNCTION,
               null,
               null,
-              OperandTypes.or_(OperandTypes.family(signature()),
+              OperandTypes.or(OperandTypes.family(signature()),
                       OperandTypes.family(units_signature())),
               SqlFunctionCategory.SYSTEM);
     }
@@ -2625,7 +2625,7 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
               SqlKind.OTHER_FUNCTION,
               null,
               null,
-              OperandTypes.or_(OperandTypes.family(signature()),
+              OperandTypes.or(OperandTypes.family(signature()),
                       OperandTypes.family(units_signature())),
               SqlFunctionCategory.SYSTEM);
     }
@@ -2667,7 +2667,7 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
               SqlKind.OTHER_FUNCTION,
               null,
               null,
-              OperandTypes.or_(OperandTypes.family(signature()),
+              OperandTypes.or(OperandTypes.family(signature()),
                       OperandTypes.family(units_signature())),
               SqlFunctionCategory.SYSTEM);
     }
@@ -2973,8 +2973,9 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
               SqlKind.OTHER_FUNCTION,
               null,
               null,
-              OperandTypes.or_(OperandTypes.family(SqlTypeFamily.ANY),
-                      OperandTypes.family(SqlTypeFamily.ANY, SqlTypeFamily.CHARACTER)),
+              OperandTypes.or(OperandTypes.family(SqlTypeFamily.ANY),
+                      OperandTypes.family(
+                              SqlTypeFamily.ANY, SqlTypeFamily.CHARACTER)),
               SqlFunctionCategory.SYSTEM);
     }
 
@@ -2994,8 +2995,9 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
               SqlKind.OTHER_FUNCTION,
               null,
               null,
-              OperandTypes.or_(OperandTypes.family(SqlTypeFamily.ANY),
-                      OperandTypes.family(SqlTypeFamily.ANY, SqlTypeFamily.CHARACTER)),
+              OperandTypes.or(OperandTypes.family(SqlTypeFamily.ANY),
+                      OperandTypes.family(
+                              SqlTypeFamily.ANY, SqlTypeFamily.CHARACTER)),
               SqlFunctionCategory.SYSTEM);
     }
 
@@ -3015,8 +3017,9 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
               SqlKind.OTHER_FUNCTION,
               null,
               null,
-              OperandTypes.or_(OperandTypes.family(SqlTypeFamily.ANY),
-                      OperandTypes.family(SqlTypeFamily.ANY, SqlTypeFamily.CHARACTER)),
+              OperandTypes.or(OperandTypes.family(SqlTypeFamily.ANY),
+                      OperandTypes.family(
+                              SqlTypeFamily.ANY, SqlTypeFamily.CHARACTER)),
               SqlFunctionCategory.SYSTEM);
     }
 
