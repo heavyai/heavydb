@@ -2897,6 +2897,37 @@ TEST_F(GeoSpatialTempTables, Geos) {
         v<int64_t>(run_simple_agg(
             R"(SELECT ST_Area(ST_ConvexHull(ST_GeomFromText('MULTILINESTRING((100 190,10 8),(150 10, 20 30),(50 5, 150 30, 50 10, 10 10))'))) = ST_Area('POLYGON((50 5,10 8,10 10,100 190,150 30,150 10,50 5))');)",
             dt))));  // ConvexHull = POLYGON((50 5,10 8,10 10,100 190,150 30,150 10,50 5))
+    // ST_OrientedEnvelope of an axis-aligned square is the square itself
+    EXPECT_GPU_THROW(ASSERT_EQ(
+        static_cast<int64_t>(1),
+        v<int64_t>(run_simple_agg(
+            R"(SELECT ST_Area(ST_OrientedEnvelope('POLYGON((0 0,2 0,2 2,0 2,0 0))')) = 4.0;)",
+            dt))));
+    // ST_MinimumBoundingCircle of a 2-unit segment ~ unit circle (8-quadseg approx)
+    EXPECT_GPU_THROW(ASSERT_NEAR(
+        static_cast<double>(3.1416),
+        v<double>(run_simple_agg(
+            R"(SELECT ST_Area(ST_MinimumBoundingCircle('LINESTRING(0 0, 2 0)'));)",
+            dt)),
+        static_cast<double>(0.05)));
+    // ST_ReducePrecision snaps coords to the grid
+    EXPECT_GPU_THROW(ASSERT_EQ(
+        static_cast<int64_t>(1),
+        v<int64_t>(run_simple_agg(
+            R"(SELECT ST_X(ST_ReducePrecision('POINT(0.1234 0.5678)', 0.1)) = 0.1 AND ST_Y(ST_ReducePrecision('POINT(0.1234 0.5678)', 0.1)) = 0.6;)",
+            dt))));
+    // ST_Densify adds intermediate vertices to a 4-unit segment at tolerance 1.0
+    EXPECT_GPU_THROW(ASSERT_EQ(
+        static_cast<int64_t>(5),
+        v<int64_t>(run_simple_agg(
+            R"(SELECT ST_NPoints(ST_Densify('LINESTRING(0 0, 4 0)', 1.0));)",
+            dt))));
+    // ST_RemoveRepeatedPoints collapses consecutive duplicates
+    EXPECT_GPU_THROW(ASSERT_EQ(
+        static_cast<int64_t>(3),
+        v<int64_t>(run_simple_agg(
+            R"(SELECT ST_NPoints(ST_RemoveRepeatedPoints('LINESTRING(0 0, 0 0, 1 1, 1 1, 2 2)'));)",
+            dt))));
     // ST_IsValid
     EXPECT_GPU_THROW(
         ASSERT_EQ(static_cast<int64_t>(1),
