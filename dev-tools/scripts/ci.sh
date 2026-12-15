@@ -65,13 +65,17 @@ cmd_test() {
   # If already inside a container, run directly — no docker wrapping needed.
   # This covers CI (pr-build image), cmd_test_in_image, and dev.sh shell.
   if [ -f /.dockerenv ]; then
+    # The build tree is fixed at /workspace/build (the mount point) in here.
+    if [ -n "$build_dir" ] && [ "$(realpath -m "$build_dir")" != "/workspace/build" ]; then
+      echo "ERROR: --build-dir=$build_dir is not supported inside a container;" \
+           "the build tree is /workspace/build." >&2
+      exit 1
+    fi
     _cmd_test_inner "$variant" "$nproc_arg"
     return
   fi
 
   # On the host: resolve deps image and re-invoke inside the deps container.
-  : "${build_dir:=$REPO_ROOT/build}"
-
   # A variant that sets SELF_CONFIGURE=true (e.g. the coverage variants) brings its
   # own cmake flags (CMAKE_TEST_FLAGS) and configures the build dir itself, so
   # no prior 'build heavydb' is needed.
@@ -82,6 +86,32 @@ cmd_test() {
     source "$cfg_path"
     printf '%s' "${SELF_CONFIGURE:-false}"
   )
+  if [ -z "$build_dir" ]; then
+    # A self-configuring variant must not reuse the default GCC tree: it would
+    # try to switch the compiler of an existing cache. Give it its own dir.
+    if [ "$cfg_self_configure" = "true" ]; then
+      build_dir="$REPO_ROOT/build-$variant"
+    else
+      build_dir="$REPO_ROOT/build"
+    fi
+  fi
+  # Docker needs an absolute path for the bind mount.
+  build_dir="$(realpath -m "$build_dir")"
+
+  if [ "$cfg_self_configure" = "true" ] && [ -f "$build_dir/CMakeCache.txt" ]; then
+    local cached_cxx
+    cached_cxx=$(grep -m1 '^CMAKE_CXX_COMPILER:' "$build_dir/CMakeCache.txt" \
+      | cut -d= -f2 || true)
+    case "$(basename "$(readlink -f "$cached_cxx" 2>/dev/null || echo "$cached_cxx")")" in
+      clang*) ;;
+      *)
+        echo "ERROR: $build_dir was configured with ${cached_cxx:-an unknown compiler}," \
+             "but variant '$variant' needs Clang." >&2
+        echo "Use another --build-dir (or remove this one); it is not reconfigured." >&2
+        exit 1 ;;
+    esac
+  fi
+
   if [ ! -f "$build_dir/CMakeCache.txt" ]; then
     if [ "$cfg_self_configure" = "true" ]; then
       mkdir -p "$build_dir"
@@ -105,7 +135,8 @@ cmd_test() {
 
   # A build configured outside 'build heavydb' (SELF_CONFIGURE variants) leaves
   # MAPD_PACKAGE_DISTRO_NAME at cmake's default ("Linux"); only trust a known
-  # distro, otherwise let _resolve_deps_image pick the only/newest local image.
+  # distro, otherwise _resolve_deps_image needs exactly one local core-build
+  # image (it fails if several match; pass --deps-image to choose).
   cache_distro=$(_parse_distro "$cache_distro")
   if [ -z "$deps_image" ]; then
     deps_image=$(_resolve_deps_image "$cache_lib_type" "$cache_distro" "$cache_cuda_version")
@@ -187,8 +218,8 @@ _cmd_test_inner() {
 
   # Initialise the heavydb storage directory and create the Tests/tmp symlink
   # so fixture paths resolve correctly (see scripts/ci/init_heavy.sh). A variant
-  # that needs no data directory (e.g. unit tests, which must not build the
-  # initheavy binary) sets SKIP_INIT_HEAVY=true.
+  # that needs no data directory, and so must not build the initheavy binary,
+  # sets SKIP_INIT_HEAVY=true.
   if [ "${SKIP_INIT_HEAVY:-false}" != "true" ]; then
     "$SCRIPTS_DIR/ci/init_heavy.sh"
   fi
