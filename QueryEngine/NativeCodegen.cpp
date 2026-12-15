@@ -3981,12 +3981,19 @@ Executor::compileWorkUnit(const std::vector<InputTableInfo>& query_infos,
   const bool use_selected_rowids = !is_group_by && selected_dense_payload;
   std::vector<WideDecimalLayout> compact_decimal_layouts;
   auto gpu_decimal_reduction = GpuDecimalReduction::None;
+  // A join may emit several matches per outer row, but the scalar template
+  // still writes one partial per lane after processing the entire fragment.
+  const bool single_scan = ra_exe_unit.input_descs.size() == 1 &&
+                           ra_exe_unit.join_quals.empty() && query_infos.size() == 1;
+  const bool inner_join = ra_exe_unit.input_descs.size() == 2 &&
+                          ra_exe_unit.join_quals.size() == 1 &&
+                          ra_exe_unit.join_quals.front().type == JoinType::INNER &&
+                          ra_exe_unit.input_descs.back().getTableKey().table_id > 0 &&
+                          query_infos.size() == 2;
   if (g_enable_result_reduction_pipeline && is_gpu && has_wide_target &&
       !gpu_smem_context.isSharedMemoryUsed() && !eo.optimize_cuda_block_and_grid_sizes &&
-      !use_selected_rowids && !ra_exe_unit.union_all &&
-      ra_exe_unit.input_descs.size() == 1 && ra_exe_unit.join_quals.empty() &&
-      ra_exe_unit.input_descs.front().getTableKey().table_id > 0 &&
-      query_infos.size() == 1) {
+      !use_selected_rowids && !ra_exe_unit.union_all && (single_scan || inner_join) &&
+      ra_exe_unit.input_descs.front().getTableKey().table_id > 0) {
     for (const auto* target : ra_exe_unit.target_exprs) {
       const auto layout = get_target_info(target, g_bigint_count).wide_decimal_layout;
       if (layout != WideDecimalLayout::Sum256 && layout != WideDecimalLayout::Avg256) {

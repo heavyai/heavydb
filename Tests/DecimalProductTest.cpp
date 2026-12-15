@@ -768,6 +768,92 @@ TEST_P(DecimalProduct, ScalarProductMultifragPartialsPreserveLanes) {
 #endif
 }
 
+TEST_P(DecimalProduct, ScalarProductJoinCountsMatchesAcrossFragments) {
+  ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline] {
+    g_enable_result_reduction_pipeline = pipeline;
+  };
+  ddl("CREATE TABLE decimal_product_review (k INT, x DECIMAL(18,0)) "
+      "WITH (fragment_size=4);");
+  const std::string drop = "DROP TABLE IF EXISTS decimal_product_factors;";
+  ddl(drop);
+  ScopeGuard cleanup = [&] { ddl(drop); };
+  ddl("CREATE TABLE decimal_product_factors "
+      "(k INT, a DECIMAL(18,0), b DECIMAL(18,0), c DECIMAL(18,0)) "
+      "WITH (fragment_size=2);");
+  const bool wide = g_enable_scalable_decimal_ops;
+  const int64_t factor = wide ? INT64_C(4294967296) : 16;
+  const auto f = std::to_string(factor);
+  insert("(1," + f + "),(5,999),(3,2),(NULL,5)");
+  insert("(2," + f + "),(4,7),(5,8),(3,NULL)");
+  insert("(6,3),(5,1)");
+  QR::get()->runSQL(
+      "INSERT INTO decimal_product_factors VALUES "
+      "(1," +
+          f + ",1,NULL),(1," + f + ",2,NULL),(2,-" + f +
+          ",NULL,NULL),(3,NULL,9,NULL),(4,0,1,0),(6,2,1,NULL);",
+      ExecutorDeviceType::CPU);
+  const std::string sql =
+      "SELECT /*+ cuda_block_size(32), cuda_grid_size_multiplier(0.0001) */ "
+      "SUM(x*a), AVG(x*b), SUM(x*c) FROM decimal_product_review l "
+      "JOIN decimal_product_factors r ON ";
+  for (const bool pipeline : {false, true}) {
+    g_enable_result_reduction_pipeline = pipeline;
+    for (const bool multifrag : {false, true}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "pipeline=" << pipeline << " multifrag=" << multifrag);
+      auto eo = QR::defaultExecutionOptionsForRunSQL();
+      eo.allow_multifrag = multifrag;
+      const auto run = [&](const std::string& suffix) {
+        return QR::get()->runSQL(
+            sql + suffix, CompilationOptions::defaults(GetParam()), eo);
+      };
+      const auto r = run("l.k=r.k;");
+      const auto row = r->getNextRow(false, false);
+      ASSERT_EQ(3u, row.size());
+      // The two matches on key 1 contribute twice. Key 2 cancels one square.
+      expectCoefficient(
+          row[0], r->getColType(0), wide ? 6 : 262, wide ? 1 : 0, false, wide);
+      EXPECT_DOUBLE_EQ((3 * factor + 28) / 5., v<double>(row[1]));
+      expectCoefficient(row[2], r->getColType(2), 0);
+      // Key 5 occurs in every outer fragment but has no match. The other
+      // predicate can prune the entire scan.
+      for (const auto* suffix : {"l.k=r.k WHERE l.k=5;", "l.k=r.k WHERE l.k>100;"}) {
+        const auto empty = run(suffix);
+        const auto nulls = empty->getNextRow(false, false);
+        ASSERT_EQ(3u, nulls.size());
+        expectCoefficient(nulls[0], empty->getColType(0), 0, 0, true);
+        EXPECT_EQ(NULL_DOUBLE, v<double>(nulls[1]));
+        expectCoefficient(nulls[2], empty->getColType(2), 0, 0, true);
+      }
+      if (pipeline && multifrag) {
+        // Only the last fragment survives. A loop join on the three unmatched
+        // fives must count each match with key 6 once, across inner fragments.
+        const auto last = run("l.k=r.k WHERE l.k=6;");
+        const auto tail = last->getNextRow(false, false);
+        ASSERT_EQ(3u, tail.size());
+        expectCoefficient(tail[0], last->getColType(0), 6);
+        EXPECT_DOUBLE_EQ(3., v<double>(tail[1]));
+        expectCoefficient(tail[2], last->getColType(2), 0, 0, true);
+        const auto loop = run("l.k<r.k WHERE l.k=5;");
+        const auto matches = loop->getNextRow(false, false);
+        ASSERT_EQ(3u, matches.size());
+        expectCoefficient(matches[0], loop->getColType(0), 2016);
+        EXPECT_DOUBLE_EQ(336., v<double>(matches[1]));
+        expectCoefficient(matches[2], loop->getColType(2), 0, 0, true);
+      }
+      if (wide && multifrag && GetParam() == ExecutorDeviceType::GPU) {
+        eo.just_explain = true;
+        for (const auto* suffix : {"l.k=r.k;", "l.k<r.k WHERE l.k=5;"}) {
+          const auto ir = run(suffix)->getNextRow(true, true);
+          ASSERT_EQ(1u, ir.size());
+          const auto text = boost::get<std::string>(v<NullableString>(ir[0]));
+          EXPECT_EQ(pipeline, text.find("decimal.lane.merge") != std::string::npos);
+        }
+      }
+    }
+  }
+}
+
 TEST_P(DecimalProduct, ScalarProductMergePreservesEveryFragmentContribution) {
   REQUIRE_SCALABLE_DECIMAL_OPS();
   if (GetParam() != ExecutorDeviceType::GPU) {
