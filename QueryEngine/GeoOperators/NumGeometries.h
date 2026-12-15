@@ -86,10 +86,62 @@ class NumGeometries : public Codegen {
       const std::vector<llvm::Value*>& pos_lvs,
       CgenState* cgen_state) final {
     CHECK_EQ(pos_lvs.size(), size());
-    CHECK_EQ(arg_lvs.size(), size_t(1));
-
     const auto& oper_ti = getOperandTypeInfo(0);
     auto const is_multi_geo = IS_GEO_MULTI(oper_ti.get_type());
+
+    // Computed-geometry operand (GeoUOper/GeoBinOper result): component
+    // sizes arrive inline as (ptr,size) pairs — no array_size call needed.
+    // Count the declared-type's count component directly.
+    auto const operand_expr = getOperand(0);
+    if (dynamic_cast<const Analyzer::GeoUOper*>(operand_expr) ||
+        dynamic_cast<const Analyzer::GeoBinOper*>(operand_expr)) {
+      llvm::Value* count_lv{nullptr};
+      if (is_multi_geo) {
+        size_t size_idx{0};
+        uint32_t elem_bytes{0};
+        switch (oper_ti.get_type()) {
+          case kMULTIPOLYGON:
+            size_idx = 7;  // poly_rings size
+            elem_bytes = 4;
+            break;
+          case kMULTILINESTRING:
+            size_idx = 3;  // linestring_sizes size
+            elem_bytes = 4;
+            break;
+          case kMULTIPOINT:
+            size_idx = 1;  // coords size
+            elem_bytes = oper_ti.get_compression() == kENCODING_GEOINT ? 8 : 16;
+            break;
+          default:
+            UNREACHABLE();
+        }
+        CHECK_LT(size_idx, arg_lvs.size());
+        auto const size_lv = arg_lvs[size_idx];
+        count_lv = cgen_state->ir_builder_.CreateZExtOrTrunc(
+            cgen_state->ir_builder_.CreateUDiv(
+                size_lv, llvm::ConstantInt::get(size_lv->getType(), elem_bytes)),
+            get_int_type(32, cgen_state->context_));
+      } else {
+        count_lv = cgen_state->llInt(1);
+      }
+      // Null input materializes null coords; a computed null POINT carries
+      // the coordinate sentinel pair instead.
+      const auto ptr_ty =
+          llvm::dyn_cast<llvm::PointerType>(arg_lvs.front()->getType());
+      CHECK(ptr_ty);
+      llvm::Value* coords_null_lv = cgen_state->ir_builder_.CreateICmpEQ(
+          arg_lvs.front(), llvm::ConstantPointerNull::get(ptr_ty));
+      if (oper_ti.get_type() == kPOINT) {
+        coords_null_lv = cgen_state->ir_builder_.CreateOr(
+            coords_null_lv,
+            cgen_state->emitCall("point_double_is_null", {arg_lvs.front()}));
+      }
+      count_lv = cgen_state->ir_builder_.CreateSelect(
+          coords_null_lv, cgen_state->inlineIntNull(getTypeInfo()), count_lv);
+      return {{count_lv}, count_lv};
+    }
+
+    CHECK_EQ(arg_lvs.size(), size_t(1));
 
     // non-MULTI non-nullable geo, just return 1 (no function call)
     if (!isNullable() && !is_multi_geo) {
