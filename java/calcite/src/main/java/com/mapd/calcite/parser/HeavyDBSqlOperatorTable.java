@@ -3256,7 +3256,7 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
     public RelDataType inferReturnType(SqlOperatorBinding opBinding) {
       assert opBinding.getOperandCount() == 2;
       final RelDataTypeFactory typeFactory = opBinding.getTypeFactory();
-      return typeFactory.createSqlType(SqlTypeName.GEOMETRY);
+      return typeFactory.createSqlType(SqlTypeName.INTEGER);
     }
 
     private static java.util.List<SqlTypeFamily> signature() {
