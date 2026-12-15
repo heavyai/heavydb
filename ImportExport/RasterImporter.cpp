@@ -901,7 +901,10 @@ const std::pair<double, double> RasterImporter::getProjectedPixelCoord(
   double dy = double(y);
 
   if (point_transform_ != PointTransform::kNone) {
-    // affine transform to the file coordinate space
+    // affine transform to the file coordinate space (corner-anchored GDAL
+    // geotransform: shift half a pixel to land on cell centers)
+    dx += 0.5;
+    dy += 0.5;
     double fdx = affine_transform_matrix_[0] + (dx * affine_transform_matrix_[1]) +
                  (dy * affine_transform_matrix_[2]);
     double fdy = affine_transform_matrix_[3] + (dx * affine_transform_matrix_[4]) +
@@ -942,7 +945,10 @@ const RasterImporter::Coords RasterImporter::getProjectedPixelCoords(
 
     // transforms
     if (point_transform_ != PointTransform::kNone) {
-      // affine transform to the file coordinate space
+      // affine transform to the file coordinate space (corner-anchored GDAL
+      // geotransform: shift half a pixel to land on cell centers)
+      dx += 0.5;
+      dy += 0.5;
       double fdx = affine_transform_matrix_[0] + (dx * affine_transform_matrix_[1]) +
                    (dy * affine_transform_matrix_[2]);
       double fdy = affine_transform_matrix_[3] + (dx * affine_transform_matrix_[4]) +
