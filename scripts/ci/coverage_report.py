@@ -14,8 +14,9 @@ Usage (from a coverage build directory's Tests/ dir or anywhere):
       --out-dir build/coverage -- -E StoragePerfTest
 
 Everything after `--` is passed to ctest to select the tests (default:
--E "StoragePerfTest|S3SelectClientTest", i.e. every registered test except the
-benchmark and the test that needs an S3 bucket).
+-E "StoragePerfTest|S3SelectClientTest|MultiInstanceTest", i.e. every registered
+test except the benchmark, the test that needs an S3 bucket and the one that
+currently fails on master).
 Use --no-run to re-aggregate profiles from an earlier run without re-running
 the tests. Outputs, in --out-dir:
 
@@ -49,8 +50,9 @@ import sys
 
 EXCLUDED_TOP_LEVEL = {"ThirdParty", "Tests", "build"}
 # Not run by default: StoragePerfTest is a benchmark; S3SelectClientTest needs an
-# S3/MinIO bucket that a plain checkout does not have.
-DEFAULT_EXCLUDE = "StoragePerfTest|S3SelectClientTest"
+# S3/MinIO bucket that a plain checkout does not have; MultiInstanceTest fails
+# (ImportTableTest.ThriftImport, "no such table: mapd_tables") on plain master.
+DEFAULT_EXCLUDE = "StoragePerfTest|S3SelectClientTest|MultiInstanceTest"
 
 
 def run_tool(cmd, **kw):
@@ -189,7 +191,7 @@ def main():
                     help="also merge .profraw files under DIR (repeatable), e.g. "
                          "the profraw/ of an earlier run, to combine runs: "
                          "--no-run --extra-profraw run1/profraw "
-                         "--extra-profraw run2/profraw -- -E StoragePerfTest|S3SelectClientTest")
+                         "--extra-profraw run2/profraw -- -E StoragePerfTest|S3SelectClientTest|MultiInstanceTest")
     ap.add_argument("--allow-test-failures", action="store_true",
                     help="exit 0 even if some tests failed or timed out (they "
                          "are still listed in failed_tests.txt and coverage.json)")

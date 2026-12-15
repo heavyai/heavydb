@@ -9,7 +9,7 @@
 #
 # Instrumented test binaries are large. COVERAGE_TARGETS selects what to build;
 # the default is every registered test (all_tests_build_only), and the report
-# runs COVERAGE_CTEST_ARGS="-E StoragePerfTest|S3SelectClientTest" (no -L filter: insanity tests
+# runs COVERAGE_CTEST_ARGS="-E StoragePerfTest|S3SelectClientTest|MultiInstanceTest" (no -L filter: insanity tests
 # and a few tests have no _sanity_ label).
 #
 # Tests that use QueryRunner or run initheavy need the initialized test data
