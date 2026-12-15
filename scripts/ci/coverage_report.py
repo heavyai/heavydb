@@ -35,11 +35,22 @@ import argparse
 import glob
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 
 EXCLUDED_TOP_LEVEL = {"ThirdParty", "Tests", "build"}
+
+
+def run_tool(cmd, **kw):
+    """Run a tool capturing stdout; on failure print its stderr and exit."""
+    r = subprocess.run(cmd, capture_output=True, text=True, **kw)
+    if r.returncode != 0:
+        sys.stderr.write(r.stderr)
+        sys.exit(f"error: {os.path.basename(cmd[0])} failed with exit status "
+                 f"{r.returncode}: {' '.join(cmd[:3])} ...")
+    return r.stdout
 
 
 def find_tool(name, bin_dir):
@@ -55,9 +66,7 @@ def find_tool(name, bin_dir):
 
 def ctest_binaries(build_dir, ctest_args):
     """Return (unique test executables, test names) selected by ctest_args."""
-    out = subprocess.run(
-        ["ctest", "--show-only=json-v1"] + ctest_args,
-        cwd=build_dir, check=True, capture_output=True, text=True).stdout
+    out = run_tool(["ctest", "--show-only=json-v1"] + ctest_args, cwd=build_dir)
     tests = json.loads(out).get("tests", [])
     if not tests:
         sys.exit("error: ctest selected no tests; check the arguments after '--'")
@@ -92,7 +101,8 @@ def component_of(path, source_root, build_dir, depth):
     parts = rel.split(os.sep)
     if parts[0] in EXCLUDED_TOP_LEVEL or len(parts) == 1:
         return None if parts[0] in EXCLUDED_TOP_LEVEL else "(root)"
-    return os.sep.join(parts[:depth])
+    # Slice directories only: the last part is the file name.
+    return os.sep.join(parts[:-1][:depth])
 
 
 KINDS = ("lines", "functions", "regions", "branches")
@@ -100,7 +110,8 @@ KINDS = ("lines", "functions", "regions", "branches")
 
 def aggregate(export, source_root, build_dir, depth):
     comps = {}
-    for f in export["data"][0]["files"]:
+    files = export["data"][0]["files"]
+    for f in files:
         comp = component_of(f["filename"], source_root, build_dir, depth)
         if comp is None:
             continue
@@ -110,6 +121,13 @@ def aggregate(export, source_root, build_dir, depth):
             s = f["summary"].get(k, {})
             c[k][0] += s.get("covered", 0)
             c[k][1] += s.get("count", 0)
+    if not comps:
+        sample = [f["filename"] for f in files[:3]]
+        sys.exit("error: no covered source files under --source-root "
+                 f"{os.path.realpath(source_root)} ({len(files)} files in the "
+                 f"coverage data, e.g. {sample}). Were the binaries built from "
+                 "a different source path? Pass the --source-root they were "
+                 "compiled in.")
     return comps
 
 
@@ -162,6 +180,12 @@ def main():
                          "the profraw/ of an earlier run, to combine runs: "
                          "--no-run --extra-profraw run1/profraw "
                          "--extra-profraw run2/profraw -- -E StoragePerfTest")
+    ap.add_argument("--allow-test-failures", action="store_true",
+                    help="exit 0 even if some tests failed or timed out (they "
+                         "are still listed in failed_tests.txt and coverage.json)")
+    ap.add_argument("--skip-bad-profiles", action="store_true",
+                    help="warn about and skip corrupt .profraw files instead of "
+                         "aborting the merge (the default)")
     ap.add_argument("--llvm-bin-dir")
     ap.add_argument("--llvm-cov")
     ap.add_argument("--llvm-profdata")
@@ -180,10 +204,15 @@ def main():
     binaries, names = ctest_binaries(build_dir, ctest_args)
     binaries += args.extra_object
 
+    os.makedirs(out_dir, exist_ok=True)
+    failed = []
     if not args.no_run:
         shutil.rmtree(profraw_dir, ignore_errors=True)
         os.makedirs(profraw_dir)
-        failed = []
+        # A stale list from an earlier run must not survive a clean one.
+        failed_file = os.path.join(out_dir, "failed_tests.txt")
+        if os.path.exists(failed_file):
+            os.remove(failed_file)
         if args.per_test:
             for i, name in enumerate(names, 1):
                 tdir = os.path.join(profraw_dir, name)
@@ -195,7 +224,7 @@ def main():
                     # Our -R goes last: ctest honors only the final -R, and the
                     # selection in ctest_args may carry its own.
                     ["ctest", "--output-on-failure"] + ctest_args
-                    + ["-R", f"^{name}$"],
+                    + ["-R", f"^{re.escape(name)}$"],
                     cwd=build_dir, env=env).returncode
                 if rc != 0:
                     failed.append(name)
@@ -220,15 +249,19 @@ def main():
         sys.exit(f"error: no .profraw files in {profraw_dir} (was the build "
                  "configured with -DENABLE_CODE_COVERAGE=ON and Clang?)")
     profdata = os.path.join(out_dir, "merged.profdata")
-    subprocess.run([llvm_profdata, "merge", "-sparse", "-o", profdata] + raws,
-                   check=True)
+    merge = [llvm_profdata, "merge", "-sparse", "-o", profdata]
+    if args.skip_bad_profiles:
+        merge.append("--failure-mode=all")
+    # Aborts by default: a corrupt profile means some coverage is missing, and a
+    # silently smaller number is worse than a failed run (re-run with
+    # --no-run --skip-bad-profiles to accept it).
+    run_tool(merge + raws)
 
     cmd = [llvm_cov, "export", "-summary-only", f"-instr-profile={profdata}",
            binaries[0]]
     for b in binaries[1:]:
         cmd += ["-object", b]
-    export = json.loads(subprocess.run(cmd, check=True, capture_output=True,
-                                       text=True).stdout)
+    export = json.loads(run_tool(cmd))
 
     comps = aggregate(export, args.source_root, build_dir, args.depth)
     table, total = render(comps)
@@ -236,11 +269,17 @@ def main():
         f.write(table)
     with open(os.path.join(out_dir, "coverage.json"), "w") as f:
         json.dump({"ctest_args": ctest_args, "binaries": len(binaries),
-                   "components": comps, "total": total}, f, indent=1, sort_keys=True)
+                   "failed_tests": failed, "components": comps, "total": total},
+                  f, indent=1, sort_keys=True)
     print(f"\nCoverage for ctest {' '.join(ctest_args)} "
           f"({len(binaries)} test binaries):\n")
     print(table)
     print(f"Written to {out_dir}/coverage.md and coverage.json")
+    if failed and not args.allow_test_failures:
+        print(f"error: {len(failed)} test run(s) failed; the report above is "
+              "written but incomplete (use --allow-test-failures to exit 0)",
+              file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":
