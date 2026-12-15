@@ -2583,13 +2583,14 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
               SqlKind.OTHER_FUNCTION,
               null,
               null,
-              OperandTypes.family(signature()),
+              OperandTypes.or_(OperandTypes.family(signature()),
+                      OperandTypes.family(units_signature())),
               SqlFunctionCategory.SYSTEM);
     }
 
     @Override
     public RelDataType inferReturnType(SqlOperatorBinding opBinding) {
-      assert opBinding.getOperandCount() == 3;
+      assert opBinding.getOperandCount() == 3 || opBinding.getOperandCount() == 4;
       final RelDataTypeFactory typeFactory = opBinding.getTypeFactory();
       return typeFactory.createTypeWithNullability(
               typeFactory.createSqlType(SqlTypeName.BOOLEAN),
@@ -2605,6 +2606,16 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
       st_dwithin_sig.add(SqlTypeFamily.ANY);
       st_dwithin_sig.add(SqlTypeFamily.NUMERIC);
       return st_dwithin_sig;
+    }
+
+    private static java.util.List<SqlTypeFamily> units_signature() {
+      java.util.List<SqlTypeFamily> st_dwithin_units_sig =
+              new java.util.ArrayList<SqlTypeFamily>();
+      st_dwithin_units_sig.add(SqlTypeFamily.ANY);
+      st_dwithin_units_sig.add(SqlTypeFamily.ANY);
+      st_dwithin_units_sig.add(SqlTypeFamily.NUMERIC);
+      st_dwithin_units_sig.add(SqlTypeFamily.CHARACTER);
+      return st_dwithin_units_sig;
     }
   }
 
@@ -2614,13 +2625,14 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
               SqlKind.OTHER_FUNCTION,
               null,
               null,
-              OperandTypes.family(signature()),
+              OperandTypes.or_(OperandTypes.family(signature()),
+                      OperandTypes.family(units_signature())),
               SqlFunctionCategory.SYSTEM);
     }
 
     @Override
     public RelDataType inferReturnType(SqlOperatorBinding opBinding) {
-      assert opBinding.getOperandCount() == 3;
+      assert opBinding.getOperandCount() == 3 || opBinding.getOperandCount() == 4;
       final RelDataTypeFactory typeFactory = opBinding.getTypeFactory();
       return typeFactory.createTypeWithNullability(
               typeFactory.createSqlType(SqlTypeName.BOOLEAN),
@@ -2637,6 +2649,16 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
       st_dwithin_sig.add(SqlTypeFamily.NUMERIC);
       return st_dwithin_sig;
     }
+
+    private static java.util.List<SqlTypeFamily> units_signature() {
+      java.util.List<SqlTypeFamily> st_dwithin_units_sig =
+              new java.util.ArrayList<SqlTypeFamily>();
+      st_dwithin_units_sig.add(SqlTypeFamily.ANY);
+      st_dwithin_units_sig.add(SqlTypeFamily.ANY);
+      st_dwithin_units_sig.add(SqlTypeFamily.NUMERIC);
+      st_dwithin_units_sig.add(SqlTypeFamily.CHARACTER);
+      return st_dwithin_units_sig;
+    }
   }
 
   static class ST_Distance extends SqlFunction {
@@ -2645,13 +2667,14 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
               SqlKind.OTHER_FUNCTION,
               null,
               null,
-              OperandTypes.family(signature()),
+              OperandTypes.or_(OperandTypes.family(signature()),
+                      OperandTypes.family(units_signature())),
               SqlFunctionCategory.SYSTEM);
     }
 
     @Override
     public RelDataType inferReturnType(SqlOperatorBinding opBinding) {
-      assert opBinding.getOperandCount() == 2;
+      assert opBinding.getOperandCount() == 2 || opBinding.getOperandCount() == 3;
       final RelDataTypeFactory typeFactory = opBinding.getTypeFactory();
       return typeFactory.createTypeWithNullability(
               typeFactory.createSqlType(SqlTypeName.DOUBLE),
@@ -2665,6 +2688,15 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
       st_distance_sig.add(SqlTypeFamily.ANY);
       st_distance_sig.add(SqlTypeFamily.ANY);
       return st_distance_sig;
+    }
+
+    private static java.util.List<SqlTypeFamily> units_signature() {
+      java.util.List<SqlTypeFamily> st_distance_units_sig =
+              new java.util.ArrayList<SqlTypeFamily>();
+      st_distance_units_sig.add(SqlTypeFamily.ANY);
+      st_distance_units_sig.add(SqlTypeFamily.ANY);
+      st_distance_units_sig.add(SqlTypeFamily.CHARACTER);
+      return st_distance_units_sig;
     }
   }
 
@@ -2941,13 +2973,14 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
               SqlKind.OTHER_FUNCTION,
               null,
               null,
-              OperandTypes.family(SqlTypeFamily.ANY),
+              OperandTypes.or_(OperandTypes.family(SqlTypeFamily.ANY),
+                      OperandTypes.family(SqlTypeFamily.ANY, SqlTypeFamily.CHARACTER)),
               SqlFunctionCategory.SYSTEM);
     }
 
     @Override
     public RelDataType inferReturnType(SqlOperatorBinding opBinding) {
-      assert opBinding.getOperandCount() == 1;
+      assert opBinding.getOperandCount() == 1 || opBinding.getOperandCount() == 2;
       final RelDataTypeFactory typeFactory = opBinding.getTypeFactory();
       return typeFactory.createTypeWithNullability(
               typeFactory.createSqlType(SqlTypeName.DOUBLE),
@@ -2961,13 +2994,14 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
               SqlKind.OTHER_FUNCTION,
               null,
               null,
-              OperandTypes.family(SqlTypeFamily.ANY),
+              OperandTypes.or_(OperandTypes.family(SqlTypeFamily.ANY),
+                      OperandTypes.family(SqlTypeFamily.ANY, SqlTypeFamily.CHARACTER)),
               SqlFunctionCategory.SYSTEM);
     }
 
     @Override
     public RelDataType inferReturnType(SqlOperatorBinding opBinding) {
-      assert opBinding.getOperandCount() == 1;
+      assert opBinding.getOperandCount() == 1 || opBinding.getOperandCount() == 2;
       final RelDataTypeFactory typeFactory = opBinding.getTypeFactory();
       return typeFactory.createTypeWithNullability(
               typeFactory.createSqlType(SqlTypeName.DOUBLE),
@@ -2981,13 +3015,14 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
               SqlKind.OTHER_FUNCTION,
               null,
               null,
-              OperandTypes.family(SqlTypeFamily.ANY),
+              OperandTypes.or_(OperandTypes.family(SqlTypeFamily.ANY),
+                      OperandTypes.family(SqlTypeFamily.ANY, SqlTypeFamily.CHARACTER)),
               SqlFunctionCategory.SYSTEM);
     }
 
     @Override
     public RelDataType inferReturnType(SqlOperatorBinding opBinding) {
-      assert opBinding.getOperandCount() == 1;
+      assert opBinding.getOperandCount() == 1 || opBinding.getOperandCount() == 2;
       final RelDataTypeFactory typeFactory = opBinding.getTypeFactory();
       return typeFactory.createTypeWithNullability(
               typeFactory.createSqlType(SqlTypeName.DOUBLE),
@@ -3144,13 +3179,14 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
               SqlKind.OTHER_FUNCTION,
               null,
               null,
-              OperandTypes.family(signature()),
+              OperandTypes.or(OperandTypes.family(signature()),
+                      OperandTypes.family(units_signature())),
               SqlFunctionCategory.SYSTEM);
     }
 
     @Override
     public RelDataType inferReturnType(SqlOperatorBinding opBinding) {
-      assert opBinding.getOperandCount() == 2;
+      assert opBinding.getOperandCount() == 2 || opBinding.getOperandCount() == 3;
       final RelDataTypeFactory typeFactory = opBinding.getTypeFactory();
       return typeFactory.createSqlType(SqlTypeName.INTEGER);
     }
@@ -3161,6 +3197,15 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
       st_buffer_sig.add(SqlTypeFamily.ANY);
       st_buffer_sig.add(SqlTypeFamily.NUMERIC);
       return st_buffer_sig;
+    }
+
+    private static java.util.List<SqlTypeFamily> units_signature() {
+      java.util.List<SqlTypeFamily> st_buffer_units_sig =
+              new java.util.ArrayList<SqlTypeFamily>();
+      st_buffer_units_sig.add(SqlTypeFamily.ANY);
+      st_buffer_units_sig.add(SqlTypeFamily.NUMERIC);
+      st_buffer_units_sig.add(SqlTypeFamily.CHARACTER);
+      return st_buffer_units_sig;
     }
   }
 
