@@ -2804,6 +2804,29 @@ TEST_F(GeoSpatialTempTables, Geos) {
             R"(SELECT ST_Area(ST_Intersection(poly, 'POLYGON((1 1,3 1,3 3,1 3,1 1))')) FROM geospatial_test WHERE id = 2;)",
             dt)),
         static_cast<double>(0.00001)));
+    EXPECT_GPU_THROW(ASSERT_NEAR(
+        static_cast<double>(1.0),
+        v<double>(run_simple_agg(
+            R"(SELECT ST_Length(ST_LineIntersection('LINESTRING(-1 0.5, 2 0.5)', 'POLYGON((0 0,1 0,1 1,0 1,0 0))'));)",
+            dt)),
+        static_cast<double>(0.00001)));
+    EXPECT_GPU_THROW(ASSERT_NEAR(
+        static_cast<double>(2.0),
+        v<double>(run_simple_agg(
+            R"(SELECT ST_Length(ST_LineIntersection('LINESTRING(-1 0.5, 4 0.5)', 'MULTIPOLYGON(((0 0,1 0,1 1,0 1,0 0)),((2 0,3 0,3 1,2 1,2 0)))'));)",
+            dt)),
+        static_cast<double>(0.00001)));
+    EXPECT_GPU_THROW(ASSERT_EQ(
+        static_cast<int64_t>(1),
+        v<int64_t>(run_simple_agg(
+            R"(SELECT COUNT(*) FROM geospatial_test WHERE ST_GeometryType(ST_LineIntersection('LINESTRING(-1 0.5, 2 0.5)', 'POLYGON((0 0,1 0,1 1,0 1,0 0))')) = 'ST_MultiLineString';)",
+            dt))));
+    EXPECT_GPU_THROW(ASSERT_EQ(
+        static_cast<int64_t>(1),
+        v<int64_t>(run_simple_agg(
+            R"(SELECT COUNT(*) FROM geospatial_test WHERE ST_LineIntersection('LINESTRING(-2 0.5, -1 0.5)', 'POLYGON((0 0,1 0,1 1,0 1,0 0))')) IS NULL;)",
+            dt))));
+
     // ST_Union with poly: MULTIPOLYGON (((2 1,3 1,3 3,1 3,1 2,0 3,0 0,3 0,2 1)))
     EXPECT_GPU_THROW(ASSERT_NEAR(
         static_cast<double>(8.0),

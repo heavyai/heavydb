@@ -2227,6 +2227,7 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateFunction(
   }
   if (func_resolve(rex_function->getName(),
                    "ST_Intersection"sv,
+                   "ST_LineIntersection"sv,
                    "ST_Difference"sv,
                    "ST_Union"sv,
                    "ST_Buffer"sv,

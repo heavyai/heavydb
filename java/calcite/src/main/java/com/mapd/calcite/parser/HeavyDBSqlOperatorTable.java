@@ -252,6 +252,7 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
     addOperator(new ST_ConcaveHull());
     addOperator(new ST_ConvexHull());
     addOperator(new ST_Intersection());
+    addOperator(new ST_LineIntersection());
     addOperator(new ST_Union());
     addOperator(new ST_Difference());
     addOperator(new CastToGeography());
@@ -3238,6 +3239,32 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
       st_intersection_sig.add(SqlTypeFamily.ANY);
       st_intersection_sig.add(SqlTypeFamily.ANY);
       return st_intersection_sig;
+    }
+  }
+
+  static class ST_LineIntersection extends SqlFunction {
+    ST_LineIntersection() {
+      super("ST_LineIntersection",
+              SqlKind.OTHER_FUNCTION,
+              null,
+              null,
+              OperandTypes.family(signature()),
+              SqlFunctionCategory.SYSTEM);
+    }
+
+    @Override
+    public RelDataType inferReturnType(SqlOperatorBinding opBinding) {
+      assert opBinding.getOperandCount() == 2;
+      final RelDataTypeFactory typeFactory = opBinding.getTypeFactory();
+      return typeFactory.createSqlType(SqlTypeName.INTEGER);
+    }
+
+    private static java.util.List<SqlTypeFamily> signature() {
+      java.util.List<SqlTypeFamily> st_lineintersection_sig =
+              new java.util.ArrayList<SqlTypeFamily>();
+      st_lineintersection_sig.add(SqlTypeFamily.ANY);
+      st_lineintersection_sig.add(SqlTypeFamily.ANY);
+      return st_lineintersection_sig;
     }
   }
 
