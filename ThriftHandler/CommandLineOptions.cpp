@@ -49,6 +49,7 @@ extern bool g_use_table_device_offset;
 extern float g_fraction_code_cache_to_evict;
 extern bool g_cache_string_hash;
 extern bool g_enable_query_like_cache;
+extern int32_t g_max_dictionary_like_entries;
 extern bool g_enable_idp_temporary_users;
 extern bool g_enable_left_join_filter_hoisting;
 extern int64_t g_large_ndv_threshold;
@@ -991,6 +992,12 @@ void CommandLineOptions::fillOptions() {
           ->default_value(false)
           ->implicit_value(true),
       "Reuse dictionary LIKE and ILIKE match lists within a query result owner.");
+  desc.add_options()(
+      "max-dictionary-like-entries",
+      po::value<int32_t>(&g_max_dictionary_like_entries)
+          ->default_value(g_max_dictionary_like_entries),
+      "Maximum stored dictionary entries for LIKE and ILIKE ID matching. Raising "
+      "this limit can increase dictionary scan time and match-list memory use.");
 #ifdef __linux__
   desc.add_options()("enable-stringdict-mremap-growth",
                      po::value<bool>(&g_enable_stringdict_mremap_growth)
@@ -2955,6 +2962,10 @@ boost::optional<int> CommandLineOptions::parse_command_line(
   }
   LOG(INFO) << "Number of executors is set to " << system_parameters.num_executors;
 
+  if (g_max_dictionary_like_entries <= 0) {
+    LOG(ERROR) << "max-dictionary-like-entries must be positive";
+    return 1;
+  }
   if (g_max_num_gpu_per_query < 0) {
     LOG(ERROR) << "\'g_max_num_gpu_per_query\' must be larger than zero";
     return 1;

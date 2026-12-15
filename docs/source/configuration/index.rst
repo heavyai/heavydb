@@ -96,6 +96,15 @@ High-impact toggles (defaults shown in source where notable):
      - Default **off**. Reuse matching dictionary IDs for repeated ``LIKE`` and
        ``ILIKE`` patterns within a query result owner. Enabling this can save
        repeated lookups but retains the match lists for the owner's lifetime.
+   * - Dictionary text matching
+     - ``--max-dictionary-like-entries``
+     - Default **200000000**. Positive, inclusive limit on stored dictionary
+       entries for ``LIKE`` and ``ILIKE`` ID matching. Larger dictionaries use
+       the existing fallback, which can require CPU execution or a watchdog
+       refusal. Raising the limit allows larger scans. The dictionary cache
+       can retain eight bytes per matching ID per pattern even when query-level
+       caching is off. Budget additional memory for temporary match lists and
+       per-device bitmaps. Bitmap and non-bitmap comparison limits still apply.
    * - Disk cache
      - ``--disk-cache-level``, ``--disk-cache-path``, ``--disk-cache-size``
      - Default level ``foreign_tables`` when FSI enabled

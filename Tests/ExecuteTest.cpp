@@ -97,6 +97,7 @@ extern unsigned g_dynamic_watchdog_time_limit;
 extern bool g_enable_window_functions;
 extern bool g_enable_calcite_view_optimize;
 extern bool g_enable_query_like_cache;
+extern int32_t g_max_dictionary_like_entries;
 extern bool g_enable_bump_allocator;
 extern bool g_enable_gpu_aggregate_payload_host_mapping;
 extern bool g_enable_deferred_lazy_fetch;
@@ -14677,6 +14678,57 @@ TEST_F(Select, GpuSharedMemoryKeyedAndReductionPolicies) {
         false,
         true,
         {{0, 17, 2049}, {0, 19, 1}, {1, 5, 0}, {2, 11, 1}});
+}
+
+TEST_F(Select, DictionaryLikeStoredEntryLimit) {
+  SKIP_WITH_TEMP_TABLES();
+  ScopeGuard restore = [limit = g_max_dictionary_like_entries,
+                        watchdog = g_enable_watchdog,
+                        cache = g_enable_query_like_cache,
+                        retry = g_allow_cpu_retry,
+                        step_retry = g_allow_query_step_cpu_retry,
+                        reuse = g_use_query_resultset_cache] {
+    g_max_dictionary_like_entries = limit;
+    g_enable_watchdog = watchdog;
+    g_enable_query_like_cache = cache;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step_retry;
+    g_use_query_resultset_cache = reuse;
+  };
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = g_use_query_resultset_cache = false;
+  g_enable_watchdog = false;
+  EXPECT_EQ(200000000, g_max_dictionary_like_entries);
+  const std::string drop{"DROP TABLE IF EXISTS dict_like_limit;"};
+  run_ddl_statement(drop);
+  ScopeGuard cleanup = [&] { run_ddl_statement(drop); };
+  run_ddl_statement("CREATE TABLE dict_like_limit (s TEXT ENCODING DICT(32));");
+  run_multiple_agg(
+      "INSERT INTO dict_like_limit VALUES ('special requests'), "
+      "('SPECIAL requests'), ('ordinary'), ('ordinary'), (NULL);",
+      ExecutorDeviceType::CPU);
+  const std::string query =
+      "SELECT COUNT(*) FROM dict_like_limit WHERE s NOT LIKE '%special%requests%';";
+  const std::string ilike =
+      "SELECT COUNT(*) FROM dict_like_limit WHERE s ILIKE '%special%requests%';";
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    for (bool cache : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "device=" << dt << " cache=" << cache);
+      g_enable_query_like_cache = cache;
+      // The limit counts distinct stored strings, not rows or matching IDs.
+      g_max_dictionary_like_entries = 3;
+      EXPECT_EQ(int64_t(3), v<int64_t>(run_simple_agg(query, dt)));
+      EXPECT_EQ(int64_t(2), v<int64_t>(run_simple_agg(ilike, dt)));
+      g_max_dictionary_like_entries = 2;
+      if (dt == ExecutorDeviceType::GPU) {
+        runAndAssertException(query, "Query must run in cpu mode", dt);
+        runAndAssertException(ilike, "Query must run in cpu mode", dt);
+      } else {
+        EXPECT_EQ(int64_t(3), v<int64_t>(run_simple_agg(query, dt)));
+        EXPECT_EQ(int64_t(2), v<int64_t>(run_simple_agg(ilike, dt)));
+      }
+    }
+  }
 }
 
 TEST_F(Select, DictionaryLikeIncludesNewTransientValues) {
