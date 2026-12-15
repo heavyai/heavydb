@@ -20,7 +20,8 @@
 #
 # There is deliberately no -L filter: ExecuteTest and friends carry _insanity_,
 # and UtilTest and StringTransformTest carry no label, so a _sanity_ selection
-# would drop them. StoragePerfTest is a benchmark.
+# would drop them. StoragePerfTest is a benchmark, and S3SelectClientTest needs
+# an S3/MinIO bucket (it fails with NoSuchBucket without one).
 #
 # This is a long job: the instrumented fat test binaries are large and slow, so
 # run it on a CI or nightly machine. Each test gets a 4h ctest timeout; a test
@@ -39,7 +40,7 @@ export CMAKE_TEST_FLAGS="-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
 
 export MAKE_TARGETS="all_tests_build_only"
 export SKIP_INIT_HEAVY=false
-export COVERAGE_CTEST_ARGS="-E StoragePerfTest --timeout 14400"
+export COVERAGE_CTEST_ARGS="-E StoragePerfTest|S3SelectClientTest --timeout 14400"
 export COVERAGE_REPORT_ARGS="--per-test"
 # Output goes to <build dir>/$COVERAGE_OUT_NAME.
 export COVERAGE_OUT_NAME="coverage-full"

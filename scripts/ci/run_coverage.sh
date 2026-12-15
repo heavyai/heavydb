@@ -9,7 +9,7 @@
 # Optional env vars:
 #   BUILD_DIR            - coverage build dir (default: /workspace/build if it
 #                          exists, else build)
-#   COVERAGE_CTEST_ARGS  - ctest selection, space separated (default: "-E StoragePerfTest")
+#   COVERAGE_CTEST_ARGS  - ctest selection, space separated (default: "-E StoragePerfTest|S3SelectClientTest")
 #   COVERAGE_REPORT_ARGS - extra coverage_report.py args, space separated
 #                          (e.g. "--per-test")
 #   COVERAGE_OUT_NAME    - output dir under BUILD_DIR (default: coverage)
@@ -32,4 +32,4 @@ exec python3 -I "$SRC_DIR/scripts/ci/coverage_report.py" \
   --build-dir "$BUILD_DIR" --source-root "$SRC_DIR" \
   --out-dir "$BUILD_DIR/${COVERAGE_OUT_NAME:-coverage}" \
   ${COVERAGE_REPORT_ARGS:-} \
-  -- ${COVERAGE_CTEST_ARGS:--E StoragePerfTest}
+  -- ${COVERAGE_CTEST_ARGS:--E StoragePerfTest|S3SelectClientTest}

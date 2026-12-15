@@ -14,7 +14,8 @@ Usage (from a coverage build directory's Tests/ dir or anywhere):
       --out-dir build/coverage -- -E StoragePerfTest
 
 Everything after `--` is passed to ctest to select the tests (default:
--E StoragePerfTest, i.e. every registered test except that benchmark).
+-E "StoragePerfTest|S3SelectClientTest", i.e. every registered test except the
+benchmark and the test that needs an S3 bucket).
 Use --no-run to re-aggregate profiles from an earlier run without re-running
 the tests. Outputs, in --out-dir:
 
@@ -47,6 +48,9 @@ import subprocess
 import sys
 
 EXCLUDED_TOP_LEVEL = {"ThirdParty", "Tests", "build"}
+# Not run by default: StoragePerfTest is a benchmark; S3SelectClientTest needs an
+# S3/MinIO bucket that a plain checkout does not have.
+DEFAULT_EXCLUDE = "StoragePerfTest|S3SelectClientTest"
 
 
 def run_tool(cmd, **kw):
@@ -185,7 +189,7 @@ def main():
                     help="also merge .profraw files under DIR (repeatable), e.g. "
                          "the profraw/ of an earlier run, to combine runs: "
                          "--no-run --extra-profraw run1/profraw "
-                         "--extra-profraw run2/profraw -- -E StoragePerfTest")
+                         "--extra-profraw run2/profraw -- -E StoragePerfTest|S3SelectClientTest")
     ap.add_argument("--allow-test-failures", action="store_true",
                     help="exit 0 even if some tests failed or timed out (they "
                          "are still listed in failed_tests.txt and coverage.json)")
@@ -203,7 +207,7 @@ def main():
     build_dir = os.path.abspath(args.build_dir)
     out_dir = os.path.abspath(args.out_dir)
     profraw_dir = os.path.join(out_dir, "profraw")
-    ctest_args = args.ctest_args or ["-E", "StoragePerfTest"]
+    ctest_args = args.ctest_args or ["-E", DEFAULT_EXCLUDE]
     llvm_cov = args.llvm_cov or find_tool("llvm-cov", args.llvm_bin_dir)
     llvm_profdata = args.llvm_profdata or find_tool("llvm-profdata", args.llvm_bin_dir)
 
