@@ -266,6 +266,15 @@ class ExprUsesTableRteVisitor : public ScalarExprVisitor<bool> {
            (column->getTableKey().db_id == table_key_.db_id || table_key_.table_id < 0);
   }
 
+  bool visitColumnVarTuple(const Analyzer::ExpressionTuple* tuple) const override {
+    // A single-key probe can leave a composite comparison as a residual.
+    // Evaluating it needs the matching build row, not just membership.
+    const auto& components = tuple->getTuple();
+    return std::any_of(components.begin(), components.end(), [this](const auto& expr) {
+      return visit(expr.get());
+    });
+  }
+
   bool aggregateResult(const bool& aggregate, const bool& next_result) const override {
     return aggregate || next_result;
   }
