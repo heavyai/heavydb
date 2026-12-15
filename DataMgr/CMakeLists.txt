@@ -83,6 +83,8 @@ if(ENABLE_IMPORT_PARQUET)
   list(APPEND datamgr_source_files ForeignStorage/TypedParquetStorageBuffer.cpp)
   list(APPEND datamgr_source_files ForeignStorage/TypedParquetDetectBuffer.cpp)
   list(APPEND datamgr_source_files ForeignStorage/ParquetImporter.cpp)
+  list(APPEND datamgr_source_files ForeignStorage/WkbDecoder.cpp)
+  list(APPEND datamgr_source_files ForeignStorage/GeoParquetMetadata.cpp)
 endif()
 
 if(ENABLE_FSI_ODBC)
