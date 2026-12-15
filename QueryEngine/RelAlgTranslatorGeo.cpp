@@ -1547,33 +1547,48 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateBinaryGeoFunction(
   }
 
   if (function_name == "ST_Distance"sv || function_name == "ST_MaxDistance"sv) {
-    CHECK_EQ(size_t(2), rex_function->size());
+    // ST_Distance accepts an optional third operand: a units literal.
+    CHECK(rex_function->size() == 2 ||
+          (function_name == "ST_Distance"sv && rex_function->size() == 3));
     std::vector<std::shared_ptr<Analyzer::Expr>> args;
     int legacy_transform_srid = 0;
-    for (size_t i = 0; i < rex_function->size(); i++) {
-      SQLTypeInfo arg0_ti;  // discard
+    SQLTypeInfo arg0_ti;  // retained for the units check below
+    for (size_t i = 0; i < 2; i++) {
+      SQLTypeInfo arg_ti;  // discard
       auto geoargs = translateGeoFunctionArg(rex_function->getOperand(i),
-                                             arg0_ti,
+                                             arg_ti,
                                              /*with_bounds=*/false,  // TODO
                                              /*expand_geo_col=*/false,
                                              /*is_projection = */ false,
                                              /*use_geo_expressions=*/true);
-      if (arg0_ti.get_input_srid() != arg0_ti.get_output_srid() &&
-          arg0_ti.get_output_srid() > 0 &&
+      if (i == 0) {
+        arg0_ti = arg_ti;
+      }
+      if (arg_ti.get_input_srid() != arg_ti.get_output_srid() &&
+          arg_ti.get_output_srid() > 0 &&
           std::dynamic_pointer_cast<Analyzer::ColumnVar>(geoargs.front())) {
         // legacy transform
         CHECK(legacy_transform_srid == 0 ||
-              legacy_transform_srid == arg0_ti.get_output_srid());
-        legacy_transform_srid = arg0_ti.get_output_srid();
+              legacy_transform_srid == arg_ti.get_output_srid());
+        legacy_transform_srid = arg_ti.get_output_srid();
       }
       args.insert(args.end(), geoargs.begin(), geoargs.end());
     }
-    return makeExpr<Analyzer::GeoOperator>(
+    auto measure_expr = makeExpr<Analyzer::GeoOperator>(
         SQLTypeInfo(kDOUBLE, /*not_null=*/false),
         function_name,
         args,
         legacy_transform_srid > 0 ? std::make_optional<int>(legacy_transform_srid)
                                   : std::nullopt);
+    if (rex_function->size() == 3) {
+      check_units_supported_on(arg0_ti, rex_function->getName());
+      const double unit_size = check_geo_units_operand(
+          rex_function,
+          translateScalarRex(rex_function->getOperand(2)),
+          /*is_area=*/false);
+      return scale_geo_measure_result(measure_expr, unit_size);
+    }
+    return measure_expr;
   }
 
   bool swap_args = false;
@@ -1820,15 +1835,6 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateBinaryGeoFunction(
 
   auto result =
       makeExpr<Analyzer::FunctionOper>(return_type, specialized_geofunc, geoargs);
-  if (rex_function->getName() == "ST_Distance"sv && rex_function->size() == 3) {
-    // Third operand is a units literal: scale the meters result.
-    check_units_supported_on(arg0_ti, rex_function->getName());
-    const double unit_size = check_geo_units_operand(
-        rex_function,
-        translateScalarRex(rex_function->getOperand(2)),
-        /*is_area=*/false);
-    return scale_geo_measure_result(result, unit_size);
-  }
   if (negate_result) {
     return makeExpr<Analyzer::UOper>(kBOOLEAN, kNOT, result);
   }
