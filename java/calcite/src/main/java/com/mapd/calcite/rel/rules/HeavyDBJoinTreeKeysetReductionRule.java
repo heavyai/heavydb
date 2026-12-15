@@ -35,6 +35,7 @@ import org.apache.calcite.rel.core.AggregateCall;
 import org.apache.calcite.rel.core.CorrelationId;
 import org.apache.calcite.rel.core.Filter;
 import org.apache.calcite.rel.core.Join;
+import org.apache.calcite.rel.core.JoinInfo;
 import org.apache.calcite.rel.core.JoinRelType;
 import org.apache.calcite.rel.core.Project;
 import org.apache.calcite.rel.core.RelFactories;
@@ -61,6 +62,7 @@ import org.apache.calcite.sql.fun.SqlStdOperatorTable;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.calcite.tools.RelBuilderFactory;
 import org.apache.calcite.util.ImmutableBitSet;
+import org.apache.calcite.util.mapping.MappingType;
 import org.apache.calcite.util.mapping.Mappings;
 
 import com.google.common.collect.ImmutableList;
@@ -169,6 +171,251 @@ public class HeavyDBJoinTreeKeysetReductionRule extends RelOptRule {
       node = unwrap(project.getInput());
     }
     return node instanceof Join ? (Join) node : null;
+  }
+
+  // Plan before ordinary keyset propagation introduces semi joins to the dimensions.
+  public static final RelOptRule EXTREMA_KEYS =
+          new RelOptRule(operand(Project.class, any()), "HeavyDBExtremaKeys") {
+            @Override
+            public void onMatch(RelOptRuleCall call) {
+              final RelNode replacement = matchExtremaKeys(call.rel(0), call.getMetadataQuery());
+              if (replacement != null) {
+                call.transformTo(replacement);
+              }
+            }
+          };
+
+  // For a detail scan joined back to a grouped MIN/MAX on both key and value,
+  // materialize only the matching keys before fetching other dimension payloads.
+  private static RelNode matchExtremaKeys(Project project, RelMetadataQuery mq) {
+    RelNode root = project;
+    List<RexNode> refs = project.getProjects();
+    while (root instanceof Project) {
+      final Project layer = (Project) root;
+      if (!layer.getHints().isEmpty() || !layer.getVariablesSet().isEmpty()
+              || !layer.getProjects().stream().allMatch(ref -> ref instanceof RexInputRef)) {
+        return null;
+      }
+      if (layer != project) {
+        refs = RelOptUtil.pushPastProject(refs, layer);
+      }
+      root = unwrap(layer.getInput());
+    }
+    if (!(root instanceof Join) || !RelOptUtil.getVariablesUsed(root).isEmpty()) {
+      return null;
+    }
+    final RexBuilder rex = root.getCluster().getRexBuilder();
+    final FlattenedJoin tree = flattenJoinTree(root, rex, 0);
+    if (tree == null || tree.factors.size() < MIN_JOIN_FACTOR_COUNT
+            || !allFactorsDeterministic(tree.factors)) {
+      return null;
+    }
+    final int extrema = findFilteredExtrema(tree.factors);
+    if (extrema < 0) {
+      return null;
+    }
+    final List<JoinCondition> conditions = getJoinConditions(tree);
+    final int detail = findDetailScan(tree, conditions, extrema);
+    if (detail < 0) {
+      return null;
+    }
+
+    // One aggregate row per grouping key means each detail row matches at most
+    // once. Retaining a full unique detail key keeps every tied row distinct.
+    final ImmutableBitSet pair = ImmutableBitSet.of(detail, extrema);
+    final List<KeysetEdge> edges = getKeysetEdges(tree, conditions);
+    final List<RexNode> match = removeReadyConditions(conditions, pair);
+    final ImmutableBitSet live = RelOptUtil.InputFinder.bits(refs, null)
+            .union(RelOptUtil.InputFinder.bits(JoinCondition.nodes(conditions), null));
+    final ImmutableBitSet detailRefs = live.intersect(factorRefs(tree, detail))
+            .shift(-tree.factorStarts.get(detail));
+    final RelNode scan = tree.factors.get(detail);
+    // Skip materialization unless the detail payload actually gets narrower.
+    if (detailRefs.isEmpty() || detailRefs.cardinality() >= scan.getRowType().getFieldCount()
+            || !fitsExtremaReduction(mq, tree, edges, detail, extrema, detailRefs)) {
+      return null;
+    }
+
+    final JoinPlan matched = addFactorToPlan(rex,
+            createLeafPlan(tree, tree.factors, detail),
+            createLeafPlan(tree, tree.factors, extrema), match);
+    final ImmutableBitSet retained = live.intersect(
+            factorRefs(tree, detail).union(factorRefs(tree, extrema)));
+    final ImmutableBitSet.Builder fields = ImmutableBitSet.builder();
+    for (int index : retained) {
+      final int field = matched.mapping.getTarget(index);
+      final RelDataTypeField column = matched.rel.getRowType().getFieldList().get(field);
+      if (!SqlTypeName.INT_TYPES.contains(column.getType().getSqlTypeName())) {
+        return null;
+      }
+      fields.set(field);
+    }
+    final ImmutableBitSet keys = fields.build();
+    final RelNode reduced = LogicalAggregate.create(
+            matched.rel, ImmutableList.of(), keys, null, ImmutableList.of());
+    final Mappings.TargetMapping mapping = Mappings.create(
+            MappingType.PARTIAL_FUNCTION, tree.nextStart, keys.cardinality());
+    for (int index : retained) {
+      mapping.set(index, keys.indexOf(matched.mapping.getTarget(index)));
+    }
+
+    // The narrowed match drives the rebuilt tree. Only put bounded unique
+    // lookups on the build side, never a second fact scan or a fan-out join.
+    final Map<Integer, Set<Integer>> uniqueColumns = getUniqueColumns(mq, tree);
+    JoinPlan plan = new JoinPlan(reduced, mapping, pair);
+    while (plan.factors.cardinality() < tree.factors.size()) {
+      int next = -1;
+      for (int i = 0; i < tree.factors.size(); ++i) {
+        if (!plan.factors.get(i)
+                && hasUniqueLookupCondition(tree, plan.factors, i, conditions, uniqueColumns)
+                && isMaterializableReduction(mq, tree.factors.get(i))) {
+          next = i;
+          break;
+        }
+      }
+      if (next < 0) {
+        return null;
+      }
+      plan = addFactorToPlan(rex, plan, createLeafPlan(tree, tree.factors, next),
+              removeReadyConditions(conditions, plan.factors.set(next)));
+    }
+    return createParentProject(
+            plan, project.copy(project.getTraitSet(), root, refs, project.getRowType()));
+  }
+
+  // Do not preempt a selective keyset feeding the detail scan. Its filtered
+  // unique lookup must already restrict the grouping key inside the aggregate.
+  private static boolean fitsExtremaReduction(RelMetadataQuery mq,
+          FlattenedJoin tree,
+          List<KeysetEdge> edges,
+          int detail,
+          int extrema,
+          ImmutableBitSet detailRefs) {
+    final RelNode scan = tree.factors.get(detail);
+    final Aggregate agg = (Aggregate) tree.factors.get(extrema);
+    try {
+      if (!areColumnsUnique(mq, scan, detailRefs)) {
+        return false;
+      }
+      final double detailRows = mq.getRowCount(scan);
+      double rows = detailRows;
+      boolean filtered = false;
+      for (KeysetEdge edge : edges) {
+        final RelNode source = tree.factors.get(edge.sourceFactor);
+        if (edge.targetFactor != detail || !(source instanceof Filter)) {
+          continue;
+        }
+        final Filter seed = (Filter) source;
+        if (!edges.contains(new KeysetEdge(edge.sourceFactor, extrema, edge.sourceKey, 0))
+                || !areColumnsUnique(mq, seed, ImmutableBitSet.of(edge.sourceKey))
+                || !usesGroupLookup(agg.getInput(),
+                        agg.getGroupSet().nth(0), seed, edge.sourceKey)) {
+          return false;
+        }
+        // The ordinary join estimate multiplies the cardinalities even though
+        // each detail row matches at most once. Estimate the fraction of keys
+        // surviving the lookup, allowing every detail per selected key to tie.
+        final double total = mq.getRowCount(seed.getInput());
+        final double selected = mq.getRowCount(seed);
+        if (!Double.isFinite(total) || total <= 0 || !(selected >= 0 && selected < total)) {
+          return false;
+        }
+        rows = Math.min(rows, detailRows * (selected / total));
+        filtered = true;
+      }
+      return filtered && rows >= 0 && rows <= MAX_MATERIALIZED_KEYSET_REDUCTION_ROWS;
+    } catch (RuntimeException ex) {
+      return false;
+    }
+  }
+
+  private static boolean usesGroupLookup(
+          RelNode rel, int key, Filter lookup, int lookupKey) {
+    final RelNode node = unwrap(rel);
+    if (node instanceof Project) {
+      final Project project = (Project) node;
+      final RexInputRef ref = asInputRef(project.getProjects().get(key));
+      return ref != null
+              && usesGroupLookup(project.getInput(), ref.getIndex(), lookup, lookupKey);
+    }
+    if (!(node instanceof Join)) {
+      return key == lookupKey && node.deepEquals(lookup);
+    }
+    final Join join = (Join) node;
+    if (join.getJoinType() != JoinRelType.INNER) {
+      return false;
+    }
+    final int split = join.getLeft().getRowType().getFieldCount();
+    final boolean left = key < split;
+    final JoinInfo info = join.analyzeCondition();
+    for (int i = 0; i < info.leftKeys.size(); ++i) {
+      if ((left ? info.leftKeys.getInt(i) : split + info.rightKeys.getInt(i)) == key
+              && usesGroupLookup(left ? join.getRight() : join.getLeft(),
+                      left ? info.rightKeys.getInt(i) : info.leftKeys.getInt(i),
+                      lookup, lookupKey)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static int findFilteredExtrema(List<RelNode> factors) {
+    int result = -1;
+    for (int i = 0; i < factors.size(); ++i) {
+      final RelNode input = factors.get(i);
+      if (input instanceof Aggregate) {
+        final Aggregate agg = (Aggregate) input;
+        if (result >= 0 || agg.getGroupType() != Aggregate.Group.SIMPLE
+                || agg.getGroupCount() != 1 || agg.getAggCallList().size() != 1
+                || !agg.getHints().isEmpty() || !containsFilter(unwrap(agg.getInput()))
+                || !containsJoinLikeNode(unwrap(agg.getInput()))) {
+          return -1;
+        }
+        final SqlKind kind = agg.getAggCallList().get(0).getAggregation().getKind();
+        if (kind != SqlKind.MIN && kind != SqlKind.MAX) {
+          return -1;
+        }
+        result = i;
+      } else {
+        final RelNode scan = input instanceof Filter && ((Filter) input).getHints().isEmpty()
+                ? unwrap(((Filter) input).getInput()) : input;
+        if (!(scan instanceof TableScan) || !((TableScan) scan).getHints().isEmpty()) {
+          return -1;
+        }
+      }
+    }
+    return result;
+  }
+
+  private static int findDetailScan(
+          FlattenedJoin tree, List<JoinCondition> conditions, int extrema) {
+    int detail = -1;
+    final Set<Integer> groupMatches = new HashSet<>();
+    for (JoinCondition condition : conditions) {
+      final EqualityPair pair = equalityPairFromCondition(tree, condition);
+      if (pair == null) {
+        return -1;
+      }
+      if (!condition.factors.get(extrema)) {
+        continue;
+      }
+      final ColumnKey agg = pair.left.factor == extrema ? pair.left : pair.right;
+      final ColumnKey other = pair.left.factor == extrema ? pair.right : pair.left;
+      if (agg.key == 0) {
+        final List<RexNode> args = ((RexCall) condition.node).getOperands();
+        final SqlTypeName type = args.get(0).getType().getSqlTypeName();
+        if (SqlTypeName.INT_TYPES.contains(type)
+                && type == args.get(1).getType().getSqlTypeName()) {
+          groupMatches.add(other.factor);
+        }
+      } else if (detail < 0) {
+        detail = other.factor;
+      } else {
+        return -1;
+      }
+    }
+    return groupMatches.contains(detail) && tree.factors.get(detail) instanceof TableScan
+            ? detail : -1;
   }
 
   private static void optimizeJoinTree(

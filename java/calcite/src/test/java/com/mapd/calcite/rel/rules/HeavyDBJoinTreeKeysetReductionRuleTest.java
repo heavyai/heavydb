@@ -372,6 +372,89 @@ public class HeavyDBJoinTreeKeysetReductionRuleTest {
     return relBuilder.build();
   }
 
+  @Test
+  public void extremaMatchRetainsOnlyProvenUniqueKeys() {
+    for (boolean unique : new boolean[]{true, false}) {
+      for (boolean matchKey : new boolean[]{true, false}) {
+        for (boolean payload : new boolean[]{true, false}) {
+          final RelNode before =
+                  matchExtrema(unique, matchKey, payload, true, LARGE_ROW_COUNT, lookup(10));
+          final RelNode after = optimize(before, HeavyDBJoinTreeKeysetReductionRule.EXTREMA_KEYS);
+          final String plan = RelOptUtil.toString(after);
+          assertEquals(plan, before.getRowType(), after.getRowType());
+          // Without the group equality, a detail row may match several groups.
+          // Projecting the text field also rules out an integer-only keyset.
+          assertEquals(plan, unique && matchKey && !payload ? 2 : 1,
+                  countOccurrences(plan, "LogicalAggregate("));
+        }
+      }
+    }
+  }
+
+  @Test
+  public void extremaMatchRespectsReductionBudgetAndFilteredLookups() {
+    // Keep the original plan if only the outer query has the selective lookup,
+    // or if even the selected fraction is too large when every detail ties.
+    // A large or non-unique second input must not become a hash build either.
+    for (RelNode before : new RelNode[]{
+                 matchExtrema(true, true, false, false, LARGE_ROW_COUNT, lookup(10)),
+                 matchExtrema(true, true, false, true, 2_000_000_000.0, lookup(10)),
+                 matchExtrema(true, true, false, true, LARGE_ROW_COUNT, lookup(128_000_001)),
+                 matchExtrema(true, true, false, true, LARGE_ROW_COUNT, new TestTable(10, false))}) {
+      final RelNode after = optimize(before, HeavyDBJoinTreeKeysetReductionRule.EXTREMA_KEYS);
+      assertEquals(RelOptUtil.toString(before), RelOptUtil.toString(after));
+    }
+  }
+
+  private static TestTable lookup(double rows) {
+    return new TestTable(rows, true);
+  }
+
+  private static RelNode matchExtrema(boolean unique,
+          boolean matchKey,
+          boolean payload,
+          boolean mirrored,
+          double rows,
+          TestTable lastLookup) {
+    final FrameworkConfig config = Frameworks.newConfigBuilder()
+            .defaultSchema(Frameworks.createRootSchema(true)).build();
+    config.getDefaultSchema().add("detail", new TestTable(rows, unique
+                    ? ImmutableList.of(ImmutableBitSet.of(0, 2)) : ImmutableList.of()) {
+      @Override
+      public RelDataType getRowType(RelDataTypeFactory types) {
+        return types.builder().add("id", SqlTypeName.INTEGER)
+                .add("price", SqlTypeName.INTEGER)
+                .add("shop", SqlTypeName.INTEGER)
+                .add("note", SqlTypeName.VARCHAR).build();
+      }
+    });
+    for (int i = 0; i < 5; ++i) {
+      config.getDefaultSchema().add(tableName(i), i == 3 ? lastLookup : lookup(10));
+    }
+    final RelBuilder rb = RelBuilder.create(config);
+    rb.scan("detail");
+    rb.scan(tableName(4)).filter(rb.equals(rb.field(1), rb.literal(1)));
+    rb.join(JoinRelType.INNER, rb.equals(rb.field(2, 0, 2), rb.field(2, 1, 0)));
+    if (mirrored) {
+      rb.scan(tableName(0)).filter(rb.equals(rb.field(1), rb.literal(2)));
+      rb.join(JoinRelType.INNER, rb.equals(rb.field(2, 0, 0), rb.field(2, 1, 0)));
+    }
+    rb.aggregate(rb.groupKey(0), rb.min("best", rb.field(1)));
+    rb.scan("detail");
+    final RexNode price = rb.equals(rb.field(2, 0, 1), rb.field(2, 1, 1));
+    rb.join(JoinRelType.INNER, matchKey
+                    ? rb.and(price, rb.equals(rb.field(2, 1, 0), rb.field(2, 0, 0)))
+                    : price);
+    rb.scan(tableName(0)).filter(rb.equals(rb.field(1), rb.literal(2)));
+    rb.join(JoinRelType.INNER, rb.equals(rb.field(2, 0, 2), rb.field(2, 1, 0)));
+    for (int i = 1; i < 4; ++i) {
+      rb.scan(tableName(i)).join(JoinRelType.INNER,
+              rb.equals(rb.field(2, 0, 4), rb.field(2, 1, 0)));
+    }
+    rb.project(rb.field(0), rb.field(2), rb.field(payload ? 5 : 7));
+    return rb.build();
+  }
+
   private static RelNode singleTargetSeedJoin() {
     final int factorCount = 6;
     final RelBuilder relBuilder = relBuilder(factorCount, true);
