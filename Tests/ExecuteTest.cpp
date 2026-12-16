@@ -13433,6 +13433,102 @@ TEST_F(Select, FilteredCountCachePolicy) {
   EXPECT_EQ(size_t(0), exec->getNumCachedFilteredCounts());
 }
 
+TEST_F(Select, FilteredCountCacheStoredDictionaryEquality) {
+  SKIP_WITH_TEMP_TABLES();
+  ScopeGuard restore = [filtered = g_enable_filtered_count_cache,
+                        reuse = g_use_query_resultset_cache] {
+    g_enable_filtered_count_cache = filtered;
+    g_use_query_resultset_cache = reuse;
+    Executor::clearCardinalityCache();
+    run_ddl_statement("DROP TABLE IF EXISTS count_dict_writer;");
+    run_ddl_statement("DROP TABLE IF EXISTS count_dict;");
+  };
+  g_use_query_resultset_cache = false;
+  const auto exec = QR::get()->getExecutor();
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    run_ddl_statement("DROP TABLE IF EXISTS count_dict_writer;");
+    run_ddl_statement("DROP TABLE IF EXISTS count_dict;");
+    run_ddl_statement(
+        "CREATE TABLE count_dict (id INT, a TEXT ENCODING DICT(32), "
+        "b TEXT ENCODING DICT(8)) WITH (FRAGMENT_SIZE=2);");
+    run_ddl_statement(
+        "CREATE TABLE count_dict_writer (a TEXT, "
+        "SHARED DICTIONARY(a) REFERENCES count_dict(a));");
+    run_multiple_agg(
+        "INSERT INTO count_dict VALUES (1,'red','blue'),(2,'blue','red'),"
+        "(3,'blue','blue'),(4,NULL,'blue');",
+        ExecutorDeviceType::CPU);
+    Executor::clearCardinalityCache();
+    const auto check = [&](const std::string& predicate,
+                           const std::vector<int64_t>& expected) {
+      const auto rows =
+          run_multiple_agg("SELECT id FROM count_dict WHERE " + predicate + ";", dt);
+      std::vector<int64_t> ids;
+      for (;;) {
+        const auto row = rows->getNextRow(false, false);
+        if (row.empty()) {
+          break;
+        }
+        ids.push_back(v<int64_t>(row.front()));
+      }
+      std::sort(ids.begin(), ids.end());
+      EXPECT_EQ(expected, ids) << predicate;
+    };
+
+    g_enable_filtered_count_cache = false;
+    check("a = 'red'", {1});
+    EXPECT_EQ(size_t(0), exec->getNumCachedFilteredCounts());
+    g_enable_filtered_count_cache = true;
+    check("a = 'absent'", {});
+    check("a <> 'red'", {2, 3});
+    EXPECT_EQ(size_t(0), exec->getNumCachedFilteredCounts());
+    for (int pass = 0; pass < 2; ++pass) {
+      check("a = 'red'", {1});
+      check("a = 'blue'", {2, 3});
+      check("b = 'blue'", {1, 3, 4});
+      EXPECT_EQ(size_t(3), exec->getNumCachedFilteredCounts());
+      if (!pass) {
+        // Growing a shared dictionary does not create a new key for this scan.
+        run_multiple_agg("INSERT INTO count_dict_writer VALUES ('green');",
+                         ExecutorDeviceType::CPU);
+        EXPECT_EQ(size_t(3), exec->getNumCachedFilteredCounts());
+      }
+    }
+    run_ddl_statement("DROP TABLE count_dict_writer;");
+
+    // A previously missing literal becomes stored. A same-size UPDATE also
+    // changes the number of matches without growing the dictionary.
+    run_multiple_agg("INSERT INTO count_dict VALUES (5,'absent','red');",
+                     ExecutorDeviceType::CPU);
+    check("a = 'absent'", {5});
+    check("a = 'red'", {1});
+    run_multiple_agg("UPDATE count_dict SET a = 'red' WHERE id = 2;",
+                     ExecutorDeviceType::CPU);
+    check("a = 'red'", {1, 2});
+    check("a = 'red'", {1, 2});
+
+    // Recreate the initial four-row extent and ID zero, with four matches instead
+    // of one. Check eviction directly even if the table's epoch changed.
+    EXPECT_GT(exec->getNumCachedFilteredCounts(), size_t(0));
+    run_ddl_statement("TRUNCATE TABLE count_dict;");
+    EXPECT_EQ(size_t(0), exec->getNumCachedFilteredCounts());
+    run_multiple_agg(
+        "INSERT INTO count_dict VALUES (1,'red','blue'),(2,'red','red'),"
+        "(3,'red','blue'),(4,'red','blue');",
+        ExecutorDeviceType::CPU);
+    check("a = 'red'", {1, 2, 3, 4});
+    run_multiple_agg(
+        "INSERT INTO count_dict VALUES (5,'x),(|dict:1:1:1:1:0','red'),"
+        "(6,'x),(|dict:1:1:1:1:0','red');",
+        ExecutorDeviceType::CPU);
+    const auto entries = exec->getNumCachedFilteredCounts();
+    check("a = 'x),(|dict:1:1:1:1:0'", {5, 6});
+    EXPECT_EQ(entries + 1, exec->getNumCachedFilteredCounts());
+    check("a = 'red' AND b = 'blue' AND id > 1", {3, 4});
+  }
+}
+
 TEST_F(Select, EpochResetEvictsEstimatesWithFilteredCountCacheOff) {
   SKIP_WITH_TEMP_TABLES();
   constexpr auto cpu = ExecutorDeviceType::CPU;

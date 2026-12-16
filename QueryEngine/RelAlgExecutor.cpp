@@ -6811,7 +6811,7 @@ bool RelAlgExecutor::hasDeletedRowInQuery(
 }
 
 // An exact count sizes a projection; an estimate can instead be retried. Admit only
-// filters whose complete input is versioned and whose literals stringify losslessly.
+// filters whose complete input is versioned and whose literals have an exact key.
 std::optional<CardinalityCacheKey> make_filtered_count_cache_key(
     const RelAlgExecutionUnit& unit,
     const RelAlgExecutionUnit& count_unit,
@@ -6835,23 +6835,6 @@ std::optional<CardinalityCacheKey> make_filtered_count_cache_key(
     const auto col = dynamic_cast<const Analyzer::ColumnVar*>(expr);
     return col && col->getTableKey() == table && col->get_rte_idx() == 0;
   };
-  const auto is_repeatable_filter = [&](const auto& qual) {
-    const auto cmp = dynamic_cast<const Analyzer::BinOper*>(qual.get());
-    if (!cmp || !IS_COMPARISON(cmp->get_optype()) || cmp->get_qualifier() != kONE) {
-      return false;
-    }
-    const auto lhs = cmp->get_left_operand();
-    const auto rhs = cmp->get_right_operand();
-    return is_scan_column(lhs) && lhs->get_type_info().is_integer() &&
-           dynamic_cast<const Analyzer::Constant*>(rhs) &&
-           rhs->get_type_info().is_integer();
-  };
-  if (!std::all_of(unit.target_exprs.begin(), unit.target_exprs.end(), is_scan_column) ||
-      !std::all_of(
-          unit.simple_quals.begin(), unit.simple_quals.end(), is_repeatable_filter) ||
-      !std::all_of(unit.quals.begin(), unit.quals.end(), is_repeatable_filter)) {
-    return std::nullopt;
-  }
   const auto cat = Catalog_Namespace::SysCatalog::instance().getCatalog(table.db_id);
   const auto td = cat ? cat->getMetadataForTable(table.table_id, false) : nullptr;
   // Administrative epoch resets invalidate the logical table, not a direct shard scan.
@@ -6861,6 +6844,60 @@ std::optional<CardinalityCacheKey> make_filtered_count_cache_key(
   }
   std::ostringstream context;
   context << estimator_cache_context(co, executor, outer_fragment_indices);
+  const auto is_repeatable_filter = [&](const auto& qual) {
+    const auto cmp = dynamic_cast<const Analyzer::BinOper*>(qual.get());
+    if (!cmp || !IS_COMPARISON(cmp->get_optype()) || cmp->get_qualifier() != kONE) {
+      return false;
+    }
+    const auto lhs = cmp->get_left_operand();
+    const auto rhs = cmp->get_right_operand();
+    if (!is_scan_column(lhs)) {
+      return false;
+    }
+    const auto& ti = lhs->get_type_info();
+    if (ti.is_integer()) {
+      return dynamic_cast<const Analyzer::Constant*>(rhs) &&
+             rhs->get_type_info().is_integer();
+    }
+    // A dictionary equality compares the stored column to CAST(literal AS DICT).
+    // Resolve at the query's generation. Key the stored ID as well as the printed
+    // expression: growth in a shared dictionary does not change existing IDs.
+    const auto cast = dynamic_cast<const Analyzer::UOper*>(rhs);
+    if (cmp->get_optype() != kEQ || !ti.is_dict_encoded_string() || !cast ||
+        cast->get_optype() != kCAST || !cast->get_type_info().is_dict_encoded_string()) {
+      return false;
+    }
+    const auto& key = ti.getStringDictKey();
+    const auto literal = dynamic_cast<const Analyzer::Constant*>(cast->get_operand());
+    if (key.db_id != table.db_id || key.dict_id <= 0 ||
+        key != cast->get_type_info().getStringDictKey() || !literal ||
+        !literal->get_type_info().is_none_encoded_string() || literal->get_is_null()) {
+      return false;
+    }
+    const auto str = literal->get_constval().stringval;
+    if (!str || str->empty()) {
+      return false;
+    }
+    const auto proxy = executor->getStringDictionaryProxy(key, true);
+    const auto generation = proxy->getGeneration();
+    if (generation <= 0) {
+      return false;
+    }
+    const auto id = proxy->getIdOfString(*str);
+    if (id < 0 || id >= generation) {
+      return false;
+    }
+    const auto col = static_cast<const Analyzer::ColumnVar*>(lhs);
+    context << "|dict:" << col->getColumnKey().column_id << ':' << key.db_id << ':'
+            << key.dict_id << ':' << id;
+    return true;
+  };
+  if (!std::all_of(unit.target_exprs.begin(), unit.target_exprs.end(), is_scan_column) ||
+      !std::all_of(
+          unit.simple_quals.begin(), unit.simple_quals.end(), is_repeatable_filter) ||
+      !std::all_of(unit.quals.begin(), unit.quals.end(), is_repeatable_filter)) {
+    return std::nullopt;
+  }
   const auto shards = cat->getPhysicalTableIds(table.table_id);
   if (shards.empty()) {
     return std::nullopt;
