@@ -13359,6 +13359,78 @@ TEST_F(Select, FilteredCountCacheUsesCapturedScanExtent) {
   EXPECT_FALSE(exec->getCachedFilteredCount(*redistributed_key).first);
 }
 
+TEST_F(Select, JoinProjectionCountsAreEstimatesOnly) {
+  SKIP_WITH_TEMP_TABLES();
+  const auto exec = QR::get()->getExecutor();
+  ScopeGuard restore = [filtered = g_enable_filtered_count_cache,
+                        pipeline = g_enable_result_reduction_pipeline,
+                        reuse = g_use_query_resultset_cache,
+                        automatic = g_allow_auto_resultset_caching,
+                        bump = g_enable_bump_allocator,
+                        retry = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry] {
+    g_enable_filtered_count_cache = filtered;
+    g_enable_result_reduction_pipeline = pipeline;
+    g_use_query_resultset_cache = reuse;
+    g_allow_auto_resultset_caching = automatic;
+    g_enable_bump_allocator = bump;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step;
+    Executor::clearCardinalityCache();
+    run_ddl_statement("DROP TABLE IF EXISTS probe_count_left;");
+    run_ddl_statement("DROP TABLE IF EXISTS probe_count_right;");
+  };
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = false;
+  g_enable_bump_allocator = g_use_query_resultset_cache = g_allow_auto_resultset_caching =
+      false;
+  constexpr auto cpu = ExecutorDeviceType::CPU;
+  run_ddl_statement("DROP TABLE IF EXISTS probe_count_left;");
+  run_ddl_statement("DROP TABLE IF EXISTS probe_count_right;");
+  run_ddl_statement(
+      "CREATE TABLE probe_count_left (k INT, x INT) WITH (fragment_size=2);");
+  run_ddl_statement("CREATE TABLE probe_count_right (k INT);");
+  run_multiple_agg("INSERT INTO probe_count_left VALUES (1,10),(1,11),(2,12),(NULL,13);",
+                   cpu);
+  run_multiple_agg("INSERT INTO probe_count_right VALUES (2),(3),(NULL);", cpu);
+  for (auto dt : {cpu, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    const auto check = [&](const std::vector<int64_t>& expected) {
+      const auto rows = run_multiple_agg(
+          "SELECT a.x FROM probe_count_left a JOIN probe_count_right b ON a.k=b.k;", dt);
+      std::vector<int64_t> values;
+      while (true) {
+        const auto row = rows->getNextRow(false, false);
+        if (row.empty()) {
+          break;
+        }
+        ASSERT_EQ(size_t(1), row.size());
+        values.push_back(v<int64_t>(row.front()));
+      }
+      std::sort(values.begin(), values.end());
+      EXPECT_EQ(expected, values);
+    };
+    for (const bool pipeline : {false, true}) {
+      for (const bool filtered : {false, true}) {
+        g_enable_result_reduction_pipeline = pipeline;
+        g_enable_filtered_count_cache = filtered;
+        Executor::clearCardinalityCache();
+        check({12});
+        check({12});
+        EXPECT_EQ(size_t(pipeline && filtered && dt == ExecutorDeviceType::GPU),
+                  exec->getNumCachedFilteredCounts());
+      }
+    }
+    run_multiple_agg("UPDATE probe_count_right SET k=1 WHERE k IS NOT NULL;", cpu);
+    check({10, 10, 11, 11});
+    check({10, 10, 11, 11});
+    run_multiple_agg("UPDATE probe_count_right SET k=4 WHERE k IS NOT NULL;", cpu);
+    check({});
+    check({});
+    run_multiple_agg("DELETE FROM probe_count_right;", cpu);
+    run_multiple_agg("INSERT INTO probe_count_right VALUES (2),(3),(NULL);", cpu);
+  }
+}
+
 TEST_F(Select, FilteredCountCachePolicy) {
   SKIP_WITH_TEMP_TABLES();
   constexpr auto cpu = ExecutorDeviceType::CPU;

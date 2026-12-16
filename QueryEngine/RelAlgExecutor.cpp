@@ -67,6 +67,7 @@ bool g_force_exact_count_for_approx_count_distinct{false};
 
 extern bool g_enable_watchdog;
 extern size_t g_watchdog_none_encoded_string_translation_limit;
+extern size_t g_watchdog_max_projected_rows_per_device;
 extern size_t g_preflight_count_query_threshold;
 extern bool g_enable_bump_allocator;
 extern size_t g_max_memory_allocation_size;
@@ -6024,6 +6025,65 @@ std::optional<size_t> fragment_dispatch::exact_per_device_projection_output_boun
 
 namespace {
 
+// Only repeat cheap, side-effect-free equality probes. A tuple must qualify
+// as a whole; casts may widen a decimal without changing its scale.
+bool repeatable_join_operand(const Analyzer::Expr* expr) {
+  if (const auto tuple = dynamic_cast<const Analyzer::ExpressionTuple*>(expr)) {
+    const auto& terms = tuple->getTuple();
+    return std::all_of(terms.begin(), terms.end(), [](const auto& term) {
+      return repeatable_join_operand(term.get());
+    });
+  }
+  const auto& ti = expr->get_type_info();
+  if (const auto cast = dynamic_cast<const Analyzer::UOper*>(expr)) {
+    const auto& src = cast->get_operand()->get_type_info();
+    return cast->get_optype() == kCAST && src.is_decimal() && ti.is_decimal() &&
+           src.get_scale() == ti.get_scale() &&
+           src.get_precision() <= ti.get_precision() &&
+           dynamic_cast<const Analyzer::ColumnVar*>(cast->get_operand());
+  }
+  return (ti.is_integer() || ti.is_decimal()) &&
+         dynamic_cast<const Analyzer::ColumnVar*>(expr);
+}
+
+bool can_try_join_projection(const RelAlgExecutionUnit& unit,
+                             const ExecutionOptions& eo) {
+  // Streaming Top-N can cut rows inside the kernel. Only multi-key ORDER BY
+  // defers LIMIT to executeSort; reject pre-truncated scans and OFFSET too.
+  const auto& sort = unit.sort_info;
+  if (g_multi_instance || eo.just_validate || eo.estimate_output_cardinality ||
+      eo.keep_result || g_allow_auto_resultset_caching || unit.union_all ||
+      unit.scan_limit || unit.output_buffer_entry_count_hint || unit.use_bump_allocator ||
+      sort.offset || (sort.limit && sort.order_entries.size() <= 1) ||
+      unit.query_hint.isHintRegistered(QueryHint::kWatchdogMaxProjectedRowsPerDevice) ||
+      unit.join_quals.empty() || !unit.quals.empty() || !unit.simple_quals.empty() ||
+      !projection_output_row_width_upper_bound(unit)) {
+    return false;
+  }
+  // An INNER level excludes the kernel-per-fragment SEMI/ANTI scan-limit
+  // rewrite. The other retry uses per-device counts, cleared for this trial.
+  bool has_inner = false;
+  for (const auto& join : unit.join_quals) {
+    has_inner |= join.type == JoinType::INNER;
+    if ((join.type != JoinType::INNER && join.type != JoinType::SEMI) ||
+        join.quals.empty()) {
+      return false;
+    }
+    for (const auto& qual : join.quals) {
+      const auto cmp = dynamic_cast<const Analyzer::BinOper*>(qual.get());
+      if (!cmp || cmp->get_optype() != kEQ || cmp->get_qualifier() != kONE ||
+          !repeatable_join_operand(cmp->get_left_operand()) ||
+          !repeatable_join_operand(cmp->get_right_operand())) {
+        return false;
+      }
+    }
+  }
+  return has_inner &&
+         std::all_of(unit.target_exprs.begin(), unit.target_exprs.end(), [](auto target) {
+           return dynamic_cast<const Analyzer::ColumnVar*>(target);
+         });
+}
+
 bool should_use_exact_projection_output_bound(const RelAlgExecutionUnit& ra_exe_unit,
                                               const ExecutionOptions& eo) {
   return eo.materializes_for_later_step && ra_exe_unit.input_descs.size() == size_t(1) &&
@@ -6417,6 +6477,7 @@ ExecutionResult RelAlgExecutor::executeWorkUnit(
           : std::nullopt;
   const bool force_kernel_per_fragment_projection =
       fragment_projection_preflight_bypass_scan_limit.has_value();
+  ResultSetPtr verified_projection;
   if (is_window_execution_unit(ra_exe_unit)) {
     CHECK_EQ(table_infos.size(), size_t(1));
     CHECK_EQ(table_infos.front().info.fragments.size(), size_t(1));
@@ -6438,7 +6499,79 @@ ExecutionResult RelAlgExecutor::executeWorkUnit(
       } else if (eo.executor_type == ::ExecutorType::Extern) {
         ra_exe_unit.scan_limit = 0;
       } else if (!eo.just_explain) {
-        const auto filter_count_all = getFilteredCountAll(ra_exe_unit, true, co, eo);
+        // Unlike a versioned single-table count, this value is only a guess.
+        // Give every device one extra slot. A scan stopped by the limit must
+        // return at least that many rows or report slot exhaustion. Check the
+        // merged cardinality here, before any user LIMIT or sorting.
+        std::optional<CardinalityCacheKey> guess_key;
+        size_t guess = 0;
+        if (g_enable_filtered_count_cache && g_enable_result_reduction_pipeline &&
+            co.device_type == ExecutorDeviceType::GPU && !render_info &&
+            eo.allow_multifrag && can_try_join_projection(ra_exe_unit, eo)) {
+          guess_key.emplace(
+              ra_exe_unit,
+              "join-projection|" +
+                  estimator_cache_context(co, executor_, eo.outer_fragment_indices),
+              &temporary_table_source_info_);
+          const auto [hit, value] = executor_->getCachedFilteredCount(*guess_key);
+          // A stale high estimate must not reserve the whole allocation budget
+          // on each device. Charge one buffer per possible driving fragment
+          // or device, plus one for collecting results on the host.
+          const auto outputs =
+              std::max(table_infos.front().info.fragments.size(),
+                       executor_->getAvailableDevicesToProcessQuery().size());
+          const auto trial_budget = g_max_memory_allocation_size / (outputs + 1);
+          if (hit && value.count && value.count < size_t(INT32_MAX) &&
+              value.count < g_watchdog_max_projected_rows_per_device &&
+              value.count <
+                  trial_budget / *projection_output_row_width_upper_bound(ra_exe_unit)) {
+            auto trial = ra_exe_unit;
+            auto options = eo;
+            trial.per_device_cardinality.clear();
+            trial.scan_limit = value.count + 1;
+            options.output_columnar_hint =
+                can_output_columnar(trial, nullptr, body) &&
+                (eo.output_columnar_hint || should_output_columnar(trial));
+            auto entries = max_groups_buffer_entry_guess;
+            try {
+              auto rows = executor_->executeWorkUnit(entries,
+                                                     is_agg,
+                                                     table_infos,
+                                                     trial,
+                                                     co,
+                                                     options,
+                                                     nullptr,
+                                                     true,
+                                                     column_cache,
+                                                     &result_set_column_cache_);
+              if (rows && !rows->isTruncated() && rows->rowCount() == value.count) {
+                VLOG(1) << "Validated projection estimate: " << value.count;
+                verified_projection = std::move(rows);
+                guess = value.count;
+              }
+            } catch (const QueryExecutionError& error) {
+              if (error.hasErrorCode(ErrorCode::PROBING_LENGTH_EXCEEDED)) {
+                throw QueryMustRunOnCpu(to_string(ErrorCode::PROBING_LENGTH_EXCEEDED));
+              }
+              if (error.getErrorCode() >= 0 &&
+                  !error.hasErrorCode(ErrorCode::OUT_OF_GPU_MEM) &&
+                  !error.hasErrorCode(ErrorCode::OUT_OF_CPU_MEM)) {
+                handlePersistentError(error.getErrorCode());
+                throw;
+              }
+            } catch (const std::bad_alloc&) {
+              // Allocations outside the kernel may surface as bad_alloc
+              // directly. Retry with the actual count below.
+              VLOG(1) << "Projection estimate exceeded host memory";
+            }
+          }
+        }
+        const auto filter_count_all =
+            verified_projection ? std::make_optional(guess)
+                                : getFilteredCountAll(ra_exe_unit, true, co, eo);
+        if (guess_key && filter_count_all && !verified_projection) {
+          executor_->addToFilteredCountCache(*guess_key, {*filter_count_all, {}});
+        }
         if (filter_count_all) {
           ra_exe_unit.scan_limit = std::max(*filter_count_all, size_t(1));
           if (use_exact_projection_output_bound) {
@@ -6489,6 +6622,9 @@ ExecutionResult RelAlgExecutor::executeWorkUnit(
   auto execute_and_handle_errors = [&](const auto max_groups_buffer_entry_guess_in,
                                        const bool has_cardinality_estimation,
                                        const bool has_ndv_estimation) -> ExecutionResult {
+    if (verified_projection) {
+      return {std::move(verified_projection), targets_meta};
+    }
     // Note that the groups buffer entry guess may be modified during query execution.
     // Create a local copy so we can track those changes if we need to attempt a retry
     // due to OOM
