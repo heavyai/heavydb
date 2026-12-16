@@ -511,6 +511,11 @@ std::unique_ptr<QueryMemoryDescriptor> QueryMemoryDescriptor::init(
         streaming_top_n = true;
         entry_count =
             ra_exe_unit.sort_info.offset + ra_exe_unit.sort_info.limit.value_or(0);
+      } else if (ra_exe_unit.output_buffer_entry_count_hint ==
+                 streaming_top_n::require_heap) {
+        // Includes the retry after the actual heap exceeds the GPU slab.
+        // Never launch an ordinary projection without sizing it first.
+        throw streaming_top_n::ProjectionCountRequired{};
       } else {
         if (ra_exe_unit.use_bump_allocator) {
           output_columnar = false;

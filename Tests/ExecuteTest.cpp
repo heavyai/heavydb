@@ -91,6 +91,7 @@ extern bool g_enable_ranked_bitmap_hashjoin;
 extern bool g_enable_partitioned_baseline_gpu_reduction;
 extern double g_gpu_mem_limit_percent;
 extern size_t g_parallel_top_min;
+extern size_t g_streaming_topn_max;
 extern size_t g_parallel_top_max;
 
 extern unsigned g_dynamic_watchdog_time_limit;
@@ -12847,6 +12848,64 @@ TEST_F(Select, GpuSort) {
       dt);
     c("SELECT z, COUNT(*) AS val FROM gpu_sort_test GROUP BY z ORDER BY val DESC;", dt);
     c("SELECT t, COUNT(*) AS val FROM gpu_sort_test GROUP BY t ORDER BY val DESC;", dt);
+  }
+}
+
+TEST_F(Select, StreamingJoinTopNIncludesLateMatches) {
+  SKIP_WITH_TEMP_TABLES();
+  ScopeGuard restore = [max_heap = g_streaming_topn_max,
+                        pipeline = g_enable_result_reduction_pipeline,
+                        retry = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry,
+                        bump = g_enable_bump_allocator] {
+    g_streaming_topn_max = max_heap;
+    g_enable_result_reduction_pipeline = pipeline;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step;
+    g_enable_bump_allocator = bump;
+    run_ddl_statement("DROP TABLE IF EXISTS heap_probe;");
+    run_ddl_statement("DROP TABLE IF EXISTS heap_keys;");
+  };
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = g_enable_bump_allocator = false;
+  constexpr auto cpu = ExecutorDeviceType::CPU;
+  run_ddl_statement("DROP TABLE IF EXISTS heap_probe;");
+  run_ddl_statement("DROP TABLE IF EXISTS heap_keys;");
+  run_ddl_statement("CREATE TABLE heap_probe(k INT, x INT) WITH (fragment_size=2);");
+  run_ddl_statement("CREATE TABLE heap_keys(k INT);");
+  run_multiple_agg(
+      "INSERT INTO heap_probe VALUES (1,2),(1,NULL),(2,40),(3,90),(1,85),(2,95);", cpu);
+  g_enable_result_reduction_pipeline = true;
+  g_streaming_topn_max = 1;
+  for (auto dt : {cpu, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    const auto rows = run_multiple_agg(
+        "SELECT a.x FROM heap_probe a WHERE NOT EXISTS "
+        "(SELECT 1 FROM heap_keys b WHERE a.k=b.k) "
+        "ORDER BY a.x DESC NULLS LAST LIMIT 2;",
+        dt);
+    ASSERT_EQ(size_t(2), rows->rowCount());
+    EXPECT_EQ(95, v<int64_t>(rows->getNextRow(false, false).at(0)));
+    EXPECT_EQ(90, v<int64_t>(rows->getNextRow(false, false).at(0)));
+  }
+  run_multiple_agg("INSERT INTO heap_keys VALUES (1),(2);", cpu);
+  for (auto dt : {cpu, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    for (const bool pipeline : {false, true}) {
+      for (const bool heap : {false, true}) {
+        g_streaming_topn_max = heap ? 3 : 1;
+        g_enable_result_reduction_pipeline = pipeline;
+        const std::string query =
+            "SELECT a.x FROM heap_probe a JOIN heap_keys b ON a.k=b.k "
+            "ORDER BY a.x DESC NULLS LAST LIMIT 2";
+        for (const bool offset : {false, true}) {
+          const auto rows = run_multiple_agg(query + (offset ? " OFFSET 1;" : ";"), dt);
+          ASSERT_EQ(size_t(2), rows->rowCount());
+          EXPECT_EQ(heap, rows->getQueryMemDesc().useStreamingTopN());
+          EXPECT_EQ(offset ? 85 : 95, v<int64_t>(rows->getNextRow(false, false).at(0)));
+          EXPECT_EQ(offset ? 40 : 85, v<int64_t>(rows->getNextRow(false, false).at(0)));
+        }
+      }
+    }
   }
 }
 

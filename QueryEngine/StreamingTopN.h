@@ -18,6 +18,11 @@
 
 namespace streaming_top_n {
 
+// Ordinary exact projection hints are always positive, even for empty
+// results. Zero requests a heap-only compilation with no projection slots.
+constexpr size_t require_heap = 0;
+struct ProjectionCountRequired {};
+
 size_t get_heap_size(const size_t row_size, const size_t n, const size_t thread_count);
 
 size_t get_rows_offset_of_heaps(const size_t n, const size_t thread_count);
