@@ -13422,10 +13422,25 @@ TEST_F(Select, JoinProjectionCountsAreEstimatesOnly) {
     }
     run_multiple_agg("UPDATE probe_count_right SET k=1 WHERE k IS NOT NULL;", cpu);
     check({10, 10, 11, 11});
+    const auto before = join_projection_test::validated.load();
+    if (dt == ExecutorDeviceType::GPU) {
+      ScopeGuard reset = [] { join_projection_test::override_estimate = 0; };
+      for (const size_t estimate : {1, 3, 5}) {
+        join_projection_test::override_estimate = estimate;
+        check({10, 10, 11, 11});
+        EXPECT_EQ(size_t(0), join_projection_test::override_estimate.load());
+        EXPECT_EQ(before, join_projection_test::validated.load());
+      }
+    }
     check({10, 10, 11, 11});
+    EXPECT_EQ(before + size_t(dt == ExecutorDeviceType::GPU),
+              join_projection_test::validated.load());
     run_multiple_agg("UPDATE probe_count_right SET k=4 WHERE k IS NOT NULL;", cpu);
     check({});
+    const auto before_empty = join_projection_test::validated.load();
     check({});
+    EXPECT_EQ(before_empty + size_t(dt == ExecutorDeviceType::GPU),
+              join_projection_test::validated.load());
     run_multiple_agg("DELETE FROM probe_count_right;", cpu);
     run_multiple_agg("INSERT INTO probe_count_right VALUES (2),(3),(NULL);", cpu);
   }

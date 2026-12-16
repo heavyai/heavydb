@@ -74,6 +74,7 @@ extern size_t g_max_memory_allocation_size;
 extern size_t g_default_max_groups_buffer_entry_guess;
 extern bool g_enable_system_tables;
 extern bool g_enable_result_reduction_pipeline;
+extern bool g_is_test_env;
 extern bool g_enable_ranked_bitmap_hashjoin;
 extern bool g_enable_deferred_lazy_fetch;
 
@@ -6513,7 +6514,13 @@ ExecutionResult RelAlgExecutor::executeWorkUnit(
               "join-projection|" +
                   estimator_cache_context(co, executor_, eo.outer_fragment_indices),
               &temporary_table_source_info_);
-          const auto [hit, value] = executor_->getCachedFilteredCount(*guess_key);
+          auto [hit, value] = executor_->getCachedFilteredCount(*guess_key);
+          if (g_is_test_env && hit) {
+            if (const auto estimate =
+                    join_projection_test::override_estimate.exchange(0)) {
+              value.count = estimate;
+            }
+          }
           // A stale high estimate must not reserve the whole allocation budget
           // on each device. Charge one buffer per possible driving fragment
           // or device, plus one for collecting results on the host.
@@ -6544,10 +6551,22 @@ ExecutionResult RelAlgExecutor::executeWorkUnit(
                                                      true,
                                                      column_cache,
                                                      &result_set_column_cache_);
-              if (rows && !rows->isTruncated() && rows->rowCount() == value.count) {
-                VLOG(1) << "Validated projection estimate: " << value.count;
-                verified_projection = std::move(rows);
-                guess = value.count;
+              if (rows && !rows->isTruncated()) {
+                const auto actual = rows->rowCount();
+                // The preflight reserves a minimum of one slot. The extra
+                // trial slot keeps zero and one distinct from overflow.
+                if (std::max(actual, size_t(1)) == value.count) {
+                  if (g_is_test_env) {
+                    ++join_projection_test::validated;
+                  }
+                  VLOG(1) << "Validated projection estimate: " << value.count
+                          << ", rows: " << actual;
+                  verified_projection = std::move(rows);
+                  guess = value.count;
+                } else {
+                  VLOG(1) << "Rejected projection estimate: " << value.count
+                          << ", rows: " << actual;
+                }
               }
             } catch (const QueryExecutionError& error) {
               if (error.hasErrorCode(ErrorCode::PROBING_LENGTH_EXCEEDED)) {
