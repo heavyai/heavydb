@@ -620,6 +620,25 @@ TEST_F(JoinRewriteRowsTest, PayloadGroupingPreservesWindowMultiplicity) {
       {{i(3)}});
 }
 
+TEST_F(JoinRewriteRowsTest, FilteredSumChecksKeysBeforeEvaluation) {
+  ScopeGuard restore = [cache = g_use_query_resultset_cache] {
+    g_use_query_resultset_cache = cache;
+  };
+  g_use_query_resultset_cache = false;
+  sql("CREATE TABLE rw_dim (k INT NOT NULL, x INT, PRIMARY KEY(k));");
+  sql("CREATE TABLE rw_ord (id INT, dk INT);");
+  sql("CREATE TABLE rw_line (id INT, a INT, b INT, flag INT);");
+  sql("INSERT INTO rw_dim VALUES (1,10),(2,10);");
+  sql("INSERT INTO rw_ord VALUES (10,1),(11,2),(12,NULL),(13,3),(20,2);");
+  sql("INSERT INTO rw_line VALUES (10,6,2,7),(10,6,2,7),(10,5,1,NULL),"
+      "(11,NULL,3,7),(12,5,0,7),(13,5,0,7),(20,8,1,7);");
+  checkResults(
+      "SELECT d.k,d.x,SUM(l.a/l.b) FROM rw_dim d,rw_ord o,rw_line l "
+      "WHERE d.k=o.dk AND o.id=l.id AND o.id>=10 AND o.id<20 AND l.flag=7 "
+      "GROUP BY d.k,d.x ORDER BY d.k",
+      {{i(1), i(10), i(6)}, {i(2), i(10), Null}});
+}
+
 TEST_F(JoinRewriteRowsTest, ComputedSumUsesOnlyMatchingFactRows) {
   sql("CREATE TABLE rw_dim (k INT NOT NULL, x INT NOT NULL, PRIMARY KEY(k));");
   sql("CREATE TABLE rw_fact (dk INT, a INT NOT NULL, b INT NOT NULL, "
@@ -662,6 +681,30 @@ TEST_F(JoinRewriteRowsTest, ValueIdentifierInAggregateExpression) {
   sql("INSERT INTO rw_value VALUES (3),(8);");
   checkResults("SELECT SUM(value) FROM rw_value", {{i(11)}});
   checkResults("SELECT SUM(value + 1) FROM rw_value", {{i(13)}});
+}
+
+TEST_F(JoinRewriteRowsTest, LikeKeysetPreservesDuplicatesAndPayload) {
+  ScopeGuard restore = [cache = g_use_query_resultset_cache] {
+    g_use_query_resultset_cache = cache;
+  };
+  g_use_query_resultset_cache = false;
+  sql("CREATE TABLE rw_probe (k INT, v INT);");
+  sql("CREATE TABLE rw_label (k INT NOT NULL, name TEXT ENCODING DICT(32), "
+      "PRIMARY KEY(k));");
+  sql("INSERT INTO rw_probe VALUES (1,5),(1,5),(2,9),(3,8),(NULL,7),(4,6);");
+  sql("INSERT INTO rw_label VALUES (1,'greenish'),(2,'blue'),(3,NULL),(4,'dark green');");
+  for (int i = 1; i <= 4; ++i) {
+    const auto table = "rw_link" + std::to_string(i);
+    sql("CREATE TABLE " + table + " (k INT NOT NULL, id INT, PRIMARY KEY(k));");
+    sql("INSERT INTO " + table + " VALUES (1,1),(2,2),(3,3),(4,4);");
+  }
+  const std::string from =
+      " FROM rw_probe f,rw_label l,rw_link1 a,rw_link2 b,rw_link3 c,rw_link4 d "
+      "WHERE l.k=f.k AND a.k=f.k AND b.k=a.id AND c.k=b.id AND d.k=c.id "
+      "AND l.name LIKE '%green%'";
+  checkResults("SELECT SUM(f.v)" + from, {{i(16)}});
+  checkResults("SELECT l.k,SUM(f.v)" + from + " GROUP BY l.k ORDER BY l.k",
+               {{i(1), i(10)}, {i(4), i(6)}});
 }
 
 TEST_F(JoinRewriteRowsTest, WrittenPairJoinPreservesDuplicateCandidates) {
