@@ -200,6 +200,11 @@ struct CgenState {
   llvm::Value* emitCall(const std::string& fname, const std::vector<llvm::Value*>& args);
   llvm::Value* emitEntryCall(const std::string& fname,
                              const std::vector<llvm::Value*>& args);
+  // Bitcasts pointer args to the callee's param types (raw i8* computed-geo
+  // buffers vs typed ptr params); CHECKs on non-pointer mismatches.
+  std::vector<llvm::Value*> castArgsForFunctionCall(
+      const llvm::Function* func,
+      const std::vector<llvm::Value*>& args);
 
   size_t getLiteralBufferUsage(const int device_id) { return literal_bytes_[device_id]; }
 

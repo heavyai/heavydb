@@ -83,7 +83,8 @@ class AreaPerimeter : public Codegen {
         operand_ti.get_subtype() == kGEOGRAPHY && operand_ti.get_output_srid() == 4326;
 
     std::string func_name = getName() + suffix(operand_ti.get_type());
-    if (is_geodesic && getName() == "ST_Perimeter") {
+    if (is_geodesic &&
+        (getName() == "ST_Perimeter" || getName() == "ST_Area")) {
       func_name += "_Geodesic";
     }
 
