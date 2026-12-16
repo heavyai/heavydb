@@ -159,6 +159,10 @@ public class HeavyDBJoinTreeKeysetReductionRule extends RelOptRule {
         return null;
       }
     }
+    return joinBelowRenames(filter);
+  }
+
+  private static Join joinBelowRenames(Filter filter) {
     RelNode node = unwrap(filter.getInput());
     while (node instanceof Project) {
       final Project project = (Project) node;
@@ -462,6 +466,158 @@ public class HeavyDBJoinTreeKeysetReductionRule extends RelOptRule {
       }
     }
     return builder.build();
+  }
+
+  // Ordinary keyset propagation declines SEARCH: pushing a broad range into
+  // a build input may materialize the whole table. After that pass, look for
+  // a separate point filter on a lookup that only needs its integer key.
+  public static final RelOptRule FILTERED_LOOKUPS = filteredLookups(Long.getLong(
+          "heavydb.maxProjectedRowsPerDevice", (long) MAX_MATERIALIZED_KEYSET_REDUCTION_ROWS));
+
+  static RelOptRule filteredLookups(long projectionBudget) {
+    return new RelOptRule(operand(Project.class, operand(Filter.class, any())),
+            "HeavyDBFilteredLookups") {
+      @Override
+      public void onMatch(RelOptRuleCall call) {
+        moveFilteredLookupsFirst(call, call.rel(0), call.rel(1), projectionBudget);
+      }
+    };
+  }
+
+  private static Double explicitScanRows(RelNode scan) {
+    // RelOptTable.getRowCount() can silently substitute Calcite's default.
+    final Table table = ((TableScan) scan).getTable().unwrap(Table.class);
+    return table == null ? null : table.getStatistic().getRowCount();
+  }
+
+  private static void moveFilteredLookupsFirst(
+          RelOptRuleCall call, Project project, Filter filter, long projectionBudget) {
+    if (!project.getHints().isEmpty() || !project.getVariablesSet().isEmpty()
+            || project.containsOver() || RexUtil.SubQueryFinder.containsSubQuery(project)
+            || !project.getProjects().stream().allMatch(RexUtil::isDeterministic)
+            || !filter.getVariablesSet().isEmpty() || !filter.getHints().isEmpty()) {
+      return;
+    }
+    final List<RexNode> equalities = new ArrayList<>();
+    final List<RexNode> residuals = new ArrayList<>();
+    for (RexNode condition : RelOptUtil.conjunctions(filter.getCondition())) {
+      if (!(condition instanceof RexCall) || !RexUtil.isDeterministic(condition)) {
+        return;
+      }
+      final RexCall predicate = (RexCall) condition;
+      final List<RexNode> args = predicate.getOperands();
+      if (args.size() != 2 || !(args.get(0) instanceof RexInputRef)
+              || !(args.get(1) instanceof RexLiteral)) {
+        return;
+      }
+      if (predicate.getOperator() == SqlStdOperatorTable.EQUALS) {
+        equalities.add(condition);
+      } else if (predicate.getOperator() == SqlStdOperatorTable.SEARCH) {
+        residuals.add(condition);
+      } else {
+        return;
+      }
+    }
+    if (equalities.isEmpty() || residuals.isEmpty()) {
+      return;
+    }
+
+    final Join root = joinBelowRenames(filter);
+    if (root == null || !RelOptUtil.getVariablesUsed(root).isEmpty()) {
+      return;
+    }
+    final RexBuilder rex = root.getCluster().getRexBuilder();
+    final FlattenedJoin tree = flattenJoinTree(root, rex, 0);
+    if (tree == null || tree.factors.size() < MIN_JOIN_FACTOR_COUNT
+            || !tree.factors.stream().allMatch(input -> input instanceof TableScan
+                    && ((TableScan) input).getHints().isEmpty())) {
+      return;
+    }
+    final List<JoinCondition> joins = getJoinConditions(tree);
+    if (joins.stream().anyMatch(c -> equalityPairFromCondition(tree, c) == null)) {
+      return;
+    }
+    final RelMetadataQuery mq = call.getMetadataQuery();
+    final Map<Integer, Set<Integer>> keys = getUniqueColumns(mq, tree);
+    final ImmutableBitSet driving = ImmutableBitSet.of(0);
+    int lookup = -1;
+    for (RexNode eq : equalities) {
+      final int factor = factorsForCondition(tree, eq).nextSetBit(0);
+      if (factor <= 0) {
+        return;
+      }
+      if ((lookup < 0 || factor < lookup)
+              && hasUniqueLookupCondition(tree, driving, factor, joins, keys)) {
+        lookup = factor;
+      }
+    }
+    if (lookup < 2) {
+      return;
+    }
+    final List<RexNode> filters = new ArrayList<>();
+    for (RexNode eq : equalities) {
+      if (factorsForCondition(tree, eq).get(lookup)) {
+        filters.add(shiftToFactor(tree, lookup, eq));
+      } else {
+        residuals.add(eq);
+      }
+    }
+
+    // The join already uses the lookup key. Any other live field would
+    // require a wider materialization, including fields used by later joins.
+    final ImmutableBitSet live = RelOptUtil.InputFinder.bits(project.getProjects(), null)
+            .union(RelOptUtil.InputFinder.bits(residuals, null))
+            .union(RelOptUtil.InputFinder.bits(JoinCondition.nodes(joins), null))
+            .intersect(factorRefs(tree, lookup));
+    if (live.cardinality() != 1) {
+      return;
+    }
+    final int key = live.nextSetBit(0);
+    final int localKey = key - tree.factorStarts.get(lookup);
+    final RelNode scan = tree.factors.get(lookup);
+    // Only build a smaller lookup. Budget every input row (no guessed
+    // selectivity) on a single device, with one 64-bit slot per key.
+    final Double rows = explicitScanRows(scan);
+    final Double driver = explicitScanRows(tree.factors.get(0));
+    if (!SqlTypeName.INT_TYPES.contains(
+                scan.getRowType().getFieldList().get(localKey).getType().getSqlTypeName())
+            || rows == null || driver == null || !Double.isFinite(driver)
+            || !(rows > 0 && rows < driver && rows < projectionBudget
+                    && rows <= Integer.MAX_VALUE / Long.BYTES)) {
+      return;
+    }
+    final RelNode build = createKeyProject(
+            call.builder().push(scan).filter(filters).build(), localKey);
+    final JoinPlan first = new JoinPlan(build,
+            Mappings.offsetSource(Mappings.createIdentity(1), key, tree.nextStart),
+            ImmutableBitSet.of(lookup));
+
+    // Move just this lookup. Keep every other input in its original order.
+    final ImmutableBitSet prefix = ImmutableBitSet.of(0, lookup);
+    JoinPlan plan = addFactorToPlan(rex,
+            createLeafPlan(tree, tree.factors, 0),
+            first,
+            removeReadyConditions(joins, prefix));
+    for (int i = 1; i < tree.factors.size(); ++i) {
+      if (i == lookup) {
+        continue;
+      }
+      if (!hasUniqueLookupCondition(tree, plan.factors, i, joins, keys)) {
+        return;
+      }
+      plan = addFactorToPlan(rex,
+              plan,
+              createLeafPlan(tree, tree.factors, i),
+              removeReadyConditions(joins, plan.factors.rebuild().set(i).build()));
+    }
+    if (!joins.isEmpty()) {
+      return;
+    }
+    final RexNode residual = RexUtil.composeConjunction(rex, residuals)
+            .accept(new RexPermuteInputsShuttle(plan.mapping, plan.rel));
+    final RelNode result = filter.copy(filter.getTraitSet(), plan.rel, residual);
+    call.transformTo(createParentProject(
+            new JoinPlan(result, plan.mapping, plan.factors), project));
   }
 
   private static Map<Integer, List<RexNode>> getLocalConditions(

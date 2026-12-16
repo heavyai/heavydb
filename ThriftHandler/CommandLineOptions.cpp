@@ -556,7 +556,9 @@ void CommandLineOptions::fillOptions() {
                      po::value<size_t>(&watchdog_max_projected_rows_per_device)
                          ->default_value(watchdog_max_projected_rows_per_device),
                      "Max number of rows allowed to be projected when running a query "
-                     "with watchdog enabled.");
+                     "with watchdog enabled. The startup value also bounds experimental "
+                     "Calcite lookup materialization, even with the watchdog off. "
+                     "Per-query watchdog hints do not change the planner budget.");
   desc.add_options()(
       "preflight-count-query-threshold",
       po::value<size_t>(&preflight_count_query_threshold)

@@ -50,6 +50,7 @@ using namespace apache::thrift::protocol;
 using namespace apache::thrift::transport;
 
 extern bool g_enable_column_level_security;
+extern size_t g_watchdog_max_projected_rows_per_device;
 
 namespace {
 template <typename XDEBUG_OPTION,
@@ -84,6 +85,8 @@ static int start_calcite_server_as_daemon(const int db_port,
   std::string const remoteDebug =
       "-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=5005";
   std::string xmxP = "-Xmx" + std::to_string(calcite_max_mem) + "m";
+  const auto projection_budget = "-Dheavydb.maxProjectedRowsPerDevice=" +
+                                 std::to_string(g_watchdog_max_projected_rows_per_device);
   std::string jarP = "-jar";
   std::string jarD =
       root_abs_path + "/bin/calcite-1.41.0-SNAPSHOT-jar-with-dependencies.jar";
@@ -126,6 +129,7 @@ static int start_calcite_server_as_daemon(const int db_port,
   args_vec.push_back(remoteDebug);
   args_vec.push_back(xmxP);
   args_vec.push_back(logDirectory);
+  args_vec.push_back(projection_budget);
   args_vec.push_back(jarP);
   args_vec.push_back(jarD);
   args_vec.emplace_back(decimal_ops);
@@ -209,6 +213,7 @@ static int start_calcite_server_as_daemon(const int db_port,
                          remoteDebug.c_str(),
                          xmxP.c_str(),
                          logDirectory.c_str(),
+                         projection_budget.c_str(),
                          jarP.c_str(),
                          jarD.c_str(),
                          decimal_ops,
@@ -237,6 +242,7 @@ static int start_calcite_server_as_daemon(const int db_port,
                          remoteDebug.c_str(),
                          xmxP.c_str(),
                          logDirectory.c_str(),
+                         projection_budget.c_str(),
                          jarP.c_str(),
                          jarD.c_str(),
                          decimal_ops,
