@@ -1330,10 +1330,6 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateUnaryGeoFunction(
     }
     specialized_geofunc += suffix(arg_ti.get_type());
     if (arg_ti.get_subtype() == kGEOGRAPHY && arg_ti.get_output_srid() == 4326) {
-      if (arg_ti.get_type() == kMULTILINESTRING) {
-        throw QueryNotSupported(rex_function->getName() +
-                                " Geodesic is not supported for MULTILINESTRING");
-      }
       specialized_geofunc += "_Geodesic"s;
     }
   }
@@ -1594,14 +1590,18 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateBinaryGeoFunction(
   if (arg0_ti.get_subtype() == kGEOGRAPHY && arg0_ti.get_output_srid() == 4326) {
     // Need to call geodesic runtime functions
     if (function_name == "ST_Distance"sv) {
-      if ((arg0_ti.get_type() == kPOINT && arg1_ti.get_type() == kPOINT) ||
-          (arg0_ti.get_type() == kLINESTRING && arg1_ti.get_type() == kPOINT) ||
-          (arg0_ti.get_type() == kPOINT && arg1_ti.get_type() == kLINESTRING)) {
-        // Geodesic distance between points
+      const auto t0 = arg0_ti.get_type();
+      const auto t1 = arg1_ti.get_type();
+      const bool supported_pair =
+          (t0 == kPOINT || t0 == kLINESTRING || t0 == kPOLYGON ||
+           t0 == kMULTIPOLYGON) &&
+          (t1 == kPOINT || t1 == kLINESTRING || t1 == kPOLYGON ||
+           t1 == kMULTIPOLYGON);
+      if (supported_pair) {
         specialized_geofunc += "_Geodesic"s;
       } else {
         throw QueryNotSupported(function_name +
-                                " currently doesn't accept non-POINT geographies");
+                                " doesn't accept this geography type combination");
       }
     } else if (rex_function->getName() == "ST_Contains"sv) {
       // We currently don't have a geodesic implementation of ST_Contains,
@@ -1700,12 +1700,17 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateTernaryGeoFunction(
     }
     auto is_geodesic = false;
     if (arg0_ti.get_subtype() == kGEOGRAPHY) {
-      if (arg0_ti.get_type() == kPOINT && arg1_ti.get_type() == kPOINT) {
-        is_geodesic = true;
-      } else {
+      const auto t0 = arg0_ti.get_type();
+      const auto t1 = arg1_ti.get_type();
+      is_geodesic =
+          (t0 == kPOINT || t0 == kLINESTRING || t0 == kPOLYGON ||
+           t0 == kMULTIPOLYGON) &&
+          (t1 == kPOINT || t1 == kLINESTRING || t1 == kPOLYGON ||
+           t1 == kMULTIPOLYGON);
+      if (!is_geodesic) {
         throw QueryNotSupported(
             rex_function->getName() +
-            " in geodesic form can only accept POINT GEOGRAPHY arguments");
+            " doesn't accept this geography type combination");
       }
     }
     // Check SRID match if at least one is set/valid
@@ -1743,6 +1748,9 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateTernaryGeoFunction(
     std::vector<std::shared_ptr<Analyzer::Expr>> geoargs;
     if (swap_args) {
       specialized_geofunc += suffix(arg1_ti.get_type()) + suffix(arg0_ti.get_type());
+      if (is_geodesic) {
+        specialized_geofunc += "_Geodesic"s;
+      }
       geoargs.insert(geoargs.end(), geoargs1.begin(), geoargs1.end());
       geoargs.insert(geoargs.end(), geoargs0.begin(), geoargs0.end());
       geoargs.push_back(makeExpr<Analyzer::Constant>(kINT, false, input_compression1));
