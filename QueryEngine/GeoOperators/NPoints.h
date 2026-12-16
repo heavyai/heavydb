@@ -79,18 +79,40 @@ class NPoints : public Codegen {
       }
       coords_arr_sz_lv = cgen_state->emitExternalCall(
           fn_name, get_int_type(32, cgen_state->context_), array_size_args);
-    } else if (arg_lvs.size() == size_t(2)) {
+    } else if (arg_lvs.size() >= size_t(2)) {
+      // Multi-lv operands are (ptr,size) pairs — either an ST_Point
+      // constructor or a computed-geometry (GeoUOper/GeoBinOper/GeoH3Oper)
+      // result; the coords byte size is always arg_lvs[1].
+      auto operand_expr = operator_->getOperand(0);
       auto child_geo_oper =
-          dynamic_cast<const Analyzer::GeoOperator*>(operator_->getOperand(0));
-      CHECK(child_geo_oper);
-      if (child_geo_oper->getName() == "ST_Point") {
+          dynamic_cast<const Analyzer::GeoOperator*>(operand_expr);
+      auto is_computed =
+          dynamic_cast<const Analyzer::GeoUOper*>(operand_expr) ||
+          dynamic_cast<const Analyzer::GeoBinOper*>(operand_expr) ||
+          dynamic_cast<const Analyzer::GeoH3Oper*>(operand_expr);
+      if (child_geo_oper && child_geo_oper->getName() == "ST_Point") {
         coords_arr_sz_lv = cgen_state->ir_builder_.CreateSelect(
             cgen_state->emitCall("point_double_is_null", {arg_lvs.front()}),
             cgen_state->inlineIntNull(getTypeInfo()),
             cgen_state->llInt(static_cast<int32_t>(16)));
+      } else if (is_computed) {
+        // The size lv rides inline as arg_lvs[1] (i64 from computed
+        // results); normalize to i32 to match the array_size return type
+        // downstream — NULL_INT survives truncation.
+        auto size_lv = cgen_state->ir_builder_.CreateZExtOrTrunc(
+            arg_lvs[1], get_int_type(32, cgen_state->context_));
+        if (operand_expr->get_type_info().get_type() == kPOINT) {
+          // Computed POINT results signal null via the coordinate sentinel
+          // pair, not a null size. (emitCall bitcasts the i8* coords to
+          // the function's double* param.)
+          size_lv = cgen_state->ir_builder_.CreateSelect(
+              cgen_state->emitCall("point_double_is_null", {arg_lvs.front()}),
+              cgen_state->inlineIntNull(getTypeInfo()),
+              size_lv);
+        }
+        coords_arr_sz_lv = size_lv;
       } else {
-        CHECK(false) << "Not supported geo operator w/ ST_NPoints: "
-                     << child_geo_oper->getName();
+        throw std::runtime_error("ST_NPoints unsupported for input type");
       }
     }
     // avoid crash pending proper fix

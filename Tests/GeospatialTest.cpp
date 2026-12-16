@@ -1114,11 +1114,12 @@ TEST_P(GeoSpatialTestTablesFixture, Basics) {
     ASSERT_EQ(inline_int_null_value<int>(),
               v<int64_t>(run_simple_agg(
                   "SELECT ST_NRings(mpoly_null) from geospatial_test limit 1;", dt)));
-    // unsupported (pending fix)
-    EXPECT_THROW(
-        run_simple_agg(
-            "SELECT ST_NRings(ST_Buffer(mpoly, 0)) from geospatial_test limit 1", dt),
-        std::runtime_error);
+    // computed operand: count rings from the inline component buffers
+    // (buffer distance 0 produces the tiny synthetic-empty polygon: 1 ring)
+    ASSERT_EQ(
+        static_cast<int64_t>(1),
+        v<int64_t>(run_simple_agg(
+            "SELECT ST_NRings(ST_Buffer(mpoly, 0)) from geospatial_test limit 1", dt)));
 
     // ST_NPoints
     ASSERT_EQ(static_cast<int64_t>(1),
@@ -1162,11 +1163,12 @@ TEST_P(GeoSpatialTestTablesFixture, Basics) {
     ASSERT_EQ(inline_int_null_value<int>(),
               v<int64_t>(run_simple_agg(
                   "SELECT ST_NPoints(ST_Point(CAST(NULL AS DOUBLE), 1.0))", dt)));
-    // unsupported (pending fix)
-    EXPECT_THROW(
-        run_simple_agg(
-            "SELECT ST_NPoints(ST_Buffer(mpoly, 0)) from geospatial_test limit 1", dt),
-        std::runtime_error);
+    // computed operand: count points from the inline coords buffer size
+    // (buffer distance 0 produces the tiny synthetic-empty polygon: 3 points)
+    ASSERT_EQ(
+        static_cast<int64_t>(3),
+        v<int64_t>(run_simple_agg(
+            "SELECT ST_NPoints(ST_Buffer(mpoly, 0)) from geospatial_test limit 1", dt)));
 
     // ST_SRID, ST_SetSRID
     ASSERT_EQ(static_cast<int64_t>(0),
@@ -2703,6 +2705,53 @@ TEST(GeoSpatial, Math) {
             R"(SELECT ST_XMax(ST_Buffer(ST_GeogFromText('POINT(0 0)', 4326), 1, 'km')) FROM geospatial_test LIMIT 1;)",
             dt)),
         static_cast<double>(0.0015));
+
+    // Counting accessors over constructed geo operands: computed results
+    // codegen component buffers inline rather than physical columns, so
+    // ST_NRings/ST_NPoints/ST_NumGeometries count the component sizes
+    // directly (poly = POLYGON((0 0, 3 0, 0 3, 0 3, 0 0)) for id = 2,
+    // mpoly2 = two triangles)
+    ASSERT_EQ(
+        static_cast<int64_t>(1),
+        v<int64_t>(run_simple_agg(
+            R"(SELECT ST_NRings(ST_ConvexHull(poly)) FROM geospatial_test WHERE id = 2;)",
+            dt)));
+    ASSERT_EQ(
+        static_cast<int64_t>(1),
+        v<int64_t>(run_simple_agg(
+            R"(SELECT ST_NRings(ST_Buffer(poly, 0.1)) FROM geospatial_test WHERE id = 2;)",
+            dt)));
+    // GEOS buffer dissolves overlapping polys; mpoly2's two triangles are
+    // identical so the buffer result is a single polygon
+    ASSERT_EQ(
+        static_cast<int64_t>(1),
+        v<int64_t>(run_simple_agg(
+            R"(SELECT ST_NumGeometries(ST_Buffer(mpoly2, 0.1)) FROM geospatial_test WHERE id = 1;)",
+            dt)));
+    // binary union emits a geometry collection: mpoly2's two (identical)
+    // member triangles stay separate plus the disjoint polygon — the
+    // accessor counts all 3 poly_rings entries faithfully
+    ASSERT_EQ(
+        static_cast<int64_t>(3),
+        v<int64_t>(run_simple_agg(
+            R"(SELECT ST_NumGeometries(ST_Union(mpoly2, 'MULTIPOLYGON(((10 0, 13 0, 10 3, 10 0)))')) FROM geospatial_test WHERE id = 1;)",
+            dt)));
+    ASSERT_EQ(
+        static_cast<int64_t>(1),
+        v<int64_t>(run_simple_agg(
+            R"(SELECT ST_NumGeometries(ST_Buffer(poly, 0.1)) FROM geospatial_test WHERE id = 2;)",
+            dt)));
+    // point count of a buffered right triangle: many vertices, just require > 3
+    ASSERT_GE(
+        v<int64_t>(run_simple_agg(
+            R"(SELECT ST_NPoints(ST_Buffer(poly, 0.1)) FROM geospatial_test WHERE id = 2;)",
+            dt)),
+        static_cast<int64_t>(4));
+    ASSERT_EQ(
+        static_cast<int64_t>(3),
+        v<int64_t>(run_simple_agg(
+            R"(SELECT ST_NPoints(ST_ConvexHull(poly)) FROM geospatial_test WHERE id = 2;)",
+            dt)));
 
     // Point accessors, Linestring indexing
     ASSERT_NEAR(

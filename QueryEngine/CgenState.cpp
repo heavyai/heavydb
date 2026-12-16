@@ -208,7 +208,7 @@ llvm::Value* CgenState::emitCall(const std::string& fname,
   // module.
   maybeCloneFunctionRecursive(func);
 
-  return ir_builder_.CreateCall(func, args);
+  return ir_builder_.CreateCall(func, castArgsForFunctionCall(func, args));
 }
 
 llvm::Value* CgenState::emitEntryCall(const std::string& fname,
@@ -220,7 +220,37 @@ llvm::Value* CgenState::emitEntryCall(const std::string& fname,
   // module.
   maybeCloneFunctionRecursive(func);
 
-  return query_func_entry_ir_builder_.CreateCall(func, args);
+  return query_func_entry_ir_builder_.CreateCall(func,
+                                                 castArgsForFunctionCall(func, args));
+}
+
+std::vector<llvm::Value*> CgenState::castArgsForFunctionCall(
+    const llvm::Function* func,
+    const std::vector<llvm::Value*>& args) {
+  auto* func_ty = func->getFunctionType();
+  CHECK(func_ty->isVarArg() || func_ty->getNumParams() == args.size())
+      << func->getName().str();
+  const auto num_params = func_ty->getNumParams();
+  std::vector<llvm::Value*> casted_args;
+  casted_args.reserve(args.size());
+  for (size_t i = 0; i < args.size(); ++i) {
+    auto* arg = args[i];
+    if (i >= num_params) {
+      casted_args.push_back(arg);
+      continue;
+    }
+    auto* param_ty = func_ty->getParamType(i);
+    if (arg->getType() != param_ty) {
+      // Computed-geo and buffer call sites hand runtime functions raw i8*
+      // where the declaration asks for a typed pointer — bitcast the
+      // pointee type. Non-pointer mismatches are real bugs: fail loudly.
+      CHECK(arg->getType()->isPointerTy() && param_ty->isPointerTy())
+          << func->getName().str() << " arg " << i << " type mismatch";
+      arg = ir_builder_.CreatePointerCast(arg, param_ty);
+    }
+    casted_args.push_back(arg);
+  }
+  return casted_args;
 }
 
 void CgenState::emitErrorCheck(llvm::Value* condition,
