@@ -18,6 +18,7 @@
 #include <sstream>
 
 bool g_enable_query_like_cache{false};
+int32_t g_max_dictionary_like_entries{200000000};
 
 extern "C" RUNTIME_EXPORT StringView string_decode(int8_t* chunk_iter_, int64_t pos) {
   auto chunk_iter = reinterpret_cast<ChunkIter*>(chunk_iter_);
@@ -709,7 +710,8 @@ llvm::Value* CodeGenerator::codegenDictLike(
   CHECK_EQ(kENCODING_DICT, dict_like_arg_ti.get_compression());
   const auto sdp = executor()->getStringDictionaryProxy(
       dict_like_arg_ti.getStringDictKey(), executor()->getRowSetMemoryOwner(), true);
-  if (sdp->storageEntryCount() > 200000000) {
+  if (g_max_dictionary_like_entries <= 0 ||
+      sdp->storageEntryCount() > static_cast<size_t>(g_max_dictionary_like_entries)) {
     return nullptr;
   }
   if (sdp->getDictKey().isTransientDict()) {
