@@ -34,6 +34,7 @@
 #include "QueryEngine/ResultCacheLayout.h"
 #include "QueryEngine/ResultSetBuilder.h"
 #include "QueryEngine/RexVisitor.h"
+#include "QueryEngine/StreamingTopN.h"
 #include "QueryEngine/TableOptimizer.h"
 #include "QueryEngine/Visitors/CommonVisitors.h"
 #include "QueryEngine/Visitors/RelAlgDagViewer.h"
@@ -6401,6 +6402,7 @@ ExecutionResult RelAlgExecutor::executeWorkUnit(
     }
   }
 
+  bool defer_projection_count = false;
   auto max_groups_buffer_entry_guess = work_unit.max_groups_buffer_entry_guess;
   const bool use_exact_projection_output_bound =
       g_enable_result_reduction_pipeline && co.device_type == ExecutorDeviceType::GPU &&
@@ -6437,6 +6439,25 @@ ExecutionResult RelAlgExecutor::executeWorkUnit(
         ra_exe_unit.use_bump_allocator = true;
       } else if (eo.executor_type == ::ExecutorType::Extern) {
         ra_exe_unit.scan_limit = 0;
+      } else if (g_enable_result_reduction_pipeline &&
+                 co.device_type == ExecutorDeviceType::GPU && eo.allow_multifrag &&
+                 !render_info && !eo.just_explain && !eo.just_validate &&
+                 !eo.estimate_output_cardinality && !ra_exe_unit.union_all &&
+                 !ra_exe_unit.scan_limit && !ra_exe_unit.output_buffer_entry_count_hint &&
+                 !ra_exe_unit.join_quals.empty() && is_projection(ra_exe_unit) &&
+                 // Empty-side ANTI joins can be rebuilt as unsized probe scans.
+                 std::all_of(
+                     ra_exe_unit.join_quals.begin(),
+                     ra_exe_unit.join_quals.end(),
+                     [](const auto& join) { return join.type == JoinType::INNER; }) &&
+                 ra_exe_unit.sort_info.algorithm == SortAlgorithm::StreamingTopN &&
+                 ra_exe_unit.sort_info.order_entries.size() == 1 &&
+                 ra_exe_unit.sort_info.limit.value_or(0) &&
+                 !ra_exe_unit.sort_info.offset &&
+                 projection_output_row_width_upper_bound(ra_exe_unit)) {
+        // The compiled layout decides whether the heap is available. Avoid
+        // both a duplicate capacity calculation and a speculative scan limit.
+        defer_projection_count = true;
       } else if (!eo.just_explain) {
         const auto filter_count_all = getFilteredCountAll(ra_exe_unit, true, co, eo);
         if (filter_count_all) {
@@ -6542,13 +6563,13 @@ ExecutionResult RelAlgExecutor::executeWorkUnit(
         local_eo.allow_multifrag = false;
       }
     }
-    try {
+    auto execute = [&](const RelAlgExecutionUnit& unit) -> ExecutionResult {
       return {
           executor_->executeWorkUnit(
               local_groups_buffer_entry_guess,
               is_agg,
               table_infos,
-              local_ra_exe_unit,
+              unit,
               co,
               local_eo,
               render_info,
@@ -6556,6 +6577,35 @@ ExecutionResult RelAlgExecutor::executeWorkUnit(
               column_cache,
               g_enable_result_reduction_pipeline ? &result_set_column_cache_ : nullptr),
           targets_meta};
+    };
+    try {
+      if (defer_projection_count) {
+        const auto size_projection = [&] {
+          local_groups_buffer_entry_guess = max_groups_buffer_entry_guess_in;
+          if (const auto count =
+                  getFilteredCountAll(local_ra_exe_unit, true, co, local_eo)) {
+            local_ra_exe_unit.scan_limit = std::max(*count, size_t(1));
+          }
+        };
+        auto trial = local_ra_exe_unit;
+        trial.output_buffer_entry_count_hint = streaming_top_n::require_heap;
+        try {
+          auto heap = execute(trial);
+          VLOG(1) << "Executed streaming join projection without a preflight";
+          return heap;
+        } catch (const streaming_top_n::ProjectionCountRequired&) {
+          VLOG(1) << "Streaming heap declined; sizing the join projection";
+          size_projection();
+        } catch (const QueryExecutionError& e) {
+          if (e.hasErrorCode(ErrorCode::OUT_OF_GPU_MEM)) {
+            // The normal retry can switch layouts. Size it, then let the
+            // existing retry policy decide without relaunching this heap.
+            size_projection();
+          }
+          throw;
+        }
+      }
+      return execute(local_ra_exe_unit);
     } catch (const QueryExecutionError& e) {
       if (!has_ndv_estimation && e.getErrorCode() < 0) {
         throw CardinalityEstimationRequired(/*range=*/0);
