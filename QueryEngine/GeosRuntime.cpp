@@ -348,8 +348,13 @@ extern "C" RUNTIME_EXPORT bool Geos_Wkb_double(
   int32_t* best_planar_srid_ptr = nullptr;
   if (arg1_srid_out == 4326 &&
       static_cast<GeoBase::GeoOp>(op) == GeoBase::GeoOp::kBUFFER && arg2 != 0.0) {
-    // Use the best (location-based) planar transform to project 4326 argument before
-    // running geos operation, back-project the result of the operation to 4326
+    // ST_Buffer radius semantics on SRID-4326 output: the radius is METERS, not
+    // degrees. The argument is projected to the best (location-based) planar
+    // SRID, buffered there, and back-projected to 4326 — the PostGIS geography
+    // convention, applied to every 4326 output since there is no separate
+    // geography buffer path. For other output SRIDs the radius stays in the
+    // argument's own units. A 0.0 radius short-circuits to a clone of the
+    // input below — no transform, no geos call.
     best_planar_srid_ptr = &best_planar_srid;
   }
   size_t wkb_size{};

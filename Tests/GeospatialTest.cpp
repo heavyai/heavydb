@@ -3028,6 +3028,29 @@ TEST_F(GeoSpatialTempTables, Geos) {
             R"(SELECT ST_Area(ST_Buffer(ST_Transform(ST_GeomFromText('POLYGON((-118.240356 34.04880299999999,-118.64035599999998 34.04880300000001,-118.440356 34.24880300000001))',4326), 26945), 1.0));)",
             dt)),
         static_cast<double>(0.0005)));
+    // ST_Buffer radius semantics on 4326 output: METERS, not degrees — the
+    // argument is projected to a best-local-planar SRID, buffered, and
+    // back-projected (BE-5429). This pins the deliberate divergence from
+    // PostGIS-geometry semantics (where the radius would be in degrees);
+    // a regression to planar-degree buffering fails here, not silently.
+    // A 1000m buffer of the equator origin is a ~0.009-degree-radius disk,
+    // area ~2.53e-4 deg^2 — a degree-radius buffer would give ~Pi deg^2.
+    EXPECT_GPU_THROW(ASSERT_NEAR(
+        static_cast<double>(0.000253),
+        v<double>(run_simple_agg(
+            R"(SELECT ST_Area(ST_Buffer(ST_SetSRID(ST_Point(0, 0), 4326), 1000.0));)",
+            dt)),
+        static_cast<double>(0.00005)));
+    // 0.01 deg of longitude at the equator is ~1113m: inside a 2000m buffer,
+    // outside a 1000m buffer. Degree semantics would contain it in both.
+    EXPECT_GPU_THROW(ASSERT_EQ(
+        static_cast<int64_t>(1),
+        v<int64_t>(run_simple_agg(
+            R"(SELECT ST_Contains(ST_Buffer(ST_SetSRID(ST_Point(0, 0), 4326), 2000.0), ST_SetSRID(ST_Point(0.01, 0), 4326));)", dt))));
+    EXPECT_GPU_THROW(ASSERT_EQ(
+        static_cast<int64_t>(0),
+        v<int64_t>(run_simple_agg(
+            R"(SELECT ST_Contains(ST_Buffer(ST_SetSRID(ST_Point(0, 0), 4326), 1000.0), ST_SetSRID(ST_Point(0.01, 0), 4326));)", dt))));
     // expect throw for now: geos call output transforms can be sunk into geos runtime but
     // geo operators can't deal with it yet
     EXPECT_THROW(
