@@ -4372,8 +4372,9 @@ std::optional<PackedSumKey> packed_sum_key(const QueryMemoryDescriptor& desc,
     return std::nullopt;
   }
   const auto& slots = desc.getColSlotContext().getSlotsForCol(col);
-  const auto stride = desc.getRowSize();
-  if (slots.size() != 5 || slots.front() >= desc.getSlotCount()) {
+  const auto stride = get_row_bytes(desc);
+  if (stride != desc.getRowSize() || slots.size() != 5 ||
+      slots.front() >= desc.getSlotCount()) {
     return std::nullopt;
   }
   const auto offset = desc.getColOffInBytes(slots.front());
