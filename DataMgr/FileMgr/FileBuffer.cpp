@@ -12,7 +12,7 @@
 #include "DataMgr/FileMgr/FileBuffer.h"
 #include <lz4.h>
 #include <snappy.h>
-#include <boost/crc.hpp>
+#include <zlib.h>
 #ifdef HAVE_NVCOMP_GDEFLATE
 #include <nvcomp/native/gdeflate_cpu.h>
 #endif
@@ -174,9 +174,12 @@ constexpr uint32_t kNativeStorageCompressionBitcompSparse{4};
 constexpr uint32_t kNativeStorageCompressionBitcompDefault{5};
 
 uint32_t frame_checksum(const int8_t* bytes, size_t size) {
-  boost::crc_32_type crc;
-  crc.process_bytes(bytes, size);
-  return crc.checksum();
+  // Version 2 stores a 32-bit frame length. Never truncate a larger input.
+  if (size > std::numeric_limits<uInt>::max()) {
+    throw FileBufferIntegrityError("Bitcomp frame exceeds CRC32 length limit");
+  }
+  return static_cast<uint32_t>(
+      crc32(0, reinterpret_cast<const Bytef*>(bytes), static_cast<uInt>(size)));
 }
 constexpr size_t kNativeStorageCompressionSnappyMaxFrameSize{1ULL << 24};
 constexpr size_t kNativeStorageCompressionGdeflateMaxFrameSize{1ULL << 16};

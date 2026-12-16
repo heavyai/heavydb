@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <boost/crc.hpp>
 #include <boost/filesystem.hpp>  // TODO(Misiu): Update FileMgr API to remove this.
 #include <cerrno>
 #include <chrono>
@@ -2873,15 +2874,21 @@ TEST_F(FileMgrTest, bitcomp_frame_must_match_its_checkpoint) {
 }
 
 TEST_F(FileMgrTest, bitcomp_frame_without_checksum_is_not_decoded) {
-  NativeStorageCompressionGuard compression{true, "bitcomp-default", 1024};
+  constexpr size_t frame_size = 64 * 1024;
+  NativeStorageCompressionGuard compression{true, "bitcomp-default", frame_size};
   setTableCodec("bitcomp-default");
   FileBufferMetadataSidecarOnlyGuard sidecar{false};
   const ChunkKey key{db_id, tb_id, 83, 0};
-  TestHelpers::TestBuffer src{std::vector<int32_t>(4096, 42)};
+  std::vector<int32_t> values(2 * frame_size / sizeof(int32_t) + 1024);
+  for (size_t i = 0; i < values.size(); ++i) {
+    values[i] = (i * 811) % 4093;
+  }
+  TestHelpers::TestBuffer src{values};
   auto* fm = getFileMgr();
   auto* buf = fm->putBuffer(key, &src);
   fm->checkpoint();
   ASSERT_TRUE(buf->isBitcompStorageCompressed());
+  ASSERT_EQ(buf->storageCompressedFrameSizes().size(), size_t{3});
   ASSERT_GT(buf->numMetadataPages(), size_t{0});
   // Write the old frame table (version 1, lengths only). Leave the payload intact.
   const auto page = buf->getMetadataPage().current().page;
@@ -2899,13 +2906,29 @@ TEST_F(FileMgrTest, bitcomp_frame_without_checksum_is_not_decoded) {
   size_t pos = it - metadata.begin() + sizeof(magic);
   const uint32_t version = 1;
   ASSERT_LE(pos + sizeof(version), metadata.size());
+  uint32_t stored_version;
+  std::memcpy(&stored_version, metadata.data() + pos, sizeof(stored_version));
+  ASSERT_EQ(stored_version, 2u);
   std::memcpy(metadata.data() + pos, &version, sizeof(version));
   pos += 2 * sizeof(uint32_t) + 4 * sizeof(uint64_t);
+  // Check the version-2 wire values independently before replacing them with
+  // legacy lengths. Matching writer and reader bugs would pass a round trip.
+  std::vector<int8_t> payload(buf->storageCompressedSize());
+  buf->readCompressedPayloadWithReaderThreads(payload.data(), 1);
+  size_t offset = 0;
   for (uint64_t length : buf->storageCompressedFrameSizes()) {
     ASSERT_LE(pos + sizeof(length), metadata.size());
+    ASSERT_LE(offset + length, payload.size());
+    boost::crc_32_type crc;
+    crc.process_bytes(payload.data() + offset, length);
+    uint64_t stored;
+    std::memcpy(&stored, metadata.data() + pos, sizeof(stored));
+    EXPECT_EQ(stored, length | (uint64_t{crc.checksum()} << 32));
+    offset += length;
     std::memcpy(metadata.data() + pos, &length, sizeof(length));
     pos += sizeof(length);
   }
+  EXPECT_EQ(offset, payload.size());
   ASSERT_EQ(info->write(start, metadata.size(), metadata.data()), metadata.size());
   ASSERT_EQ(info->syncToDisk(), 0);
   fs::remove(fm->getFilePath(kFileBufferMetadataManifestFilename).string());
