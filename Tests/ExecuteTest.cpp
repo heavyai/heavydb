@@ -13275,6 +13275,83 @@ TEST_F(Select, FilteredCountCacheAgreement) {
   EXPECT_TRUE(exec->getCachedFilteredCount(key).first);
 }
 
+TEST_F(Select, FilteredCountCacheUsesCompleteLiterals) {
+  SKIP_WITH_TEMP_TABLES();
+  constexpr auto cpu = ExecutorDeviceType::CPU;
+  const auto exec = QR::get()->getExecutor();
+  ScopeGuard restore = [filtered = g_enable_filtered_count_cache,
+                        reuse = g_use_query_resultset_cache,
+                        retry = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry] {
+    g_enable_filtered_count_cache = filtered;
+    g_use_query_resultset_cache = reuse;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step;
+    Executor::clearCardinalityCache();
+    run_ddl_statement("DROP TABLE IF EXISTS count_thresholds;");
+    run_ddl_statement("DROP TABLE IF EXISTS count_literals;");
+  };
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = g_use_query_resultset_cache = false;
+  run_ddl_statement("DROP TABLE IF EXISTS count_thresholds;");
+  run_ddl_statement("CREATE TABLE count_thresholds(lo DOUBLE,hi DOUBLE);");
+  run_multiple_agg("INSERT INTO count_thresholds VALUES (0.99999999,1.00000001);", cpu);
+  for (const auto dt : {cpu, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    run_ddl_statement("DROP TABLE IF EXISTS count_literals;");
+    run_ddl_statement(
+        "CREATE TABLE count_literals(id INT,d DATE,price DECIMAL(12,2),"
+        "code TEXT NOT NULL ENCODING DICT(32));");
+    run_multiple_agg(
+        "INSERT INTO count_literals VALUES (1,'2020-02-28',1.00,'AA0'),"
+        "(2,'2020-02-29',2.00,'BB0'),(3,'2020-03-01',3.00,'BB1'),"
+        "(4,NULL,NULL,'ZZ0');",
+        cpu);
+    Executor::clearCardinalityCache();
+    const auto check = [&](const std::string& predicate, std::vector<int64_t> expected) {
+      const auto rows =
+          run_multiple_agg("SELECT id FROM count_literals WHERE " + predicate + ";", dt);
+      std::vector<int64_t> ids;
+      while (true) {
+        const auto row = rows->getNextRow(false, false);
+        if (row.empty()) {
+          break;
+        }
+        ids.push_back(v<int64_t>(row.front()));
+      }
+      std::sort(ids.begin(), ids.end());
+      EXPECT_EQ(expected, ids) << predicate;
+    };
+    const std::string date = "d >= DATE '2020-02-29' AND d < DATE '2020-03-01'";
+    // Equal display strings for the thresholds, and equal printed IN prefixes.
+    const std::string prefix = "SUBSTRING(code,1,2) IN ('YY','XX','QQ','WW','UU','TT',";
+    // A substituted scalar aggregate gives a single DECIMAL-to-DOUBLE cast.
+    const std::string below = "'AA') AND price > (SELECT AVG(lo) FROM count_thresholds)";
+    const std::string above = "'AA') AND price > (SELECT AVG(hi) FROM count_thresholds)";
+    g_enable_filtered_count_cache = false;
+    check(date, {2});
+    check(prefix + below, {1});
+    EXPECT_EQ(size_t(0), exec->getNumCachedFilteredCounts());
+    g_enable_filtered_count_cache = true;
+    check("CAST(id AS DOUBLE) > 2.5", {3, 4});
+    EXPECT_EQ(size_t(0), exec->getNumCachedFilteredCounts());
+    for (int pass = 0; pass < 2; ++pass) {
+      check(date, {2});
+      check("d < DATE '2020-02-29'", {1});
+      check("d < DATE '2020-03-01'", {1, 2});
+      check(prefix + above, {});
+      check(prefix + below, {1});
+      check(prefix + "'BB') AND price > (SELECT AVG(lo) FROM count_thresholds)", {2, 3});
+      EXPECT_EQ(size_t(6), exec->getNumCachedFilteredCounts());
+    }
+    run_multiple_agg("INSERT INTO count_literals VALUES (5,'2020-02-29',3.00,'AA1');",
+                     cpu);
+    const auto after_insert = exec->getNumCachedFilteredCounts();
+    check(date, {2, 5});
+    check(prefix + below, {1, 5});
+    EXPECT_EQ(after_insert + 2, exec->getNumCachedFilteredCounts());
+  }
+}
+
 TEST_F(Select, FilteredCountCacheUsesCapturedScanExtent) {
   SKIP_WITH_TEMP_TABLES();
   constexpr auto cpu = ExecutorDeviceType::CPU;
@@ -13526,6 +13603,7 @@ TEST_F(Select, FilteredCountCacheStoredDictionaryEquality) {
     check("a = 'x),(|dict:1:1:1:1:0'", {5, 6});
     EXPECT_EQ(entries + 1, exec->getNumCachedFilteredCounts());
     check("a = 'red' AND b = 'blue' AND id > 1", {3, 4});
+    EXPECT_EQ(entries + 2, exec->getNumCachedFilteredCounts());
   }
 }
 
