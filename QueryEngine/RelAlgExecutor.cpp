@@ -76,6 +76,9 @@ extern bool g_enable_result_reduction_pipeline;
 extern bool g_enable_ranked_bitmap_hashjoin;
 extern bool g_enable_deferred_lazy_fetch;
 
+extern bool g_is_test_env;
+std::atomic<size_t> g_singleton_projection_bypasses_for_test{0};
+
 namespace {
 
 RegisteredQueryHint get_query_hint_for_work_unit(const RelAlgDag* query_dag,
@@ -6915,6 +6918,35 @@ std::optional<size_t> RelAlgExecutor::getFilteredCountAll(
     const CompilationOptions& co,
     const ExecutionOptions& eo) {
   auto const input_tables_info = get_table_infos(ra_exe_unit, executor_);
+  // Even a Cartesian product of singleton results has at most one row.
+  // One is also the minimum projection allocation for an empty result.
+  if (g_enable_result_reduction_pipeline && !g_multi_instance &&
+      co.device_type == ExecutorDeviceType::GPU && !eo.just_validate &&
+      !eo.just_explain && is_projection(ra_exe_unit) && !ra_exe_unit.union_all &&
+      !input_tables_info.empty() &&
+      input_tables_info.size() == ra_exe_unit.input_descs.size() &&
+      std::all_of(input_tables_info.begin(),
+                  input_tables_info.end(),
+                  [](const auto& in) {
+                    return in.table_key.table_id < 0 && in.info.fragments.size() == 1 &&
+                           in.info.fragments.front().resultSet &&
+                           in.info.getNumTuplesUpperBound() <= 1;
+                  }) &&
+      std::all_of(ra_exe_unit.join_quals.begin(),
+                  ra_exe_unit.join_quals.end(),
+                  [](const auto& join) { return join.type == JoinType::INNER; })) {
+    std::list<const Analyzer::Expr*> unnests;
+    for (const auto target : ra_exe_unit.target_exprs) {
+      target->find_expr(is_unnest, unnests);
+    }
+    if (unnests.empty()) {
+      if (g_is_test_env) {
+        ++g_singleton_projection_bypasses_for_test;
+      }
+      VLOG(1) << "Sizing projection from singleton intermediate inputs";
+      return size_t(1);
+    }
+  }
   // A single unfiltered scan fits its input bound. A product need not fit its
   // largest input, even when filtered-count caching is disabled.
   if (is_projection(ra_exe_unit) && ra_exe_unit.input_descs.size() == size_t(1) &&

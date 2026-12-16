@@ -76,6 +76,7 @@ extern bool g_allow_cpu_retry;
 extern bool g_allow_query_step_cpu_retry;
 extern bool g_enable_dynamic_watchdog;
 extern bool g_enable_result_reduction_pipeline;
+extern std::atomic<size_t> g_singleton_projection_bypasses_for_test;
 extern int g_peer_copy_mode;
 extern bool g_enable_watchdog;
 extern bool g_skip_intermediate_count;
@@ -14478,6 +14479,61 @@ void assertInt64RowsEqual(const std::shared_ptr<ResultSet>& rows,
                           const std::vector<std::vector<int64_t>>& expected);
 void assertInt64RowSetEqual(const std::shared_ptr<ResultSet>& rows,
                             std::vector<std::vector<int64_t>> expected);
+
+TEST_F(Select, ProjectionOverSingletonIntermediates) {
+  constexpr auto cpu = ExecutorDeviceType::CPU;
+  ScopeGuard cleanup = [pipeline = g_enable_result_reduction_pipeline,
+                        retry = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry] {
+    g_enable_result_reduction_pipeline = pipeline;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step;
+    run_ddl_statement("DROP TABLE IF EXISTS projection_cardinality;");
+  };
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = false;
+  run_ddl_statement("DROP TABLE IF EXISTS projection_cardinality;");
+  run_ddl_statement("CREATE TABLE projection_cardinality (k INT);");
+  run_multiple_agg("INSERT INTO projection_cardinality VALUES (1),(2),(NULL);", cpu);
+  const std::string product =
+      " FROM (SELECT COUNT(*) AS n FROM projection_cardinality) a CROSS JOIN "
+      "(SELECT COUNT(k) AS n FROM projection_cardinality) b";
+  for (auto dt : {cpu, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    for (const bool enabled : {false, true}) {
+      g_enable_result_reduction_pipeline = enabled;
+      const auto check = [&](const std::string& sql,
+                             std::vector<std::vector<int64_t>> expected,
+                             const bool singleton) {
+        SCOPED_TRACE(sql);
+        const auto before = g_singleton_projection_bypasses_for_test.load();
+        assertInt64RowSetEqual(run_multiple_agg(sql, dt), std::move(expected));
+        EXPECT_EQ(singleton && enabled && dt == ExecutorDeviceType::GPU,
+                  g_singleton_projection_bypasses_for_test.load() > before);
+      };
+      check("SELECT a.n-b.n" + product + ";", {{1}}, true);
+      check("SELECT a.n" + product + " WHERE a.n<b.n;", {}, true);
+      // Check a filtered scalar result consumed by a subsequent aggregation.
+      assertInt64RowSetEqual(
+          run_multiple_agg("SELECT SUM(n) FROM (SELECT COUNT(*) AS n FROM "
+                           "projection_cardinality HAVING COUNT(*)>0) a;",
+                           dt),
+          {{3}});
+      // UNION combines on CPU; its output bound is a sum, not a product.
+      check(
+          "SELECT COUNT(*) AS n FROM projection_cardinality UNION ALL "
+          "SELECT COUNT(k) AS n FROM projection_cardinality;",
+          {{3}, {2}},
+          false);
+      // A second row on either side invalidates the singleton bound.
+      check(
+          "SELECT a.k,b.n FROM (SELECT k FROM projection_cardinality "
+          "WHERE k IS NOT NULL ORDER BY k LIMIT 2) a CROSS JOIN "
+          "(SELECT COUNT(*) AS n FROM projection_cardinality) b;",
+          {{1, 3}, {2, 3}},
+          false);
+    }
+  }
+}
 
 TEST(MultiGpuGroupBy, MergeSplitKeys) {
 #ifndef HAVE_CUDA
