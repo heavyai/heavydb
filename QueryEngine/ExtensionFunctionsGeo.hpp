@@ -1130,6 +1130,152 @@ double ST_YMax(int8_t* coords, int64_t size, int32_t ic, int32_t isr, int32_t os
   return ymax;
 }
 
+// Envelope accessors over expanded multi-physical-column geo args. A
+// geometry-valued operand (e.g. the result of a constructor like ST_Buffer)
+// carries no stored bounds column, so it binds the type-specialized variant
+// matching its full physical arg shape; the trailing per-partition columns are
+// unused since the envelope is the min/max over the flat coord array.
+
+EXTENSION_NOINLINE
+double ST_XMin_MultiLineString(int8_t* mlinestring_coords,
+                               int64_t mlinestring_coords_sz,
+                               int8_t* mlinestring_sizes,
+                               int64_t mlinestring_sizes_sz,
+                               int32_t ic,
+                               int32_t isr,
+                               int32_t osr) {
+  return ST_XMin(mlinestring_coords, mlinestring_coords_sz, ic, isr, osr);
+}
+
+EXTENSION_NOINLINE
+double ST_YMin_MultiLineString(int8_t* mlinestring_coords,
+                               int64_t mlinestring_coords_sz,
+                               int8_t* mlinestring_sizes,
+                               int64_t mlinestring_sizes_sz,
+                               int32_t ic,
+                               int32_t isr,
+                               int32_t osr) {
+  return ST_YMin(mlinestring_coords, mlinestring_coords_sz, ic, isr, osr);
+}
+
+EXTENSION_NOINLINE
+double ST_XMax_MultiLineString(int8_t* mlinestring_coords,
+                               int64_t mlinestring_coords_sz,
+                               int8_t* mlinestring_sizes,
+                               int64_t mlinestring_sizes_sz,
+                               int32_t ic,
+                               int32_t isr,
+                               int32_t osr) {
+  return ST_XMax(mlinestring_coords, mlinestring_coords_sz, ic, isr, osr);
+}
+
+EXTENSION_NOINLINE
+double ST_YMax_MultiLineString(int8_t* mlinestring_coords,
+                               int64_t mlinestring_coords_sz,
+                               int8_t* mlinestring_sizes,
+                               int64_t mlinestring_sizes_sz,
+                               int32_t ic,
+                               int32_t isr,
+                               int32_t osr) {
+  return ST_YMax(mlinestring_coords, mlinestring_coords_sz, ic, isr, osr);
+}
+
+EXTENSION_NOINLINE
+double ST_XMin_Polygon(int8_t* poly_coords,
+                       int64_t poly_coords_sz,
+                       int32_t* poly_ring_sizes,
+                       int64_t poly_num_rings,
+                       int32_t ic,
+                       int32_t isr,
+                       int32_t osr) {
+  return ST_XMin(poly_coords, poly_coords_sz, ic, isr, osr);
+}
+
+EXTENSION_NOINLINE
+double ST_YMin_Polygon(int8_t* poly_coords,
+                       int64_t poly_coords_sz,
+                       int32_t* poly_ring_sizes,
+                       int64_t poly_num_rings,
+                       int32_t ic,
+                       int32_t isr,
+                       int32_t osr) {
+  return ST_YMin(poly_coords, poly_coords_sz, ic, isr, osr);
+}
+
+EXTENSION_NOINLINE
+double ST_XMax_Polygon(int8_t* poly_coords,
+                       int64_t poly_coords_sz,
+                       int32_t* poly_ring_sizes,
+                       int64_t poly_num_rings,
+                       int32_t ic,
+                       int32_t isr,
+                       int32_t osr) {
+  return ST_XMax(poly_coords, poly_coords_sz, ic, isr, osr);
+}
+
+EXTENSION_NOINLINE
+double ST_YMax_Polygon(int8_t* poly_coords,
+                       int64_t poly_coords_sz,
+                       int32_t* poly_ring_sizes,
+                       int64_t poly_num_rings,
+                       int32_t ic,
+                       int32_t isr,
+                       int32_t osr) {
+  return ST_YMax(poly_coords, poly_coords_sz, ic, isr, osr);
+}
+
+EXTENSION_NOINLINE
+double ST_XMin_MultiPolygon(int8_t* mpoly_coords,
+                            int64_t mpoly_coords_sz,
+                            int32_t* mpoly_ring_sizes,
+                            int64_t mpoly_num_rings,
+                            int32_t* mpoly_poly_sizes,
+                            int64_t mpoly_num_polys,
+                            int32_t ic,
+                            int32_t isr,
+                            int32_t osr) {
+  return ST_XMin(mpoly_coords, mpoly_coords_sz, ic, isr, osr);
+}
+
+EXTENSION_NOINLINE
+double ST_YMin_MultiPolygon(int8_t* mpoly_coords,
+                            int64_t mpoly_coords_sz,
+                            int32_t* mpoly_ring_sizes,
+                            int64_t mpoly_num_rings,
+                            int32_t* mpoly_poly_sizes,
+                            int64_t mpoly_num_polys,
+                            int32_t ic,
+                            int32_t isr,
+                            int32_t osr) {
+  return ST_YMin(mpoly_coords, mpoly_coords_sz, ic, isr, osr);
+}
+
+EXTENSION_NOINLINE
+double ST_XMax_MultiPolygon(int8_t* mpoly_coords,
+                            int64_t mpoly_coords_sz,
+                            int32_t* mpoly_ring_sizes,
+                            int64_t mpoly_num_rings,
+                            int32_t* mpoly_poly_sizes,
+                            int64_t mpoly_num_polys,
+                            int32_t ic,
+                            int32_t isr,
+                            int32_t osr) {
+  return ST_XMax(mpoly_coords, mpoly_coords_sz, ic, isr, osr);
+}
+
+EXTENSION_NOINLINE
+double ST_YMax_MultiPolygon(int8_t* mpoly_coords,
+                            int64_t mpoly_coords_sz,
+                            int32_t* mpoly_ring_sizes,
+                            int64_t mpoly_num_rings,
+                            int32_t* mpoly_poly_sizes,
+                            int64_t mpoly_num_polys,
+                            int32_t ic,
+                            int32_t isr,
+                            int32_t osr) {
+  return ST_YMax(mpoly_coords, mpoly_coords_sz, ic, isr, osr);
+}
+
 EXTENSION_INLINE
 double ST_XMin_Bounds(double* bounds, int64_t size, int32_t isr, int32_t osr) {
   if (!bounds) {

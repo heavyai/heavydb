@@ -2662,6 +2662,48 @@ TEST(GeoSpatial, Math) {
             dt)),
         static_cast<double>(0.01));
 
+    // Envelope accessors over constructed geo operands: computed results carry
+    // no stored bounds column, so they scan the flat coord array via the
+    // type-specialized impls (poly = POLYGON((0 0, 3 0, 0 3, 0 0)) for id = 2)
+    ASSERT_NEAR(
+        static_cast<double>(3.0),
+        v<double>(run_simple_agg(
+            R"(SELECT ST_XMax(ST_ConvexHull(poly)) FROM geospatial_test WHERE id = 2;)",
+            dt)),
+        static_cast<double>(0.01));
+    ASSERT_NEAR(
+        static_cast<double>(3.0),
+        v<double>(run_simple_agg(
+            R"(SELECT ST_YMax(ST_Intersection(poly, poly)) FROM geospatial_test WHERE id = 2;)",
+            dt)),
+        static_cast<double>(0.01));
+    ASSERT_NEAR(
+        static_cast<double>(0.0),
+        v<double>(run_simple_agg(
+            R"(SELECT ST_XMin(ST_ConvexHull(mpoly2)) FROM geospatial_test WHERE id = 2;)",
+            dt)),
+        static_cast<double>(0.01));
+    // Planar buffer around poly expands the envelope by ~0.1 on every side
+    ASSERT_NEAR(
+        static_cast<double>(3.1),
+        v<double>(run_simple_agg(
+            R"(SELECT ST_XMax(ST_Buffer(poly, 0.1)) FROM geospatial_test WHERE id = 2;)",
+            dt)),
+        static_cast<double>(0.05));
+    ASSERT_NEAR(
+        static_cast<double>(-0.1),
+        v<double>(run_simple_agg(
+            R"(SELECT ST_YMin(ST_Buffer(poly, 0.1)) FROM geospatial_test WHERE id = 2;)",
+            dt)),
+        static_cast<double>(0.05));
+    // 1 km geodesic buffer around the origin covers ~0.009 deg on the x axis
+    ASSERT_NEAR(
+        static_cast<double>(0.009),
+        v<double>(run_simple_agg(
+            R"(SELECT ST_XMax(ST_Buffer(ST_GeogFromText('POINT(0 0)', 4326), 1, 'km')) FROM geospatial_test LIMIT 1;)",
+            dt)),
+        static_cast<double>(0.0015));
+
     // Point accessors, Linestring indexing
     ASSERT_NEAR(
         static_cast<double>(34.274647),

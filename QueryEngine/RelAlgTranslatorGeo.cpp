@@ -1441,8 +1441,18 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateUnaryGeoFunction(
 
   if (func_resolve(
           rex_function->getName(), "ST_XMin"sv, "ST_YMin"sv, "ST_XMax"sv, "ST_YMax"sv)) {
-    // If type has bounds - use them, otherwise look at coords
-    if (arg_ti.has_bounds()) {
+    // If type has bounds - use them, otherwise look at coords. The bounds
+    // specialization only applies when the operand expanded into physical geo
+    // columns, i.e. the trailing geoarg is the stored DOUBLE[] bounds array.
+    // Computed geo expressions (e.g. ST_Buffer results) carry bounds metadata
+    // in their type but arrive as a single geometry-valued arg; binding that
+    // to the _Bounds UDF (which expects DOUBLE[]) fails with "Could not bind
+    // ST_XMax_Bounds(GEOMETRY...)".
+    const bool have_physical_bounds =
+        arg_ti.has_bounds() && !geoargs.empty() &&
+        geoargs.back()->get_type_info().is_array() &&
+        geoargs.back()->get_type_info().get_subtype() == kDOUBLE;
+    if (have_physical_bounds) {
       // Only need the bounds argument, discard the rest
       geoargs.erase(geoargs.begin(), geoargs.end() - 1);
 
@@ -1457,6 +1467,16 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateUnaryGeoFunction(
       specialized_geofunc += "_Bounds"s;
       return makeExpr<Analyzer::FunctionOper>(
           rex_function->getType(), specialized_geofunc, geoargs);
+    }
+    // Geometry-valued expression args expand to all of their physical coord
+    // columns at bind time, which does not match the coords-only impls for
+    // types with more than one physical column; emit the type-specialized
+    // variant which takes (and ignores) the partitioning columns.
+    if (geoargs.size() == size_t(1) && geoargs.front() &&
+        geoargs.front()->get_type_info().is_geometry() &&
+        shared::is_any<kMULTILINESTRING, kPOLYGON, kMULTIPOLYGON>(
+            arg_ti.get_type())) {
+      specialized_geofunc += suffix(arg_ti.get_type());
     }
   }
 
