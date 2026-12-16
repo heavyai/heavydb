@@ -15009,6 +15009,8 @@ TEST_F(Select, UnenforcedForeignKeyDoesNotEliminateJoinWithoutExplicitTrust) {
 }
 
 TEST_F(Select, FilteredLookupPreservesRowsAndRange) {
+  // QueryRunner exercises the no-statistics fallback, including the FK
+  // cases below. The live-server test checks the statistics-backed move.
   const auto drop = [] {
     for (const auto* table :
          {"fl_fk", "fl_fact", "fl_a", "fl_b", "fl_c", "fl_d", "fl_e"}) {

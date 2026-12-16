@@ -515,6 +515,10 @@ public class HeavyDBJoinTreeKeysetReductionRuleTest {
             optimize(input, HeavyDBJoinTreeKeysetReductionRule.filteredLookups(128_000_000L))));
     assertFalse(plan.equals(RelOptUtil.toString(
             optimize(input, HeavyDBJoinTreeKeysetReductionRule.filteredLookups(512_000_000L)))));
+    // Fits the row budget, but a single 8-byte slot would exceed 2 GiB.
+    final RelNode tooWide = lookupGraph(2, true, 300_000_000.0, JoinRelType.INNER, false);
+    assertEquals(RelOptUtil.toString(tooWide), RelOptUtil.toString(
+            optimize(tooWide, HeavyDBJoinTreeKeysetReductionRule.filteredLookups(512_000_000L))));
   }
 
   @Test
@@ -524,6 +528,8 @@ public class HeavyDBJoinTreeKeysetReductionRuleTest {
                  lookupGraph(2, true, LARGE_ROW_COUNT, JoinRelType.INNER, false, true),
                  lookupGraph(2, true, 800_000_000.0, JoinRelType.INNER, false),
                  lookupGraph(2, true, null, JoinRelType.INNER, false),
+                 lookupGraph(2, true, LARGE_ROW_COUNT, JoinRelType.INNER, false, false, false, null),
+                 lookupGraph(2, true, LARGE_ROW_COUNT, JoinRelType.INNER, false, false, false, LARGE_ROW_COUNT),
                  lookupGraph(2, true, LARGE_ROW_COUNT, JoinRelType.LEFT, false),
                  lookupGraph(2, true, LARGE_ROW_COUNT, JoinRelType.INNER, true),
                  lookupGraph(1, true, LARGE_ROW_COUNT, JoinRelType.INNER, false),
@@ -546,9 +552,15 @@ public class HeavyDBJoinTreeKeysetReductionRuleTest {
 
   private static RelNode lookupGraph(int filtered, boolean unique, Double rows,
           JoinRelType firstJoinType, boolean swap, boolean keepPayload, boolean chain) {
+    return lookupGraph(filtered, unique, rows, firstJoinType, swap, keepPayload, chain, 4_000_000_000.0);
+  }
+
+  private static RelNode lookupGraph(int filtered, boolean unique, Double rows,
+          JoinRelType firstJoinType, boolean swap, boolean keepPayload, boolean chain,
+          Double driverRows) {
     final FrameworkConfig config = Frameworks.newConfigBuilder()
             .defaultSchema(Frameworks.createRootSchema(true)).build();
-    config.getDefaultSchema().add(tableName(0), new TestTable(4_000_000_000.0, false));
+    config.getDefaultSchema().add(tableName(0), new TestTable(driverRows, ImmutableList.of()));
     for (int i = 1; i < 6; ++i) {
       // Use the second column as the key to check ordinal remapping.
       config.getDefaultSchema().add(tableName(i), i == filtered
