@@ -1053,16 +1053,25 @@ void FileBuffer::readWithReaderThreads(int8_t* const dst,
 }
 
 void FileBuffer::verifyBitcompFrame(size_t frame_idx, const int8_t* bytes) const {
+  verifyBitcompFrameChecksum(
+      frame_idx, frame_checksum(bytes, compressedFrameSizes_.at(frame_idx)), -1);
+}
+
+void FileBuffer::verifyBitcompFrameChecksum(size_t frame_idx,
+                                            uint32_t checksum,
+                                            int device_id) const {
   if (bitcompFrameChecksums_.empty()) {
     throw FileBufferIntegrityError(
         "Legacy Bitcomp frame has no integrity checksum for chunk " +
         show_chunk(chunkKey_));
   }
-  if (frame_checksum(bytes, compressedFrameSizes_.at(frame_idx)) !=
-      bitcompFrameChecksums_.at(frame_idx)) {
+  if (checksum != bitcompFrameChecksums_.at(frame_idx)) {
+    const auto location = device_id < 0 ? "" : " on GPU " + std::to_string(device_id);
     throw FileBufferIntegrityError("Bitcomp frame checksum mismatch for chunk " +
                                    show_chunk(chunkKey_) + ", frame " +
-                                   std::to_string(frame_idx));
+                                   std::to_string(frame_idx) + location + ": expected " +
+                                   std::to_string(bitcompFrameChecksums_.at(frame_idx)) +
+                                   ", got " + std::to_string(checksum));
   }
 }
 
