@@ -1005,6 +1005,23 @@ add_test(NAME ArrowIpcIntegrationTestAccelerationFlags
 set_tests_properties(ArrowIpcIntegrationTest ArrowIpcIntegrationTestAccelerationFlags
                      PROPERTIES RESOURCE_LOCK heavydb_server)
 
+# Standalone builds without the native planner-budget forwarding need a
+# positive Calcite budget for the experimental lookup rule.
+function(add_lookup_domain_test name rewrites budget client_args)
+  add_test(NAME ${name} COMMAND ${CMAKE_COMMAND} -E env
+           BUILD_DIR=${CMAKE_BINARY_DIR} DATA=Tests/tmp
+           JAVA_TOOL_OPTIONS=-Dheavydb.maxProjectedRowsPerDevice=${budget}
+           "CLIENT_CMD=python3 '${CMAKE_SOURCE_DIR}/Tests/LookupDomainServerTest.py' ${client_args}"
+           ${CMAKE_SOURCE_DIR}/scripts/ci/run_server.sh
+           --cpu-only --enable-experimental-query-rewrites=${rewrites}
+           --trust-unenforced-table-constraints=true --enable-watchdog=false
+           --watchdog-max-projected-rows-per-device=${budget})
+  set_tests_properties(${name} PROPERTIES RESOURCE_LOCK heavydb_server)
+endfunction()
+add_lookup_domain_test(LookupDomainServerTest true 128000000 "--rewrites")
+add_lookup_domain_test(LookupDomainServerTestZero true 0 "--rewrites --zero-budget")
+add_lookup_domain_test(LookupDomainServerTestDisabled false 128000000 "")
+
 ##########
 
 add_executable(MultiInstanceTest MultiInstanceTest.cpp)

@@ -10,6 +10,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 import com.google.common.collect.ImmutableList;
+import com.mapd.calcite.parser.HeavyDBTable;
 
 import org.apache.calcite.plan.RelOptRule;
 import org.apache.calcite.plan.RelOptUtil;
@@ -27,6 +28,7 @@ import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
 import org.apache.calcite.rex.RexBuilder;
 import org.apache.calcite.rex.RexNode;
+import org.apache.calcite.rex.RexUtil;
 import org.apache.calcite.schema.Statistic;
 import org.apache.calcite.schema.Statistics;
 import org.apache.calcite.schema.impl.AbstractTable;
@@ -41,6 +43,12 @@ import org.junit.Test;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+
+import ai.heavy.thrift.server.TColumnType;
+import ai.heavy.thrift.server.TDatumType;
+import ai.heavy.thrift.server.TEncodingType;
+import ai.heavy.thrift.server.TTableDetails;
+import ai.heavy.thrift.server.TTypeInfo;
 
 public class HeavyDBJoinTreeKeysetReductionRuleTest {
   @Test
@@ -516,10 +524,16 @@ public class HeavyDBJoinTreeKeysetReductionRuleTest {
 
   private static RelNode domainJoin(boolean unique, JoinRelType type, boolean permute,
           boolean computed, boolean residual, double rows) {
+    return domainJoin(unique, type, permute, computed, residual, rows, 12_000_000, false);
+  }
+
+  private static RelNode domainJoin(boolean unique, JoinRelType type, boolean permute,
+          boolean computed, boolean residual, Double rows, double driverRows, boolean filterDriver) {
     final FrameworkConfig config = Frameworks.newConfigBuilder()
             .defaultSchema(Frameworks.createRootSchema(true)).build();
-    config.getDefaultSchema().add("driver", new TestTable(12_000_000, false));
-    config.getDefaultSchema().add("dim", new TestTable(rows, unique));
+    config.getDefaultSchema().add("driver", new TestTable(driverRows, false));
+    config.getDefaultSchema().add("dim", new TestTable(rows,
+            unique ? ImmutableList.of(ImmutableBitSet.of(0)) : ImmutableList.of()));
     final RelBuilder b = RelBuilder.create(config);
     b.scan("driver").scan("dim");
     b.join(type, b.equals(b.field(2, 0, 0), b.field(2, 1, 0)));
@@ -537,6 +551,9 @@ public class HeavyDBJoinTreeKeysetReductionRuleTest {
     filters.add(b.equals(computed ? b.call(SqlStdOperatorTable.PLUS, left, b.literal(1)) : left,
             b.literal(7)));
     filters.add(b.equals(right, b.literal(8)));
+    if (filterDriver) {
+      filters.add(b.equals(b.field(1), b.literal(5)));
+    }
     if (residual) {
       filters.add(b.or(b.equals(b.field(0), b.literal(3)), b.equals(b.field(2), b.literal(5))));
     }
@@ -572,10 +589,61 @@ public class HeavyDBJoinTreeKeysetReductionRuleTest {
     final RexNode ref = rex.makeInputRef(filter.getInput(), 3);
     final RexNode conflict = rex.makeCall(SqlStdOperatorTable.EQUALS, ref,
             rex.makeExactLiteral(java.math.BigDecimal.valueOf(6), ref.getType()));
-    final RelNode input = filter.copy(filter.getTraitSet(), filter.getInput(),
-            rex.makeCall(SqlStdOperatorTable.AND, filter.getCondition(), conflict));
+    final RexNode condition =
+            RexUtil.composeConjunction(rex, ImmutableList.of(filter.getCondition(), conflict));
+    assertEquals(4, RelOptUtil.conjunctions(condition).size());
+    final RelNode input = filter.copy(filter.getTraitSet(), filter.getInput(), condition);
     assertEquals(RelOptUtil.toString(input), RelOptUtil.toString(
             optimize(input, HeavyDBJoinTreeKeysetReductionRule.lookupDomains(100_000))));
+  }
+
+  @Test
+  public void lookupDomainsRequireEncodedStringFiltersAndPayloads() {
+    for (String unencoded : new String[]{"", "brand", "label"}) {
+      final TTableDetails details = new TTableDetails();
+      for (String name : new String[]{"id", "brand", "container", "label"}) {
+        final boolean key = name.equals("id");
+        TTypeInfo type = new TTypeInfo();
+        type.setType(key ? TDatumType.INT : TDatumType.STR);
+        type.setEncoding(key || name.equals(unencoded) ? TEncodingType.NONE : TEncodingType.DICT);
+        TColumnType column = new TColumnType();
+        column.setCol_name(name);
+        column.setCol_type(type);
+        details.addToRow_desc(column);
+      }
+      final FrameworkConfig config = Frameworks.newConfigBuilder()
+              .defaultSchema(Frameworks.createRootSchema(true)).build();
+      config.getDefaultSchema().add("driver", new TestTable(LARGE_ROW_COUNT, false));
+      // Supply only the statistics; column origins and encodings come from HeavyDBTable.
+      config.getDefaultSchema().add("products", new HeavyDBTable(details) {
+        @Override
+        public Statistic getStatistic() {
+          return Statistics.of(64.0, ImmutableList.of(ImmutableBitSet.of(0)));
+        }
+      });
+      final RelBuilder b = RelBuilder.create(config);
+      b.scan("driver").scan("products");
+      b.join(JoinRelType.INNER, b.equals(b.field(2, 0, 0), b.field(2, 1, 0)));
+      final RelNode before = b.filter(b.equals(b.field(3), b.literal("blue")),
+                                     b.equals(b.field(4), b.literal("box"))).build();
+      final String original = RelOptUtil.toString(before);
+      assertEquals(original, RelOptUtil.toString(
+              optimize(before, HeavyDBJoinTreeKeysetReductionRule.lookupDomains(0))));
+      final RelNode after = optimize(before, HeavyDBJoinTreeKeysetReductionRule.lookupDomains(128));
+      if (unencoded.isEmpty()) {
+        assertTrue(RelOptUtil.toString(after), after instanceof Join);
+        assertTrue(((Join) after).getRight() instanceof Filter);
+        final Filter pushed = (Filter) ((Join) after).getRight();
+        final List<RexNode> conditions = RelOptUtil.conjunctions(pushed.getCondition());
+        assertEquals(2, conditions.size());
+        b.push(pushed.getInput());
+        assertTrue(conditions.contains(b.equals(b.field(1), b.literal("blue"))));
+        assertTrue(conditions.contains(b.equals(b.field(2), b.literal("box"))));
+        assertEquals(before.getRowType(), after.getRowType());
+      } else {
+        assertEquals(RelOptUtil.toString(before), RelOptUtil.toString(after));
+      }
+    }
   }
 
   @Test
@@ -592,6 +660,9 @@ public class HeavyDBJoinTreeKeysetReductionRuleTest {
   public void declineUnsafeOrOverBudgetDomains() {
     for (RelNode before : new RelNode[]{
                  domainJoin(false, JoinRelType.INNER, false, false, false),
+                 domainJoin(true, JoinRelType.INNER, false, false, false, 4096.0, 999_999, false),
+                 domainJoin(true, JoinRelType.INNER, false, false, false, null, LARGE_ROW_COUNT, false),
+                 domainJoin(true, JoinRelType.INNER, false, false, false, 4096.0, LARGE_ROW_COUNT, true),
                  domainJoin(true, JoinRelType.INNER, false, false, true, 1_000_000),
                  domainJoin(true, JoinRelType.LEFT, false, false, false),
                  domainJoin(true, JoinRelType.INNER, false, true, false)}) {
@@ -619,7 +690,7 @@ public class HeavyDBJoinTreeKeysetReductionRuleTest {
   }
 
   private static class TestTable extends AbstractTable {
-    private final double rowCount;
+    private final Double rowCount;
     private final ImmutableList<ImmutableBitSet> keys;
 
     TestTable(double rowCount, boolean key) {
@@ -627,7 +698,7 @@ public class HeavyDBJoinTreeKeysetReductionRuleTest {
               key ? ImmutableList.of(ImmutableBitSet.of(0)) : ImmutableList.of());
     }
 
-    TestTable(double rowCount, ImmutableList<ImmutableBitSet> keys) {
+    TestTable(Double rowCount, ImmutableList<ImmutableBitSet> keys) {
       this.rowCount = rowCount;
       this.keys = keys;
     }
@@ -642,7 +713,7 @@ public class HeavyDBJoinTreeKeysetReductionRuleTest {
 
     @Override
     public Statistic getStatistic() {
-      return Statistics.of(rowCount, keys);
+      return Statistics.of(rowCount, keys, Collections.emptyList(), Collections.emptyList());
     }
   }
 }
