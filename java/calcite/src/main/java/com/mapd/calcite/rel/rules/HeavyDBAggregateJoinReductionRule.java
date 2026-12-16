@@ -36,6 +36,7 @@ import org.apache.calcite.rel.core.Project;
 import org.apache.calcite.rel.core.RelFactories;
 import org.apache.calcite.rel.core.TableScan;
 import org.apache.calcite.rel.core.Values;
+import org.apache.calcite.rel.hint.Hintable;
 import org.apache.calcite.rel.logical.LogicalAggregate;
 import org.apache.calcite.rel.logical.LogicalProject;
 import org.apache.calcite.rel.metadata.RelColumnOrigin;
@@ -79,10 +80,22 @@ public class HeavyDBAggregateJoinReductionRule extends RelOptRule {
   public static final HeavyDBAggregateJoinReductionRule INSTANCE =
           new HeavyDBAggregateJoinReductionRule(RelFactories.LOGICAL_BUILDER);
 
+  public static final HeavyDBAggregateJoinReductionRule BEFORE_REORDER =
+          new HeavyDBAggregateJoinReductionRule(RelFactories.LOGICAL_BUILDER, true);
+
+  private final boolean beforeReorder;
+
   public HeavyDBAggregateJoinReductionRule(RelBuilderFactory relBuilderFactory) {
+    this(relBuilderFactory, false);
+  }
+
+  private HeavyDBAggregateJoinReductionRule(
+          RelBuilderFactory relBuilderFactory, boolean beforeReorder) {
     super(operand(Join.class, any()),
             relBuilderFactory,
-            "HeavyDBAggregateJoinReductionRule");
+            beforeReorder ? "HeavyDBEarlyAggregateJoinReductionRule"
+                          : "HeavyDBAggregateJoinReductionRule");
+    this.beforeReorder = beforeReorder;
   }
 
   @Override
@@ -117,11 +130,31 @@ public class HeavyDBAggregateJoinReductionRule extends RelOptRule {
     }
   }
 
-  private static RelNode reduceAggregateSide(RelOptRuleCall call,
+  private static boolean hasHints(RelNode rel) {
+    final RelNode current = unwrap(rel);
+    if (current instanceof Hintable && !((Hintable) current).getHints().isEmpty()) {
+      return true;
+    }
+    for (RelNode input : current.getInputs()) {
+      if (hasHints(input)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private RelNode reduceAggregateSide(RelOptRuleCall call,
           Join join,
           RelNode nonAggregateInput,
           Aggregate aggregate,
           boolean aggregateOnRight) {
+    // Before reordering, only trace a filtered leaf across two join trees.
+    // Leave whole-join keysets and existing aggregate rewrites to the later pass.
+    if (beforeReorder && (!(nonAggregateInput instanceof Join)
+            || !containsJoin(aggregate.getInput()) || containsAggregate(aggregate.getInput())
+            || hasHints(join))) {
+      return null;
+    }
     if (aggregate.getGroupType() != Aggregate.Group.SIMPLE ||
             aggregate.getGroupCount() == 0 || aggregate.getAggCallList().isEmpty() ||
             containsValueAggregate(aggregate.getInput()) ||
@@ -191,7 +224,7 @@ public class HeavyDBAggregateJoinReductionRule extends RelOptRule {
     final Reduction reduction =
             findReduction(call.getMetadataQuery(), join, nonAggregateInput, aggregate,
                     aggregateOnRight);
-    if (reduction == null) {
+    if (reduction == null || (beforeReorder && !hasFilter(reduction.source.rel))) {
       return null;
     }
 
