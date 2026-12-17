@@ -6913,8 +6913,57 @@ std::optional<CardinalityCacheKey> make_filtered_count_cache_key(
   }
   std::ostringstream context;
   context << estimator_cache_context(co, executor, outer_fragment_indices);
+  // Expression printing may abbreviate an IN list. Include every stored ID
+  // in order; a missing or query-local literal makes the count ineligible.
+  const auto append_stored_list = [&](const Analyzer::InValues& in) {
+    const auto col = static_cast<const Analyzer::ColumnVar*>(in.get_arg());
+    const auto& key = col->get_type_info().getStringDictKey();
+    const auto& values = in.get_value_list();
+    constexpr auto limit = StringDictionary::MAX_STRLEN;
+    // Each ID needs at least a separator and one digit.
+    if (values.empty() || values.size() > limit / 2 || key.db_id != table.db_id ||
+        key.dict_id <= 0) {
+      return false;
+    }
+    const auto proxy = executor->getStringDictionaryProxy(key, true);
+    const auto generation = proxy->getGeneration();
+    if (generation <= 0) {
+      return false;
+    }
+    details << "|stored-in:" << col->getColumnKey().column_id << ':' << key.db_id << ':'
+            << key.dict_id << ':' << values.size();
+    for (const auto& value : values) {
+      const auto cast = dynamic_cast<const Analyzer::UOper*>(value.get());
+      if (!cast || cast->get_optype() != kCAST ||
+          !cast->get_type_info().is_dict_encoded_string() ||
+          cast->get_type_info().getStringDictKey() != key) {
+        return false;
+      }
+      const auto c = dynamic_cast<const Analyzer::Constant*>(cast->get_operand());
+      if (!c || c->get_is_null() || !c->get_type_info().is_none_encoded_string()) {
+        return false;
+      }
+      const auto str = c->get_constval().stringval;
+      if (!str || str->empty() || str->size() > limit) {
+        return false;
+      }
+      const auto id = proxy->getIdOfString(*str);
+      if (id < 0 || id >= generation) {
+        return false;
+      }
+      details << ':' << id;
+      if (static_cast<size_t>(details.tellp()) > limit) {
+        return false;
+      }
+    }
+    return true;
+  };
   const auto is_repeatable_filter = [&](const auto& qual) {
     if (const auto in = dynamic_cast<const Analyzer::InValues*>(qual.get())) {
+      if (is_scan_column(in->get_arg()) &&
+          in->get_arg()->get_type_info().is_dict_encoded_string()) {
+        return append_stored_list(*in);
+      }
       return append_substring_filter(details, *in, table);
     }
     const auto cmp = dynamic_cast<const Analyzer::BinOper*>(qual.get());

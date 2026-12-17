@@ -13510,6 +13510,88 @@ TEST_F(Select, FilteredCountCachePolicy) {
   EXPECT_EQ(size_t(0), exec->getNumCachedFilteredCounts());
 }
 
+TEST_F(Select, FilteredCountCacheStoredDictionaryList) {
+  SKIP_WITH_TEMP_TABLES();
+  ScopeGuard restore = [filtered = g_enable_filtered_count_cache,
+                        pipeline = g_enable_result_reduction_pipeline,
+                        reuse = g_use_query_resultset_cache] {
+    g_enable_filtered_count_cache = filtered;
+    g_enable_result_reduction_pipeline = pipeline;
+    g_use_query_resultset_cache = reuse;
+    Executor::clearCardinalityCache();
+    run_ddl_statement("DROP TABLE IF EXISTS count_list;");
+  };
+  // Exercise pre-flight even when the whole fragment fits a projection buffer.
+  g_enable_result_reduction_pipeline = g_use_query_resultset_cache = false;
+  const auto exec = QR::get()->getExecutor();
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    run_ddl_statement("DROP TABLE IF EXISTS count_list;");
+    run_ddl_statement(
+        "CREATE TABLE count_list (id INT, s TEXT ENCODING DICT(8)) "
+        "WITH (FRAGMENT_SIZE=2);");
+    run_multiple_agg(
+        "INSERT INTO count_list VALUES (1,'red'),(2,'blue'),"
+        "(3,'blue'),(4,NULL),(5,'green');",
+        ExecutorDeviceType::CPU);
+    const auto check = [dt](const std::string& list,
+                            const std::vector<int64_t>& expected) {
+      const auto rows =
+          run_multiple_agg("SELECT id FROM count_list WHERE s IN (" + list + ");", dt);
+      std::vector<int64_t> ids;
+      for (;;) {
+        const auto row = rows->getNextRow(false, false);
+        if (row.empty()) {
+          break;
+        }
+        ids.push_back(v<int64_t>(row.front()));
+      }
+      std::sort(ids.begin(), ids.end());
+      EXPECT_EQ(expected, ids);
+    };
+    Executor::clearCardinalityCache();
+    g_enable_filtered_count_cache = false;
+    check("'red','blue'", {1, 2, 3});
+    g_enable_filtered_count_cache = true;
+    check("'red','absent'", {1});
+    EXPECT_EQ(exec->getNumCachedFilteredCounts(), 0u);
+    for (int i = 0; i < 2; ++i) {
+      check("'red','blue'", {1, 2, 3});
+      check("'red','green'", {1, 5});
+      EXPECT_EQ(exec->getNumCachedFilteredCounts(), 2u);
+    }
+    check("'blue','red','red'", {1, 2, 3});
+    run_multiple_agg("INSERT INTO count_list VALUES (6,'absent');",
+                     ExecutorDeviceType::CPU);
+    check("'red','absent'", {1, 6});
+    check("'red','green'", {1, 5});
+    run_multiple_agg("UPDATE count_list SET s='green' WHERE id=2;",
+                     ExecutorDeviceType::CPU);
+    const auto after_update = exec->getNumCachedFilteredCounts();
+    check("'red','green'", {1, 2, 5});
+    check("'red','green'", {1, 2, 5});
+    EXPECT_EQ(exec->getNumCachedFilteredCounts(), after_update + 1);
+    run_multiple_agg("DELETE FROM count_list WHERE id=5;", ExecutorDeviceType::CPU);
+    const auto after_delete = exec->getNumCachedFilteredCounts();
+    check("'red','green'", {1, 2});
+    check("'red','green'", {1, 2});
+    EXPECT_EQ(exec->getNumCachedFilteredCounts(), after_delete + 1);
+    run_multiple_agg(
+        "INSERT INTO count_list VALUES "
+        "(7,'a'),(8,'b'),(9,'c'),(10,'d'),(11,'e'),(12,'green');",
+        ExecutorDeviceType::CPU);
+    // The printed expression truncates the list after its fifth member.
+    Executor::clearCardinalityCache();
+    for (int i = 0; i < 2; ++i) {
+      check("'a','b','c','d','e','red'", {1, 7, 8, 9, 10, 11});
+      check("'a','b','c','d','e','green'", {2, 7, 8, 9, 10, 11, 12});
+      EXPECT_EQ(exec->getNumCachedFilteredCounts(), 2u);
+    }
+    run_ddl_statement("TRUNCATE TABLE count_list;");
+    EXPECT_EQ(exec->getNumCachedFilteredCounts(), 0u);
+  }
+}
+
 TEST_F(Select, FilteredCountCacheStoredDictionaryEquality) {
   SKIP_WITH_TEMP_TABLES();
   ScopeGuard restore = [filtered = g_enable_filtered_count_cache,
