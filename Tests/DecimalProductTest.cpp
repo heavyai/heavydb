@@ -17,6 +17,11 @@ namespace result_set {
 struct FinalizedDecimalTarget;
 }
 
+extern bool g_enable_columnar_output;
+extern bool g_enable_smem_group_by;
+extern bool g_enable_smem_grouped_non_count_agg;
+extern bool g_enable_smem_keyed_group_by;
+extern size_t g_gpu_smem_threshold;
 extern bool g_allow_cpu_retry;
 extern bool g_allow_query_step_cpu_retry;
 extern bool g_use_query_resultset_cache;
@@ -748,6 +753,87 @@ TEST_P(DecimalProduct, GroupedChargeKeepsScale) {
       "SELECT SUM(price*(1-disc)*(1+tax)) "
       "FROM decimal_product_review WHERE g=1;");
   EXPECT_EQ(30.196092, v<double>(q->getNextRow(true, true).at(0)));
+}
+
+TEST_P(DecimalProduct, KeyedBlocksMergeDecimalSumAndAverage) {
+  ScopeGuard restore = [columnar = g_enable_columnar_output,
+                        pipeline = g_enable_result_reduction_pipeline,
+                        grouped = g_enable_smem_group_by,
+                        non_count = g_enable_smem_grouped_non_count_agg,
+                        keyed = g_enable_smem_keyed_group_by,
+                        threshold = g_gpu_smem_threshold] {
+    g_enable_columnar_output = columnar;
+    g_enable_result_reduction_pipeline = pipeline;
+    g_enable_smem_group_by = grouped;
+    g_enable_smem_grouped_non_count_agg = non_count;
+    g_enable_smem_keyed_group_by = keyed;
+    g_gpu_smem_threshold = threshold;
+  };
+  g_enable_columnar_output = false;
+  // Read both projected keys from the owned key words, not aggregate slots.
+  g_enable_result_reduction_pipeline = true;
+  g_enable_smem_group_by = g_enable_smem_grouped_non_count_agg = true;
+  const bool wide = g_enable_scalable_decimal_ops;
+  ddl("CREATE TABLE decimal_product_review (g INT NOT NULL, h INT NOT NULL, "
+      "a DECIMAL(12,0), b DECIMAL(12,0));");
+  // Two 1024-row batches and a tail. W = 2^64 - 1 (15 on the
+  // legacy path). One group sums 256*(W+1), another cancels before a tail.
+  std::string rows;
+  for (int i = 0; i < 256; ++i) {
+    rows += wide ? "(0,0,4294967295,4294967297),(0,1,4294967295,4294967297),"
+                 : "(0,0,3,5),(0,1,3,5),";
+    rows += "(2,0,NULL,1),(2,1,0,1),";
+  }
+  for (int i = 0; i < 256; ++i) {
+    rows += "(0,0,1,1),";
+    rows += wide ? "(0,1,-4294967295,4294967297)," : "(0,1,-3,5),";
+    rows += "(2,0,1,NULL),(2,1,1,0),";
+  }
+  // A negative remainder exercises sign extension through the high limbs.
+  insert(rows + "(0,1,-7,1),(0,1,NULL,1)");
+
+  const auto check = [&](bool keyed, size_t budget) {
+    SCOPED_TRACE(::testing::Message() << "keyed=" << keyed << " budget=" << budget);
+    g_enable_smem_keyed_group_by = keyed;
+    g_gpu_smem_threshold = budget;
+    const auto r = query(
+        "SELECT g,h,SUM(a*b),COUNT(*),AVG(a*b) "
+        "FROM decimal_product_review GROUP BY g,h;");
+    ASSERT_EQ(GetParam(), r->getDeviceType());
+    ASSERT_FALSE(r->getQueryMemDesc().hasKeylessHash());
+    EXPECT_EQ(GetParam() == ExecutorDeviceType::GPU && keyed && !budget,
+              r->getQueryMemDesc().isGpuSharedMemoryUsed());
+    ASSERT_EQ(wide ? WideDecimalLayout::Sum256 : WideDecimalLayout::None,
+              r->getTargetInfos().at(2).wide_decimal_layout);
+    ASSERT_NO_FATAL_FAILURE(expectProductAvgLayout(*r, 4, 0));
+    std::set<std::pair<int64_t, int64_t>> groups{{0, 0}, {0, 1}, {2, 0}, {2, 1}};
+    for (int i = 0; i < 4; ++i) {
+      const auto row = r->getNextRow(false, false);
+      ASSERT_EQ(size_t(5), row.size());
+      const auto g = v<int64_t>(row[0]);
+      const auto h = v<int64_t>(row[1]);
+      ASSERT_EQ(1u, groups.erase({g, h}));
+      EXPECT_EQ(!g && h ? 514 : 512, v<int64_t>(row[3]));
+      if (!g && !h) {
+        expectCoefficient(
+            row[2], r->getColType(2), wide ? 0 : 4096, wide ? 256 : 0, false, wide);
+        EXPECT_DOUBLE_EQ(wide ? 0x1p63 : 8., v<double>(row[4]));
+      } else {
+        const bool all_null = g && !h;
+        expectCoefficient(row[2],
+                          r->getColType(2),
+                          g ? 0 : static_cast<uint64_t>(-7),
+                          g ? 0 : UINT64_MAX,
+                          all_null);
+        EXPECT_DOUBLE_EQ(all_null ? NULL_DOUBLE : (g ? 0. : -7. / 513.),
+                         v<double>(row[4]));
+      }
+    }
+    EXPECT_TRUE(r->getNextRow(false, false).empty());
+  };
+  ASSERT_NO_FATAL_FAILURE(check(false, 0));
+  ASSERT_NO_FATAL_FAILURE(check(true, 1));
+  ASSERT_NO_FATAL_FAILURE(check(true, 0));
 }
 
 TEST_P(DecimalProduct, ScalarCountBeforeWideSumKeepsHiddenGroupKey) {

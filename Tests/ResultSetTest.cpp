@@ -5195,13 +5195,67 @@ TEST(WideDecimalPolicy, ScalarReducersRequireScalarLayout) {
     EXPECT_FALSE(result_set_reduction::baseline_gpu_reduction_op(composite));
     EXPECT_FALSE(result_set_reduction::prepare_comparison(comparison, composite));
     for (const bool allow_sum : {false, true}) {
-      EXPECT_FALSE(gpu_shared_memory::supports_grouped_target(composite, allow_sum));
+      EXPECT_FALSE(
+          gpu_shared_memory::supports_grouped_target(composite, allow_sum, false));
       EXPECT_FALSE(gpu_shared_memory::supports_non_grouped_target(composite, allow_sum));
-      EXPECT_EQ(allow_sum, gpu_shared_memory::supports_grouped_target(narrow, allow_sum));
+      EXPECT_EQ(allow_sum,
+                gpu_shared_memory::supports_grouped_target(narrow, allow_sum, false));
       EXPECT_EQ(allow_sum,
                 gpu_shared_memory::supports_non_grouped_target(narrow, allow_sum));
     }
   }
+}
+
+TEST(SharedMemoryPolicy, WideAdditiveTargetsRequireKeyedNonCountSupport) {
+  const SQLTypeInfo product(kDECIMAL, 30, 4, false);
+  TargetInfo sum{true,
+                 kSUM,
+                 SQLTypeInfo(kDECIMAL, 38, 4, false),
+                 product,
+                 true,
+                 false,
+                 false,
+                 WideDecimalLayout::Sum256};
+  TargetInfo avg{true,
+                 kAVG,
+                 SQLTypeInfo(kDOUBLE, false),
+                 product,
+                 true,
+                 false,
+                 false,
+                 WideDecimalLayout::Avg256};
+  for (auto target : {sum, avg}) {
+    EXPECT_TRUE(gpu_shared_memory::supports_grouped_target(target, true, true));
+    EXPECT_FALSE(gpu_shared_memory::supports_grouped_target(target, false, true));
+    EXPECT_FALSE(gpu_shared_memory::supports_grouped_target(target, true, false));
+    target.is_agg = false;
+    EXPECT_FALSE(gpu_shared_memory::supports_grouped_target(target, true, true));
+    target.is_agg = true;
+    target.is_distinct = true;
+    EXPECT_FALSE(gpu_shared_memory::supports_grouped_target(target, true, true));
+  }
+  avg.wide_decimal_layout = WideDecimalLayout::Sum256;
+  EXPECT_FALSE(gpu_shared_memory::supports_grouped_target(avg, true, true));
+  avg.wide_decimal_layout = WideDecimalLayout::Avg256;
+  avg.sql_type = product;
+  EXPECT_FALSE(gpu_shared_memory::supports_grouped_target(avg, true, true));
+  auto integer_sum = sum;
+  integer_sum.agg_arg_type = SQLTypeInfo(kBIGINT, false);
+  EXPECT_FALSE(gpu_shared_memory::supports_grouped_target(integer_sum, true, true));
+  auto extrema = sum;
+  extrema.agg_kind = kMIN;
+  extrema.wide_decimal_layout = WideDecimalLayout::Min256;
+  EXPECT_FALSE(gpu_shared_memory::supports_grouped_target(extrema, true, true));
+  extrema.agg_kind = kMAX;
+  extrema.wide_decimal_layout = WideDecimalLayout::Max256;
+  EXPECT_FALSE(gpu_shared_memory::supports_grouped_target(extrema, true, true));
+  sum.sql_type = SQLTypeInfo(kDOUBLE, false);
+  EXPECT_FALSE(gpu_shared_memory::supports_grouped_target(sum, true, true));
+  sum.sql_type = product;
+  sum.wide_decimal_layout = WideDecimalLayout::Value128;
+  EXPECT_FALSE(gpu_shared_memory::supports_grouped_target(sum, true, true));
+  sum.wide_decimal_layout = WideDecimalLayout::Avg256;
+  EXPECT_FALSE(gpu_shared_memory::supports_grouped_target(sum, true, true));
 }
 
 TEST(SharedMemoryPolicy, LayoutAndTargetEligibility) {
