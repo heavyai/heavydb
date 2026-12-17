@@ -265,7 +265,7 @@ AntennaPatternMap generate_antenna_pattern_map(
       antenna_pattern_map.antenna_pattern_map.emplace_back(
           static_cast<int64_t>(antenna_pattern_map.antenna_patterns_storage.size() - 1));
       ant_pattern_idx_to_antenna_pattern_map.insert(std::make_pair(
-          default_ant_pattern_idx,
+          pattern_idx,
           static_cast<int64_t>(antenna_pattern_map.antenna_patterns_storage.size() - 1)));
     } else {
       antenna_pattern_map.antenna_pattern_map.emplace_back(ant_pattern_itr->second);
