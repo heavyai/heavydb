@@ -7173,6 +7173,55 @@ TEST_F(JoinShapeExecutionTest, ConnectedJoinStarWithFilters) {
   expectSameResultWithAndWithoutRewrites(query, expected);
 }
 
+TEST_F(JoinShapeExecutionTest, DimensionTextFiltersPreserveStarRows) {
+  const auto trust = system_parameters_.trust_unenforced_table_constraints;
+  ScopeGuard restore = [&] {
+    system_parameters_.trust_unenforced_table_constraints = trust;
+  };
+  system_parameters_.trust_unenforced_table_constraints = true;
+  sql("CREATE TABLE jf_a (k INT NOT NULL, label TEXT NOT NULL ENCODING DICT(8),"
+      " PRIMARY KEY(k));");
+  sql("CREATE TABLE jf_b (j INT NOT NULL, region TEXT NOT NULL ENCODING DICT(8),"
+      " PRIMARY KEY(j));");
+  sql("CREATE TABLE jf_f (x INT NOT NULL, y INT NOT NULL, n INT NOT NULL,"
+      " FOREIGN KEY(x) REFERENCES jf_a(k), FOREIGN KEY(y) REFERENCES jf_b(j));");
+  sql("INSERT INTO jf_a VALUES (1,'gamma'),(2,'alpha'),(3,'beta');");
+  sql("INSERT INTO jf_b VALUES (11,'east'),(12,'west');");
+  sql("INSERT INTO jf_f VALUES (2,11,10),(2,11,11),(2,12,12),(1,11,13),(3,11,14);");
+  const std::string join = "SELECT n FROM jf_f JOIN jf_a ON k=x JOIN jf_b ON y=j WHERE ";
+  const std::string tail = " AND region='east' ORDER BY n";
+  const ExpectedResult expected{{i(10)}, {i(11)}, {i(14)}};
+  const auto list = join + "label IN ('alpha','beta')" + tail;
+  expectSameResultWithAndWithoutRewrites(list, expected);
+  // Check relative placement, independent of join order and SEARCH vs OR.
+  for (bool enabled : {false, true}) {
+    system_parameters_.enable_experimental_query_rewrites = enabled;
+    const auto plan = explain("EXPLAIN CALCITE", list);
+    const auto join_pos = plan.find("LogicalJoin");
+    ASSERT_NE(join_pos, std::string::npos) << plan;
+    ASSERT_NE(plan.find("'alpha'"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("'alpha'") > join_pos, enabled) << plan;
+    EXPECT_LT(plan.find("'east'"), join_pos) << plan;
+  }
+  expectSameResultWithAndWithoutRewrites(
+      "SELECT COUNT(*),SUM(n) FROM jf_f JOIN jf_a ON k=x "
+      "WHERE label IN ('alpha','beta')",
+      {{i(4), i(47)}});
+  expectSameResultWithAndWithoutRewrites(
+      "SELECT COUNT(*),SUM(n) FROM jf_f JOIN jf_a ON k=x JOIN jf_b ON y=j "
+      "WHERE label IN ('alpha','beta') AND region IN ('east','north')",
+      {{i(3), i(35)}});
+  expectSameResultWithAndWithoutRewrites(join + "label BETWEEN 'alpha' AND 'beta'" + tail,
+                                         expected);
+  expectSameResultWithAndWithoutRewrites(join + "label='alpha'" + tail,
+                                         {{i(10)}, {i(11)}});
+  expectSameResultWithAndWithoutRewrites(
+      "SELECT n FROM jf_f CROSS JOIN jf_a JOIN jf_b ON x=k AND y=j "
+      "WHERE label IN ('alpha','beta')" +
+          tail,
+      expected);
+}
+
 TEST_F(JoinShapeExecutionTest, ConnectedJoinWithAggregateFactors) {
   const std::string query =
       "SELECT a, m, c2 FROM jr_foo, (SELECT d, MAX(e) AS m FROM jr_bar GROUP BY d) t, "
