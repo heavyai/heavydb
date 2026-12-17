@@ -439,6 +439,29 @@ T get_horizontal_tx_power_component(const AntennaPattern& antenna_pattern,
       source_antenna_azimuth_degrees, bearing_angle_degrees, AntennaAxis::HORIZONTAL);
 }
 
+// Single knife-edge diffraction loss (ITU-R P.526 method) over the
+// dominant obstructing edge along a ray. h_m is the edge's height above
+// the source-receiver line of sight (>0 when obstructing); d1_m/d2_m are
+// the source->edge and edge->receiver horizontal distances. Shadowed
+// receivers collect diffracted signal instead of no signal.
+template <typename T1>
+T1 knife_edge_diffraction_loss_dbm(const T1 h_m,
+                                   const T1 d1_m,
+                                   const T1 d2_m,
+                                   const T1 freq_mhz) {
+  if (h_m <= 0.0 || d1_m <= 0.0 || d2_m <= 0.0) {
+    return 0.0;
+  }
+  const T1 wavelength_m = 299.792458 / freq_mhz;
+  const T1 v =
+      h_m * sqrt(2.0 * (d1_m + d2_m) / (wavelength_m * d1_m * d2_m));
+  if (v <= -0.78) {
+    return 0.0;
+  }
+  return 6.9 +
+         20.0 * log10(sqrt((v - 0.1) * (v - 0.1) + 1.0) + v - 0.1);
+}
+
 template <typename S, typename T1, typename Z1>
 void propagate_ray(const S source_id,
                    const T1 start_x_bin,
@@ -459,6 +482,7 @@ void propagate_ray(const S source_id,
                    const int32_t start_ray_step,
                    const int32_t num_ray_steps,
                    const T1 starting_max_obscured_z_slope,
+                   const T1 starting_max_obscured_edge_dist_m,
                    const T1 ray_step_in_bins,
                    const int32_t num_local_bins_per_dim,
                    const T1 min_receiver_signal_strength_dbm,
@@ -480,6 +504,7 @@ void propagate_ray(const S source_id,
   const T1 ray_y_step = sin(angle_radians) * ray_step_in_bins;
   T1 ray_step_z = assumed_ground_z;
   T1 max_obscured_z_slope = starting_max_obscured_z_slope;
+  T1 max_obscured_edge_dist_m = starting_max_obscured_edge_dist_m;
   for (int32_t s = start_ray_step; s < max_ray_step; ++s) {
     const T1 ray_step_with_epsilon = s + ray_step_epsilon;
     const int32_t ray_step_x_bin =
@@ -503,22 +528,36 @@ void propagate_ray(const S source_id,
         ray_step_z + assumed_receiver_height_agl - source_z;
     const T1 ray_step_receiver_z_slope =
         receiver_z_meters_from_source / xy_meters_from_source;
-    if (ray_step_receiver_z_slope < max_obscured_z_slope) {
-      continue;
-    }
+    // NLOS: receivers below the dominant edge's slope are not dropped;
+    // they collect knife-edge-diffracted signal over that edge.
+    const T1 diffraction_loss_dbm =
+        (ray_step_receiver_z_slope < max_obscured_z_slope)
+            ? knife_edge_diffraction_loss_dbm(
+                  (max_obscured_z_slope - ray_step_receiver_z_slope) *
+                      max_obscured_edge_dist_m,
+                  max_obscured_edge_dist_m,
+                  xy_meters_from_source - max_obscured_edge_dist_m,
+                  source_freq_mhz)
+            : T1(0.0);
     const T1 terrain_z_meters_from_source = ray_step_z - source_z;
     const T1 ray_step_terrain_z_slope =
         terrain_z_meters_from_source / xy_meters_from_source;
     if (ray_step_terrain_z_slope > max_obscured_z_slope) {
       max_obscured_z_slope = ray_step_terrain_z_slope;
+      max_obscured_edge_dist_m = xy_meters_from_source;
     }
 
+    // Diffracted energy departs toward the diffracting edge, so the
+    // vertical pattern component evaluates at the edge slope when
+    // shadowed rather than the buried receiver slope.
+    const T1 departure_z_slope =
+        diffraction_loss_dbm > 0.0 ? max_obscured_z_slope : ray_step_receiver_z_slope;
     const auto vertical_direction_tx_power_component =
         antenna_pattern.is_isotropic
             ? 0.0
             : antenna_pattern.get_directional_tx_power_component(
                   -source_antenna_downtilt_degrees,
-                  static_cast<T1>(std::atan(ray_step_receiver_z_slope) * 180.0 / M_PI),
+                  static_cast<T1>(std::atan(departure_z_slope) * 180.0 / M_PI),
                   AntennaAxis::VERTICAL);
     const T1 ray_step_distance_squared =
         xy_meters_from_source * xy_meters_from_source +
@@ -533,14 +572,17 @@ void propagate_ray(const S source_id,
     // ~microns from the source).
     const T1 fspl_distance = std::max(sqrt(ray_step_distance_squared),
                                     T1(min_fspl_distance_meters));
-    const auto local_rf_signal_dbm =
+    const auto local_rf_signal_dbm_los =
         source_power_dbm + antenna_pattern.gain +
         horizontal_direction_tx_power_component + vertical_direction_tx_power_component -
         (20.0 * log10(fspl_distance) + 20.0 * log_10_freq - 27.55);
-    if (local_rf_signal_dbm < min_receiver_signal_strength_dbm) {
+    if (local_rf_signal_dbm_los < min_receiver_signal_strength_dbm) {
       return;
     }
-    if (local_rf_signal_dbm > local_max_signal_dbms[local_bin_idx]) {
+    const auto local_rf_signal_dbm =
+        local_rf_signal_dbm_los - diffraction_loss_dbm;
+    if (local_rf_signal_dbm >= min_receiver_signal_strength_dbm &&
+        local_rf_signal_dbm > local_max_signal_dbms[local_bin_idx]) {
       local_max_signal_dbms[local_bin_idx] = local_rf_signal_dbm;
       local_max_signal_dbms_source_ids[local_bin_idx] = source_id;
     }
@@ -566,6 +608,7 @@ void propagate_ray(const S source_id,
                   max_ray_step,
                   num_ray_steps,
                   max_obscured_z_slope,
+                  max_obscured_edge_dist_m,
                   ray_step_in_bins,
                   num_local_bins_per_dim,
                   min_receiver_signal_strength_dbm,
@@ -592,6 +635,7 @@ void propagate_ray(const S source_id,
                   max_ray_step,
                   num_ray_steps,
                   max_obscured_z_slope,
+                  max_obscured_edge_dist_m,
                   ray_step_in_bins,
                   num_local_bins_per_dim,
                   min_receiver_signal_strength_dbm,
@@ -624,6 +668,8 @@ void propagate_ray_with_attenuation(
     const int32_t start_ray_step,
     const int32_t num_ray_steps,
     const T1 starting_max_obscured_z_slope,
+    const T1 starting_max_edge_z_slope,
+    const T1 starting_max_edge_dist_m,
     const T1 ray_step_in_bins,
     const int32_t num_local_bins_per_dim,
     const T1 min_receiver_signal_strength_dbm,
@@ -650,6 +696,8 @@ void propagate_ray_with_attenuation(
   T1 ray_step_ground_z = assumed_ground_z;
   T1 ray_step_attenuation_dbm_per_meter = 0.0;
   T1 max_obscured_z_slope = starting_max_obscured_z_slope;
+  T1 max_edge_z_slope = starting_max_edge_z_slope;
+  T1 max_edge_dist_m = starting_max_edge_dist_m;
   for (int32_t s = start_ray_step; s < max_ray_step; ++s) {
     const T1 ray_step_with_epsilon = s + ray_step_epsilon;
     const int32_t ray_step_x_bin =
@@ -699,19 +747,38 @@ void propagate_ray_with_attenuation(
           obscured_theta, terrain_theta, attenuation_dbm);
     }
 
-    if (ray_step_receiver_z_slope < max_obscured_z_slope) {
-      continue;
-    }
+    // NLOS: receivers below the dominant edge's slope (ground or
+    // structure, whichever raises it) are not dropped; they collect
+    // knife-edge-diffracted signal over that edge.
+    const T1 diffraction_loss_dbm =
+        (ray_step_receiver_z_slope < max_edge_z_slope)
+            ? knife_edge_diffraction_loss_dbm(
+                  (max_edge_z_slope - ray_step_receiver_z_slope) * max_edge_dist_m,
+                  max_edge_dist_m,
+                  xy_meters_from_source - max_edge_dist_m,
+                  source_freq_mhz)
+            : T1(0.0);
     if (ray_step_ground_z_slope > max_obscured_z_slope) {
       max_obscured_z_slope = ray_step_ground_z_slope;
     }
+    const T1 ray_step_max_z_slope =
+        std::max(ray_step_ground_z_slope, ray_step_terrain_z_slope);
+    if (ray_step_max_z_slope > max_edge_z_slope) {
+      max_edge_z_slope = ray_step_max_z_slope;
+      max_edge_dist_m = xy_meters_from_source;
+    }
 
+    // Diffracted energy departs toward the diffracting edge, so the
+    // vertical pattern component evaluates at the edge slope when
+    // shadowed rather than the buried receiver slope.
+    const T1 departure_z_slope =
+        diffraction_loss_dbm > 0.0 ? max_edge_z_slope : ray_step_receiver_z_slope;
     const auto vertical_direction_tx_power_component =
         antenna_pattern.is_isotropic
             ? 0.0
             : antenna_pattern.get_directional_tx_power_component(
                   -source_antenna_downtilt_degrees,
-                  static_cast<T1>(atan(ray_step_receiver_z_slope) * 180.0 / M_PI),
+                  static_cast<T1>(atan(departure_z_slope) * 180.0 / M_PI),
                   AntennaAxis::VERTICAL);
     const T1 ray_step_distance =
         sqrt(xy_meters_from_source * xy_meters_from_source +
@@ -731,9 +798,20 @@ void propagate_ray_with_attenuation(
     }
     const T1 receiver_theta = atan(ray_step_receiver_z_slope);
     // Scale receiver attenuation according to actual travel distance of the ray
-    const T1 receiver_attenuation_dbm =
+    const T1 wedge_attenuation_dbm =
         vertical_angle_attenuations_dbm.get_angle_attenuation(receiver_theta) *
         (ray_step_distance / xy_meters_from_source);
+    // Shadowed receivers take the stronger of the through-obstacle path
+    // (accumulated wedge attenuation) and the diffracted path over the
+    // dominant edge (knife-edge loss). A wedge of zero means no
+    // through-path attenuation was deposited at this angle (e.g. ground
+    // shadowing), so the diffracted path is the only contributor.
+    const T1 receiver_attenuation_dbm =
+        diffraction_loss_dbm > 0.0
+            ? (wedge_attenuation_dbm > 0.0
+                   ? std::min(wedge_attenuation_dbm, diffraction_loss_dbm)
+                   : diffraction_loss_dbm)
+            : wedge_attenuation_dbm;
     const auto local_rf_signal_dbm =
         local_rf_signal_dbm_without_attenuation - receiver_attenuation_dbm;
 
@@ -765,6 +843,8 @@ void propagate_ray_with_attenuation(
                                    max_ray_step,
                                    num_ray_steps,
                                    max_obscured_z_slope,
+                                   max_edge_z_slope,
+                                   max_edge_dist_m,
                                    ray_step_in_bins,
                                    num_local_bins_per_dim,
                                    min_receiver_signal_strength_dbm,
@@ -795,6 +875,8 @@ void propagate_ray_with_attenuation(
                                    max_ray_step,
                                    num_ray_steps,
                                    max_obscured_z_slope,
+                                   max_edge_z_slope,
+                                   max_edge_dist_m,
                                    ray_step_in_bins,
                                    num_local_bins_per_dim,
                                    min_receiver_signal_strength_dbm,
@@ -1363,6 +1445,8 @@ TEMPLATE_NOINLINE int32_t tf_rf_prop_max_signal__cpu_template(
                   0,
                   num_ray_steps,
                   numeric_min_sentinel,  // starting_max_obscured_z_slope
+                  numeric_min_sentinel,  // starting_max_edge_z_slope
+                  T1(0.0),               // starting_max_edge_dist_m
                   ray_step_in_bins,
                   num_local_bins_per_dim,
                   static_cast<T1>(min_receiver_signal_strength_dbm),
@@ -1894,6 +1978,7 @@ TEMPLATE_NOINLINE int32_t tf_rf_prop_max_signal__cpu_template(
                             0,
                             num_ray_steps,
                             numeric_min_sentinel,  // starting_max_obscured_z_slope
+                            T1(0.0),               // starting_max_obscured_edge_dist_m
                             ray_step_in_bins,
                             num_local_bins_per_dim,
                             static_cast<T1>(min_receiver_signal_strength_dbm),
