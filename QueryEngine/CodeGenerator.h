@@ -6,6 +6,7 @@
 #pragma once
 
 #include <chrono>
+#include <functional>
 #include <optional>
 
 #include <llvm/IR/Value.h>
@@ -45,6 +46,12 @@ class CodeGenerator {
   // a term. An explicit cast in the argument still rounds before aggregation.
   decimal_product_ir::Term codegenWideDecimalAggregateTerm(const Analyzer::Expr*,
                                                            const CompilationOptions&);
+  void codegenBoundedDecimalAggregateTerm(
+      const Analyzer::Expr*,
+      const CompilationOptions&,
+      uint64_t bound,
+      const std::function<void(llvm::Value*, llvm::Value*)>& narrow,
+      const std::function<void(const decimal_product_ir::Term&)>& wide);
 
   llvm::Value* codegenPerRowStringOper(const Analyzer::StringOper* string_oper,
                                        const CompilationOptions& co);
