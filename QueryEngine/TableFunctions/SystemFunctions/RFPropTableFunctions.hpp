@@ -525,6 +525,10 @@ void propagate_ray(const S source_id,
         receiver_z_meters_from_source * receiver_z_meters_from_source;
     const int32_t local_x_bin_idx = ray_step_x_bin - global_x_bin_offset;
     const int32_t local_y_bin_idx = ray_step_y_bin - global_y_bin_offset;
+    if (local_x_bin_idx < 0 || local_x_bin_idx >= num_local_bins_per_dim ||
+        local_y_bin_idx < 0 || local_y_bin_idx >= num_local_bins_per_dim) {
+      continue;
+    }
     const int32_t local_bin_idx =
         x_y_bin_to_bin_index(local_x_bin_idx, local_y_bin_idx, num_local_bins_per_dim);
     // Free-space loss diverges as distance -> 0; clamp to a physical
@@ -718,6 +722,10 @@ void propagate_ray_with_attenuation(
              receiver_z_meters_from_source * receiver_z_meters_from_source);
     const int32_t local_x_bin_idx = ray_step_x_bin - global_x_bin_offset;
     const int32_t local_y_bin_idx = ray_step_y_bin - global_y_bin_offset;
+    if (local_x_bin_idx < 0 || local_x_bin_idx >= num_local_bins_per_dim ||
+        local_y_bin_idx < 0 || local_y_bin_idx >= num_local_bins_per_dim) {
+      continue;
+    }
     const int32_t local_bin_idx =
         x_y_bin_to_bin_index(local_x_bin_idx, local_y_bin_idx, num_local_bins_per_dim);
     const T1 fspl_distance =
@@ -1280,6 +1288,13 @@ TEMPLATE_NOINLINE int32_t tf_rf_prop_max_signal__cpu_template(
             if (geo_raster.is_null(source_z)) {
               continue;
             }
+            if (!std::isfinite(source_z) ||
+                !std::isfinite(source_antenna_azimuth_degrees) ||
+                !std::isfinite(source_antenna_downtilt_degrees) ||
+                !std::isfinite(source_freq_mhz) ||
+                !std::isfinite(source_power_dbm)) {
+              continue;
+            }
 
             if (check_interrupt()) {
               throw std::runtime_error("Interrupted in source loop");
@@ -1813,6 +1828,13 @@ TEMPLATE_NOINLINE int32_t tf_rf_prop_max_signal__cpu_template(
                                           source_x_bin, source_y_bin, source_z_input)
                                     : source_z_input;
             if (geo_raster.is_null(source_z)) {
+              continue;
+            }
+            if (!std::isfinite(source_z) ||
+                !std::isfinite(source_antenna_azimuth_degrees) ||
+                !std::isfinite(source_antenna_downtilt_degrees) ||
+                !std::isfinite(source_freq_mhz) ||
+                !std::isfinite(source_power_dbm)) {
               continue;
             }
 
@@ -2457,7 +2479,11 @@ void write_rf_output(const S source_id,
         source_signal_strength_dbm - (20.0 * log10(fspl_distance) +
                                       20.0 * log10(signal_frequency_mhz) - 27.55);
     out_rf_signal_z_angle_degrees[current_output_slot] =
-        asin((source_z - local_z[b]) / rf_source_distance_meters) * radians_to_degrees;
+        asin(std::min(
+            1.0,
+            std::max(-1.0,
+                     (source_z - local_z[b]) / rf_source_distance_meters))) *
+        radians_to_degrees;
     // out_rf_signal_z_angle_degrees[current_output_slot] =
     //    atan2(source_z - local_z[b], rf_source_distance_meters) * radians_to_degrees;
     out_rf_source_distance_meters[current_output_slot] = rf_source_distance_meters;
@@ -2767,6 +2793,9 @@ tf_rf_prop__cpu_template(TableFunctionManager& mgr,
                                         source_x_bin, source_y_bin, source_z_input)
                                   : source_z_input;
           if (geo_raster.is_null(source_z)) {
+            continue;
+          }
+          if (!std::isfinite(source_z)) {
             continue;
           }
           const int64_t num_bins_written =
