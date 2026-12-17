@@ -254,6 +254,12 @@ The output writer can read shared memory and write result files while the next
 request runs. If its bounded queue fills, waiting to enqueue a result can delay
 the next submission. That delay affects the query interval, after client receipt.
 
+The default `--output-queue-capacity 2` limits the number of pending results. For
+workloads with large Thrift results, try `--output-queue-capacity 16` if
+`next_submit_gap_ms` indicates that output processing is delaying subsequent
+submissions. Monitor peak client memory usage, since queue capacity is measured
+in results rather than bytes.
+
 ### Running a hot query stream
 
 Use query-major order: one warmup followed immediately by 20 measurements of
