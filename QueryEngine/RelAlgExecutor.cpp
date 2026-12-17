@@ -6810,8 +6810,76 @@ bool RelAlgExecutor::hasDeletedRowInQuery(
       });
 }
 
+namespace {
+// Expression printing abbreviates long IN lists. Include every literal,
+// independent of the transient dictionary IDs assigned by this query.
+bool append_substring_filter(std::ostringstream& details,
+                             const Analyzer::InValues& in,
+                             const shared::TableKey& table) {
+  const auto sub = dynamic_cast<const Analyzer::StringOper*>(in.get_arg());
+  if (!sub || sub->get_kind() != SqlStringOpKind::SUBSTRING || sub->getArity() != 3) {
+    return false;
+  }
+  const auto col = dynamic_cast<const Analyzer::ColumnVar*>(sub->getArg(0));
+  if (!col || col->getTableKey() != table || col->get_rte_idx() != 0) {
+    return false;
+  }
+  const auto chain = sub->getChainedStringOpExprs();
+  const auto& ti = sub->getArg(0)->get_type_info();
+  const auto folded = chain.size() == 1
+                          ? dynamic_cast<const Analyzer::StringOper*>(chain.front().get())
+                          : nullptr;
+  if (!folded || folded->get_kind() != sub->get_kind() ||
+      folded->getArity() != sub->getArity() || !(*folded->getArg(0) == *sub->getArg(0)) ||
+      !ti.is_dict_encoded_string() || !sub->get_type_info().is_dict_encoded_string()) {
+    return false;
+  }
+  const auto& key = ti.getStringDictKey();
+  if (key.db_id != table.db_id || key.dict_id <= 0 ||
+      key != sub->get_type_info().getStringDictKey()) {
+    return false;
+  }
+  details << "|substring:" << col->getColumnKey().column_id << ':' << key.dict_id << ':'
+          << in.get_value_list().size();
+  for (size_t i = 1; i < 3; ++i) {
+    const auto c = dynamic_cast<const Analyzer::Constant*>(sub->getArg(i));
+    if (!c || c->get_is_null() || !c->get_type_info().is_integer() ||
+        !(*c == *folded->getArg(i))) {
+      return false;
+    }
+    details << ':' << c->toString();
+  }
+  // Charge length prefixes as well as payloads against the literal budget.
+  constexpr auto max_bytes = StringDictionary::MAX_STRLEN;
+  if (in.get_value_list().size() > max_bytes / 4) {
+    return false;
+  }
+  for (const auto& arg : in.get_value_list()) {
+    const auto cast = dynamic_cast<const Analyzer::UOper*>(arg.get());
+    if (!cast || cast->get_optype() != kCAST ||
+        !cast->get_type_info().is_dict_encoded_string() ||
+        cast->get_type_info().getStringDictKey() != key) {
+      return false;
+    }
+    const auto c = dynamic_cast<const Analyzer::Constant*>(cast->get_operand());
+    if (!c || c->get_is_null() || !c->get_type_info().is_none_encoded_string()) {
+      return false;
+    }
+    const auto str = c->get_constval().stringval;
+    if (!str || str->empty() || str->size() > max_bytes) {
+      return false;
+    }
+    details << ':' << str->size() << ':' << *str;
+    if (static_cast<size_t>(details.tellp()) > max_bytes) {
+      return false;
+    }
+  }
+  return true;
+}
+}  // namespace
+
 // An exact count sizes a projection; an estimate can instead be retried. Admit only
-// filters whose complete input is versioned and whose literals stringify losslessly.
+// filters whose complete input is versioned and whose literals have an exact key.
 std::optional<CardinalityCacheKey> make_filtered_count_cache_key(
     const RelAlgExecutionUnit& unit,
     const RelAlgExecutionUnit& count_unit,
@@ -6831,27 +6899,11 @@ std::optional<CardinalityCacheKey> make_filtered_count_cache_key(
       input_tables_info.front().table_key != table) {
     return std::nullopt;
   }
+  std::ostringstream details;
   const auto is_scan_column = [&](const Analyzer::Expr* expr) {
     const auto col = dynamic_cast<const Analyzer::ColumnVar*>(expr);
     return col && col->getTableKey() == table && col->get_rte_idx() == 0;
   };
-  const auto is_repeatable_filter = [&](const auto& qual) {
-    const auto cmp = dynamic_cast<const Analyzer::BinOper*>(qual.get());
-    if (!cmp || !IS_COMPARISON(cmp->get_optype()) || cmp->get_qualifier() != kONE) {
-      return false;
-    }
-    const auto lhs = cmp->get_left_operand();
-    const auto rhs = cmp->get_right_operand();
-    return is_scan_column(lhs) && lhs->get_type_info().is_integer() &&
-           dynamic_cast<const Analyzer::Constant*>(rhs) &&
-           rhs->get_type_info().is_integer();
-  };
-  if (!std::all_of(unit.target_exprs.begin(), unit.target_exprs.end(), is_scan_column) ||
-      !std::all_of(
-          unit.simple_quals.begin(), unit.simple_quals.end(), is_repeatable_filter) ||
-      !std::all_of(unit.quals.begin(), unit.quals.end(), is_repeatable_filter)) {
-    return std::nullopt;
-  }
   const auto cat = Catalog_Namespace::SysCatalog::instance().getCatalog(table.db_id);
   const auto td = cat ? cat->getMetadataForTable(table.table_id, false) : nullptr;
   // Administrative epoch resets invalidate the logical table, not a direct shard scan.
@@ -6861,6 +6913,135 @@ std::optional<CardinalityCacheKey> make_filtered_count_cache_key(
   }
   std::ostringstream context;
   context << estimator_cache_context(co, executor, outer_fragment_indices);
+  // Expression printing may abbreviate an IN list. Include every stored ID
+  // in order; a missing or query-local literal makes the count ineligible.
+  const auto append_stored_list = [&](const Analyzer::InValues& in) {
+    const auto col = static_cast<const Analyzer::ColumnVar*>(in.get_arg());
+    const auto& key = col->get_type_info().getStringDictKey();
+    const auto& values = in.get_value_list();
+    constexpr auto limit = StringDictionary::MAX_STRLEN;
+    // Each ID needs at least a separator and one digit.
+    if (values.empty() || values.size() > limit / 2 || key.db_id != table.db_id ||
+        key.dict_id <= 0) {
+      return false;
+    }
+    const auto proxy = executor->getStringDictionaryProxy(key, true);
+    const auto generation = proxy->getGeneration();
+    if (generation <= 0) {
+      return false;
+    }
+    details << "|stored-in:" << col->getColumnKey().column_id << ':' << key.db_id << ':'
+            << key.dict_id << ':' << values.size();
+    for (const auto& value : values) {
+      const auto cast = dynamic_cast<const Analyzer::UOper*>(value.get());
+      if (!cast || cast->get_optype() != kCAST ||
+          !cast->get_type_info().is_dict_encoded_string() ||
+          cast->get_type_info().getStringDictKey() != key) {
+        return false;
+      }
+      const auto c = dynamic_cast<const Analyzer::Constant*>(cast->get_operand());
+      if (!c || c->get_is_null() || !c->get_type_info().is_none_encoded_string()) {
+        return false;
+      }
+      const auto str = c->get_constval().stringval;
+      if (!str || str->empty() || str->size() > limit) {
+        return false;
+      }
+      const auto id = proxy->getIdOfString(*str);
+      if (id < 0 || id >= generation) {
+        return false;
+      }
+      details << ':' << id;
+      if (static_cast<size_t>(details.tellp()) > limit) {
+        return false;
+      }
+    }
+    return true;
+  };
+  const auto is_repeatable_filter = [&](const auto& qual) {
+    if (const auto in = dynamic_cast<const Analyzer::InValues*>(qual.get())) {
+      if (is_scan_column(in->get_arg()) &&
+          in->get_arg()->get_type_info().is_dict_encoded_string()) {
+        return append_stored_list(*in);
+      }
+      return append_substring_filter(details, *in, table);
+    }
+    const auto cmp = dynamic_cast<const Analyzer::BinOper*>(qual.get());
+    if (!cmp || !IS_COMPARISON(cmp->get_optype()) || cmp->get_qualifier() != kONE) {
+      return false;
+    }
+    // A printed constant need not retain all bits of the comparison value.
+    const auto converted = dynamic_cast<const Analyzer::UOper*>(cmp->get_left_operand());
+    const auto literal_rhs =
+        dynamic_cast<const Analyzer::Constant*>(cmp->get_right_operand());
+    if (converted && converted->get_optype() == kCAST &&
+        is_scan_column(converted->get_operand()) && literal_rhs &&
+        !literal_rhs->get_is_null() &&
+        converted->get_type_info().get_type() ==
+            literal_rhs->get_type_info().get_type()) {
+      const auto& from = converted->get_operand()->get_type_info();
+      const auto type = literal_rhs->get_type_info().get_type();
+      if (from.get_type() == kDATE && type == kDATE) {
+        details << "|date:" << literal_rhs->get_constval().bigintval;
+        return true;
+      }
+      if (from.is_decimal() && type == kDOUBLE &&
+          std::isfinite(literal_rhs->get_constval().doubleval)) {
+        details << "|double:" << std::hexfloat << literal_rhs->get_constval().doubleval;
+        return true;
+      }
+    }
+    const auto lhs = cmp->get_left_operand();
+    const auto rhs = cmp->get_right_operand();
+    if (!is_scan_column(lhs)) {
+      return false;
+    }
+    const auto& ti = lhs->get_type_info();
+    if (ti.is_integer()) {
+      return dynamic_cast<const Analyzer::Constant*>(rhs) &&
+             rhs->get_type_info().is_integer();
+    }
+    // A dictionary equality compares the stored column to CAST(literal AS DICT).
+    // Resolve at the query's generation. Key the stored ID as well as the printed
+    // expression: growth in a shared dictionary does not change existing IDs.
+    const auto cast = dynamic_cast<const Analyzer::UOper*>(rhs);
+    if (cmp->get_optype() != kEQ || !ti.is_dict_encoded_string() || !cast ||
+        cast->get_optype() != kCAST || !cast->get_type_info().is_dict_encoded_string()) {
+      return false;
+    }
+    const auto& key = ti.getStringDictKey();
+    const auto literal = dynamic_cast<const Analyzer::Constant*>(cast->get_operand());
+    if (key.db_id != table.db_id || key.dict_id <= 0 ||
+        key != cast->get_type_info().getStringDictKey() || !literal ||
+        !literal->get_type_info().is_none_encoded_string() || literal->get_is_null()) {
+      return false;
+    }
+    const auto str = literal->get_constval().stringval;
+    if (!str || str->empty()) {
+      return false;
+    }
+    const auto proxy = executor->getStringDictionaryProxy(key, true);
+    const auto generation = proxy->getGeneration();
+    if (generation <= 0) {
+      return false;
+    }
+    const auto id = proxy->getIdOfString(*str);
+    // Lookup already truncates to the generation. Keep the cache admission
+    // bound explicit in case that lookup contract changes.
+    if (id < 0 || id >= generation) {
+      return false;
+    }
+    const auto col = static_cast<const Analyzer::ColumnVar*>(lhs);
+    context << "|dict:" << col->getColumnKey().column_id << ':' << key.db_id << ':'
+            << key.dict_id << ':' << id;
+    return true;
+  };
+  if (!std::all_of(unit.target_exprs.begin(), unit.target_exprs.end(), is_scan_column) ||
+      !std::all_of(
+          unit.simple_quals.begin(), unit.simple_quals.end(), is_repeatable_filter) ||
+      !std::all_of(unit.quals.begin(), unit.quals.end(), is_repeatable_filter)) {
+    return std::nullopt;
+  }
   const auto shards = cat->getPhysicalTableIds(table.table_id);
   if (shards.empty()) {
     return std::nullopt;
@@ -6874,6 +7055,7 @@ std::optional<CardinalityCacheKey> make_filtered_count_cache_key(
     VLOG(1) << "Skip filtered count cache: cannot determine table epoch: " << e.what();
     return std::nullopt;
   }
+  context << details.str();
   // An append can checkpoint after this query captured its fragments. Keep the
   // ordered extent actually counted; runs of consecutive full fragments are common.
   const auto& fragments = input_tables_info.front().info.fragments;
