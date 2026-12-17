@@ -1088,10 +1088,17 @@ NullableStrType LLMTransform::operator()(const std::string& str_val) const {
                      {"Content-Type", "application/json"}};
 
   // Make the POST request to the URL
-  cpr::Response r = cpr::Post(cpr::Url{cpr_url},
-                              cpr::Body{query},
-                              header,
-                              cpr::Timeout{g_llm_transform_call_timeout_ms});
+  // cpr may throw while building the Response for a failed request (e.g. a null
+  // effective URL from curl), before any status code is available to check
+  cpr::Response r;
+  try {
+    r = cpr::Post(cpr::Url{cpr_url},
+                  cpr::Body{query},
+                  header,
+                  cpr::Timeout{g_llm_transform_call_timeout_ms});
+  } catch (std::exception const& e) {
+    throw std::runtime_error(std::string("LLM_TRANSFORM failed: ") + e.what());
+  }
 
   // Process the response
   rapidjson::Document response;
