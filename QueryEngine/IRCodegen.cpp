@@ -1560,6 +1560,18 @@ std::shared_ptr<HashJoin> Executor::buildCurrentLevelHashTable(
       build_side_quals.insert(
           build_side_quals.end(), ra_exe_unit.quals.begin(), ra_exe_unit.quals.end());
     }
+    // The encoded-key prefilter may only use an INNER join's own conjuncts.
+    // In particular, an ANTI join can request an INNER table for its row ids.
+    const auto* ranked_quals = &build_side_quals;
+    if (try_ranked &&
+        dynamic_cast<const Analyzer::UOper*>(qual_bin_oper->get_left_operand()) &&
+        dynamic_cast<const Analyzer::UOper*>(qual_bin_oper->get_right_operand())) {
+      static const std::list<std::shared_ptr<Analyzer::Expr>> none;
+      ranked_quals =
+          current_level_join_conditions.type == JoinType::INNER && !is_fallback_candidate
+              ? &current_level_join_conditions.quals
+              : &none;
+    }
     auto hash_table_or_error =
         buildHashTableForQualifier(qual_bin_oper,
                                    query_infos,
@@ -1570,7 +1582,7 @@ std::shared_ptr<HashJoin> Executor::buildCurrentLevelHashTable(
                                    ra_exe_unit.hash_table_build_plan_dag,
                                    query_hint,
                                    ra_exe_unit.table_id_to_node_map,
-                                   build_side_quals,
+                                   *ranked_quals,
                                    payload_free_unique_probe);
     if (hash_table_or_error.hash_table) {
       current_level_hash_table = hash_table_or_error.hash_table;

@@ -18,6 +18,9 @@
 #include <unordered_set>
 
 #include <llvm/IR/Intrinsics.h>
+#include <boost/algorithm/string/predicate.hpp>
+#include "Catalog/SysCatalog.h"
+#include "Catalog/TableConstraints.h"
 #include "CudaMgr/CudaMgr.h"
 #include "DataMgr/DataMgr.h"
 
@@ -38,6 +41,7 @@
 #include "QueryEngine/JoinHashTable/Runtime/HashJoinRuntime.h"
 #include "QueryEngine/QueryEngine.h"
 #include "QueryEngine/QueryPlanDagCache.h"
+#include "QueryEngine/RelAlgOptimizer.h"
 #include "QueryEngine/RuntimeFunctions.h"
 #include "QueryEngine/enums.h"
 #include "Shared/InlineNullValues.h"
@@ -72,27 +76,33 @@ void mark_ranked_bitmap_cache_key_for_tables(
                                                                               table_keys);
 }
 
-// A stored fixed-width BIGINT is sign-extended to its logical i64 value on
-// load. A materialized build key already has that representation.
-bool is_fixed_bigint_probe_decode(const Analyzer::UOper* cast,
-                                  const Analyzer::Expr* rhs) {
+// Both admissions require the same representation-only decode.
+bool is_stored_fixed_bigint(const Analyzer::UOper* cast) {
   if (!cast || cast->get_optype() != kCAST) {
     return false;
   }
-  const auto probe = dynamic_cast<const Analyzer::ColumnVar*>(cast->get_operand());
-  const auto build = dynamic_cast<const Analyzer::ColumnVar*>(rhs);
-  if (!probe || !build || probe->getTableKey().table_id <= 0 ||
-      build->getTableKey().table_id >= 0 ||
-      probe->get_rte_idx() >= build->get_rte_idx()) {
+  const auto col = dynamic_cast<const Analyzer::ColumnVar*>(cast->get_operand());
+  if (!col || col->getTableKey().table_id <= 0) {
     return false;
   }
-  const auto& src = probe->get_type_info();
+  const auto& src = col->get_type_info();
   const auto& dst = cast->get_type_info();
   return src.get_type() == kBIGINT && src.get_notnull() &&
          src.get_compression() == kENCODING_FIXED && src.get_comp_param() == 32 &&
          src.get_size() == 4 && dst.get_type() == kBIGINT && dst.get_notnull() &&
-         dst.get_compression() == kENCODING_NONE && dst.get_size() == 8 &&
-         dst == build->get_type_info();
+         dst.get_compression() == kENCODING_NONE && dst.get_size() == 8;
+}
+
+bool is_fixed_bigint_probe_decode(const Analyzer::UOper* cast,
+                                  const Analyzer::Expr* rhs) {
+  if (!is_stored_fixed_bigint(cast)) {
+    return false;
+  }
+  const auto probe = static_cast<const Analyzer::ColumnVar*>(cast->get_operand());
+  const auto build = dynamic_cast<const Analyzer::ColumnVar*>(rhs);
+  return build && build->getTableKey().table_id < 0 &&
+         probe->get_rte_idx() < build->get_rte_idx() &&
+         cast->get_type_info() == build->get_type_info();
 }
 
 bool supported_ranked_bitmap_type(const SQLTypeInfo& ti) {
@@ -538,6 +548,94 @@ build_ranked_bitmap_build_side_filter(
     pushed_down_build_quals.push_back(candidate->qual);
   }
   return filter;
+}
+
+// Avoid speculative unique-only builds on ordinary many-to-many inputs. Even
+// with trusted metadata the payload builder still checks for duplicate rows.
+bool has_unique_filtered_key(const Analyzer::ColumnVar* key,
+                             const Analyzer::ColumnVar* filter) {
+  const auto table = key->getTableKey();
+  const auto catalog = Catalog_Namespace::SysCatalog::instance().getCatalog(table.db_id);
+  const auto td = Catalog_Namespace::get_metadata_for_table(table);
+  const auto k = Catalog_Namespace::get_metadata_for_column(key->getColumnKey());
+  const auto s = Catalog_Namespace::get_metadata_for_column(filter->getColumnKey());
+  if (!catalog || !td || !k || !s) {
+    return false;
+  }
+  for (const auto& constraint : catalog->getTableConstraints(td)) {
+    using Type = Catalog_Namespace::TableConstraintType;
+    if ((constraint.type != Type::PrimaryKey && constraint.type != Type::Unique) ||
+        !Catalog_Namespace::table_constraint_is_trusted(
+            constraint, g_trust_unenforced_table_constraints)) {
+      continue;
+    }
+    const auto& names = constraint.column_names;
+    const auto matches = [&](const auto& name) {
+      return boost::iequals(name, k->columnName);
+    };
+    if ((names.size() == 1 && matches(names[0])) ||
+        (names.size() == 2 &&
+         ((matches(names[0]) && boost::iequals(names[1], s->columnName)) ||
+          (matches(names[1]) && boost::iequals(names[0], s->columnName))))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::optional<RankedBitmapJoinHashTable::BuildSideFilter> stored_dictionary_filter(
+    const Analyzer::ColumnVar* inner_col,
+    const std::list<std::shared_ptr<Analyzer::Expr>>& quals,
+    Executor* executor,
+    const size_t table_bytes) {
+  for (const auto& qual : quals) {
+    const auto cmp = dynamic_cast<const Analyzer::BinOper*>(qual.get());
+    if (!cmp || cmp->get_optype() != kEQ || cmp->get_qualifier() != kONE) {
+      continue;
+    }
+    const auto col = dynamic_cast<const Analyzer::ColumnVar*>(cmp->get_left_operand());
+    const auto cast = dynamic_cast<const Analyzer::UOper*>(cmp->get_right_operand());
+    if (!col || col->getTableKey() != inner_col->getTableKey() ||
+        col->get_rte_idx() != inner_col->get_rte_idx() ||
+        !col->get_type_info().is_dict_encoded_string() ||
+        !col->get_type_info().get_notnull() || !cast || cast->get_optype() != kCAST ||
+        !cast->get_type_info().is_dict_encoded_string()) {
+      continue;
+    }
+    const auto& key = col->get_type_info().getStringDictKey();
+    const auto literal = dynamic_cast<const Analyzer::Constant*>(cast->get_operand());
+    if (key.db_id != col->getTableKey().db_id || key.dict_id <= 0 ||
+        key != cast->get_type_info().getStringDictKey() || !literal ||
+        !literal->get_type_info().is_none_encoded_string() || literal->get_is_null()) {
+      continue;
+    }
+    const auto str = literal->get_constval().stringval;
+    if (!str || str->empty() || !has_unique_filtered_key(inner_col, col)) {
+      continue;
+    }
+    // Only an existing ID in this query's generation can select stored rows.
+    // The regular ranked filter cache key includes the column and both bounds.
+    const auto proxy = executor->getStringDictionaryProxy(key, true);
+    // Each different literal can add a cache entry. Reserve at most one
+    // configured item budget for this family, even at full payload size.
+    const auto generation = proxy->getGeneration();
+    const auto budget =
+        std::min(g_max_cacheable_hashtable_size_bytes, g_hashtable_cache_total_bytes);
+    if (generation <= 0 || table_bytes > budget / static_cast<size_t>(generation)) {
+      continue;
+    }
+    const auto id = proxy->getIdOfString(*str);
+    if (id < 0 || id >= generation) {
+      continue;
+    }
+    RankedBitmapJoinHashTable::BuildSideFilter filter;
+    filter.column = std::dynamic_pointer_cast<Analyzer::ColumnVar>(col->deep_copy());
+    filter.has_lower_bound = filter.has_upper_bound = true;
+    filter.lower_bound_inclusive = filter.upper_bound_inclusive = true;
+    filter.lower_bound = filter.upper_bound = id;
+    return filter;
+  }
+  return std::nullopt;
 }
 
 std::string ranked_bitmap_filter_cache_key(
@@ -1366,12 +1464,20 @@ std::shared_ptr<RankedBitmapJoinHashTable> RankedBitmapJoinHashTable::getInstanc
   const auto rhs = condition->get_right_operand();
   const auto left_cast = dynamic_cast<const Analyzer::UOper*>(lhs);
   const auto right_cast = dynamic_cast<const Analyzer::UOper*>(rhs);
+  const bool cast_keys = left_cast && right_cast;
   // Preserve the original layout choice for explicitly size-limited builds.
   if ((left_cast || right_cast) &&
       (memory_level != Data_Namespace::GPU_LEVEL || !g_enable_join_key_normalization ||
-       query_hint.isHintRegistered(QueryHint::kMaxJoinHashTableSize) ||
-       !(is_fixed_bigint_probe_decode(left_cast, rhs) ||
-         is_fixed_bigint_probe_decode(right_cast, lhs)))) {
+       query_hint.isHintRegistered(QueryHint::kMaxJoinHashTableSize))) {
+    throw HashJoinFail("Ranked bitmap join does not support casted join keys");
+  }
+  if (cast_keys) {
+    if (!g_enable_experimental_query_rewrites || payload_free_unique_probe ||
+        !is_stored_fixed_bigint(left_cast) || !is_stored_fixed_bigint(right_cast)) {
+      throw HashJoinFail("Unsupported ranked bitmap build filter keys");
+    }
+  } else if ((left_cast || right_cast) && !is_fixed_bigint_probe_decode(left_cast, rhs) &&
+             !is_fixed_bigint_probe_decode(right_cast, lhs)) {
     throw HashJoinFail("Ranked bitmap join does not support casted join keys");
   }
   const auto normalized =
@@ -1446,11 +1552,18 @@ std::shared_ptr<RankedBitmapJoinHashTable> RankedBitmapJoinHashTable::getInstanc
   const auto key_width = std::max<size_t>(sizeof(int32_t), ti.get_logical_size());
   check_ranked_bitmap_size(table_bytes, tuple_count, key_width);
   std::vector<std::shared_ptr<Analyzer::Expr>> pushed_down_build_quals;
-  auto build_side_filter =
-      payload_free_unique_probe
-          ? std::optional<RankedBitmapJoinHashTable::BuildSideFilter>{}
-          : build_ranked_bitmap_build_side_filter(
-                inner_col, build_side_quals, pushed_down_build_quals);
+  std::optional<BuildSideFilter> build_side_filter;
+  if (cast_keys) {
+    // Keep the original equality as a residual, including on a cache hit.
+    build_side_filter =
+        stored_dictionary_filter(inner_col, build_side_quals, executor, table_bytes);
+    if (!build_side_filter) {
+      throw HashJoinFail("Encoded join keys require a stored build filter");
+    }
+  } else if (!payload_free_unique_probe) {
+    build_side_filter = build_ranked_bitmap_build_side_filter(
+        inner_col, build_side_quals, pushed_down_build_quals);
+  }
   // An unfiltered source larger than its key domain cannot prove uniqueness. Keep the
   // established one-to-many path instead of trying the unique-only pruned layout and
   // falling all the way back to a different hash-table implementation.
