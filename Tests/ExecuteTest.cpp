@@ -16586,6 +16586,66 @@ TEST_F(Select, SparsePerfectHashBinsAreNotResultRows) {
   }
 }
 
+TEST_F(Select, FinalSortUsesCompleteMultiKeyPerfectHashRows) {
+  SKIP_WITH_TEMP_TABLES();
+  constexpr auto dt = ExecutorDeviceType::GPU;
+  SKIP_NO_GPU_P(dt);
+  ResultReductionPipelineTestMode mode;
+  ScopeGuard restore = [columnar = g_enable_columnar_output,
+                        cache = g_use_query_resultset_cache] {
+    g_enable_columnar_output = columnar;
+    g_use_query_resultset_cache = cache;
+  };
+  g_enable_columnar_output = g_use_query_resultset_cache = false;
+  const std::string drop{"DROP TABLE IF EXISTS sorted_perfect_groups;"};
+  run_ddl_statement(drop);
+  ScopeGuard cleanup = [&] { run_ddl_statement(drop); };
+  run_ddl_statement(
+      "CREATE TABLE sorted_perfect_groups (k BIGINT NOT NULL, h BIGINT NOT NULL,"
+      " v BIGINT NOT NULL) WITH (FRAGMENT_SIZE=4);");
+  // 1024 * 896 bins fits perfect hash. Two keys and three BIGINT aggregates
+  // exceed the GPU reduction size threshold even on one device.
+  run_multiple_agg(
+      "INSERT INTO sorted_perfect_groups VALUES "
+      "(0,0,1),(0,895,2),(1023,895,4),(1023,0,8),"
+      "(0,0,10),(0,895,20),(1023,0,80),(512,750,33);",
+      ExecutorDeviceType::CPU);
+  const std::string suffix =
+      " k, SUM(v) AS total, MIN(v), MAX(v)"
+      " FROM sorted_perfect_groups GROUP BY k, h ORDER BY total DESC";
+  for (const bool pipeline : {false, true}) {
+    g_enable_result_reduction_pipeline = pipeline;
+    const auto rows = run_multiple_agg("SELECT" + suffix + ";", dt);
+    ASSERT_TRUE(rows);
+    const auto& desc = rows->getQueryMemDesc();
+    ASSERT_EQ(desc.getQueryDescriptionType(), QueryDescriptionType::GroupByPerfectHash);
+    ASSERT_EQ(desc.getGroupbyColCount(), size_t(2));
+    if (pipeline) {
+      EXPECT_EQ(desc.getEntryCount(), size_t(5));
+    }
+    // Two distinct groups share each endpoint k even though h is hidden.
+    for (int read = 0; read < 2; ++read) {
+      rows->moveToBegin();
+      ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(rows,
+                                                   {{1023, 88, 8, 80},
+                                                    {512, 33, 33, 33},
+                                                    {0, 22, 2, 20},
+                                                    {0, 11, 1, 10},
+                                                    {1023, 4, 4, 4}}));
+    }
+    ASSERT_NO_FATAL_FAILURE(
+        assertInt64RowsEqual(run_multiple_agg("SELECT h," + suffix + ";", dt),
+                             {{0, 1023, 88, 8, 80},
+                              {750, 512, 33, 33, 33},
+                              {895, 0, 22, 2, 20},
+                              {0, 0, 11, 1, 10},
+                              {895, 1023, 4, 4, 4}}));
+    ASSERT_NO_FATAL_FAILURE(
+        assertInt64RowsEqual(run_multiple_agg("SELECT" + suffix + " LIMIT 2;", dt),
+                             {{1023, 88, 8, 80}, {512, 33, 33, 33}}));
+  }
+}
+
 TEST_F(Select, PerfectHashHavingAfterFinalMerge) {
   SKIP_WITH_TEMP_TABLES();
   constexpr auto dt = ExecutorDeviceType::GPU;

@@ -3699,7 +3699,7 @@ try_reduce_perfect_hash_fragments_as_tree_on_gpu(
 }
 #endif
 
-enum class PerfectHashOutput { PhysicalBins, FinalGroups };
+enum class PerfectHashOutput { PhysicalBins, FinalGroups, FinalHostSort };
 
 ResultSetPtr try_reduce_perfect_hash_result_sets_on_gpu(
     const size_t executor_id,
@@ -3740,7 +3740,7 @@ ResultSetPtr try_reduce_perfect_hash_result_sets_on_gpu(
     return nullptr;
   }
   std::optional<std::vector<DeviceResultSetEntryComparison>> device_entry_filter;
-  const bool final_groups = output == PerfectHashOutput::FinalGroups;
+  const bool final_groups = output != PerfectHashOutput::PhysicalBins;
   if (final_groups && keyless_info->keyless && deferred_entry_filter &&
       !deferred_entry_filter->empty()) {
     device_entry_filter = make_device_entry_filter(
@@ -3988,8 +3988,14 @@ ResultSetPtr try_reduce_perfect_hash_result_sets_on_gpu(
   }
 
   auto output_desc = query_mem_desc;
-  if (final_groups && compacted_row_count == 0) {
-    output_desc.setEntryCount(0);
+  // Only after the final merge can a host sort discard empty bins. Complete
+  // multi-key rows carry even unprojected keys; single-key readers may use
+  // the original bin ordinal. Never publish the compact rows as device bins.
+  const bool sort_compact_rows = output == PerfectHashOutput::FinalHostSort &&
+                                 compacted_buffer && !keyless_info->keyless &&
+                                 query_mem_desc.getGroupbyColCount() > 1;
+  if (final_groups && (compacted_row_count == 0 || sort_compact_rows)) {
+    output_desc.setEntryCount(compacted_row_count);
   }
   auto reduced_result =
       std::make_shared<ResultSet>(first.getTargetInfos(),
@@ -4009,7 +4015,8 @@ ResultSetPtr try_reduce_perfect_hash_result_sets_on_gpu(
   if (final_groups) {
     reduced_result->setCachedRowCount(compacted_row_count);
   }
-  const bool retain_device_fragments = !final_groups || compacted_row_count < entry_count;
+  const bool retain_device_fragments =
+      !final_groups || (compacted_row_count < entry_count && !sort_compact_rows);
   if (device_entry_filter_ptr) {
     reduced_result->markEntryFilterApplied();
   }
@@ -4047,10 +4054,12 @@ ResultSetPtr try_reduce_perfect_hash_result_sets_on_gpu(
   } else {
     const auto* reduced_storage =
         reduced_result->allocateStorage(first.getTargetInitVals());
-    retained_allocator->copyFromDevice(reduced_storage->getUnderlyingBuffer(),
-                                       destination_buffer,
-                                       *destination_bytes,
-                                       "GPU perfect hash reduced rows");
+    retained_allocator->copyFromDevice(
+        reduced_storage->getUnderlyingBuffer(),
+        sort_compact_rows ? compacted_buffer : destination_buffer,
+        sort_compact_rows ? compacted_row_count * row_size : *destination_bytes,
+        sort_compact_rows ? "GPU perfect hash final sort rows"
+                          : "GPU perfect hash reduced rows");
     reduced_result->markDeviceColumnarCpuStorageValid();
   }
   allocation_guard.commit();
@@ -4078,12 +4087,14 @@ class AsyncResultSetReducer {
       const size_t executor_id,
       const bool baseline_hash_reduction,
       const ExecutorDeviceType device_type,
+      const PerfectHashOutput perfect_hash_output,
       BaselineGroupByAppendPlan baseline_hash_append_plan = {},
       std::optional<ResultSetEntryFilter> deferred_sparse_baseline_filter = std::nullopt,
       const bool defer_sparse_baseline_append_compaction = false)
       : executor_id_(executor_id)
       , baseline_hash_reduction_(baseline_hash_reduction)
       , device_type_(device_type)
+      , perfect_hash_output_(perfect_hash_output)
       , baseline_hash_append_plan_(std::move(baseline_hash_append_plan))
       , deferred_sparse_baseline_filter_(std::move(deferred_sparse_baseline_filter))
       , defer_sparse_baseline_append_compaction_(defer_sparse_baseline_append_compaction)
@@ -4304,7 +4315,7 @@ class AsyncResultSetReducer {
                   executor_id_,
                   perfect_hash_results_,
                   device_type_,
-                  PerfectHashOutput::FinalGroups,
+                  perfect_hash_output_,
                   deferred_sparse_baseline_filter_ ? &*deferred_sparse_baseline_filter_
                                                    : nullptr);
             })) {
@@ -4484,6 +4495,7 @@ class AsyncResultSetReducer {
   const size_t executor_id_;
   const bool baseline_hash_reduction_;
   const ExecutorDeviceType device_type_;
+  const PerfectHashOutput perfect_hash_output_;
   BaselineGroupByAppendPlan baseline_hash_append_plan_;
   std::optional<ResultSetEntryFilter> deferred_sparse_baseline_filter_;
   const bool defer_sparse_baseline_append_compaction_;
@@ -5850,10 +5862,16 @@ ResultSetPtr Executor::executeWorkUnitImpl(
                                                 allow_baseline_hash_pipeline,
                                                 render_info != nullptr);
           if (use_result_reduction_pipeline) {
+            const auto& sort = ra_exe_unit.sort_info;
+            const bool full_host_sort = !sort.order_entries.empty() && !sort.limit &&
+                                        !sort.offset &&
+                                        !query_mem_desc_owned->sortOnGpu();
             async_result_reducer = std::make_shared<AsyncResultSetReducer>(
                 executor_id_,
                 baseline_hash_reduction,
                 query_comp_desc_owned->getDeviceType(),
+                full_host_sort ? PerfectHashOutput::FinalHostSort
+                               : PerfectHashOutput::FinalGroups,
                 can_pipeline_baseline_hash_append ? baseline_hash_append_plan
                                                   : BaselineGroupByAppendPlan{},
                 ra_exe_unit.deferred_sparse_baseline_filter,
