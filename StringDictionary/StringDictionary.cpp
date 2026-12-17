@@ -2717,8 +2717,8 @@ size_t StringDictionary::buildDictionaryTranslationMap(
                   dest_dict->string_id_string_dict_hash_table_[hash_bucket];
               if (translated_string_id == StringDictionary::INVALID_STR_ID ||
                   translated_string_id >= num_dest_strings) {
-                // A newer stored ID is invisible to this destination proxy. Mark it
-                // missing unless the callback can supply a visible transient ID.
+                // Missing or not visible at this destination generation. A transient
+                // lookup may still supply a visible ID.
                 translated_ids[source_string_id] = StringDictionary::INVALID_STR_ID;
                 if (dest_has_transients) {
                   num_strings_not_translated +=
