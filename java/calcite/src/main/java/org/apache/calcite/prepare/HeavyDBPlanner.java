@@ -17,6 +17,7 @@ import com.mapd.calcite.rel.rules.HeavyDBAggregateOuterJoinStrengthReductionRule
 import com.mapd.calcite.rel.rules.HeavyDBConnectedJoinOptimizeRule;
 import com.mapd.calcite.rel.rules.HeavyDBDecimalProductDistinctRule;
 import com.mapd.calcite.rel.rules.HeavyDBDifferentValueAggregateJoinRule;
+import com.mapd.calcite.rel.rules.HeavyDBDimensionFilterRule;
 import com.mapd.calcite.rel.rules.HeavyDBDistinctAggregateJoinPruneRule;
 import com.mapd.calcite.rel.rules.HeavyDBExistenceCountToGroupByRule;
 import com.mapd.calcite.rel.rules.HeavyDBFilterMultiJoinMergeRule;
@@ -430,7 +431,8 @@ public class HeavyDBPlanner extends PlannerImpl {
 
   private static void addExperimentalFirstPhaseRules(HepProgramBuilder program) {
     // Keep output projects and leave single-input filters above the join: native
-    // execution can evaluate those predicates without materializing child rows.
+    // execution can evaluate them directly, except for selected dimension filters.
+    program.addRuleInstance(HeavyDBDimensionFilterRule.INSTANCE);
     program.addRuleInstance(HeavyDBJoinToMultiJoinRule.INSTANCE)
             .addRuleInstance(HeavyDBFilterMultiJoinMergeRule.INSTANCE)
             .addRuleInstance(HeavyDBDifferentValueAggregateJoinRule.INSTANCE)

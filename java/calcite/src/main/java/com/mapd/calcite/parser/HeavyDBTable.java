@@ -77,6 +77,15 @@ public class HeavyDBTable implements Table {
     return type.type == TDatumType.STR && !type.is_array && type.encoding == TEncodingType.DICT;
   }
 
+  public boolean isFixed32BigInt(int ordinal) {
+    if (ordinal < 0 || ordinal >= rowInfo.getRow_descSize()) {
+      return false;
+    }
+    final TTypeInfo type = rowInfo.getRow_desc().get(ordinal).getCol_type();
+    return type.type == TDatumType.BIGINT && !type.is_array
+            && type.encoding == TEncodingType.FIXED && type.comp_param == 32;
+  }
+
   public Double getRowCountEstimate() {
     if (rowInfo.isSetNum_rows() && rowInfo.getNum_rows() >= 0) {
       return (double) rowInfo.getNum_rows();
