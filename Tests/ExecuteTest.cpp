@@ -18101,6 +18101,189 @@ TEST_F(Select, BitmapMembershipExecutesForNonNullAntiJoin) {
   ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(run_multiple_agg(query, dt), {{1, 1}}));
 }
 
+TEST_F(Select, RankedBitmapStoredDictionaryPrefilter) {
+  SKIP_WITH_TEMP_TABLES();
+  constexpr auto gpu = ExecutorDeviceType::GPU;
+  constexpr auto cpu = ExecutorDeviceType::CPU;
+  SKIP_NO_GPU_P(gpu);
+  RankedBitmapHashJoinTestMode ranked;
+  ExperimentalConstraintTrustTestMode rewrites(true, true);
+  ScopeGuard restore = [normalize = g_enable_join_key_normalization,
+                        recycler = g_enable_data_recycler,
+                        cache = g_use_hashtable_cache,
+                        results = g_use_query_resultset_cache,
+                        retry = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry] {
+    g_enable_join_key_normalization = normalize;
+    g_enable_data_recycler = recycler;
+    g_use_hashtable_cache = cache;
+    g_use_query_resultset_cache = results;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step;
+  };
+  g_enable_join_key_normalization = g_enable_data_recycler = g_use_hashtable_cache = true;
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = g_use_query_resultset_cache = false;
+  const auto drop = [] {
+    run_ddl_statement("DROP TABLE IF EXISTS rb_dict_probe;");
+    run_ddl_statement("DROP TABLE IF EXISTS rb_dict_build;");
+    run_ddl_statement("DROP TABLE IF EXISTS rb_dict_seed;");
+  };
+  drop();
+  ScopeGuard cleanup = drop;
+  run_ddl_statement(
+      "CREATE TABLE rb_dict_probe(k BIGINT NOT NULL ENCODING FIXED(32), id INT);");
+  run_ddl_statement(
+      "CREATE TABLE rb_dict_build(k BIGINT NOT NULL ENCODING FIXED(32), "
+      "s TEXT NOT NULL ENCODING DICT(8), v INT, UNIQUE(k,s));");
+  run_multiple_agg(
+      "INSERT INTO rb_dict_probe VALUES (1,11),(2,22),(3,33),(4,44),(1,55),(3,66);", cpu);
+  run_multiple_agg(
+      "INSERT INTO rb_dict_build VALUES (1,'red',10),(2,'blue',20),(3,'red',30);", cpu);
+
+  const auto query =
+      [](const std::string& value, ExecutorDeviceType dt, const std::string& hint = "") {
+        return run_multiple_agg(
+            "SELECT " + hint +
+                " p.id, b.v FROM rb_dict_probe p JOIN rb_dict_build b ON p.k=b.k "
+                "WHERE b.s='" +
+                value + "' ORDER BY p.id,b.v;",
+            dt);
+      };
+  const auto entries = [] {
+    return QR::get()->getNumberOfCachedItem(QueryRunner::CacheItemStatus::CLEAN_ONLY,
+                                            CacheItemType::RANKED_BITMAP_HT);
+  };
+  const std::vector<std::vector<int64_t>> red{{11, 10}, {33, 30}, {55, 10}, {66, 30}};
+  RankedBitmapJoinHashTable::invalidateCache();
+  ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(query("red", cpu), red));
+  for (auto flag : {&g_enable_ranked_bitmap_hashjoin,
+                    &g_enable_join_key_normalization,
+                    &g_trust_unenforced_table_constraints,
+                    &g_enable_experimental_query_rewrites}) {
+    *flag = false;
+    ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(query("red", gpu), red));
+    EXPECT_EQ(entries(), 0u);
+    *flag = true;
+  }
+  const std::vector<std::vector<int64_t>> unmatched{{22}, {44}};
+  ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(
+      run_multiple_agg("SELECT p.id FROM rb_dict_probe p WHERE NOT EXISTS "
+                       "(SELECT 1 FROM rb_dict_build b WHERE b.k=p.k AND b.s='red') "
+                       "ORDER BY p.id;",
+                       gpu),
+      unmatched));
+  ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(
+      run_multiple_agg("SELECT p.id FROM rb_dict_probe p LEFT JOIN rb_dict_build b "
+                       "ON p.k=b.k AND b.s='red' WHERE b.v IS NULL ORDER BY p.id;",
+                       gpu),
+      unmatched));
+  EXPECT_EQ(entries(), 0u);
+  // One bitmap fits either budget; both dictionary values must fit together.
+  {
+    ScopeGuard restore_bytes = [bytes = g_max_cacheable_hashtable_size_bytes] {
+      g_max_cacheable_hashtable_size_bytes = bytes;
+    };
+    const auto words = RankedBitmapHashTable::wordsForBits(3);
+    const auto bytes =
+        (words + RankedBitmapHashTable::blocksForWords(words) + 3) * sizeof(uint32_t);
+    g_max_cacheable_hashtable_size_bytes = 2 * bytes - 1;
+    ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(query("red", gpu), red));
+    EXPECT_EQ(entries(), 0u);
+    g_max_cacheable_hashtable_size_bytes = 2 * bytes;
+    ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(query("red", gpu), red));
+    EXPECT_GT(entries(), 0u);
+    RankedBitmapJoinHashTable::invalidateCache();
+  }
+  // An explicit cap keeps the original layout even with a warm ranked entry.
+  const std::string cap{"/*+ g_max_join_hashtable_size(12) */"};
+  ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(query("red", gpu, cap), red));
+  ASSERT_EQ(entries(), 0u);
+  ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(query("red", gpu), red));
+  ASSERT_GT(entries(), 0u);
+  ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(query("blue", gpu), {{22, 20}}));
+  ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(query("red", gpu), red));
+  ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(query("red", gpu, cap), red));
+  EXPECT_THROW(query("red", gpu, "/*+ g_max_join_hashtable_size(1) */"),
+               JoinHashTableTooBig);
+  EXPECT_EQ(query("absent", gpu)->rowCount(), 0u);
+  // Same keys, row count and range. A stale bitmap would miss the newly red row.
+  run_multiple_agg("UPDATE rb_dict_build SET s='red' WHERE k=2;", cpu);
+  EXPECT_EQ(entries(), 0u);
+  const std::vector<std::vector<int64_t>> updated{
+      {11, 10}, {22, 20}, {33, 30}, {55, 10}, {66, 30}};
+  ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(query("red", gpu), updated));
+  EXPECT_EQ(query("blue", gpu)->rowCount(), 0u);
+  // Only the filtered keys are unique. A residual alone would require
+  // a one-to-many table.
+  run_multiple_agg("INSERT INTO rb_dict_build VALUES (1,'blue',11);", cpu);
+  RankedBitmapJoinHashTable::invalidateCache();
+  ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(query("red", gpu), updated));
+  ASSERT_GT(entries(), 0u);
+  auto* cache = RankedBitmapJoinHashTable::getHashTableCache();
+  constexpr auto type = CacheItemType::RANKED_BITMAP_HT;
+  std::shared_ptr<CacheItemMetric> metric;
+  for (int id = 1; id <= DataRecyclerUtil::MAX_GPU_CACHE_DEVICE_COUNT; ++id) {
+    std::set<QueryPlanHash> visited;
+    const auto cached = cache->getCachedHashtableWithoutCacheKey(visited, type, id);
+    if (const auto& table = std::get<1>(cached)) {
+      EXPECT_EQ(table->getLayout(), HashType::OneToOne);
+      metric = cache->getCachedItemMetric(type, id, std::get<0>(cached));
+      break;
+    }
+  }
+  ASSERT_TRUE(metric);
+  const auto hits = metric->getRefCount();
+  ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(
+      query("red", gpu, "/*+ g_max_join_hashtable_size(1048576) */"), updated));
+  EXPECT_EQ(metric->getRefCount(), hits);
+  ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(query("red", gpu), updated));
+  EXPECT_GT(metric->getRefCount(), hits);
+  ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(query("blue", gpu), {{11, 11}, {55, 11}}));
+  // Deliberately violate the unenforced constraint. The runtime duplicate
+  // check must still preserve both rows.
+  run_multiple_agg("INSERT INTO rb_dict_build VALUES (1,'red',12),(4,'absent',40);", cpu);
+  ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(
+      query("red", gpu),
+      {{11, 10}, {11, 12}, {22, 20}, {33, 30}, {55, 10}, {55, 12}, {66, 30}}));
+  ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(query("absent", gpu), {{44, 40}}));
+  // Warm a clean three-row build. Preserve its range and dictionary order
+  // across TRUNCATE, but change both the selected keys and their row ids.
+  run_ddl_statement("TRUNCATE TABLE rb_dict_build;");
+  run_multiple_agg(
+      "INSERT INTO rb_dict_build VALUES (1,'red',10),(2,'blue',20),(3,'red',30);", cpu);
+  ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(query("red", gpu), red));
+  ASSERT_GT(entries(), 0u);
+  run_ddl_statement("TRUNCATE TABLE rb_dict_build;");
+  EXPECT_EQ(entries(), 0u);
+  run_multiple_agg(
+      "INSERT INTO rb_dict_build VALUES (2,'red',20),(1,'blue',10),(3,'blue',30);", cpu);
+  ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(query("red", gpu), {{22, 20}}));
+  ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(query("blue", gpu), red));
+
+  // Seed a shared DICT(8) so the high bit is set without making the build
+  // table larger than the probe and changing the join order.
+  run_ddl_statement("DROP TABLE rb_dict_build;");
+  run_ddl_statement("CREATE TABLE rb_dict_seed(s TEXT NOT NULL ENCODING DICT(8));");
+  std::string seed{"INSERT INTO rb_dict_seed VALUES "};
+  for (int i = 0; i < 130; ++i) {
+    seed += (i ? ",('shade" : "('shade") + std::to_string(i) + "')";
+  }
+  run_multiple_agg(seed + ";", cpu);
+  run_ddl_statement(
+      "CREATE TABLE rb_dict_build(k BIGINT NOT NULL ENCODING FIXED(32), "
+      "s TEXT NOT NULL, v INT, UNIQUE(k,s), SHARED DICTIONARY(s) REFERENCES "
+      "rb_dict_seed(s));");
+  run_multiple_agg(
+      "INSERT INTO rb_dict_build VALUES (1,'shade0',10),(2,'last',77),(3,'shade1',30);",
+      cpu);
+  ASSERT_GT(v<int64_t>(run_simple_agg(
+                "SELECT KEY_FOR_STRING(s) FROM rb_dict_build WHERE k=2;", cpu)),
+            127);
+  RankedBitmapJoinHashTable::invalidateCache();
+  ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(query("last", gpu), {{22, 77}}));
+  EXPECT_GT(entries(), 0u);
+}
+
 TEST_F(Select, RankedBitmapJoinPreservesDuplicateAndFilteredBuildRows) {
   SKIP_WITH_TEMP_TABLES();
   constexpr auto dt = ExecutorDeviceType::GPU;
@@ -18156,6 +18339,85 @@ TEST_F(Select, RankedBitmapJoinPreservesDuplicateAndFilteredBuildRows) {
                                                 "'1970-01-01 00:00:00.000500';",
                                             dt),
                            {{1, 10}}));
+}
+
+TEST_F(Select, RankedBitmapDecodesFixedProbeAgainstMaterializedKeys) {
+  SKIP_WITH_TEMP_TABLES();
+  constexpr auto gpu = ExecutorDeviceType::GPU;
+  constexpr auto cpu = ExecutorDeviceType::CPU;
+  SKIP_NO_GPU_P(gpu);
+  RankedBitmapHashJoinTestMode ranked;
+  ScopeGuard restore = [normalize = g_enable_join_key_normalization,
+                        recycler = g_enable_data_recycler,
+                        cache = g_use_hashtable_cache,
+                        results = g_use_query_resultset_cache,
+                        retry = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry] {
+    g_enable_join_key_normalization = normalize;
+    g_enable_data_recycler = recycler;
+    g_use_hashtable_cache = cache;
+    g_use_query_resultset_cache = results;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step;
+  };
+  g_enable_data_recycler = g_use_hashtable_cache = true;
+  g_use_query_resultset_cache = g_allow_cpu_retry = g_allow_query_step_cpu_retry = false;
+  const auto drop = [] {
+    run_ddl_statement("DROP TABLE IF EXISTS rb_fixed_probe;");
+    run_ddl_statement("DROP TABLE IF EXISTS rb_fixed_build;");
+  };
+  drop();
+  ScopeGuard cleanup = drop;
+  run_ddl_statement(
+      "CREATE TABLE rb_fixed_probe(k BIGINT NOT NULL ENCODING FIXED(32), id INT) "
+      "WITH (FRAGMENT_SIZE=2);");
+  run_ddl_statement("CREATE TABLE rb_fixed_build(k BIGINT NOT NULL, v INT NOT NULL);");
+  run_multiple_agg(
+      "INSERT INTO rb_fixed_probe VALUES "
+      "(-3,11),(-2,22),(-1,33),(0,44),(-3,55),(-1,66);",
+      cpu);
+  run_multiple_agg("INSERT INTO rb_fixed_build VALUES (-3,111),(-1,333);", cpu);
+  const auto run = [](ExecutorDeviceType dt,
+                      bool expect_ranked,
+                      const std::string& hint = "",
+                      const std::string& on = "p.k=r.k") {
+    auto rows =
+        run_multiple_agg("SELECT " + hint +
+                             " p.id,r.v FROM rb_fixed_probe p JOIN "
+                             "(SELECT k,v FROM rb_fixed_build WHERE v>0 LIMIT 10) r ON " +
+                             on + " ORDER BY p.id,r.v;",
+                         dt);
+    // Temporary builds with payloads live only for this query.
+    const auto owner = rows->getRowSetMemOwner();
+    std::lock_guard<std::mutex> lock(owner->state_mutex_);
+    const auto& builds = owner->cached_join_hash_tables_;
+    EXPECT_EQ(expect_ranked,
+              std::any_of(builds.begin(), builds.end(), [](const auto& build) {
+                return dynamic_cast<RankedBitmapJoinHashTable*>(build.second.get());
+              }));
+    return rows;
+  };
+  const std::vector<std::vector<int64_t>> expected{
+      {11, 111}, {33, 333}, {55, 111}, {66, 333}};
+  g_enable_join_key_normalization = false;
+  RankedBitmapJoinHashTable::invalidateCache();
+  ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(run(gpu, false), expected));
+  g_enable_join_key_normalization = true;
+  ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(run(cpu, false), expected));
+  ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(
+      run(gpu, false, "/*+ g_max_join_hashtable_size(12) */"), expected));
+  EXPECT_THROW(run(gpu, false, "/*+ g_max_join_hashtable_size(1) */"),
+               JoinHashTableTooBig);
+  ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(run(gpu, true), expected));
+  ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(run(gpu, true, "", "r.k=p.k"), expected));
+  run_multiple_agg("INSERT INTO rb_fixed_build VALUES (-1,112),(5,555);", cpu);
+  ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(
+      run(gpu, true),
+      {{11, 111}, {33, 112}, {33, 333}, {55, 111}, {66, 112}, {66, 333}}));
+  run_multiple_agg("INSERT INTO rb_fixed_probe VALUES (5,77);", cpu);
+  ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(
+      run(gpu, true),
+      {{11, 111}, {33, 112}, {33, 333}, {55, 111}, {66, 112}, {66, 333}, {77, 555}}));
 }
 
 TEST_F(Select, RankedBitmapJoinPreservesGlobalRowIdsAcrossSparseBuildFragments) {
