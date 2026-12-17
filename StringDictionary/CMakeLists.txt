@@ -14,3 +14,5 @@ target_link_libraries(StringDictionary
   ${PROFILER_LIBS}
   ${TBB_LIBS}
 )
+
+target_link_libraries(StringDictionary HeavyDBQuent)

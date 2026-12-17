@@ -5,6 +5,9 @@
 
 #include "CudaMgr/CudaMgr.h"
 
+#include "Quent/Resources.h"
+#include "Quent/Telemetry.h"
+
 #include <algorithm>
 #include <iostream>
 #include <limits>
@@ -222,6 +225,8 @@ void CudaMgr::copyHostToDevice(int8_t* device_ptr,
                                const int device_num,
                                std::optional<std::string_view> tag,
                                CUstream cuda_stream) {
+  heavydb::telemetry::Span telemetry_span("CUDA host-to-device transfer", num_bytes);
+  telemetry_span.attributeDurationToOperator("cuda_h2d_host_wall_time_ns");
   bool jump_buffer_used{false};
   if (jump_buffer_transfer_mgr_->shouldUseForHostToDeviceTransfer(num_bytes)) {
     jump_buffer_used = jump_buffer_transfer_mgr_->copyHostToDevice(
@@ -230,7 +235,12 @@ void CudaMgr::copyHostToDevice(int8_t* device_ptr,
 
   if (!jump_buffer_used) {
     copyHostToDeviceDirect(device_ptr, host_ptr, num_bytes, device_num, tag, cuda_stream);
+  } else {
+    heavydb::telemetry::addOperatorCounter("cuda_h2d_bytes", num_bytes);
+    heavydb::telemetry::recordMovement(
+        "CUDA copy", "Host", "GPU", num_bytes, -1, device_num);
   }
+  telemetry_span.count("jump_buffer", jump_buffer_used);
 
   if (log_memory_activity_ && tag) {
     VLOG(1) << "CUDA H2D, tag: " << *tag
@@ -246,6 +256,8 @@ void CudaMgr::copyHostToDeviceDirect(int8_t* device_ptr,
                                      const int device_num,
                                      std::optional<std::string_view> tag,
                                      CUstream cuda_stream) {
+  heavydb::telemetry::Span telemetry_span("CUDA H2D copy", num_bytes);
+  telemetry_span.count("stream", cuda_stream != nullptr);
   (void)tag;
   setContext(device_num);
   if (!cuda_stream) {
@@ -256,6 +268,9 @@ void CudaMgr::copyHostToDeviceDirect(int8_t* device_ptr,
         reinterpret_cast<CUdeviceptr>(device_ptr), host_ptr, num_bytes, cuda_stream));
     checkError(cuStreamSynchronize(cuda_stream));
   }
+  heavydb::telemetry::addOperatorCounter("cuda_h2d_bytes", num_bytes);
+  heavydb::telemetry::recordMovement(
+      "CUDA copy", "Host", "GPU", num_bytes, -1, device_num);
 }
 
 void CudaMgr::copyHostToDevice2DDirect(int8_t* device_ptr,
@@ -267,6 +282,8 @@ void CudaMgr::copyHostToDevice2DDirect(int8_t* device_ptr,
                                        const int device_num,
                                        std::optional<std::string_view> tag,
                                        CUstream cuda_stream) {
+  heavydb::telemetry::Span telemetry_span("CUDA H2D 2D copy", width_bytes * height);
+  telemetry_span.count("stream", cuda_stream != nullptr);
   (void)tag;
   if (width_bytes == 0 || height == 0) {
     return;
@@ -289,6 +306,9 @@ void CudaMgr::copyHostToDevice2DDirect(int8_t* device_ptr,
     checkError(cuMemcpy2DAsync(&copy, cuda_stream));
     checkError(cuStreamSynchronize(cuda_stream));
   }
+  heavydb::telemetry::addOperatorCounter("cuda_h2d_bytes", width_bytes * height);
+  heavydb::telemetry::recordMovement(
+      "CUDA copy", "Host", "GPU", width_bytes * height, -1, device_num);
 }
 
 bool CudaMgr::copyHostToDeviceFromPinnedProducer(
@@ -303,6 +323,11 @@ bool CudaMgr::copyHostToDeviceFromPinnedProducer(
   const auto transfer_used =
       jump_buffer_transfer_mgr_->copyHostToDeviceFromPinnedProducer(
           device_ptr, num_bytes, device_num, cuda_stream, producer);
+  if (transfer_used) {
+    heavydb::telemetry::addOperatorCounter("cuda_h2d_bytes", num_bytes);
+    heavydb::telemetry::recordMovement(
+        "CUDA copy", "Host", "GPU", num_bytes, -1, device_num);
+  }
   return transfer_used;
 }
 
@@ -342,6 +367,9 @@ void CudaMgr::copyDeviceToHost(int8_t* host_ptr,
                                const int device_num,
                                std::optional<std::string_view> tag,
                                CUstream cuda_stream) {
+  heavydb::telemetry::Span telemetry_span("CUDA D2H copy", num_bytes);
+  telemetry_span.attributeDurationToOperator("cuda_d2h_host_wall_time_ns");
+  telemetry_span.count("stream", cuda_stream != nullptr);
   auto const cu_device_ptr = reinterpret_cast<CUdeviceptr>(device_ptr);
   bool jump_buffer_used{false};
   if (jump_buffer_transfer_mgr_->shouldUseForDeviceToHostTransfer(num_bytes)) {
@@ -349,6 +377,7 @@ void CudaMgr::copyDeviceToHost(int8_t* host_ptr,
         host_ptr, device_ptr, num_bytes, device_num, cuda_stream);
   }
 
+  telemetry_span.count("jump_buffer", jump_buffer_used);
   if (!jump_buffer_used) {
     setContext(device_num);
     if (!cuda_stream) {
@@ -359,6 +388,8 @@ void CudaMgr::copyDeviceToHost(int8_t* host_ptr,
     }
   }
 
+  heavydb::telemetry::addOperatorCounter("cuda_d2h_bytes", num_bytes);
+  heavydb::telemetry::recordMovement("CUDA copy", "GPU", "Host", num_bytes, device_num);
   if (log_memory_activity_ && tag) {
     VLOG(1) << "CUDA D2H, tag: " << *tag
             << ", host address: " << static_cast<void*>(host_ptr)
@@ -833,6 +864,9 @@ void CudaMgr::copyPeerToPeer(int8_t* dest_ptr,
         checkError(cuStreamSynchronize(cuda_stream));
       }
     }
+    heavydb::telemetry::recordMovement(
+        "CUDA peer copy", "GPU", "GPU", num_bytes, src_device_num, dest_device_num);
+    heavydb::telemetry::addOperatorCounter("cuda_peer_copy_bytes", num_bytes);
   }
 }
 
@@ -844,6 +878,9 @@ void CudaMgr::copyDeviceToDevice(int8_t* dest_ptr,
                                  std::optional<std::string_view> tag,
                                  CUstream cuda_stream,
                                  const bool synchronize) {
+  heavydb::telemetry::Span telemetry_span("CUDA D2D copy", num_bytes);
+  telemetry_span.attributeDurationToOperator("cuda_d2d_host_wall_time_ns");
+  telemetry_span.count("synchronize_requested", synchronize);
   const bool legacy = g_peer_copy_mode == kPeerCopyModeLegacy;
   if (!legacy && num_bytes == 0) {
     return;
@@ -863,6 +900,13 @@ void CudaMgr::copyDeviceToDevice(int8_t* dest_ptr,
                               src,
                               device_contexts_[src_device_num],
                               num_bytes));
+      heavydb::telemetry::recordMovement("CUDA legacy peer copy",
+                                         "GPU",
+                                         "GPU",
+                                         num_bytes,
+                                         src_device_num,
+                                         dest_device_num);
+      heavydb::telemetry::addOperatorCounter("cuda_peer_copy_bytes", num_bytes);
     } else {
       checkError(cuMemcpyPeerAsync(dst,
                                    device_contexts_[dest_device_num],
@@ -872,6 +916,13 @@ void CudaMgr::copyDeviceToDevice(int8_t* dest_ptr,
                                    cuda_stream));
       checkError(cuStreamSynchronize(cuda_stream));
     }
+    heavydb::telemetry::recordMovement("CUDA legacy peer copy",
+                                       "GPU",
+                                       "GPU",
+                                       num_bytes,
+                                       src_device_num,
+                                       dest_device_num);
+    heavydb::telemetry::addOperatorCounter("cuda_peer_copy_bytes", num_bytes);
   } else {
     const bool peer_access_available = canAccessPeer(dest_device_num, src_device_num);
     if (g_peer_copy_mode == kPeerCopyModeDirect && peer_access_available) {
@@ -930,6 +981,7 @@ void CudaMgr::copyDeviceToDevice(int8_t* dest_ptr,
                                 cuda_stream);
     }
   }
+  heavydb::telemetry::addOperatorCounter("cuda_d2d_issued_bytes", num_bytes);
   if (log_memory_activity_ && tag) {
     VLOG(1) << "CUDA D2D, tag: " << *tag << ", source device id: " << src_device_num
             << ", destination device id: " << dest_device_num
@@ -987,6 +1039,15 @@ void CudaMgr::copyDeviceToDeviceViaHost(int8_t* dest_ptr,
     // The final pageable H2D may return after staging but before DMA completes.
     // A consumer on an independent stream must see the completed bridge.
     checkError(cuStreamSynchronize(0));
+  }
+  if (src_device_num != dest_device_num) {
+    heavydb::telemetry::recordMovement("CUDA host-staged peer copy",
+                                       "GPU",
+                                       "GPU",
+                                       num_bytes,
+                                       src_device_num,
+                                       dest_device_num);
+    heavydb::telemetry::addOperatorCounter("cuda_host_staged_peer_bytes", num_bytes);
   }
 }
 

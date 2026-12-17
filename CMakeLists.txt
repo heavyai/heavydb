@@ -40,6 +40,9 @@ endif()
 
 project(heavyai)
 
+option(ENABLE_QUENT "Build the HeavyDB Quent telemetry bridge" OFF)
+add_subdirectory(Quent)
+
 # ENABLE_IWYU: Generates .iwyu files suitable for input into include-what-you-use's fix_includes.py tool.
 option(ENABLE_IWYU "Enable include-what-you-use advice (.iwyu files for fix_includes.py)" OFF)
 if(ENABLE_IWYU)
@@ -1125,7 +1128,7 @@ list(APPEND ADDITIONAL_MAKE_CLEAN_FILES ${CMAKE_BINARY_DIR}/heavyai_git_hash.txt
 list(APPEND ADDITIONAL_MAKE_CLEAN_FILES ${CMAKE_BINARY_DIR}/MapDRelease.h)
 
 # note if aws isn't enabled Aws_CURL_SUPPORT is empty
-target_link_libraries(heavydb mapd_thrift thrift_handler ${MAPD_LIBRARIES} ${Boost_LIBRARIES} ${CMAKE_DL_LIBS}
+target_link_libraries(heavydb HeavyDBQuent mapd_thrift thrift_handler ${MAPD_LIBRARIES} ${Boost_LIBRARIES} ${CMAKE_DL_LIBS}
     ${CUDA_LIBRARIES} ${PROFILER_LIBS} ${ZLIB_LIBRARIES} ${BLOSC_LIBRARIES}
     ${LOCALE_LINK_FLAG} ${AwsS3_CURL_SUPPORT})
 

@@ -10,9 +10,11 @@
  */
 
 #include "DataMgr/FileMgr/FileBuffer.h"
+
 #include <lz4.h>
 #include <snappy.h>
 #include <boost/crc.hpp>
+#include "Quent/Telemetry.h"
 #ifdef HAVE_NVCOMP_GDEFLATE
 #include <nvcomp/native/gdeflate_cpu.h>
 #endif
@@ -995,6 +997,7 @@ void FileBuffer::read(int8_t* const dst,
                       const size_t offset,
                       const MemoryLevel dstBufferType,
                       const int32_t deviceId) {
+  heavydb::telemetry::Span telemetry_span("Native storage read", numBytes);
   if (dstBufferType != CPU_LEVEL) {
     LOG(FATAL) << "Unsupported Buffer type";
   }
@@ -1011,11 +1014,17 @@ void FileBuffer::readWithReaderThreads(int8_t* const dst,
   const size_t logical_num_bytes = numBytes == 0 ? size_ - offset : numBytes;
   CHECK_LE(logical_num_bytes, size_ - offset)
       << "Requested FileBuffer read range out of bounds";
+  heavydb::telemetry::Span telemetry_span("Native storage payload read",
+                                          logical_num_bytes);
+  telemetry_span.attributeDurationToOperator("storage_payload_read_wall_time_ns");
+  telemetry_span.count("compressed", isStorageCompressed());
   if (isStorageCompressed()) {
     readCompressedWithReaderThreads(dst, logical_num_bytes, offset, numReaderThreads);
-    return;
+    heavydb::telemetry::addOperatorCounter("compressed_storage_reads");
+  } else {
+    readPhysicalWithReaderThreads(dst, logical_num_bytes, offset, numReaderThreads);
   }
-  readPhysicalWithReaderThreads(dst, logical_num_bytes, offset, numReaderThreads);
+  heavydb::telemetry::addOperatorCounter("storage_read_logical_bytes", logical_num_bytes);
 }
 
 void FileBuffer::verifyBitcompFrame(size_t frame_idx, const int8_t* bytes) const {
@@ -2014,6 +2023,7 @@ bool FileBuffer::writeCompressedPayload(
     const size_t numBytes,
     const int32_t epoch,
     const NativeStorageCompressionConfig& compression_config) {
+  heavydb::telemetry::Span telemetry_span("Native storage compression", numBytes);
   CHECK(shouldWriteCompressedPayload(numBytes, compression_config));
   const auto adaptive_codec =
       is_adaptive_native_storage_compression_codec(compression_config.codec);
@@ -2306,6 +2316,7 @@ void FileBuffer::append(int8_t* src,
                         const size_t numBytes,
                         const MemoryLevel srcBufferType,
                         const int32_t deviceId) {
+  heavydb::telemetry::Span telemetry_span("Native storage append", numBytes);
   CHECK(srcBufferType == CPU_LEVEL) << "Unsupported Buffer type";
   checkMetadataWriteAllowed();
   if (numBytes > std::numeric_limits<size_t>::max() - size_) {

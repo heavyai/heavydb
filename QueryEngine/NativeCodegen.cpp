@@ -5,6 +5,8 @@
 
 #include "QueryEngine/Execute.h"
 
+#include "Quent/Telemetry.h"
+
 #if LLVM_VERSION_MAJOR < 14
 static_assert(false, "LLVM Version >= 14 is required.");
 #endif
@@ -2918,6 +2920,7 @@ Executor::compileWorkUnit(const std::vector<InputTableInfo>& query_infos,
                           const bool has_cardinality_estimation,
                           ColumnCacheMap& column_cache,
                           RenderInfo* render_info) {
+  heavydb::telemetry::Span telemetry_span("Native code generation");
   auto timer = DEBUG_TIMER(__func__);
 
   if (co.device_type == ExecutorDeviceType::GPU) {

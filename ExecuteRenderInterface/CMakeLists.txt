@@ -71,3 +71,5 @@ target_link_libraries(ExecuteRenderInterface ${EXECUTE_RENDER_INTERFACE_LIBS})
 # NOTE: needed the below calcite include to get access to TFilterPushDownInfo in "gen-cpp/calciteserver_types.h"
 # TFilterPushDownInfo is required for RA parsing
 add_dependencies(ExecuteRenderInterface Calcite)
+
+target_link_libraries(ExecuteRenderInterface HeavyDBQuent)

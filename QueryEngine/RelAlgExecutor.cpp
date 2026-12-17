@@ -4,10 +4,12 @@
  */
 
 #include "QueryEngine/RelAlgExecutor.h"
+
 #include "DataMgr/ForeignStorage/ForeignStorageException.h"
 #include "DataMgr/ForeignStorage/FsiChunkUtils.h"
 #include "Fragmenter/InsertDataLoader.h"
 #include "Parser/ParserNode.h"
+#include "Quent/Telemetry.h"
 #include "QueryEngine/CalciteDeserializerUtils.h"
 #include "QueryEngine/CardinalityEstimator.h"
 #include "QueryEngine/ColumnFetcher.h"
@@ -42,6 +44,7 @@
 #include <algorithm>
 #include <functional>
 #include <numeric>
+#include <unordered_set>
 
 bool g_enable_column_level_security{true};
 bool g_skip_intermediate_count{true};
@@ -61,6 +64,79 @@ extern size_t g_default_max_groups_buffer_entry_guess;
 extern bool g_enable_system_tables;
 
 namespace {
+
+std::string_view telemetry_node_type(const RelAlgNode* node) {
+  if (dynamic_cast<const RelScan*>(node)) {
+    return "Scan";
+  }
+  if (dynamic_cast<const RelProject*>(node)) {
+    return "Project";
+  }
+  if (dynamic_cast<const RelAggregate*>(node)) {
+    return "Aggregate";
+  }
+  if (dynamic_cast<const RelFilter*>(node)) {
+    return "Filter";
+  }
+  if (dynamic_cast<const RelJoin*>(node)) {
+    return "Join";
+  }
+  if (dynamic_cast<const RelLeftDeepInnerJoin*>(node)) {
+    return "Left-deep join";
+  }
+  if (const auto* compound = dynamic_cast<const RelCompound*>(node)) {
+    return compound->isAggregate() ? "Compound aggregate" : "Compound";
+  }
+  if (dynamic_cast<const RelSort*>(node)) {
+    return "Sort";
+  }
+  if (dynamic_cast<const RelLogicalUnion*>(node)) {
+    return "Union";
+  }
+  if (dynamic_cast<const RelLogicalValues*>(node)) {
+    return "Values";
+  }
+  if (dynamic_cast<const RelTableFunction*>(node)) {
+    return "Table function";
+  }
+  if (dynamic_cast<const RelModify*>(node)) {
+    return "Modify";
+  }
+  return "Relational operator";
+}
+
+void declare_telemetry_plan(heavydb::telemetry::Plan& plan,
+                            std::string_view name,
+                            const RelAlgNode& root) noexcept {
+  if (!heavydb::telemetry::isCapturing()) {
+    return;
+  }
+  try {
+    // Traverse actual native inputs, including shared producers and optimizer-created nodes.
+    std::unordered_set<const RelAlgNode*> visited;
+    std::vector<const RelAlgNode*> pending{&root};
+    std::vector<heavydb::telemetry::PlanNode> nodes;
+    while (!pending.empty()) {
+      const auto* node = pending.back();
+      pending.pop_back();
+      if (!node || !visited.insert(node).second) {
+        continue;
+      }
+      auto& record = nodes.emplace_back(heavydb::telemetry::PlanNode{
+          reinterpret_cast<uintptr_t>(node), node->getId(), telemetry_node_type(node), {}});
+      record.inputs.reserve(node->inputCount());
+      for (size_t i = 0; i < node->inputCount(); ++i) {
+        const auto* input = node->getInput(i);
+        if (input) {
+          record.inputs.push_back(reinterpret_cast<uintptr_t>(input));
+          pending.push_back(input);
+        }
+      }
+    }
+    plan.declare(name, nodes);
+  } catch (...) {
+  }
+}
 
 bool node_is_aggregate(const RelAlgNode* ra) {
   const auto compound = dynamic_cast<const RelCompound*>(ra);
@@ -568,6 +644,14 @@ ExecutionResult RelAlgExecutor::executeRelAlgQuery(const CompilationOptions& co,
   CHECK(query_dag_->getBuildState() == RelAlgDag::BuildState::kBuiltOptimized)
       << static_cast<int>(query_dag_->getBuildState());
 
+  heavydb::telemetry::Plan telemetry_plan;
+  if (heavydb::telemetry::isCapturing()) {
+    declare_telemetry_plan(telemetry_plan,
+                           eo.find_push_down_candidates
+                               ? "HeavyDB filter pushdown candidate"
+                               : "HeavyDB execution plan",
+                           query_dag_->getRootNode());
+  }
   auto timer = DEBUG_TIMER(__func__);
   INJECT_TIMER(executeRelAlgQuery);
 
@@ -595,6 +679,7 @@ ExecutionResult RelAlgExecutor::executeRelAlgQuery(const CompilationOptions& co,
     }
   }
   LOG(INFO) << "Query unable to run in GPU mode, retrying on CPU";
+  heavydb::telemetry::Span telemetry_fallback("GPU to CPU query retry");
   auto co_cpu = CompilationOptions::makeCpuOnly(co);
 
   if (render_info) {
@@ -608,6 +693,10 @@ ExecutionResult RelAlgExecutor::executeRelAlgQueryNoRetry(const CompilationOptio
                                                           const bool just_explain_plan,
                                                           const bool explain_verbose,
                                                           RenderInfo* render_info) {
+  heavydb::telemetry::startExecution();
+  heavydb::telemetry::Span telemetry_span("Relational execution attempt");
+  telemetry_span.label("device",
+                       co.device_type == ExecutorDeviceType::GPU ? "GPU" : "CPU");
   INJECT_TIMER(executeRelAlgQueryNoRetry);
   auto timer = DEBUG_TIMER(__func__);
   auto timer_setup = DEBUG_TIMER("Query pre-execution steps");
@@ -752,6 +841,11 @@ ExecutionResult RelAlgExecutor::executeRelAlgQueryNoRetry(const CompilationOptio
       if (local_hints) {
         subquery_rel_alg_dag->registerQueryHint(subquery_ra, *local_hints);
       }
+    }
+    heavydb::telemetry::Plan telemetry_subquery;
+    if (heavydb::telemetry::isCapturing()) {
+      declare_telemetry_plan(
+          telemetry_subquery, "HeavyDB subquery execution plan", *subquery_ra);
     }
     RaExecutionSequence subquery_seq(subquery_ra, executor_, eo.just_validate);
     auto result = subquery_executor.executeRelAlgSeq(subquery_seq, co, eo, nullptr, 0);
@@ -1737,7 +1831,24 @@ void RelAlgExecutor::executeRelAlgStep(const RaExecutionSequence& seq,
   CHECK(exec_desc_ptr);
   auto& exec_desc = *exec_desc_ptr;
   const auto body = exec_desc.getBody();
+  heavydb::telemetry::Span telemetry_span(
+      "Relational step", 0, reinterpret_cast<uintptr_t>(body));
+  telemetry_span.count("step_index", step_idx);
+  const auto exceptions = std::uncaught_exceptions();
+  ScopeGuard capture_output([&] {
+    if (!telemetry_span || std::uncaught_exceptions() != exceptions) {
+      return;
+    }
+    const auto& result = exec_desc.getResult();
+    const auto& rows = result.getRows();
+    if (result.getResultType() == ExecutionResult::QueryResult &&
+        !result.isFilterPushDownEnabled() && rows && rows->getStorage()) {
+      heavydb::telemetry::recordOperatorOutput(
+          rows->knownRowCount(), rows->getBufferSizeBytes(rows->getDeviceType()));
+    }
+  });
   if (body->isNop()) {
+    heavydb::telemetry::addOperatorCounter("no_op_steps");
     handleNop(exec_desc);
     return;
   }
@@ -1773,6 +1884,8 @@ void RelAlgExecutor::executeRelAlgStep(const RaExecutionSequence& seq,
     if (auto cached_resultset =
             executor_->getResultSetRecyclerHolder().getCachedQueryResultSet(
                 query_plan_dag_hash)) {
+      telemetry_span.count("result_cache_hit", 1);
+      heavydb::telemetry::addOperatorCounter("result_cache_hits");
       VLOG(1) << "recycle resultset of the root node " << body->getId()
               << " from resultset cache";
       body->setOutputMetainfo(cached_resultset->getTargetMetaInfo());
@@ -1799,6 +1912,9 @@ void RelAlgExecutor::executeRelAlgStep(const RaExecutionSequence& seq,
   if (is_update_or_delete_or_window_query_step(body)) {
     co_copied.device_type = ExecutorDeviceType::CPU;
   }
+  heavydb::telemetry::setOperatorLabel(
+      "last_execution_device",
+      co_copied.device_type == ExecutorDeviceType::GPU ? "GPU" : "CPU");
   if (!skip_device_id_selection) {
     std::vector<InputDescriptor> input_descs;
     std::list<std::shared_ptr<const InputColDescriptor>> input_col_descs;
@@ -1816,6 +1932,25 @@ void RelAlgExecutor::executeRelAlgStep(const RaExecutionSequence& seq,
       std::tie(input_descs, input_col_descs, std::ignore) =
           get_input_desc(body_for_metadata_gen, input_to_nest_level, {});
       const auto input_table_info = get_table_infos(input_descs, executor_);
+      if (telemetry_span) {
+        for (const auto& [input, nest_level] : input_to_nest_level) {
+          const auto* scan = dynamic_cast<const RelScan*>(input);
+          if (!scan) {
+            continue;
+          }
+          const shared::TableKey table_key{scan->getCatalog().getDatabaseId(),
+                                           scan->getTableDescriptor()->tableId};
+          const auto table = std::find_if(
+              input_table_info.begin(), input_table_info.end(), [&](const auto& info) {
+                return info.table_key == table_key;
+              });
+          if (table != input_table_info.end()) {
+            heavydb::telemetry::recordScanSource(reinterpret_cast<uintptr_t>(scan),
+                                                 table->info.getPhysicalNumTuples(),
+                                                 table->info.fragments.size());
+          }
+        }
+      }
       executor_->determineAvailableDevicesToProcessQuery(
           body, input_table_info, step_idx, co_copied.device_type);
     }
@@ -3559,6 +3694,7 @@ ExecutionResult RelAlgExecutor::executeSort(const RelSort* sort,
                                             const ExecutionOptions& eo,
                                             RenderInfo* render_info,
                                             const int64_t queue_time_ms) {
+  heavydb::telemetry::Span telemetry_span("Relational sort");
   auto timer = DEBUG_TIMER(__func__);
   check_sort_node_source_constraint(sort);
   const auto source = sort->getInput(0);
@@ -3971,6 +4107,7 @@ ExecutionResult RelAlgExecutor::executeWorkUnit(
     RenderInfo* render_info,
     const int64_t queue_time_ms,
     const std::optional<size_t> previous_count) {
+  heavydb::telemetry::Span telemetry_span("Relational work unit");
   INJECT_TIMER(executeWorkUnit);
   auto timer = DEBUG_TIMER(__func__);
   auto query_exec_time_begin = timer_start();
@@ -4528,6 +4665,8 @@ ExecutionResult RelAlgExecutor::handleOutOfMemoryRetry(
     render_info->forceNonInSitu();
   }
 
+  heavydb::telemetry::Span telemetry_fallback("GPU memory pressure CPU retry");
+  heavydb::telemetry::addOperatorCounter("gpu_memory_cpu_retries");
   const auto co_cpu = CompilationOptions::makeCpuOnly(co);
   if (e.getErrorCode() < 0) {
     // Only reset the group buffer entry guess if we ran out of slots, which
@@ -4586,6 +4725,7 @@ void RelAlgExecutor::handlePersistentError(const int32_t error_code) {
   LOG(ERROR) << "Query execution failed with error "
              << getErrorMessageFromCode(error_code);
   if (error_code == int32_t(ErrorCode::OUT_OF_GPU_MEM)) {
+    heavydb::telemetry::addOperatorCounter("gpu_out_of_memory_errors");
     // We ran out of GPU memory, this doesn't count as an error if the query is
     // allowed to continue on CPU because retry on CPU is explicitly allowed through
     // --allow-cpu-retry.

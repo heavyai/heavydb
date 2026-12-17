@@ -5,6 +5,8 @@
 
 #include "QueryEngine/JoinHashTable/PerfectJoinHashTable.h"
 
+#include "Quent/Telemetry.h"
+
 #include <atomic>
 #include <future>
 #include <limits>
@@ -399,6 +401,7 @@ bool PerfectJoinHashTable::isOneToOneHashPossible(
 }
 
 void PerfectJoinHashTable::reify() {
+  heavydb::telemetry::Span telemetry_span("Perfect join hash build");
   auto timer = DEBUG_TIMER(__func__);
   CHECK_GT(device_ids_.size(), 0u);
   const auto cols = get_cols(qual_bin_oper_.get(), executor_->temporary_tables_).first;
@@ -625,6 +628,7 @@ void PerfectJoinHashTable::reify() {
         UNREACHABLE();
 #endif
       }
+      heavydb::telemetry::addOperatorCounter("join_hash_cache_hits");
       return;
     }
   }

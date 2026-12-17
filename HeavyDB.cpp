@@ -4,6 +4,9 @@
  */
 
 #include <blosc.h>
+
+#include "Quent/Resources.h"
+#include "Quent/Telemetry.h"
 #include "ThriftHandler/DBHandler.h"
 #include "ThriftHandler/HAHandler.h"
 #ifdef HAVE_THRIFT_MESSAGE_LIMIT
@@ -53,6 +56,7 @@
 
 #include <csignal>
 #include <cstdlib>
+#include <optional>
 #include <sstream>
 #include <thread>
 #include <vector>
@@ -61,6 +65,9 @@
 #include "DataMgr/HeavyDbAwsSdk.h"
 #endif
 #include "Catalog/AlterColumnRecovery.h"
+#include "Catalog/SysCatalog.h"
+#include "CudaMgr/CudaMgr.h"
+#include "DataMgr/DataMgr.h"
 #include "MigrationMgr/MigrationMgr.h"
 #include "ThriftHandler/ForeignTableRefreshScheduler.h"
 
@@ -379,12 +386,16 @@ int startHeavyDBServer(CommandLineOptions& prog_config_opts,
       }
     }
   };
+  std::optional<heavydb::telemetry::Server> telemetry_server;
   ScopeGuard server_shutdown_guard = [&] {
     // This function will never be called by exit(), but we shouldn't ever be calling
     // exit(), we should be setting g_running to false instead.
     LOG(INFO) << "HeavyDB shutting down";
 
     g_running = false;
+
+    // Stop the resource probe before any handler or buffer pool is destroyed.
+    telemetry_server.reset();
 
     thrift_stop();
 
@@ -498,6 +509,47 @@ int startHeavyDBServer(CommandLineOptions& prog_config_opts,
   } catch (const std::exception& e) {
     LOG(FATAL) << "Failed to initialize service handler: " << e.what();
   }
+
+  uint64_t telemetry_gpu_count = 0;
+#ifdef HEAVYDB_ENABLE_QUENT
+  auto& telemetry_data_mgr = Catalog_Namespace::SysCatalog::instance().getDataMgr();
+  std::vector<std::string> telemetry_gpu_uuids;
+#ifdef HAVE_CUDA
+  if (const auto* cuda_mgr = telemetry_data_mgr.getCudaMgr()) {
+    telemetry_gpu_count = cuda_mgr->getDeviceCount();
+    if (std::getenv("HEAVYDB_QUENT_DIR")) {
+      for (size_t i = 0; i < telemetry_gpu_count; ++i) {
+        telemetry_gpu_uuids.push_back(
+            "GPU-" + heavyai::to_string(cuda_mgr->getDeviceProperties(i)->uuid));
+      }
+    }
+  }
+#endif
+#endif
+  telemetry_server.emplace(telemetry_gpu_count);
+#ifdef HEAVYDB_ENABLE_QUENT
+  heavydb::telemetry::startResourceSampling(telemetry_gpu_uuids, [&telemetry_data_mgr] {
+    std::vector<heavydb::telemetry::PoolUsage> pools;
+    const auto append = [&](const auto level) {
+      int device = level == Data_Namespace::CPU_LEVEL ? -1 : 0;
+      for (const auto& pool : telemetry_data_mgr.getMemoryInfo(level)) {
+        uint64_t used_pages = 0;
+        for (const auto& segment : pool.node_memory_data) {
+          if (segment.mem_status == Buffer_Namespace::USED) {
+            used_pages += segment.num_pages;
+          }
+        }
+        pools.push_back({device++,
+                         pool.num_page_allocated * pool.page_size,
+                         used_pages * pool.page_size,
+                         pool.max_num_pages * pool.page_size});
+      }
+    };
+    append(Data_Namespace::CPU_LEVEL);
+    append(Data_Namespace::GPU_LEVEL);
+    return pools;
+  });
+#endif
 
   // This migration will potentially run optimize queries, so it needs to be late enough
   // in startup to allow that to happen.

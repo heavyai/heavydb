@@ -153,3 +153,5 @@ option(ENABLE_CRASH_CORRUPTION_TEST "Enable crash using SIGUSR2 during page dele
 if(ENABLE_CRASH_CORRUPTION_TEST)
   add_definitions("-DENABLE_CRASH_CORRUPTION_TEST")
 endif()
+
+target_link_libraries(DataMgr HeavyDBQuent)

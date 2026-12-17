@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "Quent/Telemetry.h"
+
 #include "../Shared/DateConverters.h"
 #include "ArrowResultSet.h"
 #include "Execute.h"
@@ -416,6 +418,7 @@ key_t get_and_copy_to_shm(const std::shared_ptr<Buffer>& data) {
 //! buffers using deallocateArrowResultBuffer. GPU buffers will become owned by the caller
 //! upon deserialization, and will be automatically freed when they go out of scope.
 ArrowResult ArrowResultSetConverter::getArrowResult() const {
+  heavydb::telemetry::Span telemetry_span("Arrow result conversion");
   auto timer = DEBUG_TIMER(__func__);
   std::shared_ptr<arrow::RecordBatch> record_batch = convertToArrow();
 

@@ -5,6 +5,8 @@
 
 #include "QueryEngine/JoinHashTable/HashJoin.h"
 
+#include "Quent/Telemetry.h"
+
 #include "QueryEngine/CodeGenerator.h"
 #include "QueryEngine/ColumnFetcher.h"
 #include "QueryEngine/EquiJoinCondition.h"
@@ -284,14 +286,18 @@ std::shared_ptr<HashJoin> HashJoin::getInstance(
     const HashTableBuildDagMap& hashtable_build_dag_map,
     const RegisteredQueryHint& query_hint,
     const TableIdToNodeMap& table_id_to_node_map) {
+  heavydb::telemetry::Span telemetry_build("Join hash preparation");
+  telemetry_build.attributeDurationToOperator("join_hash_wall_time_ns");
   auto timer = DEBUG_TIMER(__func__);
   std::shared_ptr<HashJoin> join_hash_table;
+  const char* strategy;
   CHECK_GT(device_ids.size(), 0u);
   if (!g_enable_bbox_intersect_hashjoin && qual_bin_oper->is_bbox_intersect_oper()) {
     throw std::runtime_error(
         "Bounding box intersection disabled, attempting to fall back to loop join");
   }
   if (qual_bin_oper->is_bbox_intersect_oper()) {
+    strategy = "spatial";
     VLOG(1) << "Trying to build geo hash table:";
     join_hash_table =
         BoundingBoxIntersectJoinHashTable::getInstance(qual_bin_oper,
@@ -311,6 +317,7 @@ std::shared_ptr<HashJoin> HashJoin::getInstance(
       LOG(INFO) << "A user's query hint forced the join operation to use the Baseline "
                    "hash join layout";
     }
+    strategy = "baseline";
     VLOG(1) << "Trying to build keyed hash table:";
     join_hash_table = BaselineJoinHashTable::getInstance(qual_bin_oper,
                                                          query_infos,
@@ -325,6 +332,7 @@ std::shared_ptr<HashJoin> HashJoin::getInstance(
                                                          table_id_to_node_map);
   } else {
     try {
+      strategy = "perfect";
       VLOG(1) << "Trying to build perfect hash table:";
       join_hash_table = PerfectJoinHashTable::getInstance(qual_bin_oper,
                                                           query_infos,
@@ -345,6 +353,8 @@ std::shared_ptr<HashJoin> HashJoin::getInstance(
       const auto join_qual =
           std::dynamic_pointer_cast<Analyzer::BinOper>(join_quals.front());
       VLOG(1) << "Building a perfect join hash table fails: " << e.what();
+      strategy = "baseline";
+      heavydb::telemetry::addOperatorCounter("perfect_to_baseline_join_fallbacks");
       VLOG(1) << "Trying to re-build keyed join hash table";
       join_hash_table = BaselineJoinHashTable::getInstance(join_qual,
                                                            query_infos,
@@ -360,6 +370,27 @@ std::shared_ptr<HashJoin> HashJoin::getInstance(
     }
   }
   CHECK(join_hash_table);
+  if (telemetry_build) {
+    const auto layout = getHashTypeString(join_hash_table->getHashType());
+    const auto device_type =
+        join_hash_table->getMemoryLevel() == Data_Namespace::GPU_LEVEL
+            ? ExecutorDeviceType::GPU
+            : ExecutorDeviceType::CPU;
+    size_t hash_bytes = 0;
+    {
+      std::shared_lock<std::shared_mutex> lock(join_hash_table->hash_tables_mutex_);
+      for (const auto& [device, table] : join_hash_table->hash_tables_for_device_) {
+        hash_bytes += table->getHashTableBufferSize(device_type);
+      }
+    }
+    telemetry_build.label("strategy", strategy);
+    telemetry_build.label("layout", layout.c_str());
+    telemetry_build.count("hash_buffer_bytes", hash_bytes);
+    heavydb::telemetry::setOperatorLabel("last_join_hash_strategy", strategy);
+    heavydb::telemetry::setOperatorLabel("last_join_hash_layout", layout.c_str());
+    heavydb::telemetry::addOperatorCounter("join_hash_tables_prepared");
+    heavydb::telemetry::addOperatorCounter("join_hash_buffer_bytes_total", hash_bytes);
+  }
   if (VLOGGING(2)) {
     if (join_hash_table->getMemoryLevel() == Data_Namespace::MemoryLevel::GPU_LEVEL) {
       for (auto const device_id : device_ids) {

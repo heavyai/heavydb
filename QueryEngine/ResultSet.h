@@ -313,6 +313,9 @@ class ResultSet {
 
   size_t rowCount(const bool force_parallel = false) const;
 
+  // Return a known count without scanning any rows or mutating the iterator.
+  std::optional<uint64_t> knownRowCount() const;
+
   void invalidateCachedRowCount() const;
 
   void setCachedRowCount(const size_t row_count) const;

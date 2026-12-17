@@ -11,6 +11,8 @@
 
 #include "ImportExport/Importer.h"
 
+#include "Quent/Telemetry.h"
+
 #include <arrow/api.h>
 #include <arrow/filesystem/localfs.h>
 #include <arrow/io/api.h>
@@ -4008,6 +4010,7 @@ void Detector::import_local_parquet(const std::string& file_path,
 
 void Importer::import_local_parquet(const std::string& file_path,
                                     const Catalog_Namespace::SessionInfo* session_info) {
+  heavydb::telemetry::Span telemetry_span("Parquet import file");
   std::shared_ptr<arrow::io::ReadableFile> infile;
   std::unique_ptr<parquet::arrow::FileReader> reader;
   std::shared_ptr<arrow::Schema> schema;
@@ -4015,6 +4018,8 @@ void Importer::import_local_parquet(const std::string& file_path,
   int64_t nrow_in_file;
   std::tie(num_row_groups, num_columns, nrow_in_file) =
       open_parquet_table(file_path, infile, reader, schema);
+  telemetry_span.count("rows", nrow_in_file);
+  telemetry_span.count("row_groups", num_row_groups);
   // column_list has no $deleted
   const auto& column_list = get_column_descs();
   // for now geo columns expect a wkt or wkb hex string
@@ -4529,6 +4534,9 @@ void DataStreamSink::import_compressed(
 }
 
 ImportStatus Importer::import(const Catalog_Namespace::SessionInfo* session_info) {
+  heavydb::telemetry::Request telemetry_request("Import");
+  heavydb::telemetry::startExecution();
+  heavydb::telemetry::Span telemetry_span("Import");
   ImportStatus status;
   auto table_epochs = loader->getTableEpochs();
   try {
@@ -4545,6 +4553,7 @@ ImportStatus Importer::importDelimited(
     const std::string& file_path,
     const bool decompressed,
     const Catalog_Namespace::SessionInfo* session_info) {
+  heavydb::telemetry::Span telemetry_span("Delimited import");
   set_import_status(import_id, import_status_);
   auto query_session = session_info ? session_info->get_session_id() : "";
 

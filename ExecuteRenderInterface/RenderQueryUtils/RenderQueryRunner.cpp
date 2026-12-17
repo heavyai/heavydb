@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "Quent/Telemetry.h"
+
 #include "ExecuteRenderInterface/RenderQueryUtils/RenderQueryRunner.h"
 
 #include "ExecuteRenderInterface/RenderQueryUtils/NonInsituQueryClassifier.h"
@@ -642,6 +644,7 @@ ExecutionResult RenderQueryRunner::validateQuery(
           [&](const size_t executor_index,
               const std::string& query_session,
               const std::string& submitted_time_str) {
+            heavydb::telemetry::Span telemetry_span("Renderer SQL validation");
             std::optional<logger::LocalIdsScopeGuard> lisg;
             if (parent_thread_local_ids) {
               lisg = parent_thread_local_ids->setNewThreadId();
@@ -701,6 +704,7 @@ ExecutionResult RenderQueryRunner::executeQuery(
           [&](auto const executor_index,
               const std::string& query_session,
               const std::string& submitted_time_str) {
+            heavydb::telemetry::Span telemetry_span("Renderer SQL execution");
             std::optional<logger::LocalIdsScopeGuard> lisg;
             if (parent_thread_local_ids) {
               lisg = parent_thread_local_ids->setNewThreadId();

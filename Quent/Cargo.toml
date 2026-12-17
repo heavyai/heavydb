@@ -1,0 +1,28 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "heavydb-quent"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[features]
+default = ["cpp"]
+cpp = ["dep:cxx"]
+
+[dependencies]
+cxx = { version = "1", optional = true }
+serde = { version = "1", features = ["derive"] }
+quent-dynamic-attributes = { git = "https://github.com/rapidsai/quent", rev = "b94222fe2b0ad7d21b44e6e93a50aeb34b198ee0" }
+quent-instrumentation = { git = "https://github.com/rapidsai/quent", rev = "b94222fe2b0ad7d21b44e6e93a50aeb34b198ee0", features = ["io-ndjson"] }
+quent-io = { git = "https://github.com/rapidsai/quent", rev = "b94222fe2b0ad7d21b44e6e93a50aeb34b198ee0", default-features = false, features = ["ndjson"] }
+
+[build-dependencies]
+cxx-build = "1"
+quent-instrumentation-build = { git = "https://github.com/rapidsai/quent", rev = "b94222fe2b0ad7d21b44e6e93a50aeb34b198ee0" }
+quent-schema-codegen-cpp = { git = "https://github.com/rapidsai/quent", rev = "b94222fe2b0ad7d21b44e6e93a50aeb34b198ee0" }
+quent-yaml = { git = "https://github.com/rapidsai/quent", rev = "b94222fe2b0ad7d21b44e6e93a50aeb34b198ee0" }

@@ -5,6 +5,8 @@
 
 #include "QueryRenderer/QueryRenderManager.h"
 
+#include "Quent/Telemetry.h"
+
 #include "CudaMgr/CudaMgr.h"
 #include "DataMgr/DataMgr.h"
 #include "GfxDriver/DriverInstance.h"
@@ -315,6 +317,7 @@ std::vector<GpuId> QueryRenderManager::getAllGpuIds() const {
 void QueryRenderManager::executeVegaParse(
     const RenderSession& render_session,
     std::shared_ptr<RenderQueryExecuteTimer>& render_timer) {
+  heavydb::telemetry::Span telemetry_span("Vega parsing and render SQL");
   RENDER_LOG_SCOPE();
   CHECK(render_timer);
   auto clock_begin = timer_start();
@@ -363,9 +366,14 @@ RenderRequestInfo QueryRenderManager::executeRender(
 RenderRequestInfo QueryRenderManager::runRenderRequest(
     const RenderSession& render_session,
     RenderQueryRunnerUqPtr render_query_runner) {
+  heavydb::telemetry::Span telemetry_span("Render command submission");
   RENDER_LOG_SCOPE();
   auto render_timer = std::make_shared<RenderQueryExecuteTimer>();
-  std::lock_guard<std::mutex> render_lock(render_mutex_);
+  std::unique_lock<std::mutex> render_lock(render_mutex_, std::defer_lock);
+  {
+    heavydb::telemetry::Span telemetry_lock("Render request lock wait");
+    render_lock.lock();
+  }
 
   RenderRequestInfo rtn;
   command_queue_->submit(
@@ -394,7 +402,10 @@ std::tuple<int32_t, int64_t, std::string, int16_t> QueryRenderManager::getIdAt(
 
   HitInfo hit_info;
   auto& render_context = render_session.getRenderContext();
-  command_queue_->submit([&] { hit_info = render_context.getIdAt(x, y, pixel_radius); });
+  command_queue_->submit([&] {
+    heavydb::telemetry::Span telemetry_pick("GPU hit test");
+    hit_info = render_context.getIdAt(x, y, pixel_radius);
+  });
 
   // since ids go from 0 to numitems-1 and we're storing the ids as uints, we set a 0 in
   // the id buffers for pixels without hit-test data, and all other rowids are offset by 1
@@ -610,6 +621,7 @@ bool QueryRenderManager::hasRenderSession(const RenderSessionKey& render_session
 
 std::string QueryRenderManager::encodePNG(const RenderPixels& pixels,
                                           const int compression_level) {
+  heavydb::telemetry::Span telemetry_span("PNG encode", pixels.pixels.size());
   RUNTIME_EX_ASSERT((pixels.width > 0) && (pixels.height > 0) && (!pixels.pixels.empty()),
                     "Unable to encode PNG, invalid RenderPixels: width=" +
                         std::to_string(pixels.width) +
@@ -618,7 +630,9 @@ std::string QueryRenderManager::encodePNG(const RenderPixels& pixels,
 
   QueryRenderer::PngData pngdata(
       pixels.width, pixels.height, pixels.pixels, compression_level);
-  return std::move(pngdata.acquireString());
+  auto encoded = pngdata.acquireString();
+  telemetry_span.count("png_bytes", encoded.size());
+  return encoded;
 }
 
 bool QueryRenderManager::canUseMeshShaders() const {

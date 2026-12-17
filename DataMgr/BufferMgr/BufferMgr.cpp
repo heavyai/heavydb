@@ -9,6 +9,9 @@
  */
 #include "DataMgr/BufferMgr/BufferMgr.h"
 
+#include "Quent/Resources.h"
+#include "Quent/Telemetry.h"
+
 #include <algorithm>
 #include <iomanip>
 #include <limits>
@@ -152,9 +155,11 @@ BufferList::iterator BufferMgr::evict(BufferList::iterator& evict_start,
   auto evict_it = evict_start;
   size_t num_pages = 0;
   size_t start_page = evict_start->start_page;
+  size_t reclaimed_pages = 0;
   while (num_pages < num_pages_requested) {
     if (evict_it->mem_status == USED) {
       CHECK(evict_it->getBuffer()->getPinCount() < 1);
+      reclaimed_pages += evict_it->num_pages;
     }
     num_pages += evict_it->num_pages;
     if (evict_it->mem_status == USED && evict_it->chunk_key.size() > 0) {
@@ -169,6 +174,16 @@ BufferList::iterator BufferMgr::evict(BufferList::iterator& evict_start,
         evict_it);  // erase operations returns next iterator - safe if we ever move
                     // to a vector (as opposed to erase(evict_it++)
   }
+  const bool gpu = getMgrType() == GPU_MGR;
+  heavydb::telemetry::recordMovement("Cache eviction",
+                                     gpu ? "GPU" : "Host",
+                                     nullptr,
+                                     reclaimed_pages * page_size_,
+                                     gpu ? device_id_ : -1);
+  heavydb::telemetry::addOperatorCounter(
+      gpu ? "gpu_cache_evicted_bytes" : "host_cache_evicted_bytes",
+      reclaimed_pages * page_size_);
+
   BufferSeg data_seg(
       start_page, num_pages_requested, USED, incrementEpoch());  // until we can
   // data_seg.pinCount++;
@@ -780,6 +795,12 @@ void BufferMgr::checkpoint(const std::vector<ChunkKey>& chunk_keys) {
       CHECK(buffer) << show_chunk(chunk_key);
       if (buffer->isDirty()) {
         parent_mgr_->putBuffer(chunk_key, buffer);
+        const auto gpu = getMgrType() == GPU_MGR;
+        heavydb::telemetry::recordMovement("Checkpoint writeback",
+                                           gpu ? "GPU" : "Host",
+                                           gpu ? "Host" : "Storage",
+                                           buffer->size(),
+                                           gpu ? device_id_ : -1);
         buffer->clearDirtyBits();
       }
     }
@@ -789,6 +810,7 @@ void BufferMgr::checkpoint(const std::vector<ChunkKey>& chunk_keys) {
 /// Returns a pointer to the Buffer holding the chunk, if it exists; otherwise,
 /// throws a runtime_error.
 AbstractBuffer* BufferMgr::getBuffer(const ChunkKey& key, const size_t num_bytes) {
+  heavydb::telemetry::Span telemetry_span("Buffer lookup", num_bytes);
   std::shared_lock<std::shared_mutex> clear_slabs_global_lock(clear_slabs_global_mutex_);
   std::lock_guard<std::mutex> chunk_lock(getChunkMutex(key));
   // Hold a slab read lock in order to ensure that the buffer, if found, cannot be evicted
@@ -796,6 +818,10 @@ AbstractBuffer* BufferMgr::getBuffer(const ChunkKey& key, const size_t num_bytes
   std::shared_lock<std::shared_mutex> slab_lock(slab_mutex_);
   auto buffer_it = getChunkSegment(key);
   bool found_buffer = buffer_it.has_value();
+  telemetry_span.count("resident", found_buffer);
+  if (telemetry_span) {
+    telemetry_span.label("buffer_manager", ToString(getMgrType()));
+  }
   if (found_buffer) {
     auto buffer = buffer_it.value()->getBuffer();
     CHECK(buffer);
@@ -806,6 +832,7 @@ AbstractBuffer* BufferMgr::getBuffer(const ChunkKey& key, const size_t num_bytes
 
     auto buffer_size = buffer->size();
     if (buffer_size < num_bytes) {
+      heavydb::telemetry::addOperatorCounter("buffer_cache_partial_hits");
       // need to fetch part of buffer we don't have - up to numBytes
       VLOG(1) << ToString(getMgrType())
               << ": Fetching buffer from parent manager. Reason: increased buffer size. "
@@ -814,13 +841,25 @@ AbstractBuffer* BufferMgr::getBuffer(const ChunkKey& key, const size_t num_bytes
               << ", chunk key: " << key_to_string(key);
       try {
         fetchFromParent(key, buffer, num_bytes);
+        if (buffer->size() > buffer_size) {
+          const bool gpu = getMgrType() == GPU_MGR;
+          heavydb::telemetry::recordMovement("Cache fill",
+                                             gpu ? "Backing tiers" : "Storage",
+                                             gpu ? "GPU" : "Host",
+                                             buffer->size() - buffer_size,
+                                             -1,
+                                             gpu ? device_id_ : -1);
+        }
       } catch (...) {
         buffer->unPin();
         throw;
       }
+    } else {
+      heavydb::telemetry::addOperatorCounter("buffer_cache_full_hits");
     }
     return buffer;
   } else {  // If wasn't in pool then we need to fetch it
+    heavydb::telemetry::addOperatorCounter("buffer_cache_misses");
     slab_lock.unlock();
 
     // createChunk pins for us
@@ -832,6 +871,13 @@ AbstractBuffer* BufferMgr::getBuffer(const ChunkKey& key, const size_t num_bytes
               << num_bytes << ", chunk key: " << key_to_string(key);
       fetchFromParent(
           key, buffer, num_bytes);  // this should put buffer in a BufferSegment
+      const bool gpu = getMgrType() == GPU_MGR;
+      heavydb::telemetry::recordMovement("Cache fill",
+                                         gpu ? "Backing tiers" : "Storage",
+                                         gpu ? "GPU" : "Host",
+                                         buffer->size(),
+                                         -1,
+                                         gpu ? device_id_ : -1);
     } catch (const File_Namespace::FileBufferIntegrityError&) {
       deleteBufferUnlocked(key);
       throw;
@@ -853,6 +899,12 @@ std::vector<AbstractBuffer*> BufferMgr::getBuffers(
   if (requests.empty()) {
     return {};
   }
+
+  heavydb::telemetry::Span telemetry_batch("Batch buffer lookup");
+  if (telemetry_batch) {
+    telemetry_batch.label("buffer_manager", ToString(getMgrType()));
+  }
+  telemetry_batch.count("requested_buffers", requests.size());
 
   struct AggregatedRequest {
     size_t num_bytes{0};
@@ -877,6 +929,8 @@ std::vector<AbstractBuffer*> BufferMgr::getBuffers(
   std::vector<AbstractBuffer*> buffers(requests.size(), nullptr);
   std::vector<Data_Namespace::BufferFetchRequest> fetch_requests;
   std::vector<AbstractBuffer*> fetch_dest_buffers;
+  size_t misses = 0;
+  size_t partial_hits = 0;
   try {
     {
       // Reserve may evict unpinned buffers, so pin every hit before creating misses.
@@ -894,6 +948,7 @@ std::vector<AbstractBuffer*> BufferMgr::getBuffers(
         }
         segment.value()->setLastTouched(incrementEpoch());
         if (buffer->size() < request.num_bytes) {
+          ++partial_hits;
           fetch_requests.push_back({key, request.num_bytes});
           fetch_dest_buffers.push_back(buffer);
         }
@@ -905,6 +960,7 @@ std::vector<AbstractBuffer*> BufferMgr::getBuffers(
       if (buffers[first]) {
         continue;
       }
+      ++misses;
       auto* buffer = createBufferUnlocked(key, page_size_, request.num_bytes);
       request.created = true;
       for (const auto idx : request.request_indices) {
@@ -918,7 +974,29 @@ std::vector<AbstractBuffer*> BufferMgr::getBuffers(
     }
 
     if (!fetch_requests.empty()) {
+      const bool capture = heavydb::telemetry::resourcesEnabled();
+      size_t previous_bytes = 0;
+      if (capture) {
+        for (const auto* buffer : fetch_dest_buffers) {
+          previous_bytes += buffer->size();
+        }
+      }
       fetchBatchFromParent(fetch_requests, fetch_dest_buffers);
+      if (capture) {
+        size_t current_bytes = 0;
+        for (const auto* buffer : fetch_dest_buffers) {
+          current_bytes += buffer->size();
+        }
+        const bool gpu = getMgrType() == GPU_MGR;
+        if (current_bytes > previous_bytes) {
+          heavydb::telemetry::recordMovement("Cache fill",
+                                             gpu ? "Backing tiers" : "Storage",
+                                             gpu ? "GPU" : "Host",
+                                             current_bytes - previous_bytes,
+                                             -1,
+                                             gpu ? device_id_ : -1);
+        }
+      }
     }
   } catch (...) {
     for (const auto& [key, request] : aggregated_requests) {
@@ -935,6 +1013,16 @@ std::vector<AbstractBuffer*> BufferMgr::getBuffers(
     throw;
   }
 
+  if (telemetry_batch) {
+    const auto hits = aggregated_requests.size() - misses - partial_hits;
+    telemetry_batch.count("distinct_buffers", aggregated_requests.size());
+    telemetry_batch.count("full_hits", hits);
+    telemetry_batch.count("partial_hits", partial_hits);
+    telemetry_batch.count("misses", misses);
+    heavydb::telemetry::addOperatorCounter("buffer_cache_full_hits", hits);
+    heavydb::telemetry::addOperatorCounter("buffer_cache_partial_hits", partial_hits);
+    heavydb::telemetry::addOperatorCounter("buffer_cache_misses", misses);
+  }
   return buffers;
 }
 
@@ -960,6 +1048,7 @@ void BufferMgr::fetchBuffer(const ChunkKey& key,
                  "to fetch: "
               << num_bytes << ", chunk key: " << key_to_string(key);
       fetchFromParent(key, buffer, num_bytes);
+      heavydb::telemetry::recordMovement("Cache fill", "Storage", "Host", buffer->size());
     } catch (const File_Namespace::FileBufferIntegrityError&) {
       deleteBufferUnlocked(key);
       throw;
@@ -986,6 +1075,10 @@ void BufferMgr::fetchBuffer(const ChunkKey& key,
                 << buffer_size << ", num bytes to fetch: " << num_bytes
                 << ", chunk key: " << key_to_string(key);
         fetchFromParent(key, buffer, num_bytes);
+        if (buffer->size() > buffer_size) {
+          heavydb::telemetry::recordMovement(
+              "Cache fill", "Storage", "Host", buffer->size() - buffer_size);
+        }
       } catch (const File_Namespace::FileBufferIntegrityError&) {
         buffer->unPin();
         throw;
@@ -1057,6 +1150,8 @@ int BufferMgr::getBufferId() {
 
 /// client is responsible for deleting memory allocated for b->mem_
 AbstractBuffer* BufferMgr::alloc(const size_t num_bytes) {
+  heavydb::telemetry::Span telemetry_span("Buffer allocation");
+  telemetry_span.count("requested_bytes", num_bytes);
   const ChunkKey chunk_key{-1, getBufferId()};
   return createBuffer(chunk_key, page_size_, num_bytes);
 }
@@ -1187,14 +1282,14 @@ void BufferMgr::removeTableRelatedDS(const int db_id, const int table_id) {
 }
 
 MemoryInfo BufferMgr::getMemoryInfo() const {
-  MemoryInfo memory_info;
-  memory_info.page_size = getPageSize();
-  memory_info.max_num_pages = getMaxSize() / memory_info.page_size;
-  memory_info.is_allocation_capped = isAllocationCapped();
-  memory_info.num_page_allocated = getAllocated() / memory_info.page_size;
-
   std::shared_lock<std::shared_mutex> clear_slabs_global_lock(clear_slabs_global_mutex_);
   std::shared_lock<std::shared_mutex> slab_lock(slab_mutex_);
+  MemoryInfo memory_info;
+  memory_info.page_size = page_size_;
+  memory_info.max_num_pages = max_buffer_pool_num_pages_;
+  memory_info.is_allocation_capped = allocations_capped_;
+  memory_info.num_page_allocated = num_pages_allocated_;
+
   for (size_t slab_num = 0; slab_num < slab_segments_.size(); slab_num++) {
     for (const auto& segment : slab_segments_[slab_num]) {
       MemoryData memory_data;

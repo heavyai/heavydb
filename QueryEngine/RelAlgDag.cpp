@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "Quent/Telemetry.h"
+
 #include "RelAlgDag.h"
 #include "CalciteDeserializerUtils.h"
 #include "Catalog/Catalog.h"
@@ -24,6 +26,7 @@
 #include <rapidjson/writer.h>
 
 #include <algorithm>
+#include <charconv>
 #include <cstdlib>
 #include <set>
 #include <string>
@@ -1120,6 +1123,72 @@ namespace {
 unsigned node_id(const rapidjson::Value& ra_node) noexcept {
   const auto& id = field(ra_node, "id");
   return std::stoi(json_str(id));
+}
+
+// Calcite omits the inputs member for a unary relation whose input is the
+// immediately preceding relation. Use the same convention as getRelAlgInputs.
+void declare_calcite_plan(heavydb::telemetry::Plan& plan,
+                          const rapidjson::Value& rels,
+                          bool is_subquery) noexcept {
+  if (!heavydb::telemetry::isCapturing()) {
+    return;
+  }
+  auto read_id = [](const rapidjson::Value& value) -> std::optional<uintptr_t> {
+    if (!value.IsString()) {
+      return std::nullopt;
+    }
+    uintptr_t id = 0;
+    const auto first = value.GetString();
+    const auto last = first + value.GetStringLength();
+    const auto parsed = std::from_chars(first, last, id);
+    return parsed.ec == std::errc{} && parsed.ptr == last ? std::optional{id}
+                                                          : std::nullopt;
+  };
+  try {
+    std::vector<heavydb::telemetry::PlanNode> nodes;
+    nodes.reserve(rels.Size());
+    for (const auto& rel : rels.GetArray()) {
+      if (!rel.IsObject()) {
+        return;
+      }
+      const auto id = rel.FindMember("id");
+      const auto type = rel.FindMember("relOp");
+      if (id == rel.MemberEnd() || type == rel.MemberEnd() || !type->value.IsString()) {
+        return;
+      }
+      const auto key = read_id(id->value);
+      if (!key || *key != nodes.size()) {
+        return;
+      }
+      std::vector<uintptr_t> inputs;
+      const auto declared_inputs = rel.FindMember("inputs");
+      if (declared_inputs == rel.MemberEnd()) {
+        if (nodes.empty()) {
+          return;
+        }
+        inputs.push_back(nodes.back().key);
+      } else {
+        if (!declared_inputs->value.IsArray()) {
+          return;
+        }
+        for (const auto& input : declared_inputs->value.GetArray()) {
+          const auto producer = read_id(input);
+          if (!producer || *producer >= *key) {
+            return;
+          }
+          inputs.push_back(*producer);
+        }
+      }
+      nodes.push_back({*key,
+                       *key,
+                       {type->value.GetString(), type->value.GetStringLength()},
+                       std::move(inputs)});
+    }
+    plan.declare(is_subquery ? "Calcite subquery plan" : "Calcite query plan",
+                 nodes,
+                 heavydb::telemetry::PlanKind::Calcite);
+  } catch (...) {
+  }
 }
 
 std::string json_node_to_string(const rapidjson::Value& node) noexcept {
@@ -2279,6 +2348,17 @@ void create_compound(
                                     manipulation_target->getModifiedTableDescriptor(),
                                     manipulation_target->getTargetColumns(),
                                     manipulation_target->getModifiedTableCatalog());
+  if (heavydb::telemetry::isCapturing()) {
+    try {
+      std::vector<const void*> sources;
+      sources.reserve(pattern.size());
+      for (const auto index : pattern) {
+        sources.push_back(nodes[index].get());
+      }
+      heavydb::telemetry::inheritCalciteNodes(compound_node, sources);
+    } catch (...) {
+    }
+  }
   auto old_node = nodes[pattern.back()];
   nodes[pattern.back()] = compound_node;
   auto first_node = nodes[pattern.front()];
@@ -3707,7 +3787,8 @@ class RelAlgDispatcher {
   RelAlgDispatcher() {}
 
   std::vector<std::shared_ptr<RelAlgNode>> run(const rapidjson::Value& rels,
-                                               RelAlgDag& root_dag) {
+                                               RelAlgDag& root_dag,
+                                               bool capture_calcite_nodes) {
     for (auto rels_it = rels.Begin(); rels_it != rels.End(); ++rels_it) {
       const auto& crt_node = *rels_it;
       const auto id = node_id(crt_node);
@@ -3738,6 +3819,9 @@ class RelAlgDispatcher {
         ra_node = dispatchUnion(crt_node);
       } else {
         throw QueryNotSupported(std::string("Node ") + rel_op + " not supported yet");
+      }
+      if (capture_calcite_nodes) {
+        heavydb::telemetry::bindCalciteNode(id, ra_node);
       }
       nodes_.push_back(ra_node);
     }
@@ -4251,12 +4335,16 @@ std::unique_ptr<RelAlgDag> RelAlgDagBuilder::build(const rapidjson::Value& query
   const auto& rels = field(query_ast, "rels");
   CHECK(rels.IsArray());
 
+  heavydb::telemetry::Plan calcite_plan;
+  declare_calcite_plan(calcite_plan, rels, root_dag != nullptr);
+
   auto rel_alg_dag_ptr = std::make_unique<RelAlgDag>();
   auto& rel_alg_dag = *rel_alg_dag_ptr;
   auto& nodes = getNodes(rel_alg_dag);
 
   try {
-    nodes = details::RelAlgDispatcher().run(rels, root_dag ? *root_dag : rel_alg_dag);
+    nodes = details::RelAlgDispatcher().run(
+        rels, root_dag ? *root_dag : rel_alg_dag, static_cast<bool>(calcite_plan));
   } catch (const QueryNotSupported&) {
     throw;
   }
@@ -4308,6 +4396,7 @@ void prune_dead_query_hints(
 }  // namespace
 
 void RelAlgDagBuilder::optimizeDag(RelAlgDag& rel_alg_dag) {
+  heavydb::telemetry::Span telemetry_span("Native plan optimization");
   auto optimize_start = timer_start();
   ScopeGuard log_timer = [&optimize_start]() {
     VLOG(1) << "Optimize RelAlgDag took: " << timer_stop(optimize_start) << " ms";

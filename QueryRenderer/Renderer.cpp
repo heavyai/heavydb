@@ -5,6 +5,8 @@
 
 #include "QueryRenderer/Renderer.h"
 
+#include "Quent/Telemetry.h"
+
 #include "GfxDriver/RenderDoc/RenderDoc.h"
 #include "GfxDriver/RenderLogger.h"
 #include "GfxDriver/Resources/Texture.h"
@@ -213,6 +215,8 @@ void Renderer::renderPasses(const QueryRendererContext& ctx,
 
 // private method called by renderToPixels()
 void Renderer::render(QueryRendererContext& ctx, const std::set<GpuId>& used_gpus) const {
+  heavydb::telemetry::Span telemetry_span("Vulkan render");
+  telemetry_span.count("gpus", used_gpus.size());
   RENDER_LOG_SCOPE_P(used_gpus);
   try {
     // Must be called first to ensure RenderPasses are built before Pipelines
@@ -224,7 +228,10 @@ void Renderer::render(QueryRendererContext& ctx, const std::set<GpuId>& used_gpu
     }
 
     // update everything marked dirty before rendering
-    ctx.updateMarksAndBuildShaders();
+    {
+      heavydb::telemetry::Span telemetry_update("Prepare render marks and shaders");
+      ctx.updateMarksAndBuildShaders();
+    }
 
     int num_gpus_to_render = used_gpus.size();
     auto is_multisampled =
@@ -261,7 +268,10 @@ void Renderer::render(QueryRendererContext& ctx, const std::set<GpuId>& used_gpu
             };
 
         // Render all the passes
-        renderPasses(ctx, {gpu_id}, nullptr, pass_complete_callback);
+        {
+          heavydb::telemetry::Span telemetry_draw("Draw render passes");
+          renderPasses(ctx, {gpu_id}, nullptr, pass_complete_callback);
+        }
 
         // Antialias an copy hit buffers if needed
         auto* aa_fbo =
@@ -280,7 +290,11 @@ void Renderer::render(QueryRendererContext& ctx, const std::set<GpuId>& used_gpu
           ctx.hit_test_buffers_->createPbo(compositor_gpu_id);
         }
         auto* compositor = global_context_.getMultiGpuCompositor();
-        compositor->render(ctx, used_gpus, nullptr);
+        {
+          heavydb::telemetry::Span telemetry_draw("Draw and composite render passes");
+          telemetry_draw.count("gpus", used_gpus.size());
+          compositor->render(ctx, used_gpus, nullptr);
+        }
         auto& comp_fbo = compositor->getFramebuffer();
         auto* aa_fbo =
             runAntialiasingPass(ctx,
@@ -378,6 +392,8 @@ void unpremultiply_pixels(uint32_t width, uint32_t height, unsigned char* p) {
 }  // namespace
 
 RenderPixels Renderer::renderToPixels(QueryRendererContext& ctx) const {
+  heavydb::telemetry::startExecution();
+  heavydb::telemetry::Span telemetry_span("Renderer draw and readback");
 #if ENABLE_RENDERDOC
   renderdoc::begin_frame_capture();
   ScopeGuard end_capture = []() { renderdoc::end_frame_capture(); };
@@ -395,33 +411,38 @@ RenderPixels Renderer::renderToPixels(QueryRendererContext& ctx) const {
     // TODO(scb): should we ever be able to even get here if numGpus < 1?
     int num_gpus = used_gpus.size();
     if (num_gpus) {
-      if (num_gpus > 1) {
-        auto* compositor = global_context_.getMultiGpuCompositor();
-        CHECK(compositor);
-        auto const& device_context = compositor->getDeviceContext();
-        auto& comp_gpu_data = global_context_.getGpuData(device_context.getGpuId());
-        RENDER_LOG() << "Reading color buffer from compositor's gpu "
-                     << device_context.getGpuId();
+      {
+        heavydb::telemetry::Span telemetry_readback("Read framebuffer pixels");
+        if (num_gpus > 1) {
+          auto* compositor = global_context_.getMultiGpuCompositor();
+          CHECK(compositor);
+          auto const& device_context = compositor->getDeviceContext();
+          auto& comp_gpu_data = global_context_.getGpuData(device_context.getGpuId());
+          RENDER_LOG() << "Reading color buffer from compositor's gpu "
+                       << device_context.getGpuId();
 
-        auto* antialiasing_fbo = comp_gpu_data.getAntiAliasingFramebuffer();
-        if (antialiasing_fbo) {
-          RENDER_LOG() << "using global antialiasing framebuffer";
-          pixels = antialiasing_fbo->readColorBuffer(0, 0, width, height);
+          auto* antialiasing_fbo = comp_gpu_data.getAntiAliasingFramebuffer();
+          if (antialiasing_fbo) {
+            RENDER_LOG() << "using global antialiasing framebuffer";
+            pixels = antialiasing_fbo->readColorBuffer(0, 0, width, height);
+          } else {
+            RENDER_LOG() << "reading directly from compositor's framebuffer";
+            pixels = compositor->getFramebuffer().readColorBuffer(0, 0, width, height);
+          }
         } else {
-          RENDER_LOG() << "reading directly from compositor's framebuffer";
-          pixels = compositor->getFramebuffer().readColorBuffer(0, 0, width, height);
-        }
-      } else {
-        auto& gpu_data = global_context_.getGpuData(*used_gpus.begin());
-        auto* antialiasing_fbo = gpu_data.getAntiAliasingFramebuffer();
-        if (!antialiasing_fbo) {
-          antialiasing_fbo = gpu_data.getRenderFramebuffer();
-        }
+          auto& gpu_data = global_context_.getGpuData(*used_gpus.begin());
+          auto* antialiasing_fbo = gpu_data.getAntiAliasingFramebuffer();
+          if (!antialiasing_fbo) {
+            antialiasing_fbo = gpu_data.getRenderFramebuffer();
+          }
 
-        pixels = antialiasing_fbo->readColorBuffer(0, 0, width, height);
+          pixels = antialiasing_fbo->readColorBuffer(0, 0, width, height);
+        }
+        telemetry_readback.count("pixel_bytes", pixels.size());
       }
       // @TODO(se) leave unpremultiply here as it may become a GPU pass later
       if (!ctx.getViewRenderOptions().premultiplied_alpha) {
+        heavydb::telemetry::Span telemetry_alpha("Unpremultiply pixels", pixels.size());
         unpremultiply_pixels(
             width, height, reinterpret_cast<unsigned char*>(pixels.data()));
       }
@@ -433,6 +454,9 @@ RenderPixels Renderer::renderToPixels(QueryRendererContext& ctx) const {
         ctx.hit_test_buffers_->resetCpuCache();
       }
     }
+    telemetry_span.count("width", width);
+    telemetry_span.count("height", height);
+    telemetry_span.count("pixel_bytes", pixels.size());
     return RenderPixels(std::move(pixels), width, height);
   } catch (...) {
     // TODO(scb): Clearing the context seems heavy handed but this is how it was

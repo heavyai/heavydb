@@ -4,6 +4,8 @@
  */
 
 #include "Shared/DatumFetchers.h"
+
+#include "Quent/Telemetry.h"
 #include "StringDictionary/StringDictionaryProxy.h"
 #include "StringOps/StringOps.h"
 
@@ -1341,6 +1343,8 @@ std::vector<T> StringDictionary::getLikeImpl(const std::string& pattern,
                                              const bool is_simple,
                                              const char escape,
                                              const size_t generation) const {
+  heavydb::telemetry::Span telemetry_span("Dictionary LIKE scan");
+  telemetry_span.count("dictionary_generation", generation);
   constexpr size_t grain_size{1000};
   auto is_like_impl = icase       ? is_simple ? string_ilike_simple : string_ilike
                       : is_simple ? string_like_simple
@@ -1629,6 +1633,7 @@ SortedStringPermutation StringDictionary::getSortedPermutation(
 std::vector<int32_t> StringDictionary::getCompare(const std::string& pattern,
                                                   const std::string& comp_operator,
                                                   const size_t generation) {
+  heavydb::telemetry::Span telemetry_span("Dictionary comparison");
   std::lock_guard<std::shared_mutex> write_lock(rw_mutex_);
   std::vector<int32_t> ret;
   if (str_count_ == 0) {

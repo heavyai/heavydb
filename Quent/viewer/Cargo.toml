@@ -1,0 +1,28 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "heavydb-quent-viewer"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+heavydb-quent = { path = "..", default-features = false }
+axum = "0.8"
+serde = "1"
+uuid = "1"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
+quent-analyzer = { git = "https://github.com/rapidsai/quent", rev = "b94222fe2b0ad7d21b44e6e93a50aeb34b198ee0" }
+quent-build-info = { git = "https://github.com/rapidsai/quent", rev = "b94222fe2b0ad7d21b44e6e93a50aeb34b198ee0" }
+quent-events = { git = "https://github.com/rapidsai/quent", rev = "b94222fe2b0ad7d21b44e6e93a50aeb34b198ee0" }
+quent-io = { git = "https://github.com/rapidsai/quent", rev = "b94222fe2b0ad7d21b44e6e93a50aeb34b198ee0", features = ["ndjson"] }
+quent-query-engine-server = { git = "https://github.com/rapidsai/quent", rev = "b94222fe2b0ad7d21b44e6e93a50aeb34b198ee0", features = ["ui"] }
+quent-simulator-analyzer = { git = "https://github.com/rapidsai/quent", rev = "b94222fe2b0ad7d21b44e6e93a50aeb34b198ee0" }
+quent-simulator-store = { git = "https://github.com/rapidsai/quent", rev = "b94222fe2b0ad7d21b44e6e93a50aeb34b198ee0" }
+quent-nvtx-events = { git = "https://github.com/rapidsai/quent", rev = "b94222fe2b0ad7d21b44e6e93a50aeb34b198ee0" }
+nvtx-server = { git = "https://github.com/rapidsai/quent", rev = "b94222fe2b0ad7d21b44e6e93a50aeb34b198ee0" }
+quent-query-engine-analyzer = { git = "https://github.com/rapidsai/quent", rev = "b94222fe2b0ad7d21b44e6e93a50aeb34b198ee0" }
+quent-query-engine-ui = { git = "https://github.com/rapidsai/quent", rev = "b94222fe2b0ad7d21b44e6e93a50aeb34b198ee0" }
+quent-time = { git = "https://github.com/rapidsai/quent", rev = "b94222fe2b0ad7d21b44e6e93a50aeb34b198ee0" }
+quent-ui = { git = "https://github.com/rapidsai/quent", rev = "b94222fe2b0ad7d21b44e6e93a50aeb34b198ee0" }

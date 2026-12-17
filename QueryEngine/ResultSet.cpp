@@ -10,12 +10,14 @@
  */
 
 #include "ResultSet.h"
+
 #include "DataMgr/Allocators/CudaAllocator.h"
 #include "DataMgr/BufferMgr/BufferMgr.h"
 #include "Execute.h"
 #include "GpuMemUtils.h"
 #include "InPlaceSort.h"
 #include "OutputBufferInitialization.h"
+#include "Quent/Telemetry.h"
 #include "QueryEngine/QueryEngine.h"
 #include "RelAlgExecutionUnit.h"
 #include "RuntimeFunctions.h"
@@ -588,6 +590,20 @@ size_t ResultSet::rowCountImpl(const bool force_parallel) const {
   return row_count;
 }
 
+std::optional<uint64_t> ResultSet::knownRowCount() const {
+  const auto cached = cached_row_count_.load(std::memory_order_relaxed);
+  if (cached >= 0) {
+    return cached;
+  }
+  if (query_mem_desc_.getQueryDescriptionType() == QueryDescriptionType::TableFunction) {
+    return entryCount();
+  }
+  if (!permutation_.empty()) {
+    return get_truncated_row_count(permutation_.size(), keep_first_, drop_first_);
+  }
+  return std::nullopt;
+}
+
 size_t ResultSet::rowCount(const bool force_parallel) const {
   // cached_row_count_ is atomic, so fetch it into a local variable first
   // to avoid repeat fetches
@@ -772,10 +788,16 @@ void ResultSet::sort(const std::list<Analyzer::OrderEntry>& order_entries,
                      ExecutorDeviceType device_type,
                      Executor* executor,
                      bool need_to_initialize_device_ids_to_use) {
+  heavydb::telemetry::Span telemetry_span("Result sort");
+  telemetry_span.count("top_n", top_n);
+  telemetry_span.attributeDurationToOperator("sort_wall_time_ns");
   auto timer = DEBUG_TIMER(__func__);
 
   if (!storage_) {
     return;
+  }
+  if (telemetry_span) {
+    telemetry_span.count("entry_capacity", entryCount());
   }
   invalidateCachedRowCount();
   CHECK(!targets_.empty());
@@ -787,18 +809,26 @@ void ResultSet::sort(const std::list<Analyzer::OrderEntry>& order_entries,
   }
 #ifdef HAVE_CUDA
   if (canUseFastBaselineSort(order_entries, top_n)) {
+    telemetry_span.label("algorithm", "baseline");
+    heavydb::telemetry::setOperatorLabel("last_sort_algorithm", "baseline");
     baselineSort(order_entries, top_n, device_type, executor);
     return;
   }
 #endif  // HAVE_CUDA
   if (query_mem_desc_.sortOnGpu()) {
     try {
+      telemetry_span.label("algorithm", "radix GPU");
+      heavydb::telemetry::setOperatorLabel("last_sort_algorithm", "radix GPU");
       radixSortOnGpu(order_entries);
     } catch (const OutOfMemory&) {
       LOG(WARNING) << "Out of GPU memory during sort, finish on CPU";
+      telemetry_span.label("fallback_algorithm", "radix CPU");
+      heavydb::telemetry::setOperatorLabel("last_sort_algorithm", "radix CPU fallback");
       radixSortOnCpu(order_entries);
     } catch (const std::bad_alloc&) {
       LOG(WARNING) << "Out of GPU memory during sort, finish on CPU";
+      telemetry_span.label("fallback_algorithm", "radix CPU");
+      heavydb::telemetry::setOperatorLabel("last_sort_algorithm", "radix CPU fallback");
       radixSortOnCpu(order_entries);
     }
     return;
@@ -814,11 +844,16 @@ void ResultSet::sort(const std::list<Analyzer::OrderEntry>& order_entries,
     if (g_enable_watchdog && entryCount() > g_parallel_top_max) {
       throw WatchdogException("Sorting the result would be too slow");
     }
+    telemetry_span.label("algorithm", "parallel Top-N");
+    heavydb::telemetry::setOperatorLabel("last_sort_algorithm", "parallel Top-N");
     parallelTop(order_entries, top_n, executor);
   } else {
     if (g_enable_watchdog && entryCount() > g_watchdog_baseline_sort_max) {
       throw WatchdogException("Sorting the result would be too slow");
     }
+    const char* algorithm = top_n ? "serial Top-N" : "serial sort";
+    telemetry_span.label("algorithm", algorithm);
+    heavydb::telemetry::setOperatorLabel("last_sort_algorithm", algorithm);
     permutation_.resize(query_mem_desc_.getEntryCount());
     // PermutationView is used to share common API with parallelTop().
     PermutationView pv(permutation_.data(), 0, permutation_.size());

@@ -5,6 +5,8 @@
 
 #include "QueryEngine/JoinHashTable/BaselineJoinHashTable.h"
 
+#include "Quent/Telemetry.h"
+
 #include <future>
 
 #include "DataMgr/Allocators/CudaAllocator.h"
@@ -238,6 +240,7 @@ bool needs_dictionary_translation(
 }
 
 void BaselineJoinHashTable::reify(const HashType preferred_layout) {
+  heavydb::telemetry::Span telemetry_span("Baseline join hash build");
   auto timer = DEBUG_TIMER(__func__);
 
   auto layout = preferred_layout;
@@ -441,6 +444,7 @@ void BaselineJoinHashTable::reifyWithLayout(const HashType layout) {
         UNREACHABLE();
 #endif
       }
+      heavydb::telemetry::addOperatorCounter("join_hash_cache_hits");
       return;
     }
   }

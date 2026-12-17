@@ -5,6 +5,8 @@
 
 #include "QueryEngine/ExecutionKernel.h"
 
+#include "Quent/Telemetry.h"
+
 #include <mutex>
 #include <vector>
 
@@ -118,10 +120,17 @@ SharedKernelContext::getFragmentResults() {
 void ExecutionKernel::run(Executor* executor,
                           const size_t thread_idx,
                           SharedKernelContext& shared_context) {
+  heavydb::telemetry::Span telemetry_span("Kernel execution");
+  telemetry_span.attributeDurationToOperator("kernel_wall_time_ns");
+  telemetry_span.label("device",
+                       chosen_device_type == ExecutorDeviceType::GPU ? "GPU" : "CPU");
+  telemetry_span.count("device_id", chosen_device_id);
+  heavydb::telemetry::addOperatorCounter("kernels_started");
   DEBUG_TIMER("ExecutionKernel::run");
   INJECT_TIMER(kernel_run);
   try {
     runImpl(executor, thread_idx, shared_context);
+    heavydb::telemetry::addOperatorCounter("kernels_completed");
   } catch (const OutOfHostMemory& e) {
     throw QueryExecutionError(ErrorCode::OUT_OF_CPU_MEM, e.what());
   } catch (const std::bad_alloc& e) {
@@ -208,8 +217,12 @@ void ExecutionKernel::runImpl(Executor* executor,
   std::unique_ptr<std::lock_guard<std::mutex>> gpu_lock;
   CudaAllocator* device_allocator{nullptr};
   if (chosen_device_type == ExecutorDeviceType::GPU) {
-    gpu_lock.reset(
-        new std::lock_guard<std::mutex>(executor->gpu_exec_mutex_[chosen_device_id]));
+    {
+      heavydb::telemetry::Span telemetry_wait("GPU execution lock wait");
+      telemetry_wait.attributeDurationToOperator("gpu_execution_lock_wait_ns");
+      gpu_lock.reset(
+          new std::lock_guard<std::mutex>(executor->gpu_exec_mutex_[chosen_device_id]));
+    }
     device_allocator = executor->getCudaAllocator(chosen_device_id);
   }
   std::shared_ptr<FetchResult> fetch_result(new FetchResult);
@@ -243,6 +256,17 @@ void ExecutionKernel::runImpl(Executor* executor,
                                                 eo.allow_runtime_query_interrupt);
     if (fetch_result->fragment_info.num_rows.empty()) {
       return;
+    }
+    if (heavydb::telemetry::isCapturing()) {
+      uint64_t input_rows = 0;
+      for (const auto& fragment_group : fetch_result->fragment_info.num_rows) {
+        for (const auto rows : fragment_group) {
+          if (rows > 0) {
+            input_rows += rows;
+          }
+        }
+      }
+      heavydb::telemetry::addOperatorCounter("input_row_references", input_rows);
     }
     if (eo.with_dynamic_watchdog &&
         !shared_context.dynamic_watchdog_set.test_and_set(std::memory_order_acquire)) {
@@ -361,8 +385,14 @@ void ExecutionKernel::runImpl(Executor* executor,
                                                      sub_start,
                                                      sub_size,
                                                      thread_idx);
-      shared_context.getThreadPool()->run(
-          [subtask, executor] { subtask->run(executor); });
+      auto pending = heavydb::telemetry::PendingTask::shared("CPU kernel subtask");
+      shared_context.getThreadPool()->run([subtask, executor, pending, sub_size] {
+        heavydb::telemetry::Span telemetry_run(pending.get());
+        telemetry_run.attributeDurationToOperator("kernel_subtask_wall_time_ns");
+        telemetry_run.count("scheduled_rows", sub_size);
+        heavydb::telemetry::addOperatorCounter("kernel_subtasks_started");
+        subtask->run(executor);
+      });
     }
 
     return;

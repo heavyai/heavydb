@@ -5,6 +5,8 @@
 
 #include "ExecuteRenderInterface/RenderHandlerImpl.h"
 
+#include "Quent/Telemetry.h"
+
 #include "ExecuteRenderInterface/RenderQueryUtils/RenderQueryRunner.h"
 #include "GfxDriver/RenderLogger.h"
 #include "GfxDriver/Resources/Enums.h"
@@ -56,6 +58,8 @@ void RenderHandler::Impl::render_vega(
     std::string&& vega_json,
     const int32_t compression_level,
     const std::string& nonce) {
+  heavydb::telemetry::Request telemetry_request("Vega render");
+  heavydb::telemetry::Span telemetry_span("Vega render");
   RENDER_LOG_SCOPE();
   _return.execution_time_ms = 0;
   _return.render_time_ms = 0;
@@ -119,6 +123,14 @@ void RenderHandler::Impl::render_vega(
 
   _return.execution_time_ms = render_request_info.total_execution_time_ms;
   _return.render_time_ms = render_request_info.total_render_time_ms + png_time_ms;
+  telemetry_span.count("width_px", pixels.width);
+  telemetry_span.count("height_px", pixels.height);
+  telemetry_span.count("output_bytes", _return.image.size());
+  heavydb::telemetry::renderCompleted(pixels.width,
+                                      pixels.height,
+                                      _return.image.size(),
+                                      _return.execution_time_ms,
+                                      _return.render_time_ms);
 }
 
 std::string RenderHandler::Impl::dump_table_col_names(
@@ -142,6 +154,9 @@ void RenderHandler::Impl::get_result_row_for_pixel(
     const bool column_format,
     const int32_t pixel_radius,
     const std::string& nonce) {
+  heavydb::telemetry::Request telemetry_request("Renderer hit test");
+  heavydb::telemetry::startExecution();
+  heavydb::telemetry::Span telemetry_span("Renderer hit test");
   RENDER_LOG_SCOPE();
   _return.nonce = nonce;
   std::lock_guard<std::mutex> render_lock(render_mutex_);
@@ -286,6 +301,7 @@ std::string RenderHandler::Impl::parseToRelAlgAndAcquireLocks(
 ExecutionResult RenderHandler::Impl::sqlExecute(
     const std::shared_ptr<const Catalog_Namespace::SessionInfo>& session_info,
     const std::string& sql_query_str) {
+  heavydb::telemetry::Span telemetry_span("Renderer SQL");
   RENDER_LOG_SCOPE();
   ExecutionResult exec_result;
   lockmgr::LockedTableDescriptors locks;

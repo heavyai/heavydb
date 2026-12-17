@@ -5,6 +5,8 @@
 
 #include "QueryEngine/Execute.h"
 
+#include "Quent/Telemetry.h"
+
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
 #include <boost/filesystem/operations.hpp>
 #include <boost/filesystem/path.hpp>
@@ -2206,6 +2208,7 @@ ResultSetPtr Executor::executeWorkUnitImpl(
     RenderInfo* render_info,
     const bool has_cardinality_estimation,
     ColumnCacheMap& column_cache) {
+  heavydb::telemetry::Span telemetry_span("Compile and execute work unit");
   INJECT_TIMER(Exec_executeWorkUnit);
   const auto& unit = ra_exe_unit_in;
   if (unit.join_quals.size() == 1 && unit.join_quals.front().type == JoinType::ANTI &&
@@ -2278,6 +2281,8 @@ ResultSetPtr Executor::executeWorkUnitImpl(
     std::unique_ptr<QueryMemoryDescriptor> query_mem_desc_owned;
     if (eo.executor_type == ExecutorType::Native) {
       try {
+        heavydb::telemetry::Span telemetry_compile("Compile work unit");
+        telemetry_compile.attributeDurationToOperator("compile_wall_time_ns");
         INJECT_TIMER(query_step_compilation);
         query_mem_desc_owned =
             query_comp_desc_owned->compile(max_groups_buffer_entry_guess,
@@ -2827,8 +2832,12 @@ ResultSetPtr Executor::collectAllDeviceResults(
     const QueryMemoryDescriptor& query_mem_desc,
     const ExecutorDeviceType device_type,
     std::shared_ptr<RowSetMemoryOwner> row_set_mem_owner) {
+  heavydb::telemetry::Span telemetry_span("Collect and reduce device results");
+  telemetry_span.attributeDurationToOperator("reduction_wall_time_ns");
   auto timer = DEBUG_TIMER(__func__);
   auto& result_per_device = shared_context.getFragmentResults();
+  telemetry_span.count("partial_results", result_per_device.size());
+  heavydb::telemetry::addOperatorCounter("partial_results", result_per_device.size());
   if (result_per_device.empty() && query_mem_desc.getQueryDescriptionType() ==
                                        QueryDescriptionType::NonGroupedAggregate) {
     return build_row_for_empty_input(
@@ -3150,6 +3159,8 @@ void Executor::launchKernelsImpl(SharedKernelContext& shared_context,
                                  std::vector<std::unique_ptr<ExecutionKernel>>&& kernels,
                                  const ExecutorDeviceType device_type,
                                  const size_t requested_num_threads) {
+  heavydb::telemetry::Span telemetry_span("Kernel launch and wait");
+  telemetry_span.count("kernels", kernels.size());
 #ifdef HAVE_TBB
   const size_t num_threads =
       requested_num_threads == Executor::auto_num_threads
@@ -3159,6 +3170,7 @@ void Executor::launchKernelsImpl(SharedKernelContext& shared_context,
 #else
   const size_t num_threads = cpu_threads();
 #endif
+  telemetry_span.count("worker_slots", num_threads);
   shared_context.setNumAllocatedThreads(num_threads);
   if (!kernels.empty()) {
     // All kernels in a launch share one query memory descriptor. Initialize its
@@ -3188,12 +3200,16 @@ void Executor::launchKernelsImpl(SharedKernelContext& shared_context,
 #ifdef HAVE_TBB
     local_arena.execute([&] {
 #endif
+      auto pending = heavydb::telemetry::PendingTask::shared("Execution kernel");
       tg.run([this,
               &kernel,
               &shared_context,
+              pending = std::move(pending),
               parent_thread_local_ids = logger::thread_local_ids(),
               num_threads,
               crt_kernel_idx = kernel_idx++] {
+        heavydb::telemetry::Span telemetry_run(pending.get());
+        telemetry_run.count("device_id", kernel->get_chosen_device_id());
         logger::LocalIdsScopeGuard lisg = parent_thread_local_ids.setNewThreadId();
         DEBUG_TIMER_NEW_THREAD(parent_thread_local_ids.thread_id_);
         // Keep monotonicity of thread_idx by kernel launch time, so that optimizations
@@ -3239,7 +3255,12 @@ void Executor::launchKernelsLocked(
     std::vector<std::unique_ptr<ExecutionKernel>>&& kernels,
     const ExecutorDeviceType device_type) {
   auto clock_begin = timer_start();
-  std::lock_guard<std::mutex> kernel_lock(kernel_mutex_);
+  std::unique_lock<std::mutex> kernel_lock(kernel_mutex_, std::defer_lock);
+  {
+    heavydb::telemetry::Span telemetry_wait("Kernel launch lock wait");
+    telemetry_wait.attributeDurationToOperator("kernel_launch_lock_wait_ns");
+    kernel_lock.lock();
+  }
   kernel_queue_time_ms_ += timer_stop(clock_begin);
 
   launchKernelsImpl(
@@ -3348,7 +3369,25 @@ void Executor::launchKernelsViaResourceMgr(
   std::unique_ptr<ExecutorResourceMgr_Namespace::ExecutorResourceHandle> resource_handle;
   if (!is_empty_request) {
     try {
+      heavydb::telemetry::Span telemetry_wait("Resource grant wait");
+      telemetry_wait.attributeDurationToOperator("resource_wait_ns");
+      telemetry_wait.count("requested_cpu_slots", resource_request_info.cpu_slots);
+      telemetry_wait.count("requested_gpu_slots", resource_request_info.gpu_slots);
+      telemetry_wait.count("requested_cpu_result_bytes",
+                           resource_request_info.cpu_result_mem);
       resource_handle = executor_resource_mgr_->request_resources(resource_request_info);
+      if (telemetry_wait) {
+        const auto& grant = resource_handle->get_resource_grant();
+        telemetry_wait.count("granted_cpu_slots", grant.cpu_slots);
+        telemetry_wait.count("granted_gpu_slots", grant.gpu_slots);
+        telemetry_wait.count("granted_cpu_result_bytes", grant.cpu_result_mem);
+        heavydb::telemetry::addOperatorCounter("granted_cpu_slots_total",
+                                               grant.cpu_slots);
+        heavydb::telemetry::addOperatorCounter("granted_gpu_slots_total",
+                                               grant.gpu_slots);
+        heavydb::telemetry::addOperatorCounter("granted_cpu_result_bytes_total",
+                                               grant.cpu_result_mem);
+      }
     } catch (const ExecutorResourceMgr_Namespace::QueryNeedsTooMuchCpuResultMem& e) {
       // The resource manager only knows sizes. If part of this query's host memory is
       // per-group sets, say so, since that is what the user can act on.
@@ -3621,6 +3660,19 @@ FetchResult Executor::fetchChunks(
     DeviceAllocator* device_allocator,
     const size_t thread_idx,
     const bool allow_runtime_interrupt) {
+  heavydb::telemetry::Span telemetry_span("Fetch fragments");
+  telemetry_span.attributeDurationToOperator("fragment_fetch_wall_time_ns");
+  if (telemetry_span) {
+    size_t selected_fragment_references = 0;
+    for (const auto& fragments : selected_fragments) {
+      selected_fragment_references += fragments.fragment_ids.size();
+    }
+    telemetry_span.count("selected_fragment_references", selected_fragment_references);
+    telemetry_span.count("input_columns", ra_exe_unit.input_col_descs.size());
+    heavydb::telemetry::addOperatorCounter("fragment_fetch_calls");
+    heavydb::telemetry::addOperatorCounter("selected_fragment_references",
+                                           selected_fragment_references);
+  }
   auto timer = DEBUG_TIMER(__func__);
   INJECT_TIMER(fetchChunks);
   const auto& col_global_ids = ra_exe_unit.input_col_descs;

@@ -5,6 +5,7 @@
 
 #include "RelLeftDeepInnerJoin.h"
 #include "Logger/Logger.h"
+#include "Quent/Telemetry.h"
 #include "RelAlgDag.h"
 #include "RelAlgOptimizer.h"
 #include "RexVisitor.h"
@@ -242,12 +243,25 @@ create_left_deep_join(const std::shared_ptr<RelAlgNode>& left_deep_join_root,
       });
   std::vector<std::shared_ptr<const RelAlgNode>> inputs(inputs_deque.begin(),
                                                         inputs_deque.end());
-  return {std::make_shared<RelLeftDeepInnerJoin>(
-              join->getJoinType() == JoinType::ANTI ? nullptr : left_deep_join_filter,
-              inputs,
-              original_joins,
-              preserve_predicates),
-          old_root};
+  const auto filter =
+      join->getJoinType() == JoinType::ANTI ? nullptr : left_deep_join_filter;
+  auto new_join = std::make_shared<RelLeftDeepInnerJoin>(
+      filter, inputs, original_joins, preserve_predicates);
+  if (heavydb::telemetry::isCapturing()) {
+    try {
+      std::vector<const void*> sources;
+      sources.reserve(original_joins.size() + (filter ? 1 : 0));
+      for (const auto& original : original_joins) {
+        sources.push_back(original.get());
+      }
+      if (filter) {
+        sources.push_back(filter.get());
+      }
+      heavydb::telemetry::inheritCalciteNodes(new_join, sources);
+    } catch (...) {
+    }
+  }
+  return {std::move(new_join), old_root};
 }
 
 std::optional<RegisteredQueryHint> extract_query_hint(

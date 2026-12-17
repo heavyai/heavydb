@@ -10,8 +10,10 @@
  */
 
 #include "Calcite.h"
+
 #include "Catalog/Catalog.h"
 #include "Logger/Logger.h"
+#include "Quent/Telemetry.h"
 #include "Shared/SysDefinitions.h"
 #include "Shared/SystemParameters.h"
 #include "Shared/ThriftClient.h"
@@ -581,6 +583,9 @@ TPlanResult Calcite::process(query_state::QueryStateProxy query_state_proxy,
                              const TQueryParsingOption& query_parsing_option,
                              const TOptimizationOption& optimization_option,
                              const std::string& calcite_session_id) {
+  heavydb::telemetry::Span telemetry_span("Calcite planning");
+  telemetry_span.count("experimental_rewrites",
+                       optimization_option.enable_experimental_query_rewrites);
   refreshCommittedMetadata();
   if (optimization_option.enable_experimental_query_rewrites) {
     refreshTableStatistics();
@@ -634,6 +639,7 @@ TPlanResult Calcite::processImpl(query_state::QueryStateProxy query_state_proxy,
                                  const TQueryParsingOption& query_parsing_option,
                                  const TOptimizationOption& optimization_option,
                                  const std::string& calcite_session_id) {
+  heavydb::telemetry::Span telemetry_span("Calcite RPC");
   query_state::Timer timer = query_state_proxy.createTimer(__func__);
   const auto& user_session_info = query_state_proxy->getConstSessionInfo();
   const auto& cat = user_session_info->getCatalog();

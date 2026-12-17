@@ -1,0 +1,376 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+quent: '0.2.0'
+model: HeavyDB
+doc: >
+  HeavyDB server, SQL execution, storage and Vega renderer telemetry.
+  Query-engine entities follow the Quent query-engine viewer contract.
+
+records:
+  EngineImplementationAttributes:
+    doc: Details about the HeavyDB build and capture configuration.
+    fields:
+      - name: { option: string }
+      - version: { option: string }
+      - custom_attributes: dynamic
+
+  EngineConfiguration:
+    doc: Configuration of the HeavyDB server process.
+    fields:
+      - workers: u64
+      - threads_per_worker: u64
+      - gpus_per_worker: u64
+      - num_workloads: u64
+      - num_queries: u64
+
+  Edge:
+    doc: A directed edge between two operator ports.
+    fields:
+      - source: { ref: Port }
+      - target: { ref: Port }
+
+  PlanParent:
+    doc: The query owning a plan and its optional predecessor plan.
+    fields:
+      - query_id: { scope-ref: Query }
+      - plan_id: { option: { ref: Plan } }
+
+entities:
+  Engine:
+    doc: The HeavyDB process and root of the reference tree.
+    events:
+      init:
+        attributes:
+          - implementation: EngineImplementationAttributes
+          - instance_name: { option: string }
+          - configuration: EngineConfiguration
+      exit: {}
+
+  Worker:
+    doc: The in-process worker hosting the SQL executor, imports and renderer.
+    events:
+      init:
+        attributes:
+          - parent_engine_id: { scope-ref: Engine }
+          - instance_name: string
+      exit: {}
+
+  Plan:
+    doc: A Calcite or HeavyDB relational DAG.
+    events:
+      declaration:
+        attributes:
+          - parent: PlanParent
+          - instance_name: string
+          - edges: { list: Edge }
+          - worker_id: { option: { ref: Worker } }
+
+  Operator:
+    doc: A node of a relational plan.
+    events:
+      declaration:
+        attributes:
+          - plan_id: { scope-ref: Plan }
+          - parent_operator_ids: { list: { ref: Operator } }
+          - instance_name: string
+          - type_name: string
+          - custom_attributes: dynamic
+      statistics:
+        attributes:
+          - custom_attributes: dynamic
+
+  Port:
+    doc: An input or output of an operator.
+    events:
+      declaration:
+        attributes:
+          - operator_id: { scope-ref: Operator }
+          - instance_name: string
+      statistics:
+        attributes:
+          - custom_attributes: dynamic
+
+  TaskExecutor:
+    doc: The process threads that emit operation intervals.
+    events:
+      declaration:
+        attributes:
+          - instance_name: string
+          - worker_id: { scope-ref: Worker }
+
+  Network:
+    doc: The network connecting an engine's workers.
+    events:
+      declaration:
+        attributes:
+          - instance_name: string
+          - engine_id: { scope-ref: Engine }
+
+  Gpu:
+    doc: A simulated GPU attached to a worker.
+    events:
+      declaration:
+        attributes:
+          - instance_name: string
+          - worker_id: { scope-ref: Worker }
+
+  HostMemory:
+    doc: Host memory owned by a worker.
+    resource:
+      - bytes: { kind: occupancy }
+    events:
+      declaration:
+        attributes:
+          - instance_name: string
+          - worker_id: { scope-ref: Worker }
+
+  Storage:
+    doc: Persistent storage owned by a worker.
+    resource:
+      - bytes: { kind: occupancy }
+    events:
+      declaration:
+        attributes:
+          - instance_name: string
+          - worker_id: { scope-ref: Worker }
+
+  GpuMemory:
+    doc: Device memory owned by a GPU.
+    resource:
+      - bytes: { kind: occupancy }
+    events:
+      declaration:
+        attributes:
+          - instance_name: string
+          - gpu_id: { scope-ref: Gpu }
+
+  TaskExecutorThread:
+    doc: A simulated CPU thread that executes tasks for a task executor.
+    resource: true
+    events:
+      declaration:
+        attributes:
+          - instance_name: string
+          - task_executor_id: { scope-ref: TaskExecutor }
+
+  StorageChannel:
+    doc: A worker-local channel transferring bytes between storage and host memory.
+    resource:
+      - bytes: { kind: rate }
+    events:
+      declaration:
+        attributes:
+          - instance_name: string
+          - worker_id: { scope-ref: Worker }
+
+  PcieChannel:
+    doc: A GPU-local channel transferring bytes between host and device memory.
+    resource:
+      - bytes: { kind: rate }
+    events:
+      declaration:
+        attributes:
+          - instance_name: string
+          - gpu_id: { scope-ref: Gpu }
+
+  NetworkChannel:
+    doc: An engine-network channel transferring bytes between workers.
+    resource:
+      - bytes: { kind: rate }
+    events:
+      declaration:
+        attributes:
+          - instance_name: string
+          - network_id: { scope-ref: Network }
+
+  Activity:
+    doc: A measured phase of request execution, optionally owned by a native plan operator.
+    events:
+      completed:
+        attributes:
+          - query_id: { scope-ref: Query }
+          - operator_id: { option: { ref: Operator } }
+          - parent_activity_id: { option: { ref: Activity } }
+          - instance_name: string
+          - queued_at_ns: { option: u64 }
+          - started_at_ns: { option: u64 }
+          - finished_at_ns: u64
+          - thread_id: u32
+          - custom_attributes: dynamic
+
+  ObservedDevice:
+    doc: A named process, GPU, or interconnect observed by HeavyDB.
+    events:
+      declaration:
+        attributes:
+          - worker_id: { scope-ref: Worker }
+          - instance_name: string
+          - gpu_index: { option: u32 }
+          - gpu_uuid: { option: string }
+
+  MemoryGauge:
+    doc: Resident memory, framebuffer, or an allocator pool capacity.
+    resource:
+      - bytes: { kind: occupancy }
+    events:
+      declaration:
+        attributes:
+          - device_id: { scope-ref: ObservedDevice }
+          - instance_name: string
+          - series_type: string
+      observed:
+        multi: true
+        attributes:
+          - bytes: u64
+          - start_ns: u64
+          - end_ns: u64
+
+  CpuActivity:
+    doc: CPU time per elapsed interval, in thousandths of a core.
+    resource:
+      - millicores: { kind: occupancy }
+    events:
+      declaration:
+        attributes:
+          - device_id: { scope-ref: ObservedDevice }
+          - instance_name: string
+          - series_type: string
+      observed:
+        multi: true
+        attributes:
+          - millicores: u64
+          - start_ns: u64
+          - end_ns: u64
+
+  GpuActivity:
+    doc: Device-wide percentage of time reported by NVML.
+    resource:
+      - percent: { kind: occupancy }
+    events:
+      declaration:
+        attributes:
+          - device_id: { scope-ref: ObservedDevice }
+          - instance_name: string
+          - series_type: string
+      observed:
+        multi: true
+        attributes:
+          - percent: u64
+          - start_ns: u64
+          - end_ns: u64
+
+  ByteChannel:
+    doc: A directed transfer, storage I/O, or cache-capacity accounting channel.
+    resource:
+      - bytes: { kind: rate }
+    events:
+      declaration:
+        attributes:
+          - device_id: { scope-ref: ObservedDevice }
+          - instance_name: string
+          - series_type: string
+          - source: { option: string }
+          - destination: { option: string }
+          - source_gpu: { option: u32 }
+          - destination_gpu: { option: u32 }
+      observed:
+        multi: true
+        attributes:
+          - bytes: u64
+          - start_ns: u64
+          - end_ns: u64
+      transferred:
+        multi: true
+        attributes:
+          - bytes: u64
+          - query_id: { option: { ref: Query } }
+          - operator_id: { option: { ref: Operator } }
+
+  PageFaultCounter:
+    doc: Major page faults attributed to the HeavyDB server process.
+    resource:
+      - faults: { kind: rate }
+    events:
+      declaration:
+        attributes:
+          - device_id: { scope-ref: ObservedDevice }
+          - instance_name: string
+          - series_type: string
+      observed:
+        multi: true
+        attributes:
+          - faults: u64
+          - start_ns: u64
+          - end_ns: u64
+
+  RenderRequest:
+    doc: Successful renderer output with dimensions and timings reported by HeavyDB.
+    events:
+      completed:
+        attributes:
+          - query_id: { scope-ref: Query }
+          - width_px: u32
+          - height_px: u32
+          - png_bytes: u64
+          - execution_ms: u64
+          - render_ms: u64
+
+fsms:
+  Query:
+    doc: A SQL, Vega render, or renderer hit-test request.
+    states:
+      init:
+        initial: true
+        attributes:
+          - instance_name: string
+          - engine_id: { scope-ref: Engine }
+          - workload: string
+          - query_index: u64
+        to: [planning]
+      planning:
+        to: [executing]
+      executing:
+        to: [done]
+      done: {}
+
+  Task:
+    doc: The host-side interval of an observed operation.
+    states:
+      queueing:
+        initial: true
+        attributes:
+          - instance_name: string
+          - operator_id: { scope-ref: Operator }
+        to: [allocating, exit]
+      allocating:
+        attributes:
+          - use_thread: { uses: TaskExecutorThread }
+        to: [computing, loading]
+      loading:
+        attributes:
+          - use_thread: { uses: TaskExecutorThread }
+          - use_storage_channel: { option: { uses: StorageChannel } }
+          - use_pcie_channel: { option: { uses: PcieChannel } }
+          - use_host_memory: { option: { uses: HostMemory } }
+          - use_gpu_memory: { option: { uses: GpuMemory } }
+        to: [computing, loading]
+      computing:
+        attributes:
+          - instance_name: string
+          - input_bytes: u64
+          - use_thread: { uses: TaskExecutorThread }
+          - use_host_memory: { option: { uses: HostMemory } }
+          - use_gpu_memory: { option: { uses: GpuMemory } }
+        to: [sending, spilling, exit]
+      spilling:
+        attributes:
+          - use_thread: { uses: TaskExecutorThread }
+          - use_storage_channel: { uses: StorageChannel }
+        to: [allocating]
+      sending:
+        attributes:
+          - use_thread: { uses: TaskExecutorThread }
+          - use_network_channel: { uses: NetworkChannel }
+        to: [queueing, exit]
+      exit: {}

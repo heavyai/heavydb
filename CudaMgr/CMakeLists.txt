@@ -10,3 +10,5 @@ else()
 endif()
 
 target_link_libraries(CudaMgr ${CUDA_LIBRARIES})
+
+target_link_libraries(CudaMgr HeavyDBQuent)

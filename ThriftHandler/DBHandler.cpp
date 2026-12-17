@@ -10,6 +10,8 @@
  */
 
 #include "DBHandler.h"
+
+#include "Quent/Telemetry.h"
 #include "TokenCompletionHints.h"
 
 #ifdef HAVE_PROFILER
@@ -1232,6 +1234,7 @@ void DBHandler::convertData(TQueryResult& _return,
                             const bool column_format,
                             const int32_t first_n,
                             const int32_t at_most_n) {
+  heavydb::telemetry::Span telemetry_span("Thrift result conversion");
   _return.execution_time_ms += result.getExecutionTime();
   if (result.empty()) {
     return;
@@ -1272,6 +1275,8 @@ void DBHandler::sql_execute(TQueryResult& _return,
                             const std::string& nonce,
                             const int32_t first_n,
                             const int32_t at_most_n) {
+  heavydb::telemetry::Request telemetry_request("SQL request", nonce);
+  heavydb::telemetry::Span telemetry_span("SQL request");
   heavyai::RequestInfo const request_info(session_id_or_json);
   SET_REQUEST_ID(request_info.requestId());
   const std::string exec_ra_prefix = "execute relalg";
@@ -1303,6 +1308,8 @@ void DBHandler::sql_execute(TQueryResult& _return,
                       at_most_n,
                       use_calcite);
     _return.total_time_ms += process_deferred_copy_from(request_info.sessionId());
+    telemetry_span.count("execution_ms", _return.execution_time_ms);
+    telemetry_span.count("server_ms", _return.total_time_ms);
     std::string debug_json = timer.stopAndGetJson();
     if (!debug_json.empty()) {
       _return.__set_debug(std::move(debug_json));
@@ -1334,6 +1341,8 @@ void DBHandler::sql_execute(ExecutionResult& _return,
                             const int32_t first_n,
                             const int32_t at_most_n,
                             lockmgr::LockedTableDescriptors& locks) {
+  heavydb::telemetry::Request telemetry_request("SQL execution result");
+  heavydb::telemetry::Span telemetry_span("SQL execution result");
   heavyai::RequestInfo const request_info(session_id_or_json);
   SET_REQUEST_ID(request_info.requestId());
   const std::string exec_ra_prefix = "execute relalg";
@@ -1420,6 +1429,8 @@ void DBHandler::sql_execute_df(TDataFrame& _return,
                                const int32_t device_id,
                                const int32_t first_n,
                                const TArrowTransport::type transport_method) {
+  heavydb::telemetry::Request telemetry_request("SQL Arrow request");
+  heavydb::telemetry::Span telemetry_span("SQL Arrow request");
   heavyai::RequestInfo const request_info(session_id_or_json);
   SET_REQUEST_ID(request_info.requestId());
   auto session_ptr = get_session_ptr(request_info.sessionId());
@@ -6627,6 +6638,7 @@ void DBHandler::sql_execute_impl(ExecutionResult& _return,
                                  const int32_t at_most_n,
                                  const bool use_calcite,
                                  lockmgr::LockedTableDescriptors& locks) {
+  heavydb::telemetry::Span telemetry_span("SQL planning, locks and dispatch");
   auto session_ptr = query_state_proxy->getConstSessionInfo();
   // System validation below may change cat.
   auto& cat = session_ptr->getCatalog();
@@ -6872,6 +6884,7 @@ void DBHandler::sql_execute_impl(ExecutionResult& _return,
                 const size_t executor_index,
                 std::string const& query_session,
                 std::string const& submitted_time_str) {
+              heavydb::telemetry::Span telemetry_span("Executor execution");
               // if we find proper filters we need to "re-execute" the query
               // with a modified query plan (i.e., which has pushdowned filter)
               // otherwise this trial just executes the query and keeps corresponding

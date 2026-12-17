@@ -11,6 +11,8 @@
 #include <queue>
 #include <thread>
 
+#include "Quent/Telemetry.h"
+
 /**
  * QueryDispatchQueue maintains a list of pending queries and dispatches those queries as
  * Executors become available
@@ -22,6 +24,7 @@ class QueryDispatchQueue {
         execute_rel_alg_task;
     std::string query_session;
     std::string submitted_time_str;
+    heavydb::telemetry::PendingTask telemetry_task;
 
     Task(std::unique_ptr<std::packaged_task<void(size_t, std::string, std::string)>>&&
              task,
@@ -49,8 +52,11 @@ class QueryDispatchQueue {
    */
   void submit(std::shared_ptr<Task> task, const bool is_update_delete) {
     if (workers_.size() == 1 && is_update_delete) {
+      heavydb::telemetry::PendingTask pending("Inline SQL dispatch");
       std::lock_guard<decltype(update_delete_mutex_)> update_delete_lock(
           update_delete_mutex_);
+      heavydb::telemetry::Span telemetry_run(&pending);
+      telemetry_run.count("executor_index", 2);
       CHECK(task);
       // We only have 1 worker. Run this task on the calling thread on a special, second
       // worker. The task is under the update delete lock, so we don't have to worry about
@@ -64,6 +70,7 @@ class QueryDispatchQueue {
 
     LOG(INFO) << "Dispatching query with " << queue_.size() << " queries in the queue.";
     queue_.push_back(task);
+    task->telemetry_task.enqueue("SQL dispatch");
     lock.unlock();
     cv_.notify_all();
   }
@@ -81,6 +88,8 @@ class QueryDispatchQueue {
         // entering the query execution logic, i.e., DBHandler::execute_rel_alg
         // or RelAlgExecutor::executeRelAlgQueryNoRetry
         it = queue_.erase(it);
+        heavydb::telemetry::Span telemetry_run(&task->telemetry_task);
+        telemetry_run.label("dispatch_reason", "interrupted");
         (*task->execute_rel_alg_task)(
             unitary_executor_id, task->query_session, task->submitted_time_str);
         num_erased_tasks++;
@@ -126,8 +135,12 @@ class QueryDispatchQueue {
                   << " queries in the queue.";
         // allow other threads to pick up tasks
         lock.unlock();
-        (*task->execute_rel_alg_task)(
-            worker_idx, task->query_session, task->submitted_time_str);
+        {
+          heavydb::telemetry::Span telemetry_run(&task->telemetry_task);
+          telemetry_run.count("executor_index", worker_idx);
+          (*task->execute_rel_alg_task)(
+              worker_idx, task->query_session, task->submitted_time_str);
+        }
         // wait for signal
         lock.lock();
         --num_running_workers_;

@@ -29,6 +29,7 @@ RenderCmdQueue::~RenderCmdQueue() {
 
 void RenderCmdQueue::submit(RenderFunc render_func, CleanupFunc clean_func) {
   if (std::this_thread::get_id() == executor_thread_id_) {
+    heavydb::telemetry::Span telemetry_run("Inline render command");
     ScopeGuard reset_renderer = [clean_func] {
       if (clean_func) {
         clean_func();
@@ -63,9 +64,9 @@ void RenderCmdQueue::submitToQueue(RenderFunc render_func, CleanupFunc clean_fun
 
   std::unique_lock<std::mutex> lock(end_command_mutex_);
   end_command_condv_.wait(
-      lock, [this, &cmd_id] { return finished_command_.id == cmd_id || !alive_; });
-  if (alive_ && finished_command_.err) {
-    std::rethrow_exception(finished_command_.err);
+      lock, [this, &cmd_id] { return finished_command_id_ == cmd_id || !alive_; });
+  if (alive_ && finished_command_error_) {
+    std::rethrow_exception(finished_command_error_);
   }
 }
 
@@ -73,10 +74,11 @@ void RenderCmdQueue::runNextRenderCommand() {
   std::unique_lock<std::mutex> lock(start_command_mutex_);
   start_command_condv_.wait(lock, [this] { return command_queue_.size() || !alive_; });
   if (alive_) {
-    auto command = command_queue_.front();
+    auto command = std::move(command_queue_.front());
     command_queue_.pop_front();
     logger::LocalIdsScopeGuard lisg = command.parent_thread_local_ids.setNewThreadId();
     try {
+      heavydb::telemetry::Span telemetry_run(&command.telemetry_task);
       ScopeGuard unset_renderer = [&command] {
         if (command.clean_func) {
           command.clean_func();
@@ -93,7 +95,8 @@ void RenderCmdQueue::runNextRenderCommand() {
 void RenderCmdQueue::addFinishedCommand(const RenderCmdQueue::RenderCommand& command) {
   {
     std::lock_guard<std::mutex> lock(end_command_mutex_);
-    finished_command_ = command;
+    finished_command_id_ = command.id;
+    finished_command_error_ = command.err;
   }
   end_command_condv_.notify_one();
 }
