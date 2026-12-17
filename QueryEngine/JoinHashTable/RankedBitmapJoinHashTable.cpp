@@ -27,6 +27,7 @@
 #include "Logger/Logger.h"
 #include "QueryEngine/CodeGenerator.h"
 #include "QueryEngine/DataRecycler/HashtableRecycler.h"
+#include "QueryEngine/EquiJoinCondition.h"
 #include "QueryEngine/Execute.h"
 #include "QueryEngine/ExpressionRewrite.h"
 #ifdef HAVE_CUDA
@@ -69,6 +70,29 @@ void mark_ranked_bitmap_cache_key_for_tables(
   }
   RankedBitmapJoinHashTable::getHashTableCache()->addQueryPlanDagForTableKeys(key,
                                                                               table_keys);
+}
+
+// A stored fixed-width BIGINT is sign-extended to its logical i64 value on
+// load. A materialized build key already has that representation.
+bool is_fixed_bigint_probe_decode(const Analyzer::UOper* cast,
+                                  const Analyzer::Expr* rhs) {
+  if (!cast || cast->get_optype() != kCAST) {
+    return false;
+  }
+  const auto probe = dynamic_cast<const Analyzer::ColumnVar*>(cast->get_operand());
+  const auto build = dynamic_cast<const Analyzer::ColumnVar*>(rhs);
+  if (!probe || !build || probe->getTableKey().table_id <= 0 ||
+      build->getTableKey().table_id >= 0 ||
+      probe->get_rte_idx() >= build->get_rte_idx()) {
+    return false;
+  }
+  const auto& src = probe->get_type_info();
+  const auto& dst = cast->get_type_info();
+  return src.get_type() == kBIGINT && src.get_notnull() &&
+         src.get_compression() == kENCODING_FIXED && src.get_comp_param() == 32 &&
+         src.get_size() == 4 && dst.get_type() == kBIGINT && dst.get_notnull() &&
+         dst.get_compression() == kENCODING_NONE && dst.get_size() == 8 &&
+         dst == build->get_type_info();
 }
 
 bool supported_ranked_bitmap_type(const SQLTypeInfo& ti) {
@@ -1338,8 +1362,16 @@ std::shared_ptr<RankedBitmapJoinHashTable> RankedBitmapJoinHashTable::getInstanc
   if (!IS_EQUIVALENCE(condition->get_optype()) || condition->get_optype() == kBW_EQ) {
     throw HashJoinFail("Ranked bitmap join only supports regular equality predicates");
   }
-  if (dynamic_cast<const Analyzer::UOper*>(condition->get_left_operand()) ||
-      dynamic_cast<const Analyzer::UOper*>(condition->get_right_operand())) {
+  const auto lhs = condition->get_left_operand();
+  const auto rhs = condition->get_right_operand();
+  const auto left_cast = dynamic_cast<const Analyzer::UOper*>(lhs);
+  const auto right_cast = dynamic_cast<const Analyzer::UOper*>(rhs);
+  // Preserve the original layout choice for explicitly size-limited builds.
+  if ((left_cast || right_cast) &&
+      (memory_level != Data_Namespace::GPU_LEVEL || !g_enable_join_key_normalization ||
+       query_hint.isHintRegistered(QueryHint::kMaxJoinHashTableSize) ||
+       !(is_fixed_bigint_probe_decode(left_cast, rhs) ||
+         is_fixed_bigint_probe_decode(right_cast, lhs)))) {
     throw HashJoinFail("Ranked bitmap join does not support casted join keys");
   }
   const auto normalized =

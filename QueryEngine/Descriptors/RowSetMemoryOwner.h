@@ -665,4 +665,5 @@ class RowSetMemoryOwner final : public SimpleAllocator, boost::noncopyable {
 
   friend class ResultSet;
   friend class QueryExecutionContext;
+  friend class Select_RankedBitmapDecodesFixedProbeAgainstMaterializedKeys_Test;
 };
