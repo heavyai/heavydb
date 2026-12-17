@@ -121,6 +121,46 @@ TEST_F(StringDictionaryTest, LikeCacheSharesResultsPerGeneration) {
             string_dict.getLikeShared<int64_t>("%a%", false, false, '\\', 2));
 }
 
+TEST_F(StringDictionaryProxyTest, TranslationRespectsVisibleDestinationGeneration) {
+  ScopeGuard restore = [fast = g_enable_fast_string_op_translation] {
+    g_enable_fast_string_op_translation = fast;
+  };
+  const DictRef key(1, 101);
+  auto dict = std::make_shared<StringDictionary>(key, "", true, false);
+  ASSERT_EQ(0, dict->getOrAdd("def"));
+  ASSERT_EQ(1, dict->getOrAdd("fed"));
+  const StringOps_Namespace::StringOps reverse({StringOps_Namespace::StringOpInfo(
+      SqlStringOpKind::REVERSE, SQLTypeInfo(kTEXT), {})});
+  for (bool fast : {false, true}) {
+    g_enable_fast_string_op_translation = fast;
+    StringDictionaryProxy earlier(dict, key, 1);
+    const auto missing =
+        earlier.buildIntersectionTranslationMapToOtherProxy(&earlier, reverse);
+    EXPECT_EQ(StringDictionary::INVALID_STR_ID, missing[0]);
+    EXPECT_EQ(1u, missing.numUntranslatedStrings());
+    const auto old = earlier.buildUnionTranslationMapToOtherProxy(&earlier, reverse);
+    EXPECT_LT(old[0], StringDictionary::INVALID_STR_ID);
+    EXPECT_NO_THROW(EXPECT_EQ("fed", earlier.getString(old[0])));
+    const auto present =
+        earlier.buildIntersectionTranslationMapToOtherProxy(&earlier, reverse);
+    EXPECT_EQ(old[0], present[0]);
+    StringDictionaryProxy current(dict, key, 2);
+    const auto now = current.buildUnionTranslationMapToOtherProxy(&current, reverse);
+    EXPECT_EQ(1, now[0]);
+    EXPECT_EQ(0, now[1]);
+
+    const DictRef dst_key(1, 102);
+    auto dst = std::make_shared<StringDictionary>(dst_key, "", true, false);
+    dst->getOrAdd("fed");
+    dst->getOrAdd("def");
+    StringDictionaryProxy partial(dst, dst_key, 1);
+    const auto plain = current.buildIntersectionTranslationMapToOtherProxy(&partial, {});
+    EXPECT_EQ(StringDictionary::INVALID_STR_ID, plain[0]);
+    EXPECT_EQ(0, plain[1]);
+    EXPECT_EQ(1u, plain.numUntranslatedStrings());
+  }
+}
+
 TEST_F(StringDictionaryProxyTest, PatternCachesRespectVisibleGeneration) {
   ScopeGuard restore_threads = [old = g_cpu_threads_override] {
     g_cpu_threads_override = old;
