@@ -7,6 +7,10 @@
 #include "Shared/ScalableDecimalOps.h"
 #include "Shared/scope.h"
 
+#ifdef HAVE_CUDA
+#include "CudaMgr/CudaMgr.h"
+#endif
+
 #include <gtest/gtest.h>
 #include <rapidjson/document.h>
 #include <array>
@@ -21,6 +25,7 @@ extern bool g_allow_cpu_retry;
 extern bool g_allow_query_step_cpu_retry;
 extern bool g_use_query_resultset_cache;
 extern bool g_enable_result_reduction_pipeline;
+extern int g_max_num_gpu_per_query;
 
 namespace {
 using QR = QueryRunner::QueryRunner;
@@ -556,6 +561,323 @@ void expectProductAvgLayout(const ResultSet& r, size_t col, int scale) {
   if (g_enable_scalable_decimal_ops) {
     ASSERT_EQ(scale, target.wide_decimal_source_scale);
   }
+}
+
+TEST_P(DecimalProduct, BoundedProductPartialsKeepIndependentCounts) {
+  ddl("CREATE TABLE decimal_product_review "
+      "(a DECIMAL(9,2), b DECIMAL(9,1), c DECIMAL(6,2)) WITH (fragment_size=321);");
+  const auto copies = [&](const std::string& tuple, size_t n) {
+    std::string rows = tuple;
+    for (size_t i = 1; i < n; ++i) {
+      rows += "," + tuple;
+    }
+    insert(rows);
+  };
+  const bool wide = g_enable_scalable_decimal_ops;
+  // A single warp gives each lane ten consecutive-stride products in the full
+  // fragment. Ten of the ON terms exceed int64 even though each term fits.
+  const std::string sql =
+      "SELECT /*+ cuda_block_size(32), cuda_grid_size_multiplier(0.0001) */ "
+      "SUM(a*b), AVG(CAST(a*c AS DECIMAL(15,2))), COUNT(*), MIN(a*b), MAX(a*b), "
+      "AVG(a*b), SUM(CAST(a*c AS DECIMAL(15,2))) FROM decimal_product_review;";
+  copies("(2,NULL,-0.50)", 321);
+  {
+    const auto r = query(sql);
+    for (size_t i : {0u, 6u}) {
+      ASSERT_EQ(wide ? WideDecimalLayout::Sum256 : WideDecimalLayout::None,
+                r->getTargetInfos().at(i).wide_decimal_layout);
+    }
+    ASSERT_NO_FATAL_FAILURE(expectProductAvgLayout(*r, 1, 2));
+    ASSERT_NO_FATAL_FAILURE(expectProductAvgLayout(*r, 5, 3));
+    const auto row = r->getNextRow(false, false);
+    ASSERT_EQ(7u, row.size());
+    for (size_t i : {0u, 3u, 4u}) {
+      expectCoefficient(row[i], r->getColType(i), 0, 0, true);
+    }
+    EXPECT_DOUBLE_EQ(-1., v<double>(row[1]));
+    EXPECT_EQ(321, v<int64_t>(row[2]));
+    EXPECT_EQ(NULL_DOUBLE, v<double>(row[5]));
+    expectCoefficient(row[6], r->getColType(6), uint64_t(-32100), UINT64_MAX);
+    EXPECT_TRUE(r->getNextRow(false, false).empty());
+  }
+
+  copies(wide ? "(9900000.00,99000000.0,0.01)" : "(99.00,990.0,0.01)", 320);
+  insert("(NULL,1,1),(1.25,-2,0.02),(NULL,1,1),(0,1,NULL)");
+  const auto td = QR::get()->getCatalog()->getMetadataForTable("decimal_product_review");
+  ASSERT_TRUE(td && td->fragmenter);
+  ASSERT_EQ(3u, td->fragmenter->getNumFragments());
+  const auto r = query(sql);
+  const auto row = r->getNextRow(false, false);
+  ASSERT_EQ(7u, row.size());
+  // At scale 3: 320 * (990000000^2) - 2500 = 17*2^64 + 37350746937620028.
+  // OFF instead uses 9900^2; neither its terms nor its sum can overflow.
+  ASSERT_EQ(3, r->getColType(0).get_scale());
+  expectCoefficient(row[0],
+                    r->getColType(0),
+                    wide ? UINT64_C(37350746937620028) : UINT64_C(31363197500),
+                    wide ? 17 : 0,
+                    false,
+                    wide);
+  // The a*c tail rounds 0.025 to 0.03 per row. The denominators differ:
+  // 642 valid a*c products, but only 322 valid a*b products (including zero).
+  const int64_t cents = 320 * (wide ? INT64_C(9900000) : 99) - 32100 + 3;
+  EXPECT_DOUBLE_EQ(cents / 64200., v<double>(row[1]));
+  EXPECT_EQ(645, v<int64_t>(row[2]));
+  expectCoefficient(row[3], r->getColType(3), uint64_t(-2500), UINT64_MAX);
+  expectCoefficient(
+      row[4], r->getColType(4), wide ? UINT64_C(980100000000000000) : UINT64_C(98010000));
+  EXPECT_DOUBLE_EQ(wide ? 974012422360248.5 : 97401.23447204969, v<double>(row[5]));
+  ASSERT_EQ(2, r->getColType(6).get_scale());
+  expectCoefficient(
+      row[6], r->getColType(6), uint64_t(cents), cents < 0 ? UINT64_MAX : 0);
+  EXPECT_TRUE(r->getNextRow(false, false).empty());
+}
+
+TEST_P(DecimalProduct, GroupedProductPeerCountsStraddleSignedLimit) {
+  ddl("CREATE TABLE decimal_product_review (g INT NOT NULL, a DECIMAL(9,2), "
+      "b DECIMAL(9,1)) WITH (fragment_size=32);");
+  const bool wide = g_enable_scalable_decimal_ops;
+  const std::string operands = wide ? "9900000.00,99000000.0" : "99.00,990.0";
+  const std::string sql =
+      "SELECT /*+ cuda_block_size(32), cuda_grid_size_multiplier(0.0001) */ "
+      "g, SUM(a*b), AVG(a*b), COUNT(*) FROM decimal_product_review GROUP BY g;";
+  insert("(4,0,1)");
+  {
+    const auto r = query(sql);
+    ASSERT_EQ(wide ? WideDecimalLayout::Sum256 : WideDecimalLayout::None,
+              r->getTargetInfos().at(1).wide_decimal_layout);
+    ASSERT_NO_FATAL_FAILURE(expectProductAvgLayout(*r, 2, 3));
+  }
+  // The first warp has nine interleaved negative peers, ten positive peers,
+  // twelve NULLs and one valid zero. Nine full-magnitude terms fit int64.
+  std::string rows;
+  for (int i = 0; i < 9; ++i) {
+    rows += "(1,-" + operands + "),(2," + operands + "),";
+  }
+  rows += "(2," + operands + ")";
+  for (int i = 0; i < 12; ++i) {
+    rows += ",(3,NULL,1)";
+  }
+  insert(rows);
+  insert("(1,.01,.1),(2,-.01,.1),(3,1,NULL),(4,NULL,1)");
+  const auto r = query(sql);
+  ASSERT_EQ(3, r->getColType(1).get_scale());
+  const uint64_t term = wide ? UINT64_C(980100000000000000) : UINT64_C(98010000);
+  const auto positive = 10 * term - 1;
+  const auto negative = 1 - 9 * static_cast<int64_t>(term);
+  const std::array<uint64_t, 4> low_words{uint64_t(negative), positive, 0, 0};
+  const std::array<double, 4> averages{
+      negative / 10000., positive / 11000., NULL_DOUBLE, 0.};
+  const std::array<int, 4> counts{10, 11, 13, 2};
+  std::set<int64_t> groups;
+  for (int i = 0; i < 4; ++i) {
+    const auto row = r->getNextRow(false, false);
+    ASSERT_EQ(4u, row.size());
+    const auto g = v<int64_t>(row[0]);
+    ASSERT_TRUE(g >= 1 && g <= 4 && groups.insert(g).second) << g;
+    expectCoefficient(row[1],
+                      r->getColType(1),
+                      low_words[g - 1],
+                      g == 1 ? UINT64_MAX : 0,
+                      g == 3,
+                      wide);
+    EXPECT_DOUBLE_EQ(averages[g - 1], v<double>(row[2])) << g;
+    EXPECT_EQ(counts[g - 1], v<int64_t>(row[3])) << g;
+  }
+  EXPECT_TRUE(r->getNextRow(false, false).empty());
+}
+
+TEST_P(DecimalProduct, ScalarProductMultifragPartialsPreserveLanes) {
+  ddl("CREATE TABLE decimal_product_review "
+      "(a DECIMAL(18,0), b DECIMAL(18,0), c DECIMAL(18,0), d DECIMAL(18,0)) "
+      "WITH (fragment_size=4);");
+  // Every target must be a marked scalar SUM or AVG for the GPU fast path.
+  const std::string sql =
+      "SELECT /*+ cuda_block_size(32), cuda_grid_size_multiplier(0.0001) */ "
+      "SUM(a*b), AVG(a*c), SUM(a*d), AVG(b*d) FROM decimal_product_review;";
+  const bool wide = g_enable_scalable_decimal_ops;
+  insert("(3,2,NULL,NULL)");
+  {
+    const auto r = query(sql);
+    ASSERT_EQ(4u, r->getTargetInfos().size());
+    for (size_t i : {0u, 2u}) {
+      ASSERT_EQ(wide ? WideDecimalLayout::Sum256 : WideDecimalLayout::None,
+                r->getTargetInfos()[i].wide_decimal_layout);
+    }
+    ASSERT_NO_FATAL_FAILURE(expectProductAvgLayout(*r, 1, 0));
+    ASSERT_NO_FATAL_FAILURE(expectProductAvgLayout(*r, 3, 0));
+  }
+  // W = A*B = 2^64-1 (255 in legacy mode). For even/odd fragment assignment,
+  // the SUM partials are 2W+6 and -W+33; AVG numerators are W+15 and -W+26
+  // with counts 2 and 4. Combining device averages or dropping a carry is wrong.
+  const std::string a = wide ? "4294967295" : "15";
+  const std::string b = wide ? "4294967297" : "17";
+  const std::string twice_b = wide ? "8589934594" : "34";
+  insert("(" + a + "," + twice_b + "," + b + ",NULL),(5,NULL,3,NULL),(NULL,3,4,NULL)");
+  insert("(-" + a + "," + twice_b + "," + b +
+         ",NULL),(7,3,2,NULL),"
+         "(11,2,NULL,NULL),(0,NULL,3,1)");
+  insert("(NULL,NULL,NULL,NULL),(NULL,2,3,NULL),(1,NULL,NULL,NULL),(NULL,4,5,NULL)");
+  insert("(2,-5,6,NULL),(" + a + "," + b + ",NULL,NULL),(1,NULL,NULL,NULL)");
+  const auto* td = QR::get()->getCatalog()->getMetadataForTable("decimal_product_review");
+  ASSERT_TRUE(td && td->fragmenter);
+  const auto input = td->fragmenter->getFragmentsForQuery();
+  std::vector<size_t> fragment_rows;
+  for (const auto& fragment : input.fragments) {
+    fragment_rows.push_back(fragment.getPhysicalNumTuples());
+  }
+  ASSERT_EQ((std::vector<size_t>{4, 4, 4, 3}), fragment_rows);
+
+  const auto dt = GetParam();
+  ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline,
+                        devices = g_max_num_gpu_per_query] {
+    g_enable_result_reduction_pipeline = pipeline;
+    g_max_num_gpu_per_query = devices;
+  };
+  const auto check = [&](bool multifrag, bool pipeline, int gpu_count) {
+    SCOPED_TRACE(::testing::Message() << "multifrag=" << multifrag << " pipeline="
+                                      << pipeline << " GPUs=" << gpu_count);
+    g_enable_result_reduction_pipeline = pipeline;
+    if (dt == ExecutorDeviceType::GPU) {
+      g_max_num_gpu_per_query = gpu_count;
+    }
+    auto eo = QR::defaultExecutionOptionsForRunSQL();
+    eo.allow_multifrag = multifrag;
+    LOG(INFO) << "Scalar decimal partials: scalable=" << wide
+              << " multifrag=" << multifrag << " pipeline=" << pipeline
+              << " GPUs=" << gpu_count;
+    const auto r = QR::get()->runSQL(sql, CompilationOptions::defaults(dt), eo);
+    const auto row = r->getNextRow(false, false);
+    ASSERT_EQ(4u, row.size());
+    expectCoefficient(
+        row[0], r->getColType(0), wide ? 38 : 294, wide ? 1 : 0, false, wide);
+    EXPECT_DOUBLE_EQ(41. / 6., v<double>(row[1]));
+    expectCoefficient(row[2], r->getColType(2), 0, 0, false, wide);
+    EXPECT_EQ(NULL_DOUBLE, v<double>(row[3]));
+    EXPECT_TRUE(r->getNextRow(false, false).empty());
+  };
+  const int gpu_count = dt == ExecutorDeviceType::GPU ? 1 : 0;
+  ASSERT_NO_FATAL_FAILURE(check(false, true, gpu_count));
+  ASSERT_NO_FATAL_FAILURE(check(true, false, gpu_count));
+  ASSERT_NO_FATAL_FAILURE(check(true, true, gpu_count));
+#ifdef HAVE_CUDA
+  if (dt == ExecutorDeviceType::GPU &&
+      QR::get()->getCatalog()->getDataMgr().getCudaMgr()->getDeviceCount() >= 2) {
+    ASSERT_NO_FATAL_FAILURE(check(true, true, 2));
+  }
+#endif
+}
+
+TEST_P(DecimalProduct, ScalarProductMergePreservesEveryFragmentContribution) {
+  REQUIRE_SCALABLE_DECIMAL_OPS();
+  if (GetParam() != ExecutorDeviceType::GPU) {
+    GTEST_SKIP() << "Exercises GPU scalar reductions";
+  }
+  ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline] {
+    g_enable_result_reduction_pipeline = pipeline;
+  };
+  g_enable_result_reduction_pipeline = true;
+  ddl("CREATE TABLE decimal_product_review (a DECIMAL(18,0), b DECIMAL(18,0), "
+      "c DECIMAL(18,0)) WITH (fragment_size=8);");
+  auto eo = QR::defaultExecutionOptionsForRunSQL();
+  eo.allow_multifrag = true;
+  const auto run = [&] {
+    return QR::get()->runSQL(
+        "SELECT /*+ cuda_block_size(32), cuda_grid_size_multiplier(0.0001) */ "
+        "SUM(a*b), AVG(a*c) FROM decimal_product_review;",
+        CompilationOptions::defaults(GetParam()),
+        eo);
+  };
+  insert("(1,1,1)");
+  {
+    const auto r = run();
+    ASSERT_EQ(WideDecimalLayout::Sum256, r->getTargetInfos().at(0).wide_decimal_layout);
+    ASSERT_NO_FATAL_FAILURE(expectProductAvgLayout(*r, 1, 0));
+  }
+  // Each of 14 full fragments supplies +/-2^64, its own low bit, and 0..6
+  // extra non-NULL zeros for AVG. Fragment 0's low bit was inserted above.
+  std::string rows;
+  for (unsigned i = 0; i < 14; ++i) {
+    const std::string factor = (i % 7) % 2 ? "-4294967296" : "4294967296";
+    rows += "(4294967296," + factor + "," + factor + "),";
+    if (i != 0) {
+      const auto bit = std::to_string(1u << i);
+      rows += "(1," + bit + "," + bit + "),";
+    }
+    for (unsigned j = 0; j < 6; ++j) {
+      rows += j < i % 7 ? "(0,NULL,1)," : "(0,NULL,NULL),";
+    }
+  }
+  // The short tail subtracts 2^64 from SUM, 2*2^64 from AVG's numerator.
+  insert(rows + "(4294967296,-4294967296,-8589934592),(1,16384,NULL)");
+  const auto* td = QR::get()->getCatalog()->getMetadataForTable("decimal_product_review");
+  ASSERT_TRUE(td && td->fragmenter);
+  ASSERT_EQ(15u, td->fragmenter->getNumFragments());
+  LOG(INFO) << "Scalar decimal fragment contributions: fragments=15 gpu_limit="
+            << g_max_num_gpu_per_query;
+  const auto r = run();
+  const auto row = r->getNextRow(false, false);
+  ASSERT_EQ(2u, row.size());
+  // SUM = 2^64 + (2^15-1); AVG numerator = 2^14-1, count = 2*(2+...+8)+1.
+  expectCoefficient(row[0], r->getColType(0), 32767, 1, false, true);
+  EXPECT_DOUBLE_EQ(16383. / 71., v<double>(row[1]));
+  EXPECT_TRUE(r->getNextRow(false, false).empty());
+}
+
+TEST_P(DecimalProduct, MixedTripleProductsKeepWideFallback) {
+  ddl("CREATE TABLE decimal_product_review (id INT NOT NULL, x DECIMAL(18,2), "
+      "y DECIMAL(18,2), z DECIMAL(3,0)) WITH (fragment_size=4);");
+  const bool wide = g_enable_scalable_decimal_ops;
+  const std::string select =
+      "SELECT /*+ cuda_block_size(1), cuda_grid_size_multiplier(0.0001) */ "
+      "SUM(x*y*z), AVG(x*y*z), MIN(x*y*z), MAX(x*y*z), COUNT(*) "
+      "FROM decimal_product_review";
+  insert("(1,.01,.02,3)");
+  {
+    const auto r = query(select + ";");
+    ASSERT_EQ(wide ? WideDecimalLayout::Sum256 : WideDecimalLayout::None,
+              r->getTargetInfos().at(0).wide_decimal_layout);
+    ASSERT_NO_FATAL_FAILURE(expectProductAvgLayout(*r, 1, 4));
+  }
+  // The first four rows mix 6, 2^65, NULL, and zero in unscaled units.
+  // For the zero row the first multiply alone overflows int64; it must
+  // still contribute to the AVG count. OFF substitutes small factors.
+  insert(wide ? "(2,42949672.96,42949672.96,2),(3,NULL,.02,3),"
+                "(4,42949672.96,42949672.96,0),(5,-42949672.95,42949672.96,2),"
+                "(6,4000000000000000.00,.01,-1)"
+              : "(2,.16,.16,2),(3,NULL,.02,3),(4,.16,.16,0),(5,-.15,.16,2),"
+                "(6,40.00,.01,-1)");
+  insert("(7,0,.01,NULL),(8,-.01,.02,3)");
+  {
+    const auto r = query(select + " WHERE id <= 4;");
+    const auto row = r->getNextRow(false, false);
+    ASSERT_EQ(5u, row.size());
+    expectCoefficient(
+        row[0], r->getColType(0), wide ? 6 : 518, wide ? 2 : 0, false, wide);
+    EXPECT_DOUBLE_EQ((wide ? 0x1p65 + 6. : 518.) / 30000., v<double>(row[1]));
+    expectCoefficient(row[2], r->getColType(2), 0);
+    expectCoefficient(
+        row[3], r->getColType(3), wide ? 0 : 512, wide ? 2 : 0, false, wide);
+    EXPECT_EQ(4, v<int64_t>(row[4]));
+    EXPECT_TRUE(r->getNextRow(false, false).empty());
+  }
+  // Mixing in -2^65 + 2^33 leaves a nonzero residual. The next term,
+  // -4*10^17, fits int64 but exceeds the preferred block's magnitude bound.
+  const int64_t sum = wide ? INT64_C(8589934592) - INT64_C(400000000000000000) : -3968;
+  const auto r = query(select + ";");
+  const auto row = r->getNextRow(false, false);
+  ASSERT_EQ(5u, row.size());
+  expectCoefficient(row[0], r->getColType(0), uint64_t(sum), UINT64_MAX);
+  EXPECT_DOUBLE_EQ(sum / 60000., v<double>(row[1]));
+  expectCoefficient(row[2],
+                    r->getColType(2),
+                    wide ? UINT64_C(8589934592) : uint64_t(-4000),
+                    wide ? UINT64_MAX - 1 : UINT64_MAX,
+                    false,
+                    wide);
+  expectCoefficient(row[3], r->getColType(3), wide ? 0 : 512, wide ? 2 : 0, false, wide);
+  EXPECT_EQ(8, v<int64_t>(row[4]));
+  EXPECT_TRUE(r->getNextRow(false, false).empty());
 }
 
 TEST_P(DecimalProduct, ProductAvgGlobalNumeratorAndNulls) {

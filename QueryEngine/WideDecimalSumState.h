@@ -122,6 +122,30 @@ HOST DEVICE inline void merge_private(const Slots dst, const Partial src) {
   }
 }
 
+// CPU dispatch need not give a grouped result slot a unique writer. Mix with
+// full-width merges using the same atomic limb protocol; propagate only the
+// carry or borrow belonging to this fetch-add, never a later writer's value.
+template <CountPolicy policy>
+HOST DEVICE inline void add_i64_shared(const Slots dst, const uint64_t coefficient) {
+  if (coefficient) {
+    const auto before = detail::fetch_add(dst.words[0], coefficient);
+    const bool negative = coefficient >> 63;
+    if ((before + coefficient < before) != negative) {
+      for (unsigned i = 1; i < 4; ++i) {
+        const auto old = detail::fetch_add(dst.words[i], negative ? UINT64_MAX : 1);
+        if (negative ? old != 0 : old != UINT64_MAX) {
+          break;
+        }
+      }
+    }
+  }
+  if constexpr (policy == CountPolicy::Rows) {
+    detail::fetch_add(dst.seen, 1);
+  } else {
+    detail::mark_seen(dst.seen);
+  }
+}
+
 template <CountPolicy policy = CountPolicy::Presence>
 HOST DEVICE inline void merge_strided_shared(uint64_t* dst,
                                              const std::size_t dst_stride,

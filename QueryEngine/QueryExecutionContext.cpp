@@ -8,6 +8,7 @@
 #include "Descriptors/QueryMemoryDescriptor.h"
 #include "DeviceKernel.h"
 #include "Execute.h"
+#include "GpuInitGroups.h"
 #include "InPlaceSort.h"
 #include "QueryEngine.h"
 #include "QueryMemoryInitializer.h"
@@ -499,8 +500,15 @@ std::vector<int64_t*> QueryExecutionContext::launchGpuCode(
     // in the lifetime of (potentially multi-fragment) kernel execution.
     // We can reduce these intermediate results internally in the device and hence have
     // only one result per device, if GPU shared memory optimizations are enabled.
+    const auto lanes = size_t(block_size_x) * grid_size_x;
     const auto num_results_per_agg_col =
-        shared_memory_size ? 1 : block_size_x * grid_size_x * num_fragments;
+        compilation_result.nonGroupedGpuPartialCount(lanes, num_fragments);
+    if (compilation_result.gpu_decimal_reduction ==
+            GpuDecimalReduction::SharedLanesAcrossFragments &&
+        num_fragments > 1) {
+      VLOG(1) << "Compact GPU decimal partials: fragments=" << num_fragments
+              << ", lanes=" << lanes << ", entries=" << num_results_per_agg_col;
+    }
     const auto output_buffer_size_per_agg = num_results_per_agg_col * sizeof(int64_t);
     if (ra_exe_unit.estimator) {
       estimator_result_set_.reset(
@@ -589,13 +597,45 @@ std::vector<int64_t*> QueryExecutionContext::launchGpuCode(
       estimator_result_set_->syncEstimatorBuffer();
       return {};
     }
-    for (size_t i = 0; i < agg_col_count; ++i) {
-      int64_t* host_out_vec = new int64_t[num_results_per_agg_col];
-      device_allocator_->copyFromDevice(host_out_vec,
-                                        out_vec_dev_buffers[i],
-                                        output_buffer_size_per_agg,
-                                        "Query output buffer device ptrs");
-      out_vec.push_back(host_out_vec);
+    if (compilation_result.reduceDecimalOnDevice(num_fragments)) {
+#ifdef HAVE_CUDA
+      CHECK_EQ(agg_col_count, ra_exe_unit.target_exprs.size() * 5);
+      auto* totals = device_allocator_->alloc(agg_col_count * sizeof(uint64_t));
+      for (size_t i = 0; i < ra_exe_unit.target_exprs.size(); ++i) {
+        const auto* agg =
+            static_cast<const Analyzer::AggExpr*>(ra_exe_unit.target_exprs[i]);
+        reduce_wide_decimal_partials_on_device(
+            reinterpret_cast<const uint64_t* const*>(out_vec_dev_ptr) + 5 * i,
+            num_results_per_agg_col,
+            reinterpret_cast<uint64_t*>(totals) + 5 * i,
+            agg->get_aggtype() == kAVG,
+            cuda_stream);
+      }
+      // This host copy is ordered after the reduction on the query stream.
+      std::vector<int64_t> host_totals(agg_col_count);
+      device_allocator_->copyFromDevice(reinterpret_cast<int8_t*>(host_totals.data()),
+                                        totals,
+                                        host_totals.size() * sizeof(int64_t),
+                                        "Device-reduced wide decimal totals");
+      for (const auto word : host_totals) {
+        out_vec.push_back(new int64_t[1]{word});
+      }
+      VLOG(1) << "GPU decimal device reduction: device=" << device_id
+              << ", fragments=" << num_fragments
+              << ", input_lanes=" << num_results_per_agg_col
+              << ", result_words=" << agg_col_count;
+#else
+      UNREACHABLE();
+#endif
+    } else {
+      for (size_t i = 0; i < agg_col_count; ++i) {
+        int64_t* host_out_vec = new int64_t[num_results_per_agg_col];
+        device_allocator_->copyFromDevice(host_out_vec,
+                                          out_vec_dev_buffers[i],
+                                          output_buffer_size_per_agg,
+                                          "Query output buffer device ptrs");
+        out_vec.push_back(host_out_vec);
+      }
     }
   }
   const auto count_distinct_bitmap_device_mem =

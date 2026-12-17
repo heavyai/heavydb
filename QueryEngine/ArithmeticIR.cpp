@@ -38,37 +38,51 @@ void collect_decimal_factors(const Analyzer::Expr* expr,
     factors.push_back(expr);
   }
 }
-}  // namespace
+struct DecimalFactors {
+  std::vector<llvm::Value*> values;
+  llvm::Value* valid;
+};
 
-decimal_product_ir::Term CodeGenerator::codegenWideDecimalTerm(
-    const Analyzer::BinOper* bin,
-    const CompilationOptions& co) {
+DecimalFactors decode_factors(CodeGenerator& generator,
+                              llvm::IRBuilder<>& b,
+                              const Analyzer::BinOper* bin,
+                              const CompilationOptions& co) {
   if (!bin || bin->get_optype() != kWIDE_DECIMAL_PRODUCT ||
       !Analyzer::BinOper::supports_wide_decimal_product(bin->get_left_operand(),
                                                         bin->get_right_operand())) {
     throw std::invalid_argument("Expected a supported exact wide decimal product");
   }
-  auto& b = cgen_state_->ir_builder_;
   std::vector<const Analyzer::Expr*> factors;
   collect_decimal_factors(bin, factors);
-  llvm::Value* valid = b.getTrue();
-  llvm::Value* value = nullptr;
-  unsigned bits = 0;
+  DecimalFactors decoded{{}, b.getTrue()};
   for (const auto factor : factors) {
-    const auto lv = codegen(factor, true, co);
+    const auto lv = generator.codegen(factor, true, co);
     if (lv.size() != 1 || lv[0]->getType() != b.getInt64Ty()) {
       throw std::runtime_error("Expected a decoded i64 decimal product factor");
     }
     if (!factor->get_type_info().get_notnull()) {
-      valid = b.CreateAnd(valid, b.CreateICmpNE(lv[0], b.getInt64(INT64_MIN)));
+      decoded.valid =
+          b.CreateAnd(decoded.valid, b.CreateICmpNE(lv[0], b.getInt64(INT64_MIN)));
     }
+    decoded.values.push_back(lv[0]);
+  }
+  return decoded;
+}
+
+decimal_product_ir::Term exact_product(llvm::IRBuilder<>& b,
+                                       const DecimalFactors& inputs) {
+  llvm::Value* value = nullptr;
+  unsigned bits = 0;
+  for (const auto factor : inputs.values) {
     bits += 64;
     auto* ty = b.getIntNTy(bits);
     // The exact product of n signed i64 inputs fits in 64*n signed bits.
-    value = value ? b.CreateMul(b.CreateSExt(value, ty), b.CreateSExt(lv[0], ty)) : lv[0];
+    value =
+        value ? b.CreateMul(b.CreateSExt(value, ty), b.CreateSExt(factor, ty)) : factor;
   }
-  value = b.CreateSelect(valid, value, llvm::ConstantInt::get(value->getType(), 0));
-  decimal_product_ir::Term term{{}, valid};
+  value =
+      b.CreateSelect(inputs.valid, value, llvm::ConstantInt::get(value->getType(), 0));
+  decimal_product_ir::Term term{{}, inputs.valid};
   for (unsigned i = 0; i < bits / 64; ++i) {
     term.words[i] = b.CreateTrunc(b.CreateLShr(value, 64 * i), b.getInt64Ty());
   }
@@ -77,6 +91,93 @@ decimal_product_ir::Term CodeGenerator::codegenWideDecimalTerm(
     term.words[i] = sign;
   }
   return term;
+}
+}  // namespace
+
+decimal_product_ir::Term CodeGenerator::codegenWideDecimalTerm(
+    const Analyzer::BinOper* bin,
+    const CompilationOptions& co) {
+  auto& b = cgen_state_->ir_builder_;
+  return exact_product(b, decode_factors(*this, b, bin, co));
+}
+
+uint64_t decimal_product_ir::block_term_bound(const Analyzer::Expr* arg,
+                                              unsigned preferred_rows) {
+  if (preferred_rows < 2 || !Analyzer::BinOper::is_wide_decimal_aggregate_arg(arg)) {
+    return 0;
+  }
+  std::vector<const Analyzer::Expr*> factors;
+  collect_decimal_factors(arg, factors);  // A per-row cast is one rounded term.
+  uint64_t bound = 1;
+  for (const auto factor : factors) {
+    const int p = factor->get_type_info().get_dimension();
+    if (p < 1 || p > 18) {
+      return 0;
+    }
+    uint64_t decimal_limit = 1;
+    for (int i = 0; i < p; ++i) {
+      decimal_limit *= 10;
+    }
+    if (bound > uint64_t(INT64_MAX) / 2 / (decimal_limit - 1)) {
+      // Broad declaration: only terms that actually fit a full block use it.
+      return uint64_t(INT64_MAX) / preferred_rows;
+    }
+    bound *= decimal_limit - 1;
+  }
+  return bound;
+}
+
+void CodeGenerator::codegenBoundedDecimalAggregateTerm(
+    const Analyzer::Expr* arg,
+    const CompilationOptions& co,
+    const uint64_t bound,
+    const std::function<void(llvm::Value*, llvm::Value*)>& narrow,
+    const std::function<void(const decimal_product_ir::Term&)>& wide) {
+  CHECK_GT(bound, 0u);
+  CHECK_LE(bound, uint64_t(INT64_MAX));
+  auto& b = cgen_state_->ir_builder_;
+  DecimalFactors inputs{};
+  llvm::Value* lo;
+  llvm::Value* overflow = b.getFalse();
+  const auto* cast = Analyzer::BinOper::narrow_decimal_cast_operand(arg);
+  if (cast) {
+    // Evaluate and check the SQL cast before considering the narrowed coefficient.
+    lo = codegenCast(static_cast<const Analyzer::UOper*>(arg), co);
+    inputs.valid = b.CreateICmpNE(lo, b.getInt64(INT64_MIN));
+  } else {
+    inputs = decode_factors(*this, b, static_cast<const Analyzer::BinOper*>(arg), co);
+    lo = inputs.values.front();
+    auto* mul = llvm::Intrinsic::getDeclaration(
+        cgen_state_->module_, llvm::Intrinsic::smul_with_overflow, b.getInt64Ty());
+    for (size_t i = 1; i < inputs.values.size(); ++i) {
+      auto* pair = b.CreateCall(mul, {lo, inputs.values[i]});
+      lo = b.CreateExtractValue(pair, 0);
+      overflow = b.CreateOr(overflow, b.CreateExtractValue(pair, 1));
+    }
+  }
+  auto* fits = b.CreateAnd(b.CreateNot(overflow),
+                           b.CreateAnd(b.CreateICmpSGE(lo, b.getInt64(-bound)),
+                                       b.CreateICmpSLE(lo, b.getInt64(bound))));
+  const auto block = [&](const char* name) {
+    return llvm::BasicBlock::Create(
+        b.getContext(), name, b.GetInsertBlock()->getParent());
+  };
+  auto* small = block("decimal.block.narrow");
+  auto* large = block("decimal.block.wide");
+  auto* done = block("decimal.block.done");
+  b.CreateCondBr(b.CreateOr(b.CreateNot(inputs.valid), fits), small, large);
+  b.SetInsertPoint(small);
+  narrow(b.CreateSelect(inputs.valid, lo, b.getInt64(0)), inputs.valid);
+  b.CreateBr(done);
+  b.SetInsertPoint(large);
+  if (cast) {
+    auto* sign = b.CreateAShr(lo, 63);
+    wide({{lo, sign, sign, sign}, inputs.valid});
+  } else {
+    wide(exact_product(b, inputs));
+  }
+  b.CreateBr(done);
+  b.SetInsertPoint(done);
 }
 
 decimal_product_ir::Coefficient CodeGenerator::codegenWideDecimalProduct(
