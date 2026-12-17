@@ -28,6 +28,10 @@
 
 constexpr int32_t bin_min_sentinel{std::numeric_limits<int32_t>::lowest()};
 constexpr double ray_step_epsilon{0.00001};
+// Free-space path loss is invalid inside the near field; distance used in
+// the FSPL term is floored at this many meters (a lambda-scale clamp, not
+// a geometric floor — blockage slopes keep using true distances).
+constexpr double min_fspl_distance_meters{1.0};
 
 template <typename T>
 inline double convert_power_watts_to_dbm(const T power_watts) {
@@ -523,10 +527,16 @@ void propagate_ray(const S source_id,
     const int32_t local_y_bin_idx = ray_step_y_bin - global_y_bin_offset;
     const int32_t local_bin_idx =
         x_y_bin_to_bin_index(local_x_bin_idx, local_y_bin_idx, num_local_bins_per_dim);
+    // Free-space loss diverges as distance -> 0; clamp to a physical
+    // near-field floor so bins containing the source itself don't emit
+    // unbounded signal strengths (ray_step_epsilon puts the first sample
+    // ~microns from the source).
+    const T1 fspl_distance = std::max(sqrt(ray_step_distance_squared),
+                                    T1(min_fspl_distance_meters));
     const auto local_rf_signal_dbm =
         source_power_dbm + antenna_pattern.gain +
         horizontal_direction_tx_power_component + vertical_direction_tx_power_component -
-        (20.0 * log10(sqrt(ray_step_distance_squared)) + 20.0 * log_10_freq - 27.55);
+        (20.0 * log10(fspl_distance) + 20.0 * log_10_freq - 27.55);
     if (local_rf_signal_dbm < min_receiver_signal_strength_dbm) {
       return;
     }
@@ -710,10 +720,12 @@ void propagate_ray_with_attenuation(
     const int32_t local_y_bin_idx = ray_step_y_bin - global_y_bin_offset;
     const int32_t local_bin_idx =
         x_y_bin_to_bin_index(local_x_bin_idx, local_y_bin_idx, num_local_bins_per_dim);
+    const T1 fspl_distance =
+        std::max(ray_step_distance, T1(min_fspl_distance_meters));
     const auto local_rf_signal_dbm_without_attenuation =
         source_power_dbm + antenna_pattern.gain +
         horizontal_direction_tx_power_component + vertical_direction_tx_power_component -
-        (20.0 * log10(ray_step_distance) + 20.0 * log_10_freq - 27.55);
+        (20.0 * log10(fspl_distance) + 20.0 * log_10_freq - 27.55);
     if (local_rf_signal_dbm_without_attenuation < min_receiver_signal_strength_dbm) {
       return;
     }
@@ -2439,8 +2451,10 @@ void write_rf_output(const S source_id,
     out_rf_source_id[current_output_slot] = source_id;
     const T rf_source_distance_meters = sqrt(local_min_squared_distances[b]);
     // const T rf_source_distance_meters = grid_cell.xy_distance;
+    const T fspl_distance = std::max(rf_source_distance_meters,
+                                   T(min_fspl_distance_meters));
     out_rf_signal_strength_dbm[current_output_slot] =
-        source_signal_strength_dbm - (20.0 * log10(rf_source_distance_meters) +
+        source_signal_strength_dbm - (20.0 * log10(fspl_distance) +
                                       20.0 * log10(signal_frequency_mhz) - 27.55);
     out_rf_signal_z_angle_degrees[current_output_slot] =
         asin((source_z - local_z[b]) / rf_source_distance_meters) * radians_to_degrees;
