@@ -42,6 +42,9 @@
 
 #ifdef HAVE_NVCOMP
 #include <nvcomp/bitcomp.h>
+#ifdef HAVE_NVCOMP_BATCHED_CRC32
+#include <nvcomp/crc32.h>
+#endif
 #include <nvcomp/snappy.h>
 #ifdef HAVE_NVCOMP_GDEFLATE
 #include <nvcomp/gdeflate.h>
@@ -888,6 +891,78 @@ const char* nvcomp_status_name(const nvcompStatus_t status) {
   }
 }
 
+#ifdef HAVE_NVCOMP_BATCHED_CRC32
+constexpr bool kDeviceBitcompChecksums = true;
+
+// Check the decoder's input on the destination device, including peer copies.
+// The decoder hasn't run yet, so its output sizes and statuses are scratch.
+bool verify_device_bitcomp_frames(const std::vector<File_Namespace::FileBuffer*>& buffers,
+                                  const std::vector<size_t>& sizes,
+                                  const int8_t* input_ptrs,
+                                  const int8_t* input_sizes,
+                                  int8_t* output_sizes,
+                                  int8_t* statuses,
+                                  CudaMgr_Namespace::CudaMgr* cuda_mgr,
+                                  int device_id,
+                                  CUstream stream) {
+  static_assert(sizeof(uint32_t) <= sizeof(size_t));
+  CHECK(!sizes.empty());
+  nvcompBatchedCRC32Opts_t opts{};
+  opts.spec = nvcompCRC32;
+  const auto max_size = *std::max_element(sizes.begin(), sizes.end());
+  const auto config_status = nvcompBatchedCRC32GetHeuristicConf(
+      nullptr, sizes.size(), &opts.kernel_conf, max_size, stream);
+  if (config_status != nvcompSuccess) {
+    VLOG(1) << "Bitcomp CRC32 configuration failed: "
+            << nvcomp_status_name(config_status);
+    return false;
+  }
+  std::vector<uint32_t> checksums(sizes.size());
+  std::vector<nvcompStatus_t> results(sizes.size());
+  const auto status =
+      nvcompBatchedCRC32Async(reinterpret_cast<const void* const*>(input_ptrs),
+                              reinterpret_cast<const size_t*>(input_sizes),
+                              sizes.size(),
+                              reinterpret_cast<uint32_t*>(output_sizes),
+                              opts,
+                              nvcompCRC32OnlySegment,
+                              reinterpret_cast<nvcompStatus_t*>(statuses),
+                              stream);
+  if (status != nvcompSuccess) {
+    VLOG(1) << "Bitcomp CRC32 launch failed: " << nvcomp_status_name(status);
+    return false;
+  }
+  cuda_mgr->copyDeviceToHost(reinterpret_cast<int8_t*>(checksums.data()),
+                             output_sizes,
+                             checksums.size() * sizeof(uint32_t),
+                             device_id,
+                             "BitcompFrameChecksums",
+                             stream);
+  cuda_mgr->copyDeviceToHost(reinterpret_cast<int8_t*>(results.data()),
+                             statuses,
+                             results.size() * sizeof(nvcompStatus_t),
+                             device_id,
+                             "BitcompFrameStatuses",
+                             stream);
+  size_t index = 0;
+  for (const auto* buffer : buffers) {
+    for (size_t frame = 0; frame < buffer->storageCompressedFrameSizes().size();
+         ++frame) {
+      if (results.at(index) != nvcompSuccess) {
+        VLOG(1) << "Bitcomp CRC32 failed for frame " << index << ": "
+                << nvcomp_status_name(results[index]);
+        return false;
+      }
+      buffer->verifyBitcompFrameChecksum(frame, checksums[index++], device_id);
+    }
+  }
+  CHECK_EQ(index, sizes.size());
+  return true;
+}
+#else
+constexpr bool kDeviceBitcompChecksums = false;
+#endif
+
 bool copy_compressed_file_buffer_to_gpu_with_nvcomp(
     File_Namespace::FileBuffer* source_file_buffer,
     AbstractBuffer* dest_buffer,
@@ -1034,9 +1109,8 @@ bool copy_compressed_file_buffer_to_gpu_with_nvcomp(
   const std::string compressed_copy_label =
       std::string("GpuInputCompressed") +
       (use_snappy ? "Snappy" : (use_bitcomp ? "Bitcomp" : "Gdeflate"));
-  // Bitcomp must verify the bytes actually uploaded. The staging read below
-  // does that before handing them to nvCOMP; direct disk spans bypass it.
-  if (!use_bitcomp) {
+  // Direct spans bypass the verified host read. Require device CRCs for Bitcomp.
+  if (!use_bitcomp || kDeviceBitcompChecksums) {
     const auto spans = source_file_buffer->getCompressedReadSpans();
     const auto pinned_copy_label = compressed_copy_label + "Pinned";
     copied_compressed_payload =
@@ -1048,7 +1122,7 @@ bool copy_compressed_file_buffer_to_gpu_with_nvcomp(
                                                     transfer_stream,
                                                     pinned_copy_label.c_str(),
                                                     copied_bytes);
-    if (!copied_compressed_payload && use_mmap_gpu_input_bypass()) {
+    if (!use_bitcomp && !copied_compressed_payload && use_mmap_gpu_input_bypass()) {
       copied_bytes = 0;
       const auto mmap_copy_label = compressed_copy_label + "Mmap";
       copied_compressed_payload =
@@ -1123,6 +1197,19 @@ bool copy_compressed_file_buffer_to_gpu_with_nvcomp(
         reinterpret_cast<nvcompStatus_t*>(statuses_device),
         transfer_stream);
   } else if (use_bitcomp) {
+#ifdef HAVE_NVCOMP_BATCHED_CRC32
+    if (!verify_device_bitcomp_frames({source_file_buffer},
+                                      frame_sizes,
+                                      compressed_ptrs_device,
+                                      compressed_sizes_device,
+                                      actual_output_sizes_device,
+                                      statuses_device,
+                                      cuda_mgr,
+                                      device_id,
+                                      transfer_stream)) {
+      return false;
+    }
+#endif
     status = nvcompBatchedBitcompDecompressAsync(
         reinterpret_cast<const void* const*>(compressed_ptrs_device),
         reinterpret_cast<const size_t*>(compressed_sizes_device),
@@ -1268,7 +1355,7 @@ bool copy_compressed_file_buffers_to_gpu_with_nvcomp(
       return false;
     }
 
-    if (!use_bitcomp) {
+    if (!use_bitcomp || kDeviceBitcompChecksums) {
       auto spans = source_file_buffer->getCompressedReadSpans();
       for (auto& span : spans) {
         span.destination_offset = checked_size_add(span.destination_offset,
@@ -1455,7 +1542,7 @@ bool copy_compressed_file_buffers_to_gpu_with_nvcomp(
     CHECK_GT(range_bytes, size_t{0});
 
     std::vector<File_Namespace::FileBufferReadSpan> range_read_spans;
-    if (!use_bitcomp) {
+    if (!use_bitcomp || kDeviceBitcompChecksums) {
       for (size_t chunk_idx = chunk_begin; chunk_idx < chunk_end; ++chunk_idx) {
         for (auto span : compressed_chunk_read_spans[chunk_idx]) {
           CHECK_GE(span.destination_offset, range_device_offset);
@@ -1469,16 +1556,16 @@ bool copy_compressed_file_buffers_to_gpu_with_nvcomp(
     bool copied_compressed_payload{false};
     size_t copied_bytes{0};
     const auto pinned_copy_label = compressed_copy_label + "Pinned";
-    copied_compressed_payload =
-        !use_bitcomp && copy_read_spans_to_gpu_with_pinned_producer(
-                            range_read_spans,
-                            compressed_device + range_device_offset,
-                            range_bytes,
-                            device_id,
-                            cuda_mgr,
-                            transfer_stream,
-                            pinned_copy_label.c_str(),
-                            copied_bytes);
+    copied_compressed_payload = (!use_bitcomp || kDeviceBitcompChecksums) &&
+                                copy_read_spans_to_gpu_with_pinned_producer(
+                                    range_read_spans,
+                                    compressed_device + range_device_offset,
+                                    range_bytes,
+                                    device_id,
+                                    cuda_mgr,
+                                    transfer_stream,
+                                    pinned_copy_label.c_str(),
+                                    copied_bytes);
     if (copied_compressed_payload) {
       CHECK_EQ(copied_bytes, range_bytes);
     }
@@ -1629,6 +1716,19 @@ bool copy_compressed_file_buffers_to_gpu_with_nvcomp(
           reinterpret_cast<nvcompStatus_t*>(statuses_device),
           transfer_stream);
     } else if (use_bitcomp) {
+#ifdef HAVE_NVCOMP_BATCHED_CRC32
+      if (!verify_device_bitcomp_frames(source_file_buffers,
+                                        compressed_sizes,
+                                        compressed_ptrs_device,
+                                        compressed_sizes_device,
+                                        actual_output_sizes_device,
+                                        statuses_device,
+                                        cuda_mgr,
+                                        device_id,
+                                        transfer_stream)) {
+        return false;
+      }
+#endif
       status = nvcompBatchedBitcompDecompressAsync(
           reinterpret_cast<const void* const*>(compressed_ptrs_device),
           reinterpret_cast<const size_t*>(compressed_sizes_device),

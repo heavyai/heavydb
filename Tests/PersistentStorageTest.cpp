@@ -4,9 +4,11 @@
  */
 
 #include <atomic>
+#include <cstring>
 #include <future>
 #include <thread>
 
+#include <boost/crc.hpp>
 #include <boost/filesystem.hpp>
 #include "DataMgr/FileMgr/FileInfo.h"
 #include "DataMgr/FileMgr/GlobalFileMgr.h"
@@ -247,13 +249,17 @@ TEST_P(GpuInputCpuBufferBypassTest, CompressedChunksMatchStoredValues) {
 }
 
 #ifdef HAVE_NVCOMP_BITCOMP
-TEST_P(GpuInputCpuBufferBypassTest, BitcompRejectsMismatchedFrameBeforeTransfer) {
+TEST_P(GpuInputCpuBufferBypassTest, BitcompRejectsMismatchedFrameBeforeDecode) {
   g_enable_gpu_input_cpu_buffer_bypass = true;
   g_enable_native_storage_compression = true;
   const ChunkKey a{7, 11, 70, 0}, b{7, 11, 71, 0};
   data_mgr_->getGlobalFileMgr()->setTableStorageCompression(
       a[CHUNK_KEY_DB_IDX], a[CHUNK_KEY_TABLE_IDX], "bitcomp-default");
-  const std::vector<int32_t> expected_a(2048, 41), expected_b(2048, 42);
+  // Corrupt just the short final frame, including in the second chunk of a batch.
+  const auto prefix = 2 * g_native_storage_compression_frame_size / sizeof(int32_t);
+  std::vector<int32_t> expected_a(prefix, 1), expected_b(prefix, 2);
+  expected_a.resize(prefix + 2048, 41);
+  expected_b.resize(prefix + 2048, 42);
   const size_t nbytes = expected_a.size() * sizeof(int32_t);
   TestBuffer src_a{expected_a}, src_b{expected_b};
   auto* storage = data_mgr_->getPersistentStorageMgr();
@@ -263,33 +269,55 @@ TEST_P(GpuInputCpuBufferBypassTest, BitcompRejectsMismatchedFrameBeforeTransfer)
   ASSERT_TRUE(first->isBitcompStorageCompressed() &&
               second->isBitcompStorageCompressed());
   storage->checkpoint(a[CHUNK_KEY_DB_IDX], a[CHUNK_KEY_TABLE_IDX]);
-  ASSERT_EQ(first->storageCompressedFrameSizes().size(), size_t{1});
-  ASSERT_EQ(first->storageCompressedFrameSizes(), second->storageCompressedFrameSizes());
+  ASSERT_EQ(first->storageCompressedFrameSizes().size(), size_t{3});
+  ASSERT_EQ(second->storageCompressedFrameSizes().size(), size_t{3});
+  const auto frame_bytes = first->storageCompressedFrameSizes().back();
+  ASSERT_EQ(frame_bytes, second->storageCompressedFrameSizes().back());
   const auto spans = first->getCompressedReadSpans();
   ASSERT_EQ(spans.size(), size_t{1});
   ASSERT_EQ(spans.front().height, size_t{1});
   const auto& span = spans.front();
   ASSERT_EQ(span.width_bytes, first->storageCompressedSize());
-  std::vector<int8_t> original(span.width_bytes), replacement(span.width_bytes);
+  std::vector<int8_t> original(span.width_bytes),
+      replacement(second->storageCompressedSize());
   first->readCompressedPayloadWithReaderThreads(original.data(), 1);
   second->readCompressedPayloadWithReaderThreads(replacement.data(), 1);
-  ASSERT_NE(original, replacement);
-  ASSERT_EQ(span.file_info->write(span.file_offset, span.width_bytes, replacement.data()),
-            span.width_bytes);
+  const auto offset = span.file_offset + original.size() - frame_bytes;
+  auto* const old_frame = original.data() + original.size() - frame_bytes;
+  auto* const new_frame = replacement.data() + replacement.size() - frame_bytes;
+  ASSERT_NE(std::memcmp(old_frame, new_frame, frame_bytes), 0);
+  ASSERT_EQ(span.file_info->write(offset, frame_bytes, new_frame), frame_bytes);
   ASSERT_EQ(span.file_info->syncToDisk(), 0);
   const std::vector<Data_Namespace::BufferFetchRequest> requests{{b, nbytes},
                                                                  {a, nbytes}};
   EXPECT_THROW(data_mgr_->getChunkBuffer(a, Data_Namespace::CPU_LEVEL, 0, nbytes),
                FileBufferIntegrityError);
-  EXPECT_THROW(data_mgr_->getChunkBuffer(a, Data_Namespace::GPU_LEVEL, 0, nbytes),
-               FileBufferIntegrityError);
-  EXPECT_THROW(data_mgr_->getChunkBuffers(requests, Data_Namespace::GPU_LEVEL, 0),
-               FileBufferIntegrityError);
+  const auto expect_corruption = [&](auto fetch) {
+    try {
+      fetch();
+      FAIL() << "Accepted a substituted Bitcomp frame";
+    } catch (const FileBufferIntegrityError& error) {
+      std::string expected = "frame 2";
+#ifdef HAVE_NVCOMP_BATCHED_CRC32
+      // A staged CPU rejection or a CRC32C result must not pass this check.
+      boost::crc_32_type before, after;
+      before.process_bytes(old_frame, frame_bytes);
+      after.process_bytes(new_frame, frame_bytes);
+      expected += " on GPU 0: expected " + std::to_string(before.checksum()) + ", got " +
+                  std::to_string(after.checksum());
+#endif
+      EXPECT_NE(std::string(error.what()).find(expected), std::string::npos)
+          << error.what();
+    }
+  };
+  expect_corruption(
+      [&] { data_mgr_->getChunkBuffer(a, Data_Namespace::GPU_LEVEL, 0, nbytes); });
+  expect_corruption(
+      [&] { data_mgr_->getChunkBuffers(requests, Data_Namespace::GPU_LEVEL, 0); });
   ASSERT_FALSE(data_mgr_->isBufferOnDevice(a, Data_Namespace::CPU_LEVEL, 0));
   ASSERT_FALSE(data_mgr_->isBufferOnDevice(a, Data_Namespace::GPU_LEVEL, 0));
   ASSERT_FALSE(data_mgr_->isBufferOnDevice(b, Data_Namespace::GPU_LEVEL, 0));
-  ASSERT_EQ(span.file_info->write(span.file_offset, span.width_bytes, original.data()),
-            span.width_bytes);
+  ASSERT_EQ(span.file_info->write(offset, frame_bytes, old_frame), frame_bytes);
   ASSERT_EQ(span.file_info->syncToDisk(), 0);
   const auto buffers = data_mgr_->getChunkBuffers(requests, Data_Namespace::GPU_LEVEL, 0);
   ASSERT_EQ(buffers.size(), size_t{2});

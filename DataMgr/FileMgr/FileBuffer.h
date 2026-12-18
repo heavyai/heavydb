@@ -159,6 +159,9 @@ class FileBuffer : public AbstractBuffer {
   size_t storageCompressedSize() const;
   size_t storageCompressionFrameSize() const;
   const std::vector<size_t>& storageCompressedFrameSizes() const;
+  void verifyBitcompFrameChecksum(size_t frame_idx,
+                                  uint32_t checksum,
+                                  int device_id) const;
   StorageRewriteStats rewriteStoragePayload(
       const int32_t epoch,
       const NativeStorageCompressionConfig& compression_config);

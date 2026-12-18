@@ -131,6 +131,26 @@ if(ENABLE_CUDA AND nvcomp_INCLUDE_DIR AND nvcomp_LIBRARY)
 endif()
 if(ENABLE_CUDA AND nvcomp_BITCOMP_FOUND)
   target_compile_definitions(DataMgr PRIVATE HAVE_NVCOMP_BITCOMP)
+  # Older SDKs have Bitcomp but lack the batched CRC32 API.
+  include(CMakePushCheckState)
+  include(CheckCXXSourceCompiles)
+  cmake_push_check_state(RESET)
+  set(CMAKE_REQUIRED_INCLUDES ${nvcomp_INCLUDE_DIR} ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+  set(CMAKE_REQUIRED_LIBRARIES ${nvcomp_LIBRARY})
+  check_cxx_source_compiles([=[
+    #include <nvcomp/crc32.h>
+    int main() {
+      nvcompBatchedCRC32Opts_t opts{};
+      opts.spec = nvcompCRC32;
+      nvcompBatchedCRC32GetHeuristicConf(nullptr, 1, &opts.kernel_conf, 1, nullptr);
+      return nvcompBatchedCRC32Async(nullptr, nullptr, 1, nullptr, opts,
+                                     nvcompCRC32OnlySegment, nullptr, nullptr);
+    }
+  ]=] HAVE_NVCOMP_BATCHED_CRC32)
+  cmake_pop_check_state()
+  if(HAVE_NVCOMP_BATCHED_CRC32)
+    target_compile_definitions(DataMgr PRIVATE HAVE_NVCOMP_BATCHED_CRC32)
+  endif()
 endif()
 
 target_link_libraries(DataMgr CudaMgr Shared ${Boost_THREAD_LIBRARY} ${TBB_LIBS} ${lz4_LIBRARY} ${Snappy_LIBRARIES} ${CMAKE_DL_LIBS})
