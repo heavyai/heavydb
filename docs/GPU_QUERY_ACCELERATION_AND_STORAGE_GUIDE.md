@@ -253,6 +253,8 @@ time would count the same work twice.
 The output writer can read shared memory and write result files while the next
 request runs. If its bounded queue fills, waiting to enqueue a result can delay
 the next submission. That delay affects the query interval, after client receipt.
+For intervals ending at the next submission, a gap over 500 ms fails the
+driver's delay check.
 
 The default `--output-queue-capacity 2` limits the number of pending results. For
 workloads with large Thrift results, try `--output-queue-capacity 16` if
@@ -467,8 +469,14 @@ Both measured catalogs used unsharded native tables with
 `FRAGMENT_SIZE=16000000`. Both runs enabled constraint trust and set
 `--max-dictionary-like-entries=300000000`. The server also had the
 [Snappy writer settings](#stage-3-native-compression-on-a-disposable-or-backed-up-table)
-configured while running read-only. Those settings do not describe the codecs
-of existing chunks. Record each table's storage history separately.
+configured while running read-only. Record the actual storage layout separately:
+
+- TPC-H used `DICT(32)` for text and sidecar-only metadata. The chunks in
+  all 375 `lineitem` fragments used Bitcomp-default.
+- SSB used metadata pages and advisory manifests. `lineorder` had 375 fragments
+  with a mix of Snappy and uncompressed chunks.
+
+Reading Bitcomp chunks requires a build with nvCOMP Bitcomp support.
 
 For TPC-H the measured catalog declared the following keys. Each foreign
 key references the primary key of the named table.
@@ -499,8 +507,9 @@ The four foreign keys and their referenced primary keys were:
 | `lo_partkey` | `part.p_partkey` | `BIGINT NOT NULL ENCODING FIXED(32)` |
 | `lo_orderdate` | `dates.d_datekey` | `INT NOT NULL` |
 
-String filters such as `c_region`, `s_nation` and `p_category` used non-null
-dictionary-encoded columns. Check [ranked bitmap eligibility](#ranked-bitmap-joins)
+SSB used `INT ENCODING FIXED(8)` for `lo_quantity` and `lo_discount` and
+`TEXT NOT NULL ENCODING DICT(8)` for `c_region`, `s_nation` and `p_category`.
+Check [ranked bitmap eligibility](#ranked-bitmap-joins)
 and compare the [placement of dimension filters](#experimental-rule-families).
 Validate the actual key ranges before choosing a narrower encoding.
 Size sort, projection and dictionary limits for your workload.
@@ -702,6 +711,11 @@ setting and then enabling each one. Retain validated settings for the combined r
 
 After checking recovery, run the [strict GPU comparison](#strict-and-fallback-validation-configurations)
 with both CPU retries disabled. Keep constraint trust off until stage 4.
+
+With trust off, TPC-H Q13 can exceed a hash-table entry limit independently
+of the dictionary LIKE limit. Record resource failures and rerun the remaining
+queries in a fresh manifest. Before stage 4, compare only complete, retry-free
+runs of the same validated subset and label them as such.
 
 ### Stage 2: restart and hydration acceleration
 
@@ -922,8 +936,8 @@ process exists to keep future writes valid. If production data cannot be checked
 place, leave trust false. A synthetic copy can test the optimizer, but cannot prove that
 production data satisfies an unenforced constraint.
 
-With trust enabled, repeat the stage 1 result checks against the same
-references. Inspect the changed plans before comparing timings.
+With trust enabled, check every query against the same references, including any
+that exceeded resource limits in stage 1. Inspect changed plans before timing.
 
 ### Validating the combined profile
 
@@ -1171,6 +1185,11 @@ WHERE c.parent_a IS NOT NULL
 LIMIT 1;
 ```
 
+If a duplicate check exceeds memory, split it into disjoint ranges covering
+the entire first key column on one snapshot. For example, filter `lineorder`
+by `lo_orderkey` range and group by both `lo_orderkey` and `lo_linenumber`
+in each range. This keeps every copy of a key together. Check nulls separately.
+
 Re-run these checks after bulk loads and before enabling trust on a restored database.
 
 ### Experimental rule families
@@ -1209,6 +1228,10 @@ can reuse a projection's preflight count for a repeated literal `IN` list.
 The key includes the ordered list of stored IDs. Varying literals or their
 order can create distinct entries. Monitor host memory on workloads with
 many different lists: the per-key limit does not bound total cache memory.
+
+With the result pipeline enabled, eligible GPU join projections can use a cached
+count to size a trial run. The executor validates the merged row count before
+sorting or applying the user limit and repeats the preflight count on mismatch.
 
 ## Hash-join options
 
@@ -2172,7 +2195,7 @@ listed in the relevant row below.
 | `--enable-keyed-shared-mem-group-by` | `false` | Extend eligible perfect-hash shared memory layouts to explicit keys. |
 | `--enable-shared-mem-grouped-non-count-agg` | `true` | Allow supported non-count aggregates in grouped shared memory. |
 | `--enable-scalable-decimal-ops` | `false` | Use wide exact arithmetic for supported native DECIMAL products and their aggregates. Check result types before enabling. |
-| `--enable-filtered-count-cache` | `false` | Reuse exact preflight counts for eligible filtered projections on one native disk table. Coverage depends on the types and predicates supported by the build. Independent of the result pipeline and estimator result cache. |
+| `--enable-filtered-count-cache` | `false` | Reuse exact preflight counts for eligible filtered projections on one native disk table with either pipeline setting. With the result pipeline enabled, also validate cached estimates for eligible GPU join projections. Separate from the estimator result cache. |
 | `--enable-gpu-oom-retry-policy` | `false` | By default a GPU query that runs out of memory requires CPU retry permission before attempting recovery. Enable to let an eligible multi-fragment query retry on GPU one fragment at a time and return that result. This option does not authorize CPU fallback. |
 | `--enable-partitioned-baseline-gpu-reduction` | `false` | Additional reducer within the enabled result pipeline. Requires compatible rowwise baseline-hash inputs from multiple GPUs and the approximately 256 MiB entry-storage threshold; see the exact eligibility discussion above. False retains other reducers. |
 | `--allow-cpu-retry` | `true` | Allows supported query-level CPU retry paths. False exposes those failures; it does not disable the separate step retry, explicit CPU queries, or CPU work inside successful GPU queries. |
