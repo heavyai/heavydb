@@ -364,7 +364,7 @@ if(ENABLE_OMNIVERSE_CONNECTOR)
 endif()
 
 add_custom_command(
-  DEPENDS RuntimeFunctions.h RuntimeFunctions.cpp GeoOpsRuntime.cpp DecodersImpl.h JoinHashTable/Runtime/JoinHashTableQueryRuntime.cpp ${CMAKE_SOURCE_DIR}/Utils/StringLike.cpp GroupByRuntime.cpp TopKRuntime.cpp ${CMAKE_SOURCE_DIR}/Geospatial/Utm.h ${SHARED_SQL_TYPES_H_AND_DEPS}
+  DEPENDS RuntimeFunctions.h RuntimeFunctions.cpp RuntimeModuleAbiVersion.h GeoOpsRuntime.cpp DecodersImpl.h JoinHashTable/Runtime/JoinHashTableQueryRuntime.cpp ${CMAKE_SOURCE_DIR}/Utils/StringLike.cpp GroupByRuntime.cpp TopKRuntime.cpp ${CMAKE_SOURCE_DIR}/Geospatial/Utm.h ${SHARED_SQL_TYPES_H_AND_DEPS}
           WideDecimalCast.h WideDecimalSumRuntime.h WideDecimalSumState.h ${CMAKE_SOURCE_DIR}/Shared/WideDecimal.h
           WideDecimalExtremaRuntime.h WideDecimalExtremaState.h
   OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/RuntimeFunctions.bc
@@ -379,7 +379,7 @@ add_custom_command(
 
 if(ENABLE_GEOS)
   add_custom_command(
-    DEPENDS GeosRuntime.cpp GeosRuntime.h WKB.cpp WKB.h ${SHARED_SQL_TYPES_H_AND_DEPS}
+    DEPENDS GeosRuntime.cpp GeosRuntime.h RuntimeModuleAbiVersion.h WKB.cpp WKB.h ${SHARED_SQL_TYPES_H_AND_DEPS}
     OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/GeosRuntime.bc
     COMMAND ${llvm_clangpp_cmd}
     ARGS -DNO_BOOST -std=c++${CMAKE_CXX_STANDARD} ${RT_OPT_FLAGS} -c -emit-llvm
@@ -394,7 +394,7 @@ if(ENABLE_GEOS)
 endif()
 
 add_custom_command(
-  DEPENDS H3Runtime.cpp H3Runtime.h ${SHARED_SQL_TYPES_H_AND_DEPS}
+  DEPENDS H3Runtime.cpp H3Runtime.h RuntimeModuleAbiVersion.h ${SHARED_SQL_TYPES_H_AND_DEPS}
   OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/H3Runtime.bc
   COMMAND ${llvm_clangpp_cmd}
   ARGS -DNO_BOOST -std=c++${CMAKE_CXX_STANDARD} ${RT_OPT_FLAGS} -c -emit-llvm
