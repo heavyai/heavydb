@@ -6,9 +6,13 @@
 #ifndef __CUDACC__
 
 #include "QueryEngine/H3Runtime.h"
+#include "QueryEngine/RuntimeModuleAbiVersion.h"
 
 #include "Geospatial/H3Shim.h"
 #include "Geospatial/Types.h"
+
+extern "C" __attribute__((used)) const int64_t heavydb_bc_abi_version =
+    heavyai::k_bc_abi_version;
 
 #endif
 

@@ -47,6 +47,7 @@
 #include "QueryEngine/RelAlgDag.h"
 #include "QueryEngine/ResultSetReductionJIT.h"
 #include "QueryEngine/RuntimeFunctions.h"
+#include "QueryEngine/RuntimeModuleAbiVersion.h"
 #include "QueryEngine/SpeculativeTopN.h"
 #include "QueryEngine/StringDictionaryGenerations.h"
 #include "QueryEngine/TableFunctions/TableFunctionCompilationContext.h"
@@ -344,6 +345,33 @@ void Executor::reset(bool discard_runtime_modules_only) {
   }
 }
 
+namespace {
+
+// A heavydb binary is only compatible with runtime modules carrying the same
+// ABI stamp (the heavydb_bc_abi_version global, see
+// QueryEngine/RuntimeModuleAbiVersion.h). Bitcode from another build still
+// parses as valid LLVM IR but no longer matches the binary's call surface, so
+// the stamp is verified at module load instead of failing inside generated
+// code.
+void check_bc_abi_stamp(const llvm::Module* module, const std::string& source) {
+  int64_t stamp = -1;
+  if (const auto* gv = module->getNamedGlobal(heavyai::k_bc_abi_version_symbol);
+      gv && gv->hasInitializer()) {
+    if (const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(gv->getInitializer())) {
+      stamp = ci->getSExtValue();
+    }
+  }
+  CHECK(stamp == heavyai::k_bc_abi_version)
+      << "QueryEngine bitcode ABI mismatch: " << source
+      << (stamp >= 0 ? " carries ABI version " + std::to_string(stamp)
+                     : " carries no heavydb ABI stamp")
+      << ", binary requires ABI version " << heavyai::k_bc_abi_version
+      << "; deploy the QueryEngine/*.bc files from the same build as the "
+         "heavydb binary";
+}
+
+}  // namespace
+
 void Executor::update_extension_modules(bool update_runtime_modules_only) {
   auto read_module = [&](Executor::ExtModuleKinds module_kind,
                          const std::string& source) {
@@ -356,7 +384,11 @@ void Executor::update_extension_modules(bool update_runtime_modules_only) {
     switch (module_kind) {
       case Executor::ExtModuleKinds::template_module:
       case Executor::ExtModuleKinds::rt_geos_module:
-      case Executor::ExtModuleKinds::rt_h3_module:
+      case Executor::ExtModuleKinds::rt_h3_module: {
+        auto llvm_module = read_llvm_module_from_bc_file(source, getContext());
+        check_bc_abi_stamp(llvm_module.get(), source);
+        return llvm_module;
+      }
       case Executor::ExtModuleKinds::rt_libdevice_module: {
         return read_llvm_module_from_bc_file(source, getContext());
       }
