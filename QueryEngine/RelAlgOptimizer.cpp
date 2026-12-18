@@ -531,19 +531,12 @@ class RexRebindInputsVisitor : public RexVisitor<void*> {
   const RelAlgNode* new_input_;
 };
 
-size_t get_actual_source_size(
-    const RelProject* curr_project,
-    const std::unordered_set<const RelProject*>& projects_to_remove) {
-  auto source = curr_project->getInput(0);
-  while (auto filter = dynamic_cast<const RelFilter*>(source)) {
+const RelProject* input_project_through_filters(const RelProject* project) {
+  auto source = project->getInput(0);
+  while (const auto* filter = dynamic_cast<const RelFilter*>(source)) {
     source = filter->getInput(0);
   }
-  if (auto src_project = dynamic_cast<const RelProject*>(source)) {
-    if (projects_to_remove.count(src_project)) {
-      return get_actual_source_size(src_project, projects_to_remove);
-    }
-  }
-  return curr_project->getInput(0)->size();
+  return dynamic_cast<const RelProject*>(source);
 }
 
 bool safe_to_redirect(
@@ -578,7 +571,18 @@ bool is_identical_copy(
         du_web,
     const std::unordered_set<const RelProject*>& projects_to_remove,
     std::unordered_set<const RelProject*>& permutating_projects) {
-  auto source_size = get_actual_source_size(project, projects_to_remove);
+  // Redirection runs in input order. Even a positional copy inherits a removed
+  // input's permutation, so it needs the same consumer checks and renumbering.
+  bool identical = true;
+  auto source_size = project->getInput(0)->size();
+  for (auto* source = input_project_through_filters(project);
+       source && projects_to_remove.count(source);
+       source = input_project_through_filters(source)) {
+    source_size = source->getInput(0)->size();
+    if (permutating_projects.count(source)) {
+      identical = false;
+    }
+  }
   if (project->size() > source_size) {
     return false;
   }
@@ -611,7 +615,6 @@ bool is_identical_copy(
     }
   }
 
-  bool identical = true;
   for (size_t i = 0; i < project->size(); ++i) {
     auto target = dynamic_cast<const RexInput*>(project->getProjectAt(i));
     CHECK(target);
