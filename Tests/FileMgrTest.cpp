@@ -2027,6 +2027,73 @@ TEST_F(FileMgrTest, file_buffer_metadata_manifest_falls_back_to_metadata_pages) 
   }
 }
 
+TEST_F(FileMgrTest, page_header_manifest_validates_pages_across_epochs) {
+  FileMgrManifestsGuard manifests_guard{true};
+  setMetadataPolicy(MetadataPolicy::SidecarCache);
+  auto mgr = getFileMgr();
+  std::vector<int32_t> updated{2};
+  write_data(mgr->getBuffer(default_key, sizeof(int32_t)), updated, 0);
+  const ChunkKey other_key{db_id, tb_id, 2, 0};
+  auto other = mgr->createBuffer(other_key);
+  other->initEncoder(SQLTypeInfo{kINT});
+  std::vector<int32_t> values{3, 4};
+  write_data(other, values, 0);
+  mgr->checkpoint();
+  global_file_mgr_->closeFileMgr(db_id, tb_id);
+
+  // Use the production writer so malformed records have a valid checksum and
+  // file identities. A rejected cache must leave the files ready for a scan.
+  struct ManifestReader : fn::FileMgr {
+    using FileMgr::FileMgr;
+    fn::OpenFilesResult reopen(const fn::OpenFilesResult* inventory = nullptr) {
+      clearFileInfos();
+      if (inventory) {
+        std::string status;
+        writePageHeaderManifest(getSortedDataFileMetadata(status), *inventory);
+      }
+      return openFiles();
+    }
+  };
+  ManifestReader reader(
+      0, global_file_mgr_.get(), table_pair, -1, 0, -1, MetadataPolicy::SidecarCache);
+  auto inventory = reader.reopen();
+  auto& headers = inventory.header_infos;
+  std::vector<size_t> data_pages;
+  for (size_t i = 0; i < headers.size(); ++i) {
+    if (headers[i].chunkKey == default_key && headers[i].pageId == 0) {
+      data_pages.push_back(i);
+    }
+  }
+  ASSERT_EQ(data_pages.size(), size_t(2));
+  auto& first = headers[data_pages[0]];
+  auto& second = headers[data_pages[1]];
+  ASSERT_NE(first.versionEpoch, second.versionEpoch);
+  const auto saved = second;
+  second.page = first.page;
+  EXPECT_FALSE(reader.reopen(&inventory).used_page_header_manifest);
+  second = saved;
+  second.versionEpoch = first.versionEpoch;
+  EXPECT_FALSE(reader.reopen(&inventory).used_page_header_manifest);
+  second = saved;
+  second.pageId = 2;
+  EXPECT_FALSE(reader.reopen(&inventory).used_page_header_manifest);
+  second = saved;
+
+  auto start = std::find_if(headers.begin(), headers.end(), [&](const auto& h) {
+    return h.chunkKey == other_key && h.pageId == 0;
+  });
+  ASSERT_NE(start, headers.end());
+  start->pageId = 1;
+  EXPECT_FALSE(reader.reopen(&inventory).used_page_header_manifest);
+  start->pageId = 0;
+
+  // The same logical page at two epochs is legal, even in reverse disk order.
+  std::reverse(headers.begin(), headers.end());
+  const auto reopened = reader.reopen(&inventory);
+  ASSERT_TRUE(reopened.used_page_header_manifest);
+  EXPECT_TRUE(std::is_sorted(reopened.header_infos.begin(), reopened.header_infos.end()));
+}
+
 TEST_F(FileMgrTest, page_header_manifest_rejects_same_timestamp_file_change) {
   FileMgrManifestsGuard manifests_guard{true};
   setMetadataPolicy(MetadataPolicy::SidecarCache);

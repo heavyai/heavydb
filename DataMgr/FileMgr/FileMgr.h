@@ -496,8 +496,9 @@ class FileMgr : public AbstractBufferMgr {  // implements
   bool hasSidecarOnlyFileBufferMetadata() const;
   bool willUseSidecarOnlyFileBufferMetadata() const;
   void setFileMgrVersion(const int32_t version);
-  void openExistingFilesFromManifest(const std::vector<FileMetadata>& data_files,
-                                     const std::vector<HeaderInfo>& header_infos);
+  [[nodiscard]] bool openExistingFilesFromManifest(
+      const std::vector<FileMetadata>& data_files,
+      const std::vector<HeaderInfo>& header_infos);
   virtual FileBuffer* createBufferUnlocked(const ChunkKey& key,
                                            size_t pageSize = 0,
                                            const size_t numBytes = 0);
