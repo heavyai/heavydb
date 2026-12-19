@@ -471,12 +471,20 @@ Both measured catalogs used unsharded native tables with
 [Snappy writer settings](#stage-3-native-compression-on-a-disposable-or-backed-up-table)
 configured while running read-only. Record the actual storage layout separately:
 
-- TPC-H used `DICT(32)` for text and sidecar-only metadata. The chunks in
-  all 375 `lineitem` fragments used Bitcomp-default.
-- SSB used metadata pages and advisory manifests. `lineorder` had 375 fragments
-  with a mix of Snappy and uncompressed chunks.
+- TPC-H used `DICT(32)` for text, sidecar-only metadata and an `ADAPTIVE`
+  compression rewrite. All 6,375 chunks across 375 `lineitem` fragments used
+  Bitcomp-default. Reading these chunks requires nvCOMP Bitcomp support.
+- SSB used the Snappy writer during `COPY`. The 375 `lineorder` fragments
+  contained both Snappy and uncompressed chunks. The measured run used
+  `PAGES` even with the manifest switch enabled. For faster cold opens, compare
+  [`SIDECAR_CACHE`](#measuring-the-advisory-metadata-cache-with-snappy) on the same
+  data and measure checkpoint cost as well.
 
-Reading Bitcomp chunks requires a build with nvCOMP Bitcomp support.
+The measured inputs used 20 TPC-H generator partitions loaded in lexicographic
+filename order and 128 SSB generator partitions. Changing the SSB partition count
+can change the rows and reference answers. To tune import parallelism, reuse
+the same files and references. Parallel loads can change row placement across
+fragments, so measure load time and query performance separately.
 
 For TPC-H the measured catalog declared the following keys. Each foreign
 key references the primary key of the named table.
