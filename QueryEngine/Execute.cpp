@@ -9535,7 +9535,9 @@ bool Executor::isFragmentFullyDeleted(
   CHECK(catalog);
   const auto td = catalog->getMetadataForTable(fragment.physicalTableId);
   CHECK(td);
-  const auto deleted_cd = catalog->getDeletedColumnIfRowsDeleted(td);
+  // The candidate's own bounds tell us whether every row is deleted.
+  // Checking for any deletes across the table here rescans it for each fragment.
+  const auto deleted_cd = catalog->getDeletedColumn(td);
   if (!deleted_cd) {
     return false;
   }

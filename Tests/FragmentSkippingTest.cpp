@@ -5,6 +5,7 @@
 
 #include "Catalog/Catalog.h"
 #include "QueryEngine/Execute.h"
+#include "QueryEngine/TableOptimizer.h"
 #include "QueryRunner/QueryRunner.h"
 #include "Shared/scope.h"
 #include "TestHelpers.h"
@@ -14,6 +15,7 @@
 
 using QR = QueryRunner::QueryRunner;
 extern bool g_use_query_resultset_cache;
+extern float g_vacuum_min_selectivity;
 
 namespace {
 using Expr = std::shared_ptr<Analyzer::Expr>;
@@ -94,11 +96,68 @@ class FragmentSkippingTest : public ::testing::Test {
     return ids;
   }
 
+  bool fullyDeleted(const Fragmenter_Namespace::FragmentInfo& fragment) {
+    return QR::get()->getExecutor()->isFragmentFullyDeleted({key.db_id, key.table_id, 0},
+                                                            fragment);
+  }
+
   const bool saved = g_enable_extended_fragment_skipping;
   const Ids all{0, 1, 2};
   shared::TableKey key;
   Fragments fragments;
 };
+
+TEST_F(FragmentSkippingTest, DeleteBoundsComeFromCandidateFragment) {
+  const auto catalog = QR::get()->getCatalog();
+  const auto td = catalog->getMetadataForTable(key.table_id);
+  const auto deleted = catalog->getDeletedColumn(td);
+  ASSERT_NE(nullptr, deleted);
+  ASSERT_EQ(nullptr, catalog->getDeletedColumnIfRowsDeleted(td));
+
+  // Change only the candidate's private copy. A table-wide lookup would see
+  // no deletes and ignore the supplied bounds.
+  auto candidate = fragments.front();
+  const auto id = deleted->columnId;
+  auto metadata = candidate.getChunkMetadataMapPhysicalCopy();
+  auto& stats = metadata.at(id)->chunkStats;
+  stats.min.tinyintval = stats.max.tinyintval = 1;
+  candidate.setChunkMetadataMap(metadata);
+  EXPECT_TRUE(fullyDeleted(candidate));
+  EXPECT_FALSE(fullyDeleted(fragments.front()));
+
+  const auto wrong_type =
+      std::make_shared<ChunkMetadata>(SQLTypeInfo(kINT), 2 * sizeof(int32_t), 2);
+  wrong_type->chunkStats.min.intval = wrong_type->chunkStats.max.intval = 1;
+  metadata.at(id) = wrong_type;
+  candidate.setChunkMetadataMap(metadata);
+  EXPECT_FALSE(fullyDeleted(candidate));
+  metadata.erase(id);
+  candidate.setChunkMetadataMap(metadata);
+  EXPECT_FALSE(fullyDeleted(candidate));
+}
+
+TEST_F(FragmentSkippingTest, PruneOnlyFullyDeletedFragments) {
+  ScopeGuard restore = [saved = g_vacuum_min_selectivity] {
+    g_vacuum_min_selectivity = saved;
+  };
+  g_vacuum_min_selectivity = 1.1f;
+  auto* qr = QR::get();
+  qr->runSQL("DELETE FROM prune_bounds WHERE id <= 0;", cpu);
+  const auto catalog = qr->getCatalog();
+  const auto td = catalog->getMetadataForTable(key.table_id);
+  TableOptimizer optimizer(td, qr->getExecutor().get(), *catalog);
+  optimizer.recomputeMetadata();
+  const auto current = td->fragmenter->getFragmentsForQuery().fragments;
+  ASSERT_EQ(3u, current.size());
+  for (bool enabled : {false, true}) {
+    SCOPED_TRACE(enabled);
+    g_enable_extended_fragment_skipping = enabled;
+    EXPECT_TRUE(fullyDeleted(current[0]));
+    EXPECT_FALSE(fullyDeleted(current[1]));
+    EXPECT_FALSE(fullyDeleted(current[2]));
+    EXPECT_EQ((std::vector<int64_t>{1, 3, 4}), ids_for("id >= -3"));
+  }
+}
 
 TEST_F(FragmentSkippingTest, SignedDecimalBoundsAndPrecisionCasts) {
   const auto d = column("d");
