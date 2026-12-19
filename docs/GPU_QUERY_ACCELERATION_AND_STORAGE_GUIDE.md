@@ -6,37 +6,53 @@ results, and reductions on GPUs, including plans that previously fell back to CP
 reached memory and hash-table limits. Each feature section describes where an option
 can help, the conditions it needs, and ways to compare its behavior with the existing path.
 
-In a historical private 8xH200 evaluation, all 22 TPC-H SF=1000 queries matched their
-references with both CPU retry paths disabled.
-A 20-repetition query-major run averaged 4.925 seconds of start-to-next-start query
-intervals and 4.631 seconds of HeavyDB execution time per 22-query sequence. A separate
-query-major SSB SF=1000 run averaged 1.003 seconds of HeavyDB execution time per
-13-query sequence. These are engineering measurements, not official TPC-H or SSB
-results. Additional storage and hydration options can reduce bytes read, first-use
-hydration cost, and lukewarm restart time.
+On seven NVIDIA H200 NVL GPUs, all 22 TPC-H queries and all 13 Star Schema
+Benchmark (SSB) queries at SF=1000 matched their reference answers. Both runs
+used the same server, planner and client builds, the [read-only test
+profile](#tpc-h-configuration), [workload-specific schemas](#benchmark-table-layouts)
+and local Arrow shared memory. Both CPU retry paths were disabled. Each query
+ran once to warm up and then 20 times for measurement before the client moved
+to the next query.
 
-The features are currently opt-in while broader workload and deployment validation
-continues; if that validation remains successful, the broadly applicable planner,
-execution, and hydration paths are candidates to become defaults, while persistent-format
-and topology-sensitive options may remain explicit.
+The reference host had two 64-core AMD EPYC 9554 CPUs and two NUMA nodes.
+Three GPUs were local to one node and four to the other. `nvidia-smi topo -m`
+reported `NODE` for GPU pairs within a node and `SYS` across nodes. The build
+used CUDA 13.2 with driver 580.159.04 on the host. Both runs enabled trust
+in declared keys and set the dictionary LIKE limit to 300 million entries.
+Validate the keys on your data before enabling trust.
 
-Option names, defaults, and selection conditions reflect a source review of
-[revision `bae68469d`](https://github.com/heavyai/heavydb/commit/bae68469dab9bc34eca3ac448637dda2a25311e6)
-on 2026-10-15, with the native compression instructions updated for per-table policy.
-That review revision is not a benchmark build identifier. The
-[test coverage section](#existing-automated-coverage-and-its-limits) describes the cases
-covered and useful next steps for evaluating other workloads and combinations.
+| Workload | [Hot timing metric](#interpreting-performance-measurements) | Sum of per-query means | Sum of per-query minima |
+|---|---|---:|---:|
+| TPC-H | HeavyDB execution | 4,381.85 ms | 4,261.00 ms |
+| TPC-H | Submission to client receipt | 4,675.41 ms | 4,567.10 ms |
+| TPC-H | Query interval | 4,675.76 ms | 4,567.49 ms |
+| SSB | HeavyDB execution | 820.25 ms | 792.00 ms |
+| SSB | Submission to client receipt | 863.24 ms | 832.16 ms |
+| SSB | Query interval | 863.43 ms | 832.33 ms |
 
-For configuration work, start with [switch dependencies](#how-the-switches-depend-on-each-other),
-the [evaluation stages](#recommended-evaluation-sequence), and the
-[complete option reference](#complete-option-reference). For qualification, read the
+The totals summarize 440 TPC-H and 260 SSB measurements, excluding warmups.
+The query interval includes the gap before the next submission, except at the
+end of each query's repetitions. Its sum describes this query-major schedule.
+Use a separate suite-major run for elapsed time across a single pass through
+the query set. These are engineering measurements, not
+official TPC-H or SSB results. Measure first-use hydration and restart costs
+separately from hot execution.
+
+Most acceleration features are opt-in while validation continues across workloads
+and deployments. Broadly applicable planner, execution and hydration improvements
+may become defaults as that coverage grows. Options that change persistent storage
+formats or depend on GPU topology may remain explicit choices.
+
+For a new build, host or dataset, check the
+[switch dependencies](#how-the-switches-depend-on-each-other) and follow the
+[evaluation stages](#recommended-evaluation-sequence) before combining settings.
+Check the [option reference](#complete-option-reference) against `heavydb --help`
+and `heavydb --dev-options` on your binary. For qualification, see the
 [strict and recovery profiles](#strict-and-fallback-validation-configurations) and
 [existing test coverage](#existing-automated-coverage-and-its-limits).
 
 ## Status and scope
 
-- The major planner, hash-join, GPU reduction, dictionary-recovery, input, and storage
-  features are opt-in.
 - With their feature flags disabled, HeavyDB does not select the opt-in planner rules,
   bitmap hash tables, result-reduction pipeline, lazy dictionary scan paths or direct
   temporary ResultSet peer reads. The storage writer switch is also off by default.
@@ -75,10 +91,9 @@ the [evaluation stages](#recommended-evaluation-sequence), and the
   and GPU decode support are separate build capabilities, each requiring the matching
   nvCOMP libraries in addition to any CUDA requirements.
 
-Options beginning with `--` configure the `heavydb` server process. Examples are option
-fragments to add to your normal server launch configuration. These settings apply at
-server startup; SQL statements run through a connected SQL client. Test executables
-have their own option parsers, described in the
+Server option blocks are fragments to add to your normal `heavydb` launch
+configuration. These settings apply at startup. The stream client has its own
+command-line options. Test executables have separate option parsers, described in the
 [test coverage section](#existing-automated-coverage-and-its-limits).
 
 ## Feature groups
@@ -189,9 +204,8 @@ and persistence behavior.
 - On dedicated benchmark hosts, NVIDIA persistence mode can help make startup
   measurements more repeatable. Timing `nvidia-smi` before starting HeavyDB helps
   distinguish driver initialization time from query compilation time.
-- Page size and NUMA policy are host-level benchmark variables. The validated GB300
-  Grace host used a supported 64 KiB kernel with automatic NUMA balancing disabled;
-  the appropriate settings depend on the target platform and workload.
+- Record the host page size, NUMA policy, CPU affinity and GPU visibility. Keep them
+  fixed when comparing transfer and dictionary settings.
 
 ## Interpreting performance measurements
 
@@ -217,127 +231,188 @@ executions warm state used by later queries. Label that value a restarted query-
 first-invocation sum. Use a suite-major pass that submits each of Q1-Q22 once, without
 interleaved repetitions, when a contiguous first-suite interval is required.
 
-For engine execution comparisons, use HeavyDB `execution_ms`. For a TPC-H query-set
-timing study, use the persistent client's `query_interval_ms`: each interval begins when
-the executable query text is submitted and ends when the next query is submitted, except
-for the terminal query, which ends when its complete result is received. A query-major
-schedule uses the same mechanics but is an engineering locality sequence, not a formal
-TPC-H query set. Client receive time, `total_ms`, and per-process wall time cover different
-boundaries; reporting each separately keeps the comparison consistent.
+For a local client, build `heavydb-query-stream` from the source tree with
+`cmake --build <build-directory> --target heavydb-query-stream`. Use the same client,
+SQL, session settings and result format on both sides of a comparison. The
+[stream driver](../SQLFrontend/QueryStreamDriver.cpp) records several timing boundaries:
 
-Result format is also part of the measured boundary. Thrift is the conservative portable
-transport. `arrow-wire` removes text formatting but still transports IPC bytes, while
-local-only `arrow-shared-memory` lets the client attach to server-owned Arrow IPC storage.
-Reference validation should happen after the timed stream so Python startup and DuckDB
-comparison do not inflate query intervals.
+| Metric | What it measures |
+|---|---|
+| `server_execution_ms` | Server-reported execution time in whole milliseconds, also called `execution_ms` in benchmark records. Use it to compare engine work across plans. |
+| `server_arrow_conversion_ms` | Server time converting the result to Arrow, reported separately for Arrow requests. |
+| `client_receive_ms` | Elapsed time from submission through the RPC response and, for local shared memory, attachment to the result. Includes server work and transport. The timer stops before enqueueing the result for file output. |
+| `query_interval_ms` | Submission to the next submission, including any intervening delay. When `interval_ends_at_receive` is true, including for the final query, the interval ends at receipt instead. |
 
-### Measuring Arrow wire delivery
+Choose `--result-format thrift` for columnar Thrift, `--result-format arrow-wire` for
+Arrow IPC over the connection, or `--result-format arrow-shared-memory` for local
+clients with access to the server's System V IPC segments. Host IPC and
+[GPU shared memory for grouped updates](#device-resident-result-reduction) are
+independent. Compare client receipt directly: adding execution and conversion to client
+time would count the same work twice.
 
-For wide dictionary-encoded results, distinguish collecting dictionary IDs from
-building the Arrow dictionaries. With `--enable-result-reduction-pipeline=false`,
-the [shared ID collector](../QueryEngine/ResultSet.cpp) visits one selected column at a
-time. Enabling the pipeline permits it to collect multiple columns in the same scan.
-The [Arrow converter](../QueryEngine/ArrowResultSetConverter.cpp) calls that helper
-before initializing the builders. With more than 10,000 logical result rows and at
-least two sparse dictionary columns it can build those dictionaries concurrently,
-even with the pipeline off.
+The output writer can read shared memory and write result files while the next
+request runs. If its bounded queue fills, waiting to enqueue a result can delay
+the next submission. That delay affects the query interval, after client receipt.
+For intervals ending at the next submission, a gap over 500 ms fails the
+driver's delay check.
 
-The row converter has a different rule. For a non-truncated result with more than
-10,000 physical entries, it caps the number of row workers at the smaller of the CPU
-thread count and `ceil(entries / 16384)`. A dense projection can use the direct column
-converter for eligible columns; dictionary columns can still require row conversion.
-These are implementation choices, not server flags or recommended batch sizes.
+The default `--output-queue-capacity 2` limits the number of pending results. For
+workloads with large Thrift results, try `--output-queue-capacity 16` if
+`next_submit_gap_ms` indicates that output processing is delaying subsequent
+submissions. Monitor peak client memory usage, since queue capacity is measured
+in results rather than bytes.
+
+### Running a hot query stream
+
+Use query-major order: one warmup followed immediately by 20 measurements of
+the same SQL before advancing to the next query. Use one stream per workload
+(22 queries for TPC-H or 13 for SSB). For local tests use Arrow shared memory. Use
+`server_execution_ms` as the primary engine metric and report `client_receive_ms`
+separately.
+
+Supply the workload's stream manifest and matching reference answers for the
+same dataset. Keep the schema, scale factor, generator settings, substituted SQL
+and comparison tolerances with the run. Record the source revisions and hashes
+of the server, planner JAR and client. Use identical inputs for each configuration.
+For TPC-H Q15, the measured SQL defined `revenue` in a `WITH` clause so the
+entire query runs in a single read-only request without creating a view.
+
+Check the manifest's `queries` array before starting. The client executes each
+entry once, in order. Each entry needs a unique `id`, read-only `sql`, a fresh
+`output_file` path and a boolean `interval_ends_at_receive`. For this schedule,
+each query occupies 21 consecutive entries, starting with its warmup. Set
+`interval_ends_at_receive` to true only on the last measurement of each group.
+
+For a restart with populated caches, run the workload once per binary with its
+own HeavyDB cubin and CUDA compute cache directories. Restart that server with
+the same directories and the OS page cache retained. Check for `Started in GPU mode.`
+in the server log and verify `Number of GPUs allocated` with `\hardware_info` in
+`heavysql`. The stream client inherits the server's session mode;
+`--result-format` selects how the result is delivered.
+
+From the source root, with the client built in `build/bin`, set `HEAVYDB_USER`,
+`HEAVYDB_PASSWORD` and `HEAVYDB_DB` in the environment. Set `WORKLOAD_MANIFEST`
+to your TPC-H or SSB JSON file. Use a fresh output directory for each run.
+Point each entry's `output_file` at a different file under that directory.
+Run this as a Bash script. It uses the default port and creates `run/` relative
+to the source root:
+
+```bash
+set -eu
+: "${HEAVYDB_USER:?}" "${HEAVYDB_PASSWORD:?}" "${HEAVYDB_DB:?}" "${WORKLOAD_MANIFEST:?}"
+export HEAVYDB_PASSWORD
+test -r "$WORKLOAD_MANIFEST"
+mkdir run
+build/bin/heavydb-query-stream --server localhost --port 6274 \
+  --user "$HEAVYDB_USER" --db "$HEAVYDB_DB" \
+  --manifest "$WORKLOAD_MANIFEST" --timing-output run/timings.json \
+  --result-format arrow-shared-memory --query-timeout-ms 900000 \
+  --output-queue-capacity 2
+```
+
+After the client exits, [check the server log for retries](#validating-the-combined-profile)
+and use the workload's checker to compare all saved results
+against the [reference](#differential-test-procedure), including warmups
+(462 results for TPC-H or 273 for SSB).
+Accept the run only if all results match, all timing records have `status=ok`
+and every `driver_delay_compliant` flag is true. For intervals ending at the
+next submission, the driver allows at most 500 ms between receipt and that
+submission. Intervals ending at receipt skip this check. Exclude warmups from hot
+statistics. For each metric, calculate the arithmetic mean and minimum of each
+query's 20 measurements, then sum the means and the minima separately to
+reproduce the opening table. Keep the per-query median and spread as well.
+Label the sum of the minima explicitly: each minimum can come from a different
+repetition. Use suite-major runs and query intervals for elapsed query-set
+comparisons. These are engineering measurements.
+
+### Measuring Arrow conversion and delivery
+
+For both Arrow transports, the [converter](../QueryEngine/ArrowResultSetConverter.cpp)
+can fetch a whole dictionary or collect only the IDs used in the result. When
+measuring the latter (sparse) path, separate these CPU operations:
+
+1. **Collect IDs and build dictionaries.** With `--enable-result-reduction-pipeline=false`,
+   the [ID collector](../QueryEngine/ResultSet.cpp) visits one selected column at a time
+   and sparse builders run serially. Enabling the pipeline permits a shared scan. With
+   more than 10,000 result rows, the converter can also build multiple sparse
+   dictionaries concurrently, bounded by the number of columns, the query's
+   available CPU threads and the host thread count.
+2. **Decode IDs.** `--stringdict-parallelizm=true` allows parallel
+   [bulk lookup](../StringDictionary/StringDictionaryProxy.cpp) for calls with at least
+   10,000 IDs. The sparse collector passes each column's distinct, non-NULL IDs
+   in a separate call. Lookup uses TBB independently of the sparse builder's worker limit.
+   `--stringdict-parallel-sort` controls sorted-cache construction separately.
+3. **Convert rows.** For non-truncated results above 10,000 physical entries the row
+   converter caps workers at the smaller of the CPU thread count and
+   `ceil(entries / 16384)`. Eligible dense projections can use direct column conversion.
+
+Hold the pipeline and transport fixed while toggling bulk lookup. Compare
+`server_arrow_conversion_ms` and `client_receive_ms` on the same queries, then
+repeat the full workload. Check decoded values and NULLs with both highly distinct
+and duplicate-heavy strings. On shared services, measure CPU use under concurrent
+requests. The same switch affects bulk insertion, so test writes separately before
+enabling it on a writable service.
+
+#### Measuring Arrow wire delivery
 
 For a before/after example, see the [Arrow wire benchmark](../Tests/ArrowIpcBenchmark/README.md).
 It times `sql_execute_df` through receipt of the wire payload, then validates the
 decoded values outside the timer. This measures the whole request, not just the
 converter or either scheduling rule in isolation.
 
-### Reference benchmark profiles
+### TPC-H configuration
 
-These measurements came from private research builds. The archive IDs below identify
-the associated source changes; neither run receipt records the HeavyDB build revision.
-No exact public revision has been verified for either run. The links point to
-comparable implementations, not the builds that produced the timings.
-Both runs predate per-table compression policy; the
-recorded server flags do not recreate the reference data's physical layout. For a new
-comparison, use the [table setup below](#stage-3-native-compression-on-a-disposable-or-backed-up-table).
+Use the following blocks together as a **strict, read-only test profile** for
+SF=1000 native tables on a dedicated multi-GPU host after
+[qualification](#recommended-evaluation-sequence). Record the server and planner
+builds, SQL types, physical fragments and [storage history](#storage-format-inventory-and-conversion-records).
+The two CPU retry switches expose failures; the GPU OOM policy still permits
+eligible per-fragment retries on the GPU.
 
-#### TPC-H SF=1000
-
-| Item | Reference value |
-|---|---|
-| Hardware | 8 NVIDIA H200 GPUs with 139 GB per GPU |
-| Source provenance | Private archive ID: `5df877f662e7ecb0e8ab34cf03c740920dc08160`. Compare [shared-memory result delivery](../SQLFrontend/QueryStreamDriver.cpp) ([at the review revision](https://github.com/heavyai/heavydb/blob/bae68469dab9bc34eca3ac448637dda2a25311e6/SQLFrontend/QueryStreamDriver.cpp#L908-L921)). |
-| Dataset and storage | TPC-H SF=1000 in HeavyDB native tables; the recorded inventory contains mixed legacy-compressed and uncompressed chunks, with FileMgr v2 physical metadata pages retained |
-| Table fragment setting | `FRAGMENT_SIZE=16000000` |
-| Execution policy | Strict GPU execution with query-step and whole-query CPU retry disabled |
-| Correctness | All 22 query results matched the reference results |
-| Client and result format | Persistent native query stream with local Arrow shared memory |
-| Schedule and metric | Query-major; `query_interval_ms` with 20 measured repetitions |
-| Hot query intervals | 4.925 s average, 4.912 s median, 4.874 s minimum, 5.038 s maximum, and 4.800 s sum of per-query best intervals |
-| Hot engine execution | 4.631 s average subtotal of HeavyDB `execution_ms` per 22-query sequence |
-| Result validation | 22 checked warmups plus 440 checked measurements; all 462 executions matched their references |
-| Restarted query-major first-invocation sum | 82.463 s; this is not a contiguous suite-level lukewarm interval because measured repetitions of each query run before the next query's first invocation |
-
-The query-major result preserves locality for optimization comparisons, but it is not an
-official TPC-H power or throughput result. A formal query-set-shaped study must submit all
-22 queries once per pass, include the required refresh and stream semantics for the chosen
-TPC-H metric, and report the prescribed rounded intervals.
-
-#### Star Schema Benchmark SF=1000
-
-| Item | Reference value |
-|---|---|
-| Hardware | 8 NVIDIA H200 GPUs with 139 GB per GPU |
-| Source provenance | Private archive ID: `d6eb3f9501de700c19e28acee01b3ce62445798e`. Compare [shared-memory eligibility for non-grouped SUM](../QueryEngine/GpuSharedMemoryUtils.h) ([at the review revision](https://github.com/heavyai/heavydb/blob/bae68469dab9bc34eca3ac448637dda2a25311e6/QueryEngine/GpuSharedMemoryUtils.h#L25-L32)). |
-| Dataset and storage | SSB SF=1000 in HeavyDB native tables with validated PK/FK metadata |
-| Execution policy | Strict GPU execution with query-step and whole-query CPU retry disabled |
-| Client, schedule, and metric | Persistent native Thrift client; query-major; HeavyDB `execution_ms` |
-| Hot execution | 20 repetitions: 1.003 s average, 1.000 s median, 0.977 s minimum, 1.049 s maximum, and 0.960 s sum of per-query best times |
-| First warmup | 3.778 s subtotal across the 13 queries |
-| Result validation | 13 checked warmups plus 260 checked measurements; all 273 executions matched their references |
-
-The SSB harness follows the 13 query flights Q1.1 through Q4.3, but it is an engineering
-workflow rather than a certified or vendor-comparable SSB result. Its Q1 integral sums use
-the result-reduction pipeline's exact, null-aware shared-memory reduction; floating-point
-and `SUM_IF` aggregates retain their established paths.
-
-Both reference results combine several feature groups. To help choose where to begin
-with a workload, the main areas of influence are:
-
-- Planner rewrites, ranked bitmap joins, and device-resident reductions primarily affect
-  hot execution.
-- Cubin caching affects repeated compilation after restart, not already-hot kernels.
-- Manifests affect table-open metadata work.
-- Prefetch, CPU-buffer bypass, jump buffers, and compression affect hydration.
-- Compression normally has no hot-query benefit once the needed columns are already on
-  the GPU.
-
-The hot reference used the following explicit settings, including disabled experiments
-and non-default capacity choices. To adapt it, choose a service-owned cubin directory
-and memory/watchdog budgets suited to the target host. The Snappy setting below records
-the historical writer configuration, not a policy for newly loaded benchmark tables.
-The split-JIT value `0` requires a CUDA 13+ build; use `1` with older CUDA builds.
-For T4 CI runners or other hardware, the [evaluation stages](#recommended-evaluation-sequence)
-provide a starting point for checking capacity and execution behavior.
+**Planning, execution and reuse.** Validate expected values and types, especially
+for large counts and DECIMAL expressions. Test with trust disabled first.
 
 ```text
+--read-only=true
+--bigint-count=true
+--allow-cpu-retry=false
+--allow-query-step-cpu-retry=false
+--enable-gpu-oom-retry-policy=true
 --enable-experimental-query-rewrites=true
 --enable-bitmap-hashjoin=true
 --enable-ranked-bitmap-hashjoin=true
---trust-unenforced-table-constraints=true
+--enable-hash-join-layout-fallback=true
+--enable-inner-loop-join-condition=true
+--enable-join-key-normalization=true
+--enable-parallel-join-column-fetch=true
+--enable-extended-fragment-skipping=true
 --enable-result-reduction-pipeline=true
 --enable-partitioned-baseline-gpu-reduction=false
+--enable-keyed-shared-mem-group-by=true
+--enable-filtered-count-cache=true
 --enable-deferred-lazy-fetch=true
---stringdict-parallel-sort=true
+--enable-scalable-decimal-ops=true
 --enable-lazy-string-dictionary-hash-recovery=true
---allow-cpu-retry=false
---allow-query-step-cpu-retry=false
+--enable-fast-string-op-translation=true
+--enable-query-like-cache=true
+--stringdict-parallelizm=true
+--stringdict-parallel-sort=true
+```
 
---enable-native-storage-compression=true
---native-storage-compression-codec=snappy
---native-storage-compression-frame-size=65536
+- After [validating the declared keys](#constraint-validation-queries) with trust off,
+  add `--trust-unenforced-table-constraints=true` to permit key-based rewrites. Keep
+  trust off when the declarations cannot be guaranteed. Invalid keys can change answers.
+- On builds exposing `--max-dictionary-like-entries`, a dictionary with 273 million
+  distinct stored comments exceeds the default limit for Q13. For example, try
+  `--max-dictionary-like-entries=300000000` after checking
+  [dictionary memory requirements](#dictionary-matching-and-translation).
+
+**Hydration and transport.** The example assumes eligible compressed chunks
+and a compatible GPU decoder. Keep both compressed-input switches off until
+you verify the stored format and test each path in stage 2. Leave writer settings for the separate
+[storage experiment](#stage-3-native-compression-on-a-disposable-or-backed-up-table).
+
+```text
 --enable-file-mgr-manifests=true
 --enable-file-buffer-metadata-sidecar-only=false
 
@@ -354,6 +429,8 @@ provide a starting point for checking capacity and execution behavior.
 --enable-gpu-aggregate-payload-host-mapping=false
 --enable-gpu-selected-dense-aggregate-payload-fetch=false
 
+--peer-copy-mode=direct
+--enable-numa-local-jump-buffers=true
 --jump-buffer-size=1073741824
 --jump-buffer-parallel-copy-threads=16
 --jump-buffer-slots-per-device=1
@@ -363,17 +440,88 @@ provide a starting point for checking capacity and execution behavior.
 --peer-copy-staging-buffer-size=268435456
 --enable-temporary-resultset-peer-access=false
 --enable-temporary-resultset-payload-peer-access=false
+```
 
+**Example host budgets.** These values assume seven GPUs, adequate pinned memory
+(7 GiB for jump buffers alone), a service-owned local cache directory and CUDA 13+.
+For an older CUDA build keep the JIT thread limit at `1`. Adjust the worker counts,
+device count and caches to your resources. Check memory headroom before raising
+projection and sort watchdog limits; they cover different operations. Keep the
+executor resource ratio below `1.0` when other requests need capacity.
+
+```text
+--num-gpus=7
 --hashtable-cache-total-bytes=34359738368
 --max-cacheable-hashtable-size-bytes=17179869184
 --gpu-cubin-cache-path=/var/cache/heavydb/cubin
 --gpu-cubin-cache-max-size-in-bytes=4294967296
 --cuda-jit-max-parallel-threads=0
---bigint-count=true
+--parallel-top-max=64000000
 --executor-max-available-resource-use-ratio=1.0
 --watchdog-max-projected-rows-per-device=512000000
 --num-reader-threads=32
+--calcite-service-timeout=60000
 ```
+
+### Benchmark table layouts
+
+Both measured catalogs used unsharded native tables with
+`FRAGMENT_SIZE=16000000`. Both runs enabled constraint trust and set
+`--max-dictionary-like-entries=300000000`. The server also had the
+[Snappy writer settings](#stage-3-native-compression-on-a-disposable-or-backed-up-table)
+configured while running read-only. Record the actual storage layout separately:
+
+- TPC-H used `DICT(32)` for text, sidecar-only metadata and an `ADAPTIVE`
+  compression rewrite. All 6,375 chunks across 375 `lineitem` fragments used
+  Bitcomp-default. Reading these chunks requires nvCOMP Bitcomp support.
+- SSB used the Snappy writer during `COPY`. The 375 `lineorder` fragments
+  contained both Snappy and uncompressed chunks. The measured run used
+  `PAGES` even with the manifest switch enabled. For faster cold opens, compare
+  [`SIDECAR_CACHE`](#measuring-the-advisory-metadata-cache-with-snappy) on the same
+  data and measure checkpoint cost as well.
+
+The measured inputs used 20 TPC-H generator partitions loaded in lexicographic
+filename order and 128 SSB generator partitions. Changing the SSB partition count
+can change the rows and reference answers. To tune import parallelism, reuse
+the same files and references. Parallel loads can change row placement across
+fragments, so measure load time and query performance separately.
+
+For TPC-H the measured catalog declared the following keys. Each foreign
+key references the primary key of the named table.
+
+| Table | Primary key | Foreign keys |
+|---|---|---|
+| `region` | `r_regionkey` | None |
+| `nation` | `n_nationkey` | `n_regionkey` to `region` |
+| `supplier` | `s_suppkey` | `s_nationkey` to `nation` |
+| `customer` | `c_custkey` | `c_nationkey` to `nation` |
+| `part` | `p_partkey` | None |
+| `partsupp` | `(ps_partkey, ps_suppkey)` | `ps_partkey` to `part`, `ps_suppkey` to `supplier` |
+| `orders` | `o_orderkey` | `o_custkey` to `customer` |
+| `lineitem` | None declared | None declared |
+
+The region and nation keys used `INT`. Customer, part, supplier and order
+keys used `BIGINT`. The `lineitem` quantity, extended price, discount and tax
+columns used `DECIMAL(15,2)`. Keep these expressions in decimal arithmetic
+when comparing the [reduction paths](#device-resident-result-reduction).
+
+For SSB the `lineorder` primary key was `(lo_orderkey, lo_linenumber)`.
+The four foreign keys and their referenced primary keys were:
+
+| `lineorder` column | Dimension key | Type on both sides |
+|---|---|---|
+| `lo_custkey` | `customer.c_custkey` | `BIGINT NOT NULL ENCODING FIXED(32)` |
+| `lo_suppkey` | `supplier.s_suppkey` | `BIGINT NOT NULL ENCODING FIXED(32)` |
+| `lo_partkey` | `part.p_partkey` | `BIGINT NOT NULL ENCODING FIXED(32)` |
+| `lo_orderdate` | `dates.d_datekey` | `INT NOT NULL` |
+
+SSB used `INT ENCODING FIXED(8)` for `lo_quantity` and `lo_discount` and
+`TEXT NOT NULL ENCODING DICT(8)` for `c_region`, `s_nation` and `p_category`.
+Check [ranked bitmap eligibility](#ranked-bitmap-joins)
+and compare the [placement of dimension filters](#experimental-rule-families).
+Validate the actual key ranges before choosing a narrower encoding.
+Size sort, projection and dictionary limits for your workload.
+
 
 ## Defaults and the baseline path
 
@@ -444,6 +592,8 @@ enabled feature still needs an eligible query, data layout, build, and device.
 | Experimental planner rewrites | Independent of the result pipeline. Enable `--enable-experimental-query-rewrites` to select the new rule sequence and optimizer metadata. |
 | Trust in declared keys | For the Calcite proofs described here, both rewrites and `--trust-unenforced-table-constraints` must be true. The data must satisfy the declared constraints. The trust flag does not declare or enforce keys. |
 | Exact and ranked bitmap joins | Each has its own switch. Neither requires the other switch or the result pipeline. Rewrites may produce additional eligible joins; ranked bitmap selection is GPU-only. |
+| GPU shared memory for grouped updates | Requires `--enable-shared-mem-group-by`. Explicit keys additionally need `--enable-keyed-shared-mem-group-by`. Check non-count aggregate eligibility and the per-block memory budget. |
+| String lookup, sort and reuse | Parallel ID lookup and sorted-cache construction have independent switches. Within-query LIKE reuse is separate from [self-translation reuse](#dictionary-matching-and-translation). |
 | Partitioned baseline reduction | Requires the result pipeline and `--enable-partitioned-baseline-gpu-reduction`, eligible rowwise baseline-hash results on multiple GPUs, and sufficient input size. |
 | Direct temporary ResultSet reads | Use the result pipeline plus the relevant peer-read switch. Join-column and segmented-payload switches are separate; neither enables the other. GPU capability and allocation checks still apply. |
 | Deferred lazy fetch | Independently controlled by `--enable-deferred-lazy-fetch`. It defers eligible fixed-width lazy table-column loads; it does not enable the result pipeline or input prefetch. |
@@ -464,24 +614,54 @@ query requested in GPU mode with these two retry paths disabled.
 
 ## Recommended evaluation sequence
 
-Evaluating one feature group at a time makes it easier to connect a change in behavior
-or performance to its settings. Use the same binary and data for each comparison, with
-the complete stage 0 results as the reference.
+Use the stages to qualify features individually. For a dedicated benchmark on an
+existing database, the [TPC-H configuration](#tpc-h-configuration) gives the combined
+settings. The stages include alternative settings for comparison. Start each test
+from the last validated configuration, change one setting or required combination,
+restart, and save the effective configuration alongside the results. Restore the
+prior settings after testing an alternative.
 
-The stages group related experiments; you can choose the ones relevant to your workload
-using the dependency table above. Keep previously validated settings when applying a
-later block, except where that block changes them. Storage conversion and trusted
-constraints are optional, so independent query or transfer experiments can proceed with
-them disabled. To make GPU failures visible during testing, use the separate
-[strict validation configurations](#strict-and-fallback-validation-configurations).
+Stages 0-2 cover the baseline, execution and data movement. Stage 3 is optional
+for existing tables. Run stage 4 before enabling constraint trust. Stage 5 covers
+separate experiments. For the final benchmark, follow the
+[combined validation steps](#validating-the-combined-profile).
 
 ### Stage 0: upgrade with feature selection disabled
 
-Start the new binary with all documented opt-in features disabled and both CPU retry paths
-enabled. Run application smoke tests, CPU queries, one-GPU queries, multi-GPU queries,
-cancellation, and any rendering or geospatial workflows used by the deployment.
+Before upgrading, take a consistent snapshot of the catalog and table data together.
+Start with the [baseline defaults](#defaults-and-the-baseline-path), both CPU
+retry paths enabled and constraint trust disabled. Use `--read-only=true` for
+measurements on an existing catalog. Run imports, write tests and table conversions
+on a separate writable instance or copy.
 
-This stage does not change the native table format.
+For a benchmark comparison, inspect each table with `SHOW CREATE TABLE`
+(for example, `SHOW CREATE TABLE lineitem;`). Compare types, encodings,
+nullability, declared keys, fragment sizes and sharding with the
+[benchmark layouts](#benchmark-table-layouts). Record any differences.
+If a matching layout requires a reload, use a separate writable copy.
+
+Before comparing plans, choose and record these [host settings](#host-and-capacity-settings):
+
+- Fix the GPU set (`--num-gpus` and device visibility), `--num-reader-threads`
+  and `--executor-max-available-resource-use-ratio` for each comparison.
+- Keep `--calcite-service-timeout` fixed across runs. This controls planner
+  communication separately from the stream client's query timeout.
+- Size `--hashtable-cache-total-bytes` and `--max-cacheable-hashtable-size-bytes`
+  for the available memory. Check `--parallel-top-max`,
+  `--watchdog-max-projected-rows-per-device` and `--max-dictionary-like-entries`
+  against the workload. Test a higher limit separately and record it on both sides.
+- Set `--bigint-count=true` for the TPC-H profile and keep it fixed for typed
+  comparisons. Record the expected types and scales of DECIMAL results.
+
+Run CPU, one-GPU and multi-GPU smoke tests, including cancellation and any
+rendering or geospatial workflows used by the deployment. Save complete typed
+results for comparison. If a query exceeds a baseline limit, record the failure
+and obtain the expected rows from a trusted reference before testing acceleration.
+
+For timing comparisons, repeat the baseline with both CPU retry switches off.
+Use the same manifest, cache state, capacity limits, device count and result
+transport as the accelerated run. Compare only successful, validated queries.
+Report a failed baseline separately; it has no comparable execution time.
 
 ### Stage 1: non-persistent query acceleration
 
@@ -498,22 +678,17 @@ Start with:
 --allow-query-step-cpu-retry=true
 ```
 
-These settings do not rewrite stored table payloads, so they can be compared and rolled
-back without a data conversion. To roll back, restart with experimental rewrites, both
-bitmap hash-join flags, and the result-reduction pipeline set to false.
+These settings leave stored table payloads unchanged. To roll back the query
+experiments, restart with the saved stage 0 settings.
 
 Keep `--trust-unenforced-table-constraints=false` initially. The planner can still use
 nullability and structural proofs, and many accelerated query shapes remain available.
 
 This first stage keeps both CPU retry paths available while you compare query results.
 It leaves exact bitmap membership disabled so that layout can be evaluated separately.
-With exact bitmap membership
-disabled, the recorded SF=1000 workload included a semi-join whose legacy hash layout
-requested 2,967,662,096 entries, exceeding its 2^31-entry GPU hash-table limit. CPU retry
-can recover a query that encounters this supported fallback condition; disabling retries
-exposes the error. Exact bitmap membership can avoid that layout when its own eligibility
-checks pass. Once stage 1 results match the reference, compare exact bitmap membership
-with these settings:
+Large semi-joins can exceed the entry limit of a conventional GPU hash table.
+Exact bitmap membership can avoid that layout when the key domain fits. Compare
+the following settings on the same data before disabling CPU recovery:
 
 ```text
 --enable-bitmap-hashjoin=true
@@ -522,8 +697,33 @@ with these settings:
 --allow-query-step-cpu-retry=true
 ```
 
-After repeated result, capacity, and fallback checks on the target data, a separate run
-with both retries disabled can help identify queries that still depend on CPU recovery.
+#### Additional query settings
+
+Test the following switches individually, starting with their default `false`
+setting and then enabling each one. Retain validated settings for the combined run.
+
+| Switch | Check |
+|---|---|
+| `--enable-join-key-normalization` | Reverse equality operands and check composite keys, casts and NULLs. |
+| `--enable-hash-join-layout-fallback` | Compare plan selection when the preferred hash layout fails. Check explicit size limits. |
+| `--enable-inner-loop-join-condition` | Use an admitted INNER loop join. Compare matching rows and multiplicities. |
+| `--enable-parallel-join-column-fetch` | Compare fetch time for multiple physical GPU build columns. |
+| `--enable-extended-fragment-skipping` | Check predicates at DECIMAL fragment boundaries and on intermediate results. |
+| `--enable-filtered-count-cache` | Repeat a filtered projection with a stored dictionary equality or literal `IN` list. Vary the list and check invalidation after writes on a writable copy. |
+| `--enable-scalable-decimal-ops` | Check supported products and aggregates against an exact reference, including output type, scale and NULLs. |
+| `--enable-keyed-shared-mem-group-by` | Verify `--enable-shared-mem-group-by=true` and, for non-counts, `--enable-shared-mem-grouped-non-count-agg=true`. Compare groups that fit the per-block budget with larger groups. |
+| `--enable-query-like-cache` | Repeat a dictionary pattern within a query. Check the [dictionary scan limit](#dictionary-matching-and-translation) separately. |
+| `--enable-fast-string-op-translation` | Check transformed strings and NULLs. With the result pipeline enabled, also compare first and repeated queries under the [self-translation cache budget](#dictionary-matching-and-translation). |
+| `--stringdict-parallelizm` | Hold the result format fixed and compare [Arrow conversion and client receipt](#measuring-arrow-conversion-and-delivery). |
+| `--enable-gpu-oom-retry-policy` | Compare eligible GPU retries under the same memory budget. Record per-fragment retry warnings and check the final rows. |
+
+After checking recovery, run the [strict GPU comparison](#strict-and-fallback-validation-configurations)
+with both CPU retries disabled. Keep constraint trust off until stage 4.
+
+With trust off, TPC-H Q13 can exceed a hash-table entry limit independently
+of the dictionary LIKE limit. Record resource failures and rerun the remaining
+queries in a fresh manifest. Before stage 4, compare only complete, retry-free
+runs of the same validated subset and label them as such.
 
 ### Stage 2: restart and hydration acceleration
 
@@ -564,9 +764,13 @@ Evaluate deferred loading independently with:
 
 #### Optional compressed input transport
 
-This experiment uses supported compressed native chunks. If the catalog currently has
-uncompressed data, stage 3 provides the preparation steps. With the native input
-configuration above and matching nvCOMP GPU decode support, first test overlap:
+This experiment uses existing, supported compressed native chunks. Check the
+[load and conversion records](#storage-format-inventory-and-conversion-records)
+and confirm GPU decode activity on the target workload. If the format is
+unknown or the data is uncompressed, leave both switches off. To test with a
+known format, prepare a separate copy in stage 3 and return here. With the
+native input configuration above and matching nvCOMP GPU decode support,
+first test overlap:
 
 ```text
 --gpu-input-compressed-batch-max-bytes=2147483648
@@ -586,6 +790,21 @@ consumers of the same compressed chunk on peer-accessible GPUs. Comparing each o
 individually helps identify its contribution before combining them. The batch size
 controls compressed-payload grouping; decode output and scratch use additional memory.
 
+#### Host and peer transfers
+
+Keep compressed peer exchange off while comparing `--peer-copy-mode=legacy` with
+`--peer-copy-mode=direct` on the same GPU pairs. Hold `--peer-copy-staging-buffer-size`
+fixed and [verify the transfer route](#cross-gpu-copy-mode) with a trace. Leave
+both temporary ResultSet peer-read switches off.
+
+Test `--enable-numa-local-jump-buffers=true` separately. Budget pinned memory
+as `--jump-buffer-size` times `--jump-buffer-slots-per-device` times the GPU count.
+Keep `--enable-lazy-jump-buffer-allocation=false` and
+`--enable-background-jump-buffer-allocation=false` for eager allocation. Vary
+`--jump-buffer-parallel-copy-threads` and `--jump-buffer-min-d2h-transfer-threshold`
+independently. The [TPC-H example](#tpc-h-configuration) sets the latter to 1 TiB,
+so ordinary transfers below that size bypass jump buffers in the device-to-host direction.
+
 #### Metadata and dictionary work
 
 These three switches are independent; compare each with its false setting before using
@@ -597,9 +816,13 @@ them together:
 --enable-lazy-string-dictionary-hash-recovery=true
 ```
 
-To measure the restart benefit of manifests, checkpoint and reopen after creating them.
-Lazy dictionary recovery is also best observed after persisting a dictionary and
-restarting, when the new process can defer hash construction until it is needed.
+Measure advisory manifests on a table using `STORAGE_METADATA='SIDECAR_CACHE'`.
+For a table using `PAGES`, follow the [advisory cache experiment](#measuring-the-advisory-metadata-cache-with-snappy)
+on a writable copy. Keep `--enable-file-buffer-metadata-sidecar-only=false`.
+
+To test lazy dictionary recovery, reopen persisted dictionaries and compare the
+first access with a repeat. Recheck fast string translation after enabling lazy
+recovery. Test parallel sorted-cache construction separately from bulk ID lookup.
 
 #### Persistent compilation and optional split JIT
 
@@ -614,7 +837,9 @@ Use a local directory writable by the service identity:
 The directory and 4 GiB capacity are examples, not required values. See
 [cache path preparation](#path-and-service-accounts). Run a query, restart, and repeat it
 to test persistent reuse. A repeat within one process can be satisfied by the in-memory
-cache and therefore does not establish persistent reuse.
+cache. For comparisons across binaries, use separate cache directories. For each
+executable, run the same queries to populate its cache before measuring a restart.
+Record empty-cache compilation separately from [validated reuse](#invalidation-and-lifetime).
 
 Set `CUDA_CACHE_PATH` to a local service-owned directory in the process environment; it
 controls NVIDIA's PTX compute cache and is separate from HeavyDB's cubin cache.
@@ -629,16 +854,11 @@ is rejected at startup by older CUDA builds and by CPU-only builds. Test split J
 compilation misses: a persistent cubin hit can bypass the compiler whose cost is being
 measured. It does not require persistent cubin caching to be enabled.
 
-To evaluate the advisory metadata cache, opt in on a test table with
-`ALTER TABLE test_table SET (STORAGE_METADATA='SIDECAR_CACHE');`. This stage
-can create advisory manifest and cubin-cache files, but it does not change native
-column payload encoding or remove physical metadata pages. To return to eager string
-dictionary recovery, restart with `--enable-lazy-string-dictionary-hash-recovery=false`;
-mapped dictionary payload files are unchanged.
-
 ### Stage 3: native compression on a disposable or backed-up table
 
-Start the server with the writer available. These flags alone do not compress a table:
+Skip this stage when the existing tables already use the desired codec. For a
+storage experiment, start a writable test server with the writer available.
+These flags alone do not compress a table:
 
 ```text
 --enable-native-storage-compression=true
@@ -702,8 +922,15 @@ using GDeflate, see [GDeflate conversion and recovery](#gdeflate-conversion-and-
 
 ### Stage 4: trusted key metadata, only after data validation
 
-Validate the declared constraints with trust disabled, using the
-[validation queries](#constraint-validation-queries). Then enable:
+Use the measured catalog's schema as the key inventory. Record its primary,
+unique and foreign key declarations with the run. If the workload requires
+additional [declarations](#declarative-constraints), make them during writable
+setup on the benchmark catalog before starting read-only tests. Adding a primary
+key to an existing table requires its columns to be declared `NOT NULL`.
+
+Validate the declared constraints with `--trust-unenforced-table-constraints=false`,
+using the [validation queries](#constraint-validation-queries). Repeat validation
+after loads or changes to the keys or references. Then enable:
 
 ```text
 --enable-experimental-query-rewrites=true
@@ -716,6 +943,30 @@ after every declared key and reference has been checked against the real data an
 process exists to keep future writes valid. If production data cannot be checked in
 place, leave trust false. A synthetic copy can test the optimizer, but cannot prove that
 production data satisfies an unenforced constraint.
+
+With trust enabled, check every query against the same references, including any
+that exceeded resource limits in stage 1. Inspect changed plans before timing.
+
+### Validating the combined profile
+
+1. Start from the [TPC-H configuration](#tpc-h-configuration), using the host
+   budgets and storage layout you validated. Include the applicable conditional
+   options for constraint trust and dictionary limits. Record trust on or off
+   for each run. Restore GPU prefetch and
+   batched prefetch after any CPU-prefetch test. Use both compressed-input
+   switches together only after testing them separately on eligible data.
+2. Keep partitioned reduction, temporary peer reads, host mapping and selected-dense
+   fetch off. Request GPU execution with both CPU retries disabled. Record GPU
+   retries separately: search the server log for `Multifrag query ran out of memory`
+   and correlate the warnings with measured queries. Check the saved server
+   arguments and configuration file for both retry settings. Investigate
+   `retrying on CPU` or `Retrying current query step` before accepting a strict run.
+   Report the number of GPU retries. If any occur, keep the full run as a
+   recovery measurement and repeat the entire run for a retry-free comparison.
+   Both runs in the opening table logged zero such retries.
+3. Verify the [cache state and timing boundaries](#interpreting-performance-measurements).
+   Run the full query set, validate every result and keep per-query timings.
+   Repeat the deployment tests with CPU recovery enabled before rollout.
 
 ### Stage 5: advanced experimental options
 
@@ -822,8 +1073,8 @@ multiple eligible rowwise baseline-hash ResultSets on at least two GPUs and an i
 hash-table storage size meeting the implementation's 256 MiB threshold. Small inputs,
 columnar results, and one-GPU runs do not exercise it. Validate repeated results,
 CPU-boundary materialization, cancellation, and memory pressure as described in the
-[differential test procedure](#differential-test-procedure). The documented reference
-benchmark profile leaves this option false.
+[differential test procedure](#differential-test-procedure). Leave this option off
+in the initial multi-GPU comparison.
 
 #### Fragment-size settings
 
@@ -942,6 +1193,11 @@ WHERE c.parent_a IS NOT NULL
 LIMIT 1;
 ```
 
+If a duplicate check exceeds memory, split it into disjoint ranges covering
+the entire first key column on one snapshot. For example, filter `lineorder`
+by `lo_orderkey` range and group by both `lo_orderkey` and `lo_linenumber`
+in each range. This keeps every copy of a key together. Check nulls separately.
+
 Re-run these checks after bulk loads and before enabling trust on a restored database.
 
 ### Experimental rule families
@@ -952,6 +1208,7 @@ main externally relevant transformations are:
 | Rule family | Transformation | Expected performance effect |
 |---|---|---|
 | Join normalization | Splits filters, normalizes connected joins, and decomposes supported outer `MultiJoin` forms | Gives later rules a provable and executable join graph |
+| Dimension filters | Moves eligible string lists, ranges and selected equalities onto dimension scans in an inner-join star with trusted keys | Can reduce the build input and repeated comparisons on fact rows |
 | Semi/anti joins | Converts safe `NOT IN`, marker-left-join, and existence shapes to semi or anti joins | Avoids materializing unused right-hand-side payloads |
 | Redundant keysets | Removes a semi join only when a complete trusted FK proof makes it redundant | Eliminates unnecessary scans and hash builds |
 | Join-tree keyset reduction | Builds and applies small keysets before larger joins | Reduces rows entering expensive joins and shuffles |
@@ -967,6 +1224,22 @@ main externally relevant transformations are:
 Every rule has shape, type, nullability, and expression guards. Unsupported shapes remain
 on the pre-existing plan. Comparing complete results with the reference checks that a
 selected transformation preserves the query's values and row multiplicities.
+
+For a star join, compare `EXPLAIN CALCITE` with rewrites off and on. Look for
+a filter directly over a dimension scan. With mixed predicates, the planner
+can also move string equalities to multiple additional dimensions. Equality-only
+queries keep their stored inputs in this rule. Check the cost of materializing
+large dimensions when a filter passes most of the rows.
+
+On builds with stored dictionary list support, `--enable-filtered-count-cache`
+can reuse a projection's preflight count for a repeated literal `IN` list.
+The key includes the ordered list of stored IDs. Varying literals or their
+order can create distinct entries. Monitor host memory on workloads with
+many different lists: the per-key limit does not bound total cache memory.
+
+With the result pipeline enabled, eligible GPU join projections can use a cached
+count to size a trial run. The executor validates the merged row count before
+sorting or applying the user limit and repeats the preflight count on mismatch.
 
 ## Hash-join options
 
@@ -995,6 +1268,19 @@ independent of ranked bitmap joins, experimental rewrites, and the result pipeli
 inner joins. The rank maps a present key to a compact payload position. The implementation
 also supports filtered build sides and payload-free unique probes where the plan proves
 they are valid.
+
+With `--enable-join-key-normalization=true`, eligible GPU joins can decode
+a stored `BIGINT NOT NULL ENCODING FIXED(32)` probe against a materialized
+uncompressed non-null `BIGINT` key. For two stored keys in that fixed encoding,
+builds with dictionary prefiltering can apply a non-null dictionary equality
+while constructing the bitmap. This also requires experimental rewrites,
+trusted uniqueness of the build key or key plus filtered column, an existing
+dictionary ID and sufficient hash-table cache budget.
+
+In a CUDA build with both ranked joins and key normalization enabled at
+startup, Calcite can prefer the stored input for such equalities. Confirm
+the selected join layout at execution time. Device choice, explicit hash
+size limits and the cost comparison can still prevent bitmap selection.
 
 Without the ranked switch, the executor tries equality keys in their incoming order.
 Enabling it ranks candidates by build-key range and row count, including on CPU;
@@ -1025,6 +1311,9 @@ than one algorithm:
 - Downstream GPU operators can reuse device columns without an unconditional
   device-to-host (D2H) and host-to-device (H2D) round trip.
 - Multi-fragment and multi-GPU aggregate results can be reduced asynchronously.
+- For eligible multi-key perfect-hash groups followed by a full host sort,
+  the last GPU merge can copy just occupied rows to the host. Compare sparse
+  groups with a dense domain. A sort with a limit or offset takes a different path.
 - Eligible non-grouped integral and decimal `SUM` aggregates use an exact, null-aware
   shared-memory reduction instead of emitting one host-reduced partial per GPU thread.
   Floating-point sums and `SUM_IF` retain their established paths.
@@ -1034,12 +1323,26 @@ than one algorithm:
   they require them.
 - Unsupported or unsafe shapes use the established materialization and reduction path.
 
-Keyed perfect-hash GROUP BY has a separate opt-in:
-`--enable-keyed-shared-mem-group-by=true`. With `--enable-shared-mem-group-by`
-enabled, keyless layouts are eligible without this opt-in; explicit-key layouts are
-not. Both still have to fit the per-block byte budget and satisfy the aggregate and
-layout checks. The keyed switch does not enable non-grouped SUM, and the reduction
-pipeline does not enable keyed shared memory.
+For eligible perfect-hash GROUP BY, threads in a block update shared accumulators
+on the GPU before merging into device global memory. With
+`--enable-shared-mem-group-by=true`, keyless groups are candidates. For explicit
+keys add `--enable-keyed-shared-mem-group-by=true`. Both layouts must fit the
+per-block byte budget and pass the aggregate checks. Check
+`--enable-shared-mem-grouped-non-count-agg` for non-count aggregates. Keyed sharing
+and the result pipeline are separate choices.
+
+For supported native DECIMAL products, `--enable-scalable-decimal-ops=true` selects
+wide exact arithmetic. Test the original DECIMAL expressions, including NULLs and
+cancellation, and compare result types. Product `AVG` returns DOUBLE after division.
+Check two distinct optimizations on builds that support wide partials:
+
+- For eligible scalar queries with only wide product `SUM` or `AVG` outputs, the
+  result pipeline can reduce lane partials on each GPU. Each participating launch
+  then returns five words per target (exact subtotal plus presence or count) for the
+  host merge. Check both single-table scans and supported two-table inner joins.
+- For grouped results, test keyed shared memory separately. Each block needs space
+  for the keys and all aggregate states. Compare low-cardinality groups against a
+  case that exceeds the per-block budget.
 
 This family includes eligible CPU result-reduction and materialization paths. The flag
 does not mean that every result remains on a GPU, nor does it activate the separately
@@ -1073,10 +1376,9 @@ Each source ResultSet must expose one device rowwise fragment with a matching re
 layout. The size threshold is fixed in this implementation and measures input-entry
 storage rather than final output size.
 
-The reducer partitions work across devices and streams. One-GPU runs and small fixtures
-use another reducer, so a comparison of this path needs eligible multi-GPU input. The
-reference performance profile left it false; a separate comparison can establish whether
-it offers a repeatable benefit for your workload.
+The reducer partitions work across devices and streams. Compare it with the
+ordinary reducer on eligible multi-GPU input. Use one-GPU runs and small fixtures
+as fallback controls.
 
 ## Fragment-size tuning with GPU-retained intermediates
 
@@ -1109,12 +1411,9 @@ eligible partials and compacted payloads remain on the GPU until downstream cons
 finish with them. Fragment size therefore also controls peak device memory, cross-GPU
 work distribution, and the shape of later exchanges and reductions.
 
-In the reference SF=1000 evaluation, a fragment size of approximately 16 million rows
-reduced skew and distributed work and memory pressure more evenly across eight GPUs.
-Increasing the fragment size to 375 million rows caused Q21 to encounter GPU OOMs
-consistently. These values are workload observations, not universal thresholds. Relevant
-variables include row width, filter selectivity, group cardinality, data ordering,
-sharding, GPU count and memory, and the number of simultaneous downstream intermediates.
+Choose fragment sizes based on row width, filter selectivity, group cardinality,
+data ordering, sharding, GPU count and memory, and the number of simultaneous
+downstream intermediates.
 
 Evaluate fragment size as a physical-design parameter:
 
@@ -1128,8 +1427,8 @@ Evaluate fragment size as a physical-design parameter:
    average against changes in tail latency, retries, and memory pressure.
 4. Test the largest and most skew-sensitive aggregate and join plans, not only scan-heavy
    queries. Validate result equivalence at every candidate size.
-5. For workloads similar to the reference configuration, 16 million rows can be a starting
-   point. Use the target hardware and data to choose the final value.
+5. Check that the largest tables have enough fragments to distribute work across
+   the selected GPUs. Inspect actual assignments and skew before settling on a size.
 
 ## GPU input hydration
 
@@ -1195,6 +1494,24 @@ It does not require compressed-pipeline overlap, and its direct peer copy does n
 consult `--peer-copy-mode`. Test exchange separately from overlap and include concurrent
 consumers of the same stored chunk on different GPUs.
 
+#### Bitcomp integrity and first use
+
+Separate table-open metadata time from reading, verifying, transferring and
+decoding payloads. A metadata cache can reduce table-open work while the same
+compressed frames still need verification. Inspect the stored chunks, including
+the codecs selected by adaptive compression.
+
+HeavyDB verifies checksummed Bitcomp frames before decode. Builds
+with the pinned Bitcomp path and nvCOMP batched CRC32 support
+(`HAVE_NVCOMP_BATCHED_CRC32`) can perform that check on the destination GPU,
+including for frames received from a peer. The host-verified path remains available
+without the batched CRC32 API. Keep CPU reads as a control. The checksum path needs no
+table rewrite or separate runtime option. It verifies existing checksums without
+adding them to older data. Check `HAVE_NVCOMP_BATCHED_CRC32` in the build's
+`CMakeCache.txt` and inspect actual
+transfer and verification activity before attributing a first-use difference to
+device CRC32. Treat a checksum mismatch as a data integrity error.
+
 ### CPU-buffer bypass
 
 `--enable-gpu-input-cpu-buffer-bypass=true` applies to eligible native FileMgr GPU fetches
@@ -1243,9 +1560,8 @@ The optimization needs a payload column that is not also needed to evaluate the 
 Selected-dense mode additionally requires supported simple column/constant predicates
 without residual general predicates.
 
-On the reference workload, CPU-side selection and compaction cost more than a contiguous
-column transfer. Both options therefore remain false in the initial profile; a comparison
-with your own selective aggregates can show whether that tradeoff is different.
+Start with both options off. Compare CPU selection and compaction costs against
+the bytes saved relative to a contiguous column transfer.
 
 ## Lazy string dictionary recovery and scan fast paths
 
@@ -1283,6 +1599,28 @@ Growth is separate from recovery. When an append outgrows the payload or offsets
 HeavyDB normally unmaps the old region and maps the larger file. On Linux,
 `--enable-stringdict-mremap-growth=true` uses `mremap` instead. It does not change
 the dictionary file format or how existing dictionaries are opened.
+
+### Dictionary matching and translation
+
+For TPC-H Q13, `o_comment NOT LIKE '%special%requests%'` can use the negation of
+an ID membership test over the dictionary entries that **match** the pattern.
+The scan limit counts all distinct stored entries in the relevant dictionary,
+even when very few match. On builds exposing `--max-dictionary-like-entries`,
+the positive limit is inclusive. Its default of 200 million entries preserves
+the existing scan limit. Check the dictionary cardinality before raising
+it. Budget for scanning, host match lists and per-device membership data. A bitmap
+spanning 273 million IDs takes about 34 MB per copy, independent of match density.
+Other membership and device allocation limits still apply.
+
+`--enable-query-like-cache=true` reuses eligible LIKE and ILIKE match lists
+within a query result owner. It does not raise the scan limit. For repeated
+deterministic string transforms such as phone prefixes, builds exposing
+`--self-translation-cache-bytes` can retain one eligible self translation across
+queries when both fast string-op translation and the result pipeline are enabled.
+The process-wide entry can be displaced by another transform. The byte budget
+applies to retained host memory outside the buffer pool. Account
+separately for live query maps and GPU buffers. Compare the first query, a repeat
+and a query after dictionary growth.
 
 ## Native storage compression
 
@@ -1347,10 +1685,9 @@ Snappy is a required build dependency for this revision. nvCOMP is optional. A b
 without nvCOMP retains CPU Snappy/LZ4 readability but rejects unavailable GDeflate,
 Bitcomp, or adaptive writer configurations.
 
-The 64 KiB default is the reference setting. The writer can increase the effective frame
-size for a very large chunk when the per-frame size table would not fit in the metadata
-page. In the reference workload, moving to a 1 MiB frame saved little disk space and
-increased decode time, illustrating the tradeoff to measure when tuning this value.
+Start with 64 KiB frames. The writer can increase the effective frame size for
+a very large chunk when the per-frame size table would not fit in the metadata
+page. Compare compressed bytes, verification cost and decode time together.
 
 Frame size is a positive uncompressed byte count, subject to codec limits: at most 16 MiB
 for Snappy and Bitcomp, 64 KiB for GDeflate, and the linked LZ4 library's maximum input
@@ -1666,8 +2003,8 @@ Pinned memory consumption is approximately:
 jump-buffer-size * slots-per-device * GPU count
 ```
 
-before allocator overhead. A benchmark setting of 1 GiB with one slot on eight GPUs
-therefore reserves roughly 8 GiB of pinned host memory. On a shared host, include that
+before allocator overhead. For example, 1 GiB with one slot on seven GPUs
+reserves roughly 7 GiB of pinned host memory. On a shared host, include that
 reservation alongside the memory needed by HeavyDB and other services.
 
 `--jump-buffer-size=0` disables jump buffers; `1` is invalid, and a nonzero size must be at
@@ -1696,7 +2033,8 @@ allocation fails. A failed optional lazy allocation falls back to ordinary trans
 the host staging chunk size when the host path is used. Zero disables device staging and
 uses 64 MiB host chunks; it does not disable a `direct` peer copy when that mode is selected.
 Direct peer copy is normally the first choice on NVLink/NVSwitch systems, but topology
-and measured bandwidth should decide.
+and measured bandwidth should decide. Verify the physical route with a GPU trace:
+a peer-copy API request can still appear as paired D2H and H2D transfers.
 
 Two independently controlled paths operate outside this copy helper: direct temporary
 ResultSet kernel reads and compressed input peer exchange, which uses a direct peer
@@ -1834,11 +2172,10 @@ window.
 
 ## Complete option reference
 
-The tables below list server startup options. `FRAGMENT_SIZE` is documented separately
-because it is a table property. Byte-valued options are expressed in bytes. Defaults are
-for a CUDA build at the revision covered by this guide, not the larger values used in
-some reference benchmarks. MiB and GiB mean powers of 1024. This is the complete list of
-server options discussed in this guide, not every HeavyDB server option.
+The tables cover the server tuning options in this guide. Check `heavydb --help`
+and `heavydb --dev-options` for the options and defaults in your build. The examples
+can override these CUDA defaults. Byte values use powers of 1024 for MiB and GiB.
+`FRAGMENT_SIZE` is a table property.
 
 For a boolean feature switch, false disables selection of that feature while required
 readers for already-written storage remain available. Limits and mode selectors take
@@ -1862,7 +2199,11 @@ listed in the relevant row below.
 | Option | Default | Effect and disable behavior |
 |---|---:|---|
 | `--enable-result-reduction-pipeline` | `false` | Parent switch for eligible retained device ResultSets, asynchronous reduction, and associated GPU/CPU materialization paths. Does not turn on the other options; partitioned reduction and temporary peer reads need additional switches. |
-| `--enable-filtered-count-cache` | `false` | Reuse exact preflight counts for direct projections of a single native disk table filtered by integer column-to-literal comparisons. Other filters and sources count fresh when a preflight is needed. Independent of both the result pipeline and `--use-estimator-result-cache`. |
+| `--enable-shared-mem-group-by` | `true` | Allow eligible grouped updates in GPU shared memory. |
+| `--enable-keyed-shared-mem-group-by` | `false` | Extend eligible perfect-hash shared memory layouts to explicit keys. |
+| `--enable-shared-mem-grouped-non-count-agg` | `true` | Allow supported non-count aggregates in grouped shared memory. |
+| `--enable-scalable-decimal-ops` | `false` | Use wide exact arithmetic for supported native DECIMAL products and their aggregates. Check result types before enabling. |
+| `--enable-filtered-count-cache` | `false` | Reuse exact preflight counts for eligible filtered projections on one native disk table with either pipeline setting. With the result pipeline enabled, also validate cached estimates for eligible GPU join projections. Separate from the estimator result cache. |
 | `--enable-gpu-oom-retry-policy` | `false` | By default a GPU query that runs out of memory requires CPU retry permission before attempting recovery. Enable to let an eligible multi-fragment query retry on GPU one fragment at a time and return that result. This option does not authorize CPU fallback. |
 | `--enable-partitioned-baseline-gpu-reduction` | `false` | Additional reducer within the enabled result pipeline. Requires compatible rowwise baseline-hash inputs from multiple GPUs and the approximately 256 MiB entry-storage threshold; see the exact eligibility discussion above. False retains other reducers. |
 | `--allow-cpu-retry` | `true` | Allows supported query-level CPU retry paths. False exposes those failures; it does not disable the separate step retry, explicit CPU queries, or CPU work inside successful GPU queries. |
@@ -1893,6 +2234,10 @@ listed in the relevant row below.
 
 | Option | Default | Effect and disable behavior |
 |---|---:|---|
+| `--stringdict-parallelizm` | `false` | Permit parallel bulk dictionary insertion and parallel lookup for at least 10,000 IDs per call. |
+| `--enable-query-like-cache` | `false` | Reuse dictionary LIKE and ILIKE matches within one query result owner. |
+| `--max-dictionary-like-entries` | `200000000` | Where available, positive inclusive stored dictionary entry limit for LIKE and ILIKE ID matching. |
+| `--self-translation-cache-bytes` | `2147483648` (2 GiB) | Where available, bound retained host memory for one eligible deterministic self translation. Requires fast string-op translation and the result pipeline. Zero disables cross-query reuse. |
 | `--stringdict-parallel-sort` | `false` | Uses a parallel CPU sort for eligible dictionary sorted-cache construction. Independent of lazy recovery and GPU execution; false uses serial sorting. |
 | `--enable-lazy-string-dictionary-hash-recovery` | `false` | Defers recovered dictionary hash construction and enables bounded scans and guarded string-view transformations. False restores eager recovery and copied-string scan behavior. Payloads are memory-mapped with either setting. |
 | `--enable-stringdict-mremap-growth` | `false` | Linux only. Uses `mremap` when growing a persistent dictionary's payload or offsets mapping. False uses `munmap` followed by `mmap`. Independent of lazy recovery. |
@@ -1940,21 +2285,23 @@ listed in the relevant row below.
 | `--gpu-cubin-cache-max-size-in-bytes` | `1073741824` (1 GiB) | Size-based cubin pruning, older generations before current and oldest modification time within each group. Needs a nonempty path. Zero permits unbounded cubin growth; stale temporary-file cleanup remains active. |
 | `--cuda-jit-max-parallel-threads` | `1` | CUDA 13+ driver split-compilation limit: `0` uses all available CPUs, `1` disables splitting, other positive values cap threads. Older CUDA and CPU-only builds reject values other than 1. Only matters on JIT work; a cache hit may bypass it. |
 
-### Other settings used by the reference workloads
+### Host and capacity settings
 
-These existing capacity and threading settings are included because the reference
-command blocks use them. They are independent of feature selection. Keeping them equal
-between comparison runs helps isolate an option's effect; their values can be chosen
-from the target host's capacity and workload needs.
+Keep these settings equal between comparison runs unless testing one of them.
+Choose values for the target host's resources and workload.
 
 | Option | Default | Effect and limits |
 |---|---:|---|
+| `--read-only` | `false` | Use read-only mode for query comparisons on an existing catalog. Perform imports and conversions separately on a writable server. |
+| `--num-gpus` | `-1` | Number of GPUs to use. The default uses available devices; check visibility and the allocation in the startup log. |
+| `--parallel-top-max` | `20000000` | Watchdog limit for parallel top heap sorts. Raising it allows larger sorts and can increase memory demand. |
 | `--bigint-count` | `false` | Selects 64-bit rather than 32-bit COUNT results. Keep this consistent between typed-result comparisons, and enable it when counts can exceed the 32-bit range. |
 | `--hashtable-cache-total-bytes` | `4294967296` (4 GiB) | Budget applied to each hash-table cache type, with per-device accounting, when hash-table caching is enabled. Not one combined server-memory cap. Use a positive budget; zero is not a documented cache-disable procedure. |
 | `--max-cacheable-hashtable-size-bytes` | `2147483648` (2 GiB) | Largest individual hash table eligible for caching, also subject to the cache budget. Does not increase the maximum hash table that execution can build. |
 | `--executor-max-available-resource-use-ratio` | `0.8` | Maximum fraction of currently available resources the enabled executor resource manager can grant a query; must be greater than 0 and at most 1. Allocation and layout limits still apply. |
-| `--watchdog-max-projected-rows-per-device` | `128000000` | Projected-row capacity guard when the watchdog is enabled; query hints can override the threshold. Raising it permits larger projections and requires sufficient memory. Earlier builds ignored an explicit startup value; a low configured limit can now reject a projection that previously ran. Omitting the option leaves the default unchanged. |
+| `--watchdog-max-projected-rows-per-device` | `128000000` | Projected-row capacity guard when the watchdog is enabled; query hints can override the threshold. Raising it permits larger projections and requires sufficient memory. |
 | `--num-reader-threads` | `0` | General FileMgr reader count. Zero, or a value above hardware concurrency, selects hardware concurrency. Separate from bypass-reader fanout and GPU prefetch workers. |
+| `--calcite-service-timeout` | `5000` | Calcite server timeout in milliseconds. Size for planning the largest queries in the workload. |
 
 ## Stored-data and rollback matrix
 
@@ -2013,30 +2360,28 @@ foreign keys. If read-only validation queries are unavailable, trust can remain 
 while the independent features are evaluated.
 
 Performance comparisons benefit from the target topology, storage device, filesystem,
-compression ratio, fragment size, and output cardinality. The reference measurements can
-help choose experiments; measurements on the deployment provide the basis for capacity
-planning.
+compression ratio, fragment size, and output cardinality. Size resources from
+measurements on the target deployment.
 
 ### Strict and fallback validation configurations
 
-Stage 1 is a conservative deployment profile. A separate strict GPU test can enable both
-bitmap layouts and the result pipeline, disable both CPU retry paths, and add trust and
-partitioned reduction on suitable fixtures:
+For a strict check of stage 1, retain the settings under test and change only
+the two CPU retry options to `false`. For example, with both bitmap layouts
+and the result pipeline enabled:
 
 ```text
 --enable-experimental-query-rewrites=true
 --enable-ranked-bitmap-hashjoin=true
 --enable-bitmap-hashjoin=true
 --enable-result-reduction-pipeline=true
---enable-partitioned-baseline-gpu-reduction=true
---trust-unenforced-table-constraints=true
+--enable-partitioned-baseline-gpu-reduction=false
+--trust-unenforced-table-constraints=false
 --allow-cpu-retry=false
 --allow-query-step-cpu-retry=false
 ```
 
-This profile extends stage 1 and can be compared with the stage 0 reference. It includes
-partitioned reduction, which the historical benchmark profile left disabled. Adding it
-as a full-suite CI mode is follow-up work described below. To explore its behavior:
+Keep this comparison separate from the combined benchmark and the optional
+stage 5 experiments:
 
 - Request GPU execution for queries expected to support it. The execution request and
   retry settings are separate; successful GPU queries can still include CPU planning,
@@ -2044,9 +2389,10 @@ as a full-suite CI mode is follow-up work described below. To explore its behavi
 - Check declared constraints with trust false before enabling trust. For fixtures with
   intentionally invalid keys, keep trust false so the optimizer evaluates the rows
   without relying on those declarations.
-- Include an eligible multi-GPU rowwise baseline-hash workload large enough to select
-  partitioned reduction, and confirm that selection. Compare it with the same profile
-  and partitioned reduction false. Small or one-GPU fixtures exercise other reducers.
+- For the separate stage 5 partitioned reduction experiment, enable
+  `--enable-partitioned-baseline-gpu-reduction=true` on an eligible multi-GPU
+  rowwise baseline-hash workload and confirm selection. Compare with the same
+  profile and that switch off. Small or one-GPU fixtures exercise other reducers.
 - Keep other experimental input, peer-read, and storage settings explicit and fixed.
   This eight-option block does not turn them on. Test those features separately before
   adding relevant combinations.
@@ -2062,10 +2408,9 @@ helps distinguish expected CPU behavior from a GPU path that unexpectedly needs 
 The source tree includes tests that explicitly enable options. Most set C++ globals in
 scoped helpers and restore them afterward. That exercises the enabled feature inside
 those cases even though server defaults are false; other cases retain their own settings.
-The table highlights existing coverage and ways to extend it for a workload. Coverage
-of combinations across all 51 documented options remains partial.
+The table highlights existing coverage and ways to extend it for a workload.
 
-| Feature area | Existing coverage in the reviewed revision | Useful follow-up for a workload |
+| Feature area | Existing coverage | Useful follow-up for a workload |
 |---|---|---|
 | Result pipeline and deferred results | `ExecuteTest` helpers `ResultReductionPipelineTestMode` and `DeferredGpuIntermediateResultSetTestMode` enable the pipeline and disable both CPU retries. Cases cover reductions, retained intermediates, host consumers, and error/cleanup boundaries. | Add the SQL shapes, layouts, device counts, and flag combinations used by the workload. |
 | Planner trust and bitmap layouts | `ExecuteTest` has trust-on/off constraint cases and scoped exact/ranked bitmap helpers, including duplicate keys, filtered builds, and cache invalidation. | Validate the deployment's declared keys and check which join layouts its queries select. |
@@ -2074,27 +2419,21 @@ of combinations across all 51 documented options remains partial.
 | Dictionary paths | `StringDictionaryTest` explicitly covers lazy recovery and compares parallel sorted permutations against serial results. | Measure restart and first-use behavior with representative dictionaries. |
 | Jump buffers and copy transport | `CudaMgrTest` compares transfers with jump-buffer size zero and a small nonzero size; device-copy tests and a pipelined reduction test exercise copy paths. | Extend coverage to lazy/background allocation, multiple slot counts, and explicit direct/staged/host comparisons. |
 | Peer transport primitives | `GpuSharedMemoryTest` cases `GpuPeerAccessRuntime.PeerDmaHonorsProducerEvent` and `RemoteKernelReadsHonorProducerEvent` check ordered transfers/reads on one eligible device pair, and can skip when capabilities are unavailable. | Add end-to-end queries with the temporary ResultSet peer-read flags and check the ordered GPU pairs used by the workload. |
-| Partitioned reduction and temporary ResultSet peer-read switches | No test in the reviewed `Tests` tree explicitly enables `g_enable_partitioned_baseline_gpu_reduction`, `g_enable_temporary_resultset_peer_access`, or `g_enable_temporary_resultset_payload_peer_access`. | Add cases that enable each switch and assert selection of its path, building on the existing reduction and peer-primitive tests. |
-| Persistent cubin cache and split JIT | No test in the reviewed `Tests` tree explicitly configures the persistent-cubin or split-JIT options. Historical manual/benchmark validation is described separately below. | Add automated checks for restart reuse, invalidation, pruning, and non-default split-JIT settings. |
+| Partitioned reduction and temporary ResultSet peer reads | [ResultSetTest](../Tests/ResultSetTest.cpp) varies partitioned reduction and payload peer access. | Assert actual reducer and kernel selection on a compatible topology. Check join-column reads separately from payload reads. |
+| Persistent cubin cache and split JIT | [PersistentCubinTest](../Tests/PersistentCubinTest.cpp) checks GPU results on a cache hit. [CachedCubinLoadTest](../Tests/CachedCubinLoadTest.cpp) tests load failures and JIT option selection. | Check restart reuse, invalidation, pruning and split compilation on the deployment driver. |
 
-The `heavydb` server and `ExecuteTest` have different option parsers. At this revision,
-`ExecuteTest` does not register the eight server options in the strict block above.
+The `heavydb` server and `ExecuteTest` have different option parsers.
+`ExecuteTest` does not register the eight server options in the
+[strict stage 1 example](#strict-and-fallback-validation-configurations).
 Appending that block to its CI arguments therefore produces an unrecognized-option
 error. Two ways to run a broader profile are to add explicit support to the test harness
 or use a server integration harness that launches `heavydb` with these options and submits
 the workload through a client. Scoped helpers can override a harness-wide default;
 recording both the profile and individual test settings helps interpret the coverage.
 
-The checked-in required-checks workflow builds CUDA jobs on CPU runners and runs GPU
-tests on the T4 runner labels. Its TSAN jobs build with CUDA off and cover CPU behavior;
-GPU paths need the GPU test runs. The strict block is not currently registered as a
-separate profile. The normal dependency image selects CUDA 12.9.2, leaving CUDA 13 split
-JIT for a separate build. Alongside the runner label, recording the visible GPU count,
-native-atomic peer capability, and nvCOMP libraries helps describe what each run can cover.
-
-Useful extensions are explicit enabled and recovery profiles, activation assertions for
-the three uncovered switches, and runs on hardware that supports the selected paths.
-The following configurations provide complementary comparisons:
+For each run, record the CUDA toolkit and driver, visible GPU count, native atomic
+peer capability and nvCOMP libraries. Include CPU-only checks and hardware runs
+with explicit assertions that the intended paths were selected.
 
 | Qualification run | Required environment or fixture |
 |---|---|
@@ -2103,9 +2442,6 @@ The following configurations provide complementary comparisons:
 | Partitioned reduction | At least two visible GPUs, eligible rowwise baseline-hash input meeting the entry-storage threshold, plus an assertion that the partitioned reducer ran. |
 | Direct peer reads and compressed exchange | Eligible GPU pairs, retained cross-device ResultSets or concurrent compressed-chunk consumers as appropriate; verify actual path use and repeated results. Record unsupported/skip separately from a passing enabled-path test. |
 | Codec, persistence, and JIT behavior | Matching codec libraries, disposable native storage and restart/reopen checks; a CUDA 13+ build for split-JIT values other than 1. |
-
-This matrix describes proposed coverage. Completed reference runs are recorded below
-with their scope and results.
 
 ### Observing feature selection
 
@@ -2141,16 +2477,22 @@ for a later investigation.
 
 ### Differential test procedure
 
-1. Run the same binary with every documented opt-in feature disabled. Save complete typed
-   results, row counts, status, and engine execution time.
+1. Run the [stage 0 control](#stage-0-upgrade-with-feature-selection-disabled)
+   with the same resource limits. Save typed results, row counts, status and
+   execution time. For queries the control cannot execute or represent, use
+   independently verified reference answers, for example from DuckDB on the
+   same data and substituted SQL.
 2. Enable one feature group at a time in the stage order above.
 3. Restart between configurations. Re-run cold/lukewarm measurements when evaluating
    storage, cache, or input paths.
 4. Compare values and multiplicities, not incidental row order. SQL without `ORDER BY`
    does not guarantee order. Add an outer deterministic sort only in the comparison
    harness, without changing the production query's relational semantics.
-5. Compare exact integer, decimal, date, text, and null values. Use a documented tolerance
-   only for floating aggregates whose reduction order may differ.
+5. Compare exact integer, decimal, date, text and null values. For an intentional
+   type change, verify the expected type and scale for each mode separately
+   and compare decimal values at a common scale without rounding. Declare a
+   tolerance in advance for floating aggregates whose reduction order may
+   differ, for example `abs(actual - expected) <= max(0.0001, 1e-9 * abs(expected))`.
 6. Repeat queries to look for stream-ordering and lifetime races that may appear
    intermittently.
 7. Test CPU mode, one GPU, and the production GPU count. One-GPU elision and multi-GPU
@@ -2167,9 +2509,8 @@ for a later investigation.
     verify that boundary materialization does not copy the same payload more than once.
     Use a system profiler or temporary, clearly isolated instrumentation; remove hot-path
     diagnostics after the investigation.
-12. Treat partitioned baseline reduction as an independent experiment. The conservative
-    reference profile leaves it disabled, so enabling it requires its own repeated
-    one-GPU, multi-GPU, CPU-boundary, cancellation, and memory-pressure checks.
+12. Qualify partitioned baseline reduction separately with repeated one-GPU,
+    multi-GPU, CPU-boundary, cancellation and memory-pressure checks.
 
 Suggested adversarial SQL coverage includes:
 
@@ -2185,45 +2526,17 @@ Suggested adversarial SQL coverage includes:
 - large fragment sizes and skewed fragment cardinalities, and
 - query cancellation during input fetch, hash build, kernel execution, and reduction.
 
-### Reference validation coverage
+### Recording validation results
 
-The following runtime results come from earlier reference revisions, separate from the
-source review noted at the beginning of this guide. Each run covers the configuration
-and cases described; the proposed matrix above identifies ways to extend that coverage.
-
-An earlier reference revision completed the full 87-test CTest inventory on 2026-07-22,
-with each test invoked through its registered harness: 87 of 87 passed with zero failures
-in 9,905.10 seconds (2 hours, 45 minutes, 5.1 seconds). The run covered all three 754-case
-`ExecuteTest` configurations, CPU fallback, cancellation, watchdog cleanup,
-count-distinct, GPU windows, hash-table caches, compressed native input, FileMgr recovery,
-geospatial lazy fetch, Arrow IPC against its managed live server, and multi-instance
-execution. That full inventory predates the final JIT, integral-sum, and Arrow
-shared-memory commits. Repeating the full inventory after the final rebase is a remaining
-validation step alongside the focused tests and benchmark guards.
-
-The reference CTest pass ran serially with `-j1`. Current test registrations do not
-declare CTest resource locks, while many harnesses share `Tests/tmp`, Calcite or server
-ports, catalog state, or GPUs. Serial execution avoids collisions in those shared
-resources. To introduce parallelism, start with isolated tests or give shared resources
-unique per-test identities or explicit CTest locks.
-
-The final SF=1000 8-GPU TPC-H guard ran all 22 queries with one checked warmup and 20
-checked measurements per query. All 462 executions matched their references. The final
-SSB SF=1000 guard ran all 13 queries with one checked warmup and 20 checked measurements;
-all 273 executions matched. Focused validation also covered 21 pipelined GPU aggregate
-tests, StringDictionary and Arrow IPC integration, stable System V shared-memory segment
-counts, CUDA 13 split-JIT limits `1`, `2`, and `0`, and focused native storage,
-ResultSet, group-by, join, retry, and multi-GPU execution cases.
-
-The SF=100 CPU-only sweep found two existing capacity guards rather than silent wrong
-results: Q13 hit the legacy 128-million projected-row watchdog and passed after that cap
-was lifted; Q18 hit the same pre-execution memory guard with experimental rewrites both
-enabled and disabled. Rendering-enabled code and `QueryRendererTest` built, but
-end-to-end Vulkan rendering encountered a host-specific device-loss timeout. A rendering
-deployment still needs a successful end-to-end render run on its target host.
-
-These results provide comparison points for validation on your build, driver, GPU
-topology, schema, and workload.
+- Record the server, planner and client identities, complete effective flags, GPU
+  visibility, table layout, SQL hashes and reference checks alongside the timings.
+- Keep first invocations separate from measured repetitions. For a query-major
+  suite, report per-query execution and receipt, then compare the same aggregates
+  across builds. Check for slower individual queries even when the total improves.
+- For storage changes, check CPU and GPU reads, verified fallback on a build without
+  the optional acceleration, and corruption handling on disposable data.
+- Run CTest serially (`-j1`) when tests share catalogs, ports or GPUs. For concurrent
+  runs isolate those resources. Report capability skips separately from passes.
 
 ## Monitoring and failure interpretation
 
@@ -2328,8 +2641,8 @@ and can bypass the checks that prevent data corruption.
 - Sidecar-only metadata is a format upgrade and is not recommended for a first rollout.
 - Direct temporary ResultSet peer reads remain topology-sensitive and are disabled in the
   conservative profile.
-- Partitioned baseline GPU reduction is not part of the validated reference profile and
-  requires an independent boundary-materialization and performance qualification.
+- Qualify partitioned baseline GPU reduction separately for correct boundary
+  materialization and repeatable performance.
 - This revision has no SQL-level per-chunk compression or sidecar inventory. Persistent
   format rollouts require an external conversion ledger and conservative rollback when
   that ledger is incomplete.
@@ -2346,10 +2659,8 @@ and can bypass the checks that prevent data corruption.
 
 ## Implementation references
 
-For a closer look at a feature, the links below point to its implementation and tests.
-The file and function names provide starting points in the source revision listed at
-the beginning of this guide. When comparing another revision, these locations can help
-trace changes in defaults, selection conditions, and fallback behavior.
+Use these links in the source tree matching the server build to check defaults,
+selection conditions, and fallback behavior.
 
 | Subject | Starting points |
 |---|---|
