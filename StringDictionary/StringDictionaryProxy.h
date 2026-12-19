@@ -169,6 +169,10 @@ class StringDictionaryProxy {
       StringDictionaryProxy* dest_proxy,
       const StringOps_Namespace::StringOps& string_ops) const;
 
+  // Caller checks pipeline and source eligibility before requesting reuse.
+  std::shared_ptr<const IdMap> getOrBuildSelfTranslation(
+      const StringOps_Namespace::StringOps& string_ops);
+
   /**
    * @brief Returns the number of string entries in the underlying string dictionary,
    * at this proxy's generation_ if it is set/valid, otherwise just the current
@@ -288,6 +292,10 @@ class StringDictionaryProxy {
 
   IdMap buildIntersectionTranslationMapToOtherProxyUnlocked(
       const StringDictionaryProxy* dest_proxy,
+      const StringOps_Namespace::StringOps& string_ops) const;
+
+  IdMap buildUnionTranslationMapToOtherProxyUnlocked(
+      StringDictionaryProxy* dest_proxy,
       const StringOps_Namespace::StringOps& string_ops) const;
 
   std::shared_ptr<StringDictionary> string_dict_;
