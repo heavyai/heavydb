@@ -550,6 +550,7 @@ public class HeavyDBPlanner extends PlannerImpl {
                                     .MERGED_FILTER_MULTI_JOIN_INSTANCE)
                     .addRuleInstance(HeavyDBConnectedJoinOptimizeRule.INSTANCE)
                     .addRuleInstance(HeavyDBRedundantSemiJoinPruneRule.INSTANCE)
+                    .addRuleInstance(HeavyDBJoinTreeKeysetReductionRule.EXTREMA_KEYS)
                     .addRuleInstance(HeavyDBJoinTreeKeysetReductionRule.PROJECT_INSTANCE)
                     .addRuleInstance(HeavyDBJoinTreeKeysetReductionRule.FILTER_INSTANCE)
                     .addRuleInstance(HeavyDBJoinTreeKeysetReductionRule.INSTANCE)

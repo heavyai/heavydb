@@ -14970,6 +14970,81 @@ TEST_F(Select, ScalarCountDistinctRewritePreservesNullAndEmptyInputs) {
   }
 }
 
+TEST_F(Select, ExtremaKeysetPreservesTiesAndMultiplicity) {
+  const auto drop = [] {
+    for (const auto* table :
+         {"ek_offer", "ek_bag", "ek_item", "ek_shop", "ek_city", "ek_area"}) {
+      run_ddl_statement(std::string("DROP TABLE IF EXISTS ") + table + ";");
+    }
+  };
+  drop();
+  ScopeGuard cleanup = [&] { drop(); };
+  constexpr auto cpu = ExecutorDeviceType::CPU;
+  run_ddl_statement(
+      "CREATE TABLE ek_offer(item INT NOT NULL, shop INT NOT NULL, cost INT, "
+      "PRIMARY KEY(item,shop));");
+  run_ddl_statement(
+      "CREATE TABLE ek_bag(item INT NOT NULL, shop INT NOT NULL, cost INT);");
+  run_ddl_statement("CREATE TABLE ek_item(id INT NOT NULL, label INT, PRIMARY KEY(id));");
+  run_ddl_statement("CREATE TABLE ek_shop(id INT NOT NULL, city INT, PRIMARY KEY(id));");
+  run_ddl_statement("CREATE TABLE ek_city(id INT NOT NULL, area INT, PRIMARY KEY(id));");
+  run_ddl_statement(
+      "CREATE TABLE ek_area(id INT NOT NULL, active INT, PRIMARY KEY(id));");
+  run_multiple_agg("INSERT INTO ek_item VALUES (1,11),(2,22),(3,33),(4,44);", cpu);
+  run_multiple_agg("INSERT INTO ek_shop VALUES (1,5),(2,5),(3,5),(4,6);", cpu);
+  run_multiple_agg("INSERT INTO ek_city VALUES (5,7),(6,8);", cpu);
+  run_multiple_agg("INSERT INTO ek_area VALUES (7,1),(8,0);", cpu);
+  // Two ties, a cheaper excluded offer, an all-NULL group and a missing item.
+  for (const std::string table : {"ek_offer", "ek_bag"}) {
+    run_multiple_agg("INSERT INTO " + table +
+                         " VALUES "
+                         "(1,1,4),(1,2,4),(1,3,9),(1,4,3),(2,1,NULL),(2,3,6),"
+                         "(3,1,NULL),(4,4,5),(5,1,7);",
+                     cpu);
+  }
+  run_multiple_agg("INSERT INTO ek_bag VALUES (1,1,4);", cpu);
+
+  const auto check = [](const std::string& table,
+                        const std::string& aggregate,
+                        const bool reduced,
+                        const std::vector<std::vector<int64_t>>& expected) {
+    const std::string sql =
+        "SELECT s.id, i.label FROM ek_item i, ek_shop s, " + table +
+        " f, ek_city c, ek_area a WHERE i.id=f.item AND s.id=f.shop "
+        "AND s.city=c.id AND c.area=a.id AND a.active=1 AND i.label>0 "
+        "AND f.cost=(SELECT " +
+        aggregate + "(x.cost) FROM " + table +
+        " x, ek_shop y, ek_city z, ek_area r WHERE i.id=x.item AND y.id=x.shop "
+        "AND y.city=z.id AND z.area=r.id AND r.active=1);";
+    SCOPED_TRACE(sql);
+    const auto row =
+        QR::get()->getCalcitePlan(sql, false, false, false)->getNextRow(true, false);
+    ASSERT_EQ(size_t(1), row.size());
+    const auto plan = boost::get<std::string>(v<NullableString>(row[0]));
+    // The detail keys must be grouped above the MIN/MAX. Later dimension
+    // semi-joins may independently introduce three-column groups.
+    const auto first_aggregate = plan.find("LogicalAggregate(");
+    ASSERT_NE(first_aggregate, std::string::npos) << plan;
+    EXPECT_EQ(reduced,
+              first_aggregate == plan.find("LogicalAggregate(group=[{0, 1, 2}])"))
+        << plan;
+    for (const auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+      SKIP_NO_GPU();
+      ASSERT_NO_FATAL_FAILURE(
+          assertInt64RowSetEqual(run_multiple_agg(sql, dt), expected));
+    }
+  };
+  for (const bool rewrites : {false, true}) {
+    for (const bool trust : {false, true}) {
+      ExperimentalConstraintTrustTestMode mode(rewrites, trust);
+      check("ek_offer", "MIN", rewrites && trust, {{1, 11}, {2, 11}, {3, 22}});
+    }
+  }
+  ExperimentalConstraintTrustTestMode mode(true, true);
+  check("ek_offer", "MAX", true, {{3, 11}, {3, 22}});
+  check("ek_bag", "MIN", false, {{1, 11}, {1, 11}, {2, 11}, {3, 22}});
+}
+
 TEST_F(Select, UnenforcedForeignKeyDoesNotEliminateJoinWithoutExplicitTrust) {
   constexpr auto dt = ExecutorDeviceType::CPU;
   const std::string parent_table{"unenforced_fk_parent"};
