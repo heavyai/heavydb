@@ -271,7 +271,10 @@ public class HeavyDBPlanner extends PlannerImpl {
     final Function<RelNode, RelNode> experimental = node -> optimizeBeforePolicy(node,
             viewOptimizationEnabled, foundView, true, bigintCount, windowFunctions, unionEnabled,
             nullDivByZero);
-    final RelNode optimizedPlanRoot = enableExperimentalQueryRewrites
+    // Match HeavyDBParser's policy for direct planner callers too. A restriction
+    // injected below can hide a row guaranteed by a table-level foreign key.
+    final boolean hasRLSFilter = restrictions != null && !restrictions.isEmpty();
+    final RelNode optimizedPlanRoot = enableExperimentalQueryRewrites && !hasRLSFilter
             ? experimentalOrStandard(() -> {
               Set<RelNode> pinned = Collections.newSetFromMap(new IdentityHashMap<>());
               if (collectPinnedPaths(rootNode, pinned)) return standard.get();
@@ -284,7 +287,6 @@ public class HeavyDBPlanner extends PlannerImpl {
             }, standard)
             : standard.get();
 
-    boolean hasRLSFilter = null != restrictions && !restrictions.isEmpty();
     boolean needsSecondOptPhase = hasRLSFilter || !filterPushDownInfo.isEmpty();
     if (needsSecondOptPhase) {
       HepProgramBuilder secondOptPhaseProgram = HepProgram.builder();
