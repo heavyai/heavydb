@@ -57,6 +57,7 @@ MULTI_GPU_EXECUTE_TESTS = (
     "Select.PipelinedGpuReductionMergesNonKeylessPerfectHashGroupKeys",
     "Select.PayloadFreeRankedBitmapAllreducePreservesGlobalMembership",
     "Select.BaselineBoundaryAppendReducesSplitFragmentKeys",
+    "Select.BaselineBoundaryAppendPreservesOrderedLimit",
 )
 
 
