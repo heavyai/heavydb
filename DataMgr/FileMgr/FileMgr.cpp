@@ -634,12 +634,12 @@ void FileMgr::init(const size_t num_reader_threads, const int32_t epochOverride)
       CHECK(open_files_result.compaction_status_file_name.empty());
     }
 
-    /* Sort headerVec so that all HeaderInfos
-     * from a chunk will be grouped together
-     * and in order of increasing PageId
-     * - Version Epoch */
+    // Manifest validation already sorted by chunk, page ID and version epoch.
+    // A physical scan still needs that ordering to reconstruct each buffer.
     auto& header_vec = open_files_result.header_infos;
-    std::sort(header_vec.begin(), header_vec.end());
+    if (!open_files_result.used_page_header_manifest) {
+      std::sort(header_vec.begin(), header_vec.end());
+    }
 
     /* Goal of next section is to find sequences in the
      * sorted headerVec of the same ChunkId, which we
@@ -913,8 +913,6 @@ bool FileMgr::loadPageHeaderManifest(const std::vector<FileMetadata>& data_files
 
   std::vector<HeaderInfo> header_infos;
   header_infos.reserve(header_count);
-  std::set<std::pair<int32_t, uint64_t>> physical_pages;
-  std::map<ChunkKey, std::set<int32_t>> logical_data_page_ids;
   for (uint64_t header_idx = 0; header_idx < header_count; ++header_idx) {
     uint32_t chunk_key_size = 0;
     if (!read_pod(manifest_file, chunk_key_size) || chunk_key_size == 0 ||
@@ -954,32 +952,37 @@ bool FileMgr::loadPageHeaderManifest(const std::vector<FileMetadata>& data_files
          FileBuffer::kHeaderBufferOffset) *
         FileBuffer::kHeaderBufferOffset;
     if (aligned_header_bytes >= file_it->second->page_size ||
-        (page_id == -1 && file_it->second->page_size != metadata_page_size_) ||
-        !physical_pages.emplace(file_id, page_num).second) {
-      return invalid_manifest("invalid or duplicate physical page record");
-    }
-    if (page_id >= 0) {
-      logical_data_page_ids[chunk_key].insert(page_id);
+        (page_id == -1 && file_it->second->page_size != metadata_page_size_)) {
+      return invalid_manifest("invalid physical page record");
     }
 
     header_infos.emplace_back(
         chunk_key, page_id, version_epoch, Page(file_id, static_cast<size_t>(page_num)));
   }
 
-  for (const auto& [chunk_key, page_ids] : logical_data_page_ids) {
-    int32_t expected_page_id = 0;
-    for (const auto page_id : page_ids) {
-      if (page_id != expected_page_id++) {
-        return invalid_manifest("non-contiguous logical page records");
-      }
-    }
-  }
-
   if (!validate_manifest_checksum(manifest_file, manifest_path.string())) {
     return invalid_manifest("manifest checksum mismatch");
   }
 
-  openExistingFilesFromManifest(data_files, header_infos);
+  // Reuse the order needed by createBufferFromHeaders. A chunk can have
+  // metadata (page -1) and several epochs of the same logical data page.
+  std::sort(header_infos.begin(), header_infos.end());
+  const HeaderInfo* previous = nullptr;
+  for (const auto& header : header_infos) {
+    const bool same_chunk = previous && previous->chunkKey == header.chunkKey;
+    const int64_t previous_page = same_chunk ? previous->pageId : -1;
+    if (header.pageId > previous_page + 1) {
+      return invalid_manifest("non-contiguous logical page records");
+    }
+    if (same_chunk && header.pageId == previous_page &&
+        header.versionEpoch == previous->versionEpoch) {
+      return invalid_manifest("duplicate logical page version");
+    }
+    previous = &header;
+  }
+  if (!openExistingFilesFromManifest(data_files, header_infos)) {
+    return invalid_manifest("duplicate physical page record");
+  }
   result.header_infos = std::move(header_infos);
   result.used_page_header_manifest = true;
 
@@ -1436,7 +1439,7 @@ void FileMgr::setFileMgrVersion(const int32_t version) {
   fileMgrVersion_ = version;
 }
 
-void FileMgr::openExistingFilesFromManifest(const std::vector<FileMetadata>& data_files,
+bool FileMgr::openExistingFilesFromManifest(const std::vector<FileMetadata>& data_files,
                                             const std::vector<HeaderInfo>& header_infos) {
   std::map<int32_t, std::vector<uint8_t>> used_pages_by_file;
   for (const auto& data_file : data_files) {
@@ -1444,9 +1447,14 @@ void FileMgr::openExistingFilesFromManifest(const std::vector<FileMetadata>& dat
                                std::vector<uint8_t>(data_file.num_pages, 0));
   }
 
+  // Reject aliases before publishing any FileInfo: fallback must be able to
+  // scan the same physical files from scratch.
   for (const auto& header_info : header_infos) {
     auto& used_pages = used_pages_by_file.at(header_info.page.fileId);
     CHECK_LT(header_info.page.pageNum, used_pages.size());
+    if (used_pages[header_info.page.pageNum]) {
+      return false;
+    }
     used_pages[header_info.page.pageNum] = 1;
   }
 
@@ -1471,6 +1479,7 @@ void FileMgr::openExistingFilesFromManifest(const std::vector<FileMetadata>& dat
     files_.emplace(data_file.file_id, std::move(file_info));
     fileIndex_.insert(std::pair<size_t, int32_t>(data_file.page_size, data_file.file_id));
   }
+  return true;
 }
 
 void FileMgr::init(const std::string& dataPathToConvertFrom,
