@@ -9,6 +9,7 @@
 #include <parquet/types.h>
 #include "GeospatialEncoder.h"
 #include "ParquetEncoder.h"
+#include "ParquetGeospatialEncoder.h"
 #include "TypedParquetStorageBuffer.h"
 
 namespace foreign_storage {
@@ -17,17 +18,21 @@ class ParquetGeospatialImportEncoder : public ParquetEncoder,
                                        public GeospatialEncoder,
                                        public ParquetImportEncoder {
  public:
-  ParquetGeospatialImportEncoder(const bool geo_validate_geometry)
+  ParquetGeospatialImportEncoder(const bool geo_validate_geometry,
+                                 const GeoEncoding geo_encoding = GeoEncoding::WKT)
       : ParquetEncoder(nullptr)
       , GeospatialEncoder(geo_validate_geometry)
       , current_batch_offset_(0)
-      , invalid_indices_(nullptr) {}
+      , invalid_indices_(nullptr)
+      , geo_encoding_(geo_encoding) {}
 
   ParquetGeospatialImportEncoder(std::list<Chunk_NS::Chunk>& chunks,
-                                 const bool geo_validate_geometry)
+                                 const bool geo_validate_geometry,
+                                 const GeoEncoding geo_encoding = GeoEncoding::WKT)
       : ParquetEncoder(nullptr)
       , GeospatialEncoder(chunks, geo_validate_geometry)
       , current_batch_offset_(0)
+      , geo_encoding_(geo_encoding)
       , invalid_indices_(nullptr)
       , base_column_buffer_(nullptr)
       , coords_column_buffer_(nullptr)
@@ -115,10 +120,13 @@ class ParquetGeospatialImportEncoder : public ParquetEncoder,
       } else {
         CHECK(j < values_read);
         auto& byte_array = parquet_data_ptr[j++];
-        auto geo_string_view = std::string_view{
-            reinterpret_cast<const char*>(byte_array.ptr), byte_array.len};
         try {
-          processGeoElement(geo_string_view);
+          if (geo_encoding_ == GeoEncoding::WKB) {
+            processWkbElement(byte_array.ptr, byte_array.len);
+          } else {
+            processGeoElement(std::string_view{
+                reinterpret_cast<const char*>(byte_array.ptr), byte_array.len});
+          }
         } catch (const std::runtime_error& error) {
           CHECK(invalid_indices_);
           invalid_indices_->insert(current_batch_offset_ + i);
@@ -180,6 +188,7 @@ class ParquetGeospatialImportEncoder : public ParquetEncoder,
 
   int64_t current_batch_offset_;
   InvalidRowGroupIndices* invalid_indices_;
+  GeoEncoding geo_encoding_ = GeoEncoding::WKT;
   TypedParquetStorageBuffer<std::string>* base_column_buffer_;
   TypedParquetStorageBuffer<ArrayDatum>* coords_column_buffer_;
   TypedParquetStorageBuffer<ArrayDatum>* bounds_column_buffer_;
