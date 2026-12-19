@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <iterator>
 #include <limits>
 #include <numeric>
 #include <random>
@@ -1905,6 +1906,40 @@ TEST_F(FileMgrTest, MetadataCapabilitiesLeaveOrdinaryTablesOnPages) {
   ASSERT_GT(buffer->numMetadataPages(), size_t{0});
   compare_buffers_and_metadata(&source, buffer);
 }
+
+#ifdef __linux__
+TEST_F(FileMgrTest, ManifestReopenReleasesTemporaryDescriptors) {
+  if (!fs::is_directory("/proc/self/fd")) {
+    GTEST_SKIP() << "Descriptor enumeration requires procfs";
+  }
+  FileMgrManifestsGuard manifests{true};
+  global_file_mgr_->closeFileMgr(db_id, tb_id);
+
+  struct Reader : fn::FileMgr {
+    using FileMgr::clearFileInfos;
+    using FileMgr::FileMgr;
+    using FileMgr::openFiles;
+  };
+  Reader reader(
+      0, global_file_mgr_.get(), table_pair, -1, 0, -1, MetadataPolicy::SidecarCache);
+  const auto descriptor_count = [] {
+    return std::distance(fs::directory_iterator("/proc/self/fd"),
+                         fs::directory_iterator{});
+  };
+  // Construction advances the epoch. Populate the manifest for that epoch first.
+  reader.clearFileInfos();
+  reader.openFiles();
+  reader.clearFileInfos();
+  const auto before = descriptor_count();
+  for (int i = 0; i < 3; ++i) {
+    const auto result = reader.openFiles();
+    ASSERT_TRUE(result.used_page_header_manifest);
+    ASSERT_GE(result.file_count, 2u);
+    reader.clearFileInfos();
+    EXPECT_EQ(descriptor_count(), before);
+  }
+}
+#endif
 
 TEST_F(FileMgrTest, MetadataCacheReopensFromPagesWithoutOptionalFiles) {
   FileMgrManifestsGuard manifests{true};
