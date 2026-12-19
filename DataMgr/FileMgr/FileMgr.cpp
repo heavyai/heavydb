@@ -13,6 +13,9 @@
 
 #include <fcntl.h>
 #include <sys/stat.h>
+#ifdef __linux__
+#include <unistd.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -509,6 +512,30 @@ bool validate_manifest_checksum(std::ifstream& manifest_file, const std::string&
       manifest_checksum(path, static_cast<uint64_t>(payload_end));
   return actual_checksum && expected_checksum == *actual_checksum;
 }
+
+#ifdef __linux__
+// Growing a shared descriptor table can wait for RCU at each size boundary.
+// Try to grow it once. Closing the duplicate leaves capacity for the real opens.
+void prepare_file_descriptor_capacity(size_t file_count) {
+  if (file_count < 2) {
+    return;
+  }
+  const int probe = ::open("/", O_PATH | O_CLOEXEC);
+  if (probe < 0) {
+    return;
+  }
+  // The lowest free descriptor plus the remaining files is a lower bound
+  // on the last descriptor needed. Interleaved opens and closes can change it.
+  if (file_count - 1 <= static_cast<size_t>(std::numeric_limits<int>::max() - probe)) {
+    const int target = probe + static_cast<int>(file_count - 1);
+    const int slot = ::fcntl(probe, F_DUPFD_CLOEXEC, target);
+    if (slot >= 0) {
+      ::close(slot);
+    }
+  }
+  ::close(probe);
+}
+#endif
 
 bool sync_file(const std::string& path) {
   FILE* file = std::fopen(path.c_str(), "rb");
@@ -1450,6 +1477,9 @@ void FileMgr::openExistingFilesFromManifest(const std::vector<FileMetadata>& dat
     used_pages[header_info.page.pageNum] = 1;
   }
 
+#ifdef __linux__
+  prepare_file_descriptor_capacity(data_files.size());
+#endif
   heavyai::unique_lock<heavyai::shared_mutex> write_lock(files_rw_mutex_);
   for (const auto& data_file : data_files) {
     FILE* f = open(data_file.file_path);
