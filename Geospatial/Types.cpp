@@ -158,12 +158,30 @@ OGRErr GeoBase::createFromWktString(const std::string& wkt, OGRGeometry** geom) 
 }
 
 std::string GeoBase::getWktString() const {
+#if GDAL_VERSION_MAJOR > 3 || (GDAL_VERSION_MAJOR == 3 && GDAL_VERSION_MINOR >= 3)
+  // Emit round-trip-safe WKT: at %.15g (the GDAL default) decompressed geoint32
+  // coordinates lose up to one quantization step when re-parsed and
+  // re-compressed, corrupting temp-table materialization (predicates on
+  // intermediate geo operands silently return wrong results). Precision 17
+  // with GDAL's special rounding yields the shortest exact round-trip text.
+  OGRWktOptions opts;
+  opts.xyPrecision = 17;
+  opts.zPrecision = 17;
+  opts.mPrecision = 17;
+  // Force G-format for all magnitudes: the Default format emits %.17f for
+  // |v| < 1 (17 decimal places, only ~14 significant digits for small values)
+  // which is not round-trip safe for decompressed geoint32 coords.
+  opts.format = OGRWktFormat::G;
+  opts.round = false;
+  return geom_->exportToWkt(opts);
+#else
   char* wkt = nullptr;
   geom_->exportToWkt(&wkt);
   CHECK(wkt);
   std::string wkt_str(wkt);
   CPLFree(wkt);
   return wkt_str;
+#endif
 }
 
 OGRErr GeoBase::createFromWkbView(OGRGeometry** geom, WkbView const wkb_view) {
