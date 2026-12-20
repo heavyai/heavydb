@@ -804,7 +804,9 @@ llvm::StructType* CodeGenerator::createPointStructType(const std::string& udf_fu
     llvm::Type* param_pointer_type = udf_func_type->getParamType(param_num);
     CHECK(param_pointer_type->isPointerTy());
     llvm::Type* param_type = param_pointer_type->getPointerElementType();
-    CHECK(param_type->isStructTy());
+    CHECK(param_type->isStructTy())
+        << "udf_func=" << udf_func_name << " param=" << param_num
+        << " sig=" << serialize_llvm_object(udf_func_type);
     llvm::StructType* struct_type = llvm::cast<llvm::StructType>(param_type);
     CHECK_EQ(struct_type->getStructNumElements(), 5u)
         << serialize_llvm_object(struct_type);
@@ -889,7 +891,9 @@ llvm::StructType* CodeGenerator::createMultiPointStructType(
     llvm::Type* param_pointer_type = udf_func_type->getParamType(param_num);
     CHECK(param_pointer_type->isPointerTy());
     llvm::Type* param_type = param_pointer_type->getPointerElementType();
-    CHECK(param_type->isStructTy());
+    CHECK(param_type->isStructTy())
+        << "udf_func=" << udf_func_name << " param=" << param_num
+        << " sig=" << serialize_llvm_object(udf_func_type);
     llvm::StructType* struct_type = llvm::cast<llvm::StructType>(param_type);
     CHECK(struct_type->isStructTy());
     CHECK_EQ(struct_type->getStructNumElements(), 5u);
@@ -976,7 +980,9 @@ llvm::StructType* CodeGenerator::createLineStringStructType(
     llvm::Type* param_pointer_type = udf_func_type->getParamType(param_num);
     CHECK(param_pointer_type->isPointerTy());
     llvm::Type* param_type = param_pointer_type->getPointerElementType();
-    CHECK(param_type->isStructTy());
+    CHECK(param_type->isStructTy())
+        << "udf_func=" << udf_func_name << " param=" << param_num
+        << " sig=" << serialize_llvm_object(udf_func_type);
     llvm::StructType* struct_type = llvm::cast<llvm::StructType>(param_type);
     CHECK(struct_type->isStructTy());
     CHECK_EQ(struct_type->getStructNumElements(), 5u);
@@ -1065,7 +1071,9 @@ llvm::StructType* CodeGenerator::createMultiLineStringStructType(
     llvm::Type* param_pointer_type = udf_func_type->getParamType(param_num);
     CHECK(param_pointer_type->isPointerTy());
     llvm::Type* param_type = param_pointer_type->getPointerElementType();
-    CHECK(param_type->isStructTy());
+    CHECK(param_type->isStructTy())
+        << "udf_func=" << udf_func_name << " param=" << param_num
+        << " sig=" << serialize_llvm_object(udf_func_type);
     llvm::StructType* struct_type = llvm::cast<llvm::StructType>(param_type);
     CHECK(struct_type->isStructTy());
     CHECK_EQ(struct_type->getStructNumElements(), 7u);
@@ -1281,7 +1289,9 @@ llvm::StructType* CodeGenerator::createMultiPolygonStructType(
     llvm::Type* param_pointer_type = udf_func_type->getParamType(param_num);
     CHECK(param_pointer_type->isPointerTy());
     llvm::Type* param_type = param_pointer_type->getPointerElementType();
-    CHECK(param_type->isStructTy());
+    CHECK(param_type->isStructTy())
+        << "udf_func=" << udf_func_name << " param=" << param_num
+        << " sig=" << serialize_llvm_object(udf_func_type);
     llvm::StructType* struct_type = llvm::cast<llvm::StructType>(param_type);
     CHECK(struct_type->isStructTy());
     CHECK_EQ(struct_type->getStructNumElements(), 9u);
@@ -1403,7 +1413,10 @@ std::vector<llvm::Value*> CodeGenerator::codegenFunctionOperCastArgs(
     ij: ext_func_args counter, equal to i + j
     dj: offset when UDF implementation first argument corresponds to return value
    */
-  for (size_t i = 0, j = 0, dj = (func_ti.is_buffer() ? 1 : 0);
+  for (size_t i = 0,
+             j = 0,
+             dj = (func_ti.is_buffer() ? 1 : 0) +
+                  (ext_func_sig->usesManager() ? 1 : 0);
        i < function_oper->getArity();
        ++i) {
     size_t k = orig_arg_lvs_index[i];
