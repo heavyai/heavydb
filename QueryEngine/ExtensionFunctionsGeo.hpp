@@ -4376,8 +4376,26 @@ bool ST_Contains_LineString_Point(int8_t* l,
                                   int32_t ic2,
                                   int32_t isr2,
                                   int32_t osr) {
-  return tol_zero(
-      ST_Distance_Point_LineString(p, psize, l, lsize, ic2, isr2, ic1, isr1, osr, 0.0));
+  if (!tol_zero(
+          ST_Distance_Point_LineString(p, psize, l, lsize, ic2, isr2, ic1, isr1, osr, 0.0))) {
+    return false;
+  }
+  // The point lies on the linestring, but DE-9IM containment requires the
+  // linestring's interior — a point equal to an endpoint of a non-closed
+  // linestring is on its boundary (touches, not within). A closed
+  // linestring's boundary is empty, so endpoint contact there does contain.
+  const auto l_last_idx = lsize / compression_unit_size(ic1) - 2;
+  if (l_last_idx <= 0) {
+    return true;  // degenerate (<=1 vertex): treat as closed
+  }
+  const Point2D first = get_point(l, 0, ic1, isr1, osr);
+  const Point2D last = get_point(l, l_last_idx, ic1, isr1, osr);
+  if (tol_eq(first.x, last.x) && tol_eq(first.y, last.y)) {
+    return true;  // closed ring: no boundary points
+  }
+  const Point2D pt = get_point(p, 0, ic2, isr2, osr);
+  return !(tol_eq(pt.x, first.x) && tol_eq(pt.y, first.y)) &&
+         !(tol_eq(pt.x, last.x) && tol_eq(pt.y, last.y));
 }
 
 EXTENSION_NOINLINE
