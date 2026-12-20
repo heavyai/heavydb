@@ -174,8 +174,13 @@ class PointN : public Codegen {
                 : llvm::PointerType::get(llvm::Type::getDoubleTy(cgen_state->context_),
                                          0)),
         array_offset_lv);
-    const auto geo_size_lv = args[1];
-    return {ret_lv, geo_size_lv};
+    // Same lazy-view convention as StartEndPoint: the pointer addresses 2
+    // coord elements inside the parent linestring's buffer, so the size
+    // operand must be the point's own byte size — not the parent's, or
+    // geometry consumers building a GeoPoint CHECK-fail on coords.size().
+    return {ret_lv,
+            cgen_state->llInt(static_cast<int32_t>(
+                geo_ti.get_compression() == kENCODING_GEOINT ? 8 : 16))};
   }
 };
 

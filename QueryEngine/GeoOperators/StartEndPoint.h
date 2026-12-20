@@ -92,7 +92,13 @@ class StartEndPoint : public Codegen {
         array_buff_cast,
         index_lv,
         operator_->getName() + "_Offset");
-    return {array_offset_lv, args.back()};
+    // The result is a view into the parent linestring's coord buffer, so it
+    // must carry the POINT's own byte size (2 coords), not the parent's —
+    // downstream geometry consumers (e.g. Geos_ wrapper building a GeoPoint)
+    // validate coords.size() == 2 against this value. Matches the constant
+    // point-size convention used by Centroid/PointConstructor.
+    return {array_offset_lv, cgen_state->llInt(static_cast<int32_t>(
+                                 2 * elem_size_bytes))};
   }
 };
 
