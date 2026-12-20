@@ -27,6 +27,7 @@ public class HeavyDBGeoTypeNameSpec extends SqlBasicTypeNameSpec {
           SqlParserPos pos) {
     super(SqlTypeName.GEOMETRY, pos);
     this.geoType = geoType;
+    this.isGeography = isGeography;
     this.coordinateSystem = coordinateSystem;
     if (encodingInfo != null) {
       this.encodingType = encodingInfo.left;
