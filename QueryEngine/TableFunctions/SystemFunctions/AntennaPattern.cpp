@@ -25,11 +25,16 @@ void AntennaPattern::parse_2d_antenna_pattern(const Array<T>& antenna_degrees,
   antenna_pattern.resize(360, std::numeric_limits<double>::lowest());
   max_gain = std::numeric_limits<double>::lowest();
   for (size_t entry_idx = 0; entry_idx < num_entries; ++entry_idx) {
+    if (!std::isfinite(antenna_degrees[entry_idx]) ||
+        !std::isfinite(antenna_attenuations[entry_idx])) {
+      continue;
+    }
     int64_t rounded_degree =
         static_cast<int64_t>(std::round(std::fmod(antenna_degrees[entry_idx], 360.0)));
     if (rounded_degree < 0) {
       rounded_degree += 360;
     }
+    rounded_degree %= 360;
     const auto gain = -antenna_attenuations[entry_idx];
     antenna_pattern[rounded_degree] = gain;
     if (gain > max_gain) {
@@ -106,7 +111,7 @@ AntennaPattern::AntennaPattern(const std::string& ant_file_path) {
   while (std::getline(ant_file, line) && line_idx++ < 720) {
     const double vertical_gain = std::stod(line);
     vertical_pattern.emplace_back(vertical_gain);
-    if (vertical_gain > max_horizontal_gain) {
+    if (vertical_gain > max_vertical_gain) {
       max_vertical_gain = vertical_gain;
     }
   }
@@ -158,6 +163,9 @@ T AntennaPattern::get_directional_tx_power_component(const T antenna_azimuth_deg
   }
   double relative_bearing_degrees =
       std::fmod(bearing_degrees - antenna_azimuth_degrees, 360.0);
+  if (!std::isfinite(relative_bearing_degrees)) {
+    return 0.0;
+  }
   if (relative_bearing_degrees < 0) {
     relative_bearing_degrees = 360 + relative_bearing_degrees;
   }
@@ -265,7 +273,7 @@ AntennaPatternMap generate_antenna_pattern_map(
       antenna_pattern_map.antenna_pattern_map.emplace_back(
           static_cast<int64_t>(antenna_pattern_map.antenna_patterns_storage.size() - 1));
       ant_pattern_idx_to_antenna_pattern_map.insert(std::make_pair(
-          default_ant_pattern_idx,
+          pattern_idx,
           static_cast<int64_t>(antenna_pattern_map.antenna_patterns_storage.size() - 1)));
     } else {
       antenna_pattern_map.antenna_pattern_map.emplace_back(ant_pattern_itr->second);

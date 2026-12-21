@@ -29,6 +29,10 @@
 
 constexpr int32_t bin_min_sentinel{std::numeric_limits<int32_t>::lowest()};
 constexpr double ray_step_epsilon{0.00001};
+// Free-space path loss is invalid inside the near field; distance used in
+// the FSPL term is floored at this many meters (a lambda-scale clamp, not
+// a geometric floor — blockage slopes keep using true distances).
+constexpr double min_fspl_distance_meters{1.0};
 
 template <typename T>
 inline double convert_power_watts_to_dbm(const T power_watts) {
@@ -327,6 +331,26 @@ void write_local_output(Column<T>& out_min_squared_distances,
   }
 }
 
+// Incoherent power sum in the log domain: 10*log10(10^(a/10) +
+// 10^(b/10)), computed stably. Used by power_sum mode to accumulate
+// per-(bin, source) ray contributions instead of keeping the max.
+template <typename T, typename U>
+inline std::common_type_t<T, U> dbm_power_add(const T a_dbm, const U b_dbm) {
+  using R = std::common_type_t<T, U>;
+  const R a = static_cast<R>(a_dbm);
+  const R b = static_cast<R>(b_dbm);
+  const R sentinel = std::numeric_limits<R>::lowest();
+  if (a == sentinel) {
+    return b;
+  }
+  if (b == sentinel) {
+    return a;
+  }
+  const R hi = a >= b ? a : b;
+  const R lo = a >= b ? b : a;
+  return hi + R(10.0) * std::log10(R(1.0) + std::pow(R(10.0), (lo - hi) / R(10.0)));
+}
+
 template <typename S, typename T>
 void write_local_signal_dbm_output(Column<T>& out_max_signal_strength_dbm,
                                    Column<S>& out_max_signal_strength_source_ids,
@@ -339,7 +363,8 @@ void write_local_signal_dbm_output(Column<T>& out_max_signal_strength_dbm,
                                    const int64_t num_global_x_bins,
                                    const int64_t num_global_y_bins,
                                    const T numeric_null_sentinel,
-                                   std::vector<std::mutex>& spatial_output_mutexes) {
+                                   std::vector<std::mutex>& spatial_output_mutexes,
+                                   const bool power_sum) {
   const int64_t num_local_x_bins{partition_size * 3};
 
   const int64_t global_x_bin_offset = (centroid_partition.first - 1) * partition_size;
@@ -385,7 +410,12 @@ void write_local_signal_dbm_output(Column<T>& out_max_signal_strength_dbm,
           if (local_max_signal_dbm == numeric_null_sentinel) {
             continue;
           }
-          if (local_max_signal_dbm > out_max_signal_strength_dbm[global_bin_idx]) {
+          if (power_sum &&
+              out_max_signal_strength_source_ids[global_bin_idx] ==
+                  local_max_signal_dbms_source_ids[local_bin_idx]) {
+            out_max_signal_strength_dbm[global_bin_idx] = dbm_power_add(
+                out_max_signal_strength_dbm[global_bin_idx], local_max_signal_dbm);
+          } else if (local_max_signal_dbm > out_max_signal_strength_dbm[global_bin_idx]) {
             out_max_signal_strength_dbm[global_bin_idx] = local_max_signal_dbm;
             out_max_signal_strength_source_ids[global_bin_idx] =
                 local_max_signal_dbms_source_ids[local_bin_idx];
@@ -462,7 +492,8 @@ void propagate_ray(const S source_id,
                    const Column<Z1>& out_max_z,
                    const GeoRaster<T1, Z1>& geo_raster,
                    std::vector<T1>& local_max_signal_dbms,
-                   std::vector<S>& local_max_signal_dbms_source_ids) {
+                   std::vector<S>& local_max_signal_dbms_source_ids,
+                   const bool power_sum) {
   const auto horizontal_direction_tx_power_component = get_horizontal_tx_power_component(
       antenna_pattern, source_antenna_azimuth_degrees, angle_radians);
 
@@ -522,16 +553,29 @@ void propagate_ray(const S source_id,
         receiver_z_meters_from_source * receiver_z_meters_from_source;
     const int32_t local_x_bin_idx = ray_step_x_bin - global_x_bin_offset;
     const int32_t local_y_bin_idx = ray_step_y_bin - global_y_bin_offset;
+    if (local_x_bin_idx < 0 || local_x_bin_idx >= num_local_bins_per_dim ||
+        local_y_bin_idx < 0 || local_y_bin_idx >= num_local_bins_per_dim) {
+      continue;
+    }
     const int32_t local_bin_idx =
         x_y_bin_to_bin_index(local_x_bin_idx, local_y_bin_idx, num_local_bins_per_dim);
+    // Free-space loss diverges as distance -> 0; clamp to a physical
+    // near-field floor so bins containing the source itself don't emit
+    // unbounded signal strengths (ray_step_epsilon puts the first sample
+    // ~microns from the source).
+    const T1 fspl_distance = std::max(sqrt(ray_step_distance_squared),
+                                    T1(min_fspl_distance_meters));
     const auto local_rf_signal_dbm =
         source_power_dbm + antenna_pattern.gain +
         horizontal_direction_tx_power_component + vertical_direction_tx_power_component -
-        (20.0 * log10(sqrt(ray_step_distance_squared)) + 20.0 * log_10_freq - 27.55);
+        (20.0 * log10(fspl_distance) + 20.0 * log_10_freq - 27.55);
     if (local_rf_signal_dbm < min_receiver_signal_strength_dbm) {
       return;
     }
-    if (local_rf_signal_dbm > local_max_signal_dbms[local_bin_idx]) {
+    if (power_sum && local_max_signal_dbms_source_ids[local_bin_idx] == source_id) {
+      local_max_signal_dbms[local_bin_idx] =
+          dbm_power_add(local_max_signal_dbms[local_bin_idx], local_rf_signal_dbm);
+    } else if (local_rf_signal_dbm > local_max_signal_dbms[local_bin_idx]) {
       local_max_signal_dbms[local_bin_idx] = local_rf_signal_dbm;
       local_max_signal_dbms_source_ids[local_bin_idx] = source_id;
     }
@@ -563,7 +607,8 @@ void propagate_ray(const S source_id,
                   out_max_z,
                   geo_raster,
                   local_max_signal_dbms,
-                  local_max_signal_dbms_source_ids);
+                  local_max_signal_dbms_source_ids,
+                  power_sum);
     propagate_ray(source_id,
                   start_x_bin,
                   start_y_bin,
@@ -589,7 +634,8 @@ void propagate_ray(const S source_id,
                   out_max_z,
                   geo_raster,
                   local_max_signal_dbms,
-                  local_max_signal_dbms_source_ids);
+                  local_max_signal_dbms_source_ids,
+                  power_sum);
   }
 }
 
@@ -624,7 +670,8 @@ void propagate_ray_with_attenuation(
     const GeoRaster<T1, Z1>& geo_raster,
     AngleAttenuationsFlatMap<T1> vertical_angle_attenuations_dbm,
     std::vector<T1>& local_max_signal_dbms,
-    std::vector<S>& local_max_signal_dbms_source_ids) {
+    std::vector<S>& local_max_signal_dbms_source_ids,
+    const bool power_sum) {
   const auto horizontal_direction_tx_power_component = get_horizontal_tx_power_component(
       antenna_pattern, source_antenna_azimuth_degrees, angle_radians);
 
@@ -709,12 +756,18 @@ void propagate_ray_with_attenuation(
              receiver_z_meters_from_source * receiver_z_meters_from_source);
     const int32_t local_x_bin_idx = ray_step_x_bin - global_x_bin_offset;
     const int32_t local_y_bin_idx = ray_step_y_bin - global_y_bin_offset;
+    if (local_x_bin_idx < 0 || local_x_bin_idx >= num_local_bins_per_dim ||
+        local_y_bin_idx < 0 || local_y_bin_idx >= num_local_bins_per_dim) {
+      continue;
+    }
     const int32_t local_bin_idx =
         x_y_bin_to_bin_index(local_x_bin_idx, local_y_bin_idx, num_local_bins_per_dim);
+    const T1 fspl_distance =
+        std::max(ray_step_distance, T1(min_fspl_distance_meters));
     const auto local_rf_signal_dbm_without_attenuation =
         source_power_dbm + antenna_pattern.gain +
         horizontal_direction_tx_power_component + vertical_direction_tx_power_component -
-        (20.0 * log10(ray_step_distance) + 20.0 * log_10_freq - 27.55);
+        (20.0 * log10(fspl_distance) + 20.0 * log_10_freq - 27.55);
     if (local_rf_signal_dbm_without_attenuation < min_receiver_signal_strength_dbm) {
       return;
     }
@@ -726,10 +779,15 @@ void propagate_ray_with_attenuation(
     const auto local_rf_signal_dbm =
         local_rf_signal_dbm_without_attenuation - receiver_attenuation_dbm;
 
-    if (local_rf_signal_dbm >= min_receiver_signal_strength_dbm &&
-        local_rf_signal_dbm > local_max_signal_dbms[local_bin_idx]) {
-      local_max_signal_dbms[local_bin_idx] = local_rf_signal_dbm;
-      local_max_signal_dbms_source_ids[local_bin_idx] = source_id;
+    if (local_rf_signal_dbm >= min_receiver_signal_strength_dbm) {
+      if (power_sum &&
+          local_max_signal_dbms_source_ids[local_bin_idx] == source_id) {
+        local_max_signal_dbms[local_bin_idx] =
+            dbm_power_add(local_max_signal_dbms[local_bin_idx], local_rf_signal_dbm);
+      } else if (local_rf_signal_dbm > local_max_signal_dbms[local_bin_idx]) {
+        local_max_signal_dbms[local_bin_idx] = local_rf_signal_dbm;
+        local_max_signal_dbms_source_ids[local_bin_idx] = source_id;
+      }
     }
   }
   if (max_ray_step < num_ray_steps) {
@@ -763,7 +821,8 @@ void propagate_ray_with_attenuation(
                                    geo_raster,
                                    vertical_angle_attenuations_dbm,
                                    local_max_signal_dbms,
-                                   local_max_signal_dbms_source_ids);
+                                   local_max_signal_dbms_source_ids,
+                                   power_sum);
     propagate_ray_with_attenuation(source_id,
                                    start_x_bin,
                                    start_y_bin,
@@ -793,7 +852,8 @@ void propagate_ray_with_attenuation(
                                    geo_raster,
                                    vertical_angle_attenuations_dbm,
                                    local_max_signal_dbms,
-                                   local_max_signal_dbms_source_ids);
+                                   local_max_signal_dbms_source_ids,
+                                   power_sum);
   }
 }
 
@@ -971,7 +1031,8 @@ class AntennaArrayFlattener {
    double min_receiver_signal_strength_dbm | default=-120.0,
    double default_source_height_agl_meters | default=20.0, 
    double ray_step_bin_multiple | default=1.0,
-   int64_t loop_grain_size | default=4) | filter_table_function_transpose=on -> 
+   int64_t loop_grain_size | default=4,
+   bool power_sum | default=false) | filter_table_function_transpose=on -> 
    Column<T1> x, Column<T1> y, Column<Z1> elevation_amsl_meters, 
    Column <S> rf_source_id | input_id=args<0>, Column<T1> max_rf_signal_strength_dbm, 
    S=[int64_t, TextEncodingDict], T1=[double], Z1=[double], T2=[double], Z2=[double], T3=[float, double]
@@ -1012,6 +1073,7 @@ TEMPLATE_NOINLINE int32_t tf_rf_prop_max_signal__cpu_template(
     const double assumed_source_height_above_ground,
     const double ray_step_bin_multiple,
     const int64_t loop_grain_size,
+    const bool power_sum,
     Column<T1>& out_x,
     Column<T1>& out_y,
     Column<Z1>& out_max_z,
@@ -1116,7 +1178,7 @@ TEMPLATE_NOINLINE int32_t tf_rf_prop_max_signal__cpu_template(
   geo_raster.setMetadata(mgr);
 
   const T1 numeric_min_sentinel{std::numeric_limits<T1>::lowest()};
-  const S integer_null_sentinel{std::numeric_limits<S>::lowest()};
+  const S integer_null_sentinel{inline_null_value<S>()};
 
   // If no sources exist, fill with inline null (T::min())
   // in our system, instead of the sentinel (T::lowest()),
@@ -1271,6 +1333,13 @@ TEMPLATE_NOINLINE int32_t tf_rf_prop_max_signal__cpu_template(
             if (geo_raster.is_null(source_z)) {
               continue;
             }
+            if (!std::isfinite(source_z) ||
+                !std::isfinite(source_antenna_azimuth_degrees) ||
+                !std::isfinite(source_antenna_downtilt_degrees) ||
+                !std::isfinite(source_freq_mhz) ||
+                !std::isfinite(source_power_dbm)) {
+              continue;
+            }
 
             if (check_interrupt()) {
               throw std::runtime_error("Interrupted in source loop");
@@ -1295,7 +1364,8 @@ TEMPLATE_NOINLINE int32_t tf_rf_prop_max_signal__cpu_template(
                                             num_x_bins,
                                             num_y_bins,
                                             numeric_min_sentinel,
-                                            spatial_output_mutexes);
+                                            spatial_output_mutexes,
+                                            power_sum);
               current_local_partition_num_iterations = 0;
               std::fill(local_max_signal_dbms.begin(),
                         local_max_signal_dbms.end(),
@@ -1363,7 +1433,8 @@ TEMPLATE_NOINLINE int32_t tf_rf_prop_max_signal__cpu_template(
                   geo_raster,
                   vertical_angle_attenuations,
                   local_max_signal_dbms,
-                  local_max_signal_dbms_source_ids);
+                  local_max_signal_dbms_source_ids,
+                  power_sum);
             }
           }
           if (current_local_partition_num_iterations > 0) {
@@ -1380,7 +1451,8 @@ TEMPLATE_NOINLINE int32_t tf_rf_prop_max_signal__cpu_template(
                                           num_x_bins,
                                           num_y_bins,
                                           numeric_min_sentinel,
-                                          spatial_output_mutexes);
+                                          spatial_output_mutexes,
+                                          power_sum);
           }
         });
     tbb::parallel_for(
@@ -1506,6 +1578,7 @@ TEMPLATE_NOINLINE int32_t tf_rf_prop_max_signal__cpu_template(
         assumed_source_height_above_ground,
         ray_step_bin_multiple,
         loop_grain_size,
+        false,  // power_sum
         out_x,
         out_y,
         out_max_z,
@@ -1539,7 +1612,8 @@ TEMPLATE_NOINLINE int32_t tf_rf_prop_max_signal__cpu_template(
    double min_receiver_signal_strength_dbm | default = -120.0,
    double default_source_height_agl_meters | default = 20.0, 
    double ray_step_bin_multiple | default = 1.0,
-   int64_t loop_grain_size | default = 4) | filter_table_function_transpose=on -> 
+   int64_t loop_grain_size | default = 4,
+   bool power_sum | default = false) | filter_table_function_transpose=on -> 
    Column<T1> x, Column<T1> y, Column<Z1> elevation_amsl_meters, 
    Column <S> rf_source_id | input_id=args<0>, Column<T1> max_rf_signal_strength_dbm, 
    S=[int64_t, TextEncodingDict], T1=[double], Z1=[double], T2=[double], Z2=[double], T3=[float, double]
@@ -1578,6 +1652,7 @@ TEMPLATE_NOINLINE int32_t tf_rf_prop_max_signal__cpu_template(
     const double assumed_source_height_above_ground,
     const double ray_step_bin_multiple,
     const int64_t loop_grain_size,
+    const bool power_sum,
     Column<T1>& out_x,
     Column<T1>& out_y,
     Column<Z1>& out_max_z,
@@ -1654,7 +1729,7 @@ TEMPLATE_NOINLINE int32_t tf_rf_prop_max_signal__cpu_template(
   geo_raster.setMetadata(mgr);
 
   const T1 numeric_min_sentinel{std::numeric_limits<T1>::lowest()};
-  const S integer_null_sentinel{std::numeric_limits<S>::lowest()};
+  const S integer_null_sentinel{inline_null_value<S>()};
 
   // If no sources exist, fill with inline null (T::min())
   // in our system, instead of the sentinel (T::lowest()),
@@ -1808,6 +1883,13 @@ TEMPLATE_NOINLINE int32_t tf_rf_prop_max_signal__cpu_template(
             if (geo_raster.is_null(source_z)) {
               continue;
             }
+            if (!std::isfinite(source_z) ||
+                !std::isfinite(source_antenna_azimuth_degrees) ||
+                !std::isfinite(source_antenna_downtilt_degrees) ||
+                !std::isfinite(source_freq_mhz) ||
+                !std::isfinite(source_power_dbm)) {
+              continue;
+            }
 
             if (check_interrupt()) {
               throw std::runtime_error("Interrupted in source loop");
@@ -1832,7 +1914,8 @@ TEMPLATE_NOINLINE int32_t tf_rf_prop_max_signal__cpu_template(
                                             num_x_bins,
                                             num_y_bins,
                                             numeric_min_sentinel,
-                                            spatial_output_mutexes);
+                                            spatial_output_mutexes,
+                                            power_sum);
               current_local_partition_num_iterations = 0;
               std::fill(local_max_signal_dbms.begin(),
                         local_max_signal_dbms.end(),
@@ -1893,7 +1976,8 @@ TEMPLATE_NOINLINE int32_t tf_rf_prop_max_signal__cpu_template(
                             out_max_z,
                             geo_raster,
                             local_max_signal_dbms,
-                            local_max_signal_dbms_source_ids);
+                            local_max_signal_dbms_source_ids,
+                            power_sum);
             }
           }
           if (current_local_partition_num_iterations > 0) {
@@ -1910,7 +1994,8 @@ TEMPLATE_NOINLINE int32_t tf_rf_prop_max_signal__cpu_template(
                                           num_x_bins,
                                           num_y_bins,
                                           numeric_min_sentinel,
-                                          spatial_output_mutexes);
+                                          spatial_output_mutexes,
+                                          power_sum);
           }
         });
     tbb::parallel_for(
@@ -2039,6 +2124,7 @@ TEMPLATE_NOINLINE int32_t tf_rf_prop_max_signal__cpu_template(
         assumed_source_height_above_ground,
         ray_step_bin_multiple,
         loop_grain_size,
+        false,  // power_sum
         out_x,
         out_y,
         out_max_z,
@@ -2153,6 +2239,7 @@ tf_rf_prop_max_signal__cpu_template(TableFunctionManager& mgr,
                                              assumed_source_height_above_ground,
                                              ray_step_bin_multiple,
                                              loop_grain_size,
+                                             false,  // power_sum
                                              out_x,
                                              out_y,
                                              out_max_z,
@@ -2444,11 +2531,17 @@ void write_rf_output(const S source_id,
     out_rf_source_id[current_output_slot] = source_id;
     const T rf_source_distance_meters = sqrt(local_min_squared_distances[b]);
     // const T rf_source_distance_meters = grid_cell.xy_distance;
+    const T fspl_distance = std::max(rf_source_distance_meters,
+                                   T(min_fspl_distance_meters));
     out_rf_signal_strength_dbm[current_output_slot] =
-        source_signal_strength_dbm - (20.0 * log10(rf_source_distance_meters) +
+        source_signal_strength_dbm - (20.0 * log10(fspl_distance) +
                                       20.0 * log10(signal_frequency_mhz) - 27.55);
     out_rf_signal_z_angle_degrees[current_output_slot] =
-        asin((source_z - local_z[b]) / rf_source_distance_meters) * radians_to_degrees;
+        asin(std::min(
+            1.0,
+            std::max(-1.0,
+                     (source_z - local_z[b]) / rf_source_distance_meters))) *
+        radians_to_degrees;
     // out_rf_signal_z_angle_degrees[current_output_slot] =
     //    atan2(source_z - local_z[b], rf_source_distance_meters) * radians_to_degrees;
     out_rf_source_distance_meters[current_output_slot] = rf_source_distance_meters;
@@ -2758,6 +2851,9 @@ tf_rf_prop__cpu_template(TableFunctionManager& mgr,
                                         source_x_bin, source_y_bin, source_z_input)
                                   : source_z_input;
           if (geo_raster.is_null(source_z)) {
+            continue;
+          }
+          if (!std::isfinite(source_z)) {
             continue;
           }
           const int64_t num_bins_written =
