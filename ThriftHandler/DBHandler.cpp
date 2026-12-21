@@ -1481,8 +1481,8 @@ void DBHandler::sql_execute_df(TDataFrame& _return,
   const auto executor_results_device_type = results_device_type == TDeviceType::CPU
                                                 ? ExecutorDeviceType::CPU
                                                 : ExecutorDeviceType::GPU;
-  _return.execution_time_ms =
-      execution_result.getExecutionTime() - result_set->getQueueTime();
+  // execute_rel_alg already excluded queue time, just as for row results.
+  _return.execution_time_ms = execution_result.getExecutionTime();
   const auto converter = std::make_unique<ArrowResultSetConverter>(
       result_set,
       data_mgr_,
