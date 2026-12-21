@@ -1177,7 +1177,7 @@ TEMPLATE_NOINLINE int32_t tf_rf_prop_max_signal__cpu_template(
   geo_raster.setMetadata(mgr);
 
   const T1 numeric_min_sentinel{std::numeric_limits<T1>::lowest()};
-  const S integer_null_sentinel{std::numeric_limits<S>::lowest()};
+  const S integer_null_sentinel{inline_null_value<S>()};
 
   // If no sources exist, fill with inline null (T::min())
   // in our system, instead of the sentinel (T::lowest()),
@@ -1726,7 +1726,7 @@ TEMPLATE_NOINLINE int32_t tf_rf_prop_max_signal__cpu_template(
   geo_raster.setMetadata(mgr);
 
   const T1 numeric_min_sentinel{std::numeric_limits<T1>::lowest()};
-  const S integer_null_sentinel{std::numeric_limits<S>::lowest()};
+  const S integer_null_sentinel{inline_null_value<S>()};
 
   // If no sources exist, fill with inline null (T::min())
   // in our system, instead of the sentinel (T::lowest()),
