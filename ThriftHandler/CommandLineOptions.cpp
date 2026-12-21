@@ -82,6 +82,7 @@ extern bool g_use_cpu_mem_pool_for_output_buffers;
 extern bool g_use_cpu_mem_pool_size_for_max_cpu_slab_size;
 extern bool g_verbose_lock_logging;
 extern bool g_enable_data_mgr_global_lock;
+extern bool g_enable_gpu_input_capacity_only;
 extern bool g_enable_gpu_input_cpu_buffer_bypass;
 extern bool g_enable_gpu_input_prefetch;
 extern bool g_enable_gpu_input_batched_prefetch;
@@ -1183,6 +1184,13 @@ void CommandLineOptions::fillDeveloperOptions() {
                          ->default_value(enable_legacy_syntax)
                          ->implicit_value(true),
                      "Enable legacy syntax.");
+  desc.add_options()(
+      "enable-gpu-input-capacity-only",
+      po::value<bool>(&g_enable_gpu_input_capacity_only)
+          ->default_value(false)
+          ->implicit_value(true),
+      "Read GPU buffer pool capacities without enumerating allocations when checking "
+      "query input memory limits.");
   desc.add_options()(
       "enable-multifrag",
       po::value<bool>(&allow_multifrag)
