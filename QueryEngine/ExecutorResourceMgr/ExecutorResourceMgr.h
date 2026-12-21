@@ -8,6 +8,8 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <shared_mutex>
@@ -25,7 +27,7 @@ namespace ExecutorResourceMgr_Namespace {
  *
  * Some of these stats are used to populate the system table
  * `executor_pool_summary`, and in the future they may be used along
- * with the `RequestStats` vector to learn from query patterns for
+ * with the `RequestStats` history to learn from query patterns for
  * more efficient scheduling.
  */
 struct ExecutorStats {
@@ -71,7 +73,10 @@ struct ExecutorStats {
  */
 struct RequestStats {
   const RequestId request_id;
-  const RequestInfo request_info;
+  const ExecutorDeviceType request_device_type;
+  // Only active requests need chunk identities. The queue worker can hold a
+  // snapshot while using the resource pool without the stats lock.
+  std::shared_ptr<const ChunkRequestInfo> chunks;
   const ResourceGrant min_resource_grant;
   const ResourceGrant max_resource_grant;
   ResourceGrant actual_resource_grant;
@@ -95,18 +100,18 @@ struct RequestStats {
   ExecutorResourceMgrErrorKind error_kind{ExecutorResourceMgrErrorKind::OTHER};
 
   RequestStats(const RequestId request_id,
-               const RequestInfo& request_info,
+               const ExecutorDeviceType request_device_type,
+               std::shared_ptr<const ChunkRequestInfo> chunks,
                const ResourceGrant& min_resource_grant,
                const ResourceGrant& max_resource_grant,
-               const std::chrono::steady_clock::time_point& enqueue_time,
                const size_t queue_length_at_entry,
                const size_t device_type_queue_length_at_entry,
                const size_t timeout_in_ms)
       : request_id(request_id)
-      , request_info(request_info)
+      , request_device_type(request_device_type)
+      , chunks(std::move(chunks))
       , min_resource_grant(min_resource_grant)
       , max_resource_grant(max_resource_grant)
-      , enqueue_time(enqueue_time)
       , queue_length_at_entry(queue_length_at_entry)
       , device_type_queue_length_at_entry(device_type_queue_length_at_entry)
       , timeout_in_ms(timeout_in_ms) {}
@@ -285,6 +290,8 @@ class ExecutorResourceMgr : public std::enable_shared_from_this<ExecutorResource
   void resume_process_queue();
 
  private:
+  friend struct RequestHistoryTestAccess;
+
   /**
    * @brief Internal method: A thread is assigned to run this function in the constructor
    * of `ExecutorResourceMgr`, where it loops continuously waiting for changes
@@ -451,15 +458,6 @@ class ExecutorResourceMgr : public std::enable_shared_from_this<ExecutorResource
    */
   void remove_request_from_stage(const RequestId request_id,
                                  const ExecutionRequestStage request_status);
-  /**
-   * @brief Get the `DataMgr` chunk ids and associated sizes pertaining to the input data
-   * needed by a request
-   *
-   * @param request_id - Request id to fetch the needed chunks for
-   * @return ChunkRequestInfo - struct containing vector of `ChunkKey` and byte sizes as
-   * well as device memory space (CPU or GPU), total bytes, etc
-   */
-  ChunkRequestInfo get_chunk_request_info(const RequestId request_id);
 
   /**
    * @brief Keeps track of available resources for execution
@@ -547,19 +545,10 @@ class ExecutorResourceMgr : public std::enable_shared_from_this<ExecutorResource
   std::set<RequestId> executing_requests_;
 
   /**
-   * @brief Stores a vector of all requests that have been seen
-   * by `ExecutorResourceMgr`, with each incoming request appending
-   * a `RequestStats` struct to this vector. Protected by `queue_stats_mutex_`.
-   *
-   * With a long-running server this vector could become quite long, but
-   * the `RequestStats` objects are light enough where the total memory needed
-   * should still be negligible compared to all the other things stored
-   * in the server (even 100K requests would only total to a handful of MB).
-   * The longer-term goal for this state is for
-   * `ExecutorResourceMgr` to use it as historical data to optimize
-   * query/request scheduling based on usage/request patterns.
+   * @brief Request history indexed by RequestId, protected by queue_stats_mutex_.
+   * Appending must not relocate previous requests under the queue lock.
    */
-  std::vector<RequestStats> requests_stats_;
+  std::deque<RequestStats> requests_stats_;
 
   const bool enable_stats_printing_{false};
   const bool enable_debug_printing_{false};
@@ -603,10 +592,12 @@ class ExecutorResourceHandle {
  public:
   ExecutorResourceHandle(std::shared_ptr<ExecutorResourceMgr> resource_mgr,
                          const RequestId request_id,
-                         const ResourceGrant& resource_grant)
+                         const ResourceGrant& resource_grant,
+                         const size_t queue_time_ms)
       : resource_mgr_(resource_mgr)
       , request_id_(request_id)
-      , resource_grant_(resource_grant) {}
+      , resource_grant_(resource_grant)
+      , queue_time_ms_(queue_time_ms) {}
 
   ~ExecutorResourceHandle() {
     resource_mgr_->release_resources(request_id_, resource_grant_);
@@ -614,11 +605,13 @@ class ExecutorResourceHandle {
 
   inline RequestId get_request_id() const { return request_id_; }
   inline ResourceGrant get_resource_grant() const { return resource_grant_; }
+  size_t get_queue_time_ms() const { return queue_time_ms_; }
 
  private:
   std::shared_ptr<ExecutorResourceMgr> resource_mgr_;
   const RequestId request_id_;
   const ResourceGrant resource_grant_;
+  const size_t queue_time_ms_;
 };
 
 }  // namespace ExecutorResourceMgr_Namespace

@@ -103,7 +103,7 @@ ExecutorResourceMgr::request_resources_with_timeout(const RequestInfo& request_i
   CHECK_GE(actual_resource_grant.cpu_result_mem,
            min_max_resource_grants.first.cpu_result_mem);
   return std::make_unique<ExecutorResourceHandle>(
-      this_ptr, request_id, actual_resource_grant);
+      this_ptr, request_id, actual_resource_grant, request_stats.queue_time_ms);
 }
 
 std::unique_ptr<ExecutorResourceHandle> ExecutorResourceMgr::request_resources(
@@ -210,8 +210,8 @@ void ExecutorResourceMgr::release_resources(const RequestId request_id,
                                             const ResourceGrant& resource_grant) {
   if (!resource_grant.is_empty()) {  // Should only be empty if request times out, should
                                      // we CHECK for this
-    const auto chunk_request_info = get_chunk_request_info(request_id);
-    executor_resource_pool_.deallocate_resources(resource_grant, chunk_request_info);
+    const auto chunks = get_request_for_id(request_id).chunks;
+    executor_resource_pool_.deallocate_resources(resource_grant, *chunks);
   }
   mark_request_finished(request_id);
   set_process_queue_flag();
@@ -228,10 +228,12 @@ void ExecutorResourceMgr::mark_request_error(
     const RequestId request_id,
     std::string error_msg,
     const ExecutorResourceMgrErrorKind error_kind) {
+  std::shared_ptr<const ChunkRequestInfo> retired_chunks;
   std::unique_lock<std::shared_mutex> queue_stats_write_lock(queue_stats_mutex_);
   CHECK_LT(request_id, requests_stats_.size());
   requests_stats_[request_id].error = std::move(error_msg);
   requests_stats_[request_id].error_kind = error_kind;
+  retired_chunks = std::move(requests_stats_[request_id].chunks);
 }
 
 RequestId ExecutorResourceMgr::choose_next_request() {
@@ -246,7 +248,7 @@ RequestId ExecutorResourceMgr::choose_next_request() {
           executor_resource_pool_.determine_dynamic_resource_grant(
               request_stats.min_resource_grant,
               request_stats.max_resource_grant,
-              request_stats.request_info.chunk_request_info,
+              *request_stats.chunks,
               max_available_resource_use_ratio_);
       // boolean sentinel first member of returned pair says whether
       // a resource grant was able to be made at all
@@ -483,9 +485,8 @@ void ExecutorResourceMgr::process_queue_loop() {
       // requester instead, and wake that requester either way so it cannot block
       // forever.
       try {
-        executor_resource_pool_.allocate_resources(
-            request_stats.actual_resource_grant,
-            request_stats.request_info.chunk_request_info);
+        executor_resource_pool_.allocate_resources(request_stats.actual_resource_grant,
+                                                   *request_stats.chunks);
       } catch (ExecutorResourceMgrError const& e) {
         mark_request_error(chosen_request_id, e.getErrorMsg(), e.getErrorKind());
       } catch (std::exception const& e) {
@@ -516,8 +517,7 @@ RequestId ExecutorResourceMgr::enqueue_request(const RequestInfo& request_info,
                                                const size_t timeout_in_ms,
                                                const ResourceGrant& min_resource_grant,
                                                const ResourceGrant& max_resource_grant) {
-  const std::chrono::steady_clock::time_point enqueue_time =
-      std::chrono::steady_clock::now();
+  auto chunks = std::make_shared<const ChunkRequestInfo>(request_info.chunk_request_info);
   std::unique_lock<std::shared_mutex> queue_stats_write_lock(queue_stats_mutex_);
   const RequestId request_id = requests_count_.fetch_add(1, std::memory_order_relaxed);
   executor_stats_.requests++;
@@ -544,15 +544,18 @@ RequestId ExecutorResourceMgr::enqueue_request(const RequestInfo& request_info,
       UNREACHABLE();
   }
 
-  requests_stats_.emplace_back(RequestStats(request_id,
-                                            request_info,
-                                            min_resource_grant,
-                                            max_resource_grant,
-                                            enqueue_time,
-                                            queue_length_at_entry,
-                                            device_type_queue_length_at_entry,
-                                            timeout_in_ms));
+  requests_stats_.emplace_back(request_id,
+                               request_info.request_device_type,
+                               std::move(chunks),
+                               min_resource_grant,
+                               max_resource_grant,
+                               queue_length_at_entry,
+                               device_type_queue_length_at_entry,
+                               timeout_in_ms);
   add_request_to_stage(request_id, ExecutionRequestStage::QUEUED);
+  // Selection also holds queue_stats_mutex_, so the worker cannot see a
+  // partially initialized entry. Charge enqueue bookkeeping to execution.
+  requests_stats_.back().enqueue_time = std::chrono::steady_clock::now();
   return request_id;
 }
 
@@ -579,15 +582,16 @@ void ExecutorResourceMgr::mark_request_dequed(const RequestId request_id) {
   const RequestStats& request_stats = requests_stats_[request_id];
   executor_stats_.queue_length--;
   executor_stats_.requests_executing++;
-  if (request_stats.queue_time_ms <= ACTUALLY_QUEUED_MIN_MS) {
+  const bool actually_queued = request_stats.queue_time_ms >= ACTUALLY_QUEUED_MIN_MS;
+  if (actually_queued) {
     executor_stats_.total_queue_time_ms += request_stats.queue_time_ms;
     executor_stats_.requests_actually_queued++;
   }
-  switch (request_stats.request_info.request_device_type) {
+  switch (request_stats.request_device_type) {
     case ExecutorDeviceType::CPU:
       executor_stats_.cpu_queue_length--;
       executor_stats_.cpu_requests_executing++;
-      if (request_stats.queue_time_ms <= ACTUALLY_QUEUED_MIN_MS) {
+      if (actually_queued) {
         executor_stats_.total_cpu_queue_time_ms += request_stats.queue_time_ms;
         executor_stats_.cpu_requests_actually_queued++;
       }
@@ -595,7 +599,7 @@ void ExecutorResourceMgr::mark_request_dequed(const RequestId request_id) {
     case ExecutorDeviceType::GPU:
       executor_stats_.gpu_queue_length--;
       executor_stats_.gpu_requests_executing++;
-      if (request_stats.queue_time_ms <= ACTUALLY_QUEUED_MIN_MS) {
+      if (actually_queued) {
         executor_stats_.total_gpu_queue_time_ms += request_stats.queue_time_ms;
         executor_stats_.gpu_requests_actually_queued++;
       }
@@ -606,6 +610,7 @@ void ExecutorResourceMgr::mark_request_dequed(const RequestId request_id) {
 }
 
 void ExecutorResourceMgr::mark_request_timed_out(const RequestId request_id) {
+  std::shared_ptr<const ChunkRequestInfo> retired_chunks;
   std::unique_lock<std::shared_mutex> queue_stats_write_lock(queue_stats_mutex_);
   const size_t current_request_count = requests_count_.load(std::memory_order_relaxed);
   CHECK_LT(request_id, current_request_count);
@@ -614,13 +619,14 @@ void ExecutorResourceMgr::mark_request_timed_out(const RequestId request_id) {
     CHECK(!request_stats.finished_queueing);
     CHECK_GT(request_stats.timeout_in_ms, size_t(0));
     request_stats.timed_out = true;
+    retired_chunks = std::move(request_stats.chunks);
   }
   remove_request_from_stage(request_id, ExecutionRequestStage::QUEUED);
   const RequestStats& request_stats = requests_stats_[request_id];
   CHECK_GT(executor_stats_.queue_length, size_t(0));
   executor_stats_.queue_length--;
   executor_stats_.requests_timed_out++;
-  switch (request_stats.request_info.request_device_type) {
+  switch (request_stats.request_device_type) {
     case ExecutorDeviceType::CPU: {
       CHECK_GT(executor_stats_.cpu_queue_length, size_t(0));
       executor_stats_.cpu_queue_length--;
@@ -643,6 +649,8 @@ void ExecutorResourceMgr::handle_resource_stat_error(const RequestId request_id)
 }
 
 void ExecutorResourceMgr::mark_request_finished(const RequestId request_id) {
+  // Drop the last reference (and free the chunk keys) outside the queue lock.
+  std::shared_ptr<const ChunkRequestInfo> retired_chunks;
   const std::chrono::steady_clock::time_point execution_finished_time =
       std::chrono::steady_clock::now();
   // Below is only to CHECK our request_id against high water mark... should be
@@ -653,6 +661,7 @@ void ExecutorResourceMgr::mark_request_finished(const RequestId request_id) {
   RequestStats& request_stats = requests_stats_[request_id];
   request_stats.execution_finished_time = execution_finished_time;
   request_stats.finished_executing = true;
+  retired_chunks = std::move(request_stats.chunks);
   request_stats.execution_time_ms =
       std::chrono::duration_cast<std::chrono::milliseconds>(
           request_stats.execution_finished_time - request_stats.deque_time)
@@ -667,7 +676,7 @@ void ExecutorResourceMgr::mark_request_finished(const RequestId request_id) {
   executor_stats_.requests_executed++;
   executor_stats_.total_execution_time_ms += request_stats.execution_time_ms;
   executor_stats_.total_time_ms += request_stats.total_time_ms;
-  switch (request_stats.request_info.request_device_type) {
+  switch (request_stats.request_device_type) {
     case ExecutorDeviceType::CPU: {
       executor_stats_.cpu_requests_executing--;
       executor_stats_.cpu_requests_executed++;
@@ -727,11 +736,6 @@ void ExecutorResourceMgr::remove_request_from_stage(
 
   CHECK_EQ(chosen_set.erase(request_id),
            size_t(1));  // Should return 1 as element must be in set
-}
-
-ChunkRequestInfo ExecutorResourceMgr::get_chunk_request_info(const RequestId request_id) {
-  std::shared_lock<std::shared_mutex> queue_stats_read_lock(queue_stats_mutex_);
-  return requests_stats_[request_id].request_info.chunk_request_info;
 }
 
 std::shared_ptr<ExecutorResourceMgr> generate_executor_resource_mgr(

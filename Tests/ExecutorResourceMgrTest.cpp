@@ -397,6 +397,68 @@ TEST(ExecutorResourceMgr, RequestResourceAndRelease) {
   EXPECT_EQ(post_resource_release_executor_stats.gpu_requests_executed, size_t(0));
 }
 
+namespace ExecutorResourceMgr_Namespace {
+struct RequestHistoryTestAccess {
+  static bool hasChunks(const ExecutorResourceMgr& mgr, const RequestId id) {
+    std::shared_lock lock(mgr.queue_stats_mutex_);
+    return static_cast<bool>(mgr.requests_stats_.at(id).chunks);
+  }
+
+  static uintptr_t address(const ExecutorResourceMgr& mgr, const RequestId id) {
+    std::shared_lock lock(mgr.queue_stats_mutex_);
+    return reinterpret_cast<uintptr_t>(&mgr.requests_stats_.at(id));
+  }
+};
+}  // namespace ExecutorResourceMgr_Namespace
+
+TEST(ExecutorResourceMgr, AppendingRequestsKeepsEarlierRecordsInPlace) {
+  auto mgr = gen_resource_mgr_with_defaults();
+  auto request = gen_default_request_info();
+  request.chunk_request_info = gen_cpu_chunk_request_info(100, 4096, false);
+  auto first = mgr->request_resources(request);
+  const auto id = first->get_request_id();
+  const auto address = RequestHistoryTestAccess::address(*mgr, id);
+  const auto small = gen_default_request_info();
+  for (size_t i = 1; i <= 256; ++i) {
+    const auto handle = mgr->request_resources(small);
+    ASSERT_EQ(id + i, handle->get_request_id());
+    ASSERT_EQ(address, RequestHistoryTestAccess::address(*mgr, id));
+  }
+  EXPECT_EQ(100u, mgr->get_resource_info().allocated_cpu_buffers);
+  EXPECT_TRUE(RequestHistoryTestAccess::hasChunks(*mgr, id));
+  EXPECT_FALSE(RequestHistoryTestAccess::hasChunks(*mgr, id + 1));
+  first.reset();
+  EXPECT_FALSE(RequestHistoryTestAccess::hasChunks(*mgr, id));
+  EXPECT_EQ(0u, mgr->get_resource_info().allocated_cpu_buffers);
+  EXPECT_EQ(257u, mgr->get_executor_stats().requests_executed);
+}
+
+TEST(ExecutorResourceMgr, ResourceHandleReportsQueueResidence) {
+  using namespace std::chrono_literals;
+  auto mgr = gen_resource_mgr_with_defaults();
+  std::future<std::unique_ptr<ExecutorResourceHandle>> pending;
+  {
+    mgr->pause_process_queue();
+    ScopeGuard resume = [&] { mgr->resume_process_queue(); };
+    pending = std::async(std::launch::async, [&] {
+      return mgr->request_resources(gen_default_request_info());
+    });
+    const auto deadline = std::chrono::steady_clock::now() + 10s;
+    while (!mgr->get_executor_stats().queue_length) {
+      ASSERT_LT(std::chrono::steady_clock::now(), deadline);
+      ASSERT_EQ(pending.wait_for(1ms), std::future_status::timeout);
+    }
+    ASSERT_EQ(pending.wait_for(20ms), std::future_status::timeout);
+  }
+  const auto handle = pending.get();
+  const auto stats = mgr->get_executor_stats();
+  EXPECT_GE(handle->get_queue_time_ms(), 10u);
+  EXPECT_EQ(1u, stats.requests_actually_queued);
+  EXPECT_EQ(1u, stats.cpu_requests_actually_queued);
+  EXPECT_EQ(handle->get_queue_time_ms(), stats.total_queue_time_ms);
+  EXPECT_EQ(handle->get_queue_time_ms(), stats.total_cpu_queue_time_ms);
+}
+
 TEST(ExecutorResourceMgr, RequestTimeout) {
   auto executor_resource_mgr = gen_resource_mgr_with_defaults();
   ASSERT_TRUE(executor_resource_mgr != nullptr);
@@ -409,6 +471,8 @@ TEST(ExecutorResourceMgr, RequestTimeout) {
   RequestInfo many_cpu_slots_request_info = default_request_info;
   many_cpu_slots_request_info.cpu_slots = many_cpu_slots;
   many_cpu_slots_request_info.min_cpu_slots = many_cpu_slots;
+  many_cpu_slots_request_info.chunk_request_info =
+      gen_cpu_chunk_request_info(10, 4096, false);
   // Below should be queued as there are not enough cpu_slot resource (16 available vs 8
   // allocated and 12 requested)
 
@@ -424,6 +488,8 @@ TEST(ExecutorResourceMgr, RequestTimeout) {
                 many_cpu_slots_request_info, timeout_ms);
       },
       QueryTimedOutWaitingInQueue);
+  EXPECT_FALSE(RequestHistoryTestAccess::hasChunks(
+      *executor_resource_mgr, executor_resource_handle1->get_request_id() + 1));
 
   auto future_executor_resource_handle3 =
       std::async(std::launch::async,
@@ -1713,6 +1779,7 @@ TEST(ExecutorResourceMgr, ChunkInsertFailureRollsBackAllocation) {
     ASSERT_THROW(executor_resource_mgr->request_resources(request_info),
                  std::runtime_error);
     EXPECT_EQ(insert_attempts.load(), size_t(2));
+    EXPECT_FALSE(RequestHistoryTestAccess::hasChunks(*executor_resource_mgr, 0));
   }
 
   expect_empty_pool();
