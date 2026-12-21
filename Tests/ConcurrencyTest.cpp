@@ -5,8 +5,10 @@
 
 #include "TestHelpers.h"
 
+#include <chrono>
 #include <future>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "DBHandlerTestHelpers.h"
@@ -235,6 +237,44 @@ class ConcurrencyTestEnv : public DBHandlerTestFixture {
     ) WITH (FRAGMENT_SIZE=16);
   )";
 };
+
+TEST_F(ConcurrencyTestEnv, ArrowExcludesQueueTimeOnce) {
+  using namespace std::chrono_literals;
+  const auto query = [] {
+    const auto [handler, session] = getDbHandlerAndSessionId();
+    TDataFrame frame;
+    handler->sql_execute_df(frame,
+                            session,
+                            "SELECT SUM(i64) FROM test_concurrency;",
+                            TDeviceType::CPU,
+                            0,
+                            -1,
+                            TArrowTransport::WIRE);
+    return frame.execution_time_ms;
+  };
+  query();  // Warm compilation before holding the request in the queue.
+  constexpr auto hold = 100ms;
+  const auto start = std::chrono::steady_clock::now();
+  std::future<int64_t> result;
+  {
+    Executor::pause_executor_queue();
+    ScopeGuard resume = [] { Executor::resume_executor_queue(); };
+    result = std::async(std::launch::async, query);
+    const auto deadline = std::chrono::steady_clock::now() + 10s;
+    while (!Executor::executor_resource_mgr_->get_executor_stats().queue_length) {
+      ASSERT_LT(std::chrono::steady_clock::now(), deadline);
+      ASSERT_EQ(result.wait_for(1ms), std::future_status::timeout);
+    }
+    ASSERT_EQ(result.wait_for(hold), std::future_status::timeout);
+  }
+  // A double deduction can go negative; no deduction includes the whole hold.
+  const auto reported_ms = result.get();
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+  EXPECT_GE(reported_ms, 0);
+  EXPECT_LE(
+      reported_ms,
+      std::chrono::duration_cast<std::chrono::milliseconds>(elapsed - hold).count());
+}
 
 #ifdef HAVE_ASAN
 // Fix this in QE-726
