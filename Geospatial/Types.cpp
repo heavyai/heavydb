@@ -1228,13 +1228,17 @@ bool GeoTypesFactory::getGeoColumns(const VectorType* wkt_or_wkb_hex_column,
       std::vector<int> poly_rings;
 
       SQLTypeInfo row_ti{ti};
-      getGeoColumns(wkt_or_wkb_hex,
-                    row_ti,
-                    coords,
-                    bounds,
-                    ring_sizes,
-                    poly_rings,
-                    validate_with_geos_if_available);
+      if (!getGeoColumns(wkt_or_wkb_hex,
+                         row_ti,
+                         coords,
+                         bounds,
+                         ring_sizes,
+                         poly_rings,
+                         validate_with_geos_if_available)) {
+        throw GeoTypesError("GeoFactory",
+                            "Columnar: failed to parse geometry at row " +
+                                std::to_string(coords_column.size()));
+      }
 
       if (!geo_promoted_type_match(row_ti.get_type(), ti.get_type())) {
         throw GeoTypesError("GeoFactory", "Columnar: Geometry type mismatch");

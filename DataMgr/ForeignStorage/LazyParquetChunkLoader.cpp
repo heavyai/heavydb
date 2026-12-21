@@ -17,11 +17,13 @@
 #include "AbstractFileStorageDataWrapper.h"
 #include "ForeignStorageException.h"
 #include "FsiChunkUtils.h"
+#include "GeoParquetMetadata.h"
 #include "ParquetArrayDetectEncoder.h"
 #include "ParquetArrayImportEncoder.h"
 #include "ParquetDateInDaysFromTimestampEncoder.h"
 #include "ParquetDateInSecondsEncoder.h"
 #include "ParquetDecimalEncoder.h"
+#include "ParquetDetectGeoEncoder.h"
 #include "ParquetDetectStringEncoder.h"
 #include "ParquetFixedLengthArrayEncoder.h"
 #include "ParquetFixedLengthEncoder.h"
@@ -834,7 +836,9 @@ std::shared_ptr<ParquetEncoder> create_parquet_geospatial_encoder(
     std::list<std::unique_ptr<ChunkMetadata>>& chunk_metadata,
     const bool is_metadata_scan,
     const bool is_for_import,
-    const bool geo_validate_geometry) {
+    const bool is_for_detect,
+    const bool geo_validate_geometry,
+    const GeoEncoding geo_encoding = GeoEncoding::WKT) {
   auto column_type = omnisci_column->columnType;
   if (column_type.get_type() == kPOINT &&
       (parquet_column->physical_type() == parquet::Type::DOUBLE ||
@@ -868,11 +872,17 @@ std::shared_ptr<ParquetEncoder> create_parquet_geospatial_encoder(
     return {};
   }
   if (is_for_import) {
-    return std::make_shared<ParquetGeospatialImportEncoder>(chunks,
-                                                            geo_validate_geometry);
+    return std::make_shared<ParquetGeospatialImportEncoder>(
+        chunks, geo_validate_geometry, geo_encoding);
   }
   if (is_metadata_scan) {
     return std::make_shared<ParquetGeospatialEncoder>(geo_validate_geometry);
+  }
+  if (is_for_detect) {
+    // Detect samples one printable value per row; the scan/import geo
+    // encoders expect physical sub-chunks the preview path never creates.
+    return std::make_shared<ParquetDetectGeoEncoder>(
+        chunks.begin()->getBuffer(), geo_encoding == GeoEncoding::WKB);
   }
   for (auto chunks_iter = chunks.begin(); chunks_iter != chunks.end(); ++chunks_iter) {
     chunk_metadata.emplace_back(std::make_unique<ChunkMetadata>());
@@ -880,7 +890,35 @@ std::shared_ptr<ParquetEncoder> create_parquet_geospatial_encoder(
     chunk_metadata_ptr->sqlType = chunks_iter->getColumnDesc()->columnType;
   }
   return std::make_shared<ParquetGeospatialEncoder>(
-      chunks, chunk_metadata, geo_validate_geometry);
+      chunks, chunk_metadata, geo_validate_geometry, geo_encoding);
+}
+
+// geo_encoding_for_column — the GeoParquet kv-metadata decision for
+// one column: WKB when declared with that encoding, WKT otherwise
+// (the historical heavydb assumption). Declared-but-native encodings
+// (point/linestring/polygon struct encodings from the 1.1 spec) fail
+// loud — silent misdecode is worse than an honest unsupported error.
+// No geo metadata at all yields WKT, preserving pre-existing behavior
+// for string-column geometries.
+GeoEncoding geo_encoding_for_column(const ReaderPtr& file_reader,
+                                    const std::string& column_name) {
+  const auto kv = file_reader->parquet_reader()
+                      ->metadata()
+                      ->key_value_metadata();
+  const auto geo = parseGeoParquetMetadata(kv);
+  const auto encoding = geo.encodingFor(column_name);
+  if (!encoding.has_value()) {
+    return GeoEncoding::WKT;
+  }
+  if (encoding.value() == "WKB") {
+    return GeoEncoding::WKB;
+  }
+  if (encoding.value() == "WKT") {
+    return GeoEncoding::WKT;
+  }
+  throw std::runtime_error(
+      "GeoParquet encoding '" + encoding.value() + "' for column '" + column_name +
+      "' is not supported — only WKB and WKT encodings are currently readable");
 }
 
 // forward declare `create_parquet_array_encoder`: `create_parquet_encoder` and
@@ -938,7 +976,8 @@ std::shared_ptr<ParquetEncoder> create_parquet_encoder(
     const bool is_metadata_scan,
     const bool is_for_import,
     const bool is_for_detect,
-    const bool geo_validate_geometry) {
+    const bool geo_validate_geometry,
+    const GeoEncoding geo_encoding = GeoEncoding::WKT) {
   CHECK(!(is_metadata_scan && is_for_import));
   auto buffer = chunks.empty() ? nullptr : chunks.begin()->getBuffer();
   if (auto encoder = create_parquet_geospatial_encoder(omnisci_column,
@@ -947,7 +986,9 @@ std::shared_ptr<ParquetEncoder> create_parquet_encoder(
                                                        chunk_metadata,
                                                        is_metadata_scan,
                                                        is_for_import,
-                                                       geo_validate_geometry)) {
+                                                       is_for_detect,
+                                                       geo_validate_geometry,
+                                                       geo_encoding)) {
     return encoder;
   }
   if (auto encoder = create_parquet_array_encoder(omnisci_column,
@@ -1015,7 +1056,8 @@ std::shared_ptr<ParquetEncoder> create_parquet_encoder_for_import(
     const ColumnDescriptor* omnisci_column,
     const parquet::ColumnDescriptor* parquet_column,
     StringDictionary* string_dictionary,
-    const bool geo_validate_geometry) {
+    const bool geo_validate_geometry,
+    const GeoEncoding geo_encoding = GeoEncoding::WKT) {
   std::list<std::unique_ptr<ChunkMetadata>> chunk_metadata;
   return create_parquet_encoder(omnisci_column,
                                 parquet_column,
@@ -1025,7 +1067,8 @@ std::shared_ptr<ParquetEncoder> create_parquet_encoder_for_import(
                                 false,
                                 true,
                                 false,
-                                geo_validate_geometry);
+                                geo_validate_geometry,
+                                geo_encoding);
 }
 
 /**
@@ -1867,11 +1910,16 @@ std::map<int, std::shared_ptr<ParquetEncoder>> populate_encoder_map_for_import(
         chunks_for_import.push_back(chunks.at(column_id + i + 1));
       }
     }
+    const auto geo_encoding =
+        column_descriptor->columnType.is_geometry()
+            ? geo_encoding_for_column(reader, parquet_column_descriptor->name())
+            : GeoEncoding::WKT;
     encoder_map[column_id] = create_parquet_encoder_for_import(chunks_for_import,
                                                                column_descriptor,
                                                                parquet_column_descriptor,
                                                                dictionary,
-                                                               geo_validate_geometry);
+                                                               geo_validate_geometry,
+                                                               geo_encoding);
 
     // reserve space in buffer when num-elements known ahead of time for types
     // of known size (for example dictionary encoded strings)
@@ -1980,6 +2028,11 @@ std::list<std::unique_ptr<ChunkMetadata>> LazyParquetChunkLoader::appendRowGroup
 
   const bool geo_validate_geometry =
       foreign_table_->getOptionAsBool(ForeignTable::GEO_VALIDATE_GEOMETRY_KEY);
+  const auto scan_geo_encoding =
+      column_descriptor->columnType.is_geometry()
+          ? geo_encoding_for_column(first_file_reader,
+                                    first_parquet_column_descriptor->name())
+          : GeoEncoding::WKT;
   auto encoder = create_parquet_encoder(column_descriptor,
                                         first_parquet_column_descriptor,
                                         chunks,
@@ -1988,7 +2041,8 @@ std::list<std::unique_ptr<ChunkMetadata>> LazyParquetChunkLoader::appendRowGroup
                                         false,
                                         false,
                                         is_for_detect,
-                                        geo_validate_geometry);
+                                        geo_validate_geometry,
+                                        scan_geo_encoding);
   CHECK(encoder.get());
 
   if (rejected_row_indices) {  // error tracking is enabled
