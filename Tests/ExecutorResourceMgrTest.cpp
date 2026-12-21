@@ -399,6 +399,11 @@ TEST(ExecutorResourceMgr, RequestResourceAndRelease) {
 
 namespace ExecutorResourceMgr_Namespace {
 struct RequestHistoryTestAccess {
+  static bool hasChunks(const ExecutorResourceMgr& mgr, const RequestId id) {
+    std::shared_lock lock(mgr.queue_stats_mutex_);
+    return static_cast<bool>(mgr.requests_stats_.at(id).chunks);
+  }
+
   static uintptr_t address(const ExecutorResourceMgr& mgr, const RequestId id) {
     std::shared_lock lock(mgr.queue_stats_mutex_);
     return reinterpret_cast<uintptr_t>(&mgr.requests_stats_.at(id));
@@ -420,7 +425,10 @@ TEST(ExecutorResourceMgr, AppendingRequestsKeepsEarlierRecordsInPlace) {
     ASSERT_EQ(address, RequestHistoryTestAccess::address(*mgr, id));
   }
   EXPECT_EQ(100u, mgr->get_resource_info().allocated_cpu_buffers);
+  EXPECT_TRUE(RequestHistoryTestAccess::hasChunks(*mgr, id));
+  EXPECT_FALSE(RequestHistoryTestAccess::hasChunks(*mgr, id + 1));
   first.reset();
+  EXPECT_FALSE(RequestHistoryTestAccess::hasChunks(*mgr, id));
   EXPECT_EQ(0u, mgr->get_resource_info().allocated_cpu_buffers);
   EXPECT_EQ(257u, mgr->get_executor_stats().requests_executed);
 }
@@ -437,6 +445,8 @@ TEST(ExecutorResourceMgr, RequestTimeout) {
   RequestInfo many_cpu_slots_request_info = default_request_info;
   many_cpu_slots_request_info.cpu_slots = many_cpu_slots;
   many_cpu_slots_request_info.min_cpu_slots = many_cpu_slots;
+  many_cpu_slots_request_info.chunk_request_info =
+      gen_cpu_chunk_request_info(10, 4096, false);
   // Below should be queued as there are not enough cpu_slot resource (16 available vs 8
   // allocated and 12 requested)
 
@@ -452,6 +462,8 @@ TEST(ExecutorResourceMgr, RequestTimeout) {
                 many_cpu_slots_request_info, timeout_ms);
       },
       QueryTimedOutWaitingInQueue);
+  EXPECT_FALSE(RequestHistoryTestAccess::hasChunks(
+      *executor_resource_mgr, executor_resource_handle1->get_request_id() + 1));
 
   auto future_executor_resource_handle3 =
       std::async(std::launch::async,
@@ -1741,6 +1753,7 @@ TEST(ExecutorResourceMgr, ChunkInsertFailureRollsBackAllocation) {
     ASSERT_THROW(executor_resource_mgr->request_resources(request_info),
                  std::runtime_error);
     EXPECT_EQ(insert_attempts.load(), size_t(2));
+    EXPECT_FALSE(RequestHistoryTestAccess::hasChunks(*executor_resource_mgr, 0));
   }
 
   expect_empty_pool();

@@ -9,6 +9,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <shared_mutex>
@@ -72,7 +73,10 @@ struct ExecutorStats {
  */
 struct RequestStats {
   const RequestId request_id;
-  const RequestInfo request_info;
+  const ExecutorDeviceType request_device_type;
+  // Only active requests need chunk identities. The queue worker can hold a
+  // snapshot while using the resource pool without the stats lock.
+  std::shared_ptr<const ChunkRequestInfo> chunks;
   const ResourceGrant min_resource_grant;
   const ResourceGrant max_resource_grant;
   ResourceGrant actual_resource_grant;
@@ -96,7 +100,8 @@ struct RequestStats {
   ExecutorResourceMgrErrorKind error_kind{ExecutorResourceMgrErrorKind::OTHER};
 
   RequestStats(const RequestId request_id,
-               const RequestInfo& request_info,
+               const ExecutorDeviceType request_device_type,
+               std::shared_ptr<const ChunkRequestInfo> chunks,
                const ResourceGrant& min_resource_grant,
                const ResourceGrant& max_resource_grant,
                const std::chrono::steady_clock::time_point& enqueue_time,
@@ -104,7 +109,8 @@ struct RequestStats {
                const size_t device_type_queue_length_at_entry,
                const size_t timeout_in_ms)
       : request_id(request_id)
-      , request_info(request_info)
+      , request_device_type(request_device_type)
+      , chunks(std::move(chunks))
       , min_resource_grant(min_resource_grant)
       , max_resource_grant(max_resource_grant)
       , enqueue_time(enqueue_time)
@@ -454,15 +460,6 @@ class ExecutorResourceMgr : public std::enable_shared_from_this<ExecutorResource
    */
   void remove_request_from_stage(const RequestId request_id,
                                  const ExecutionRequestStage request_status);
-  /**
-   * @brief Get the `DataMgr` chunk ids and associated sizes pertaining to the input data
-   * needed by a request
-   *
-   * @param request_id - Request id to fetch the needed chunks for
-   * @return ChunkRequestInfo - struct containing vector of `ChunkKey` and byte sizes as
-   * well as device memory space (CPU or GPU), total bytes, etc
-   */
-  ChunkRequestInfo get_chunk_request_info(const RequestId request_id);
 
   /**
    * @brief Keeps track of available resources for execution
