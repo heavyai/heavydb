@@ -6951,7 +6951,6 @@ void Executor::launchKernelsViaResourceMgr(
   };
 
   const auto resource_request_info = gen_resource_request_info();
-  auto clock_begin = timer_start();
   const bool is_empty_request =
       resource_request_info.cpu_slots == 0UL && resource_request_info.gpu_slots == 0UL;
   std::unique_ptr<ExecutorResourceMgr_Namespace::ExecutorResourceHandle> resource_handle;
@@ -6989,8 +6988,10 @@ void Executor::launchKernelsViaResourceMgr(
             << resource_request_info.cpu_slots << " CPU slots, and was granted "
             << num_cpu_threads << " CPU slots.";
   }
-  const auto resource_wait_ms = timer_stop(clock_begin);
-  kernel_queue_time_ms_ += resource_wait_ms;
+  // Only exclude time in the resource queue, not request setup or allocation.
+  if (resource_handle) {
+    kernel_queue_time_ms_ += resource_handle->get_queue_time_ms();
+  }
   const auto num_launch_threads = policy.launchThreads(num_cpu_threads, num_gpu_slots);
   launchKernelsImpl(shared_context, std::move(kernels), device_type, num_launch_threads);
 }

@@ -103,7 +103,7 @@ ExecutorResourceMgr::request_resources_with_timeout(const RequestInfo& request_i
   CHECK_GE(actual_resource_grant.cpu_result_mem,
            min_max_resource_grants.first.cpu_result_mem);
   return std::make_unique<ExecutorResourceHandle>(
-      this_ptr, request_id, actual_resource_grant);
+      this_ptr, request_id, actual_resource_grant, request_stats.queue_time_ms);
 }
 
 std::unique_ptr<ExecutorResourceHandle> ExecutorResourceMgr::request_resources(
@@ -518,8 +518,6 @@ RequestId ExecutorResourceMgr::enqueue_request(const RequestInfo& request_info,
                                                const ResourceGrant& min_resource_grant,
                                                const ResourceGrant& max_resource_grant) {
   auto chunks = std::make_shared<const ChunkRequestInfo>(request_info.chunk_request_info);
-  const std::chrono::steady_clock::time_point enqueue_time =
-      std::chrono::steady_clock::now();
   std::unique_lock<std::shared_mutex> queue_stats_write_lock(queue_stats_mutex_);
   const RequestId request_id = requests_count_.fetch_add(1, std::memory_order_relaxed);
   executor_stats_.requests++;
@@ -551,11 +549,13 @@ RequestId ExecutorResourceMgr::enqueue_request(const RequestInfo& request_info,
                                std::move(chunks),
                                min_resource_grant,
                                max_resource_grant,
-                               enqueue_time,
                                queue_length_at_entry,
                                device_type_queue_length_at_entry,
                                timeout_in_ms);
   add_request_to_stage(request_id, ExecutionRequestStage::QUEUED);
+  // Selection also holds queue_stats_mutex_, so the worker cannot see a
+  // partially initialized entry. Charge enqueue bookkeeping to execution.
+  requests_stats_.back().enqueue_time = std::chrono::steady_clock::now();
   return request_id;
 }
 
@@ -582,7 +582,8 @@ void ExecutorResourceMgr::mark_request_dequed(const RequestId request_id) {
   const RequestStats& request_stats = requests_stats_[request_id];
   executor_stats_.queue_length--;
   executor_stats_.requests_executing++;
-  if (request_stats.queue_time_ms <= ACTUALLY_QUEUED_MIN_MS) {
+  const bool actually_queued = request_stats.queue_time_ms >= ACTUALLY_QUEUED_MIN_MS;
+  if (actually_queued) {
     executor_stats_.total_queue_time_ms += request_stats.queue_time_ms;
     executor_stats_.requests_actually_queued++;
   }
@@ -590,7 +591,7 @@ void ExecutorResourceMgr::mark_request_dequed(const RequestId request_id) {
     case ExecutorDeviceType::CPU:
       executor_stats_.cpu_queue_length--;
       executor_stats_.cpu_requests_executing++;
-      if (request_stats.queue_time_ms <= ACTUALLY_QUEUED_MIN_MS) {
+      if (actually_queued) {
         executor_stats_.total_cpu_queue_time_ms += request_stats.queue_time_ms;
         executor_stats_.cpu_requests_actually_queued++;
       }
@@ -598,7 +599,7 @@ void ExecutorResourceMgr::mark_request_dequed(const RequestId request_id) {
     case ExecutorDeviceType::GPU:
       executor_stats_.gpu_queue_length--;
       executor_stats_.gpu_requests_executing++;
-      if (request_stats.queue_time_ms <= ACTUALLY_QUEUED_MIN_MS) {
+      if (actually_queued) {
         executor_stats_.total_gpu_queue_time_ms += request_stats.queue_time_ms;
         executor_stats_.gpu_requests_actually_queued++;
       }

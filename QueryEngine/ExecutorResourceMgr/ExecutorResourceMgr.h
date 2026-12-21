@@ -104,7 +104,6 @@ struct RequestStats {
                std::shared_ptr<const ChunkRequestInfo> chunks,
                const ResourceGrant& min_resource_grant,
                const ResourceGrant& max_resource_grant,
-               const std::chrono::steady_clock::time_point& enqueue_time,
                const size_t queue_length_at_entry,
                const size_t device_type_queue_length_at_entry,
                const size_t timeout_in_ms)
@@ -113,7 +112,6 @@ struct RequestStats {
       , chunks(std::move(chunks))
       , min_resource_grant(min_resource_grant)
       , max_resource_grant(max_resource_grant)
-      , enqueue_time(enqueue_time)
       , queue_length_at_entry(queue_length_at_entry)
       , device_type_queue_length_at_entry(device_type_queue_length_at_entry)
       , timeout_in_ms(timeout_in_ms) {}
@@ -594,10 +592,12 @@ class ExecutorResourceHandle {
  public:
   ExecutorResourceHandle(std::shared_ptr<ExecutorResourceMgr> resource_mgr,
                          const RequestId request_id,
-                         const ResourceGrant& resource_grant)
+                         const ResourceGrant& resource_grant,
+                         const size_t queue_time_ms)
       : resource_mgr_(resource_mgr)
       , request_id_(request_id)
-      , resource_grant_(resource_grant) {}
+      , resource_grant_(resource_grant)
+      , queue_time_ms_(queue_time_ms) {}
 
   ~ExecutorResourceHandle() {
     resource_mgr_->release_resources(request_id_, resource_grant_);
@@ -605,11 +605,13 @@ class ExecutorResourceHandle {
 
   inline RequestId get_request_id() const { return request_id_; }
   inline ResourceGrant get_resource_grant() const { return resource_grant_; }
+  size_t get_queue_time_ms() const { return queue_time_ms_; }
 
  private:
   std::shared_ptr<ExecutorResourceMgr> resource_mgr_;
   const RequestId request_id_;
   const ResourceGrant resource_grant_;
+  const size_t queue_time_ms_;
 };
 
 }  // namespace ExecutorResourceMgr_Namespace

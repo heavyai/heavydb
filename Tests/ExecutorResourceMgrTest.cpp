@@ -433,6 +433,32 @@ TEST(ExecutorResourceMgr, AppendingRequestsKeepsEarlierRecordsInPlace) {
   EXPECT_EQ(257u, mgr->get_executor_stats().requests_executed);
 }
 
+TEST(ExecutorResourceMgr, ResourceHandleReportsQueueResidence) {
+  using namespace std::chrono_literals;
+  auto mgr = gen_resource_mgr_with_defaults();
+  std::future<std::unique_ptr<ExecutorResourceHandle>> pending;
+  {
+    mgr->pause_process_queue();
+    ScopeGuard resume = [&] { mgr->resume_process_queue(); };
+    pending = std::async(std::launch::async, [&] {
+      return mgr->request_resources(gen_default_request_info());
+    });
+    const auto deadline = std::chrono::steady_clock::now() + 10s;
+    while (!mgr->get_executor_stats().queue_length) {
+      ASSERT_LT(std::chrono::steady_clock::now(), deadline);
+      ASSERT_EQ(pending.wait_for(1ms), std::future_status::timeout);
+    }
+    ASSERT_EQ(pending.wait_for(20ms), std::future_status::timeout);
+  }
+  const auto handle = pending.get();
+  const auto stats = mgr->get_executor_stats();
+  EXPECT_GE(handle->get_queue_time_ms(), 10u);
+  EXPECT_EQ(1u, stats.requests_actually_queued);
+  EXPECT_EQ(1u, stats.cpu_requests_actually_queued);
+  EXPECT_EQ(handle->get_queue_time_ms(), stats.total_queue_time_ms);
+  EXPECT_EQ(handle->get_queue_time_ms(), stats.total_cpu_queue_time_ms);
+}
+
 TEST(ExecutorResourceMgr, RequestTimeout) {
   auto executor_resource_mgr = gen_resource_mgr_with_defaults();
   ASSERT_TRUE(executor_resource_mgr != nullptr);
