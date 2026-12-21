@@ -267,7 +267,8 @@ QueryRunner::QueryRunner(const char* db_path,
   auto cat = sys_cat.getCatalog(db_metadata_, create_db);
   CHECK(cat);
   session_info_ = std::make_unique<Catalog_Namespace::SessionInfo>(
-      cat, user, ExecutorDeviceType::GPU, "");
+      cat, user,
+      uses_gpus ? ExecutorDeviceType::GPU : ExecutorDeviceType::CPU, "");
 }
 
 void QueryRunner::resizeDispatchQueue(const size_t num_executors) {
