@@ -85,6 +85,7 @@ extern bool g_enable_data_mgr_global_lock;
 extern bool g_enable_gpu_input_cpu_buffer_bypass;
 extern bool g_enable_gpu_input_prefetch;
 extern bool g_enable_gpu_input_batched_prefetch;
+extern bool g_enable_batched_gpu_kernel_params;
 extern size_t g_gpu_input_prefetch_workers;
 extern bool g_enable_gpu_aggregate_payload_host_mapping;
 extern bool g_enable_gpu_selected_dense_aggregate_payload_fetch;
@@ -1201,6 +1202,13 @@ void CommandLineOptions::fillDeveloperOptions() {
           ->implicit_value(true),
       "Load fixed-width lazy table columns only when a ResultSet consumer requests "
       "them.");
+  desc.add_options()(
+      "enable-batched-gpu-kernel-params",
+      po::value<bool>(&g_enable_batched_gpu_kernel_params)
+          ->default_value(g_enable_batched_gpu_kernel_params)
+          ->implicit_value(true),
+      "Batch column pointers, row counts, offsets and fragment IDs for multi-fragment "
+      "GPU kernel launches.");
   desc.add_options()("enable-gpu-input-cpu-prefetch",
                      po::value<bool>(&g_enable_gpu_input_cpu_prefetch)
                          ->default_value(g_enable_gpu_input_cpu_prefetch)

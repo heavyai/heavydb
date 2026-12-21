@@ -46,6 +46,7 @@ extern bool g_enable_result_reduction_pipeline;
 extern bool g_enable_deferred_lazy_fetch;
 extern bool g_enable_gpu_selected_dense_aggregate_payload_fetch;
 extern bool g_enable_gpu_aggregate_payload_host_mapping;
+extern bool g_enable_batched_gpu_kernel_params;
 extern bool g_enable_cpu_sub_tasks;
 extern size_t g_cpu_sub_task_size;
 
@@ -245,6 +246,54 @@ INSTANTIATE_TEST_SUITE_P(Device,
                          [](const auto& p) {
                            return p.param == ExecutorDeviceType::CPU ? "CPU" : "GPU";
                          });
+
+TEST(GpuKernelParams, BatchedFragmentPointersCountsAndOffsets) {
+  constexpr auto gpu = ExecutorDeviceType::GPU;
+  if (skip_tests(gpu)) {
+    GTEST_SKIP() << "GPU not available";
+  }
+  ScopeGuard restore = [batched = g_enable_batched_gpu_kernel_params,
+                        cache = g_use_query_resultset_cache,
+                        retry = g_allow_cpu_retry,
+                        step_retry = g_allow_query_step_cpu_retry] {
+    g_enable_batched_gpu_kernel_params = batched;
+    g_use_query_resultset_cache = cache;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step_retry;
+  };
+  g_use_query_resultset_cache = g_allow_cpu_retry = g_allow_query_step_cpu_retry = false;
+  run_ddl_statement("CREATE TABLE kp_fact (k INT, v INT) WITH (FRAGMENT_SIZE=2);");
+  ScopeGuard drop_fact = [] { run_ddl_statement("DROP TABLE kp_fact;"); };
+  run_ddl_statement("CREATE TABLE kp_dim (k INT, w INT);");
+  ScopeGuard drop_dim = [] { run_ddl_statement("DROP TABLE kp_dim;"); };
+  auto* qr = QR::get();
+  qr->runSQL("INSERT INTO kp_dim VALUES (1,10),(2,-2),(3,5);", ExecutorDeviceType::CPU);
+  // Nine fragments, with a NULL in the one-row tail. SUM(rowid) checks
+  // fragment offsets independently of the values read through column pointers.
+  qr->runSQL(
+      "INSERT INTO kp_fact VALUES (1,1),(2,2),(3,3),(1,4),(2,5),(3,6),"
+      "(1,7),(2,8),(3,9),(1,10),(2,11),(3,12),(1,13),(2,14),(3,15),"
+      "(1,16),(2,NULL);",
+      ExecutorDeviceType::CPU);
+  for (bool batched : {false, true}) {
+    SCOPED_TRACE(batched);
+    g_enable_batched_gpu_kernel_params = batched;
+    const auto rows = qr->runSQL(
+        "SELECT f.k, COUNT(*), COUNT(f.v), SUM(f.v * d.w), SUM(f.rowid) "
+        "FROM kp_fact f JOIN kp_dim d ON f.k = d.k GROUP BY f.k ORDER BY f.k;",
+        gpu);
+    const int64_t expected[][5] = {
+        {1, 6, 6, 510, 45}, {2, 6, 5, -80, 51}, {3, 5, 5, 225, 40}};
+    for (const auto& group : expected) {
+      const auto row = rows->getNextRow(false, false);
+      ASSERT_EQ(5u, row.size());
+      for (size_t i = 0; i < row.size(); ++i) {
+        EXPECT_EQ(group[i], v<int64_t>(row[i]));
+      }
+    }
+    EXPECT_TRUE(rows->getNextRow(false, false).empty());
+  }
+}
 
 TEST(ArrayComparison, OrderedQuantifiersPreserveOperandDirection) {
   constexpr auto cpu = ExecutorDeviceType::CPU;

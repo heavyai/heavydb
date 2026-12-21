@@ -26,6 +26,7 @@
 #endif
 
 extern bool g_enable_result_reduction_pipeline;
+bool g_enable_batched_gpu_kernel_params{false};
 
 QueryExecutionContext::QueryExecutionContext(
     const RelAlgExecutionUnit& ra_exe_unit,
@@ -823,13 +824,31 @@ size_t QueryExecutionContext::sizeofColBuffers(
 //  * n pointers pointing to the col_buffers.
 //  * n col_buffers.
 // Assumes all vectors in col_buffers are the same size.
-// Copy 2d vector to device without flattening.
 void QueryExecutionContext::copyColBuffersToDevice(
     int8_t* device_ptr,
     std::vector<std::vector<int8_t const*>> const& col_buffers) const {
   if (size_t const num_fragments = col_buffers.size()) {
     size_t const col_bytes = col_buffers.front().size() * sizeof(int8_t const*);
     int8_t* col_buffer_ptr = device_ptr + num_fragments * sizeof(int8_t*);
+    if (g_enable_batched_gpu_kernel_params && num_fragments > 1) {
+      // The leading pointers must address the rows on the device, not the
+      // temporary host array. Only the pointers themselves are staged here.
+      std::vector<const int8_t*> packed;
+      packed.reserve(sizeofColBuffers(col_buffers) / sizeof(int8_t*));
+      for (size_t i = 0; i < num_fragments; ++i) {
+        packed.push_back(col_buffer_ptr);
+        col_buffer_ptr += col_bytes;
+      }
+      for (const auto& row : col_buffers) {
+        CHECK_EQ(col_buffers.front().size(), row.size());
+        packed.insert(packed.end(), row.begin(), row.end());
+      }
+      device_allocator_->copyToDevice(device_ptr,
+                                      packed.data(),
+                                      packed.size() * sizeof(int8_t*),
+                                      "Input column buffer pointers and data");
+      return;
+    }
     // The code could be shorter w/ one for loop, but the memory access is linear w/ two.
     for (size_t i = 0; i < num_fragments; ++i) {
       device_allocator_->copyToDevice(
@@ -877,6 +896,17 @@ void QueryExecutionContext::copyFlattened2dVecToDevice(
     std::vector<std::vector<T>> const& vec2d,
     std::string_view tag) const {
   size_t const bytes_per_subvector = expected_subvector_size * sizeof(T);
+  if (g_enable_batched_gpu_kernel_params && vec2d.size() > 1 && bytes_per_subvector) {
+    std::vector<T> packed;
+    packed.reserve(vec2d.size() * expected_subvector_size);
+    for (const auto& row : vec2d) {
+      CHECK_EQ(expected_subvector_size, row.size());
+      packed.insert(packed.end(), row.begin(), row.end());
+    }
+    device_allocator_->copyToDevice(
+        device_ptr, packed.data(), packed.size() * sizeof(T), tag);
+    return;
+  }
   for (size_t i = 0; i < vec2d.size(); ++i) {
     CHECK_EQ(expected_subvector_size, vec2d[i].size()) << i << '/' << vec2d.size();
     device_allocator_->copyToDevice(
