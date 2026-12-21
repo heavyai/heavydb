@@ -261,6 +261,7 @@ struct TServerStatus {
   6: string host_name;
   7: bool poly_rendering_enabled;
   9: string renderer_status_json;
+  10: bool suspended;
 }
 
 struct TPixel {
@@ -616,4 +617,9 @@ service Heavy {
   void put_immerse_database_metadata(1: TSessionId session, 2: string immerse_metadata_json, 3: string database_name) throws (1: TDBException e)
   list<TUserInfo> get_users_info(1: TSessionId session) throws (1: TDBException e)
   list<TDBInfo> get_databases(1: TSessionId session) throws (1: TDBException e)
+
+  # server lifecycle controls
+  void suspend_server(1: TSessionId session, 2: bool suspend, 3: string reason = "") throws (1: TDBException e)
+  bool is_suspended(1: TSessionId session) throws (1: TDBException e)
+  void shutdown_server(1: TSessionId session, 2: bool force = false) throws (1: TDBException e)
 }
