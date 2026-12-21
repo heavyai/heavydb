@@ -474,9 +474,16 @@ void TableFunctionsFactory::add(
   const auto tf_name = tf.getName(true /* drop_suffix */, true /* lower */);
   if (!g_enable_dev_table_functions && !is_runtime &&
       !is_table_function_whitelisted(tf_name)) {
+    LOG(WARNING) << "Table function '" << tf_name
+                 << "' is compiled but not exposed to SQL: it is absent from "
+                    "whitelisted_table_functions in TableFunctionsFactory.cpp. "
+                    "Adding it there (keeping the list sorted) exposes it.";
     return;
   }
   if (is_table_function_disallowed(tf_name)) {
+    LOG(WARNING) << "Table function '" << tf_name
+                 << "' is compiled but not exposed to SQL: disallowed because "
+                    "g_enable_rf_prop_table_functions is off.";
     return;
   }
   auto sig = tf.getSignature(/* include_name */ true, /* include_output */ false);
