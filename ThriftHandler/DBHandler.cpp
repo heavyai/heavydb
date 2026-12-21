@@ -638,6 +638,55 @@ void DBHandler::check_read_only(const std::string& str) {
   }
 }
 
+void DBHandler::check_suspended(const std::string& str) {
+  if (g_server_suspended.load(std::memory_order_relaxed)) {
+    THROW_DB_EXCEPTION(str + " rejected: server is suspended.");
+  }
+}
+
+void DBHandler::suspend_server(const TSessionId& session_id_or_json,
+                               const bool suspend,
+                               const std::string& reason) {
+  heavyai::RequestInfo const request_info(session_id_or_json);
+  SET_REQUEST_ID(request_info.requestId());
+  auto session_ptr = get_session_ptr(request_info.sessionId());
+  auto stdlog = STDLOG(session_ptr);
+  stdlog.appendNameValuePairs("client", getConnectionInfo().toString());
+  if (!session_ptr->get_currentUser().isSuper) {
+    THROW_DB_EXCEPTION("superuser privilege is required to suspend or resume the server");
+  }
+  g_server_suspended.store(suspend, std::memory_order_relaxed);
+  LOG(INFO) << "Server " << (suspend ? "SUSPENDED" : "RESUMED") << " by "
+            << session_ptr->get_currentUser().userName
+            << (reason.empty() ? "" : " (reason: " + reason + ")");
+}
+
+bool DBHandler::is_suspended(const TSessionId& session_id_or_json) {
+  heavyai::RequestInfo const request_info(session_id_or_json);
+  SET_REQUEST_ID(request_info.requestId());
+  get_session_ptr(request_info.sessionId());
+  return g_server_suspended.load(std::memory_order_relaxed);
+}
+
+void DBHandler::shutdown_server(const TSessionId& session_id_or_json,
+                                const bool force) {
+  heavyai::RequestInfo const request_info(session_id_or_json);
+  SET_REQUEST_ID(request_info.requestId());
+  auto session_ptr = get_session_ptr(request_info.sessionId());
+  auto stdlog = STDLOG(session_ptr);
+  stdlog.appendNameValuePairs("client", getConnectionInfo().toString());
+  if (!session_ptr->get_currentUser().isSuper) {
+    THROW_DB_EXCEPTION("superuser privilege is required to shut down the server");
+  }
+  LOG(INFO) << "Shutdown requested by " << session_ptr->get_currentUser().userName
+            << (force ? " (force)" : "");
+  // Defer the signal so the thrift response can flush back to the client.
+  std::thread([force] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    std::raise(force ? SIGKILL : SIGTERM);
+  }).detach();
+}
+
 std::string const DBHandler::createInMemoryCalciteSession(
     const std::shared_ptr<Catalog_Namespace::Catalog>& catalog_ptr) {
   // We would create an in memory session for calcite with super user privileges which
@@ -879,6 +928,7 @@ void DBHandler::get_server_status(TServerStatus& _return,
   _return.edition = "";  // @TODO remove from protocol
   _return.host_name = heavyai::get_hostname();
   _return.poly_rendering_enabled = rendering_enabled;
+  _return.suspended = g_server_suspended.load(std::memory_order_relaxed);
   _return.renderer_status_json =
       render_handler_ ? render_handler_->get_renderer_status_json() : "";
 }
@@ -1279,6 +1329,7 @@ void DBHandler::sql_execute(TQueryResult& _return,
   auto actual_query =
       use_calcite ? query_str : boost::trim_copy(query_str.substr(exec_ra_prefix.size()));
   auto session_ptr = get_session_ptr(request_info.sessionId());
+  check_suspended("sql_execute");
   auto query_state = create_query_state(session_ptr, actual_query);
   auto stdlog = STDLOG(session_ptr, query_state);
   stdlog.appendNameValuePairs("client", getConnectionInfo().toString());
@@ -1343,6 +1394,7 @@ void DBHandler::sql_execute(ExecutionResult& _return,
 
   auto session_ptr = get_session_ptr(request_info.sessionId());
   CHECK(session_ptr);
+  check_suspended("sql_execute");
   auto query_state = create_query_state(session_ptr, actual_query);
   auto stdlog = STDLOG(session_ptr, query_state);
   auto timer = DEBUG_TIMER(__func__);
@@ -1424,6 +1476,7 @@ void DBHandler::sql_execute_df(TDataFrame& _return,
   SET_REQUEST_ID(request_info.requestId());
   auto session_ptr = get_session_ptr(request_info.sessionId());
   CHECK(session_ptr);
+  check_suspended("sql_execute_df");
   auto query_state = create_query_state(session_ptr, query_str);
   auto stdlog = STDLOG(session_ptr, query_state);
 
@@ -4689,6 +4742,7 @@ void DBHandler::render_vega(TRenderResult& _return,
                        vega_json,
                        "nonce",
                        nonce);
+  check_suspended("render_vega");
   stdlog.appendNameValuePairs("client", getConnectionInfo().toString());
   stdlog.appendNameValuePairs("nonce", nonce);
   if (!render_handler_) {

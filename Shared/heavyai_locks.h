@@ -60,6 +60,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -193,6 +194,7 @@ class DistributedSharedMutex final : public SharedMutexInterface {
 }  // namespace heavyai
 
 inline bool g_read_only{false};
+inline std::atomic<bool> g_server_suspended{false};
 inline bool g_multi_instance{
     false};  // TODO(sy): set true after internal testing is complete
 inline size_t g_lockfile_lock_extension_milliseconds{1000};

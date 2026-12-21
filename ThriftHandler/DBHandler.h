@@ -543,6 +543,12 @@ class DBHandler : public HeavyIf {
   void shutdown();
   void emergency_shutdown();
 
+  void suspend_server(const TSessionId& session,
+                      const bool suspend,
+                      const std::string& reason) override;
+  bool is_suspended(const TSessionId& session) override;
+  void shutdown_server(const TSessionId& session, const bool force) override;
+
   TSessionId getInvalidSessionId() const;
 
   void internal_connect(TSessionId& session,
@@ -635,6 +641,7 @@ class DBHandler : public HeavyIf {
       const std::string& granteeName,
       bool effective);
   void check_read_only(const std::string& str);
+  void check_suspended(const std::string& str);
   void validateGroups(const std::vector<std::string>& groups);
   void validateDashboardIdsForSharing(const Catalog_Namespace::SessionInfo& session_info,
                                       const std::vector<int32_t>& dashboard_ids);
