@@ -8,6 +8,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <mutex>
 #include <set>
 #include <shared_mutex>
@@ -25,7 +26,7 @@ namespace ExecutorResourceMgr_Namespace {
  *
  * Some of these stats are used to populate the system table
  * `executor_pool_summary`, and in the future they may be used along
- * with the `RequestStats` vector to learn from query patterns for
+ * with the `RequestStats` history to learn from query patterns for
  * more efficient scheduling.
  */
 struct ExecutorStats {
@@ -285,6 +286,8 @@ class ExecutorResourceMgr : public std::enable_shared_from_this<ExecutorResource
   void resume_process_queue();
 
  private:
+  friend struct RequestHistoryTestAccess;
+
   /**
    * @brief Internal method: A thread is assigned to run this function in the constructor
    * of `ExecutorResourceMgr`, where it loops continuously waiting for changes
@@ -547,19 +550,10 @@ class ExecutorResourceMgr : public std::enable_shared_from_this<ExecutorResource
   std::set<RequestId> executing_requests_;
 
   /**
-   * @brief Stores a vector of all requests that have been seen
-   * by `ExecutorResourceMgr`, with each incoming request appending
-   * a `RequestStats` struct to this vector. Protected by `queue_stats_mutex_`.
-   *
-   * With a long-running server this vector could become quite long, but
-   * the `RequestStats` objects are light enough where the total memory needed
-   * should still be negligible compared to all the other things stored
-   * in the server (even 100K requests would only total to a handful of MB).
-   * The longer-term goal for this state is for
-   * `ExecutorResourceMgr` to use it as historical data to optimize
-   * query/request scheduling based on usage/request patterns.
+   * @brief Request history indexed by RequestId, protected by queue_stats_mutex_.
+   * Appending must not relocate previous requests under the queue lock.
    */
-  std::vector<RequestStats> requests_stats_;
+  std::deque<RequestStats> requests_stats_;
 
   const bool enable_stats_printing_{false};
   const bool enable_debug_printing_{false};

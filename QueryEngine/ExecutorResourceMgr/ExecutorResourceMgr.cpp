@@ -544,14 +544,14 @@ RequestId ExecutorResourceMgr::enqueue_request(const RequestInfo& request_info,
       UNREACHABLE();
   }
 
-  requests_stats_.emplace_back(RequestStats(request_id,
-                                            request_info,
-                                            min_resource_grant,
-                                            max_resource_grant,
-                                            enqueue_time,
-                                            queue_length_at_entry,
-                                            device_type_queue_length_at_entry,
-                                            timeout_in_ms));
+  requests_stats_.emplace_back(request_id,
+                               request_info,
+                               min_resource_grant,
+                               max_resource_grant,
+                               enqueue_time,
+                               queue_length_at_entry,
+                               device_type_queue_length_at_entry,
+                               timeout_in_ms);
   add_request_to_stage(request_id, ExecutionRequestStage::QUEUED);
   return request_id;
 }

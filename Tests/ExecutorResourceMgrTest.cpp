@@ -397,6 +397,34 @@ TEST(ExecutorResourceMgr, RequestResourceAndRelease) {
   EXPECT_EQ(post_resource_release_executor_stats.gpu_requests_executed, size_t(0));
 }
 
+namespace ExecutorResourceMgr_Namespace {
+struct RequestHistoryTestAccess {
+  static uintptr_t address(const ExecutorResourceMgr& mgr, const RequestId id) {
+    std::shared_lock lock(mgr.queue_stats_mutex_);
+    return reinterpret_cast<uintptr_t>(&mgr.requests_stats_.at(id));
+  }
+};
+}  // namespace ExecutorResourceMgr_Namespace
+
+TEST(ExecutorResourceMgr, AppendingRequestsKeepsEarlierRecordsInPlace) {
+  auto mgr = gen_resource_mgr_with_defaults();
+  auto request = gen_default_request_info();
+  request.chunk_request_info = gen_cpu_chunk_request_info(100, 4096, false);
+  auto first = mgr->request_resources(request);
+  const auto id = first->get_request_id();
+  const auto address = RequestHistoryTestAccess::address(*mgr, id);
+  const auto small = gen_default_request_info();
+  for (size_t i = 1; i <= 256; ++i) {
+    const auto handle = mgr->request_resources(small);
+    ASSERT_EQ(id + i, handle->get_request_id());
+    ASSERT_EQ(address, RequestHistoryTestAccess::address(*mgr, id));
+  }
+  EXPECT_EQ(100u, mgr->get_resource_info().allocated_cpu_buffers);
+  first.reset();
+  EXPECT_EQ(0u, mgr->get_resource_info().allocated_cpu_buffers);
+  EXPECT_EQ(257u, mgr->get_executor_stats().requests_executed);
+}
+
 TEST(ExecutorResourceMgr, RequestTimeout) {
   auto executor_resource_mgr = gen_resource_mgr_with_defaults();
   ASSERT_TRUE(executor_resource_mgr != nullptr);
