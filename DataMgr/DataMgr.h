@@ -199,6 +199,8 @@ class DataMgr {
 
   size_t getCpuBufferPoolSize() const;
   size_t getGpuBufferPoolSize() const;
+  // Capacity per query device. CPU-only execution has no entries, even with rendering.
+  std::map<size_t, size_t> getGpuBufferPoolBytesByDevice() const;
 
   // Used for testing.
   Buffer_Namespace::CpuBufferMgr* getCpuBufferMgr() const;

@@ -19,8 +19,11 @@
 #include "DataMgr/Allocators/CudaAllocator.h"
 #include "DataMgr/Chunk/Chunk.h"
 #include "DataMgr/DataMgr.h"
+#include "Shared/scope.h"
 #include "TestHelpers.h"
 
+extern bool g_enable_data_mgr_global_lock;
+extern bool g_enable_gpu_input_capacity_only;
 extern bool g_use_cpu_mem_pool_size_for_max_cpu_slab_size;
 
 class DataMgrTest : public testing::Test {
@@ -123,6 +126,49 @@ TEST_F(DataMgrTest, CpuAndGpuMemPoolSizeNotMultipleOfPageSize) {
   sys_params.cpu_buffer_mem_bytes = (page_size * 3) + 1;
   sys_params.gpu_buffer_mem_bytes = (page_size * 3) + 1;
   resetDataMgr(sys_params);
+}
+
+TEST_F(DataMgrTest, GpuInputCapacityMatchesInventory) {
+  ScopeGuard restore = [prior = g_enable_gpu_input_capacity_only,
+                        prior_lock = g_enable_data_mgr_global_lock] {
+    g_enable_gpu_input_capacity_only = prior;
+    g_enable_data_mgr_global_lock = prior_lock;
+  };
+  SystemParameters params;
+  params.buffer_page_size = 11;
+  params.min_gpu_slab_size = params.max_gpu_slab_size = params.default_gpu_slab_size =
+      4096;
+  params.gpu_buffer_mem_bytes = 4097;
+  resetDataMgr(params);
+  const auto check_capacity = [&] {
+    const auto inventory = data_mgr_->getMemoryInfo(MemoryLevel::GPU_LEVEL);
+    for (const bool enabled : {false, true}) {
+      g_enable_gpu_input_capacity_only = enabled;
+      const auto capacities = data_mgr_->getGpuBufferPoolBytesByDevice();
+      ASSERT_EQ(inventory.size(), capacities.size());
+      for (size_t device = 0; device < inventory.size(); ++device) {
+        EXPECT_EQ(inventory[device].max_num_pages * inventory[device].page_size,
+                  capacities.at(device));
+        EXPECT_EQ(4096u, capacities.at(device));
+      }
+    }
+  };
+  g_enable_data_mgr_global_lock = false;
+  check_capacity();
+  g_enable_data_mgr_global_lock = true;
+  check_capacity();
+  g_enable_data_mgr_global_lock = false;
+#ifdef HAVE_CUDA
+  if (data_mgr_->gpusPresent() && data_mgr_->getCudaMgr()->getDeviceCount()) {
+    CudaAllocator allocator(data_mgr_.get(), 0, nullptr);
+    ASSERT_NE(nullptr, allocator.alloc(128));
+    check_capacity();
+  }
+#endif
+  use_gpus_ = false;
+  resetDataMgr(params);
+  check_capacity();
+  EXPECT_TRUE(data_mgr_->getGpuBufferPoolBytesByDevice().empty());
 }
 
 TEST_F(DataMgrTest, KernelParameterAllocationsStayAlignedOnOddPages) {

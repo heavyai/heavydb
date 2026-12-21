@@ -34,6 +34,7 @@ extern bool g_enable_fsi;
 
 bool g_use_cpu_mem_pool_size_for_max_cpu_slab_size{false};
 bool g_enable_data_mgr_global_lock{false};
+bool g_enable_gpu_input_capacity_only{false};
 
 namespace Data_Namespace {
 
@@ -691,6 +692,29 @@ size_t DataMgr::getGpuBufferPoolSize() const {
         dynamic_cast<Buffer_Namespace::GpuCudaBufferMgr*>(gpu_buffer_mgr)->getMaxSize();
   }
   return total_gpu_buffer_pools_size;
+}
+
+std::map<size_t, size_t> DataMgr::getGpuBufferPoolBytesByDevice() const {
+  std::map<size_t, size_t> bytes;
+  if (!g_enable_gpu_input_capacity_only) {
+    const auto infos = getMemoryInfo(MemoryLevel::GPU_LEVEL);
+    for (size_t device = 0; device < infos.size(); ++device) {
+      bytes.emplace(device, infos[device].max_num_pages * infos[device].page_size);
+    }
+    return bytes;
+  }
+
+  // Input admission uses configured capacity, independent of slab occupancy.
+  auto global_lock = getGlobalLockIfEnabled();
+  if (hasGpus_) {
+    const auto count = cudaMgr_->getDeviceCount();
+    for (int device = 0; device < count; ++device) {
+      const auto* pool = getGpuBufferMgr(device);
+      CHECK(pool);
+      bytes.emplace(device, pool->getMaxSize());
+    }
+  }
+  return bytes;
 }
 
 Buffer_Namespace::CpuBufferMgr* DataMgr::getCpuBufferMgr() const {

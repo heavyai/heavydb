@@ -142,11 +142,12 @@ bool try_append_gpu_fragment_kernel(ExecutionKernelDescriptor& dst,
 QueryFragmentDescriptor::QueryFragmentDescriptor(
     const RelAlgExecutionUnit& ra_exe_unit,
     const std::vector<InputTableInfo>& query_infos,
-    const std::vector<Buffer_Namespace::MemoryInfo>& gpu_mem_infos,
+    std::map<size_t, size_t> gpu_buffer_pool_bytes,
     const double gpu_input_mem_limit_percent,
     std::vector<size_t> allowed_outer_fragment_indices)
     : allowed_outer_fragment_indices_(allowed_outer_fragment_indices)
-    , gpu_input_mem_limit_percent_(gpu_input_mem_limit_percent) {
+    , gpu_input_mem_limit_percent_(gpu_input_mem_limit_percent)
+    , available_gpu_mem_bytes_(std::move(gpu_buffer_pool_bytes)) {
   const size_t input_desc_count{ra_exe_unit.input_descs.size()};
   CHECK_EQ(query_infos.size(), input_desc_count);
   for (size_t table_idx = 0; table_idx < input_desc_count; ++table_idx) {
@@ -154,12 +155,6 @@ QueryFragmentDescriptor::QueryFragmentDescriptor(
     if (!selected_tables_fragments_.count(table_key)) {
       selected_tables_fragments_[table_key] = &query_infos[table_idx].info.fragments;
     }
-  }
-
-  for (size_t device_id = 0; device_id < gpu_mem_infos.size(); device_id++) {
-    const auto& gpu_mem_info = gpu_mem_infos[device_id];
-    available_gpu_mem_bytes_[device_id] =
-        gpu_mem_info.max_num_pages * gpu_mem_info.page_size;
   }
 }
 

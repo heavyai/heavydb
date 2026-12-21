@@ -31,10 +31,6 @@ namespace Fragmenter_Namespace {
 class FragmentInfo;
 }
 
-namespace Buffer_Namespace {
-struct MemoryInfo;
-}
-
 class Executor;
 class InputDescriptor;
 struct InputTableInfo;
@@ -59,7 +55,7 @@ class QueryFragmentDescriptor {
  public:
   QueryFragmentDescriptor(const RelAlgExecutionUnit& ra_exe_unit,
                           const std::vector<InputTableInfo>& query_infos,
-                          const std::vector<Buffer_Namespace::MemoryInfo>& gpu_mem_infos,
+                          std::map<size_t, size_t> gpu_buffer_pool_bytes,
                           const double gpu_input_mem_limit_percent,
                           const std::vector<size_t> allowed_outer_fragment_indices);
 

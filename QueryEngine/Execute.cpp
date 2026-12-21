@@ -6605,8 +6605,8 @@ std::vector<std::unique_ptr<ExecutionKernel>> Executor::createKernels(
       ra_exe_unit,
       table_infos,
       query_comp_desc.getDeviceType() == ExecutorDeviceType::GPU
-          ? data_mgr_->getMemoryInfo(Data_Namespace::MemoryLevel::GPU_LEVEL)
-          : std::vector<Buffer_Namespace::MemoryInfo>{},
+          ? data_mgr_->getGpuBufferPoolBytesByDevice()
+          : std::map<size_t, size_t>{},
       eo.gpu_input_mem_limit_percent,
       eo.outer_fragment_indices);
   CHECK(!ra_exe_unit.input_descs.empty());

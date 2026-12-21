@@ -2024,11 +2024,7 @@ InputTableInfo makeGpuDistributedFragmentedTableInfo(
 class FragmentInputMemory : public ::testing::Test, protected QueryFragmentDescriptor {
  protected:
   FragmentInputMemory()
-      : QueryFragmentDescriptor(RelAlgExecutionUnit{},
-                                {},
-                                {Buffer_Namespace::MemoryInfo{8, 4, 0, false, {}}},
-                                1.0,
-                                {}) {}
+      : QueryFragmentDescriptor(RelAlgExecutionUnit{}, {}, {{0, 32}}, 1.0, {}) {}
   void TearDown() override { g_enable_result_reduction_pipeline = saved_pipeline_; }
   void check(size_t rows, size_t row_bytes, bool multifrag = false) {
     Fragmenter_Namespace::FragmentInfo fragment;
