@@ -1242,6 +1242,36 @@ double ST_Length_MultiLineString(int8_t* coords,
   return mls_length;
 }
 
+EXTENSION_NOINLINE
+double ST_Length_MultiLineString_Geodesic(int8_t* coords,
+                                          int64_t coords_sz,
+                                          int8_t* linestring_sizes_in,
+                                          int64_t linestring_sizes_sz,
+                                          int32_t ic,
+                                          int32_t isr,
+                                          int32_t osr) {
+  if (linestring_sizes_sz <= 0) {
+    return 0.0;
+  }
+  double mls_length = 0.0;
+
+  auto next_linestring_coords = coords;
+
+  for (int64_t l = 0; l < linestring_sizes_sz; l++) {
+    auto linestring_coords = next_linestring_coords;
+    auto linestring_sizes = reinterpret_cast<int32_t*>(linestring_sizes_in);
+    auto linestring_num_points = linestring_sizes[l];
+    auto linestring_num_coords = 2 * linestring_num_points;
+    auto linestring_coords_size = linestring_num_coords * compression_unit_size(ic);
+    next_linestring_coords += linestring_coords_size;
+    double ls_length = length_linestring(
+        linestring_coords, linestring_coords_size, ic, isr, osr, true, false);
+    mls_length += ls_length;
+  }
+
+  return mls_length;
+}
+
 //
 // ST_Perimeter
 //
@@ -1384,11 +1414,23 @@ DEVICE ALWAYS_INLINE double area_triangle(double x1,
   return (x1 * y2 - x2 * y1 + x3 * y1 - x1 * y3 + x2 * y3 - x3 * y2) / 2.0;
 }
 
+// Spherical (Chamberlain-Duquette) ring area in m^2, signed: CCW positive.
+// Forward-declared; defined with the geodesic helpers below.
+DEVICE ALWAYS_INLINE double geodesic_area_ring(int8_t* ring,
+                                               int64_t ringsize,
+                                               int32_t ic,
+                                               int32_t isr,
+                                               int32_t osr);
+
 DEVICE ALWAYS_INLINE double area_ring(int8_t* ring,
                                       int64_t ringsize,
                                       int32_t ic,
                                       int32_t isr,
-                                      int32_t osr) {
+                                      int32_t osr,
+                                      bool geodesic = false) {
+  if (geodesic) {
+    return geodesic_area_ring(ring, ringsize, ic, isr, osr);
+  }
   auto ring_num_coords = ringsize / compression_unit_size(ic);
 
   if (ring_num_coords < 6) {
@@ -1413,7 +1455,8 @@ DEVICE ALWAYS_INLINE double area_polygon(int8_t* poly_coords,
                                          int32_t poly_num_rings,
                                          int32_t ic,
                                          int32_t isr,
-                                         int32_t osr) {
+                                         int32_t osr,
+                                         bool geodesic = false) {
   if (poly_num_rings <= 0) {
     return 0.0;
   }
@@ -1427,7 +1470,7 @@ DEVICE ALWAYS_INLINE double area_polygon(int8_t* poly_coords,
   // Internal rings (holes) are CW, open - negative areas.
   for (int32_t r = 0; r < poly_num_rings; r++) {
     auto ring_coords_size = poly_ring_sizes[r] * 2 * compression_unit_size(ic);
-    area += area_ring(ring_coords, ring_coords_size, ic, isr, osr);
+    area += area_ring(ring_coords, ring_coords_size, ic, isr, osr, geodesic);
     // Advance to the next ring.
     ring_coords += ring_coords_size;
   }
@@ -1444,6 +1487,92 @@ double ST_Area_Polygon(int8_t* poly_coords,
                        int32_t osr) {
   return area_polygon(
       poly_coords, poly_coords_size, poly_ring_sizes, poly_num_rings, ic, isr, osr);
+}
+
+EXTENSION_NOINLINE
+double ST_Area_Polygon_Geodesic(int8_t* poly_coords,
+                                int32_t poly_coords_size,
+                                int8_t* poly_ring_sizes,
+                                int32_t poly_num_rings,
+                                int32_t ic,
+                                int32_t isr,
+                                int32_t osr) {
+  return area_polygon(poly_coords,
+                      poly_coords_size,
+                      poly_ring_sizes,
+                      poly_num_rings,
+                      ic,
+                      isr,
+                      osr,
+                      /*geodesic=*/true);
+}
+
+DEVICE ALWAYS_INLINE double area_multipolygon(int8_t* mpoly_coords,
+                                              int32_t mpoly_coords_size,
+                                              int8_t* mpoly_ring_sizes_in,
+                                              int32_t mpoly_num_rings,
+                                              int8_t* mpoly_poly_sizes_in,
+                                              int32_t mpoly_num_polys,
+                                              int32_t ic,
+                                              int32_t isr,
+                                              int32_t osr,
+                                              bool geodesic) {
+  if (mpoly_num_rings <= 0 || mpoly_num_polys <= 0) {
+    return 0.0;
+  }
+
+  double area = 0.0;
+
+  auto mpoly_poly_sizes = reinterpret_cast<int32_t*>(mpoly_poly_sizes_in);
+
+  // Set specific poly pointers as we move through the coords/ringsizes/polyrings arrays.
+  auto next_poly_coords = mpoly_coords;
+  auto next_poly_ring_sizes = reinterpret_cast<int32_t*>(mpoly_ring_sizes_in);
+
+  for (int32_t poly = 0; poly < mpoly_num_polys; poly++) {
+    auto poly_coords = next_poly_coords;
+    auto poly_ring_sizes = next_poly_ring_sizes;
+    auto poly_num_rings = mpoly_poly_sizes[poly];
+    // Count number of coords in all of poly's rings, advance ring size pointer.
+    int32_t poly_num_coords = 0;
+    for (int32_t ring = 0; ring < poly_num_rings; ring++) {
+      poly_num_coords += 2 * *next_poly_ring_sizes++;
+    }
+    auto poly_coords_size = poly_num_coords * compression_unit_size(ic);
+    next_poly_coords += poly_coords_size;
+
+    area += area_polygon(poly_coords,
+                         poly_coords_size,
+                         reinterpret_cast<int8_t*>(poly_ring_sizes),
+                         poly_num_rings,
+                         ic,
+                         isr,
+                         osr,
+                         geodesic);
+  }
+  return area;
+}
+
+EXTENSION_NOINLINE
+double ST_Area_MultiPolygon_Geodesic(int8_t* mpoly_coords,
+                                     int32_t mpoly_coords_size,
+                                     int8_t* mpoly_ring_sizes,
+                                     int32_t mpoly_num_rings,
+                                     int8_t* mpoly_poly_sizes_in,
+                                     int32_t mpoly_num_polys,
+                                     int32_t ic,
+                                     int32_t isr,
+                                     int32_t osr) {
+  return area_multipolygon(mpoly_coords,
+                           mpoly_coords_size,
+                           mpoly_ring_sizes,
+                           mpoly_num_rings,
+                           mpoly_poly_sizes_in,
+                           mpoly_num_polys,
+                           ic,
+                           isr,
+                           osr,
+                           /*geodesic=*/true);
 }
 
 EXTENSION_NOINLINE
@@ -1926,6 +2055,224 @@ double ST_Distance_Point_Point_Geodesic(int8_t* p1,
   return distance_in_meters(pt1.x, pt1.y, pt2.x, pt2.y);
 }
 
+//
+// Spherical geodesic helpers.
+// Sphere radius matches distance_in_meters() (IUGG quadratic mean radius).
+//
+
+constexpr double kGeodesicRadiusMeters = 6372797.560856;
+constexpr double kGeoDegToRad = 0.017453292519943295769236907684886;
+
+DEVICE ALWAYS_INLINE double geodesic_normalize_dlon_deg(double dlon) {
+  if (dlon > 180.0) {
+    dlon -= 360.0;
+  } else if (dlon < -180.0) {
+    dlon += 360.0;
+  }
+  return dlon;
+}
+
+DEVICE ALWAYS_INLINE double geodesic_bearing_rad(double lon1,
+                                                 double lat1,
+                                                 double lon2,
+                                                 double lat2) {
+  const double p1 = lat1 * kGeoDegToRad;
+  const double p2 = lat2 * kGeoDegToRad;
+  const double dlon = (lon2 - lon1) * kGeoDegToRad;
+  return atan2(sin(dlon) * cos(p2),
+               cos(p1) * sin(p2) - sin(p1) * cos(p2) * cos(dlon));
+}
+
+// Minimum spherical distance (meters) from point p to segment a-b.
+DEVICE ALWAYS_INLINE double geodesic_point_segment_meters(double px,
+                                                          double py,
+                                                          double ax,
+                                                          double ay,
+                                                          double bx,
+                                                          double by) {
+  const double d12 = distance_in_meters(ax, ay, bx, by);
+  const double d13 = distance_in_meters(ax, ay, px, py);
+  const double d23 = distance_in_meters(bx, by, px, py);
+  if (d12 < 1e-9) {
+    return d13;  // degenerate segment
+  }
+  const double t13 = geodesic_bearing_rad(ax, ay, px, py);
+  const double t12 = geodesic_bearing_rad(ax, ay, bx, by);
+  double sin_xt = sin(d13 / kGeodesicRadiusMeters) * sin(t13 - t12);
+  sin_xt = fmin(fmax(sin_xt, -1.0), 1.0);
+  const double xt = asin(sin_xt) * kGeodesicRadiusMeters;
+  const double cos_xt = cos(xt / kGeodesicRadiusMeters);
+  if (fabs(cos_xt) < 1e-12) {
+    // projection of p is ~90 degrees off the track: nearest is an endpoint
+    return fmin(d13, d23);
+  }
+  double ratio = cos(d13 / kGeodesicRadiusMeters) / cos_xt;
+  ratio = fmin(fmax(ratio, -1.0), 1.0);
+  const double at = acos(ratio) * kGeodesicRadiusMeters;
+  double ratio2 = cos(d23 / kGeodesicRadiusMeters) / cos_xt;
+  ratio2 = fmin(fmax(ratio2, -1.0), 1.0);
+  const double bt = acos(ratio2) * kGeodesicRadiusMeters;
+  // Along-track distances are direction-blind: the foot of the perpendicular
+  // is inside the segment only if it is within d12 of both endpoints.
+  if (at > d12 || bt > d12) {
+    return fmin(d13, d23);
+  }
+  return fabs(xt);
+}
+
+DEVICE ALWAYS_INLINE void geodesic_lonlat_to_vec(double lon,
+                                                 double lat,
+                                                 double* v) {
+  const double lo = lon * kGeoDegToRad;
+  const double la = lat * kGeoDegToRad;
+  v[0] = cos(la) * cos(lo);
+  v[1] = cos(la) * sin(lo);
+  v[2] = sin(la);
+}
+
+// Sign of the triple product (a1 x a2) . b : which side of the great circle
+// through a1-a2 point b lies on.
+DEVICE ALWAYS_INLINE int geodesic_gc_side(const double* a1,
+                                          const double* a2,
+                                          const double* b) {
+  const double cx = a1[1] * a2[2] - a1[2] * a2[1];
+  const double cy = a1[2] * a2[0] - a1[0] * a2[2];
+  const double cz = a1[0] * a2[1] - a1[1] * a2[0];
+  const double t = cx * b[0] + cy * b[1] + cz * b[2];
+  constexpr double eps = 1e-14;
+  return t > eps ? 1 : (t < -eps ? -1 : 0);
+}
+
+// True if spherical segments a1-a2 and b1-b2 intersect (touching counts).
+DEVICE ALWAYS_INLINE bool geodesic_segments_intersect(double a1x,
+                                                      double a1y,
+                                                      double a2x,
+                                                      double a2y,
+                                                      double b1x,
+                                                      double b1y,
+                                                      double b2x,
+                                                      double b2y) {
+  double va1[3], va2[3], vb1[3], vb2[3];
+  geodesic_lonlat_to_vec(a1x, a1y, va1);
+  geodesic_lonlat_to_vec(a2x, a2y, va2);
+  geodesic_lonlat_to_vec(b1x, b1y, vb1);
+  geodesic_lonlat_to_vec(b2x, b2y, vb2);
+  const int s1 = geodesic_gc_side(va1, va2, vb1);
+  const int s2 = geodesic_gc_side(va1, va2, vb2);
+  const int s3 = geodesic_gc_side(vb1, vb2, va1);
+  const int s4 = geodesic_gc_side(vb1, vb2, va2);
+  return s1 * s2 <= 0 && s3 * s4 <= 0;
+}
+
+// Min distance (meters) from a point to a coordinate sequence's segments.
+// closed=true adds the wrap-around segment last->first (rings are stored open).
+DEVICE ALWAYS_INLINE double geodesic_point_coords_meters(double px,
+                                                         double py,
+                                                         int8_t* coords,
+                                                         int64_t coords_size,
+                                                         int32_t ic,
+                                                         int32_t osr,
+                                                         bool closed) {
+  const auto num_coords = coords_size / compression_unit_size(ic);
+  double dmin = 0.0;
+  Point2D p0 = get_point(coords, 0, ic, osr, osr);
+  Point2D prev = p0;
+  bool first = true;
+  for (int32_t i = 2; i < num_coords; i += 2) {
+    Point2D cur = get_point(coords, i, ic, osr, osr);
+    const double d =
+        geodesic_point_segment_meters(px, py, prev.x, prev.y, cur.x, cur.y);
+    if (first || d < dmin) {
+      dmin = d;
+      first = false;
+    }
+    prev = cur;
+  }
+  if (closed && num_coords >= 4) {
+    const double d = geodesic_point_segment_meters(px, py, prev.x, prev.y, p0.x, p0.y);
+    if (first || d < dmin) {
+      dmin = d;
+    }
+  }
+  return dmin;
+}
+
+// Min distance (meters) between two coordinate sequences' segments.
+// Also returns 0 when any pair of segments intersects on the sphere.
+DEVICE ALWAYS_INLINE double geodesic_coords_coords_meters(int8_t* c1,
+                                                          int64_t c1_size,
+                                                          int32_t ic1,
+                                                          int8_t* c2,
+                                                          int64_t c2_size,
+                                                          int32_t ic2,
+                                                          int32_t osr,
+                                                          bool closed1,
+                                                          bool closed2) {
+  const auto n1 = c1_size / compression_unit_size(ic1);
+  const auto n2 = c2_size / compression_unit_size(ic2);
+  double dmin = 0.0;
+  bool first = true;
+  Point2D p0 = get_point(c1, 0, ic1, osr, osr);
+  Point2D prev1 = p0;
+  const int32_t segs1_end = closed1 ? n1 + 1 : n1;
+  for (int32_t i1 = 2; i1 < segs1_end; i1 += 2) {
+    const Point2D cur1 = i1 < n1 ? get_point(c1, i1, ic1, osr, osr) : p0;
+    // vertex of c1 to all segments of c2
+    const double dv = geodesic_point_coords_meters(
+        prev1.x, prev1.y, c2, c2_size, ic2, osr, closed2);
+    if (first || dv < dmin) {
+      dmin = dv;
+      first = false;
+    }
+    Point2D q0 = get_point(c2, 0, ic2, osr, osr);
+    Point2D prev2 = q0;
+    const int32_t segs2_end = closed2 ? n2 + 1 : n2;
+    for (int32_t i2 = 2; i2 < segs2_end; i2 += 2) {
+      const Point2D cur2 = i2 < n2 ? get_point(c2, i2, ic2, osr, osr) : q0;
+      if (geodesic_segments_intersect(
+              prev1.x, prev1.y, cur1.x, cur1.y, prev2.x, prev2.y, cur2.x, cur2.y)) {
+        return 0.0;
+      }
+      // vertex of c2 to segment of c1
+      const double d = geodesic_point_segment_meters(
+          cur2.x, cur2.y, prev1.x, prev1.y, cur1.x, cur1.y);
+      if (d < dmin) {
+        dmin = d;
+      }
+      prev2 = cur2;
+    }
+    prev1 = cur1;
+  }
+  return dmin;
+}
+
+// Spherical (Chamberlain-Duquette) ring area, signed: CCW positive.
+DEVICE ALWAYS_INLINE double geodesic_area_ring(int8_t* ring,
+                                               int64_t ringsize,
+                                               int32_t ic,
+                                               int32_t isr,
+                                               int32_t osr) {
+  const auto ring_num_coords = ringsize / compression_unit_size(ic);
+  if (ring_num_coords < 6) {
+    return 0.0;
+  }
+  double sum = 0.0;
+  Point2D p1 = get_point(ring, 0, ic, isr, osr);
+  const Point2D pfirst = p1;
+  for (int32_t i = 2; i < ring_num_coords; i += 2) {
+    const Point2D p2 = get_point(ring, i, ic, isr, osr);
+    const double dlon = geodesic_normalize_dlon_deg(p2.x - p1.x) * kGeoDegToRad;
+    sum += dlon *
+           (2.0 + sin(p1.y * kGeoDegToRad) + sin(p2.y * kGeoDegToRad));
+    p1 = p2;
+  }
+  const double dlon = geodesic_normalize_dlon_deg(pfirst.x - p1.x) * kGeoDegToRad;
+  sum += dlon * (2.0 + sin(p1.y * kGeoDegToRad) + sin(pfirst.y * kGeoDegToRad));
+  // Chamberlain-Duquette convention: negate so a CCW exterior ring is
+  // positive and CW hole rings subtract, matching the shoelace area_ring.
+  return -sum * (kGeodesicRadiusMeters * kGeodesicRadiusMeters * 0.5);
+}
+
 EXTENSION_NOINLINE
 double ST_Distance_Point_LineString_Geodesic(int8_t* p,
                                              int64_t psize,
@@ -1936,11 +2283,622 @@ double ST_Distance_Point_LineString_Geodesic(int8_t* p,
                                              int32_t ic2,
                                              int32_t isr2,
                                              int32_t osr) {
-  // Currently only statically indexed LineString is supported
   Point2D const pt = get_point(p, 0, ic1, 4326, 4326);
-  const auto lpoints = lsize / (2 * compression_unit_size(ic2));
-  Point2D const pl = get_point(l, 2 * (lpoints - 1), ic2, 4326, 4326);
-  return distance_in_meters(pt.x, pt.y, pl.x, pl.y);
+  return geodesic_point_coords_meters(
+      pt.x, pt.y, l, lsize, ic2, 4326, /*closed=*/false);
+}
+
+EXTENSION_NOINLINE
+double ST_Distance_LineString_LineString_Geodesic(int8_t* l1,
+                                                  int64_t l1size,
+                                                  int8_t* l2,
+                                                  int64_t l2size,
+                                                  int32_t ic1,
+                                                  int32_t isr1,
+                                                  int32_t ic2,
+                                                  int32_t isr2,
+                                                  int32_t osr) {
+  return geodesic_coords_coords_meters(
+      l1, l1size, ic1, l2, l2size, ic2, 4326, /*closed1=*/false, /*closed2=*/false);
+}
+
+DEVICE ALWAYS_INLINE double geodesic_point_polygon_meters(
+    double px,
+    double py,
+    int8_t* poly_coords,
+    int32_t* poly_ring_sizes,
+    int32_t poly_num_rings,
+    int32_t ic,
+    int32_t osr) {
+  if (poly_num_rings <= 0) {
+    return 0.0;
+  }
+  // Inside the exterior ring and outside all holes -> zero distance.
+  const auto ext_num_coords = poly_ring_sizes[0] * 2;
+  if (point_in_polygon_winding_number<double, EdgeBehavior::kExcludePointOnEdge>(
+          poly_coords, ext_num_coords, px, py, ic, osr, osr)) {
+    bool in_hole = false;
+    auto ring_coords = poly_coords + ext_num_coords * compression_unit_size(ic);
+    for (int32_t r = 1; r < poly_num_rings && !in_hole; r++) {
+      const auto ring_num_coords = poly_ring_sizes[r] * 2;
+      in_hole =
+          point_in_polygon_winding_number<double, EdgeBehavior::kExcludePointOnEdge>(
+              ring_coords, ring_num_coords, px, py, ic, osr, osr);
+      ring_coords += ring_num_coords * compression_unit_size(ic);
+    }
+    if (!in_hole) {
+      return 0.0;
+    }
+  }
+  // Otherwise: distance to the nearest ring boundary segment.
+  double dmin = 0.0;
+  auto ring_coords = poly_coords;
+  for (int32_t r = 0; r < poly_num_rings; r++) {
+    const auto ring_num_coords = poly_ring_sizes[r] * 2;
+    const auto ring_coords_size = ring_num_coords * compression_unit_size(ic);
+    const double d = geodesic_point_coords_meters(
+        px, py, ring_coords, ring_coords_size, ic, osr, /*closed=*/true);
+    if (r == 0 || d < dmin) {
+      dmin = d;
+    }
+    ring_coords += ring_coords_size;
+  }
+  return dmin;
+}
+
+EXTENSION_NOINLINE
+double ST_Distance_Point_Polygon_Geodesic(int8_t* p,
+                                          int64_t psize,
+                                          int8_t* poly_coords,
+                                          int64_t poly_coords_size,
+                                          int32_t* poly_ring_sizes,
+                                          int64_t poly_num_rings,
+                                          int32_t ic1,
+                                          int32_t isr1,
+                                          int32_t ic2,
+                                          int32_t isr2,
+                                          int32_t osr) {
+  Point2D const pt = get_point(p, 0, ic1, 4326, 4326);
+  return geodesic_point_polygon_meters(
+      pt.x, pt.y, poly_coords, poly_ring_sizes, poly_num_rings, ic2, 4326);
+}
+
+EXTENSION_INLINE
+double ST_Distance_Polygon_Point_Geodesic(int8_t* poly_coords,
+                                          int64_t poly_coords_size,
+                                          int32_t* poly_ring_sizes,
+                                          int64_t poly_num_rings,
+                                          int8_t* p,
+                                          int64_t psize,
+                                          int32_t ic1,
+                                          int32_t isr1,
+                                          int32_t ic2,
+                                          int32_t isr2,
+                                          int32_t osr) {
+  return ST_Distance_Point_Polygon_Geodesic(
+      p, psize, poly_coords, poly_coords_size, poly_ring_sizes, poly_num_rings, ic2, isr2, ic1, isr1, osr);
+}
+
+EXTENSION_NOINLINE
+double ST_Distance_Point_MultiPolygon_Geodesic(int8_t* p,
+                                               int64_t psize,
+                                               int8_t* mpoly_coords,
+                                               int64_t mpoly_coords_size,
+                                               int32_t* mpoly_ring_sizes,
+                                               int64_t mpoly_num_rings,
+                                               int32_t* mpoly_poly_sizes_in,
+                                               int64_t mpoly_num_polys,
+                                               int32_t ic1,
+                                               int32_t isr1,
+                                               int32_t ic2,
+                                               int32_t isr2,
+                                               int32_t osr) {
+  if (mpoly_num_polys <= 0) {
+    return 0.0;
+  }
+  Point2D const pt = get_point(p, 0, ic1, 4326, 4326);
+  auto mpoly_poly_sizes = reinterpret_cast<int32_t*>(mpoly_poly_sizes_in);
+  auto next_poly_coords = mpoly_coords;
+  auto next_poly_ring_sizes = reinterpret_cast<int32_t*>(mpoly_ring_sizes);
+  double dmin = 0.0;
+  for (int32_t poly = 0; poly < mpoly_num_polys; poly++) {
+    auto poly_coords = next_poly_coords;
+    auto poly_ring_sizes = next_poly_ring_sizes;
+    auto poly_num_rings = mpoly_poly_sizes[poly];
+    int32_t poly_num_coords = 0;
+    for (int32_t ring = 0; ring < poly_num_rings; ring++) {
+      poly_num_coords += 2 * *next_poly_ring_sizes++;
+    }
+    next_poly_coords += poly_num_coords * compression_unit_size(ic2);
+    const double d = geodesic_point_polygon_meters(
+        pt.x, pt.y, poly_coords, poly_ring_sizes, poly_num_rings, ic2, 4326);
+    if (poly == 0 || d < dmin) {
+      dmin = d;
+      if (dmin == 0.0) {
+        return 0.0;
+      }
+    }
+  }
+  return dmin;
+}
+
+EXTENSION_INLINE
+double ST_Distance_MultiPolygon_Point_Geodesic(int8_t* mpoly_coords,
+                                               int64_t mpoly_coords_size,
+                                               int32_t* mpoly_ring_sizes,
+                                               int64_t mpoly_num_rings,
+                                               int32_t* mpoly_poly_sizes,
+                                               int64_t mpoly_num_polys,
+                                               int8_t* p,
+                                               int64_t psize,
+                                               int32_t ic1,
+                                               int32_t isr1,
+                                               int32_t ic2,
+                                               int32_t isr2,
+                                               int32_t osr) {
+  return ST_Distance_Point_MultiPolygon_Geodesic(p,
+                                               psize,
+                                               mpoly_coords,
+                                               mpoly_coords_size,
+                                               mpoly_ring_sizes,
+                                               mpoly_num_rings,
+                                               mpoly_poly_sizes,
+                                               mpoly_num_polys,
+                                               ic2,
+                                               isr2,
+                                               ic1,
+                                               isr1,
+                                               osr);
+}
+
+// Min distance between a linestring's segments and a polygon's ring segments;
+// 0 if any linestring vertex lands inside the polygon.
+DEVICE ALWAYS_INLINE double geodesic_linestring_polygon_meters(
+    int8_t* l,
+    int64_t lsize,
+    int8_t* poly_coords,
+    int32_t* poly_ring_sizes,
+    int32_t poly_num_rings,
+    int32_t ic1,
+    int32_t ic2,
+    int32_t osr) {
+  const auto l_num_coords = lsize / compression_unit_size(ic1);
+  // Any vertex inside the polygon -> 0.
+  const auto ext_num_coords = poly_ring_sizes[0] * 2;
+  for (int32_t i = 0; i < l_num_coords; i += 2) {
+    const Point2D v = get_point(l, i, ic1, osr, osr);
+    if (point_in_polygon_winding_number<double, EdgeBehavior::kExcludePointOnEdge>(
+            poly_coords, ext_num_coords, v.x, v.y, ic2, osr, osr)) {
+      bool in_hole = false;
+      auto ring_coords = poly_coords + ext_num_coords * compression_unit_size(ic2);
+      for (int32_t r = 1; r < poly_num_rings && !in_hole; r++) {
+        const auto ring_num_coords = poly_ring_sizes[r] * 2;
+        in_hole = point_in_polygon_winding_number<double,
+                                                  EdgeBehavior::kExcludePointOnEdge>(
+            ring_coords, ring_num_coords, v.x, v.y, ic2, osr, osr);
+        ring_coords += ring_num_coords * compression_unit_size(ic2);
+      }
+      if (!in_hole) {
+        return 0.0;
+      }
+    }
+  }
+  // Min over segment pairs.
+  double dmin = 0.0;
+  auto ring_coords = poly_coords;
+  for (int32_t r = 0; r < poly_num_rings; r++) {
+    const auto ring_num_coords = poly_ring_sizes[r] * 2;
+    const auto ring_coords_size = ring_num_coords * compression_unit_size(ic2);
+    const double d = geodesic_coords_coords_meters(l,
+                                                 lsize,
+                                                 ic1,
+                                                 ring_coords,
+                                                 ring_coords_size,
+                                                 ic2,
+                                                 osr,
+                                                 /*closed1=*/false,
+                                                 /*closed2=*/true);
+    if (r == 0 || d < dmin) {
+      dmin = d;
+      if (dmin == 0.0) {
+        return 0.0;
+      }
+    }
+    ring_coords += ring_coords_size;
+  }
+  return dmin;
+}
+
+EXTENSION_NOINLINE
+double ST_Distance_LineString_Polygon_Geodesic(int8_t* l,
+                                               int64_t lsize,
+                                               int8_t* poly_coords,
+                                               int64_t poly_coords_size,
+                                               int32_t* poly_ring_sizes,
+                                               int64_t poly_num_rings,
+                                               int32_t ic1,
+                                               int32_t isr1,
+                                               int32_t ic2,
+                                               int32_t isr2,
+                                               int32_t osr) {
+  return geodesic_linestring_polygon_meters(
+      l, lsize, poly_coords, poly_ring_sizes, poly_num_rings, ic1, ic2, 4326);
+}
+
+EXTENSION_INLINE
+double ST_Distance_Polygon_LineString_Geodesic(int8_t* poly_coords,
+                                               int64_t poly_coords_size,
+                                               int32_t* poly_ring_sizes,
+                                               int64_t poly_num_rings,
+                                               int8_t* l,
+                                               int64_t lsize,
+                                               int32_t ic1,
+                                               int32_t isr1,
+                                               int32_t ic2,
+                                               int32_t isr2,
+                                               int32_t osr) {
+  return ST_Distance_LineString_Polygon_Geodesic(
+      l, lsize, poly_coords, poly_coords_size, poly_ring_sizes, poly_num_rings, ic2, isr2, ic1, isr1, osr);
+}
+
+EXTENSION_NOINLINE
+double ST_Distance_LineString_MultiPolygon_Geodesic(int8_t* l,
+                                                    int64_t lsize,
+                                                    int8_t* mpoly_coords,
+                                                    int64_t mpoly_coords_size,
+                                                    int32_t* mpoly_ring_sizes,
+                                                    int64_t mpoly_num_rings,
+                                                    int32_t* mpoly_poly_sizes_in,
+                                                    int64_t mpoly_num_polys,
+                                                    int32_t ic1,
+                                                    int32_t isr1,
+                                                    int32_t ic2,
+                                                    int32_t isr2,
+                                                    int32_t osr) {
+  if (mpoly_num_polys <= 0) {
+    return 0.0;
+  }
+  auto mpoly_poly_sizes = reinterpret_cast<int32_t*>(mpoly_poly_sizes_in);
+  auto next_poly_coords = mpoly_coords;
+  auto next_poly_ring_sizes = reinterpret_cast<int32_t*>(mpoly_ring_sizes);
+  double dmin = 0.0;
+  for (int32_t poly = 0; poly < mpoly_num_polys; poly++) {
+    auto poly_coords = next_poly_coords;
+    auto poly_ring_sizes = next_poly_ring_sizes;
+    auto poly_num_rings = mpoly_poly_sizes[poly];
+    int32_t poly_num_coords = 0;
+    for (int32_t ring = 0; ring < poly_num_rings; ring++) {
+      poly_num_coords += 2 * *next_poly_ring_sizes++;
+    }
+    next_poly_coords += poly_num_coords * compression_unit_size(ic2);
+    const double d = geodesic_linestring_polygon_meters(
+        l, lsize, poly_coords, poly_ring_sizes, poly_num_rings, ic1, ic2, 4326);
+    if (poly == 0 || d < dmin) {
+      dmin = d;
+      if (dmin == 0.0) {
+        return 0.0;
+      }
+    }
+  }
+  return dmin;
+}
+
+EXTENSION_INLINE
+double ST_Distance_MultiPolygon_LineString_Geodesic(int8_t* mpoly_coords,
+                                                    int64_t mpoly_coords_size,
+                                                    int32_t* mpoly_ring_sizes,
+                                                    int64_t mpoly_num_rings,
+                                                    int32_t* mpoly_poly_sizes,
+                                                    int64_t mpoly_num_polys,
+                                                    int8_t* l,
+                                                    int64_t lsize,
+                                                    int32_t ic1,
+                                                    int32_t isr1,
+                                                    int32_t ic2,
+                                                    int32_t isr2,
+                                                    int32_t osr) {
+  return ST_Distance_LineString_MultiPolygon_Geodesic(l,
+                                                    lsize,
+                                                    mpoly_coords,
+                                                    mpoly_coords_size,
+                                                    mpoly_ring_sizes,
+                                                    mpoly_num_rings,
+                                                    mpoly_poly_sizes,
+                                                    mpoly_num_polys,
+                                                    ic2,
+                                                    isr2,
+                                                    ic1,
+                                                    isr1,
+                                                    osr);
+}
+
+// Min distance between two polygons: 0 when they overlap (vertex containment
+// either way, or any pair of ring segments crossing on the sphere).
+DEVICE ALWAYS_INLINE double geodesic_polygon_polygon_meters(
+    int8_t* poly1_coords,
+    int32_t* poly1_ring_sizes,
+    int32_t poly1_num_rings,
+    int8_t* poly2_coords,
+    int32_t* poly2_ring_sizes,
+    int32_t poly2_num_rings,
+    int32_t ic1,
+    int32_t ic2,
+    int32_t osr) {
+  if (poly1_num_rings <= 0 || poly2_num_rings <= 0) {
+    return 0.0;
+  }
+  // Vertex containment in each direction.
+  const auto p1_ext_num_coords = poly1_ring_sizes[0] * 2;
+  for (int32_t i = 0; i < p1_ext_num_coords; i += 2) {
+    const Point2D v = get_point(poly1_coords, i, ic1, osr, osr);
+    if (geodesic_point_polygon_meters(
+            v.x, v.y, poly2_coords, poly2_ring_sizes, poly2_num_rings, ic2, osr) ==
+        0.0) {
+      return 0.0;
+    }
+  }
+  const auto p2_ext_num_coords = poly2_ring_sizes[0] * 2;
+  for (int32_t i = 0; i < p2_ext_num_coords; i += 2) {
+    const Point2D v = get_point(poly2_coords, i, ic2, osr, osr);
+    if (geodesic_point_polygon_meters(
+            v.x, v.y, poly1_coords, poly1_ring_sizes, poly1_num_rings, ic1, osr) ==
+        0.0) {
+      return 0.0;
+    }
+  }
+  // Min over ring-segment pairs (crossing segments return 0).
+  double dmin = 0.0;
+  bool first = true;
+  auto ring1 = poly1_coords;
+  for (int32_t r1 = 0; r1 < poly1_num_rings; r1++) {
+    const auto r1_size = poly1_ring_sizes[r1] * 2 * compression_unit_size(ic1);
+    auto ring2 = poly2_coords;
+    for (int32_t r2 = 0; r2 < poly2_num_rings; r2++) {
+      const auto r2_size = poly2_ring_sizes[r2] * 2 * compression_unit_size(ic2);
+      const double d = geodesic_coords_coords_meters(ring1,
+                                                   r1_size,
+                                                   ic1,
+                                                   ring2,
+                                                   r2_size,
+                                                   ic2,
+                                                   osr,
+                                                   /*closed1=*/true,
+                                                   /*closed2=*/true);
+      if (first || d < dmin) {
+        dmin = d;
+        first = false;
+        if (dmin == 0.0) {
+          return 0.0;
+        }
+      }
+      ring2 += r2_size;
+    }
+    ring1 += r1_size;
+  }
+  return dmin;
+}
+
+// Iterate the polygons of a multipolygon argument, evaluating a per-polygon
+// distance predicate; returns the minimum.
+#define GEODESIC_FOREACH_MPOLY_POLY(mpoly_coords,                                   \
+                                  mpoly_num_rings,                                  \
+                                  mpoly_num_polys,                                  \
+                                  mpoly_ring_sizes_in,                              \
+                                  mpoly_poly_sizes_in,                              \
+                                  ic,                                               \
+                                  poly_coords_var,                                  \
+                                  poly_ring_sizes_var,                              \
+                                  poly_num_rings_var,                               \
+                                  body)                                             \
+  {                                                                                 \
+    auto _mpoly_poly_sizes = reinterpret_cast<int32_t*>(mpoly_poly_sizes_in);       \
+    auto next_poly_coords = mpoly_coords;                                           \
+    auto next_poly_ring_sizes =                                                     \
+        reinterpret_cast<int32_t*>(mpoly_ring_sizes_in);                            \
+    for (int32_t _poly = 0; _poly < mpoly_num_polys; _poly++) {                     \
+      poly_coords_var = next_poly_coords;                                           \
+      poly_ring_sizes_var = next_poly_ring_sizes;                                   \
+      poly_num_rings_var = _mpoly_poly_sizes[_poly];                                \
+      int32_t _poly_num_coords = 0;                                                 \
+      for (int32_t _ring = 0; _ring < poly_num_rings_var; _ring++) {                \
+        _poly_num_coords += 2 * *next_poly_ring_sizes++;                            \
+      }                                                                             \
+      next_poly_coords += _poly_num_coords * compression_unit_size(ic);             \
+      body                                                                          \
+    }                                                                               \
+  }
+
+EXTENSION_NOINLINE
+double ST_Distance_Polygon_Polygon_Geodesic(int8_t* poly1_coords,
+                                            int64_t poly1_coords_size,
+                                            int32_t* poly1_ring_sizes,
+                                            int64_t poly1_num_rings,
+                                            int8_t* poly2_coords,
+                                            int64_t poly2_coords_size,
+                                            int32_t* poly2_ring_sizes,
+                                            int64_t poly2_num_rings,
+                                            int32_t ic1,
+                                            int32_t isr1,
+                                            int32_t ic2,
+                                            int32_t isr2,
+                                            int32_t osr) {
+  return geodesic_polygon_polygon_meters(poly1_coords,
+                                         poly1_ring_sizes,
+                                         poly1_num_rings,
+                                         poly2_coords,
+                                         poly2_ring_sizes,
+                                         poly2_num_rings,
+                                         ic1,
+                                         ic2,
+                                         4326);
+}
+
+DEVICE ALWAYS_INLINE double geodesic_polygon_multipolygon_meters(
+    int8_t* poly_coords,
+    int32_t* poly_ring_sizes,
+    int32_t poly_num_rings,
+    int8_t* mpoly_coords,
+    int32_t* mpoly_ring_sizes_in,
+    int64_t mpoly_num_rings,
+    int32_t* mpoly_poly_sizes_in,
+    int64_t mpoly_num_polys,
+    int32_t ic1,
+    int32_t ic2,
+    int32_t osr) {
+  if (mpoly_num_polys <= 0) {
+    return 0.0;
+  }
+  double dmin = 0.0;
+  int8_t* member_coords;
+  int32_t* member_ring_sizes;
+  int32_t member_num_rings;
+  GEODESIC_FOREACH_MPOLY_POLY(mpoly_coords,
+                              mpoly_num_rings,
+                              mpoly_num_polys,
+                              mpoly_ring_sizes_in,
+                              mpoly_poly_sizes_in,
+                              ic2,
+                              member_coords,
+                              member_ring_sizes,
+                              member_num_rings,
+                              {
+                                const double d = geodesic_polygon_polygon_meters(
+                                    poly_coords,
+                                    poly_ring_sizes,
+                                    poly_num_rings,
+                                    member_coords,
+                                    member_ring_sizes,
+                                    member_num_rings,
+                                    ic1,
+                                    ic2,
+                                    osr);
+                                if (_poly == 0 || d < dmin) {
+                                  dmin = d;
+                                  if (dmin == 0.0) {
+                                    return 0.0;
+                                  }
+                                }
+                              })
+  return dmin;
+}
+
+EXTENSION_NOINLINE
+double ST_Distance_Polygon_MultiPolygon_Geodesic(int8_t* poly_coords,
+                                                 int64_t poly_coords_size,
+                                                 int32_t* poly_ring_sizes,
+                                                 int64_t poly_num_rings,
+                                                 int8_t* mpoly_coords,
+                                                 int64_t mpoly_coords_size,
+                                                 int32_t* mpoly_ring_sizes,
+                                                 int64_t mpoly_num_rings,
+                                                 int32_t* mpoly_poly_sizes,
+                                                 int64_t mpoly_num_polys,
+                                                 int32_t ic1,
+                                                 int32_t isr1,
+                                                 int32_t ic2,
+                                                 int32_t isr2,
+                                                 int32_t osr) {
+  return geodesic_polygon_multipolygon_meters(poly_coords,
+                                              poly_ring_sizes,
+                                              poly_num_rings,
+                                              mpoly_coords,
+                                              mpoly_ring_sizes,
+                                              mpoly_num_rings,
+                                              mpoly_poly_sizes,
+                                              mpoly_num_polys,
+                                              ic1,
+                                              ic2,
+                                              4326);
+}
+
+EXTENSION_INLINE
+double ST_Distance_MultiPolygon_Polygon_Geodesic(int8_t* mpoly_coords,
+                                                 int64_t mpoly_coords_size,
+                                                 int32_t* mpoly_ring_sizes,
+                                                 int64_t mpoly_num_rings,
+                                                 int32_t* mpoly_poly_sizes,
+                                                 int64_t mpoly_num_polys,
+                                                 int8_t* poly_coords,
+                                                 int64_t poly_coords_size,
+                                                 int32_t* poly_ring_sizes,
+                                                 int64_t poly_num_rings,
+                                                 int32_t ic1,
+                                                 int32_t isr1,
+                                                 int32_t ic2,
+                                                 int32_t isr2,
+                                                 int32_t osr) {
+  return ST_Distance_Polygon_MultiPolygon_Geodesic(poly_coords,
+                                                 poly_coords_size,
+                                                 poly_ring_sizes,
+                                                 poly_num_rings,
+                                                 mpoly_coords,
+                                                 mpoly_coords_size,
+                                                 mpoly_ring_sizes,
+                                                 mpoly_num_rings,
+                                                 mpoly_poly_sizes,
+                                                 mpoly_num_polys,
+                                                 ic2,
+                                                 isr2,
+                                                 ic1,
+                                                 isr1,
+                                                 osr);
+}
+
+EXTENSION_NOINLINE
+double ST_Distance_MultiPolygon_MultiPolygon_Geodesic(int8_t* mpoly1_coords,
+                                                      int64_t mpoly1_coords_size,
+                                                      int32_t* mpoly1_ring_sizes,
+                                                      int64_t mpoly1_num_rings,
+                                                      int32_t* mpoly1_poly_sizes,
+                                                      int64_t mpoly1_num_polys,
+                                                      int8_t* mpoly2_coords,
+                                                      int64_t mpoly2_coords_size,
+                                                      int32_t* mpoly2_ring_sizes,
+                                                      int64_t mpoly2_num_rings,
+                                                      int32_t* mpoly2_poly_sizes,
+                                                      int64_t mpoly2_num_polys,
+                                                      int32_t ic1,
+                                                      int32_t isr1,
+                                                      int32_t ic2,
+                                                      int32_t isr2,
+                                                      int32_t osr) {
+  if (mpoly1_num_polys <= 0 || mpoly2_num_polys <= 0) {
+    return 0.0;
+  }
+  double dmin = 0.0;
+  int8_t* member_coords;
+  int32_t* member_ring_sizes;
+  int32_t member_num_rings;
+  GEODESIC_FOREACH_MPOLY_POLY(mpoly1_coords,
+                              mpoly1_num_rings,
+                              mpoly1_num_polys,
+                              mpoly1_ring_sizes,
+                              mpoly1_poly_sizes,
+                              ic1,
+                              member_coords,
+                              member_ring_sizes,
+                              member_num_rings,
+                              {
+                                const double d = geodesic_polygon_multipolygon_meters(
+                                    member_coords,
+                                    member_ring_sizes,
+                                    member_num_rings,
+                                    mpoly2_coords,
+                                    mpoly2_ring_sizes,
+                                    mpoly2_num_rings,
+                                    mpoly2_poly_sizes,
+                                    mpoly2_num_polys,
+                                    ic1,
+                                    ic2,
+                                    4326);
+                                if (_poly == 0 || d < dmin) {
+                                  dmin = d;
+                                  if (dmin == 0.0) {
+                                    return 0.0;
+                                  }
+                                }
+                              })
+  return dmin;
 }
 
 EXTENSION_INLINE
@@ -3381,6 +4339,490 @@ bool ST_DWithin_Point_Point_Geodesic(int8_t* p1,
   auto dist_meters =
       ST_Distance_Point_Point_Geodesic(p1, p1size, p2, p2size, ic1, isr1, ic2, isr2, osr);
   return (dist_meters <= distance_within);
+}
+
+EXTENSION_NOINLINE
+bool ST_DWithin_Point_LineString_Geodesic(int8_t* p,
+                                          int64_t psize,
+                                          int8_t* l,
+                                          int64_t lsize,
+                                          double* l2bounds,
+                                          int64_t l2bounds_size,
+                                          int32_t ic1,
+                                          int32_t isr1,
+                                          int32_t ic2,
+                                          int32_t isr2,
+                                          int32_t osr,
+                                          double distance_within) {
+  return ST_Distance_Point_LineString_Geodesic(
+             p, psize, l, lsize, ic1, isr1, ic2, isr2, osr) <= distance_within;
+}
+
+EXTENSION_INLINE
+bool ST_DWithin_LineString_Point_Geodesic(int8_t* l,
+                                          int64_t lsize,
+                                          double* lbounds,
+                                          int64_t lbounds_size,
+                                          int8_t* p,
+                                          int64_t psize,
+                                          int32_t ic1,
+                                          int32_t isr1,
+                                          int32_t ic2,
+                                          int32_t isr2,
+                                          int32_t osr,
+                                          double distance_within) {
+  return ST_DWithin_Point_LineString_Geodesic(p,
+                                              psize,
+                                              l,
+                                              lsize,
+                                              lbounds,
+                                              lbounds_size,
+                                              ic2,
+                                              isr2,
+                                              ic1,
+                                              isr1,
+                                              osr,
+                                              distance_within);
+}
+
+EXTENSION_NOINLINE
+bool ST_DWithin_Point_Polygon_Geodesic(int8_t* p,
+                                          int64_t psize,
+                                          int8_t* poly_coords,
+                                          int64_t poly_coords_size,
+                                          int32_t* poly_ring_sizes,
+                                          int64_t poly_num_rings,
+                                          double* poly_bounds,
+                                          int64_t poly_bounds_size,
+                                          int32_t ic1,
+                                          int32_t isr1,
+                                          int32_t ic2,
+                                          int32_t isr2,
+                                          int32_t osr,
+                                          double distance_within) {
+  return ST_Distance_Point_Polygon_Geodesic(p,
+                                          psize,
+                                          poly_coords,
+                                          poly_coords_size,
+                                          poly_ring_sizes,
+                                          poly_num_rings,
+                                          ic1,
+                                          isr1,
+                                          ic2,
+                                          isr2,
+                                          osr) <= distance_within;
+}
+
+EXTENSION_INLINE
+bool ST_DWithin_Polygon_Point_Geodesic(int8_t* poly_coords,
+                                          int64_t poly_coords_size,
+                                          int32_t* poly_ring_sizes,
+                                          int64_t poly_num_rings,
+                                          double* poly_bounds,
+                                          int64_t poly_bounds_size,
+                                          int8_t* p,
+                                          int64_t psize,
+                                          int32_t ic1,
+                                          int32_t isr1,
+                                          int32_t ic2,
+                                          int32_t isr2,
+                                          int32_t osr,
+                                          double distance_within) {
+  return ST_DWithin_Point_Polygon_Geodesic(p,
+                                         psize,
+                                         poly_coords,
+                                         poly_coords_size,
+                                         poly_ring_sizes,
+                                         poly_num_rings,
+                                         poly_bounds,
+                                         poly_bounds_size,
+                                         ic2,
+                                         isr2,
+                                         ic1,
+                                         isr1,
+                                         osr,
+                                         distance_within);
+}
+
+EXTENSION_NOINLINE
+bool ST_DWithin_Point_MultiPolygon_Geodesic(int8_t* p,
+                                          int64_t psize,
+                                          int8_t* mpoly_coords,
+                                          int64_t mpoly_coords_size,
+                                          int32_t* mpoly_ring_sizes,
+                                          int64_t mpoly_num_rings,
+                                          int32_t* mpoly_poly_sizes,
+                                          int64_t mpoly_num_polys,
+                                          double* mpoly_bounds,
+                                          int64_t mpoly_bounds_size,
+                                          int32_t ic1,
+                                          int32_t isr1,
+                                          int32_t ic2,
+                                          int32_t isr2,
+                                          int32_t osr,
+                                          double distance_within) {
+  return ST_Distance_Point_MultiPolygon_Geodesic(p,
+                                               psize,
+                                               mpoly_coords,
+                                               mpoly_coords_size,
+                                               mpoly_ring_sizes,
+                                               mpoly_num_rings,
+                                               mpoly_poly_sizes,
+                                               mpoly_num_polys,
+                                               ic1,
+                                               isr1,
+                                               ic2,
+                                               isr2,
+                                               osr) <= distance_within;
+}
+
+EXTENSION_INLINE
+bool ST_DWithin_MultiPolygon_Point_Geodesic(int8_t* mpoly_coords,
+                                          int64_t mpoly_coords_size,
+                                          int32_t* mpoly_ring_sizes,
+                                          int64_t mpoly_num_rings,
+                                          int32_t* mpoly_poly_sizes,
+                                          int64_t mpoly_num_polys,
+                                          double* mpoly_bounds,
+                                          int64_t mpoly_bounds_size,
+                                          int8_t* p,
+                                          int64_t psize,
+                                          int32_t ic1,
+                                          int32_t isr1,
+                                          int32_t ic2,
+                                          int32_t isr2,
+                                          int32_t osr,
+                                          double distance_within) {
+  return ST_DWithin_Point_MultiPolygon_Geodesic(p,
+                                              psize,
+                                              mpoly_coords,
+                                              mpoly_coords_size,
+                                              mpoly_ring_sizes,
+                                              mpoly_num_rings,
+                                              mpoly_poly_sizes,
+                                              mpoly_num_polys,
+                                              mpoly_bounds,
+                                              mpoly_bounds_size,
+                                              ic2,
+                                              isr2,
+                                              ic1,
+                                              isr1,
+                                              osr,
+                                              distance_within);
+}
+
+EXTENSION_NOINLINE
+bool ST_DWithin_LineString_LineString_Geodesic(int8_t* l1,
+                                          int64_t l1size,
+                                          double* l1bounds,
+                                          int64_t l1bounds_size,
+                                          int8_t* l2,
+                                          int64_t l2size,
+                                          double* l2bounds,
+                                          int64_t l2bounds_size,
+                                          int32_t ic1,
+                                          int32_t isr1,
+                                          int32_t ic2,
+                                          int32_t isr2,
+                                          int32_t osr,
+                                          double distance_within) {
+  return ST_Distance_LineString_LineString_Geodesic(
+             l1, l1size, l2, l2size, ic1, isr1, ic2, isr2, osr) <= distance_within;
+}
+
+EXTENSION_NOINLINE
+bool ST_DWithin_LineString_Polygon_Geodesic(int8_t* l,
+                                          int64_t lsize,
+                                          double* l1bounds,
+                                          int64_t l1bounds_size,
+                                          int8_t* poly_coords,
+                                          int64_t poly_coords_size,
+                                          int32_t* poly_ring_sizes,
+                                          int64_t poly_num_rings,
+                                          double* poly_bounds,
+                                          int64_t poly_bounds_size,
+                                          int32_t ic1,
+                                          int32_t isr1,
+                                          int32_t ic2,
+                                          int32_t isr2,
+                                          int32_t osr,
+                                          double distance_within) {
+  return ST_Distance_LineString_Polygon_Geodesic(l,
+                                               lsize,
+                                               poly_coords,
+                                               poly_coords_size,
+                                               poly_ring_sizes,
+                                               poly_num_rings,
+                                               ic1,
+                                               isr1,
+                                               ic2,
+                                               isr2,
+                                               osr) <= distance_within;
+}
+
+EXTENSION_INLINE
+bool ST_DWithin_Polygon_LineString_Geodesic(int8_t* poly_coords,
+                                          int64_t poly_coords_size,
+                                          int32_t* poly_ring_sizes,
+                                          int64_t poly_num_rings,
+                                          double* poly_bounds,
+                                          int64_t poly_bounds_size,
+                                          int8_t* l,
+                                          int64_t lsize,
+                                          double* l2bounds,
+                                          int64_t l2bounds_size,
+                                          int32_t ic1,
+                                          int32_t isr1,
+                                          int32_t ic2,
+                                          int32_t isr2,
+                                          int32_t osr,
+                                          double distance_within) {
+  return ST_DWithin_LineString_Polygon_Geodesic(l,
+                                              lsize,
+                                              l2bounds,
+                                              l2bounds_size,
+                                              poly_coords,
+                                              poly_coords_size,
+                                              poly_ring_sizes,
+                                              poly_num_rings,
+                                              poly_bounds,
+                                              poly_bounds_size,
+                                              ic2,
+                                              isr2,
+                                              ic1,
+                                              isr1,
+                                              osr,
+                                              distance_within);
+}
+
+EXTENSION_NOINLINE
+bool ST_DWithin_LineString_MultiPolygon_Geodesic(int8_t* l,
+                                          int64_t lsize,
+                                          double* l1bounds,
+                                          int64_t l1bounds_size,
+                                          int8_t* mpoly_coords,
+                                          int64_t mpoly_coords_size,
+                                          int32_t* mpoly_ring_sizes,
+                                          int64_t mpoly_num_rings,
+                                          int32_t* mpoly_poly_sizes,
+                                          int64_t mpoly_num_polys,
+                                          double* mpoly_bounds,
+                                          int64_t mpoly_bounds_size,
+                                          int32_t ic1,
+                                          int32_t isr1,
+                                          int32_t ic2,
+                                          int32_t isr2,
+                                          int32_t osr,
+                                          double distance_within) {
+  return ST_Distance_LineString_MultiPolygon_Geodesic(l,
+                                                    lsize,
+                                                    mpoly_coords,
+                                                    mpoly_coords_size,
+                                                    mpoly_ring_sizes,
+                                                    mpoly_num_rings,
+                                                    mpoly_poly_sizes,
+                                                    mpoly_num_polys,
+                                                    ic1,
+                                                    isr1,
+                                                    ic2,
+                                                    isr2,
+                                                    osr) <= distance_within;
+}
+
+EXTENSION_INLINE
+bool ST_DWithin_MultiPolygon_LineString_Geodesic(int8_t* mpoly_coords,
+                                          int64_t mpoly_coords_size,
+                                          int32_t* mpoly_ring_sizes,
+                                          int64_t mpoly_num_rings,
+                                          int32_t* mpoly_poly_sizes,
+                                          int64_t mpoly_num_polys,
+                                          double* mpoly_bounds,
+                                          int64_t mpoly_bounds_size,
+                                          int8_t* l,
+                                          int64_t lsize,
+                                          double* l2bounds,
+                                          int64_t l2bounds_size,
+                                          int32_t ic1,
+                                          int32_t isr1,
+                                          int32_t ic2,
+                                          int32_t isr2,
+                                          int32_t osr,
+                                          double distance_within) {
+  return ST_DWithin_LineString_MultiPolygon_Geodesic(l,
+                                                   lsize,
+                                                   l2bounds,
+                                                   l2bounds_size,
+                                                   mpoly_coords,
+                                                   mpoly_coords_size,
+                                                   mpoly_ring_sizes,
+                                                   mpoly_num_rings,
+                                                   mpoly_poly_sizes,
+                                                   mpoly_num_polys,
+                                                   mpoly_bounds,
+                                                   mpoly_bounds_size,
+                                                   ic2,
+                                                   isr2,
+                                                   ic1,
+                                                   isr1,
+                                                   osr,
+                                                   distance_within);
+}
+
+EXTENSION_NOINLINE
+bool ST_DWithin_Polygon_Polygon_Geodesic(int8_t* poly1_coords,
+                                          int64_t poly1_coords_size,
+                                          int32_t* poly1_ring_sizes,
+                                          int64_t poly1_num_rings,
+                                          double* poly1_bounds,
+                                          int64_t poly1_bounds_size,
+                                          int8_t* poly2_coords,
+                                          int64_t poly2_coords_size,
+                                          int32_t* poly2_ring_sizes,
+                                          int64_t poly2_num_rings,
+                                          double* poly2_bounds,
+                                          int64_t poly2_bounds_size,
+                                          int32_t ic1,
+                                          int32_t isr1,
+                                          int32_t ic2,
+                                          int32_t isr2,
+                                          int32_t osr,
+                                          double distance_within) {
+  return ST_Distance_Polygon_Polygon_Geodesic(poly1_coords,
+                                            poly1_coords_size,
+                                            poly1_ring_sizes,
+                                            poly1_num_rings,
+                                            poly2_coords,
+                                            poly2_coords_size,
+                                            poly2_ring_sizes,
+                                            poly2_num_rings,
+                                            ic1,
+                                            isr1,
+                                            ic2,
+                                            isr2,
+                                            osr) <= distance_within;
+}
+
+EXTENSION_NOINLINE
+bool ST_DWithin_Polygon_MultiPolygon_Geodesic(int8_t* poly_coords,
+                                          int64_t poly_coords_size,
+                                          int32_t* poly_ring_sizes,
+                                          int64_t poly_num_rings,
+                                          double* poly_bounds,
+                                          int64_t poly_bounds_size,
+                                          int8_t* mpoly_coords,
+                                          int64_t mpoly_coords_size,
+                                          int32_t* mpoly_ring_sizes,
+                                          int64_t mpoly_num_rings,
+                                          int32_t* mpoly_poly_sizes,
+                                          int64_t mpoly_num_polys,
+                                          double* mpoly_bounds,
+                                          int64_t mpoly_bounds_size,
+                                          int32_t ic1,
+                                          int32_t isr1,
+                                          int32_t ic2,
+                                          int32_t isr2,
+                                          int32_t osr,
+                                          double distance_within) {
+  return ST_Distance_Polygon_MultiPolygon_Geodesic(poly_coords,
+                                                 poly_coords_size,
+                                                 poly_ring_sizes,
+                                                 poly_num_rings,
+                                                 mpoly_coords,
+                                                 mpoly_coords_size,
+                                                 mpoly_ring_sizes,
+                                                 mpoly_num_rings,
+                                                 mpoly_poly_sizes,
+                                                 mpoly_num_polys,
+                                                 ic1,
+                                                 isr1,
+                                                 ic2,
+                                                 isr2,
+                                                 osr) <= distance_within;
+}
+
+EXTENSION_INLINE
+bool ST_DWithin_MultiPolygon_Polygon_Geodesic(int8_t* mpoly_coords,
+                                          int64_t mpoly_coords_size,
+                                          int32_t* mpoly_ring_sizes,
+                                          int64_t mpoly_num_rings,
+                                          int32_t* mpoly_poly_sizes,
+                                          int64_t mpoly_num_polys,
+                                          double* mpoly_bounds,
+                                          int64_t mpoly_bounds_size,
+                                          int8_t* poly_coords,
+                                          int64_t poly_coords_size,
+                                          int32_t* poly_ring_sizes,
+                                          int64_t poly_num_rings,
+                                          double* poly_bounds,
+                                          int64_t poly_bounds_size,
+                                          int32_t ic1,
+                                          int32_t isr1,
+                                          int32_t ic2,
+                                          int32_t isr2,
+                                          int32_t osr,
+                                          double distance_within) {
+  return ST_DWithin_Polygon_MultiPolygon_Geodesic(poly_coords,
+                                                poly_coords_size,
+                                                poly_ring_sizes,
+                                                poly_num_rings,
+                                                poly_bounds,
+                                                poly_bounds_size,
+                                                mpoly_coords,
+                                                mpoly_coords_size,
+                                                mpoly_ring_sizes,
+                                                mpoly_num_rings,
+                                                mpoly_poly_sizes,
+                                                mpoly_num_polys,
+                                                mpoly_bounds,
+                                                mpoly_bounds_size,
+                                                ic2,
+                                                isr2,
+                                                ic1,
+                                                isr1,
+                                                osr,
+                                                distance_within);
+}
+
+EXTENSION_NOINLINE
+bool ST_DWithin_MultiPolygon_MultiPolygon_Geodesic(int8_t* mpoly1_coords,
+                                          int64_t mpoly1_coords_size,
+                                          int32_t* mpoly1_ring_sizes,
+                                          int64_t mpoly1_num_rings,
+                                          int32_t* mpoly1_poly_sizes,
+                                          int64_t mpoly1_num_polys,
+                                          double* mpoly1_bounds,
+                                          int64_t mpoly1_bounds_size,
+                                          int8_t* mpoly2_coords,
+                                          int64_t mpoly2_coords_size,
+                                          int32_t* mpoly2_ring_sizes,
+                                          int64_t mpoly2_num_rings,
+                                          int32_t* mpoly2_poly_sizes,
+                                          int64_t mpoly2_num_polys,
+                                          double* mpoly2_bounds,
+                                          int64_t mpoly2_bounds_size,
+                                          int32_t ic1,
+                                          int32_t isr1,
+                                          int32_t ic2,
+                                          int32_t isr2,
+                                          int32_t osr,
+                                          double distance_within) {
+  return ST_Distance_MultiPolygon_MultiPolygon_Geodesic(mpoly1_coords,
+                                                      mpoly1_coords_size,
+                                                      mpoly1_ring_sizes,
+                                                      mpoly1_num_rings,
+                                                      mpoly1_poly_sizes,
+                                                      mpoly1_num_polys,
+                                                      mpoly2_coords,
+                                                      mpoly2_coords_size,
+                                                      mpoly2_ring_sizes,
+                                                      mpoly2_num_rings,
+                                                      mpoly2_poly_sizes,
+                                                      mpoly2_num_polys,
+                                                      ic1,
+                                                      isr1,
+                                                      ic2,
+                                                      isr2,
+                                                      osr) <= distance_within;
 }
 
 EXTENSION_INLINE

@@ -2066,6 +2066,35 @@ TEST(GeoSpatial, Math) {
             R"(SELECT ST_Distance(ST_Transform(ST_GeomFromText('POINT(-118.4079 33.9434)', 4326), 900913), ST_Transform(ST_GeomFromText('POINT(2.5559 49.0083)', 4326), 900913));)",
             dt)),
         static_cast<double>(10000.0));
+    // Geodesic distance between a point geography and a linestring geography:
+    // one degree of latitude, ~111226 m
+    ASSERT_NEAR(
+        static_cast<double>(111226.0),
+        v<double>(run_simple_agg(
+            R"(SELECT ST_Distance(ST_GeogFromText('POINT(0 1)', 4326), ST_GeogFromText('LINESTRING(-1 0, 1 0)', 4326));)",
+            dt)),
+        static_cast<double>(300.0));
+    // Geodesic distance between two linestring geographies: crossing lines
+    ASSERT_NEAR(
+        static_cast<double>(0.0),
+        v<double>(run_simple_agg(
+            R"(SELECT ST_Distance(ST_GeogFromText('LINESTRING(-1 -1, 1 1)', 4326), ST_GeogFromText('LINESTRING(-1 1, 1 -1)', 4326));)",
+            dt)),
+        static_cast<double>(0.01));
+    // Geodesic distance between a point inside a polygon geography: zero
+    ASSERT_NEAR(
+        static_cast<double>(0.0),
+        v<double>(run_simple_agg(
+            R"(SELECT ST_Distance(ST_GeogFromText('POINT(0.5 0.5)', 4326), ST_GeogFromText('POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))', 4326));)",
+            dt)),
+        static_cast<double>(0.01));
+    // Geodesic distance between a point outside a polygon geography: ~1 degree
+    ASSERT_NEAR(
+        static_cast<double>(111226.0),
+        v<double>(run_simple_agg(
+            R"(SELECT ST_Distance(ST_GeogFromText('POINT(0 2)', 4326), ST_GeogFromText('POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))', 4326));)",
+            dt)),
+        static_cast<double>(300.0));
 
     // ST_Length
     // Cartesian length of a planar path
@@ -2087,6 +2116,13 @@ TEST(GeoSpatial, Math) {
             R"(SELECT ST_Length('MULTILINESTRING((1 0, 0 1, -1 0, 0 -1, 1 0),(2 2,2 3))');)",
             dt)),
         static_cast<double>(0.0001));
+    // Geodesic length of a geographic multi path, in meters
+    ASSERT_NEAR(
+        static_cast<double>(2.0 * 111226.0),
+        v<double>(run_simple_agg(
+            R"(SELECT ST_Length(ST_GeogFromText('MULTILINESTRING((0 0, 1 0), (0 1, 0 2))', 4326));)",
+            dt)),
+        static_cast<double>(600.0));
 
     // ST_Perimeter
     // Cartesian perimeter of a planar polygon
@@ -2133,6 +2169,20 @@ TEST(GeoSpatial, Math) {
             R"(SELECT ST_Area('MULTIPOLYGON(((1 0, 0 1, -1 0, 0 -1, 1 0), (0.1 0, 0 0.1, -0.1 0, 0 -0.1, 0.1 0)), ((2 0, 0 2, -2 0, 0 -2, 2 0), (0.2 0, 0 0.2, -0.2 0, 0 -0.2, 0.2 0)))');)",
             dt)),
         static_cast<double>(0.0001));
+    // Geodesic area of a 1x1 degree polygon on the equator, in square meters
+    ASSERT_NEAR(
+        static_cast<double>(1.237e10),
+        v<double>(run_simple_agg(
+            R"(SELECT ST_Area(ST_GeogFromText('POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))', 4326));)",
+            dt)),
+        static_cast<double>(3e7));
+    // Geodesic area of a multipolygon geography, in square meters
+    ASSERT_NEAR(
+        static_cast<double>(2.0 * 1.237e10),
+        v<double>(run_simple_agg(
+            R"(SELECT ST_Area(ST_GeogFromText('MULTIPOLYGON(((0 0, 1 0, 1 1, 0 1, 0 0)), ((3 0, 4 0, 4 1, 3 1, 3 0)))', 4326));)",
+            dt)),
+        static_cast<double>(6e7));
 
     // ST_Equals
     ASSERT_EQ(static_cast<int64_t>(1),
@@ -2423,10 +2473,21 @@ TEST(GeoSpatial, Math) {
         v<int64_t>(run_simple_agg(
             R"(SELECT ST_DWithin(ST_GeogFromText('POINT(-118.4079 33.9434)', 4326), ST_GeogFromText('POINT(2.5559 49.0083)', 4326), 9000000.0);)",
             dt)));
-    // Make sure geodesic form of ST_DWithin rejects non-POINT GEOGRAPHYs
+    // Make sure geodesic form of ST_DWithin rejects MULTILINESTRING GEOGRAPHYs
     EXPECT_ANY_THROW(run_simple_agg(
-        R"(SELECT ST_DWithin(ST_GeogFromText('POLYGON((-118.4079 33.9434, -119.4079 32.9434, -117.4079 34.9434))', 4326), ST_GeogFromText('POINT(2.5559 49.0083)', 4326), 9000000.0);)",
+        R"(SELECT ST_DWithin(ST_GeogFromText('MULTILINESTRING((-118.4079 33.9434, -119.4079 32.9434), (-117.4079 34.9434, -116.4079 35.9434))', 4326), ST_GeogFromText('POINT(2.5559 49.0083)', 4326), 9000000.0);)",
         dt));
+    // Geodesic ST_DWithin over non-point geography pairs
+    ASSERT_EQ(
+        static_cast<int64_t>(1),
+        v<int64_t>(run_simple_agg(
+            R"(SELECT ST_DWithin(ST_GeogFromText('POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))', 4326), ST_GeogFromText('POINT(0 2)', 4326), 112000.0);)",
+            dt)));
+    ASSERT_EQ(
+        static_cast<int64_t>(0),
+        v<int64_t>(run_simple_agg(
+            R"(SELECT ST_DWithin(ST_GeogFromText('POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))', 4326), ST_GeogFromText('POINT(0 2)', 4326), 110000.0);)",
+            dt)));
 
     // ST_DWithin optimization to trim irrelevant heads and tails of very big linestrings
     // Discarding very big linestring if its every segment is too far from buffered bbox
