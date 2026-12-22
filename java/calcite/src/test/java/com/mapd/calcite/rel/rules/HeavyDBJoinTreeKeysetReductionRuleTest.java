@@ -476,6 +476,118 @@ public class HeavyDBJoinTreeKeysetReductionRuleTest {
     return relBuilder.build();
   }
 
+  @Test
+  public void prioritizesFilteredLookupAndRetainsRange() {
+    final RelNode before = lookupGraph(2, true, LARGE_ROW_COUNT, JoinRelType.INNER, false);
+    final RelNode after = optimize(before, HeavyDBJoinTreeKeysetReductionRule.FILTERED_LOOKUPS);
+    final String plan = RelOptUtil.toString(after);
+    assertEquals(before.getRowType(), after.getRowType());
+    assertTrue(plan, plan.contains("table=[[t2]]") && plan.contains("table=[[t1]]"));
+    assertTrue(plan, plan.indexOf("table=[[t2]]") < plan.indexOf("table=[[t1]]"));
+    assertTrue(plan, plan.contains("LogicalFilter(condition=[SEARCH($4,"));
+    assertTrue(plan, plan.contains("LogicalFilter(condition=[=($0, 7)])"));
+    assertTrue(plan, plan.contains("LogicalProject(payload=[$1])"));
+    assertTrue(plan, plan.indexOf("table=[[t1]]") < plan.indexOf("table=[[t3]]"));
+    assertEquals(5, countOccurrences(plan, "LogicalJoin("));
+    assertEquals(2, countOccurrences(plan, "LogicalFilter("));
+    assertFalse(plan, plan.contains("LogicalAggregate("));
+  }
+
+  @Test
+  public void remapsChainedLookupAndKeepsItsEqualityAboveTheJoin() {
+    final RelNode input =
+            lookupGraph(2, true, LARGE_ROW_COUNT, JoinRelType.INNER, false, false, true);
+    final RelNode result = optimize(input, HeavyDBJoinTreeKeysetReductionRule.FILTERED_LOOKUPS);
+    final String plan = RelOptUtil.toString(result);
+    assertEquals(input.getRowType(), result.getRowType());
+    assertTrue(plan, plan.indexOf("table=[[t2]]") < plan.indexOf("table=[[t1]]"));
+    assertTrue(plan, plan.contains("LogicalJoin(condition=[=($2, $7)]"));
+    assertTrue(plan, plan.contains("=($8, 3)"));
+    assertTrue(plan, plan.contains("SEARCH($4,"));
+    assertEquals(2, countOccurrences(plan, "LogicalFilter("));
+  }
+
+  @Test
+  public void respectsProjectionBudgetWithoutGuessingSelectivity() {
+    final RelNode input = lookupGraph(2, true, 200_000_000.0, JoinRelType.INNER, false);
+    final String plan = RelOptUtil.toString(input);
+    assertEquals(plan, RelOptUtil.toString(
+            optimize(input, HeavyDBJoinTreeKeysetReductionRule.filteredLookups(128_000_000L))));
+    assertFalse(plan.equals(RelOptUtil.toString(
+            optimize(input, HeavyDBJoinTreeKeysetReductionRule.filteredLookups(512_000_000L)))));
+    // Fits the row budget, but a single 8-byte slot would exceed 2 GiB.
+    final RelNode tooWide = lookupGraph(2, true, 300_000_000.0, JoinRelType.INNER, false);
+    assertEquals(RelOptUtil.toString(tooWide), RelOptUtil.toString(
+            optimize(tooWide, HeavyDBJoinTreeKeysetReductionRule.filteredLookups(512_000_000L))));
+  }
+
+  @Test
+  public void declinesUnsafeOrUnprofitableLookupMoves() {
+    for (RelNode input : new RelNode[]{
+                 lookupGraph(2, false, LARGE_ROW_COUNT, JoinRelType.INNER, false),
+                 lookupGraph(2, true, LARGE_ROW_COUNT, JoinRelType.INNER, false, true),
+                 lookupGraph(2, true, 800_000_000.0, JoinRelType.INNER, false),
+                 lookupGraph(2, true, null, JoinRelType.INNER, false),
+                 lookupGraph(2, true, LARGE_ROW_COUNT, JoinRelType.INNER, false, false, false, null),
+                 lookupGraph(2, true, LARGE_ROW_COUNT, JoinRelType.INNER, false, false, false, LARGE_ROW_COUNT),
+                 lookupGraph(2, true, LARGE_ROW_COUNT, JoinRelType.LEFT, false),
+                 lookupGraph(2, true, LARGE_ROW_COUNT, JoinRelType.INNER, true),
+                 lookupGraph(1, true, LARGE_ROW_COUNT, JoinRelType.INNER, false),
+                 lookupGraph(0, true, LARGE_ROW_COUNT, JoinRelType.INNER, false)}) {
+      assertEquals(RelOptUtil.toString(input),
+              RelOptUtil.toString(
+                      optimize(input, HeavyDBJoinTreeKeysetReductionRule.FILTERED_LOOKUPS)));
+    }
+  }
+
+  private static RelNode lookupGraph(int filtered, boolean unique, Double rows,
+          JoinRelType firstJoinType, boolean swap) {
+    return lookupGraph(filtered, unique, rows, firstJoinType, swap, false);
+  }
+
+  private static RelNode lookupGraph(int filtered, boolean unique, Double rows,
+          JoinRelType firstJoinType, boolean swap, boolean keepPayload) {
+    return lookupGraph(filtered, unique, rows, firstJoinType, swap, keepPayload, false);
+  }
+
+  private static RelNode lookupGraph(int filtered, boolean unique, Double rows,
+          JoinRelType firstJoinType, boolean swap, boolean keepPayload, boolean chain) {
+    return lookupGraph(filtered, unique, rows, firstJoinType, swap, keepPayload, chain, 4_000_000_000.0);
+  }
+
+  private static RelNode lookupGraph(int filtered, boolean unique, Double rows,
+          JoinRelType firstJoinType, boolean swap, boolean keepPayload, boolean chain,
+          Double driverRows) {
+    final FrameworkConfig config = Frameworks.newConfigBuilder()
+            .defaultSchema(Frameworks.createRootSchema(true)).build();
+    config.getDefaultSchema().add(tableName(0), new TestTable(driverRows, ImmutableList.of()));
+    for (int i = 1; i < 6; ++i) {
+      // Use the second column as the key to check ordinal remapping.
+      config.getDefaultSchema().add(tableName(i), i == filtered
+                      ? new TestTable(rows, unique ? ImmutableList.of(ImmutableBitSet.of(1))
+                                                   : ImmutableList.of())
+                      : new TestTable(LARGE_ROW_COUNT, true));
+    }
+    final RelBuilder rb = RelBuilder.create(config);
+    rb.scan(tableName(0));
+    for (int i = 1; i < 6; ++i) {
+      rb.scan(tableName(i));
+      rb.join(i == 1 ? firstJoinType : JoinRelType.INNER,
+              rb.equals(rb.field(2, 0, chain && i == 4 ? 5 : 0),
+                      rb.field(2, 1, i == filtered ? 1 : 0)));
+    }
+    if (swap) {
+      final List<RexNode> fields = new ArrayList<>(rb.fields());
+      Collections.swap(fields, 3, 4);
+      rb.project(fields);
+    }
+    rb.filter(rb.equals(rb.field(2 * filtered), rb.literal(7)),
+            rb.getRexBuilder().makeBetween(rb.field(3), rb.literal(5), rb.literal(10)),
+            chain ? rb.equals(rb.field(9), rb.literal(3)) : rb.literal(true));
+    rb.project(rb.field(0), rb.field(keepPayload ? 4 : 5), rb.field(11));
+    return rb.build();
+  }
+
   private static RelNode optimize(RelNode rel, RelOptRule rule) {
     final HepProgramBuilder programBuilder = new HepProgramBuilder();
     programBuilder.addRuleInstance(rule);
@@ -518,7 +630,7 @@ public class HeavyDBJoinTreeKeysetReductionRuleTest {
   }
 
   private static class TestTable extends AbstractTable {
-    private final double rowCount;
+    private final Double rowCount;
     private final ImmutableList<ImmutableBitSet> keys;
 
     TestTable(double rowCount, boolean key) {
@@ -526,7 +638,7 @@ public class HeavyDBJoinTreeKeysetReductionRuleTest {
               key ? ImmutableList.of(ImmutableBitSet.of(0)) : ImmutableList.of());
     }
 
-    TestTable(double rowCount, ImmutableList<ImmutableBitSet> keys) {
+    TestTable(Double rowCount, ImmutableList<ImmutableBitSet> keys) {
       this.rowCount = rowCount;
       this.keys = keys;
     }
@@ -541,7 +653,7 @@ public class HeavyDBJoinTreeKeysetReductionRuleTest {
 
     @Override
     public Statistic getStatistic() {
-      return Statistics.of(rowCount, keys);
+      return Statistics.of(rowCount, keys, Collections.emptyList(), Collections.emptyList());
     }
   }
 }

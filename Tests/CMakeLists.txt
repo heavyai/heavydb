@@ -987,6 +987,24 @@ endif()
 add_test(FinalizedDecimalArrowTest FinalizedDecimalArrowTest ${TEST_ARGS})
 list(APPEND SANITY_TEST_PROGRAMS FinalizedDecimalArrowTest)
 
+# The direct QueryRunner catalog has no table statistics. Exercise the
+# key-only materialization with a live statistics provider.
+function(add_filtered_lookup_test name rewrites trust)
+  set(client "python3 '${CMAKE_SOURCE_DIR}/Tests/FilteredLookupServerTest.py'")
+  if(rewrites AND trust)
+    string(APPEND client " --expect-move")
+  endif()
+  add_test(NAME ${name} COMMAND ${CMAKE_COMMAND} -E env
+           BUILD_DIR=${CMAKE_BINARY_DIR} DATA=Tests/tmp "CLIENT_CMD=${client}"
+           ${CMAKE_SOURCE_DIR}/scripts/ci/run_server.sh
+           --enable-experimental-query-rewrites=${rewrites}
+           --trust-unenforced-table-constraints=${trust})
+  set_tests_properties(${name} PROPERTIES RESOURCE_LOCK heavydb_server)
+endfunction()
+add_filtered_lookup_test(FilteredLookupServerTest true true)
+add_filtered_lookup_test(FilteredLookupServerTestDisabled false true)
+add_filtered_lookup_test(FilteredLookupServerTestUntrusted true false)
+
 add_executable(ArrowIpcIntegrationTest ArrowIpcIntegrationTest.cpp)
 target_link_libraries(ArrowIpcIntegrationTest gtest absl::str_format ThriftClient mapd_thrift Logger Shared ${Arrow_LIBRARIES} ${CUDA_LIBRARIES} ${URIPARSER_LIBRARY})
 set(_arrow_ipc_server
