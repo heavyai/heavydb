@@ -18101,6 +18101,49 @@ TEST_F(Select, BitmapMembershipExecutesForNonNullAntiJoin) {
   ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(run_multiple_agg(query, dt), {{1, 1}}));
 }
 
+TEST_F(Select, RankedBitmapProbeKeepsRowIdForTupleResidual) {
+  SKIP_WITH_TEMP_TABLES();
+  constexpr auto dt = ExecutorDeviceType::GPU;
+  SKIP_NO_GPU_P(dt);
+  RankedBitmapHashJoinTestMode ranked;
+  ScopeGuard restore = [normalize = g_enable_join_key_normalization,
+                        retry = g_allow_cpu_retry,
+                        step_retry = g_allow_query_step_cpu_retry,
+                        cache = g_use_query_resultset_cache] {
+    g_enable_join_key_normalization = normalize;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step_retry;
+    g_use_query_resultset_cache = cache;
+    run_ddl_statement("DROP TABLE IF EXISTS ranked_prices;");
+  };
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = g_use_query_resultset_cache = false;
+  run_ddl_statement("DROP TABLE IF EXISTS ranked_prices;");
+  run_ddl_statement(
+      "CREATE TABLE ranked_prices (id INT, k BIGINT, cost DECIMAL(15,2), "
+      "tag INT);");
+  run_multiple_agg(
+      "INSERT INTO ranked_prices VALUES (1,1,2.00,1), (2,1,1.00,2), "
+      "(3,2,5.00,3), (4,2,5.00,2), (5,3,9.00,NULL), (6,4,8.00,4);",
+      ExecutorDeviceType::CPU);
+
+  // The grouped key proves membership, but the tuple still needs both aggregates
+  // from the matching group. Keep the probe key separate from the null-safe pair.
+  const std::string from =
+      " FROM ranked_prices p JOIN (SELECT k, MIN(cost) AS lo, MAX(tag) AS hi "
+      "FROM ranked_prices GROUP BY k) b ON p.k = b.k";
+  for (bool normalize : {false, true}) {
+    SCOPED_TRACE(normalize);
+    g_enable_join_key_normalization = normalize;
+    assertInt64RowsEqual(run_multiple_agg("SELECT COUNT(*)" + from + ";", dt), {{6}});
+    assertInt64RowsEqual(
+        run_multiple_agg("SELECT p.id" + from +
+                             " AND p.cost IS NOT DISTINCT FROM b.lo"
+                             " AND b.hi IS NOT DISTINCT FROM p.tag ORDER BY p.id;",
+                         dt),
+        {{2}, {3}, {5}, {6}});
+  }
+}
+
 TEST_F(Select, RankedBitmapJoinPreservesDuplicateAndFilteredBuildRows) {
   SKIP_WITH_TEMP_TABLES();
   constexpr auto dt = ExecutorDeviceType::GPU;
