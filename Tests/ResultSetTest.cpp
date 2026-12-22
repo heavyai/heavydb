@@ -72,6 +72,7 @@ extern bool g_enable_watchdog;
 extern bool g_allow_cpu_retry;
 extern bool g_allow_query_step_cpu_retry;
 extern bool g_enable_result_reduction_pipeline;
+extern bool g_enable_materialized_dictionary_sort;
 extern bool g_enable_deferred_lazy_fetch;
 extern bool g_enable_temporary_resultset_payload_peer_access;
 extern bool g_enable_partitioned_baseline_gpu_reduction;
@@ -578,6 +579,228 @@ TEST(SparseArrowDictionary, StoredAndTransientIdsAcrossSegments) {
           ASSERT_LT(idx, values->length());
           ASSERT_EQ(c == 2 || (c == 0 && r % 2) ? "transient" : "stored",
                     values->GetString(idx));
+        }
+      }
+    }
+  }
+}
+
+TEST(Sort, StoredDictionaryKeysAcrossAppendedProjections) {
+  const ScopeGuard restore = [enabled = g_enable_materialized_dictionary_sort,
+                              pipeline = g_enable_result_reduction_pipeline] {
+    g_enable_materialized_dictionary_sort = enabled;
+    g_enable_result_reduction_pipeline = pipeline;
+  };
+  auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+  auto owner = std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(),
+                                                   Executor::UNITARY_EXECUTOR_ID);
+  const shared::StringDictKey key{-1, 7};
+  auto dict = std::make_shared<StringDictionary>(key, "", true, false);
+  const auto zulu = dict->getOrAdd("zulu");
+  const auto alpha = dict->getOrAdd("alpha");
+  const auto mike = dict->getOrAdd("mike");
+  ASSERT_LT(zulu, alpha);
+  ASSERT_LT(alpha, mike);
+  const std::array<int32_t, 3> lexical_ids{alpha, mike, zulu};
+  owner->addStringDict(dict, key, dict->storageEntryCount());
+  const auto hidden = dict->getOrAdd("hidden");
+  SQLTypeInfo text(kTEXT, false);
+  text.set_compression(kENCODING_DICT);
+  text.set_comp_param(key.dict_id);
+  text.setStringDictKey(key);
+  text.set_size(4);
+  for (bool columnar : {false, true}) {
+    const int8_t width = columnar ? 4 : 8;
+    const auto make = [&](size_t first,
+                          size_t n,
+                          const SQLTypeInfo& type,
+                          int32_t special,
+                          bool lazy = false) {
+      const TargetInfo target{false, kMIN, type, SQLTypeInfo(kNULLT), false, false};
+      QueryMemoryDescriptor desc(QueryDescriptionType::Projection, 0, 0, false, {8});
+      desc.setEntryCount(n);
+      desc.setOutputColumnar(columnar);
+      desc.addColSlotInfo({{4, width}});
+      auto* source = lazy ? owner->allocate(n * sizeof(int32_t), 0) : nullptr;
+      const std::vector<TargetInfo> targets{target};
+      auto rows = lazy ? std::make_unique<ResultSet>(
+                             targets,
+                             std::vector<ColumnLazyFetchInfo>{
+                                 {true, 0, type, LazyRowId::StorageLocal}},
+                             std::vector<std::vector<const int8_t*>>{{source}},
+                             ColumnBufferLayouts{},
+                             std::vector<std::vector<int64_t>>{{0}},
+                             std::vector<int64_t>{int64_t(n)},
+                             ExecutorDeviceType::CPU,
+                             0,
+                             0,
+                             desc,
+                             owner,
+                             0,
+                             0)
+                       : std::make_unique<ResultSet>(
+                             targets, ExecutorDeviceType::CPU, desc, owner, 0, 0);
+      auto* buffer = rows->allocateStorage({0})->getUnderlyingBuffer();
+      for (size_t i = 0; i < n; ++i) {
+        const auto row = first + i;
+        write_int(buffer + i * (columnar ? 8 : desc.getRowSize()),
+                  i == 1 ? EMPTY_KEY_64 : int64_t(row),
+                  8);
+        const auto id = i == 0 ? special : lexical_ids[row % 3];
+        if (lazy) {
+          write_int(source + (n - i - 1) * sizeof(int32_t), id, 4);
+        }
+        write_int(buffer + desc.getColOffInBytes(0) +
+                      i * (columnar ? width : desc.getRowSize()),
+                  lazy ? int64_t(n - i - 1) : id,
+                  width);
+      }
+      return rows;
+    };
+    for (bool pipeline : {false, true}) {
+      g_enable_result_reduction_pipeline = pipeline;
+      for (bool enabled : {false, true}) {
+        g_enable_materialized_dictionary_sort = enabled;
+        for (bool descending : {false, true}) {
+          // Exercise compact local ranks and the parallel permutation initializer.
+          for (size_t n : {12001u, 51001u}) {
+            const bool lazy = !columnar && n == 51001;
+            const std::list<Analyzer::OrderEntry> order{{1, descending, false}};
+            for (bool with_null : {false, true}) {
+              SCOPED_TRACE(::testing::Message()
+                           << columnar << "/" << pipeline << "/" << enabled << "/"
+                           << descending << "/" << with_null << "/" << n);
+              auto rows = make(0, n, text, alpha, lazy);
+              auto tail =
+                  make(n, n, text, with_null ? NULL_INT : lexical_ids[n % 3], lazy);
+              rows->append(*tail);
+              {
+                // Observe dispatch through the general sort's existing timer, not
+                // elapsed time. A detached fast path would always enter it.
+                auto ids = logger::thread_local_ids().setNewThreadId();
+                const ScopeGuard reset = [old = g_enable_debug_timer] {
+                  g_enable_debug_timer = old;
+                };
+                g_enable_debug_timer = true;
+                auto trace = DEBUG_TIMER("projection sort");
+                rows->sort(order, 0, ExecutorDeviceType::CPU, executor.get());
+                const auto events = trace.stopAndGetJson();
+                ASSERT_FALSE(events.empty());
+                ASSERT_EQ(!enabled || with_null,
+                          events.find("topPermutationImpl") != std::string::npos);
+              }
+              const auto check_order = [&](const Permutation& perm) {
+                ASSERT_EQ(2 * n - 2, perm.size());
+                std::vector<bool> seen(2 * n);
+                for (size_t i = 0; i < perm.size(); ++i) {
+                  const auto row = perm[i];
+                  ASSERT_LT(row, seen.size());
+                  ASSERT_NE(1u, row % n);
+                  ASSERT_FALSE(seen[row]);
+                  seen[row] = true;
+                  if (with_null && i == perm.size() - 1) {
+                    ASSERT_EQ(n, row);
+                  } else if (i) {
+                    const auto prev = perm[i - 1] % 3;
+                    ASSERT_TRUE(descending ? prev >= row % 3 : prev <= row % 3);
+                  }
+                }
+              };
+              const auto& sorted = rows->getPermutationBuffer();
+              check_order(sorted);
+              if (enabled) {
+                // Prove admission and the actual ordering independently of fallback.
+                auto copy = sorted;
+                std::reverse(copy.begin(), copy.end());
+                ASSERT_EQ(!with_null,
+                          rows->sortWithMaterializedDictionaryKey(
+                              order, PermutationView(copy.data(), copy.size())));
+                if (with_null) {
+                  ASSERT_TRUE(std::equal(copy.begin(), copy.end(), sorted.rbegin()));
+                } else {
+                  check_order(copy);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    // Only check eligibility for out-of-generation and foreign dictionary IDs.
+    // They must never be compared using the first buffer's ranks.
+    const auto declines = [&](const SQLTypeInfo& type, int32_t id) {
+      constexpr size_t n = 12001;
+      auto rows = make(0, n, text, alpha);
+      auto tail = make(n, n, type, id);
+      rows->append(*tail);
+      const std::list<Analyzer::OrderEntry> order{{1, false, false}};
+      rows->initMaterializedSortBuffers(order, false);
+      Permutation perm;
+      for (size_t i = 0; i < 2 * n; ++i) {
+        if (i % n != 1) {
+          perm.push_back(i);
+        }
+      }
+      const auto before = perm;
+      ASSERT_FALSE(rows->sortWithMaterializedDictionaryKey(
+          order, PermutationView(perm.data(), perm.size())));
+      ASSERT_EQ(before, perm);
+    };
+    declines(text, -2);
+    declines(text, hidden);
+    auto not_null = text;
+    not_null.set_notnull(true);
+    declines(not_null, NULL_INT);
+    auto other = text;
+    other.set_comp_param(8);
+    other.setStringDictKey({-1, 8});
+    declines(other, alpha);
+  }
+}
+
+TEST(Sort, DictionaryProjectionAcrossFragments) {
+  auto* qr = QR::get();
+  const auto cpu = ExecutorDeviceType::CPU;
+  const ScopeGuard restore = [qr, saved = g_enable_materialized_dictionary_sort] {
+    g_enable_materialized_dictionary_sort = saved;
+    qr->runDDLStatement("DROP TABLE IF EXISTS dict_sort_fragments;");
+  };
+  qr->runDDLStatement("DROP TABLE IF EXISTS dict_sort_fragments;");
+  qr->runDDLStatement(
+      "CREATE TABLE dict_sort_fragments (id INT, s TEXT ENCODING DICT(32)) WITH "
+      "(fragment_size=8000);");
+  // Establish reverse lexical ID order independently of the parallel import.
+  qr->runSQL("INSERT INTO dict_sort_fragments VALUES (-2,'beta');", cpu);
+  constexpr int n = 24000;
+  TestHelpers::TempFile csv;
+  for (int i = 0; i < n; ++i) {
+    csv << i << (i % 2 ? ",beta\n" : ",alpha\n");
+  }
+  csv.close();
+  qr->runDDLStatement("COPY dict_sort_fragments FROM '" + csv.path() +
+                      "' WITH (header='false');");
+  qr->runSQL("INSERT INTO dict_sort_fragments VALUES (-1,NULL);", cpu);
+  for (bool enabled : {false, true}) {
+    g_enable_materialized_dictionary_sort = enabled;
+    for (bool expression : {false, true}) {
+      auto rows = qr->runSQL(
+          expression ? "SELECT id, CASE WHEN id = 0 THEN 'zulu' ELSE s END AS k FROM "
+                       "dict_sort_fragments WHERE id >= -1 ORDER BY k DESC NULLS FIRST;"
+                     : "SELECT id, s FROM dict_sort_fragments WHERE id >= 0 ORDER BY s "
+                       "DESC NULLS FIRST;",
+          cpu);
+      ASSERT_EQ(size_t(n + expression), rows->rowCount());
+      std::vector<bool> seen(n + 1);
+      for (int i = 0; i < n + expression; ++i) {
+        const auto id = v<int64_t>(rows->getNextRow(true, false).at(0));
+        ASSERT_GE(id, expression ? -1 : 0);
+        ASSERT_LT(id, n);
+        ASSERT_FALSE(seen[id + 1]);
+        seen[id + 1] = true;
+        if (expression && i < 2) {
+          ASSERT_EQ(i - 1, id);
+        } else {
+          ASSERT_EQ(i < n / 2 + (expression ? 2 : 0), id % 2 == 1);
         }
       }
     }
