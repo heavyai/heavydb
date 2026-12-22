@@ -595,6 +595,7 @@ public class HeavyDBPlanner extends PlannerImpl {
     final HepProgram aggregateFinalizeProgram =
             finalizeBuilder.addRuleInstance(HeavyDBScalarExtremaJoinToTopNRule.INSTANCE)
                     .addRuleInstance(HeavyDBFilteredUniqueKeysetJoinRule.INSTANCE)
+                    .addRuleInstance(HeavyDBJoinTreeKeysetReductionRule.LOOKUP_DOMAINS)
                     // Local filters can fold to empty Values after either
                     // aggregate rewrite. Do not serialize it as a join leaf.
                     .addRuleInstance(PruneEmptyRules.JOIN_LEFT_INSTANCE)

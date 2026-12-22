@@ -480,6 +480,184 @@ public class HeavyDBJoinTreeKeysetReductionRule extends RelOptRule {
     return localConditions;
   }
 
+  // After join ordering, a selective lookup can still have its point filters
+  // above the probe. Preserve the spine and its column order. A cross-input
+  // disjunction must stay above the join even when it implies local domains.
+  // Without a server-provided budget, retain the original plan.
+  public static final RelOptRule LOOKUP_DOMAINS =
+          lookupDomains(Long.getLong("heavydb.maxProjectedRowsPerDevice", 0L));
+
+  static RelOptRule lookupDomains(long budget) {
+    return new RelOptRule(operand(Filter.class, any()), "HeavyDBLookupDomains") {
+      @Override
+      public void onMatch(RelOptRuleCall call) {
+        if (budget > 0) {
+          pushLookupDomains(call, call.rel(0), budget);
+        }
+      }
+    };
+  }
+
+  private static boolean isPointPredicate(RexNode node) {
+    if (!(node instanceof RexCall)) {
+      return false;
+    }
+    final RexCall cmp = (RexCall) node;
+    final List<RexNode> args = cmp.getOperands();
+    if (cmp.getOperator() == SqlStdOperatorTable.AND
+            || cmp.getOperator() == SqlStdOperatorTable.OR) {
+      return args.stream().allMatch(HeavyDBJoinTreeKeysetReductionRule::isPointPredicate);
+    }
+    if (args.size() != 2 || !(args.get(0) instanceof RexInputRef)
+            || !(args.get(1) instanceof RexLiteral)) {
+      return false;
+    }
+    final RexLiteral literal = (RexLiteral) args.get(1);
+    return (cmp.getOperator() == SqlStdOperatorTable.EQUALS && !literal.isNull())
+            || (cmp.getOperator() == SqlStdOperatorTable.SEARCH
+                    && literal.getValue() instanceof org.apache.calcite.util.Sarg
+                    && ((org.apache.calcite.util.Sarg<?>) literal.getValue()).isPoints());
+  }
+
+  private static double domainScanRows(RelNode scan) {
+    final Table table = ((TableScan) scan).getTable().unwrap(Table.class);
+    // A default estimate from RelOptTable isn't an explicit scan budget.
+    final Double rows = table == null ? null : table.getStatistic().getRowCount();
+    return rows == null || !Double.isFinite(rows) ? 0 : rows;
+  }
+
+  private static void pushLookupDomains(RelOptRuleCall call, Filter filter, long budget) {
+    if (!filter.getHints().isEmpty() || !filter.getVariablesSet().isEmpty()
+            || !isPointPredicate(filter.getCondition())) {
+      return;
+    }
+    RelNode input = unwrap(filter.getInput());
+    final Project rename = input instanceof Project ? (Project) input : null;
+    if (rename != null) {
+      if (!rename.getHints().isEmpty() || !rename.getVariablesSet().isEmpty()
+              || rename.getPermutation() == null) {
+        return;
+      }
+      input = unwrap(rename.getInput());
+    }
+    if (!(input instanceof Join) || !RelOptUtil.getVariablesUsed(input).isEmpty()) {
+      return;
+    }
+    final RexBuilder rex = filter.getCluster().getRexBuilder();
+    final FlattenedJoin tree = flattenJoinTree(input, rex, 0);
+    if (tree == null || !tree.factors.stream().allMatch(
+            r -> r instanceof TableScan && ((TableScan) r).getHints().isEmpty())) {
+      return;
+    }
+    final double driver = domainScanRows(tree.factors.get(0));
+    if (driver < MIN_LOCAL_FILTERED_REDUCE_ROWS) {
+      return;
+    }
+    final List<Join> spine = new ArrayList<>();
+    while (input instanceof Join) {
+      final Join join = (Join) input;
+      if (!(unwrap(join.getRight()) instanceof TableScan)) {
+        return;
+      }
+      spine.add(join);
+      input = unwrap(join.getLeft());
+    }
+    final List<JoinCondition> edges = getJoinConditions(tree);
+    for (JoinCondition edge : edges) {
+      if (equalityPairFromCondition(tree, edge) == null
+              || !((RexCall) edge.node).getOperands().stream().allMatch(r ->
+                      r instanceof RexInputRef
+                      && SqlTypeName.INT_TYPES.contains(r.getType().getSqlTypeName()))) {
+        return;
+      }
+    }
+    final RelMetadataQuery mq = call.getMetadataQuery();
+    final List<RexNode> residual = new ArrayList<>();
+    final List<JoinCondition> movable = new ArrayList<>();
+    final Set<Integer> columns = new HashSet<>();
+    for (RexNode condition : RelOptUtil.conjunctions(filter.getCondition())) {
+      if (condition.isA(SqlKind.OR)) {
+        residual.add(condition);
+        continue;
+      }
+      final RexNode raw = rename == null ? condition : RelOptUtil.pushPastProject(condition, rename);
+      final ImmutableBitSet factors = factorsForCondition(tree, raw);
+      if (factors.cardinality() != 1 || factors.get(0)) {
+        return;
+      }
+      final int factor = factors.nextSetBit(0);
+      final int ref = RelOptUtil.InputFinder.bits(raw).nextSetBit(0);
+      final int local = ref - tree.factorStarts.get(factor);
+      final RelNode scan = tree.factors.get(factor);
+      final SqlTypeName type = scan.getRowType().getFieldList().get(local).getType().getSqlTypeName();
+      if (!SqlTypeName.INT_TYPES.contains(type) && !(SqlTypeName.CHAR_TYPES.contains(type)
+                      && isDictionaryEncodedString(mq, scan, local))) {
+        return;
+      }
+      columns.add(ref);
+      movable.add(new JoinCondition(raw, factors));
+    }
+    // Tiny lookups can share the restrictions across aliases. Larger
+    // lookups each need two independently referenced columns below.
+    if (columns.size() < 2) {
+      return;
+    }
+    final Map<Integer, List<RexNode>> domains = getLocalConditions(tree, movable);
+    final Map<Integer, Set<Integer>> keys = getUniqueColumns(mq, tree);
+    double remaining = budget;
+    // Charge one row id and one word per fixed-width column. Keep the
+    // combined lookup footprint below one key per row of this probe.
+    double remainingWords = driver;
+    for (int i = 1; i < tree.factors.size(); ++i) {
+      if (!hasUniqueLookupCondition(tree, ImmutableBitSet.range(i), i, edges, keys)) {
+        return;
+      }
+      if (domains.containsKey(i)) {
+        final RelNode build = tree.factors.get(i);
+        final double rows = domainScanRows(build);
+        final double words = rows * (1.0 + build.getRowType().getFieldCount());
+        if (!(rows > 0 && rows < remaining && words < remainingWords)
+                || (rows >= MIN_LOCAL_FILTERED_REDUCE_ROWS
+                        && RelOptUtil.InputFinder.bits(domains.get(i), null).cardinality() < 2)) {
+          return;
+        }
+        remaining -= rows;
+        remainingWords -= words;
+        // Materialization may expose even unreferenced columns of the scan.
+        for (RelDataTypeField field : build.getRowType().getFieldList()) {
+          final SqlTypeName type = field.getType().getSqlTypeName();
+          if (!SqlTypeName.NUMERIC_TYPES.contains(type)
+                  && !SqlTypeName.DATETIME_TYPES.contains(type) && type != SqlTypeName.BOOLEAN
+                  && !(SqlTypeName.CHAR_TYPES.contains(type)
+                          && isDictionaryEncodedString(mq, build, field.getIndex()))) {
+            return;
+          }
+        }
+      }
+    }
+    for (int i = 1; i < tree.factors.size(); ++i) {
+      final Join join = spine.get(spine.size() - i);
+      RelNode build = tree.factors.get(i);
+      if (domains.containsKey(i)) {
+        build = call.builder().push(build).filter(domains.get(i)).build();
+        // A contradiction can fold to empty Values. In a longer chain,
+        // pruning the right join input can leave an empty left join leaf.
+        if (!(build instanceof Filter)) {
+          return;
+        }
+      }
+      input = join.copy(join.getTraitSet(), join.getCondition(), input, build,
+              join.getJoinType(), join.isSemiJoinDone());
+    }
+    if (rename != null) {
+      input = rename.copy(rename.getTraitSet(), input, rename.getProjects(), rename.getRowType());
+    }
+    if (!residual.isEmpty()) {
+      input = filter.copy(filter.getTraitSet(), input, RexUtil.composeConjunction(rex, residual));
+    }
+    call.transformTo(input);
+  }
+
   private static RexNode shiftToFactor(
           FlattenedJoin flattened, int factor, RexNode condition) {
     final RelNode input = flattened.factors.get(factor);
