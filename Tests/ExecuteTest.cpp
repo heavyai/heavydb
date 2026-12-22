@@ -18158,6 +18158,85 @@ TEST_F(Select, RankedBitmapJoinPreservesDuplicateAndFilteredBuildRows) {
                            {{1, 10}}));
 }
 
+TEST_F(Select, RankedBitmapDecodesFixedProbeAgainstMaterializedKeys) {
+  SKIP_WITH_TEMP_TABLES();
+  constexpr auto gpu = ExecutorDeviceType::GPU;
+  constexpr auto cpu = ExecutorDeviceType::CPU;
+  SKIP_NO_GPU_P(gpu);
+  RankedBitmapHashJoinTestMode ranked;
+  ScopeGuard restore = [normalize = g_enable_join_key_normalization,
+                        recycler = g_enable_data_recycler,
+                        cache = g_use_hashtable_cache,
+                        results = g_use_query_resultset_cache,
+                        retry = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry] {
+    g_enable_join_key_normalization = normalize;
+    g_enable_data_recycler = recycler;
+    g_use_hashtable_cache = cache;
+    g_use_query_resultset_cache = results;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step;
+  };
+  g_enable_data_recycler = g_use_hashtable_cache = true;
+  g_use_query_resultset_cache = g_allow_cpu_retry = g_allow_query_step_cpu_retry = false;
+  const auto drop = [] {
+    run_ddl_statement("DROP TABLE IF EXISTS rb_fixed_probe;");
+    run_ddl_statement("DROP TABLE IF EXISTS rb_fixed_build;");
+  };
+  drop();
+  ScopeGuard cleanup = drop;
+  run_ddl_statement(
+      "CREATE TABLE rb_fixed_probe(k BIGINT NOT NULL ENCODING FIXED(32), id INT) "
+      "WITH (FRAGMENT_SIZE=2);");
+  run_ddl_statement("CREATE TABLE rb_fixed_build(k BIGINT NOT NULL, v INT NOT NULL);");
+  run_multiple_agg(
+      "INSERT INTO rb_fixed_probe VALUES "
+      "(-3,11),(-2,22),(-1,33),(0,44),(-3,55),(-1,66);",
+      cpu);
+  run_multiple_agg("INSERT INTO rb_fixed_build VALUES (-3,111),(-1,333);", cpu);
+  const auto run = [](ExecutorDeviceType dt,
+                      bool expect_ranked,
+                      const std::string& hint = "",
+                      const std::string& on = "p.k=r.k") {
+    auto rows =
+        run_multiple_agg("SELECT " + hint +
+                             " p.id,r.v FROM rb_fixed_probe p JOIN "
+                             "(SELECT k,v FROM rb_fixed_build WHERE v>0 LIMIT 10) r ON " +
+                             on + " ORDER BY p.id,r.v;",
+                         dt);
+    // Temporary builds with payloads live only for this query.
+    const auto owner = rows->getRowSetMemOwner();
+    std::lock_guard<std::mutex> lock(owner->state_mutex_);
+    const auto& builds = owner->cached_join_hash_tables_;
+    EXPECT_EQ(expect_ranked,
+              std::any_of(builds.begin(), builds.end(), [](const auto& build) {
+                return dynamic_cast<RankedBitmapJoinHashTable*>(build.second.get());
+              }));
+    return rows;
+  };
+  const std::vector<std::vector<int64_t>> expected{
+      {11, 111}, {33, 333}, {55, 111}, {66, 333}};
+  g_enable_join_key_normalization = false;
+  RankedBitmapJoinHashTable::invalidateCache();
+  ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(run(gpu, false), expected));
+  g_enable_join_key_normalization = true;
+  ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(run(cpu, false), expected));
+  ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(
+      run(gpu, false, "/*+ g_max_join_hashtable_size(12) */"), expected));
+  EXPECT_THROW(run(gpu, false, "/*+ g_max_join_hashtable_size(1) */"),
+               JoinHashTableTooBig);
+  ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(run(gpu, true), expected));
+  ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(run(gpu, true, "", "r.k=p.k"), expected));
+  run_multiple_agg("INSERT INTO rb_fixed_build VALUES (-1,112),(5,555);", cpu);
+  ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(
+      run(gpu, true),
+      {{11, 111}, {33, 112}, {33, 333}, {55, 111}, {66, 112}, {66, 333}}));
+  run_multiple_agg("INSERT INTO rb_fixed_probe VALUES (5,77);", cpu);
+  ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(
+      run(gpu, true),
+      {{11, 111}, {33, 112}, {33, 333}, {55, 111}, {66, 112}, {66, 333}, {77, 555}}));
+}
+
 TEST_F(Select, RankedBitmapJoinPreservesGlobalRowIdsAcrossSparseBuildFragments) {
   SKIP_WITH_TEMP_TABLES();
   constexpr auto dt = ExecutorDeviceType::GPU;
