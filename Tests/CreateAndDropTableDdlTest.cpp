@@ -620,6 +620,28 @@ TEST_F(JoinRewriteRowsTest, PayloadGroupingPreservesWindowMultiplicity) {
       {{i(3)}});
 }
 
+TEST_F(JoinRewriteRowsTest, ScalarExtremaUseAllGroupsBeforeLookup) {
+  sql("CREATE TABLE rw_dim (k INT NOT NULL, label INT, PRIMARY KEY(k));");
+  sql("CREATE TABLE rw_fact (fk INT, price DECIMAL(15,2), discount DECIMAL(15,2));");
+  sql("INSERT INTO rw_dim VALUES (1,11),(2,22),(3,33),(4,44);");
+  const std::string groups =
+      "WITH v AS (SELECT fk, SUM(price * (1 - discount)) AS total "
+      "FROM rw_fact GROUP BY fk) SELECT label FROM rw_dim, v "
+      "WHERE k = fk AND total = ";
+  const auto max_query = groups + "(SELECT MAX(total) FROM v) ORDER BY label";
+  const auto min_query = groups + "(SELECT MIN(total) FROM v) ORDER BY label";
+  checkResults(max_query, ExpectedResult{});
+  sql("INSERT INTO rw_fact VALUES (4,NULL,0.00);");
+  checkResults(max_query, ExpectedResult{});
+  sql("INSERT INTO rw_fact VALUES (1,100.00,0.50),(1,10.00,0.10),"
+      "(2,59.00,0.00),(3,58.99,0.00);");
+  checkResults(max_query, {{i(11)}, {i(22)}});
+  checkResults(min_query, {{i(33)}});
+  // The maximum still comes from the full input, even when its key cannot join.
+  sql("INSERT INTO rw_fact VALUES (5,59.01,0.00);");
+  checkResults(max_query, ExpectedResult{});
+}
+
 TEST_F(JoinRewriteRowsTest, ComputedSumUsesOnlyMatchingFactRows) {
   sql("CREATE TABLE rw_dim (k INT NOT NULL, x INT NOT NULL, PRIMARY KEY(k));");
   sql("CREATE TABLE rw_fact (dk INT, a INT NOT NULL, b INT NOT NULL, "
