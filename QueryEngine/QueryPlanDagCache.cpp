@@ -4,9 +4,29 @@
  */
 
 #include "QueryPlanDagCache.h"
+#include "Fragmenter/InsertOrderFragmenter.h"
 #include "RexVisitor.h"
 
+#include <typeinfo>
 #include <unordered_set>
+
+bool g_enable_direct_scan_keys{false};
+
+void ScanNodeTableKeyCollector::visit(RelScan const* scan_node) {
+  const auto* td = scan_node->getTableDescriptor();
+  CHECK(td);
+  CHECK(td->fragmenter);
+  // Only the concrete insert-order fragmenter is known to return its immutable
+  // prefix verbatim. Subclasses can override getFragmentsForQuery().
+  using Fragmenter = Fragmenter_Namespace::InsertOrderFragmenter;
+  auto& fragmenter = *td->fragmenter;
+  const auto prefix =
+      g_enable_direct_scan_keys && typeid(fragmenter) == typeid(Fragmenter)
+          ? static_cast<const Fragmenter&>(fragmenter).getChunkKeyPrefix()
+          : fragmenter.getFragmentsForQuery().chunkKeyPrefix;
+  table_keys_.insert(boost::hash_value(prefix));
+  RelRexDagVisitor::visit(scan_node);
+}
 
 // an approximation of DAG cache's size by considering an edge between two nodes
 constexpr size_t elem_size_ = 2 * sizeof(size_t);

@@ -28,6 +28,7 @@ extern bool g_is_test_env;
 extern bool g_enable_table_functions;
 extern bool g_enable_dev_table_functions;
 extern bool g_enable_result_reduction_pipeline;
+extern bool g_enable_direct_scan_keys;
 
 using QR = QueryRunner::QueryRunner;
 using namespace TestHelpers;
@@ -2498,6 +2499,80 @@ TEST(DataRecycler, SimpleInsertion) {
     EXPECT_EQ(static_cast<int64_t>(6), baseline_ht_res);
   }
   drop_tables();
+}
+
+TEST(DataRecycler, ScanKeysMatchFragmentSnapshots) {
+  ScopeGuard restore = [prior = g_enable_direct_scan_keys] {
+    g_enable_direct_scan_keys = prior;
+  };
+  run_ddl_statement("DROP TABLE IF EXISTS scan_key_shards;");
+  run_ddl_statement(
+      "CREATE TABLE scan_key_shards (k INT NOT NULL, SHARD KEY(k)) "
+      "WITH (SHARD_COUNT=2, FRAGMENT_SIZE=2);");
+  ScopeGuard drop = [] { run_ddl_statement("DROP TABLE scan_key_shards;"); };
+  const auto cat = QR::get()->getCatalog();
+  const auto check_keys = [&](const TableDescriptor* td) {
+    ASSERT_TRUE(td->fragmenter);
+    const auto snapshot = td->fragmenter->getFragmentsForQuery();
+    const std::unordered_set<size_t> expected{boost::hash_value(snapshot.chunkKeyPrefix)};
+    const RelScan scan(td, {"k"}, *cat);
+    for (bool enabled : {false, true}) {
+      SCOPED_TRACE(enabled);
+      g_enable_direct_scan_keys = enabled;
+      EXPECT_EQ(expected, ScanNodeTableKeyCollector::getScanNodeTableKey(&scan));
+    }
+  };
+  for (bool populated : {false, true}) {
+    if (populated) {
+      QR::get()->runSQL("INSERT INTO scan_key_shards VALUES (1),(2),(3),(4),(5),(6);",
+                        ExecutorDeviceType::CPU);
+    }
+    const auto td = cat->getMetadataForTable("scan_key_shards");
+    ASSERT_TRUE(td);
+    ASSERT_NO_FATAL_FAILURE(check_keys(td));
+    const auto shards = cat->getPhysicalTablesDescriptors(td);
+    ASSERT_EQ(2u, shards.size());
+    for (const auto* shard : shards) {
+      ASSERT_NO_FATAL_FAILURE(check_keys(shard));
+    }
+  }
+}
+
+TEST(DataRecycler, DirectScanKeyInvalidation) {
+  constexpr auto cpu = ExecutorDeviceType::CPU;
+  ScopeGuard restore = [direct = g_enable_direct_scan_keys,
+                        reorder = g_from_table_reordering,
+                        cache = g_use_query_resultset_cache] {
+    g_enable_direct_scan_keys = direct;
+    g_from_table_reordering = reorder;
+    g_use_query_resultset_cache = cache;
+  };
+  g_from_table_reordering = g_use_query_resultset_cache = false;
+  run_ddl_statement("CREATE TABLE scan_key_probe (k INT);");
+  ScopeGuard drop_probe = [] { run_ddl_statement("DROP TABLE scan_key_probe;"); };
+  QR::get()->runSQL("INSERT INTO scan_key_probe VALUES (1),(2),(3),(4);", cpu);
+  const std::string sql =
+      "SELECT COUNT(*) FROM scan_key_probe a JOIN scan_key_build b ON a.k=b.k;";
+  const auto cached = [](QueryRunner::CacheItemStatus status) {
+    return QR::get()->getNumberOfCachedItem(status, CacheItemType::PERFECT_HT);
+  };
+  for (bool enabled : {false, true}) {
+    SCOPED_TRACE(enabled);
+    g_enable_direct_scan_keys = enabled;
+    run_ddl_statement("CREATE TABLE scan_key_build (k INT) WITH (FRAGMENT_SIZE=1);");
+    ScopeGuard drop_build = [] { run_ddl_statement("DROP TABLE scan_key_build;"); };
+    QR::get()->runSQL("INSERT INTO scan_key_build VALUES (1),(2);", cpu);
+    QR::get()->clearCpuMemory();
+    EXPECT_EQ(2, v<int64_t>(run_simple_query(sql, cpu, true, false)));
+    ASSERT_EQ(1u, cached(QueryRunner::CacheItemStatus::CLEAN_ONLY));
+    QR::get()->runSQL("UPDATE scan_key_build SET k=5 WHERE k=2;", cpu);
+    EXPECT_EQ(1u, cached(QueryRunner::CacheItemStatus::DIRTY_ONLY));
+    EXPECT_EQ(1, v<int64_t>(run_simple_query(sql, cpu, true, false)));
+    QR::get()->runSQL("INSERT INTO scan_key_build VALUES (3);", cpu);
+    EXPECT_EQ(2, v<int64_t>(run_simple_query(sql, cpu, true, false)));
+    QR::get()->runSQL("DELETE FROM scan_key_build WHERE k=1;", cpu);
+    EXPECT_EQ(1, v<int64_t>(run_simple_query(sql, cpu, true, false)));
+  }
 }
 
 TEST(DataRecycler, Lazy_Cache_Invalidation) {

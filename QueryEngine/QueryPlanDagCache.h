@@ -72,15 +72,7 @@ class ScanNodeTableKeyCollector final : public RelRexDagVisitor {
   }
 
  private:
-  void visit(RelScan const* scan_node) override {
-    CHECK(scan_node->getTableDescriptor());
-    CHECK(scan_node->getTableDescriptor()->fragmenter);
-    auto hashed_chunk_key = boost::hash_value(scan_node->getTableDescriptor()
-                                                  ->fragmenter->getFragmentsForQuery()
-                                                  .chunkKeyPrefix);
-    table_keys_.insert(hashed_chunk_key);
-    RelRexDagVisitor::visit(scan_node);
-  }
+  void visit(RelScan const* scan_node) override;
 
   std::unordered_set<size_t> table_keys_;
 };
