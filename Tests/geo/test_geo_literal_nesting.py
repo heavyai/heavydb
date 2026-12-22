@@ -501,10 +501,10 @@ def main():
                   ST_MakeEnvelope(0.5,0.5,1.5,1.5,4326))
                 FROM geo_literal_probe WHERE id = 1""",
              lambda v: v in ("true", "t", "1"))
-    h.record("makeenvelope-nonconst-controlled", "error",
+    h.record("makeenvelope-nonconst-controlled", "result",
              """SELECT ST_AsText(ST_MakeEnvelope(id, 0, 1, 1))
                 FROM geo_literal_probe WHERE id = 1""",
-             lambda v: len(v) > 0)
+             lambda v: v.replace(", ", ",").startswith("POLYGON ((1 0,1 0,1 1,1 1,1 0"))
 
     # ST_MakePoint / ST_MakeLine: MakePoint aliases the ST_Point codegen
     # (columns fine); MakeLine(pt,pt) folds literal point operands in any
@@ -519,15 +519,15 @@ def main():
              lambda v: v.startswith("POINT (1 2"))
     h.record("makeline-two-ctors", "result",
              "SELECT ST_AsText(ST_MakeLine(ST_Point(0,0), ST_Point(1,1)))",
-             lambda v: v.startswith("LINESTRING (0 0, 1 1"))
+             lambda v: v.replace(", ", ",").startswith("LINESTRING (0 0,1 1"))
     h.record("makeline-text-literals", "result",
              "SELECT ST_AsText(ST_MakeLine('POINT(0 0)','POINT(1 1)'))",
-             lambda v: v.startswith("LINESTRING (0 0, 1 1"))
+             lambda v: v.replace(", ", ",").startswith("LINESTRING (0 0,1 1"))
     h.record("makeline-fromstar-wrapped", "result",
              f"""SELECT ST_AsText(ST_MakeLine(
                   ST_GeomFromText('POINT(0 0)'),
                   ST_GeomFromWKB('{wkb_pt}')))""",
-             lambda v: v.startswith("LINESTRING (0 0, 1 2"))
+             lambda v: v.replace(", ", ",").startswith("LINESTRING (0 0,1 2"))
     h.record("makeline-length", "result",
              "SELECT ST_Length(ST_MakeLine(ST_MakePoint(0,0), ST_MakePoint(3,4)))",
              lambda v: is_number(v) and abs(float(v) - 5.0) < 1e-9)
