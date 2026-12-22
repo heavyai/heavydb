@@ -1551,32 +1551,27 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateBinaryGeoFunction(
   }
 
   auto can_use_compressed_coords = [](const SQLTypeInfo& i0_ti,
-                                      const Analyzer::ExpressionPtrVector& i0_operands,
-                                      const SQLTypeInfo& i1_ti,
-                                      const Analyzer::ExpressionPtrVector& i1_operands) {
+                                      const SQLTypeInfo& i1_ti) {
     const bool i0_is_poly =
         i0_ti.get_type() == kPOLYGON || i0_ti.get_type() == kMULTIPOLYGON;
     const bool i1_is_point = i1_ti.get_type() == kPOINT;
-    const bool i1_is_literal =
-        i1_operands.size() == 1 && std::dynamic_pointer_cast<const Analyzer::Constant>(
-                                       i1_operands.front()) != nullptr;
-    return (i0_is_poly && !i1_is_literal && i1_is_point &&
+    return (i0_is_poly && i1_is_point &&
             i0_ti.get_compression() == kENCODING_GEOINT &&
             i0_ti.get_input_srid() == i0_ti.get_output_srid() &&
             i0_ti.get_compression() == i1_ti.get_compression() &&
             i1_ti.get_input_srid() == i1_ti.get_output_srid());
   };
   if (g_enable_geo_ops_on_uncompressed_coords && function_name == "ST_Contains"sv) {
-    if (can_use_compressed_coords(arg0_ti, geoargs0, arg1_ti, geoargs1)) {
+    if (can_use_compressed_coords(arg0_ti, arg1_ti)) {
       // Switch to Contains implementation working directly on uncompressed coords
       function_name = "ST_cContains";
     }
   }
   if (g_enable_geo_ops_on_uncompressed_coords && function_name == "ST_Intersects"sv) {
-    if (can_use_compressed_coords(arg0_ti, geoargs0, arg1_ti, geoargs1)) {
+    if (can_use_compressed_coords(arg0_ti, arg1_ti)) {
       // Switch to Intersects implementation working directly on uncompressed coords
       function_name = "ST_cIntersects";
-    } else if (can_use_compressed_coords(arg1_ti, geoargs1, arg0_ti, geoargs0)) {
+    } else if (can_use_compressed_coords(arg1_ti, arg0_ti)) {
       // Switch to Intersects implementation working on uncompressed coords, swapped args
       function_name = "ST_cIntersects";
       geoargs.clear();
