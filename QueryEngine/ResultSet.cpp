@@ -38,6 +38,7 @@
 
 #include <tbb/parallel_for.h>
 #include <tbb/parallel_sort.h>
+#include <tbb/task_group.h>
 
 #include <algorithm>
 #include <atomic>
@@ -46,6 +47,7 @@
 #include <functional>
 #include <future>
 #include <iterator>
+#include <new>
 #include <numeric>
 #include <queue>
 #include <set>
@@ -59,6 +61,7 @@ size_t g_parallel_top_min = 100e3;
 size_t g_parallel_top_max = 20e6;            // In effect only with g_enable_watchdog.
 size_t g_watchdog_baseline_sort_max = 10e6;  // In effect only with g_enable_watchdog.
 size_t g_streaming_topn_max = 100e3;
+bool g_enable_materialized_dictionary_sort{false};
 constexpr int64_t uninitialized_cached_row_count{-1};
 constexpr size_t auto_parallel_row_count_threshold{20000UL};
 constexpr size_t local_dictionary_sort_max_result_rows{100000UL};
@@ -3106,8 +3109,11 @@ void ResultSet::sort(const std::list<Analyzer::OrderEntry>& order_entries,
                                     ? std::optional<size_t>(pv.size())
                                     : std::nullopt,
                                 top_n_dictionary_sort_context);
-    pv = topPermutation(
-        pv, top_n, createComparator(order_entries, pv, executor, false).get());
+    if (!(g_enable_materialized_dictionary_sort && !is_top_n_sort &&
+          sortWithMaterializedDictionaryKey(order_entries, pv))) {
+      pv = topPermutation(
+          pv, top_n, createComparator(order_entries, pv, executor, false).get());
+    }
     if (pv.size() < permutation_.size()) {
       permutation_.resize(pv.size());
       permutation_.shrink_to_fit();
@@ -3386,6 +3392,94 @@ bool ResultSet::hasWideDecimalColumn(const size_t target_idx) const {
                         return storage->targets_.at(target_idx).wide_decimal_layout !=
                                WideDecimalLayout::None;
                       }));
+}
+
+bool ResultSet::sortWithMaterializedDictionaryKey(
+    const std::list<Analyzer::OrderEntry>& order_entries,
+    PermutationView permutation) const {
+  if (order_entries.size() != 1 ||
+      permutation.size() < auto_parallel_row_count_threshold ||
+      query_mem_desc_.getQueryDescriptionType() != QueryDescriptionType::Projection) {
+    return false;
+  }
+  const auto& order = order_entries.front();
+  const auto col = static_cast<size_t>(order.tle_no - 1);
+  const auto& target = targets_.at(col);
+  const auto type = get_compact_type(target);
+  if (target.is_agg || !type.is_dict_encoded_string()) {
+    return false;
+  }
+  const auto dict = type.getStringDictKey();
+  const auto compatible = [&](const auto& storage) {
+    if (!storage || col >= storage->targets_.size()) {
+      return false;
+    }
+    const auto& info = storage->targets_[col];
+    return !info.is_agg && info.sql_type.is_dict_encoded_string() &&
+           info.sql_type.getStringDictKey() == dict;
+  };
+  if (!compatible(storage_) ||
+      !std::all_of(appended_storage_.begin(), appended_storage_.end(), compatible) ||
+      !materialized_sort_buffers_) {
+    return false;
+  }
+  const auto& ranks = materialized_sort_buffers_->getDictionaryEncodedSortPermutations();
+  if (ranks.size() != 1) {
+    return false;
+  }
+  const auto visible = getStringDictionaryProxy(dict)->storageEntryCount();
+  struct SortKey {
+    PermutationIdx row;
+    int32_t id;
+  };
+  const auto count = permutation.size();
+  std::unique_ptr<SortKey[]> keys(new (std::nothrow) SortKey[count]);
+  if (!keys) {
+    return false;
+  }
+  // Resolve lazy columns once per live row. Leave the permutation intact if
+  // any storage needs the general comparator's NULL, empty or transient handling.
+  const auto extract = [&](const auto& accessor) {
+    tbb::task_group_context context(tbb::task_group_context::isolated);
+    std::atomic<bool> valid{true};
+    tbb::parallel_for(
+        tbb::blocked_range<size_t>(0, count),
+        [&](const tbb::blocked_range<size_t>& range) {
+          if (!valid.load(std::memory_order_relaxed)) {
+            return;
+          }
+          for (auto i = range.begin(); i < range.end(); ++i) {
+            const auto row = permutation[i];
+            const auto ref = findStorage(row);
+            const auto* storage = ref.storage_ptr;
+            const auto& ti = storage->targets_[col].sql_type;
+            const auto value = accessor.getColumnInternal(
+                storage->buff_, ref.fixedup_entry_idx, col, ref);
+            if (!value.isInt() || value.i1 < 0 || value.i1 > INT32_MAX ||
+                static_cast<size_t>(value.i1) >= visible || isNull(ti, value, false)) {
+              valid.store(false, std::memory_order_relaxed);
+              return;
+            }
+            keys[i] = {row, static_cast<int32_t>(value.i1)};
+          }
+        },
+        context);
+    return valid.load(std::memory_order_relaxed);
+  };
+  if (!(query_mem_desc_.didOutputColumnar()
+            ? extract(ColumnWiseTargetAccessor(this, order_entries))
+            : extract(RowWiseTargetAccessor(this, order_entries)))) {
+    return false;
+  }
+  tbb::parallel_sort(
+      keys.get(), keys.get() + count, [&](const auto& lhs, const auto& rhs) {
+        return lhs.id != rhs.id &&
+               ranks.front()(lhs.id, rhs.id, order.is_desc, order.nulls_first);
+      });
+  for (size_t i = 0; i < count; ++i) {
+    permutation[i] = keys[i].row;
+  }
+  return true;
 }
 
 bool ResultSet::sortWithMaterializedNumericKey(
