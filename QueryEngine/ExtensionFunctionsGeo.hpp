@@ -227,6 +227,23 @@ DEVICE ALWAYS_INLINE Point2D coord(const int8_t* data,
   return transform_point<C>(decompressed, isr, osr);
 }
 
+
+// A null geometry's coords buffer stores sentinel slots, not real
+// coordinates: {NULL_ARRAY_DOUBLE, NULL_DOUBLE} uncompressed, or the
+// 0x80000000 compressed marker. Scalar accessors must fold those to
+// NULL_DOUBLE so aggregates and downstream ops see NULL rather than a
+// leaked sentinel value.
+DEVICE ALWAYS_INLINE bool is_null_geo_coord(const int8_t* data,
+                                            const int32_t index,
+                                            const int32_t ic) {
+  if (ic == COMPRESSION_GEOINT32) {
+    return Geospatial::is_null_point_longitude_geoint32(
+        reinterpret_cast<const int32_t*>(data)[index]);
+  }
+  const double v = reinterpret_cast<const double*>(data)[index];
+  return v == NULL_DOUBLE || v == NULL_ARRAY_DOUBLE;
+}
+
 // coord accessor for compressed coords at location index
 DEVICE ALWAYS_INLINE int32_t compressed_coord(const int8_t* data, const int32_t index) {
   const auto compressed_coords = reinterpret_cast<const int32_t*>(data);
@@ -1058,12 +1075,14 @@ DEVICE ALWAYS_INLINE CoordData trim_linestring_to_buffered_box(int8_t* l1,
 
 EXTENSION_NOINLINE
 double ST_X_Point(int8_t* p, int64_t psize, int32_t ic, int32_t isr, int32_t osr) {
-  return coord<X>(p, 0, ic, isr, osr).x;
+  return is_null_geo_coord(p, 0, ic) ? NULL_DOUBLE
+                                    : coord<X>(p, 0, ic, isr, osr).x;
 }
 
 EXTENSION_NOINLINE
 double ST_Y_Point(int8_t* p, int64_t psize, int32_t ic, int32_t isr, int32_t osr) {
-  return coord<Y>(p, 0, ic, isr, osr).y;
+  return is_null_geo_coord(p, 1, ic) ? NULL_DOUBLE
+                                    : coord<Y>(p, 0, ic, isr, osr).y;
 }
 
 EXTENSION_NOINLINE
@@ -1074,6 +1093,12 @@ double ST_XMin(int8_t* coords, int64_t size, int32_t ic, int32_t isr, int32_t os
   auto num_coords = size / compression_unit_size(ic);
   double xmin = 0.0;
   for (int32_t i = 0; i < num_coords; i += 2) {
+    if (is_null_geo_coord(coords, i, ic)) {
+      return NULL_DOUBLE;
+    }
+    if (is_null_geo_coord(coords, i, ic)) {
+      return NULL_DOUBLE;
+    }
     double x = coord<X>(coords, i, ic, isr, osr).x;
     if (i == 0 || x < xmin) {
       xmin = x;
@@ -1090,6 +1115,12 @@ double ST_YMin(int8_t* coords, int64_t size, int32_t ic, int32_t isr, int32_t os
   auto num_coords = size / compression_unit_size(ic);
   double ymin = 0.0;
   for (int32_t i = 0; i < num_coords; i += 2) {
+    if (is_null_geo_coord(coords, i+1, ic)) {
+      return NULL_DOUBLE;
+    }
+    if (is_null_geo_coord(coords, i+1, ic)) {
+      return NULL_DOUBLE;
+    }
     double y = coord<Y>(coords, i, ic, isr, osr).y;
     if (i == 0 || y < ymin) {
       ymin = y;
@@ -1132,7 +1163,8 @@ double ST_YMax(int8_t* coords, int64_t size, int32_t ic, int32_t isr, int32_t os
 
 EXTENSION_INLINE
 double ST_XMin_Bounds(double* bounds, int64_t size, int32_t isr, int32_t osr) {
-  if (!bounds) {
+  if (!bounds || bounds[0] == NULL_DOUBLE || bounds[0] == NULL_ARRAY_DOUBLE ||
+      bounds[1] == NULL_DOUBLE || bounds[1] == NULL_ARRAY_DOUBLE) {
     return NULL_DOUBLE;
   }
   return transform_point<X>({bounds[0], bounds[1]}, isr, osr).x;
@@ -1140,7 +1172,8 @@ double ST_XMin_Bounds(double* bounds, int64_t size, int32_t isr, int32_t osr) {
 
 EXTENSION_INLINE
 double ST_YMin_Bounds(double* bounds, int64_t size, int32_t isr, int32_t osr) {
-  if (!bounds) {
+  if (!bounds || bounds[0] == NULL_DOUBLE || bounds[0] == NULL_ARRAY_DOUBLE ||
+      bounds[1] == NULL_DOUBLE || bounds[1] == NULL_ARRAY_DOUBLE) {
     return NULL_DOUBLE;
   }
   return transform_point<Y>({bounds[0], bounds[1]}, isr, osr).y;
@@ -1148,7 +1181,8 @@ double ST_YMin_Bounds(double* bounds, int64_t size, int32_t isr, int32_t osr) {
 
 EXTENSION_INLINE
 double ST_XMax_Bounds(double* bounds, int64_t size, int32_t isr, int32_t osr) {
-  if (!bounds) {
+  if (!bounds || bounds[2] == NULL_DOUBLE || bounds[2] == NULL_ARRAY_DOUBLE ||
+      bounds[3] == NULL_DOUBLE || bounds[3] == NULL_ARRAY_DOUBLE) {
     return NULL_DOUBLE;
   }
   return transform_point<X>({bounds[2], bounds[3]}, isr, osr).x;
@@ -1156,7 +1190,8 @@ double ST_XMax_Bounds(double* bounds, int64_t size, int32_t isr, int32_t osr) {
 
 EXTENSION_INLINE
 double ST_YMax_Bounds(double* bounds, int64_t size, int32_t isr, int32_t osr) {
-  if (!bounds) {
+  if (!bounds || bounds[2] == NULL_DOUBLE || bounds[2] == NULL_ARRAY_DOUBLE ||
+      bounds[3] == NULL_DOUBLE || bounds[3] == NULL_ARRAY_DOUBLE) {
     return NULL_DOUBLE;
   }
   return transform_point<Y>({bounds[2], bounds[3]}, isr, osr).y;
