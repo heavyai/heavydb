@@ -2715,10 +2715,11 @@ size_t StringDictionary::buildDictionaryTranslationMap(
                   hash, source_str, dest_dict->string_id_string_dict_hash_table_);
               const auto translated_string_id =
                   dest_dict->string_id_string_dict_hash_table_[hash_bucket];
-              translated_ids[source_string_id] = translated_string_id;
-
               if (translated_string_id == StringDictionary::INVALID_STR_ID ||
                   translated_string_id >= num_dest_strings) {
+                // Missing or not visible at this destination generation. A transient
+                // lookup may still supply a visible ID.
+                translated_ids[source_string_id] = StringDictionary::INVALID_STR_ID;
                 if (dest_has_transients) {
                   num_strings_not_translated +=
                       dest_transient_lookup_callback(source_str, source_string_id);
@@ -2727,6 +2728,7 @@ size_t StringDictionary::buildDictionaryTranslationMap(
                 }
                 continue;
               }
+              translated_ids[source_string_id] = translated_string_id;
             }
             const size_t tbb_thread_idx = tbb::this_task_arena::current_thread_index();
             num_strings_not_translated_per_thread[tbb_thread_idx] +=
