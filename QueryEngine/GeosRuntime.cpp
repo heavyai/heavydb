@@ -10,6 +10,7 @@
 #include <cstdarg>
 #include <cstring>
 #include <mutex>
+#include <vector>
 
 #ifdef NO_BOOST
 #define SUPPRESS_NULL_LOGGER_DEPRECATION_WARNINGS
@@ -101,6 +102,128 @@ GEOSGeometry* postprocess(GEOSContextHandle_t context, GEOSGeometry* g) {
     }
   }
   return g;
+}
+
+bool append_linestring_coords(GEOSContextHandle_t context,
+                              const GEOSGeometry* geom,
+                              std::vector<double>& coords,
+                              std::vector<int32_t>& line_sizes) {
+  if (GEOSisEmpty_r(context, geom) == 1) {
+    return true;
+  }
+  const auto* seq = GEOSGeom_getCoordSeq_r(context, geom);
+  if (!seq) {
+    return false;
+  }
+  unsigned int npoints = 0;
+  if (GEOSCoordSeq_getSize_r(context, seq, &npoints) != 1) {
+    return false;
+  }
+  if (npoints < 2) {
+    return true;
+  }
+  const auto size_index = line_sizes.size();
+  line_sizes.push_back(static_cast<int32_t>(npoints));
+  for (unsigned int i = 0; i < npoints; ++i) {
+    double x = 0.0;
+    double y = 0.0;
+    if (GEOSCoordSeq_getX_r(context, seq, i, &x) != 1 ||
+        GEOSCoordSeq_getY_r(context, seq, i, &y) != 1) {
+      line_sizes.resize(size_index);
+      return false;
+    }
+    coords.push_back(x);
+    coords.push_back(y);
+  }
+  return true;
+}
+
+bool append_lineal_parts(GEOSContextHandle_t context,
+                         const GEOSGeometry* geom,
+                         std::vector<double>& coords,
+                         std::vector<int32_t>& line_sizes) {
+  if (!geom) {
+    return false;
+  }
+  const auto type = GEOSGeomTypeId_r(context, geom);
+  if (type == GEOS_LINESTRING || type == GEOS_LINEARRING) {
+    return append_linestring_coords(context, geom, coords, line_sizes);
+  }
+  if (type == GEOS_MULTILINESTRING || type == GEOS_GEOMETRYCOLLECTION) {
+    const auto ngeoms = GEOSGetNumGeometries_r(context, geom);
+    if (ngeoms < 0) {
+      return false;
+    }
+    for (int i = 0; i < ngeoms; ++i) {
+      if (!append_lineal_parts(
+              context, GEOSGetGeometryN_r(context, geom, i), coords, line_sizes)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+template <typename OutT>
+bool copy_bytes(const void* src, const int64_t bytes, OutT** out, int64_t* out_size) {
+  *out = nullptr;
+  *out_size = bytes;
+  if (bytes <= 0) {
+    return true;
+  }
+  auto* buf = malloc(static_cast<size_t>(bytes));
+  if (!buf) {
+    return false;
+  }
+  std::memcpy(buf, src, static_cast<size_t>(bytes));
+  *out = reinterpret_cast<OutT*>(buf);
+  return true;
+}
+
+bool write_lineal_result(GEOSContextHandle_t context,
+                         const GEOSGeometry* geom,
+                         int32_t* result_type,
+                         int8_t** result_coords,
+                         int64_t* result_coords_size,
+                         int32_t** result_meta1,
+                         int64_t* result_meta1_size,
+                         int32_t** result_meta2,
+                         int64_t* result_meta2_size) {
+  std::vector<double> coords;
+  std::vector<int32_t> line_sizes;
+  if (!append_lineal_parts(context, geom, coords, line_sizes)) {
+    return false;
+  }
+
+  *result_type = static_cast<int32_t>(kMULTILINESTRING);
+  *result_coords = nullptr;
+  *result_coords_size = 0;
+  *result_meta1 = nullptr;
+  *result_meta1_size = 0;
+  *result_meta2 = nullptr;
+  *result_meta2_size = 0;
+
+  if (coords.empty()) {
+    return true;
+  }
+
+  if (!copy_bytes(coords.data(),
+                  static_cast<int64_t>(coords.size() * sizeof(double)),
+                  result_coords,
+                  result_coords_size)) {
+    return false;
+  }
+  if (!copy_bytes(line_sizes.data(),
+                  static_cast<int64_t>(line_sizes.size() * sizeof(int32_t)),
+                  result_meta1,
+                  result_meta1_size)) {
+    free(*result_coords);
+    *result_coords = nullptr;
+    *result_coords_size = 0;
+    return false;
+  }
+  *result_meta1_size = static_cast<int64_t>(line_sizes.size());
+  return true;
 }
 #endif
 
@@ -194,32 +317,48 @@ extern "C" RUNTIME_EXPORT bool Geos_Wkb_Wkb(
     auto* g2 = GEOSGeomFromWKB_buf_r(context, wkb2_ptr.get(), wkb2_size);
     if (g2) {
       GEOSGeometry* g = nullptr;
-      if (static_cast<GeoBase::GeoOp>(op) == GeoBase::GeoOp::kINTERSECTION) {
+      if (static_cast<GeoBase::GeoOp>(op) == GeoBase::GeoOp::kINTERSECTION ||
+          static_cast<GeoBase::GeoOp>(op) == GeoBase::GeoOp::kLINEINTERSECTION) {
         g = GEOSIntersection_r(context, g1, g2);
       } else if (static_cast<GeoBase::GeoOp>(op) == GeoBase::GeoOp::kDIFFERENCE) {
         g = GEOSDifference_r(context, g1, g2);
       } else if (static_cast<GeoBase::GeoOp>(op) == GeoBase::GeoOp::kUNION) {
         g = GEOSUnion_r(context, g1, g2);
       }
-      g = postprocess(context, g);
-      if (g) {
-        size_t wkb_size = 0ULL;
-        WkbUniquePtr wkb_unique_ptr(GEOSGeomToWKB_buf_r(context, g, &wkb_size));
-        if (wkb_unique_ptr.get() && wkb_size) {
-          status = fromWkb(wkb_unique_ptr.get(),
-                           wkb_size,
-                           result_type,
-                           result_coords,
-                           result_coords_size,
-                           result_meta1,
-                           result_meta1_size,
-                           result_meta2,
-                           result_meta2_size,
-                           /* result_srid_in = */ arg1_srid_out,
-                           result_srid_out,
-                           best_planar_srid_ptr);
+      if (g && static_cast<GeoBase::GeoOp>(op) == GeoBase::GeoOp::kLINEINTERSECTION) {
+        if (result_srid_out == arg1_srid_out) {
+          status = write_lineal_result(context,
+                                       g,
+                                       result_type,
+                                       result_coords,
+                                       result_coords_size,
+                                       result_meta1,
+                                       result_meta1_size,
+                                       result_meta2,
+                                       result_meta2_size);
         }
         GEOSGeom_destroy_r(context, g);
+      } else {
+        g = postprocess(context, g);
+        if (g) {
+          size_t wkb_size = 0ULL;
+          WkbUniquePtr wkb_unique_ptr(GEOSGeomToWKB_buf_r(context, g, &wkb_size));
+          if (wkb_unique_ptr.get() && wkb_size) {
+            status = fromWkb(wkb_unique_ptr.get(),
+                             wkb_size,
+                             result_type,
+                             result_coords,
+                             result_coords_size,
+                             result_meta1,
+                             result_meta1_size,
+                             result_meta2,
+                             result_meta2_size,
+                             /* result_srid_in = */ arg1_srid_out,
+                             result_srid_out,
+                             best_planar_srid_ptr);
+          }
+          GEOSGeom_destroy_r(context, g);
+        }
       }
       GEOSGeom_destroy_r(context, g2);
     }

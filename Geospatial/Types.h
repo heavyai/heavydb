@@ -64,7 +64,8 @@ class GeoBase {
     kISEMPTY = 6,
     kEQUALS = 7,
     kCONCAVEHULL = 8,
-    kCONVEXHULL = 9
+    kCONVEXHULL = 9,
+    kLINEINTERSECTION = 10
   };
   virtual GeoType getType() const = 0;
   const OGRGeometry* getOGRGeometry() const { return geom_; }
