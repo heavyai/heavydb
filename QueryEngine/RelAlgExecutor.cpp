@@ -1696,9 +1696,8 @@ QueryStepExecutionResult RelAlgExecutor::executeRelAlgQuerySingleStep(
     auto input_to_nest_level = get_input_nest_levels(body_for_metadata_gen, {});
     std::tie(input_descs, input_col_descs, std::ignore) =
         get_input_desc(body_for_metadata_gen, input_to_nest_level, {});
-    const auto input_table_info = get_table_infos(input_descs, executor_);
     executor_->determineAvailableDevicesToProcessQuery(
-        body, input_table_info, step_idx, co_copied.device_type);
+        body, get_table_infos(input_descs, executor_), step_idx, co_copied.device_type);
   }
 #if HAVE_CUDA
   const bool initialized_cuda_allocator =
@@ -2481,9 +2480,8 @@ void RelAlgExecutor::executeRelAlgStep(const RaExecutionSequence& seq,
       auto input_to_nest_level = get_input_nest_levels(body_for_metadata_gen, {});
       std::tie(input_descs, input_col_descs, std::ignore) =
           get_input_desc(body_for_metadata_gen, input_to_nest_level, {});
-      const auto input_table_info = get_table_infos(input_descs, executor_);
       executor_->determineAvailableDevicesToProcessQuery(
-          body, input_table_info, step_idx, co_copied.device_type);
+          body, get_table_infos(input_descs, executor_), step_idx, co_copied.device_type);
     }
 #if HAVE_CUDA
     if (co_copied.device_type == ExecutorDeviceType::GPU) {
@@ -6274,7 +6272,7 @@ ExecutionResult RelAlgExecutor::executeWorkUnit(
   auto timer = DEBUG_TIMER(__func__);
   auto query_exec_time_begin = timer_start();
 
-  const auto query_infos = get_table_infos(work_unit.exe_unit, executor_);
+  auto query_infos = get_table_infos(work_unit.exe_unit, executor_);
   check_none_encoded_string_cast_tuple_limit(query_infos, work_unit.exe_unit);
 
   auto co = co_in;
@@ -6326,7 +6324,16 @@ ExecutionResult RelAlgExecutor::executeWorkUnit(
 
   const auto body = work_unit.body;
   CHECK(body);
-  const auto table_infos = get_table_infos(work_unit.exe_unit, executor_);
+  // Window setup, filter pushdown and temporary results can need a fresh snapshot.
+  const auto& inputs = work_unit.exe_unit.input_descs;
+  const bool reuse_inputs =
+      g_enable_input_metadata_reuse && !is_window_execution_unit(work_unit.exe_unit) &&
+      (eo.just_explain || !eo.find_push_down_candidates) &&
+      std::all_of(inputs.begin(), inputs.end(), [](const auto& input) {
+        return input.getSourceType() == InputSourceType::TABLE;
+      });
+  const auto table_infos = reuse_inputs ? std::move(query_infos)
+                                        : get_table_infos(work_unit.exe_unit, executor_);
 
   auto ra_exe_unit =
       decide_approx_count_distinct_implementation(work_unit.exe_unit,

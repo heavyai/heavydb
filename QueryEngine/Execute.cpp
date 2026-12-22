@@ -1276,18 +1276,20 @@ namespace {
 #if HAVE_CUDA
 //  modify input table fragments based on device ids we determine if necessary
 void update_input_fragment_device_ids(std::set<int> const& device_ids_to_use,
-                                      std::vector<InputTableInfo> const& input_table_info,
+                                      std::vector<InputTableInfo>& input_table_info,
                                       InputTableInfoCache& input_table_info_cache,
                                       int const executor_id,
                                       const bool remap_temporary_results) {
   std::vector<int> const device_ids_vec(device_ids_to_use.begin(),
                                         device_ids_to_use.end());
   std::unordered_map<int, int> updated_device_id_map;
-  for (InputTableInfo const& table_info : input_table_info) {
+  for (InputTableInfo& table_info : input_table_info) {
     auto const& table_key = table_info.table_key;
     if (remap_temporary_results ? !table_info.info.fragments.empty()
                                 : table_key.table_id > 0) {
-      Fragmenter_Namespace::TableInfo copied_table_info = table_info.info.copyTableInfo();
+      // Device selection has finished reading this private input snapshot.
+      auto remapped = g_enable_input_metadata_reuse ? std::move(table_info.info)
+                                                    : table_info.info.copyTableInfo();
       // this logic honors the order of values of existing fragment.deviceIds
       // to follow the previous device id selection logic as much as we can
       // note that the order means assigning the selected device ids by considering the
@@ -1295,7 +1297,7 @@ void update_input_fragment_device_ids(std::set<int> const& device_ids_to_use,
       // device_ids_vec[0] we do not explore the device id update without honoring
       // existing fragment.deviceIds at the time of the initial implementation of this
       // function
-      for (Fragmenter_Namespace::FragmentInfo& fragment : copied_table_info.fragments) {
+      for (Fragmenter_Namespace::FragmentInfo& fragment : remapped.fragments) {
         auto const previous_device_id = fragment.deviceIds[MemoryLevel::GPU_LEVEL];
         auto const logical_device_id =
             updated_device_id_map.size() % device_ids_vec.size();
@@ -1321,7 +1323,7 @@ void update_input_fragment_device_ids(std::set<int> const& device_ids_to_use,
                 << fragment.deviceIds[MemoryLevel::GPU_LEVEL];
       }
       input_table_info_cache.updateTableInfo(
-          table_key, copied_table_info, device_ids_to_use);
+          table_key, std::move(remapped), device_ids_to_use);
     }
   }
 }
@@ -1509,7 +1511,7 @@ void log_chosen_device_ids_to_use(std::set<int> const& device_ids_to_use,
 
 void Executor::determineAvailableDevicesToProcessQuery(
     const RelAlgNode* query_step_root_node,
-    std::vector<InputTableInfo> const& input_table_info,
+    std::vector<InputTableInfo> input_table_info,
     size_t const query_step_idx,
     ExecutorDeviceType device_type) {
   std::lock_guard<std::mutex> lock(last_selected_device_id_mutex_);
@@ -9983,10 +9985,9 @@ TableGenerations Executor::computeTableGenerations(
     const std::unordered_set<shared::TableKey>& phys_table_keys) {
   TableGenerations table_generations;
   for (const auto& table_key : phys_table_keys) {
-    const auto table_info = getTableInfo(table_key);
-    table_generations.setGeneration(
-        table_key,
-        TableGeneration{static_cast<int64_t>(table_info.getPhysicalNumTuples()), 0});
+    const auto rows = input_table_info_cache_.getPhysicalNumTuples(table_key);
+    table_generations.setGeneration(table_key,
+                                    TableGeneration{static_cast<int64_t>(rows), 0});
   }
   return table_generations;
 }

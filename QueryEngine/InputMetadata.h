@@ -16,6 +16,7 @@ class Catalog;
 }  // namespace Catalog_Namespace
 
 class Executor;
+extern bool g_enable_input_metadata_reuse;
 
 using TemporaryTables = std::unordered_map<int, const ResultSetPtr&>;
 
@@ -27,9 +28,10 @@ struct InputTableInfo {
 class InputTableInfoCache {
  public:
   InputTableInfoCache(Executor* executor);
+  size_t getPhysicalNumTuples(const shared::TableKey& table_key);
   Fragmenter_Namespace::TableInfo getTableInfo(const shared::TableKey& table_key);
   void updateTableInfo(const shared::TableKey& table_key,
-                       const Fragmenter_Namespace::TableInfo& table_info,
+                       Fragmenter_Namespace::TableInfo&& table_info,
                        const std::set<int>& device_ids_to_use);
   void clear();
 

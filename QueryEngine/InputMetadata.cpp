@@ -17,12 +17,14 @@
 #include <tbb/task_arena.h>
 #include <algorithm>
 #include <future>
+#include <iterator>
 #include <numeric>
 #include <optional>
 
 extern bool g_enable_data_recycler;
 extern bool g_enable_result_reduction_pipeline;
 extern bool g_use_chunk_metadata_cache;
+bool g_enable_input_metadata_reuse{false};
 
 InputTableInfoCache::InputTableInfoCache(Executor* executor) : executor_(executor) {}
 
@@ -32,8 +34,21 @@ Fragmenter_Namespace::TableInfo build_table_info(
   Fragmenter_Namespace::TableInfo table_info_all_fragments;
   for (const TableDescriptor* td : all_physical_tds) {
     CHECK(td->fragmenter);
-    const auto& fragment_metainfo = td->fragmenter->getFragmentsForQuery();
+    auto fragment_metainfo = td->fragmenter->getFragmentsForQuery();
     total_number_of_tuples += fragment_metainfo.getPhysicalNumTuples();
+    if (g_enable_input_metadata_reuse) {
+      // Only the fragment vector is owned here. Keep physical table order.
+      auto& dest = table_info_all_fragments.fragments;
+      auto& source = fragment_metainfo.fragments;
+      if (dest.empty()) {
+        dest = std::move(source);
+      } else {
+        dest.insert(dest.end(),
+                    std::make_move_iterator(source.begin()),
+                    std::make_move_iterator(source.end()));
+      }
+      continue;
+    }
     table_info_all_fragments.fragments.reserve(table_info_all_fragments.fragments.size() +
                                                fragment_metainfo.fragments.size());
     table_info_all_fragments.fragments.insert(table_info_all_fragments.fragments.end(),
@@ -42,6 +57,16 @@ Fragmenter_Namespace::TableInfo build_table_info(
   }
   table_info_all_fragments.setPhysicalNumTuples(total_number_of_tuples);
   return table_info_all_fragments;
+}
+
+size_t InputTableInfoCache::getPhysicalNumTuples(const shared::TableKey& table_key) {
+  if (g_enable_input_metadata_reuse) {
+    const auto it = cache_.find(table_key);
+    if (it != cache_.end()) {
+      return it->second.getPhysicalNumTuples();
+    }
+  }
+  return getTableInfo(table_key).getPhysicalNumTuples();
 }
 
 Fragmenter_Namespace::TableInfo InputTableInfoCache::getTableInfo(
@@ -59,15 +84,19 @@ Fragmenter_Namespace::TableInfo InputTableInfoCache::getTableInfo(
   auto table_info = build_table_info(td_per_fragment);
   auto it_ok = cache_.emplace(table_key, table_info.copyTableInfo());
   CHECK(it_ok.second);
+  if (g_enable_input_metadata_reuse) {
+    return table_info;
+  }
   return table_info.copyTableInfo();
 }
 
-void InputTableInfoCache::updateTableInfo(
-    const shared::TableKey& table_key,
-    const Fragmenter_Namespace::TableInfo& table_info,
-    const std::set<int>& device_ids_to_use) {
+void InputTableInfoCache::updateTableInfo(const shared::TableKey& table_key,
+                                          Fragmenter_Namespace::TableInfo&& table_info,
+                                          const std::set<int>& device_ids_to_use) {
   cache_.erase(table_key);
-  auto it_ok = cache_.emplace(table_key, table_info.copyTableInfo());
+  auto it_ok = cache_.emplace(
+      table_key,
+      g_enable_input_metadata_reuse ? std::move(table_info) : table_info.copyTableInfo());
   CHECK(it_ok.second);
   for (auto const& frag : it_ok.first->second.fragments) {
     CHECK(device_ids_to_use.find(frag.deviceIds[MemoryLevel::GPU_LEVEL]) !=

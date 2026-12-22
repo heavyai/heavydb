@@ -801,6 +801,124 @@ TEST(EstimatorReduction, BitmapMergeObservesSessionCancellation) {
   }
 }
 
+class InputMetadataTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    run_ddl_statement("DROP TABLE IF EXISTS meta_shards;");
+    run_ddl_statement(
+        "CREATE TABLE meta_shards (x INT NOT NULL, SHARD KEY(x)) "
+        "WITH (SHARD_COUNT=2, FRAGMENT_SIZE=2);");
+  }
+  void TearDown() override {
+    g_enable_input_metadata_reuse = prior_;
+    run_ddl_statement("DROP TABLE IF EXISTS meta_shards;");
+  }
+
+ private:
+  const bool prior_ = g_enable_input_metadata_reuse;
+};
+
+TEST_F(InputMetadataTest, PhysicalOrderAndIndependentFragmentVectors) {
+  auto* qr = QR::get();
+  const auto cat = qr->getCatalog();
+  const auto td = cat->getMetadataForTable("meta_shards");
+  const shared::TableKey key{cat->getDatabaseId(), td->tableId};
+  const auto executor = qr->getExecutor();
+  const auto shards = cat->getPhysicalTablesDescriptors(td);
+  ASSERT_EQ(2u, shards.size());
+  InputTableInfoCache counts(executor.get());
+  for (const bool enabled : {false, true}) {
+    g_enable_input_metadata_reuse = enabled;
+    counts.clear();
+    EXPECT_EQ(0u, counts.getPhysicalNumTuples(key));
+    const auto empty = build_table_info(shards);
+    ASSERT_EQ(2u, empty.fragments.size());
+    EXPECT_EQ(0u, empty.getPhysicalNumTuples());
+    for (size_t i = 0; i < shards.size(); ++i) {
+      EXPECT_EQ(shards[i]->tableId, empty.fragments[i].physicalTableId);
+    }
+  }
+
+  qr->runSQL("INSERT INTO meta_shards VALUES (1), (2), (3), (4), (5), (6);",
+             ExecutorDeviceType::CPU);
+  const auto col = cat->getMetadataForColumn(td->tableId, "x")->columnId;
+  // Even keys go to shard 0, odd keys to shard 1.
+  constexpr std::array<int, 4> minima{2, 6, 1, 5};
+  constexpr std::array<int, 4> maxima{4, 6, 3, 5};
+  for (const bool enabled : {false, true}) {
+    g_enable_input_metadata_reuse = enabled;
+    counts.clear();
+    EXPECT_EQ(6u, counts.getPhysicalNumTuples(key));
+    InputTableInfoCache cache(executor.get());
+    auto snapshot = cache.getTableInfo(key);
+    ASSERT_EQ(4u, snapshot.fragments.size());
+    EXPECT_EQ(6u, snapshot.getPhysicalNumTuples());
+    for (size_t i = 0; i < snapshot.fragments.size(); ++i) {
+      const auto& frag = snapshot.fragments[i];
+      EXPECT_EQ(shards[i / 2]->tableId, frag.physicalTableId);
+      const auto& metadata = *frag.getChunkMetadataMapPhysical().at(col);
+      const size_t rows = i % 2 == 0 ? 2 : 1;
+      EXPECT_EQ(rows, frag.getPhysicalNumTuples());
+      EXPECT_EQ(rows, metadata.numElements);
+      EXPECT_EQ(minima[i], metadata.chunkStats.min.intval);
+      EXPECT_EQ(maxima[i], metadata.chunkStats.max.intval);
+    }
+    const auto devices = snapshot.fragments.front().deviceIds;
+    ASSERT_FALSE(devices.empty());
+    snapshot.fragments.front().deviceIds.clear();
+    snapshot.fragments.front().setPhysicalNumTuples(0);
+    snapshot.fragments.pop_back();
+    const auto hit = cache.getTableInfo(key);
+    ASSERT_EQ(4u, hit.fragments.size());
+    EXPECT_EQ(2u, hit.fragments.front().getPhysicalNumTuples());
+    EXPECT_EQ(devices, hit.fragments.front().deviceIds);
+    EXPECT_EQ(6u, cache.getPhysicalNumTuples(key));
+
+    auto remapped = cache.getTableInfo(key);
+    for (auto& frag : remapped.fragments) {
+      frag.deviceIds.resize(MemoryLevel::GPU_LEVEL + 1);
+      frag.deviceIds[MemoryLevel::GPU_LEVEL] = 3;
+    }
+    cache.updateTableInfo(key, std::move(remapped), {3});
+    const auto updated = cache.getTableInfo(key);
+    ASSERT_EQ(4u, updated.fragments.size());
+    for (const auto& frag : updated.fragments) {
+      EXPECT_EQ(3, frag.deviceIds.at(MemoryLevel::GPU_LEVEL));
+    }
+    EXPECT_EQ(devices, hit.fragments.front().deviceIds);
+  }
+}
+
+TEST_F(InputMetadataTest, RepeatedTableInputs) {
+  ScopeGuard restore = [cache = g_use_query_resultset_cache,
+                        retry = g_allow_cpu_retry,
+                        step_retry = g_allow_query_step_cpu_retry] {
+    g_use_query_resultset_cache = cache;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step_retry;
+  };
+  g_use_query_resultset_cache = g_allow_cpu_retry = g_allow_query_step_cpu_retry = false;
+  auto* qr = QR::get();
+  qr->runSQL("INSERT INTO meta_shards VALUES (1), (2), (3), (4), (5), (6);",
+             ExecutorDeviceType::CPU);
+  for (const auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    for (const bool enabled : {false, true}) {
+      g_enable_input_metadata_reuse = enabled;
+      auto result = qr->runSQL(
+          "SELECT COUNT(*), SUM(a.x), SUM(b.x) FROM meta_shards a "
+          "JOIN meta_shards b ON a.x = b.x WHERE a.x >= 2;",
+          dt);
+      const auto row = result->getNextRow(false, false);
+      ASSERT_EQ(3u, row.size());
+      EXPECT_EQ(5, v<int64_t>(row[0]));
+      EXPECT_EQ(20, v<int64_t>(row[1]));
+      EXPECT_EQ(20, v<int64_t>(row[2]));
+      EXPECT_TRUE(result->getNextRow(false, false).empty());
+    }
+  }
+}
+
 TEST(StaticGroupByWatchdog, DescriptorThresholds) {
   using Kind = QueryDescriptionType;
   ColRangeInfo range{Kind::GroupByBaselineHash, 0, 0, 0, false};
