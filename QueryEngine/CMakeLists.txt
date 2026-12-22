@@ -104,6 +104,7 @@ set(query_engine_source_files
   RelAlgExecutor.cpp
   RelAlgTranslator.cpp
   RelAlgTranslatorGeo.cpp
+  S2Covering.cpp
   RelAlgOptimizer.cpp
   ResultSet.cpp
   ResultSetBuilder.cpp
@@ -265,6 +266,7 @@ if(ENABLE_SYSTEM_TFS)
   list(APPEND query_engine_source_files ${CMAKE_CURRENT_SOURCE_DIR}/TableFunctions/SystemFunctions/Shared/TableFunctionsStats.cpp)
   list(APPEND query_engine_source_files ${CMAKE_CURRENT_SOURCE_DIR}/TableFunctions/SystemFunctions/Shared/NullRowsRemoval.cpp)
   list(APPEND TABLE_FUNCTION_HEADERS ${CMAKE_CURRENT_SOURCE_DIR}/TableFunctions/SystemFunctions/GeoRasterTableFunctions.hpp)
+  list(APPEND TABLE_FUNCTION_HEADERS ${CMAKE_CURRENT_SOURCE_DIR}/TableFunctions/SystemFunctions/GeoSetOpsTableFunctions.hpp)
   list(APPEND TABLE_FUNCTION_HEADERS ${CMAKE_CURRENT_SOURCE_DIR}/TableFunctions/SystemFunctions/Graph/GraphTableFunctions.hpp)
   list(APPEND TABLE_FUNCTION_HEADERS ${CMAKE_CURRENT_SOURCE_DIR}/TableFunctions/SystemFunctions/SessionizeTableFunctions.hpp)
   list(APPEND TABLE_FUNCTION_HEADERS ${CMAKE_CURRENT_SOURCE_DIR}/TableFunctions/SystemFunctions/SimilarityTableFunctions.hpp)
@@ -394,6 +396,18 @@ if(ENABLE_GEOS)
 endif()
 
 add_custom_command(
+  DEPENDS DGGSRuntime.cpp DGGSRuntime.h ${SHARED_SQL_TYPES_H_AND_DEPS}
+  OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/DGGSRuntime.bc
+  COMMAND ${llvm_clangpp_cmd}
+  ARGS -DNO_BOOST -std=c++${CMAKE_CXX_STANDARD} ${RT_OPT_FLAGS} -c -emit-llvm
+  ${CLANG_SDK_INC}
+  ${CLANG_CRT_INC}
+  ${MAPD_DEFINITIONS}
+  -I ${CMAKE_SOURCE_DIR}
+  -Qy
+  ${CMAKE_CURRENT_SOURCE_DIR}/DGGSRuntime.cpp)
+
+add_custom_command(
   DEPENDS H3Runtime.cpp H3Runtime.h ${SHARED_SQL_TYPES_H_AND_DEPS}
   OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/H3Runtime.bc
   COMMAND ${llvm_clangpp_cmd}
@@ -406,7 +420,7 @@ add_custom_command(
   ${CMAKE_CURRENT_SOURCE_DIR}/H3Runtime.cpp)
 
 add_custom_command(
-  DEPENDS ExtensionFunctions.hpp ExtensionFunctionsGeo.hpp ExtensionFunctionsArray.hpp ExtensionFunctionsText.hpp ExtensionFunctionsTesting.hpp ExtensionFunctionsArrayTesting.hpp ExtensionFunctionsTextTesting.hpp ExtensionFunctionsH3.hpp
+  DEPENDS ExtensionFunctions.hpp ExtensionFunctionsGeo.hpp ExtensionFunctionsArray.hpp ExtensionFunctionsText.hpp ExtensionFunctionsTesting.hpp ExtensionFunctionsArrayTesting.hpp ExtensionFunctionsTextTesting.hpp ExtensionFunctionsH3.hpp ExtensionFunctionsS2.hpp ExtensionFunctionsA5.hpp A5Device.hpp A5BoundaryDevice.hpp
   OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/ExtensionFunctions.ast.raw
   COMMAND ${llvm_clangpp_cmd}
   ARGS -DNO_BOOST -std=c++${CMAKE_CXX_STANDARD} -fsyntax-only -Xclang -ast-dump -fno-diagnostics-color -Wno-return-type-c-linkage
@@ -424,6 +438,7 @@ if(ENABLE_GEOS)
     ${CMAKE_CURRENT_BINARY_DIR}/ExtensionFunctions.ast
     ${CMAKE_CURRENT_BINARY_DIR}/GeosRuntime.bc
     ${CMAKE_CURRENT_BINARY_DIR}/H3Runtime.bc
+    ${CMAKE_CURRENT_BINARY_DIR}/DGGSRuntime.bc
   )
 else()
   add_custom_target(QueryEngineFunctionsTargets
@@ -431,6 +446,7 @@ else()
     ${CMAKE_CURRENT_BINARY_DIR}/RuntimeFunctions.bc
     ${CMAKE_CURRENT_BINARY_DIR}/ExtensionFunctions.ast
     ${CMAKE_CURRENT_BINARY_DIR}/H3Runtime.bc
+    ${CMAKE_CURRENT_BINARY_DIR}/DGGSRuntime.bc
   )
 endif()
 
@@ -444,7 +460,7 @@ add_custom_target(QueryEngineTableFunctionsFactory_init
 
 file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/heavydbTypes.h DESTINATION ${CMAKE_BINARY_DIR}/QueryEngine/)
 file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/Utils/FlatBuffer.h DESTINATION ${CMAKE_BINARY_DIR}/QueryEngine/Utils/)
-install(FILES ${CMAKE_CURRENT_BINARY_DIR}/heavydbTypes.h ${CMAKE_CURRENT_BINARY_DIR}/Utils/FlatBuffer.h ${CMAKE_CURRENT_BINARY_DIR}/RuntimeFunctions.bc ${CMAKE_CURRENT_BINARY_DIR}/GeosRuntime.bc ${CMAKE_CURRENT_BINARY_DIR}/H3Runtime.bc ${CMAKE_CURRENT_BINARY_DIR}/ExtensionFunctions.ast DESTINATION QueryEngine COMPONENT "QE")
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/heavydbTypes.h ${CMAKE_CURRENT_BINARY_DIR}/Utils/FlatBuffer.h ${CMAKE_CURRENT_BINARY_DIR}/RuntimeFunctions.bc ${CMAKE_CURRENT_BINARY_DIR}/GeosRuntime.bc ${CMAKE_CURRENT_BINARY_DIR}/H3Runtime.bc ${CMAKE_CURRENT_BINARY_DIR}/DGGSRuntime.bc ${CMAKE_CURRENT_BINARY_DIR}/ExtensionFunctions.ast DESTINATION QueryEngine COMPONENT "QE")
 
 target_precompile_headers(QueryEngine PRIVATE
   [["QueryEngine/Execute.h"]]
@@ -485,6 +501,7 @@ add_custom_command(
   DEPENDS cuda_mapd_rt.cu JoinHashTable/Runtime/JoinHashTableQueryRuntime.cpp GpuInitGroups.cu GroupByRuntime.cpp TopKRuntime.cpp DateTruncate.cpp DateAdd.cpp ExtractFromTime.cpp GeoOps.cpp StringFunctions.cpp RegexpFunctions.cpp ${CMAKE_SOURCE_DIR}/Utils/ChunkIter.cpp ${CMAKE_SOURCE_DIR}/Utils/StringLike.cpp ${CMAKE_SOURCE_DIR}/Utils/Regexp.cpp ${CMAKE_CURRENT_SOURCE_DIR}/ExtensionFunctions.hpp ${CMAKE_CURRENT_SOURCE_DIR}/ExtensionFunctionsGeo.hpp ${CMAKE_CURRENT_SOURCE_DIR}/ExtensionFunctionsTesting.hpp
           WideDecimalCast.h WideDecimalSumRuntime.h WideDecimalSumState.h ${CMAKE_SOURCE_DIR}/Shared/WideDecimal.h
           WideDecimalExtremaRuntime.h WideDecimalExtremaState.h
+          ${CMAKE_CURRENT_SOURCE_DIR}/ExtensionFunctionsS2.hpp ${CMAKE_CURRENT_SOURCE_DIR}/ExtensionFunctionsA5.hpp ${CMAKE_CURRENT_SOURCE_DIR}/A5Device.hpp ${CMAKE_CURRENT_SOURCE_DIR}/A5BoundaryDevice.hpp
   OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/cuda_mapd_rt.fatbin
   COMMAND ${CMAKE_CUDA_COMPILER}
   ARGS
