@@ -2571,7 +2571,7 @@ class Select : public DBHandlerTestFixture {
 TEST_F(Select, RowWiseThriftPreservesNumericNullability) {
   constexpr auto table_name = "rowwise_thrift_numeric_nullability";
   sql("DROP TABLE IF EXISTS " + std::string(table_name) + ";");
-  ScopeGuard cleanup = [table_name]() {
+  ScopeGuard cleanup = []() {
     sql("DROP TABLE IF EXISTS " + std::string(table_name) + ";");
   };
 

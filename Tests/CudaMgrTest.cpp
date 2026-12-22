@@ -313,8 +313,10 @@ TEST_P(PeerCopyModeTest, DeviceToDeviceCopyAcrossDevices) {
     GTEST_SKIP() << "Requires at least two GPUs";
   }
   const auto host_src = make_pattern(num_bytes_);
-  for (const auto& [src_device, dest_device] :
+  for (const auto& [src_device_binding, dest_device_binding] :
        std::vector<std::pair<int, int>>{{0, 1}, {1, 0}}) {
+    const int src_device = src_device_binding;  // Clang < 16: no binding capture
+    const int dest_device = dest_device_binding;
     auto src = cuda_mgr.allocateDeviceMem(num_bytes_, src_device);
     ScopeGuard free_src = [&] { cuda_mgr.freeDeviceMem(src); };
     auto dest = cuda_mgr.allocateDeviceMem(num_bytes_, dest_device);

@@ -127,9 +127,11 @@ class SerialKernelCapacityTest : public ::testing::Test {
     const auto resource_mgr = Executor::executor_resource_mgr_;
     ASSERT_TRUE(resource_mgr);
     using ExecutorResourceMgr_Namespace::ResourceType;
-    const auto [allocated_slots, total_slots] =
+    const auto [allocated_slots, total_slots_binding] =
         resource_mgr->get_resource_info(ResourceType::CPU_SLOTS);
     ASSERT_EQ(allocated_slots, size_t(0));
+    // Clang < 16 cannot capture a structured binding in a lambda; copy it first.
+    const auto total_slots = total_slots_binding;
     ScopeGuard restore_resources = [&] {
       Executor::executor_resource_mgr_ = resource_mgr;
       resource_mgr->set_resource(ResourceType::CPU_SLOTS, total_slots);

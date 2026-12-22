@@ -13095,7 +13095,7 @@ TEST_F(TableInteractionTest, SharedDictionaryDisabled) {
 
 TEST_F(TableInteractionTest, NativeStorageCompressionRejectsForeignTable) {
   auto& enabled = File_Namespace::g_enable_native_storage_compression;
-  ScopeGuard restore = [&enabled, saved = enabled] { enabled = saved; };
+  ScopeGuard restore = [saved = enabled] { enabled = saved; };
   enabled = true;
   const std::string columns{"(t TEXT, i INTEGER, d DOUBLE)"};
   executeLambdaAndAssertPartialException(
