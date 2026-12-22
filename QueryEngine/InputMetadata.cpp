@@ -10,6 +10,8 @@
 #include "DeviceColumnarFragmentStats.h"
 #include "Shared/scope.h"
 #endif
+#include "QueryEngine/TableFunctions/SystemFunctions/CuGeoPackedColumn.h"
+
 
 #include "../Fragmenter/Fragmenter.h"
 
@@ -498,7 +500,21 @@ ChunkMetadataMap synthesize_metadata_table_function(const ResultSet* rows) {
 
     const int8_t* values_buffer{nullptr};
     size_t values_count{0};
-    if (FlatBufferManager::isFlatBuffer(columnar_buffer)) {
+    if (cugeo_tf_detail::geoarrow_is_packed(columnar_buffer)) {
+      // G2-C: packed GeoArrow output column (CUGEO_PACKED_OUTPUT=1) — the
+      // arena size is recorded in the header; the interleaved f64 coords
+      // section follows it and is the right shape for coord stats.
+      CHECK(is_geometry);
+      chunk_metadata->numBytes = static_cast<size_t>(
+          cugeo_tf_detail::geoarrow_packed_alloc_size(columnar_buffer));
+      int64_t coords_count{0};
+      std::memcpy(&coords_count,
+                  columnar_buffer + 32 /* coords_count header field */,
+                  sizeof(coords_count));
+      values_count = static_cast<size_t>(coords_count);
+      values_buffer =
+          columnar_buffer + cugeo_tf_detail::kGeoArrowPackedHeaderSize;
+    } else if (FlatBufferManager::isFlatBuffer(columnar_buffer)) {
       CHECK(FlatBufferManager::isFlatBuffer(columnar_buffer));
       FlatBufferManager m{const_cast<int8_t*>(columnar_buffer)};
       chunk_metadata->numBytes = m.getBufferSize();

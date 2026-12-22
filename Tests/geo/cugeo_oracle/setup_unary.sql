@@ -1,0 +1,18 @@
+DROP TABLE IF EXISTS cugeo_fx_u_polygon;
+CREATE TABLE cugeo_fx_u_polygon (k TEXT ENCODING DICT(32), g GEOMETRY(POLYGON,4326) ENCODING NONE);
+COPY cugeo_fx_u_polygon FROM '/data/heavyai/heavydb-internal-build/src/Tests/geo/cugeo_oracle/fixtures/cugeo_fx_u_polygon.csv' WITH (header='true');
+DROP TABLE IF EXISTS cugeo_fx_u_multipolygon;
+CREATE TABLE cugeo_fx_u_multipolygon (k TEXT ENCODING DICT(32), g GEOMETRY(MULTIPOLYGON,4326) ENCODING NONE);
+COPY cugeo_fx_u_multipolygon FROM '/data/heavyai/heavydb-internal-build/src/Tests/geo/cugeo_oracle/fixtures/cugeo_fx_u_multipolygon.csv' WITH (header='true');
+DROP TABLE IF EXISTS cugeo_fx_u_linestring;
+CREATE TABLE cugeo_fx_u_linestring (k TEXT ENCODING DICT(32), g GEOMETRY(LINESTRING,4326) ENCODING NONE);
+COPY cugeo_fx_u_linestring FROM '/data/heavyai/heavydb-internal-build/src/Tests/geo/cugeo_oracle/fixtures/cugeo_fx_u_linestring.csv' WITH (header='true');
+DROP TABLE IF EXISTS cugeo_fx_u_multilinestring;
+CREATE TABLE cugeo_fx_u_multilinestring (k TEXT ENCODING DICT(32), g GEOMETRY(MULTILINESTRING,4326) ENCODING NONE);
+COPY cugeo_fx_u_multilinestring FROM '/data/heavyai/heavydb-internal-build/src/Tests/geo/cugeo_oracle/fixtures/cugeo_fx_u_multilinestring.csv' WITH (header='true');
+DROP TABLE IF EXISTS cugeo_fx_u_multipoint;
+CREATE TABLE cugeo_fx_u_multipoint (k TEXT ENCODING DICT(32), g GEOMETRY(MULTIPOINT,4326) ENCODING NONE);
+COPY cugeo_fx_u_multipoint FROM '/data/heavyai/heavydb-internal-build/src/Tests/geo/cugeo_oracle/fixtures/cugeo_fx_u_multipoint.csv' WITH (header='true');
+DROP TABLE IF EXISTS cugeo_fx_u_point;
+CREATE TABLE cugeo_fx_u_point (k TEXT ENCODING DICT(32), g GEOMETRY(POINT,4326) ENCODING NONE);
+COPY cugeo_fx_u_point FROM '/data/heavyai/heavydb-internal-build/src/Tests/geo/cugeo_oracle/fixtures/cugeo_fx_u_point.csv' WITH (header='true');

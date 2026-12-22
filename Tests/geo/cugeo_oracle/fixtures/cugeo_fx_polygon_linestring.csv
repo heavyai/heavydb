@@ -1,0 +1,5 @@
+k,a,b
+ls.line_on_edge,"POLYGON((0 0,10 0,10 10,0 10,0 0))","LINESTRING(0 0,10 0)"
+ls.line_crosses,"POLYGON((0 0,10 0,10 10,0 10,0 0))","LINESTRING(-5 5,15 5)"
+ls.line_touch_vertex,"POLYGON((0 0,10 0,10 10,0 10,0 0))","LINESTRING(0 0,-5 -5)"
+ls.line_inside,"POLYGON((0 0,10 0,10 10,0 10,0 0))","LINESTRING(2 2,8 8)"

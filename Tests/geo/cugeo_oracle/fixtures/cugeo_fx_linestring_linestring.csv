@@ -1,0 +1,2 @@
+k,a,b
+ls.cross,"LINESTRING(0 0,10 10)","LINESTRING(0 10,10 0)"

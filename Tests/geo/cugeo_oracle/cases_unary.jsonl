@@ -1,0 +1,8 @@
+{"id": "u.square", "family": "polygon", "wkt": "POLYGON((0 0,2 0,2 2,0 2,0 0))"}
+{"id": "u.hole", "family": "polygon", "wkt": "POLYGON((0 0,10 0,10 10,0 10,0 0),(3 3,7 3,7 7,3 7,3 3))"}
+{"id": "u.lshape", "family": "polygon", "wkt": "POLYGON((0 0,4 0,4 4,3 4,3 1,1 1,1 4,0 4,0 0))"}
+{"id": "u.triangle", "family": "multipolygon", "wkt": "MULTIPOLYGON(((0 0,2 0,0 2,0 0)))"}
+{"id": "u.line", "family": "linestring", "wkt": "LINESTRING(1 2,3 4)"}
+{"id": "u.mline", "family": "multilinestring", "wkt": "MULTILINESTRING((1 2,3 4),(5 5,6 6))"}
+{"id": "u.mpoint", "family": "multipoint", "wkt": "MULTIPOINT(1 2,3 4)"}
+{"id": "u.point", "family": "point", "wkt": "POINT(1 2)"}

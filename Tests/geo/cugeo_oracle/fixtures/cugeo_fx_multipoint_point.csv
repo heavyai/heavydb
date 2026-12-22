@@ -1,0 +1,2 @@
+k,a,b
+mpt.contains_pt,"MULTIPOINT((0 0),(5 5))",POINT(5 5)
