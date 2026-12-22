@@ -7,6 +7,7 @@
 #define QUERYENGINE_QUERYTEMPLATEGENERATOR_H
 
 #include "GroupByAndAggregate.h"
+#include "WideDecimalIRValue.h"
 
 #include <llvm/IR/Function.h>
 #include <llvm/IR/Module.h>
@@ -21,7 +22,9 @@ std::tuple<llvm::Function*, llvm::CallInst*> query_template(
     const bool use_selected_rowids,
     const GpuSharedMemoryContext& gpu_smem_context,
     const bool allow_scalar_shared_sum,
-    const std::vector<TargetInfo>& target_infos);
+    const std::vector<TargetInfo>& target_infos,
+    const std::vector<decimal_product_ir::PrivateBlock>& decimal_blocks,
+    const std::vector<WideDecimalLayout>& compact_decimal_layouts);
 std::tuple<llvm::Function*, llvm::CallInst*> query_group_by_template(
     llvm::Module*,
     const bool hoist_literals,

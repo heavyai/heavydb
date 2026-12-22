@@ -158,6 +158,15 @@ make_baseline_gpu_reduction_slots(const QueryMemoryDescriptor& query_mem_desc,
       }
     }
     const auto& target_info = targets[target_idx];
+    if (target_info.wide_decimal_layout != WideDecimalLayout::None) {
+      const auto wide = result_set_reduction::wide_additive_gpu_reduction_slot(
+          target_info, target_idx, query_mem_desc, init_vals);
+      if (!wide) {
+        return std::nullopt;
+      }
+      slots.push_back(*wide);
+      continue;
+    }
     const auto op = baseline_gpu_reduction_op(target_info);
     if (!op) {
       return std::nullopt;
