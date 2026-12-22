@@ -126,16 +126,27 @@ void Chunk::createChunkBuffer(DataMgr* data_mgr,
                               const MemoryLevel mem_level,
                               const int device_id,
                               const size_t page_size) {
+  // BufferMgr-backed buffers arrive already pinned (their ctor pin is the
+  // ownership pin this Chunk releases); FileMgr-backed buffers arrive unpinned,
+  // so a pinnable Chunk must claim an ownership pin itself.
+  auto claim_if_unowned = [this](AbstractBuffer* buffer) {
+    if (pinnable_ && buffer && buffer->getPinCount() == 0) {
+      buffer->pin();
+    }
+  };
   if (column_desc_->columnType.is_varlen() &&
       !column_desc_->columnType.is_fixlen_array()) {
     ChunkKey subKey = key;
     subKey.push_back(1);  // 1 for the main buffer_
     buffer_ = data_mgr->createChunkBuffer(subKey, mem_level, device_id, page_size);
+    claim_if_unowned(buffer_);
     subKey.pop_back();
     subKey.push_back(2);  // 2 for the index buffer_
     index_buf_ = data_mgr->createChunkBuffer(subKey, mem_level, device_id, page_size);
+    claim_if_unowned(index_buf_);
   } else {
     buffer_ = data_mgr->createChunkBuffer(key, mem_level, device_id, page_size);
+    claim_if_unowned(buffer_);
   }
 }
 

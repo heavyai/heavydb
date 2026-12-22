@@ -236,6 +236,13 @@ class FileMgr : public AbstractBufferMgr {  // implements
     return files_.at(fileId).get();
   }
 
+  // Used by FileBuffer to snapshot shared ownership of a file handle before it is
+  // detached from this manager.
+  inline std::shared_ptr<FileInfo> getSharedFileInfoForFileId(
+      const int32_t fileId) const {
+    return files_.at(fileId);
+  }
+
   FileMetadata getMetadataForFile(
       const boost::filesystem::directory_iterator& fileIterator) const;
 
@@ -425,7 +432,7 @@ class FileMgr : public AbstractBufferMgr {  // implements
   int32_t maxRollbackEpochs_;
   std::string fileMgrBasePath_;  /// The OS file system path containing files related to
                                  /// this FileMgr
-  std::map<int32_t, std::unique_ptr<FileInfo>> files_;
+  std::map<int32_t, std::shared_ptr<FileInfo>> files_;
   PageSizeFileMMap fileIndex_;  /// Maps page sizes to FileInfo objects.
   size_t num_reader_threads_;   /// number of threads used when loading data
   unsigned nextFileId_;         /// the index of the next file id
