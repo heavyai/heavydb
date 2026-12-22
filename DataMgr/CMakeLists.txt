@@ -117,6 +117,7 @@ if(ENABLE_AWS_S3)
 endif()
 
 add_library(DataMgr ${datamgr_source_files})
+target_link_libraries(DataMgr ZLIB::ZLIB)
 add_dependencies(DataMgr Calcite)
 target_include_directories(
   DataMgr
