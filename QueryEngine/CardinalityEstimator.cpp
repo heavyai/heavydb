@@ -141,7 +141,7 @@ RelAlgExecutionUnit RelAlgExecutionUnit::createNdvExecutionUnit(
 
 RelAlgExecutionUnit RelAlgExecutionUnit::createCountAllExecutionUnit(
     Analyzer::Expr* replacement_target) const {
-  return {input_descs,
+  RelAlgExecutionUnit count_all_unit{input_descs,
           input_col_descs,
           simple_quals,
           strip_join_covered_filter_quals(quals, join_quals),
@@ -157,9 +157,11 @@ RelAlgExecutionUnit RelAlgExecutionUnit::createCountAllExecutionUnit(
           table_id_to_node_map,
           false,
           union_all,
-          query_state,
-          {replacement_target},
-          /*per_device_cardinality=*/{}};
+                                     query_state,
+                                     {replacement_target},
+                                     /*per_device_cardinality=*/{}};
+  count_all_unit.geo_bbox_windows = geo_bbox_windows;
+  return count_all_unit;
 }
 
 ResultSetPtr reduce_estimator_results(

@@ -309,8 +309,12 @@ void QueryFragmentDescriptor::buildFragmentPerKernelForTable(
     }
 
     const auto& fragment = (*fragments)[i];
-    const auto skip_frag = executor->skipFragment(
-        table_desc, fragment, ra_exe_unit.simple_quals, frag_offsets, i);
+    const auto skip_frag = executor->skipFragment(table_desc,
+                                                  fragment,
+                                                  ra_exe_unit.simple_quals,
+                                                  frag_offsets,
+                                                  i,
+                                                  ra_exe_unit.geo_bbox_windows);
     if (skip_frag.first) {
       continue;
     }
@@ -568,7 +572,8 @@ void QueryFragmentDescriptor::buildMultifragKernelMap(
                                             fragment,
                                             ra_exe_unit.simple_quals,
                                             frag_offsets,
-                                            outer_frag_id);
+                                            outer_frag_id,
+                                            ra_exe_unit.geo_bbox_windows);
     if (enable_inner_join_fragment_skipping &&
         (skip_frag == std::pair<bool, int64_t>(false, -1))) {
       skip_frag = executor->skipFragmentInnerJoins(

@@ -1744,10 +1744,17 @@ void FileBuffer::writeMetadataPayload(FILE* f) const {
   const auto payload_capacity = canWriteMetadataSidecarOnly()
                                     ? FileMgr::MAX_SIDECAR_METADATA_PAYLOAD_SIZE
                                     : metadataPageSize_ - reservedHeaderSize_;
-  writeMetadataBasePayload(f,
-                           isStorageCompressed()
-                               ? Encoder::MetadataVersion::kNativeStorageCompression
-                               : Encoder::MetadataVersion::kRaster);
+  const auto base_metadata_version =
+      isStorageCompressed() ? Encoder::MetadataVersion::kNativeStorageCompression
+                            : Encoder::MetadataVersion::kRaster;
+  // Bump to kGeoPositional only for encoders carrying positional stats so that
+  // chunks without them stay readable by older binaries.
+  const auto metadata_version =
+      (hasEncoder() && !encoder_->getPositionalMinStats().empty())
+          ? std::max<int32_t>(base_metadata_version,
+                              Encoder::MetadataVersion::kGeoPositional)
+          : base_metadata_version;
+  writeMetadataBasePayload(f, metadata_version);
   if (isStorageCompressed()) {
     CHECK(native_storage_compression_codec_is_supported(storageCompressionCodec_));
     CHECK_GT(storageCompressionFrameSize_, size_t(0));
@@ -1782,6 +1789,10 @@ void FileBuffer::writeMetadataPayload(FILE* f) const {
       }
       write_pod(f, entry);
     }
+  } else if (metadata_version >= Encoder::MetadataVersion::kNativeStorageCompression) {
+    // Readers at version >= kNativeStorageCompression require the compression
+    // section; emit an empty marker for uncompressed chunks.
+    write_pod(f, uint32_t{0});
   }
   const auto payload_end = ftell(f);
   CHECK_GE(payload_end, payload_start);

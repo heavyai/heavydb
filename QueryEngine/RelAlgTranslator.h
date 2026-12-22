@@ -62,6 +62,10 @@ class RelAlgTranslator {
 
   bool generated_geos_ops() { return generated_geos_ops_; }
 
+  std::vector<GeoBBoxWindow> extractGeoBBoxWindows(
+      const RexScalar*,
+      std::vector<std::shared_ptr<Analyzer::Expr>>* prefilter_quals = nullptr) const;
+
   template <typename T>
   std::shared_ptr<Analyzer::Expr> translateRexScalar(RexScalar const*) const {
     throw std::runtime_error("Specialization of translateRexScalar() required.");
@@ -173,6 +177,11 @@ class RelAlgTranslator {
 
   std::shared_ptr<Analyzer::Expr> translateBinaryGeoFunction(
       const RexFunctionOperator*) const;
+
+  std::shared_ptr<Analyzer::Expr> injectFlatBBoxPrefilter(
+      const RexFunctionOperator*,
+      std::shared_ptr<Analyzer::Expr>,
+      double) const;
 
   std::shared_ptr<Analyzer::Expr> translateTernaryGeoFunction(
       const RexFunctionOperator*) const;
