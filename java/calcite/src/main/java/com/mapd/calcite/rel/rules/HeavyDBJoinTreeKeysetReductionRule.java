@@ -77,6 +77,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Queue;
 import java.util.Set;
+import java.util.function.Predicate;
 
 /**
  * Applies exact filtered-keyset reductions to large inner join trees.
@@ -96,7 +97,7 @@ public class HeavyDBJoinTreeKeysetReductionRule extends RelOptRule {
                   false);
   public static final HeavyDBJoinTreeKeysetReductionRule PROJECT_INSTANCE =
           new HeavyDBJoinTreeKeysetReductionRule(
-                  operand(Project.class, operand(Join.class, any())),
+                  operand(Project.class, any()),
                   RelFactories.LOGICAL_BUILDER,
                   "HeavyDBJoinTreeKeysetReductionProjectRule",
                   true);
@@ -126,9 +127,22 @@ public class HeavyDBJoinTreeKeysetReductionRule extends RelOptRule {
   @Override
   public void onMatch(RelOptRuleCall call) {
     final Project parentProject = matchProject ? call.rel(0) : null;
-    final Filter seed = call.rel(0) instanceof Filter ? call.rel(0) : null;
-    final Join rootJoin = seed == null ? (matchProject ? call.rel(1) : call.rel(0))
-                                       : joinBelowSeed(seed);
+    final RelNode input =
+            parentProject == null ? call.rel(0) : unwrap(parentProject.getInput());
+    final Filter seed = input instanceof Filter ? (Filter) input : null;
+    final Join rootJoin;
+    if (seed == null) {
+      rootJoin = input instanceof Join ? (Join) input : null;
+    } else if (parentProject == null) {
+      rootJoin = joinBelowSeed(seed, c -> SqlKind.BINARY_COMPARISON.contains(c.getKind()));
+    } else {
+      // Keep the projection in the match so a unique seed used only for
+      // membership can be removed after its keyset has been applied.
+      if (!parentProject.getHints().isEmpty() || !parentProject.getVariablesSet().isEmpty()) {
+        return;
+      }
+      rootJoin = joinBelowSeed(seed, HeavyDBJoinTreeKeysetReductionRule::isLiteralLike);
+    }
     if (rootJoin == null) {
       return;
     }
@@ -140,22 +154,36 @@ public class HeavyDBJoinTreeKeysetReductionRule extends RelOptRule {
     optimizeJoinTree(call, rootJoin, parentProject, seed);
   }
 
+  private static boolean isLiteralLike(RexCall call) {
+    if (call.getOperator() != SqlStdOperatorTable.LIKE
+            || !(call.getOperands().get(0) instanceof RexInputRef)) {
+      return false;
+    }
+    // A wildcard-only pattern can materialize almost the entire key domain.
+    final RexLiteral pattern = (RexLiteral) call.getOperands().get(1);
+    final String value = pattern.getValueAs(String.class);
+    return value != null && value.chars().anyMatch(c -> c != '%' && c != '_');
+  }
+
   // Graph lowering may leave a dimension predicate above one or more renames.
   // Cross only projections that preserve every ordinal. An expression, reordered
   // field, hint or correlation belongs to its original query block.
-  private static Join joinBelowSeed(Filter filter) {
+  static Join joinBelowSeed(Filter filter, Predicate<RexCall> accepts) {
     if (!filter.getVariablesSet().isEmpty() || !filter.getHints().isEmpty()) {
       return null;
     }
     for (RexNode conjunct : RelOptUtil.conjunctions(filter.getCondition())) {
-      if (!(conjunct instanceof RexCall)
-              || !SqlKind.BINARY_COMPARISON.contains(conjunct.getKind())) {
+      if (!(conjunct instanceof RexCall) || !RexUtil.isDeterministic(conjunct)) {
         return null;
       }
       final List<RexNode> args = ((RexCall) conjunct).getOperands();
       if (args.size() != 2
               || !((args.get(0) instanceof RexInputRef && args.get(1) instanceof RexLiteral)
                       || (args.get(1) instanceof RexInputRef && args.get(0) instanceof RexLiteral))) {
+        return null;
+      }
+      // The caller selects operators only after the binary ref/literal check.
+      if (!accepts.test((RexCall) conjunct)) {
         return null;
       }
     }
