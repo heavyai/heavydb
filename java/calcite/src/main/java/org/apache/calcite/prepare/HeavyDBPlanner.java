@@ -33,6 +33,7 @@ import com.mapd.calcite.rel.rules.HeavyDBOuterJoinMultiJoinDecomposeRule;
 import com.mapd.calcite.rel.rules.HeavyDBPairedDifferentValueStatsRule;
 import com.mapd.calcite.rel.rules.HeavyDBProjectMergeRule;
 import com.mapd.calcite.rel.rules.HeavyDBRedundantSemiJoinPruneRule;
+import com.mapd.calcite.rel.rules.HeavyDBScalarAggregateJoinRule;
 import com.mapd.calcite.rel.rules.HeavyDBScalarExtremaJoinToTopNRule;
 import com.mapd.calcite.rel.rules.HeavyDBSingleCountDistinctToGroupByRule;
 
@@ -429,6 +430,7 @@ public class HeavyDBPlanner extends PlannerImpl {
   }
 
   private static void addExperimentalFirstPhaseRules(HepProgramBuilder program) {
+    program.addRuleInstance(HeavyDBScalarAggregateJoinRule.INSTANCE);
     // Keep output projects and leave single-input filters above the join: native
     // execution can evaluate those predicates without materializing child rows.
     program.addRuleInstance(HeavyDBJoinToMultiJoinRule.INSTANCE)

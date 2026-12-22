@@ -11,6 +11,7 @@
 #include <iostream>
 #include "../QueryEngine/ArrowResultSet.h"
 #include "../QueryEngine/Execute.h"
+#include "../QueryEngine/RelAlgOptimizer.h"
 #include "../QueryEngine/Visitors/SQLOperatorDetector.h"
 #include "TestHelpers.h"
 
@@ -23,6 +24,8 @@ extern size_t g_in_clause_num_elem_skip_bitmap;
 extern size_t g_watchdog_in_clause_max_num_elem_non_bitmap;
 extern int64_t g_bitmap_memory_limit;
 extern unsigned g_trivial_loop_join_threshold;
+extern bool g_allow_cpu_retry;
+extern bool g_allow_query_step_cpu_retry;
 
 bool skip_tests_on_gpu(const ExecutorDeviceType device_type) {
 #ifdef HAVE_CUDA
@@ -95,6 +98,55 @@ auto getValue(const TargetValue& mapd_variant) {
 
   throw std::runtime_error("Unexpected variant");
 };
+
+TEST(ScalarAggregateJoin, PreservesTiesAndIgnoresNullExtrema) {
+  ScopeGuard restore = [rewrites = g_enable_experimental_query_rewrites,
+                        threshold = g_trivial_loop_join_threshold,
+                        retry = g_allow_cpu_retry,
+                        step_retry = g_allow_query_step_cpu_retry] {
+    g_enable_experimental_query_rewrites = rewrites;
+    g_trivial_loop_join_threshold = threshold;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step_retry;
+  };
+  g_enable_experimental_query_rewrites = true;
+  g_trivial_loop_join_threshold = 1;
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = false;
+  auto* qr = QR::get();
+  const auto drop = [qr] {
+    qr->runDDLStatement("DROP TABLE IF EXISTS scalar_keys;");
+    qr->runDDLStatement("DROP TABLE IF EXISTS scalar_facts;");
+  };
+  drop();
+  ScopeGuard cleanup = drop;
+  qr->runDDLStatement("CREATE TABLE scalar_keys (k INT);");
+  qr->runDDLStatement("CREATE TABLE scalar_facts (k INT, v INT);");
+  qr->runSQL("INSERT INTO scalar_keys VALUES (1),(2),(3),(4),(NULL);",
+             ExecutorDeviceType::CPU);
+  qr->runSQL("INSERT INTO scalar_facts VALUES (1,3),(1,4),(2,7),(3,NULL),(4,6);",
+             ExecutorDeviceType::CPU);
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    if (skip_tests_on_gpu(dt)) {
+      continue;
+    }
+    const auto run = [&](const std::string& where) {
+      return qr->runSQL(
+          "WITH totals AS (SELECT k, SUM(v) AS s FROM scalar_facts GROUP BY k) "
+          "SELECT a.k FROM scalar_keys a, totals t WHERE a.k=t.k AND "
+          "t.s=(SELECT MAX(s) FROM totals " +
+              where + ") ORDER BY a.k;",
+          dt,
+          true,
+          false);
+    };
+    const auto result = run("");
+    ASSERT_EQ(2u, result->rowCount());
+    EXPECT_EQ(1, getIntValue(result->getNextRow(false, false).at(0)));
+    EXPECT_EQ(2, getIntValue(result->getNextRow(false, false).at(0)));
+    EXPECT_EQ(0u, run("WHERE k = 3")->rowCount());
+    EXPECT_EQ(0u, run("WHERE k < 0")->rowCount());
+  }
+}
 
 void checkSingleValueErrorCode(std::string const& query, ExecutorDeviceType dt) {
   std::string expected_exception_msg{"SINGLE_VALUE_FOUND_MULTIPLE_VALUES"};
