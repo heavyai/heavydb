@@ -127,7 +127,13 @@ class ForeignStorageMgr : public AbstractBufferMgr {
   bool fetchBufferIfTempBufferMapEntryExists(const ChunkKey& chunk_key,
                                              AbstractBuffer* destination_buffer,
                                              const size_t num_bytes);
-  ChunkToBufferMap allocateTempBuffersForChunks(const std::set<ChunkKey>& chunk_keys);
+  // Returns raw pointers into temp_chunk_buffer_map_ and appends the owning
+  // shared_ptrs to retained_buffers so the caller can keep the buffers alive
+  // (e.g. across populateChunkBuffers) even if the table's temp entries are
+  // cleared concurrently.
+  ChunkToBufferMap allocateTempBuffersForChunks(
+      const std::set<ChunkKey>& chunk_keys,
+      std::vector<std::shared_ptr<AbstractBuffer>>& retained_buffers);
   void clearTempChunkBufferMapEntriesForTable(const ChunkKey& table_key);
   void clearTempChunkBufferMapEntriesForTableUnlocked(const ChunkKey& table_key);
 
@@ -163,7 +169,7 @@ class ForeignStorageMgr : public AbstractBufferMgr {
 
   // TODO: Remove below map, which is used to temporarily hold chunk buffers,
   // when buffer mgr interface is updated to accept multiple buffers in one call
-  std::map<ChunkKey, std::unique_ptr<AbstractBuffer>> temp_chunk_buffer_map_;
+  std::map<ChunkKey, std::shared_ptr<AbstractBuffer>> temp_chunk_buffer_map_;
   mutable std::shared_mutex temp_chunk_buffer_map_mutex_;
 
   mutable std::shared_mutex parallelism_hints_mutex_;
