@@ -696,6 +696,13 @@ if(_P3_COUNT_T GREATER 0)
   list(SUBLIST SANITY_TESTS ${_P3_START_T} ${_P3_COUNT_T} _P3_NEW_T)
   list(APPEND PARTITION_3_TEST_PROGRAMS ${_P3_NEW_T})
 endif()
+##########
+
+add_executable(OrderedCommitterTest OrderedCommitterTest.cpp)
+target_link_libraries(OrderedCommitterTest gtest Logger Shared ${Boost_LIBRARIES})
+add_test(OrderedCommitterTest OrderedCommitterTest ${TEST_ARGS})
+list(APPEND SANITY_TEST_PROGRAMS OrderedCommitterTest)
+
 endif()  # Partition 3
 if(${HEAVYAI_PARTITION} EQUAL 0 OR ${HEAVYAI_PARTITION} EQUAL 4)  # Partition 4
 list(LENGTH SANITY_TEST_PROGRAMS _P4_START_P)
