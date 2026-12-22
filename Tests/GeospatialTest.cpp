@@ -1114,11 +1114,12 @@ TEST_P(GeoSpatialTestTablesFixture, Basics) {
     ASSERT_EQ(inline_int_null_value<int>(),
               v<int64_t>(run_simple_agg(
                   "SELECT ST_NRings(mpoly_null) from geospatial_test limit 1;", dt)));
-    // unsupported (pending fix)
-    EXPECT_THROW(
-        run_simple_agg(
-            "SELECT ST_NRings(ST_Buffer(mpoly, 0)) from geospatial_test limit 1", dt),
-        std::runtime_error);
+    // computed operand: count rings from the inline component buffers
+    // (buffer distance 0 produces the tiny synthetic-empty polygon: 1 ring)
+    ASSERT_EQ(
+        static_cast<int64_t>(1),
+        v<int64_t>(run_simple_agg(
+            "SELECT ST_NRings(ST_Buffer(mpoly, 0)) from geospatial_test limit 1", dt)));
 
     // ST_NPoints
     ASSERT_EQ(static_cast<int64_t>(1),
@@ -1162,11 +1163,12 @@ TEST_P(GeoSpatialTestTablesFixture, Basics) {
     ASSERT_EQ(inline_int_null_value<int>(),
               v<int64_t>(run_simple_agg(
                   "SELECT ST_NPoints(ST_Point(CAST(NULL AS DOUBLE), 1.0))", dt)));
-    // unsupported (pending fix)
-    EXPECT_THROW(
-        run_simple_agg(
-            "SELECT ST_NPoints(ST_Buffer(mpoly, 0)) from geospatial_test limit 1", dt),
-        std::runtime_error);
+    // computed operand: count points from the inline coords buffer size
+    // (buffer distance 0 produces the tiny synthetic-empty polygon: 3 points)
+    ASSERT_EQ(
+        static_cast<int64_t>(3),
+        v<int64_t>(run_simple_agg(
+            "SELECT ST_NPoints(ST_Buffer(mpoly, 0)) from geospatial_test limit 1", dt)));
 
     // ST_SRID, ST_SetSRID
     ASSERT_EQ(static_cast<int64_t>(0),
@@ -2066,6 +2068,54 @@ TEST(GeoSpatial, Math) {
             R"(SELECT ST_Distance(ST_Transform(ST_GeomFromText('POINT(-118.4079 33.9434)', 4326), 900913), ST_Transform(ST_GeomFromText('POINT(2.5559 49.0083)', 4326), 900913));)",
             dt)),
         static_cast<double>(10000.0));
+    // Geodesic distance between Paris and LA in requested units
+    ASSERT_NEAR(
+        static_cast<double>(9105.643),
+        v<double>(run_simple_agg(
+            R"(SELECT ST_Distance(ST_GeogFromText('POINT(-118.4079 33.9434)', 4326), ST_GeogFromText('POINT(2.5559 49.0083)', 4326), 'km');)",
+            dt)),
+        static_cast<double>(10.0));
+    ASSERT_NEAR(
+        static_cast<double>(5658.0),
+        v<double>(run_simple_agg(
+            R"(SELECT ST_Distance(ST_GeogFromText('POINT(-118.4079 33.9434)', 4326), ST_GeogFromText('POINT(2.5559 49.0083)', 4326), 'mi');)",
+            dt)),
+        static_cast<double>(10.0));
+    // Units conversion is rejected on geometry and on unknown unit names
+    EXPECT_ANY_THROW(run_simple_agg(
+        R"(SELECT ST_Distance('POINT(0 0)', 'POINT(1 1)', 'km');)", dt));
+    EXPECT_ANY_THROW(run_simple_agg(
+        R"(SELECT ST_Distance(ST_GeogFromText('POINT(-118.4079 33.9434)', 4326), ST_GeogFromText('POINT(2.5559 49.0083)', 4326), 'parsec');)",
+        dt));
+    // Geodesic distance between a point geography and a linestring geography:
+    // one degree of latitude, ~111226 m
+    ASSERT_NEAR(
+        static_cast<double>(111226.0),
+        v<double>(run_simple_agg(
+            R"(SELECT ST_Distance(ST_GeogFromText('POINT(0 1)', 4326), ST_GeogFromText('LINESTRING(-1 0, 1 0)', 4326));)",
+            dt)),
+        static_cast<double>(300.0));
+    // Geodesic distance between two linestring geographies: crossing lines
+    ASSERT_NEAR(
+        static_cast<double>(0.0),
+        v<double>(run_simple_agg(
+            R"(SELECT ST_Distance(ST_GeogFromText('LINESTRING(-1 -1, 1 1)', 4326), ST_GeogFromText('LINESTRING(-1 1, 1 -1)', 4326));)",
+            dt)),
+        static_cast<double>(0.01));
+    // Geodesic distance between a point inside a polygon geography: zero
+    ASSERT_NEAR(
+        static_cast<double>(0.0),
+        v<double>(run_simple_agg(
+            R"(SELECT ST_Distance(ST_GeogFromText('POINT(0.5 0.5)', 4326), ST_GeogFromText('POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))', 4326));)",
+            dt)),
+        static_cast<double>(0.01));
+    // Geodesic distance between a point outside a polygon geography: ~1 degree
+    ASSERT_NEAR(
+        static_cast<double>(111226.0),
+        v<double>(run_simple_agg(
+            R"(SELECT ST_Distance(ST_GeogFromText('POINT(0 2)', 4326), ST_GeogFromText('POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))', 4326));)",
+            dt)),
+        static_cast<double>(300.0));
 
     // ST_Length
     // Cartesian length of a planar path
@@ -2087,6 +2137,20 @@ TEST(GeoSpatial, Math) {
             R"(SELECT ST_Length('MULTILINESTRING((1 0, 0 1, -1 0, 0 -1, 1 0),(2 2,2 3))');)",
             dt)),
         static_cast<double>(0.0001));
+    // Geodesic length of a geographic multi path, in meters
+    ASSERT_NEAR(
+        static_cast<double>(2.0 * 111226.0),
+        v<double>(run_simple_agg(
+            R"(SELECT ST_Length(ST_GeogFromText('MULTILINESTRING((0 0, 1 0), (0 1, 0 2))', 4326));)",
+            dt)),
+        static_cast<double>(600.0));
+    // Geodesic length in requested units
+    ASSERT_NEAR(
+        static_cast<double>(617.121626),
+        v<double>(run_simple_agg(
+            R"(SELECT ST_Length(CAST (ST_GeomFromText('LINESTRING(-76.6168198439371 39.9703199555959, -80.5189990254673 40.6493554919257, -82.5189990254673 42.6493554919257)', 4326) as GEOGRAPHY), 'km');)",
+            dt)),
+        static_cast<double>(0.01));
 
     // ST_Perimeter
     // Cartesian perimeter of a planar polygon
@@ -2117,6 +2181,13 @@ TEST(GeoSpatial, Math) {
             R"(SELECT ST_Perimeter(ST_GeogFromText('MULTIPOLYGON(((-76.6168198439371 39.9703199555959, -80.5189990254673 40.6493554919257, -82.5189990254673 42.6493554919257, -76.6168198439371 39.9703199555959)), ((-66.6168198439371 49.9703199555959, -70.5189990254673 50.6493554919257, -72.5189990254673 52.6493554919257, -66.6168198439371 49.9703199555959)), ((-56.6168198439371 59.9703199555959, -60.5189990254673 60.6493554919257, -62.5189990254673 62.6493554919257, -56.6168198439371 59.9703199555959)))', 4326));)",
             dt)),
         static_cast<double>(0.01));
+    // Geodesic perimeter in requested units: 1193066 m ~ 741.34 miles
+    ASSERT_NEAR(
+        static_cast<double>(741.34),
+        v<double>(run_simple_agg(
+            R"(SELECT ST_Perimeter(ST_GeogFromText('POLYGON((-76.6168198439371 39.9703199555959, -80.5189990254673 40.6493554919257, -82.5189990254673 42.6493554919257, -76.6168198439371 39.9703199555959))', 4326), 'mi');)",
+            dt)),
+        static_cast<double>(0.5));
 
     // ST_Area
     // Area of a planar polygon
@@ -2133,6 +2204,47 @@ TEST(GeoSpatial, Math) {
             R"(SELECT ST_Area('MULTIPOLYGON(((1 0, 0 1, -1 0, 0 -1, 1 0), (0.1 0, 0 0.1, -0.1 0, 0 -0.1, 0.1 0)), ((2 0, 0 2, -2 0, 0 -2, 2 0), (0.2 0, 0 0.2, -0.2 0, 0 -0.2, 0.2 0)))');)",
             dt)),
         static_cast<double>(0.0001));
+    // Geodesic area of a 1x1 degree polygon on the equator, in square meters
+    ASSERT_NEAR(
+        static_cast<double>(1.237e10),
+        v<double>(run_simple_agg(
+            R"(SELECT ST_Area(ST_GeogFromText('POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))', 4326));)",
+            dt)),
+        static_cast<double>(3e7));
+    // Geodesic area of a multipolygon geography, in square meters
+    ASSERT_NEAR(
+        static_cast<double>(2.0 * 1.237e10),
+        v<double>(run_simple_agg(
+            R"(SELECT ST_Area(ST_GeogFromText('MULTIPOLYGON(((0 0, 1 0, 1 1, 0 1, 0 0)), ((3 0, 4 0, 4 1, 3 1, 3 0)))', 4326));)",
+            dt)),
+        static_cast<double>(6e7));
+    // Geodesic area in requested units
+    ASSERT_NEAR(
+        static_cast<double>(12371.0),
+        v<double>(run_simple_agg(
+            R"(SELECT ST_Area(ST_GeogFromText('POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))', 4326), 'sq_km');)",
+            dt)),
+        static_cast<double>(30.0));
+    // A linear unit name is implicitly squared for area
+    ASSERT_NEAR(
+        static_cast<double>(12371.0),
+        v<double>(run_simple_agg(
+            R"(SELECT ST_Area(ST_GeogFromText('POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))', 4326), 'km');)",
+            dt)),
+        static_cast<double>(30.0));
+    // Area-only unit names are also accepted
+    ASSERT_NEAR(
+        static_cast<double>(1237100.0),
+        v<double>(run_simple_agg(
+            R"(SELECT ST_Area(ST_GeogFromText('POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))', 4326), 'hectare');)",
+            dt)),
+        static_cast<double>(3000.0));
+    // Units conversion is rejected on geometry and on unknown unit names
+    EXPECT_ANY_THROW(run_simple_agg(
+        R"(SELECT ST_Area('POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))', 'sq_km');)", dt));
+    EXPECT_ANY_THROW(run_simple_agg(
+        R"(SELECT ST_Area(ST_GeogFromText('POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))', 4326), 'parsec');)",
+        dt));
 
     // ST_Equals
     ASSERT_EQ(static_cast<int64_t>(1),
@@ -2423,9 +2535,70 @@ TEST(GeoSpatial, Math) {
         v<int64_t>(run_simple_agg(
             R"(SELECT ST_DWithin(ST_GeogFromText('POINT(-118.4079 33.9434)', 4326), ST_GeogFromText('POINT(2.5559 49.0083)', 4326), 9000000.0);)",
             dt)));
-    // Make sure geodesic form of ST_DWithin rejects non-POINT GEOGRAPHYs
+    // Same check with the distance expressed in a requested unit (~9106 km)
+    ASSERT_EQ(
+        static_cast<int64_t>(1),
+        v<int64_t>(run_simple_agg(
+            R"(SELECT ST_DWithin(ST_GeogFromText('POINT(-118.4079 33.9434)', 4326), ST_GeogFromText('POINT(2.5559 49.0083)', 4326), 9200, 'km');)",
+            dt)));
+    ASSERT_EQ(
+        static_cast<int64_t>(0),
+        v<int64_t>(run_simple_agg(
+            R"(SELECT ST_DWithin(ST_GeogFromText('POINT(-118.4079 33.9434)', 4326), ST_GeogFromText('POINT(2.5559 49.0083)', 4326), 9000, 'km');)",
+            dt)));
+    // Geodesic ST_DWithin over non-point geography pairs
+    ASSERT_EQ(
+        static_cast<int64_t>(1),
+        v<int64_t>(run_simple_agg(
+            R"(SELECT ST_DWithin(ST_GeogFromText('POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))', 4326), ST_GeogFromText('POINT(0 2)', 4326), 112000.0);)",
+            dt)));
+    ASSERT_EQ(
+        static_cast<int64_t>(0),
+        v<int64_t>(run_simple_agg(
+            R"(SELECT ST_DWithin(ST_GeogFromText('POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))', 4326), ST_GeogFromText('POINT(0 2)', 4326), 110000.0);)",
+            dt)));
+    // Swapped argument order and a units literal together
+    ASSERT_EQ(
+        static_cast<int64_t>(1),
+        v<int64_t>(run_simple_agg(
+            R"(SELECT ST_DWithin(ST_GeogFromText('POINT(0 2)', 4326), ST_GeogFromText('POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))', 4326), 112, 'km');)",
+            dt)));
+    // ST_Buffer radius expressed in a requested unit: 1 km == 1000 m
+    ASSERT_EQ(
+        static_cast<int64_t>(1),
+        v<int64_t>(run_simple_agg(
+            R"(SELECT ST_Equals(ST_Buffer(ST_GeogFromText('POINT(0 0)', 4326), 1, 'km'), ST_Buffer(ST_GeogFromText('POINT(0 0)', 4326), 1000));)",
+            dt)));
+    // A 1 km geodesic buffer covers ~0.008 deg at the equator but not ~0.01 deg
+    ASSERT_EQ(
+        static_cast<int64_t>(1),
+        v<int64_t>(run_simple_agg(
+            R"(SELECT ST_Contains(ST_Buffer(ST_GeogFromText('POINT(0 0)', 4326), 1, 'km'), ST_GeomFromText('POINT(0.008 0)', 4326));)",
+            dt)));
+    ASSERT_EQ(
+        static_cast<int64_t>(0),
+        v<int64_t>(run_simple_agg(
+            R"(SELECT ST_Contains(ST_Buffer(ST_GeogFromText('POINT(0 0)', 4326), 1, 'km'), ST_GeomFromText('POINT(0.01 0)', 4326));)",
+            dt)));
+    // A 1 mile geodesic buffer covers ~0.012 deg but not ~0.018 deg
+    ASSERT_EQ(
+        static_cast<int64_t>(1),
+        v<int64_t>(run_simple_agg(
+            R"(SELECT ST_Contains(ST_Buffer(ST_GeogFromText('POINT(0 0)', 4326), 1, 'mi'), ST_GeomFromText('POINT(0.012 0)', 4326));)",
+            dt)));
+    ASSERT_EQ(
+        static_cast<int64_t>(0),
+        v<int64_t>(run_simple_agg(
+            R"(SELECT ST_Contains(ST_Buffer(ST_GeogFromText('POINT(0 0)', 4326), 1, 'mi'), ST_GeomFromText('POINT(0.018 0)', 4326));)",
+            dt)));
+    // Units conversion is rejected on geometry and on unknown unit names
     EXPECT_ANY_THROW(run_simple_agg(
-        R"(SELECT ST_DWithin(ST_GeogFromText('POLYGON((-118.4079 33.9434, -119.4079 32.9434, -117.4079 34.9434))', 4326), ST_GeogFromText('POINT(2.5559 49.0083)', 4326), 9000000.0);)",
+        R"(SELECT ST_Buffer(ST_GeomFromText('POINT(0 0)', 4326), 1, 'km');)", dt));
+    EXPECT_ANY_THROW(run_simple_agg(
+        R"(SELECT ST_Buffer(ST_GeogFromText('POINT(0 0)', 4326), 1, 'parsec');)", dt));
+    // Make sure geodesic form of ST_DWithin rejects MULTILINESTRING GEOGRAPHYs
+    EXPECT_ANY_THROW(run_simple_agg(
+        R"(SELECT ST_DWithin(ST_GeogFromText('MULTILINESTRING((-118.4079 33.9434, -119.4079 32.9434), (-117.4079 34.9434, -116.4079 35.9434))', 4326), ST_GeogFromText('POINT(2.5559 49.0083)', 4326), 9000000.0);)",
         dt));
 
     // ST_DWithin optimization to trim irrelevant heads and tails of very big linestrings
@@ -2490,6 +2663,95 @@ TEST(GeoSpatial, Math) {
             R"(SELECT ST_YMin(ST_Transform(ST_GeomFromText('LINESTRING (-118.4079 33.9434, 2.5559 49.0083)', 4326), 900913));)",
             dt)),
         static_cast<double>(0.01));
+
+    // Envelope accessors over constructed geo operands: computed results carry
+    // no stored bounds column, so they scan the flat coord array via the
+    // type-specialized impls (poly = POLYGON((0 0, 3 0, 0 3, 0 0)) for id = 2)
+    ASSERT_NEAR(
+        static_cast<double>(3.0),
+        v<double>(run_simple_agg(
+            R"(SELECT ST_XMax(ST_ConvexHull(poly)) FROM geospatial_test WHERE id = 2;)",
+            dt)),
+        static_cast<double>(0.01));
+    ASSERT_NEAR(
+        static_cast<double>(3.0),
+        v<double>(run_simple_agg(
+            R"(SELECT ST_YMax(ST_Intersection(poly, poly)) FROM geospatial_test WHERE id = 2;)",
+            dt)),
+        static_cast<double>(0.01));
+    ASSERT_NEAR(
+        static_cast<double>(0.0),
+        v<double>(run_simple_agg(
+            R"(SELECT ST_XMin(ST_ConvexHull(mpoly2)) FROM geospatial_test WHERE id = 2;)",
+            dt)),
+        static_cast<double>(0.01));
+    // Planar buffer around poly expands the envelope by ~0.1 on every side
+    ASSERT_NEAR(
+        static_cast<double>(3.1),
+        v<double>(run_simple_agg(
+            R"(SELECT ST_XMax(ST_Buffer(poly, 0.1)) FROM geospatial_test WHERE id = 2;)",
+            dt)),
+        static_cast<double>(0.05));
+    ASSERT_NEAR(
+        static_cast<double>(-0.1),
+        v<double>(run_simple_agg(
+            R"(SELECT ST_YMin(ST_Buffer(poly, 0.1)) FROM geospatial_test WHERE id = 2;)",
+            dt)),
+        static_cast<double>(0.05));
+    // 1 km geodesic buffer around the origin covers ~0.009 deg on the x axis
+    ASSERT_NEAR(
+        static_cast<double>(0.009),
+        v<double>(run_simple_agg(
+            R"(SELECT ST_XMax(ST_Buffer(ST_GeogFromText('POINT(0 0)', 4326), 1, 'km')) FROM geospatial_test LIMIT 1;)",
+            dt)),
+        static_cast<double>(0.0015));
+
+    // Counting accessors over constructed geo operands: computed results
+    // codegen component buffers inline rather than physical columns, so
+    // ST_NRings/ST_NPoints/ST_NumGeometries count the component sizes
+    // directly (poly = POLYGON((0 0, 3 0, 0 3, 0 3, 0 0)) for id = 2,
+    // mpoly2 = two triangles)
+    ASSERT_EQ(
+        static_cast<int64_t>(1),
+        v<int64_t>(run_simple_agg(
+            R"(SELECT ST_NRings(ST_ConvexHull(poly)) FROM geospatial_test WHERE id = 2;)",
+            dt)));
+    ASSERT_EQ(
+        static_cast<int64_t>(1),
+        v<int64_t>(run_simple_agg(
+            R"(SELECT ST_NRings(ST_Buffer(poly, 0.1)) FROM geospatial_test WHERE id = 2;)",
+            dt)));
+    // GEOS buffer dissolves overlapping polys; mpoly2's two triangles are
+    // identical so the buffer result is a single polygon
+    ASSERT_EQ(
+        static_cast<int64_t>(1),
+        v<int64_t>(run_simple_agg(
+            R"(SELECT ST_NumGeometries(ST_Buffer(mpoly2, 0.1)) FROM geospatial_test WHERE id = 1;)",
+            dt)));
+    // binary union emits a geometry collection: mpoly2's two (identical)
+    // member triangles stay separate plus the disjoint polygon — the
+    // accessor counts all 3 poly_rings entries faithfully
+    ASSERT_EQ(
+        static_cast<int64_t>(3),
+        v<int64_t>(run_simple_agg(
+            R"(SELECT ST_NumGeometries(ST_Union(mpoly2, 'MULTIPOLYGON(((10 0, 13 0, 10 3, 10 0)))')) FROM geospatial_test WHERE id = 1;)",
+            dt)));
+    ASSERT_EQ(
+        static_cast<int64_t>(1),
+        v<int64_t>(run_simple_agg(
+            R"(SELECT ST_NumGeometries(ST_Buffer(poly, 0.1)) FROM geospatial_test WHERE id = 2;)",
+            dt)));
+    // point count of a buffered right triangle: many vertices, just require > 3
+    ASSERT_GE(
+        v<int64_t>(run_simple_agg(
+            R"(SELECT ST_NPoints(ST_Buffer(poly, 0.1)) FROM geospatial_test WHERE id = 2;)",
+            dt)),
+        static_cast<int64_t>(4));
+    ASSERT_EQ(
+        static_cast<int64_t>(3),
+        v<int64_t>(run_simple_agg(
+            R"(SELECT ST_NPoints(ST_ConvexHull(poly)) FROM geospatial_test WHERE id = 2;)",
+            dt)));
 
     // Point accessors, Linestring indexing
     ASSERT_NEAR(

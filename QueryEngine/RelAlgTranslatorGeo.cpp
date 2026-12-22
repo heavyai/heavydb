@@ -3,7 +3,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <algorithm>
+#include <cctype>
 #include <memory>
+#include <optional>
+#include <unordered_map>
 #include <vector>
 
 #include "Geospatial/Compression.h"
@@ -208,6 +212,110 @@ std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoLiter
 }
 
 namespace {
+
+
+// Magnitude of a named unit: meters per linear unit, or m^2 per area unit
+// when is_area is set. Linear unit names are also accepted for area
+// functions (implicitly squared). Returns nullopt for unknown names.
+std::optional<double> geo_unit_size_in_meters(const std::string& unit_name_in,
+                                              const bool is_area) {
+  std::string unit_name = unit_name_in;
+  std::transform(
+      unit_name.begin(), unit_name.end(), unit_name.begin(), ::tolower);
+  static const std::unordered_map<std::string, double> linear_meters_per_unit{
+      {"m", 1.0},          {"meter", 1.0},
+      {"metre", 1.0},      {"meters", 1.0},
+      {"metres", 1.0},     {"km", 1e3},
+      {"kilometer", 1e3},  {"kilometre", 1e3},
+      {"kilometers", 1e3}, {"kilometres", 1e3},
+      {"ft", 0.3048},      {"foot", 0.3048},
+      {"feet", 0.3048},    {"yd", 0.9144},
+      {"yard", 0.9144},    {"yards", 0.9144},
+      {"mi", 1609.344},    {"mile", 1609.344},
+      {"miles", 1609.344}, {"nmi", 1852.0},
+      {"nautical_mile", 1852.0},
+      {"nautical_miles", 1852.0}};
+  static const std::unordered_map<std::string, double> area_m2_per_unit{
+      {"sq_m", 1.0},
+      {"sq_meter", 1.0},
+      {"sq_metre", 1.0},
+      {"sq_km", 1e6},
+      {"sq_kilometer", 1e6},
+      {"sq_kilometre", 1e6},
+      {"sq_ft", 0.09290304},
+      {"sq_foot", 0.09290304},
+      {"sq_feet", 0.09290304},
+      {"sq_yd", 0.83612736},
+      {"sq_yard", 0.83612736},
+      {"sq_yards", 0.83612736},
+      {"sq_mi", 2589988.110336},
+      {"sq_mile", 2589988.110336},
+      {"sq_miles", 2589988.110336},
+      {"hectare", 1e4},
+      {"hectares", 1e4},
+      {"ha", 1e4},
+      {"acre", 4046.8564224},
+      {"acres", 4046.8564224}};
+  if (is_area) {
+    const auto it = area_m2_per_unit.find(unit_name);
+    if (it != area_m2_per_unit.end()) {
+      return it->second;
+    }
+  }
+  const auto it = linear_meters_per_unit.find(unit_name);
+  if (it == linear_meters_per_unit.end()) {
+    return std::nullopt;
+  }
+  const double meters_per_unit = it->second;
+  return is_area ? meters_per_unit * meters_per_unit : meters_per_unit;
+}
+
+// Validates a translated unit operand (must be a string literal) and returns
+// the unit's magnitude in meters (or m^2 for area functions).
+double check_geo_units_operand(const RexFunctionOperator* rex_function,
+                               const std::shared_ptr<Analyzer::Expr>& units_expr,
+                               const bool is_area) {
+  const auto units_const = std::dynamic_pointer_cast<const Analyzer::Constant>(
+      fold_expr(units_expr.get()));
+  if (!units_const || !units_const->get_type_info().is_string() ||
+      units_const->get_is_null() || !units_const->get_constval().stringval) {
+    throw QueryNotSupported(rex_function->getName() +
+                            " units parameter must be a string literal");
+  }
+  const auto unit_size = geo_unit_size_in_meters(
+      *units_const->get_constval().stringval, is_area);
+  if (!unit_size) {
+    throw QueryNotSupported(rex_function->getName() + " unsupported unit '" +
+                            *units_const->get_constval().stringval + "'");
+  }
+  return *unit_size;
+}
+
+// Units conversion requires a meters basis, i.e. geodesic geography
+// measurements on WGS84.
+void check_units_supported_on(const SQLTypeInfo& arg_ti,
+                              const std::string& function_name) {
+  if (arg_ti.get_subtype() != kGEOGRAPHY || arg_ti.get_output_srid() != 4326) {
+    throw QueryNotSupported(function_name +
+                            " units conversion requires GEOGRAPHY(4326) arguments");
+  }
+}
+
+// Wraps a meters-valued measure expression in a unit conversion.
+std::shared_ptr<Analyzer::Expr> scale_geo_measure_result(
+    const std::shared_ptr<Analyzer::Expr>& measure_expr,
+    const double meters_per_unit) {
+  Datum scale;
+  scale.doubleval = 1.0 / meters_per_unit;
+  return makeExpr<Analyzer::BinOper>(
+      measure_expr->get_type_info(),
+      false,
+      kMULTIPLY,
+      kONE,
+      measure_expr,
+      makeExpr<Analyzer::Constant>(kDOUBLE, false, scale));
+}
+
 
 std::string suffix(SQLTypes type) {
   if (type == kPOINT) {
@@ -806,7 +914,9 @@ std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoFunct
                             "ST_Union"sv,
                             "ST_Buffer"sv,
                             "ST_ConcaveHull"sv)) {
-      CHECK_EQ(size_t(2), rex_function->size());
+      // ST_Buffer accepts an optional third operand: a units literal.
+      CHECK(rex_function->size() == 2 ||
+            (rex_function->getName() == "ST_Buffer"sv && rex_function->size() == 3));
       // What geo type will the constructor return? Could be anything.
       return {translateBinaryGeoConstructor(rex_function, arg_ti, with_bounds)};
     } else if (func_resolve(rex_function->getName(), "ST_IsEmpty"sv, "ST_IsValid"sv)) {
@@ -1022,6 +1132,30 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateBinaryGeoConstructor(
     if (param_expr->get_type_info().get_type() != kDOUBLE) {
       param_expr = param_expr->add_cast(arg1_ti);
     }
+    if (rex_function->size() == 3) {
+      // ST_Buffer's optional third operand is a units literal naming the unit
+      // the radius is expressed in. Geography buffers are computed in a best
+      // local planar (meter) projection, so scale the radius to meters.
+      if (rex_function->getName() != "ST_Buffer"sv) {
+        throw QueryNotSupported(rex_function->getName() +
+                                " does not support a units operand");
+      }
+      check_units_supported_on(arg0_ti, rex_function->getName());
+      const double unit_size = check_geo_units_operand(
+          rex_function,
+          translateScalarRex(rex_function->getOperand(2)),
+          /*is_area=*/false);
+      Datum scale;
+      scale.doubleval = unit_size;
+      param_expr = fold_expr(makeExpr<Analyzer::BinOper>(
+                                 kDOUBLE,
+                                 false,
+                                 kMULTIPLY,
+                                 kONE,
+                                 param_expr,
+                                 makeExpr<Analyzer::Constant>(kDOUBLE, false, scale))
+                                 .get());
+    }
     geoargs1 = {param_expr};
   }
 
@@ -1145,7 +1279,12 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateUnaryGeoConstructor(
 
 std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateUnaryGeoFunction(
     const RexFunctionOperator* rex_function) const {
-  CHECK_EQ(size_t(1), rex_function->size());
+  CHECK(rex_function->size() == 1 ||
+        (rex_function->size() == 2 &&
+         func_resolve(rex_function->getName(),
+                      "ST_Length"sv,
+                      "ST_Perimeter"sv,
+                      "ST_Area"sv)));
 
   std::string specialized_geofunc{rex_function->getName()};
 
@@ -1223,12 +1362,21 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateUnaryGeoFunction(
       throw QueryNotSupported(rex_function->getName() +
                               " expects a POLYGON or MULTIPOLYGON");
     }
-    return makeExpr<Analyzer::GeoOperator>(
+    auto measure_expr = makeExpr<Analyzer::GeoOperator>(
         rex_function->getType(),
         rex_function->getName(),
         std::vector<std::shared_ptr<Analyzer::Expr>>{geoargs.front()},
         legacy_transform_srid > 0 ? std::make_optional<int>(legacy_transform_srid)
                                   : std::nullopt);
+    if (rex_function->size() == 2) {
+      check_units_supported_on(arg_ti, rex_function->getName());
+      const double unit_size = check_geo_units_operand(
+          rex_function,
+          translateScalarRex(rex_function->getOperand(1)),
+          rex_function->getName() == "ST_Area"sv);
+      return scale_geo_measure_result(measure_expr, unit_size);
+    }
+    return measure_expr;
   }
 
   // Accessor for poly bounds for in-situ poly render queries
@@ -1293,8 +1441,18 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateUnaryGeoFunction(
 
   if (func_resolve(
           rex_function->getName(), "ST_XMin"sv, "ST_YMin"sv, "ST_XMax"sv, "ST_YMax"sv)) {
-    // If type has bounds - use them, otherwise look at coords
-    if (arg_ti.has_bounds()) {
+    // If type has bounds - use them, otherwise look at coords. The bounds
+    // specialization only applies when the operand expanded into physical geo
+    // columns, i.e. the trailing geoarg is the stored DOUBLE[] bounds array.
+    // Computed geo expressions (e.g. ST_Buffer results) carry bounds metadata
+    // in their type but arrive as a single geometry-valued arg; binding that
+    // to the _Bounds UDF (which expects DOUBLE[]) fails with "Could not bind
+    // ST_XMax_Bounds(GEOMETRY...)".
+    const bool have_physical_bounds =
+        arg_ti.has_bounds() && !geoargs.empty() &&
+        geoargs.back()->get_type_info().is_array() &&
+        geoargs.back()->get_type_info().get_subtype() == kDOUBLE;
+    if (have_physical_bounds) {
       // Only need the bounds argument, discard the rest
       geoargs.erase(geoargs.begin(), geoargs.end() - 1);
 
@@ -1309,6 +1467,16 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateUnaryGeoFunction(
       specialized_geofunc += "_Bounds"s;
       return makeExpr<Analyzer::FunctionOper>(
           rex_function->getType(), specialized_geofunc, geoargs);
+    }
+    // Geometry-valued expression args expand to all of their physical coord
+    // columns at bind time, which does not match the coords-only impls for
+    // types with more than one physical column; emit the type-specialized
+    // variant which takes (and ignores) the partitioning columns.
+    if (geoargs.size() == size_t(1) && geoargs.front() &&
+        geoargs.front()->get_type_info().is_geometry() &&
+        shared::is_any<kMULTILINESTRING, kPOLYGON, kMULTIPOLYGON>(
+            arg_ti.get_type())) {
+      specialized_geofunc += suffix(arg_ti.get_type());
     }
   }
 
@@ -1330,10 +1498,6 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateUnaryGeoFunction(
     }
     specialized_geofunc += suffix(arg_ti.get_type());
     if (arg_ti.get_subtype() == kGEOGRAPHY && arg_ti.get_output_srid() == 4326) {
-      if (arg_ti.get_type() == kMULTILINESTRING) {
-        throw QueryNotSupported(rex_function->getName() +
-                                " Geodesic is not supported for MULTILINESTRING");
-      }
       specialized_geofunc += "_Geodesic"s;
     }
   }
@@ -1354,8 +1518,17 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateUnaryGeoFunction(
   output_srid.intval = arg_ti.get_output_srid();
   geoargs.push_back(makeExpr<Analyzer::Constant>(kINT, false, output_srid));
 
-  return makeExpr<Analyzer::FunctionOper>(
+  auto measure_expr = makeExpr<Analyzer::FunctionOper>(
       rex_function->getType(), specialized_geofunc, geoargs);
+  if (rex_function->size() == 2 && rex_function->getName() == "ST_Length"sv) {
+    check_units_supported_on(arg_ti, rex_function->getName());
+    const double unit_size = check_geo_units_operand(
+        rex_function,
+        translateScalarRex(rex_function->getOperand(1)),
+        /*is_area=*/false);
+    return scale_geo_measure_result(measure_expr, unit_size);
+  }
+  return measure_expr;
 }
 
 std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateBinaryGeoFunction(
@@ -1394,33 +1567,48 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateBinaryGeoFunction(
   }
 
   if (function_name == "ST_Distance"sv || function_name == "ST_MaxDistance"sv) {
-    CHECK_EQ(size_t(2), rex_function->size());
+    // ST_Distance accepts an optional third operand: a units literal.
+    CHECK(rex_function->size() == 2 ||
+          (function_name == "ST_Distance"sv && rex_function->size() == 3));
     std::vector<std::shared_ptr<Analyzer::Expr>> args;
     int legacy_transform_srid = 0;
-    for (size_t i = 0; i < rex_function->size(); i++) {
-      SQLTypeInfo arg0_ti;  // discard
+    SQLTypeInfo arg0_ti;  // retained for the units check below
+    for (size_t i = 0; i < 2; i++) {
+      SQLTypeInfo arg_ti;  // discard
       auto geoargs = translateGeoFunctionArg(rex_function->getOperand(i),
-                                             arg0_ti,
+                                             arg_ti,
                                              /*with_bounds=*/false,  // TODO
                                              /*expand_geo_col=*/false,
                                              /*is_projection = */ false,
                                              /*use_geo_expressions=*/true);
-      if (arg0_ti.get_input_srid() != arg0_ti.get_output_srid() &&
-          arg0_ti.get_output_srid() > 0 &&
+      if (i == 0) {
+        arg0_ti = arg_ti;
+      }
+      if (arg_ti.get_input_srid() != arg_ti.get_output_srid() &&
+          arg_ti.get_output_srid() > 0 &&
           std::dynamic_pointer_cast<Analyzer::ColumnVar>(geoargs.front())) {
         // legacy transform
         CHECK(legacy_transform_srid == 0 ||
-              legacy_transform_srid == arg0_ti.get_output_srid());
-        legacy_transform_srid = arg0_ti.get_output_srid();
+              legacy_transform_srid == arg_ti.get_output_srid());
+        legacy_transform_srid = arg_ti.get_output_srid();
       }
       args.insert(args.end(), geoargs.begin(), geoargs.end());
     }
-    return makeExpr<Analyzer::GeoOperator>(
+    auto measure_expr = makeExpr<Analyzer::GeoOperator>(
         SQLTypeInfo(kDOUBLE, /*not_null=*/false),
         function_name,
         args,
         legacy_transform_srid > 0 ? std::make_optional<int>(legacy_transform_srid)
                                   : std::nullopt);
+    if (rex_function->size() == 3) {
+      check_units_supported_on(arg0_ti, rex_function->getName());
+      const double unit_size = check_geo_units_operand(
+          rex_function,
+          translateScalarRex(rex_function->getOperand(2)),
+          /*is_area=*/false);
+      return scale_geo_measure_result(measure_expr, unit_size);
+    }
+    return measure_expr;
   }
 
   bool swap_args = false;
@@ -1594,14 +1782,18 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateBinaryGeoFunction(
   if (arg0_ti.get_subtype() == kGEOGRAPHY && arg0_ti.get_output_srid() == 4326) {
     // Need to call geodesic runtime functions
     if (function_name == "ST_Distance"sv) {
-      if ((arg0_ti.get_type() == kPOINT && arg1_ti.get_type() == kPOINT) ||
-          (arg0_ti.get_type() == kLINESTRING && arg1_ti.get_type() == kPOINT) ||
-          (arg0_ti.get_type() == kPOINT && arg1_ti.get_type() == kLINESTRING)) {
-        // Geodesic distance between points
+      const auto t0 = arg0_ti.get_type();
+      const auto t1 = arg1_ti.get_type();
+      const bool supported_pair =
+          (t0 == kPOINT || t0 == kLINESTRING || t0 == kPOLYGON ||
+           t0 == kMULTIPOLYGON) &&
+          (t1 == kPOINT || t1 == kLINESTRING || t1 == kPOLYGON ||
+           t1 == kMULTIPOLYGON);
+      if (supported_pair) {
         specialized_geofunc += "_Geodesic"s;
       } else {
         throw QueryNotSupported(function_name +
-                                " currently doesn't accept non-POINT geographies");
+                                " doesn't accept this geography type combination");
       }
     } else if (rex_function->getName() == "ST_Contains"sv) {
       // We currently don't have a geodesic implementation of ST_Contains,
@@ -1674,12 +1866,20 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateBinaryGeoFunction(
 
 std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateTernaryGeoFunction(
     const RexFunctionOperator* rex_function) const {
-  CHECK_EQ(size_t(3), rex_function->size());
+  CHECK(rex_function->size() == 3 || rex_function->size() == 4);
 
   auto distance_expr = translateScalarRex(rex_function->getOperand(2));
   const auto& distance_ti = SQLTypeInfo(kDOUBLE, false);
   if (distance_expr->get_type_info().get_type() != kDOUBLE) {
     distance_expr = distance_expr->add_cast(distance_ti);
+  }
+  // Optional fourth operand: units literal the distance is expressed in.
+  std::optional<double> units_meters_per;
+  if (rex_function->size() == 4) {
+    units_meters_per = check_geo_units_operand(
+        rex_function,
+        translateScalarRex(rex_function->getOperand(3)),
+        /*is_area=*/false);
   }
 
   auto function_name = rex_function->getName();
@@ -1700,13 +1900,33 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateTernaryGeoFunction(
     }
     auto is_geodesic = false;
     if (arg0_ti.get_subtype() == kGEOGRAPHY) {
-      if (arg0_ti.get_type() == kPOINT && arg1_ti.get_type() == kPOINT) {
-        is_geodesic = true;
-      } else {
+      const auto t0 = arg0_ti.get_type();
+      const auto t1 = arg1_ti.get_type();
+      is_geodesic =
+          (t0 == kPOINT || t0 == kLINESTRING || t0 == kPOLYGON ||
+           t0 == kMULTIPOLYGON) &&
+          (t1 == kPOINT || t1 == kLINESTRING || t1 == kPOLYGON ||
+           t1 == kMULTIPOLYGON);
+      if (!is_geodesic) {
         throw QueryNotSupported(
             rex_function->getName() +
-            " in geodesic form can only accept POINT GEOGRAPHY arguments");
+            " doesn't accept this geography type combination");
       }
+    }
+    if (units_meters_per) {
+      // The distance operand is expressed in the named unit; convert to the
+      // meters basis geodesic implementations use.
+      check_units_supported_on(arg0_ti, rex_function->getName());
+      Datum scale;
+      scale.doubleval = *units_meters_per;
+      distance_expr = fold_expr(makeExpr<Analyzer::BinOper>(
+                                    kDOUBLE,
+                                    false,
+                                    kMULTIPLY,
+                                    kONE,
+                                    distance_expr,
+                                    makeExpr<Analyzer::Constant>(kDOUBLE, false, scale))
+                                    .get());
     }
     // Check SRID match if at least one is set/valid
     if ((arg0_ti.get_output_srid() > 0 || arg1_ti.get_output_srid() > 0) &&
@@ -1743,6 +1963,9 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateTernaryGeoFunction(
     std::vector<std::shared_ptr<Analyzer::Expr>> geoargs;
     if (swap_args) {
       specialized_geofunc += suffix(arg1_ti.get_type()) + suffix(arg0_ti.get_type());
+      if (is_geodesic) {
+        specialized_geofunc += "_Geodesic"s;
+      }
       geoargs.insert(geoargs.end(), geoargs1.begin(), geoargs1.end());
       geoargs.insert(geoargs.end(), geoargs0.begin(), geoargs0.end());
       geoargs.push_back(makeExpr<Analyzer::Constant>(kINT, false, input_compression1));
@@ -1772,6 +1995,12 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateTernaryGeoFunction(
 
   // Otherwise translate function as binary geo to get distance,
   // with optional short-circuiting threshold held in the third operand
+  if (units_meters_per) {
+    // Only ST_DWithin supports a units operand; there is no geodesic
+    // ST_MaxDistance for ST_DFullyWithin to scale against.
+    throw QueryNotSupported(rex_function->getName() +
+                            " does not support a units operand");
+  }
   const auto geo_distance = translateBinaryGeoFunction(rex_function);
   // and generate the comparison
   return makeExpr<Analyzer::BinOper>(kBOOLEAN, kLE, kONE, geo_distance, distance_expr);

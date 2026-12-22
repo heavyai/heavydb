@@ -25,10 +25,19 @@ class NRings : public Codegen {
 
     const auto operand = operator_->getOperand(0);
     auto col_var = dynamic_cast<const Analyzer::ColumnVar*>(operand);
-    // avoid crash pending proper fix
-    // CHECK(col_var);
     if (!col_var) {
-      throw std::runtime_error("ST_NRings unsupported for input type");
+      // Computed-geometry operand (GeoUOper/GeoBinOper/GeoH3Oper result): the
+      // operand codegens its own component buffers — no physical column
+      // rewrite is needed.
+      const auto is_computed_geo =
+          dynamic_cast<const Analyzer::GeoUOper*>(operand) ||
+          dynamic_cast<const Analyzer::GeoBinOper*>(operand) ||
+          dynamic_cast<const Analyzer::GeoH3Oper*>(operand);
+      if (!is_computed_geo) {
+        throw std::runtime_error("ST_NRings unsupported for input type");
+      }
+      is_nullable_ = !operand->get_type_info().get_notnull();
+      return operand;
     }
 
     const auto& geo_ti = col_var->get_type_info();
@@ -52,6 +61,33 @@ class NRings : public Codegen {
       const std::vector<llvm::Value*>& pos_lvs,
       CgenState* cgen_state) final {
     CHECK_EQ(pos_lvs.size(), size());
+
+    auto const operand_expr = getOperand(0);
+    if (dynamic_cast<const Analyzer::GeoUOper*>(operand_expr) ||
+        dynamic_cast<const Analyzer::GeoBinOper*>(operand_expr) ||
+        dynamic_cast<const Analyzer::GeoH3Oper*>(operand_expr)) {
+      // Computed result: {coords, coords_size, ring_sizes, ring_sizes_size,
+      // ...} — the meta size lvs from fromWkb() are element counts (not
+      // bytes), so ring_sizes_size IS the ring count for POLY and MPOLY.
+      // The coords ptr doubles as the null probe (nullptr when the input
+      // is null).
+      if (arg_lvs.size() < size_t(4)) {
+        throw std::runtime_error("ST_NRings unsupported for input type");
+      }
+      auto num_rings_lv = cgen_state->ir_builder_.CreateZExtOrTrunc(
+          arg_lvs[3], get_int_type(32, cgen_state->context_));
+      const auto coords_ty =
+          llvm::dyn_cast<llvm::PointerType>(arg_lvs.front()->getType());
+      CHECK(coords_ty);
+      auto coords_null_lv = cgen_state->ir_builder_.CreateICmpEQ(
+          arg_lvs.front(), llvm::ConstantPointerNull::get(coords_ty));
+      auto result_lv = cgen_state->ir_builder_.CreateSelect(
+          coords_null_lv, cgen_state->inlineIntNull(getTypeInfo()), num_rings_lv);
+      // The result itself doubles as the null probe — NULL_INT exactly when
+      // coords was null.
+      return std::make_tuple(std::vector<llvm::Value*>{result_lv}, result_lv);
+    }
+
     CHECK_EQ(arg_lvs.size(), size_t(1));
     auto& argument_lv = arg_lvs.front();
     std::string fn_name("array_size");

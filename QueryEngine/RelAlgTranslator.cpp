@@ -2155,12 +2155,17 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateFunction(
                    "ST_NRings"sv,
                    "ST_NumGeometries"sv,
                    "ST_NPoints"sv,
-                   "ST_Length"sv,
-                   "ST_Perimeter"sv,
-                   "ST_Area"sv,
                    "ST_SRID"sv,
                    "HeavyDB_Geo_PolyBoundsPtr"sv)) {
     CHECK_EQ(rex_function->size(), size_t(1));
+    return translateUnaryGeoFunction(rex_function);
+  }
+  if (func_resolve(rex_function->getName(),
+                   "ST_Length"sv,
+                   "ST_Perimeter"sv,
+                   "ST_Area"sv)) {
+    // Optional second operand is a units literal.
+    CHECK(rex_function->size() == 1 || rex_function->size() == 2);
     return translateUnaryGeoFunction(rex_function);
   }
   if (func_resolve(rex_function->getName(), "ST_ConvexHull"sv)) {
@@ -2176,7 +2181,6 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateFunction(
     return translateFunctionWithGeoArg(rex_function);
   }
   if (func_resolve(rex_function->getName(),
-                   "ST_Distance"sv,
                    "ST_MaxDistance"sv,
                    "ST_Intersects"sv,
                    "ST_Disjoint"sv,
@@ -2187,8 +2191,14 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateFunction(
     CHECK_EQ(rex_function->size(), size_t(2));
     return translateBinaryGeoFunction(rex_function);
   }
+  if (func_resolve(rex_function->getName(), "ST_Distance"sv)) {
+    // Optional third operand is a units literal.
+    CHECK(rex_function->size() == 2 || rex_function->size() == 3);
+    return translateBinaryGeoFunction(rex_function);
+  }
   if (func_resolve(rex_function->getName(), "ST_DWithin"sv, "ST_DFullyWithin"sv)) {
-    CHECK_EQ(rex_function->size(), size_t(3));
+    // Optional fourth operand is a units literal for the distance.
+    CHECK(rex_function->size() == 3 || rex_function->size() == 4);
     return translateTernaryGeoFunction(rex_function);
   }
   if (rex_function->getName() == "OFFSET_IN_FRAGMENT"sv) {
@@ -2229,9 +2239,14 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateFunction(
                    "ST_Intersection"sv,
                    "ST_Difference"sv,
                    "ST_Union"sv,
-                   "ST_Buffer"sv,
                    "ST_ConcaveHull"sv)) {
     CHECK_EQ(rex_function->size(), size_t(2));
+    SQLTypeInfo ti;
+    return translateBinaryGeoConstructor(rex_function, ti, false);
+  }
+  if (func_resolve(rex_function->getName(), "ST_Buffer"sv)) {
+    // Optional third operand is a units literal for the radius.
+    CHECK(rex_function->size() == 2 || rex_function->size() == 3);
     SQLTypeInfo ti;
     return translateBinaryGeoConstructor(rex_function, ti, false);
   }

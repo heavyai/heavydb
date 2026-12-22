@@ -22,8 +22,15 @@ class NumGeometries : public Codegen {
     const auto operand = operator_->getOperand(0);
     auto col_var = dynamic_cast<const Analyzer::ColumnVar*>(operand);
     if (!col_var) {
-      throw std::runtime_error(getName() +
-                               " requires a geo column as its input argument.");
+      const auto is_computed_geo =
+          dynamic_cast<const Analyzer::GeoUOper*>(operand) ||
+          dynamic_cast<const Analyzer::GeoBinOper*>(operand) ||
+          dynamic_cast<const Analyzer::GeoH3Oper*>(operand);
+      if (!is_computed_geo) {
+        throw std::runtime_error(getName() +
+                                 " requires a geo column as its input argument.");
+      }
+      return operand->get_type_info();
     }
     return col_var->get_type_info();
   }
@@ -37,8 +44,18 @@ class NumGeometries : public Codegen {
     const auto operand = operator_->getOperand(0);
     auto col_var = dynamic_cast<const Analyzer::ColumnVar*>(operand);
     if (!col_var) {
-      throw std::runtime_error(getName() +
-                               " requires a geo column as its input argument.");
+      // Computed-geometry operand (GeoUOper/GeoBinOper/GeoH3Oper result):
+      // component buffers codegen inline — no physical column rewrite.
+      const auto is_computed_geo =
+          dynamic_cast<const Analyzer::GeoUOper*>(operand) ||
+          dynamic_cast<const Analyzer::GeoBinOper*>(operand) ||
+          dynamic_cast<const Analyzer::GeoH3Oper*>(operand);
+      if (!is_computed_geo) {
+        throw std::runtime_error(getName() +
+                                 " requires a geo column as its input argument.");
+      }
+      is_nullable_ = !operand->get_type_info().get_notnull();
+      return operand;
     }
 
     const auto& geo_ti = col_var->get_type_info();
@@ -86,10 +103,77 @@ class NumGeometries : public Codegen {
       const std::vector<llvm::Value*>& pos_lvs,
       CgenState* cgen_state) final {
     CHECK_EQ(pos_lvs.size(), size());
-    CHECK_EQ(arg_lvs.size(), size_t(1));
 
     const auto& oper_ti = getOperandTypeInfo(0);
     auto const is_multi_geo = IS_GEO_MULTI(oper_ti.get_type());
+
+    // Computed-geometry operand (GeoUOper/GeoBinOper/GeoH3Oper result):
+    // component buffers arrive inline as (ptr,size) pairs — count the
+    // declared type's count component directly, no array_size call.
+    // Layout: {coords,sz[,ring_sizes,rssz[,poly_rings,prsz]]}; meta size
+    // lvs are element counts, only coords_size is bytes.
+    auto const operand_expr = getOperand(0);
+    if (dynamic_cast<const Analyzer::GeoUOper*>(operand_expr) ||
+        dynamic_cast<const Analyzer::GeoBinOper*>(operand_expr) ||
+        dynamic_cast<const Analyzer::GeoH3Oper*>(operand_expr)) {
+      llvm::Value* count_lv{nullptr};
+      if (is_multi_geo) {
+        size_t size_idx{0};
+        switch (oper_ti.get_type()) {
+          case kMULTIPOLYGON:
+            size_idx = 5;  // poly_rings size — element count of polys
+            break;
+          case kMULTILINESTRING:
+            size_idx = 3;  // ring_sizes size — element count of linestrings
+            break;
+          case kMULTIPOINT: {
+            size_idx = 1;  // coords size — bytes
+            if (arg_lvs.size() <= size_idx) {
+              throw std::runtime_error(getName() +
+                                       " requires a geo column as its input argument.");
+            }
+            auto const size_lv = arg_lvs[size_idx];
+            auto const elem_bytes =
+                oper_ti.get_compression() == kENCODING_GEOINT ? 8 : 16;
+            count_lv = cgen_state->ir_builder_.CreateZExtOrTrunc(
+                cgen_state->ir_builder_.CreateUDiv(
+                    size_lv, llvm::ConstantInt::get(size_lv->getType(), elem_bytes)),
+                get_int_type(32, cgen_state->context_));
+            break;
+          }
+          default:
+            UNREACHABLE();
+        }
+        if (!count_lv) {
+          if (arg_lvs.size() <= size_idx) {
+            throw std::runtime_error(getName() +
+                                     " requires a geo column as its input argument.");
+          }
+          count_lv = cgen_state->ir_builder_.CreateZExtOrTrunc(
+              arg_lvs[size_idx], get_int_type(32, cgen_state->context_));
+        }
+      } else {
+        count_lv = cgen_state->llInt(1);
+      }
+      // Null input materializes null coords; a computed null POINT carries
+      // the coordinate sentinel pair instead.
+      const auto coords_ty =
+          llvm::dyn_cast<llvm::PointerType>(arg_lvs.front()->getType());
+      CHECK(coords_ty);
+      llvm::Value* coords_null_lv = cgen_state->ir_builder_.CreateICmpEQ(
+          arg_lvs.front(), llvm::ConstantPointerNull::get(coords_ty));
+      if (oper_ti.get_type() == kPOINT) {
+        // emitCall bitcasts the i8* coords to the function's double* param.
+        coords_null_lv = cgen_state->ir_builder_.CreateOr(
+            coords_null_lv,
+            cgen_state->emitCall("point_double_is_null", {arg_lvs.front()}));
+      }
+      auto result_lv = cgen_state->ir_builder_.CreateSelect(
+          coords_null_lv, cgen_state->inlineIntNull(getTypeInfo()), count_lv);
+      return {{result_lv}, result_lv};
+    }
+
+    CHECK_EQ(arg_lvs.size(), size_t(1));
 
     // non-MULTI non-nullable geo, just return 1 (no function call)
     if (!isNullable() && !is_multi_geo) {
