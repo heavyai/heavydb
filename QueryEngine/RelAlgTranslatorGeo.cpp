@@ -710,7 +710,7 @@ std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoFunct
         ss << "POINT(" << const_coord1->get_constval().doubleval << " "
            << const_coord2->get_constval().doubleval << ")";
         RexLiteral rex_literal{ss.str(), kTEXT, kNULLT, 0, 0, 0, 0};
-        auto args = translateGeoLiteral(&rex_literal, arg_ti, false);
+        auto args = translateGeoLiteral(&rex_literal, arg_ti, with_bounds);
         CHECK(arg_ti.get_type() == kPOINT);
         return args;
       }
@@ -833,7 +833,7 @@ std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoFunct
         return {makeExpr<Analyzer::GeoConstant>(std::move(geospatial_base), ti)};
       }
       RexLiteral rex_literal{ss.str(), kTEXT, kNULLT, 0, 0, 0, 0};
-      auto args = translateGeoLiteral(&rex_literal, arg_ti, false);
+      auto args = translateGeoLiteral(&rex_literal, arg_ti, with_bounds);
       CHECK(arg_ti.get_type() == kPOLYGON);
       return args;
     } else if (rex_function->getName() == "ST_MakeLine"sv) {
@@ -930,7 +930,7 @@ std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoFunct
         return {makeExpr<Analyzer::GeoConstant>(std::move(geospatial_base), ti)};
       }
       RexLiteral rex_literal{ss.str(), kTEXT, kNULLT, 0, 0, 0, 0};
-      auto args = translateGeoLiteral(&rex_literal, arg_ti, false);
+      auto args = translateGeoLiteral(&rex_literal, arg_ti, with_bounds);
       CHECK(arg_ti.get_type() == kLINESTRING);
       return args;
     } else if (func_resolve(rex_function->getName(),
