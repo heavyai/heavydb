@@ -185,7 +185,7 @@ class InsertOrderFragmenter : public AbstractFragmenter {
           src_dst_column_pairs);
 
  protected:
-  std::vector<int> chunkKeyPrefix_;
+  const std::vector<int> chunkKeyPrefix_;
   std::map<int, Chunk_NS::Chunk>
       columnMap_; /**< stores a map of column id to metadata about that column */
   std::vector<std::unique_ptr<Chunk_NS::Chunk>> tracked_in_memory_chunks_;

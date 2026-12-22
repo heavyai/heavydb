@@ -54,6 +54,7 @@ extern bool g_enable_left_join_filter_hoisting;
 extern int64_t g_large_ndv_threshold;
 extern size_t g_large_ndv_multiplier;
 extern int64_t g_bitmap_memory_limit;
+extern bool g_enable_direct_scan_keys;
 extern bool g_enable_seconds_refresh;
 extern bool g_enable_foreign_table_scheduled_refresh;
 extern size_t g_approx_quantile_buffer;
@@ -1178,6 +1179,13 @@ void CommandLineOptions::fillDeveloperOptions() {
                          ->default_value(g_optimize_row_initialization)
                          ->implicit_value(true),
                      "Optimize row initialization.");
+  desc.add_options()(
+      "enable-direct-scan-keys",
+      po::value<bool>(&g_enable_direct_scan_keys)
+          ->default_value(false)
+          ->implicit_value(true),
+      "Read scan table keys directly from the fragmenter without copying fragment "
+      "metadata for the query plan cache.");
   desc.add_options()("enable-legacy-syntax",
                      po::value<bool>(&enable_legacy_syntax)
                          ->default_value(enable_legacy_syntax)
