@@ -12899,8 +12899,10 @@ TEST_F(Select, SparseAggregateSortMaterialization) {
   g_sqlite_comparator.query(insert);
 
   ScopeGuard restore_flags = [top_min = g_parallel_top_min,
+                              pipeline = g_enable_result_reduction_pipeline,
                               columnar_output = g_enable_columnar_output] {
     g_parallel_top_min = top_min;
+    g_enable_result_reduction_pipeline = pipeline;
     g_enable_columnar_output = columnar_output;
   };
   const std::vector<std::pair<std::string, std::string>> aggregates{
@@ -12913,15 +12915,21 @@ TEST_F(Select, SparseAggregateSortMaterialization) {
     SKIP_NO_GPU();
     for (const bool columnar_output : {false, true}) {
       g_enable_columnar_output = columnar_output;
-      for (const auto top_min : {size_t{0}, std::numeric_limits<size_t>::max()}) {
+      for (const auto& [top_min, pipeline] :
+           {std::pair{size_t{0}, false},
+            std::pair{size_t{0}, true},
+            std::pair{std::numeric_limits<size_t>::max(), false},
+            std::pair{std::numeric_limits<size_t>::max(), true}}) {
         g_parallel_top_min = top_min;
+        g_enable_result_reduction_pipeline = pipeline;
         for (const std::string filter : {"", " WHERE k <> 0"}) {
           for (const std::string limit : {"", " LIMIT 2"}) {
             for (const auto& [aggregate, reference] : aggregates) {
               SCOPED_TRACE(::testing::Message()
                            << "device=" << dt << " columnar=" << columnar_output
-                           << " top_min=" << top_min << " aggregate=" << aggregate
-                           << " filter=" << filter << " limit=" << limit);
+                           << " pipeline=" << pipeline << " top_min=" << top_min
+                           << " aggregate=" << aggregate << " filter=" << filter
+                           << " limit=" << limit);
               const auto suffix = " AS a FROM " + table_name + filter +
                                   " GROUP BY k ORDER BY a DESC, k ASC" + limit + ";";
               c("SELECT k, " + aggregate + suffix, "SELECT k, " + reference + suffix, dt);
