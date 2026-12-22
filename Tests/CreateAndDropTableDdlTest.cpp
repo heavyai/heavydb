@@ -7173,6 +7173,141 @@ TEST_F(JoinShapeExecutionTest, ConnectedJoinStarWithFilters) {
   expectSameResultWithAndWithoutRewrites(query, expected);
 }
 
+TEST_F(JoinShapeExecutionTest, DimensionTextFiltersPreserveStarRows) {
+  const auto trust = system_parameters_.trust_unenforced_table_constraints;
+  ScopeGuard restore = [&] {
+    system_parameters_.trust_unenforced_table_constraints = trust;
+  };
+  system_parameters_.trust_unenforced_table_constraints = true;
+  sql("CREATE TABLE jf_a (k INT NOT NULL, label TEXT NOT NULL ENCODING DICT(8),"
+      " PRIMARY KEY(k));");
+  sql("CREATE TABLE jf_b (j INT NOT NULL, region TEXT NOT NULL ENCODING DICT(8),"
+      " PRIMARY KEY(j));");
+  sql("CREATE TABLE jf_f (x INT NOT NULL, y INT NOT NULL, n INT NOT NULL,"
+      " FOREIGN KEY(x) REFERENCES jf_a(k), FOREIGN KEY(y) REFERENCES jf_b(j));");
+  sql("INSERT INTO jf_a VALUES (1,'gamma'),(2,'alpha'),(3,'beta');");
+  sql("INSERT INTO jf_b VALUES (11,'east'),(12,'west');");
+  sql("INSERT INTO jf_f VALUES (2,11,10),(2,11,11),(2,12,12),(1,11,13),(3,11,14);");
+  const std::string join = "SELECT n FROM jf_f JOIN jf_a ON k=x JOIN jf_b ON y=j WHERE ";
+  const std::string tail = " AND region='east' ORDER BY n";
+  const ExpectedResult expected{{i(10)}, {i(11)}, {i(14)}};
+  const auto list = join + "label IN ('alpha','beta')" + tail;
+  expectSameResultWithAndWithoutRewrites(list, expected);
+  // Check relative placement, independent of join order and SEARCH vs OR.
+  for (bool enabled : {false, true}) {
+    system_parameters_.enable_experimental_query_rewrites = enabled;
+    const auto plan = explain("EXPLAIN CALCITE", list);
+    const auto join_pos = plan.find("LogicalJoin");
+    ASSERT_NE(join_pos, std::string::npos) << plan;
+    ASSERT_NE(plan.find("'alpha'"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("'alpha'") > join_pos, enabled) << plan;
+    EXPECT_LT(plan.find("'east'"), join_pos) << plan;
+  }
+  expectSameResultWithAndWithoutRewrites(
+      "SELECT COUNT(*),SUM(n) FROM jf_f JOIN jf_a ON k=x "
+      "WHERE label IN ('alpha','beta')",
+      {{i(4), i(47)}});
+  expectSameResultWithAndWithoutRewrites(
+      "SELECT COUNT(*),SUM(n) FROM jf_f JOIN jf_a ON k=x JOIN jf_b ON y=j "
+      "WHERE label IN ('alpha','beta') AND region IN ('east','north')",
+      {{i(3), i(35)}});
+  expectSameResultWithAndWithoutRewrites(join + "label BETWEEN 'alpha' AND 'beta'" + tail,
+                                         expected);
+  expectSameResultWithAndWithoutRewrites(join + "label='alpha'" + tail,
+                                         {{i(10)}, {i(11)}});
+  expectSameResultWithAndWithoutRewrites(
+      "SELECT n FROM jf_f CROSS JOIN jf_a JOIN jf_b ON x=k AND y=j "
+      "WHERE label IN ('alpha','beta')" +
+          tail,
+      expected);
+}
+
+TEST_F(JoinShapeExecutionTest, MixedDimensionFiltersUseScanFallback) {
+  const auto trust = system_parameters_.trust_unenforced_table_constraints;
+  ScopeGuard restore = [&] {
+    system_parameters_.trust_unenforced_table_constraints = trust;
+  };
+  system_parameters_.trust_unenforced_table_constraints = true;
+  // INT keys cannot use the stored FIXED(32) BIGINT prefilter.
+  sql("CREATE TABLE jm_a (a INT NOT NULL, label TEXT NOT NULL ENCODING DICT(8),"
+      " PRIMARY KEY(a));");
+  sql("CREATE TABLE jm_b (b INT NOT NULL, region TEXT NOT NULL ENCODING DICT(8),"
+      " PRIMARY KEY(b));");
+  sql("CREATE TABLE jm_c (c INT NOT NULL, yr INT, PRIMARY KEY(c));");
+  sql("CREATE TABLE jm_f (x INT NOT NULL, y INT NOT NULL, z INT NOT NULL, n INT,"
+      " FOREIGN KEY(x) REFERENCES jm_a(a), FOREIGN KEY(y) REFERENCES jm_b(b),"
+      " FOREIGN KEY(z) REFERENCES jm_c(c));");
+  sql("INSERT INTO jm_a VALUES (1,'alpha'),(2,'beta');");
+  sql("INSERT INTO jm_b VALUES (8,'east'),(9,'west');");
+  sql("INSERT INTO jm_c VALUES (50,2000),(51,2001),(52,2002),(53,NULL);");
+  sql("INSERT INTO jm_f VALUES (1,8,50,10),(1,8,51,11),(1,8,52,12),(1,9,51,13),"
+      "(2,8,51,14),(1,8,50,15),(1,8,53,16);");
+  const std::string base =
+      "SELECT n FROM jm_f JOIN jm_a ON a=x JOIN jm_b ON y=b JOIN jm_c ON c=z "
+      "WHERE region='east' AND label='alpha'";
+  const auto mixed = base + " AND yr BETWEEN 2000 AND 2001 ORDER BY n";
+  const auto simple = base + " ORDER BY n";
+  const ExpectedResult expected{{i(10)}, {i(11)}, {i(15)}};
+  expectSameResultWithAndWithoutRewrites(mixed, expected);
+  expectSameResultWithAndWithoutRewrites(base + " AND yr IN (2000,2001) ORDER BY n",
+                                         expected);
+  expectSameResultWithAndWithoutRewrites(simple,
+                                         {{i(10)}, {i(11)}, {i(12)}, {i(15)}, {i(16)}});
+  for (bool enabled : {false, true}) {
+    system_parameters_.enable_experimental_query_rewrites = enabled;
+    for (const auto& query : {simple, mixed}) {
+      const auto plan = explain("EXPLAIN CALCITE", query);
+      const auto join = plan.find("LogicalJoin");
+      ASSERT_NE(join, std::string::npos) << plan;
+      for (const auto* value : {"'alpha'", "'east'"}) {
+        const auto pos = plan.find(value);
+        ASSERT_NE(pos, std::string::npos) << plan;
+        EXPECT_EQ(pos > join, enabled && query == mixed) << plan;
+      }
+    }
+  }
+}
+
+TEST_F(JoinShapeExecutionTest, DimensionFiltersChooseWholeScans) {
+  const auto trust = system_parameters_.trust_unenforced_table_constraints;
+  ScopeGuard restore = [&] {
+    system_parameters_.trust_unenforced_table_constraints = trust;
+  };
+  system_parameters_.trust_unenforced_table_constraints = true;
+  sql("CREATE TABLE jp_a (a BIGINT NOT NULL ENCODING FIXED(32),"
+      " label TEXT NOT NULL ENCODING DICT(8), category TEXT, PRIMARY KEY(a));");
+  sql("CREATE TABLE jp_b (b INT NOT NULL, region TEXT, PRIMARY KEY(b));");
+  sql("CREATE TABLE jp_c (c INT NOT NULL, city TEXT, active BOOLEAN, PRIMARY KEY(c));");
+  sql("CREATE TABLE jp_f (x BIGINT NOT NULL ENCODING FIXED(32), y INT NOT NULL,"
+      " z INT NOT NULL, n INT, FOREIGN KEY(x) REFERENCES jp_a(a),"
+      " FOREIGN KEY(y) REFERENCES jp_b(b), FOREIGN KEY(z) REFERENCES jp_c(c));");
+  sql("INSERT INTO jp_a VALUES (1,'alpha','red'),(2,'beta','red'),(3,'alpha','tan');");
+  sql("INSERT INTO jp_b VALUES (8,'east'),(9,'west');");
+  sql("INSERT INTO jp_c VALUES (50,'Paris',true),(51,'Lyon',false);");
+  sql("INSERT INTO jp_f VALUES (1,8,50,10),(2,8,50,11),(3,8,50,12),"
+      "(1,9,50,13),(1,8,51,14);");
+  // The list already materializes jp_a. Keep both of its filters together.
+  // jp_c cannot materialize here, leaving just one extra equality on jp_b.
+  const std::string query =
+      "SELECT n FROM jp_f JOIN jp_a ON a=x JOIN jp_b ON y=b JOIN jp_c ON c=z "
+      "WHERE region='east' AND city='Paris' AND label='alpha' "
+      "AND category IN ('red','blue') ORDER BY n";
+  expectSameResultWithAndWithoutRewrites(query, {{i(10)}});
+  for (bool enabled : {false, true}) {
+    system_parameters_.enable_experimental_query_rewrites = enabled;
+    const auto plan = explain("EXPLAIN CALCITE", query);
+    const auto join = plan.find("LogicalJoin");
+    ASSERT_NE(join, std::string::npos) << plan;
+    for (const auto* value : {"'red'", "'alpha'"}) {
+      const auto pos = plan.find(value);
+      ASSERT_NE(pos, std::string::npos) << plan;
+      EXPECT_EQ(pos > join, enabled) << plan;
+    }
+    EXPECT_LT(plan.find("'east'"), join) << plan;
+    EXPECT_LT(plan.find("'Paris'"), join) << plan;
+  }
+}
+
 TEST_F(JoinShapeExecutionTest, ConnectedJoinWithAggregateFactors) {
   const std::string query =
       "SELECT a, m, c2 FROM jr_foo, (SELECT d, MAX(e) AS m FROM jr_bar GROUP BY d) t, "
