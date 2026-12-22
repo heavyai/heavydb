@@ -19,6 +19,7 @@ struct FinalizedDecimalTarget;
 
 extern bool g_allow_cpu_retry;
 extern bool g_allow_query_step_cpu_retry;
+extern bool g_null_div_by_zero;
 extern bool g_use_query_resultset_cache;
 extern bool g_enable_result_reduction_pipeline;
 
@@ -114,6 +115,58 @@ class DecimalProduct : public ::testing::TestWithParam<ExecutorDeviceType> {
   const bool step_retry_ = g_allow_query_step_cpu_retry;
   const bool recycle_ = g_use_query_resultset_cache;
 };
+
+TEST_P(DecimalProduct, ScaledDecimalRatioKeepsWideNumerator) {
+  ddl("CREATE TABLE decimal_product_review (g INT, a DECIMAL(15,2), b DECIMAL(15,2), d "
+      "BIGINT);");
+  insert(
+      "(1,300000000000.00,0.00,100000000000000),"
+      "(2,400000000000.00,0.00,100000000000000),(3,NULL,NULL,NULL)");
+  const auto check = [&](const std::string& expression, const int64_t coefficient) {
+    const auto result = query("SELECT " + expression + " FROM decimal_product_review;");
+    const auto ti = result->getColType(0);
+    ASSERT_TRUE(ti.is_decimal());
+    ASSERT_EQ(6, ti.get_scale());
+    const auto row = result->getNextRow(false, false);
+    ASSERT_EQ(1u, row.size());
+    expectCoefficient(row[0], ti, coefficient, coefficient < 0 ? UINT64_MAX : 0);
+  };
+  const std::string part = "SUM(CASE WHEN g=1 THEN a*(1-b) ELSE 0 END)";
+  const std::string total = "SUM(a*(1-b))";
+  check("10.00 * " + part + " / " + total, 4285714);
+  check("10.00 * " + part + " / MAX(d)", 30000);
+  if (!g_enable_scalable_decimal_ops) {
+    EXPECT_THROW(query("SELECT 100.00 * " + part + " / " + total +
+                       " FROM decimal_product_review;"),
+                 std::runtime_error);
+    return;
+  }
+  // Both sums fit; the numerator alone needs 30000000000000000000 at scale 6.
+  check("100.00 * " + part + " / " + total, 42857142);
+  check(part + " * 100.00 / " + total, 42857142);
+  check("-100.00 * " + part + " / " + total, -42857142);
+  check("101.00 * " + part + " / " + total, 43285714);
+  const auto null_result = [](const ResultSetPtr& result) {
+    const auto row = result->getNextRow(false, false);
+    ASSERT_EQ(1u, row.size());
+    expectCoefficient(row[0], result->getColType(0), 0, 0, true);
+  };
+  null_result(query("SELECT 100.00 * " + part + " / " + total +
+                    " FROM decimal_product_review WHERE g=4;"));
+  const std::string zero =
+      "SELECT 100.00 * " + part + " / SUM(b) FROM decimal_product_review;";
+  if (g_null_div_by_zero) {
+    null_result(query(zero));
+  } else {
+    EXPECT_THROW(query(zero), std::runtime_error);
+  }
+  EXPECT_THROW(query("SELECT 100.00 * " + part +
+                     " / CAST(0.000001 AS DECIMAL(18,6)) FROM decimal_product_review;"),
+               std::runtime_error);
+  // At scale 4 the total fits, but rescaling it to 6 would require 11e18.
+  insert("(1,4700000000000.00,0.00,NULL),(2,5600000000000.00,0.00,NULL)");
+  check("100.00 * " + part + " / " + total, 45454545);
+}
 
 TEST_P(DecimalProduct, ScalableAverageRejectsUnrepresentedProductPlans) {
   ddl("CREATE TABLE decimal_product_review (g INT, a DECIMAL(8,2), b DECIMAL(8,2));");

@@ -6,8 +6,10 @@
 #include "CodeGenerator.h"
 #include "Execute.h"
 #include "Parser/ParserNode.h"
+#include "Shared/ScalableDecimalOps.h"
 
 #include <cstdlib>
+#include <optional>
 
 // Code generation routines and helpers for basic arithmetic and unary minus.
 
@@ -662,13 +664,76 @@ llvm::Value* codegen_null_checks(CgenState* const cgen_state,
   }
   return any_null_lv;
 }
+
+// For (literal * x) / y the product scale is also the result scale. The
+// remaining multiplier is literal_coefficient * 10^scale(y). Use the original
+// scale of y when division first widens it, avoiding a second i64 overflow.
+struct DecimalRatio {
+  const Analyzer::Expr* value;
+  const Analyzer::Expr* divisor;
+  int64_t multiplier;
+};
+
+std::optional<DecimalRatio> scaled_decimal_ratio(const Analyzer::Expr* lhs,
+                                                 const Analyzer::Expr* rhs) {
+  const auto& ti = lhs->get_type_info();
+  if (!g_enable_scalable_decimal_ops || ti.get_size() != 8 ||
+      rhs->get_type_info().get_size() != 8 || ti.get_scale() < 0 || ti.get_scale() > 18) {
+    return std::nullopt;
+  }
+  if (const auto* cast = dynamic_cast<const Analyzer::UOper*>(lhs);
+      cast && cast->get_optype() == kCAST) {
+    lhs = cast->get_operand();
+  }
+  const auto* product = dynamic_cast<const Analyzer::BinOper*>(lhs);
+  const auto& pt = lhs->get_type_info();
+  if (!product || product->get_optype() != kMULTIPLY || !pt.is_decimal() ||
+      pt.get_dimension() <= 18 || pt.get_dimension() > ti.get_dimension() ||
+      pt.get_scale() != ti.get_scale()) {
+    return std::nullopt;
+  }
+  auto* factor = product->get_left_operand();
+  auto* value = product->get_right_operand();
+  if (!dynamic_cast<const Analyzer::Constant*>(factor)) {
+    std::swap(factor, value);
+  }
+  const auto* literal = dynamic_cast<const Analyzer::Constant*>(factor);
+  const auto& vt = value->get_type_info();
+  const auto& ft = factor->get_type_info();
+  if (!literal || literal->get_is_null() || !ft.is_decimal() || !vt.is_decimal() ||
+      vt.get_size() != 8 || ft.get_scale() + vt.get_scale() != ti.get_scale()) {
+    return std::nullopt;
+  }
+  if (const auto* cast = dynamic_cast<const Analyzer::UOper*>(rhs);
+      cast && cast->get_optype() == kCAST) {
+    const auto& from = cast->get_operand()->get_type_info();
+    const auto& to = rhs->get_type_info();
+    // Preserve codegenDivisorWithoutUpscale for integer divisors, including
+    // BIGINT values that would overflow conversion to the common scale.
+    if (from.is_integer()) {
+      return std::nullopt;
+    }
+    if (from.is_decimal() && from.get_size() == 8 && from.get_scale() >= 0 &&
+        from.get_scale() < to.get_scale() &&
+        from.get_dimension() - from.get_scale() <= to.get_dimension() - to.get_scale()) {
+      rhs = cast->get_operand();
+    }
+  }
+  const int64_t power = shared::power10(rhs->get_type_info().get_scale());
+  const auto coefficient = literal->get_constval().bigintval;
+  if (coefficient > INT64_MAX / power || coefficient < -INT64_MAX / power) {
+    return std::nullopt;
+  }
+  return DecimalRatio{value, rhs, coefficient * power};
+}
 }  // namespace
 
 /**
  * Handle decimal / decimal division.
  *
  * Outline of steps:
- * * Check if the upscale multiplication can be elided. If so, then
+ * * Fold an eligible literal product into the 128-bit numerator. Otherwise
+ *   check if the upscale multiplication can be elided. If so, then
  *   return codegenDiv() with upscale=false, skipping any 128-bit arithmetic.
  * * Define BasicBlocks.
  * * Check for NULL operands.
@@ -692,10 +757,13 @@ llvm::Value* CodeGenerator::codegenDeciDiv(const Analyzer::BinOper* bin_oper,
         lhs_type.get_scale() == rhs_type.get_scale());
 
   constexpr bool fetch_columns = true;
-  auto* lhs_lv = codegen(lhs, fetch_columns, co).front();
+  const auto scaled = scaled_decimal_ratio(lhs, rhs);
+  const auto* numerator = scaled ? scaled->value : lhs;
+  const auto* divisor = scaled ? scaled->divisor : rhs;
+  auto* lhs_lv = codegen(numerator, fetch_columns, co).front();
 
   // Check if upscale multiplication can be elided. Skip 128-bit arithmetic if so.
-  if (auto* rhs_lv = codegenDivisorWithoutUpscale(co, lhs_type, rhs)) {
+  if (auto* rhs_lv = scaled ? nullptr : codegenDivisorWithoutUpscale(co, lhs_type, rhs)) {
     constexpr bool upscale = false;
     const auto null_check_suffix = get_null_check_suffix(lhs_type, rhs_type);
     const auto int_typename =
@@ -704,7 +772,7 @@ llvm::Value* CodeGenerator::codegenDeciDiv(const Analyzer::BinOper* bin_oper,
             : numeric_or_time_interval_type_name(lhs_type, rhs_type);
     return codegenDiv(lhs_lv, rhs_lv, int_typename, null_check_suffix, lhs_type, upscale);
   }
-  auto* rhs_lv = codegen(rhs, fetch_columns, co).front();
+  auto* rhs_lv = codegen(divisor, fetch_columns, co).front();
 
   // Define BasicBlocks.
   auto* done_bb =
@@ -718,7 +786,9 @@ llvm::Value* CodeGenerator::codegenDeciDiv(const Analyzer::BinOper* bin_oper,
 
   // Codegen NULL checks. Any NULL ? ->done_bb : ->check_rhs_zero_bb.
   if (auto* is_null_lv = codegen_null_checks<2u>(
-          cgen_state_, {&lhs_type, &rhs_type}, {lhs_lv, rhs_lv})) {
+          cgen_state_,
+          {&numerator->get_type_info(), &divisor->get_type_info()},
+          {lhs_lv, rhs_lv})) {
     cgen_state_->ir_builder_.CreateCondBr(is_null_lv, done_bb, check_rhs_zero_bb);
     phi_src0_bb = cgen_state_->ir_builder_.GetInsertBlock();
   } else {
@@ -749,12 +819,14 @@ llvm::Value* CodeGenerator::codegenDeciDiv(const Analyzer::BinOper* bin_oper,
 
   // BasicBlock rhs_nonzero: Typical case with nonnull values and nonzero denominator.
   cgen_state_->ir_builder_.SetInsertPoint(rhs_nonzero_bb);
-  auto* pow10_lv = cgen_state_->llInt(int64_t(shared::power10(lhs_type.get_scale())));
+  auto* multiplier_lv = cgen_state_->llInt(
+      scaled ? scaled->multiplier : int64_t(shared::power10(lhs_type.get_scale())));
   auto* null_lv = cgen_state_->llInt(inline_int_null_val(lhs_type));
   char const* const func_name = co.device_type == ExecutorDeviceType::GPU
                                     ? "decimal_division_gpu"
                                     : "decimal_division";
-  auto* result_lv = cgen_state_->emitCall(func_name, {lhs_lv, pow10_lv, rhs_lv, null_lv});
+  auto* result_lv =
+      cgen_state_->emitCall(func_name, {lhs_lv, multiplier_lv, rhs_lv, null_lv});
   auto* is_null_lv = cgen_state_->ir_builder_.CreateICmpEQ(result_lv, null_lv, "is_null");
   cgen_state_->ir_builder_.CreateCondBr(is_null_lv, overflow_bb, done_bb);
 
