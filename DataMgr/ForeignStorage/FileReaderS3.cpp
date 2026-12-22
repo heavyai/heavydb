@@ -25,6 +25,17 @@ FileReaderS3::FileReaderS3(const std::string& obj_key,
                            const import_export::CopyParams& copy_params,
                            const ForeignServer* foreign_server,
                            const UserMapping* user_mapping)
+    : FileReaderS3(obj_key,
+                   file_size,
+                   copy_params,
+                   foreign_server,
+                   create_s3_client(foreign_server, get_credentials(user_mapping))) {}
+
+FileReaderS3::FileReaderS3(const std::string& obj_key,
+                           size_t file_size,
+                           const import_export::CopyParams& copy_params,
+                           const ForeignServer* foreign_server,
+                           std::shared_ptr<Aws::S3::S3Client> s3_client)
     : SingleFileReader(obj_key, copy_params)
     , file_size_(file_size)
     , scan_finished_(false)
@@ -35,7 +46,7 @@ FileReaderS3::FileReaderS3(const std::string& obj_key,
   CHECK(foreign_server);
   bucket_name_ =
       foreign_server->options.find(AbstractFileStorageDataWrapper::S3_BUCKET_KEY)->second;
-  s3_client_ = create_s3_client(foreign_server, get_credentials(user_mapping));
+  s3_client_ = std::move(s3_client);
 
   skipHeader();
   if (header_offset_ >= file_size_) {
@@ -49,6 +60,17 @@ FileReaderS3::FileReaderS3(const std::string& obj_key,
                            const ForeignServer* foreign_server,
                            const UserMapping* user_mapping,
                            const rapidjson::Value& value)
+    : FileReaderS3(obj_key,
+                   copy_params,
+                   foreign_server,
+                   create_s3_client(foreign_server, get_credentials(user_mapping)),
+                   value) {}
+
+FileReaderS3::FileReaderS3(const std::string& obj_key,
+                           const import_export::CopyParams& copy_params,
+                           const ForeignServer* foreign_server,
+                           std::shared_ptr<Aws::S3::S3Client> s3_client,
+                           const rapidjson::Value& value)
     : SingleFileReader(obj_key, copy_params)
     , scan_finished_(false)
     , obj_key_(obj_key)
@@ -58,7 +80,7 @@ FileReaderS3::FileReaderS3(const std::string& obj_key,
   CHECK(foreign_server);
   bucket_name_ =
       foreign_server->options.find(AbstractFileStorageDataWrapper::S3_BUCKET_KEY)->second;
-  s3_client_ = create_s3_client(foreign_server, get_credentials(user_mapping));
+  s3_client_ = std::move(s3_client);
 
   scan_finished_ = true;
   json_utils::get_value_from_object(value, header_offset_, "header_offset");
@@ -85,7 +107,7 @@ void check_s3_file_type(const std::string& mime_type,
 }
 
 Aws::S3::Model::GetObjectOutcome s3_get_object(
-    const std::unique_ptr<Aws::S3::S3Client>& s3_client,
+    const std::shared_ptr<Aws::S3::S3Client>& s3_client,
     const Aws::S3::Model::GetObjectRequest& object_request) {
   auto timer = DEBUG_TIMER(__func__);
   return s3_client->GetObject(object_request);
@@ -191,7 +213,7 @@ MultiS3Reader::MultiS3Reader(const std::string& prefix_name,
                     AbstractFileStorageDataWrapper::getFilePathOptions(foreign_table));
   for (const auto& file_info : file_infos) {
     files_.emplace_back(std::make_unique<FileReaderS3>(
-        file_info.first, file_info.second, copy_params, foreign_server, user_mapping));
+        file_info.first, file_info.second, copy_params, foreign_server, s3_client_));
     file_locations_.push_back(file_info.first);
     file_sizes_.push_back(file_info.second);
   }
@@ -219,7 +241,7 @@ MultiS3Reader::MultiS3Reader(const std::string& file_path,
         std::make_unique<FileReaderS3>(file_locations_[index],
                                        copy_params,
                                        foreign_server,
-                                       user_mapping,
+                                       s3_client_,
                                        value["files_metadata"].GetArray()[index]));
   }
   json_utils::get_value_from_object(value, file_sizes_, "file_sizes");
@@ -283,7 +305,7 @@ void MultiS3Reader::checkForMoreRows(size_t file_offset,
     if (std::find(file_locations_.begin(), file_locations_.end(), file_info.first) ==
         file_locations_.end()) {
       files_.emplace_back(std::make_unique<FileReaderS3>(
-          file_info.first, file_info.second, copy_params_, foreign_server, user_mapping));
+          file_info.first, file_info.second, copy_params_, foreign_server, s3_client_));
       file_locations_.push_back(file_info.first);
       file_sizes_.push_back(file_info.second);
     }

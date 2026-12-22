@@ -82,7 +82,7 @@ std::string get_index_string(int index) {
 }
 
 Aws::S3::Model::SelectObjectContentOutcome s3_select_object_content(
-    const std::unique_ptr<Aws::S3::S3Client>& s3_client,
+    const std::shared_ptr<Aws::S3::S3Client>& s3_client,
     Aws::S3::Model::SelectObjectContentRequest& request) {
   auto timer = DEBUG_TIMER(__func__);
   return s3_client->SelectObjectContent(request);

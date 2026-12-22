@@ -8,6 +8,7 @@
 #include <aws/core/auth/AWSCredentialsProvider.h>
 #include <aws/s3/S3Client.h>
 #include <aws/s3/model/SelectObjectContentRequest.h>
+#include <memory>
 #include "Catalog/ForeignServer.h"
 #include "ImportExport/CopyParams.h"
 namespace foreign_storage {
@@ -61,7 +62,7 @@ class S3SelectClient {
   std::vector<std::string> getSelectResults(
       std::vector<Aws::S3::Model::SelectObjectContentRequest>& requests) const;
 
-  std::unique_ptr<Aws::S3::S3Client> s3_client_;
+  std::shared_ptr<Aws::S3::S3Client> s3_client_;
   std::string obj_key_;
   std::string bucket_name_;
   import_export::CopyParams copy_params_;
