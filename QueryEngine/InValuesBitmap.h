@@ -59,6 +59,9 @@ class InValuesBitmap {
           constant_owned) const;
 
  private:
+  friend class Select_ParallelInBitmapSharedBytes_Test;
+  static bool shouldBuildInParallel(size_t count);
+
   std::unordered_map<int, int8_t*> bitsets_per_devices_;
   bool rhs_has_null_;
   const std::optional<int64_t> alternate_null_val_;
