@@ -662,6 +662,70 @@ TEST_F(ArrayExtOpsEnv, CardinalityWithUdf) {
   }
 }
 
+
+TEST_F(ArrayExtOpsEnv, UdfResultIndexing) {
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+
+    const auto int_ti = SQLTypeInfo(SQLTypes::kINT);
+    auto check_scalar_result = [](const auto& crt_row, const int64_t expected) {
+      ASSERT_EQ(v<int64_t>(crt_row[0]), expected);
+    };
+    auto check_null_result = [&int_ti](const auto& crt_row) {
+      ASSERT_TRUE(is_null_tv(crt_row[0], int_ti));
+    };
+
+    // Indexing the materialized result of an array-returning UDF over column
+    // data (1-based indices). array_append(arri32, i32) yields {1,2,3}, {1},
+    // {-1,0}, {0}, {4,5,NULL}, {NULL} across the fixture rows.
+    {
+      const auto rows = run_multiple_agg(
+          "SELECT array_append(arri32, i32)[2] FROM array_ext_ops_test;", dt);
+      ASSERT_EQ(rows->rowCount(), size_t(6));
+      check_scalar_result(rows->getNextRow(true, true), 2);
+      check_null_result(rows->getNextRow(true, true));
+      check_scalar_result(rows->getNextRow(true, true), 0);
+      check_null_result(rows->getNextRow(true, true));
+      check_null_result(rows->getNextRow(true, true));
+      check_null_result(rows->getNextRow(true, true));
+    }
+
+    // Literal operands: ARRAY_APPEND({1, 2, 3}, 9) -> {1, 2, 3, 9}.
+    {
+      check_scalar_result(
+          run_multiple_agg("SELECT ARRAY_APPEND({1, 2, 3}, 9)[2];", dt)
+              ->getNextRow(true, true),
+          2);
+      check_scalar_result(
+          run_multiple_agg("SELECT ARRAY_APPEND({1, 2, 3}, 9)[4];", dt)
+              ->getNextRow(true, true),
+          9);
+      // Out-of-range indices return NULL rather than crashing the server.
+      check_null_result(
+          run_multiple_agg("SELECT ARRAY_APPEND({1, 2, 3}, 9)[0];", dt)
+              ->getNextRow(true, true));
+      check_null_result(
+          run_multiple_agg("SELECT ARRAY_APPEND({1, 2, 3}, 9)[5];", dt)
+              ->getNextRow(true, true));
+    }
+
+    // A UDF result is a valid array argument to another UDF.
+    {
+      const auto rows = run_multiple_agg(
+          "SELECT ARRAY_APPEND(ARRAY_APPEND({1, 2, 3}, 9), 8);", dt);
+      const auto crt_row = rows->getNextRow(true, true);
+      compare_array(crt_row[0], std::vector<int64_t>{1, 2, 3, 9, 8});
+    }
+    {
+      check_scalar_result(
+          run_multiple_agg(
+              "SELECT ARRAY_APPEND(ARRAY_APPEND({1, 2, 3}, 9), 8)[5];", dt)
+              ->getNextRow(true, true),
+          8);
+    }
+  }
+}
+
 TEST_F(ArrayExtOpsEnv, CardinalityForConstantArray) {
   auto check_row_result =
       [](const auto& crt_row, int64_t expected, ExecutorDeviceType dt) {
