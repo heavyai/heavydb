@@ -103,6 +103,7 @@ extern int g_peer_copy_mode;
 extern bool g_enable_temporary_resultset_peer_access;
 extern bool g_enable_temporary_resultset_payload_peer_access;
 extern bool g_enable_partitioned_baseline_gpu_reduction;
+extern bool g_enable_input_metadata_reuse;
 
 extern std::string g_heavyiq_url;
 extern size_t g_max_concurrent_llm_transform_call;
@@ -1542,6 +1543,12 @@ void CommandLineOptions::fillDeveloperOptions() {
           ->implicit_value(true),
       "Enable parallel processing of a single data fragment on CPU. This can improve CPU "
       "load balance and decrease reduction overhead.");
+  desc.add_options()(
+      "enable-input-metadata-reuse",
+      po::value<bool>(&g_enable_input_metadata_reuse)
+          ->default_value(false)
+          ->implicit_value(true),
+      "Reuse query-local input metadata during table setup and device selection.");
   desc.add_options()(
       "enable-result-reduction-pipeline",
       po::value<bool>(&g_enable_result_reduction_pipeline)

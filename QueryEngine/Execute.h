@@ -803,7 +803,7 @@ class Executor {
 
   void determineAvailableDevicesToProcessQuery(
       const RelAlgNode* query_step_root_node,
-      std::vector<InputTableInfo> const& input_table_info,
+      std::vector<InputTableInfo> input_table_info,
       size_t const query_step_idx,
       ExecutorDeviceType device_type);
 
