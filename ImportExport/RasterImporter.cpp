@@ -933,45 +933,48 @@ const std::pair<double, double> RasterImporter::getProjectedPixelCoord(
 const RasterImporter::Coords RasterImporter::getProjectedPixelCoords(
     const uint32_t thread_idx,
     const int y) const {
-  Coords coords(bands_width_);
+  const auto num_elems = size_t(bands_width_);
+  std::vector<double> lons(num_elems), lats(num_elems);
 
-  for (int x = 0; x < bands_width_; x++) {
-    // start with the pixel coord
-    double dx = double(x);
-    double dy = double(y);
-
-    // transforms
-    if (point_transform_ != PointTransform::kNone) {
-      // affine transform to the file coordinate space
-      double fdx = affine_transform_matrix_[0] + (dx * affine_transform_matrix_[1]) +
-                   (dy * affine_transform_matrix_[2]);
-      double fdy = affine_transform_matrix_[3] + (dx * affine_transform_matrix_[4]) +
-                   (dy * affine_transform_matrix_[5]);
-      dx = fdx;
-      dy = fdy;
-
-      // do geo-spatial transform if we can (otherwise leave alone)
-      if (point_transform_ == PointTransform::kWorld) {
-        // first any GCP transformation
-        if (thread_idx < gcp_transformers_.size()) {
-          gcp_transformers_[thread_idx]->transform(1, &dx, &dy);
-        }
-        // then any additional transformation to world space
-        if (thread_idx < coordinate_transformations_.size()) {
-          int success{0};
-          coordinate_transformations_[thread_idx]->Transform(
-              1, &dx, &dy, nullptr, &success);
-          if (!success) {
+  if (point_transform_ != PointTransform::kNone) {
+    // affine transform to the file coordinate space, per pixel
+    const auto& a = affine_transform_matrix_;
+    for (int x = 0; x < bands_width_; x++) {
+      lons[x] = a[0] + (double(x) * a[1]) + (double(y) * a[2]);
+      lats[x] = a[3] + (double(x) * a[4]) + (double(y) * a[5]);
+    }
+    // do geo-spatial transform if we can (otherwise leave alone) —
+    // batched per scanline; per-pixel Transform(1,...) calls dominated
+    // legacy raster import time on kWorld rasters
+    if (point_transform_ == PointTransform::kWorld) {
+      // first any GCP transformation
+      if (thread_idx < gcp_transformers_.size()) {
+        gcp_transformers_[thread_idx]->transform(
+            num_elems, lons.data(), lats.data());
+      }
+      // then any additional transformation to world space
+      if (thread_idx < coordinate_transformations_.size()) {
+        std::vector<int> success(num_elems);
+        coordinate_transformations_[thread_idx]->Transform(
+            int(num_elems), lons.data(), lats.data(), nullptr, success.data());
+        for (const auto s : success) {
+          if (!s) {
             throw std::runtime_error("Failed OGRCoordinateTransform");
           }
         }
       }
     }
-
-    // store
-    coords[x] = {dx, dy};
+  } else {
+    for (int x = 0; x < bands_width_; x++) {
+      lons[x] = double(x);
+      lats[x] = double(y);
+    }
   }
 
+  Coords coords(num_elems);
+  for (int x = 0; x < bands_width_; x++) {
+    coords[x] = {lons[x], lats[x]};
+  }
   return coords;
 }
 
@@ -1033,6 +1036,78 @@ void RasterImporter::getRawPixelsFineGrained(const uint32_t thread_idx,
         "Failed to read raster pixels: (" + std::to_string(x_start) + ", " +
         std::to_string(y_start) + ") to (" + std::to_string(x_start + x_size) + "," +
         std::to_string(y_start + y_size) + ").  Check integrity of raster file.");
+  }
+}
+
+bool RasterImporter::bandsShareDataSource(
+    const std::vector<int32_t>& band_indices) const {
+  if (band_indices.empty()) {
+    return false;
+  }
+  const auto first_idx = static_cast<size_t>(band_indices.front());
+  CHECK_LT(first_idx, import_band_infos_.size());
+  const auto datasource_idx = import_band_infos_[first_idx].datasource_idx;
+  return std::all_of(
+      band_indices.begin(), band_indices.end(), [&](const int32_t band_idx) {
+        return import_band_infos_[static_cast<size_t>(band_idx)].datasource_idx ==
+               datasource_idx;
+      });
+}
+
+void RasterImporter::getRawPixelsMultiBand(
+    const uint32_t thread_idx,
+    const std::vector<int32_t>& band_indices,
+    const ChunkBoundingBox& chunk_size,
+    int16_t* raw_pixel_bytes) {
+  CHECK_GT(band_indices.size(), 0u);
+  CHECK_LE(band_indices.size(), 4u);
+  CHECK(bandsShareDataSource(band_indices));
+
+  const auto [x_start, y_start, x_size, y_size, num_elems] = chunk_size;
+
+  const auto& band_info =
+      import_band_infos_[static_cast<size_t>(band_indices.front())];
+  CHECK_LT(band_info.datasource_idx, datasource_handles_.size());
+  const auto& handles_per_thread = datasource_handles_[band_info.datasource_idx];
+  CHECK_LT(thread_idx, handles_per_thread.size());
+  const auto& datasource_handle = handles_per_thread[thread_idx];
+  CHECK(datasource_handle);
+
+  std::vector<int> gdal_band_indices(band_indices.size());
+  std::transform(band_indices.begin(),
+                 band_indices.end(),
+                 gdal_band_indices.begin(),
+                 [&](const int32_t band_idx) {
+                   return import_band_infos_[static_cast<size_t>(band_idx)].band_idx;
+                 });
+
+  // Explicit pixel-interleaved spacing: [p0b0,p0b1,...,p1b0,...].
+  // Zero spacing would make GDAL fill band-sequential (planar), which
+  // the callers' per-pixel band indexing does not expect.
+  const GSpacing pixel_space =
+      static_cast<GSpacing>(sizeof(int16_t)) * band_indices.size();
+  auto result = datasource_handle->RasterIO(GF_Read,
+                                            x_start,
+                                            y_start,
+                                            x_size,
+                                            y_size,
+                                            raw_pixel_bytes,
+                                            x_size,
+                                            y_size,
+                                            GDT_Int16,
+                                            int(band_indices.size()),
+                                            gdal_band_indices.data(),
+                                            pixel_space,
+                                            pixel_space * x_size,
+                                            static_cast<GSpacing>(sizeof(int16_t)),
+                                            nullptr);
+
+  if (result != CE_None) {
+    throw FailedToReadException(
+        "Failed to read multi-band raster pixels: (" + std::to_string(x_start) +
+        ", " + std::to_string(y_start) + ") to (" +
+        std::to_string(x_start + x_size) + "," + std::to_string(y_start + y_size) +
+        ").  Check integrity of raster file.");
   }
 }
 
