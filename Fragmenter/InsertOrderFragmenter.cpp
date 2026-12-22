@@ -108,7 +108,7 @@ void create_array_elem_type_chunk(ArrayElemTypeChunk& array_chunk,
                                   const ColumnDescriptor* array_cd) {
   array_chunk.temp_cd = *array_cd;
   array_chunk.temp_cd.columnType = array_cd->columnType.get_elem_type();
-  array_chunk.chunk = Chunk_NS::Chunk{&array_chunk.temp_cd, true};
+  array_chunk.chunk = Chunk_NS::Chunk{&array_chunk.temp_cd, false};
 }
 
 class BaseAlterColumnContext {
@@ -344,7 +344,7 @@ class NonGeoAlterColumnContext : public BaseAlterColumnContext {
   void createScratchBuffers() {
     auto db_id = catalog_->getDatabaseId();
     param_.db_id = db_id;
-    param_.dst_chunk = Chunk_NS::Chunk{dst_cd_, true};
+    param_.dst_chunk = Chunk_NS::Chunk{dst_cd_, false};
     if (dst_cd_->columnType.is_array()) {
       create_array_elem_type_chunk(scalar_temp_chunk_, dst_cd_);
       param_.scalar_temp_chunk = scalar_temp_chunk_.chunk;

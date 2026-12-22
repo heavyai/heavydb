@@ -93,7 +93,7 @@ void initialize_chunks(std::map<ChunkKey, Chunk_NS::Chunk>& chunks,
     if (is_varlen_index_key(chunk_key)) {
       continue;
     }
-    chunks[chunk_key] = Chunk_NS::Chunk{column};
+    chunks[chunk_key] = Chunk_NS::Chunk{column, /*pinnable=*/false};
     if (column->columnType.is_varlen_indeed()) {
       CHECK(is_varlen_data_key(chunk_key));
       size_t index_offset_size{0};
