@@ -31,6 +31,8 @@
 #endif
 
 extern bool g_is_test_env;
+extern bool g_enable_fetch_metadata_reuse;
+extern bool g_enable_gpu_input_prefetch;
 extern bool g_enable_watchdog;
 extern bool g_enable_non_kernel_time_query_interrupt;
 extern bool g_use_query_resultset_cache;
@@ -245,6 +247,66 @@ INSTANTIATE_TEST_SUITE_P(Device,
                          [](const auto& p) {
                            return p.param == ExecutorDeviceType::CPU ? "CPU" : "GPU";
                          });
+
+TEST(FetchMetadata, SeparateScanDecisionsForAliases) {
+  ScopeGuard restore = [reuse = g_enable_fetch_metadata_reuse,
+                        prefetch = g_enable_gpu_input_prefetch,
+                        cache = g_use_query_resultset_cache,
+                        retry = g_allow_cpu_retry,
+                        step_retry = g_allow_query_step_cpu_retry] {
+    g_enable_fetch_metadata_reuse = reuse;
+    g_enable_gpu_input_prefetch = prefetch;
+    g_use_query_resultset_cache = cache;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step_retry;
+  };
+  g_use_query_resultset_cache = g_allow_cpu_retry = g_allow_query_step_cpu_retry = false;
+  run_ddl_statement("DROP TABLE IF EXISTS fetch_aliases;");
+  run_ddl_statement(
+      "CREATE TABLE fetch_aliases (id INT NOT NULL, partner INT, v INT) "
+      "WITH (FRAGMENT_SIZE=1);");
+  ScopeGuard drop = [] { run_ddl_statement("DROP TABLE fetch_aliases;"); };
+  QR::get()->runSQL(
+      "INSERT INTO fetch_aliases VALUES "
+      "(1,20,10),(2,19,NULL),(3,18,30),(4,17,40),(5,16,50),(6,15,60),"
+      "(7,14,70),(8,13,80),(9,12,90),(10,11,100),(11,10,110),(12,9,120),"
+      "(13,8,130),(14,7,140),(15,6,150),(16,5,160),(17,4,170),(18,3,180),"
+      "(19,2,190),(20,1,200);",
+      ExecutorDeviceType::CPU);
+  // Aggregate so a GPU kernel can cover multiple driver fragments. The build
+  // scan of the same columns needs every fragment, including id 2 outside the range.
+  const std::string sql =
+      "SELECT a.id, SUM(a.v), SUM(b.id), SUM(COALESCE(b.v,-1)) FROM fetch_aliases a "
+      "JOIN fetch_aliases b ON a.partner=b.id WHERE a.id BETWEEN 3 AND 19 "
+      "GROUP BY a.id ORDER BY a.id;";
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    for (bool prefetch : {false, true}) {
+      if (prefetch && dt == ExecutorDeviceType::CPU) {
+        continue;
+      }
+      g_enable_gpu_input_prefetch = prefetch;
+      for (bool reuse : {false, true}) {
+        SCOPED_TRACE(::testing::Message()
+                     << dt << " prefetch=" << prefetch << " reuse=" << reuse);
+        g_enable_fetch_metadata_reuse = reuse;
+        if (prefetch) {
+          QR::get()->clearGpuMemory();
+        }
+        const auto rows = QR::get()->runSQL(sql, dt);
+        ASSERT_EQ(17u, rows->rowCount());
+        for (int64_t id = 3; id <= 19; ++id) {
+          const auto row = rows->getNextRow(false, false);
+          ASSERT_EQ(4u, row.size());
+          EXPECT_EQ(id, v<int64_t>(row[0]));
+          EXPECT_EQ(id * 10, v<int64_t>(row[1]));
+          EXPECT_EQ(21 - id, v<int64_t>(row[2]));
+          EXPECT_EQ(id == 19 ? -1 : (21 - id) * 10, v<int64_t>(row[3]));
+        }
+      }
+    }
+  }
+}
 
 TEST(ArrayComparison, OrderedQuantifiersPreserveOperandDirection) {
   constexpr auto cpu = ExecutorDeviceType::CPU;

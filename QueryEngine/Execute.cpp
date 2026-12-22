@@ -142,6 +142,7 @@ extern bool g_enable_string_functions;
 extern bool g_enable_gpu_input_cpu_buffer_bypass;
 bool g_enable_lazy_fetch{true};
 bool g_enable_deferred_lazy_fetch{false};
+bool g_enable_fetch_metadata_reuse{false};
 bool g_enable_gpu_input_cpu_prefetch{false};
 bool g_enable_gpu_input_prefetch{false};
 bool g_enable_gpu_input_batched_prefetch{false};
@@ -7644,6 +7645,43 @@ FetchResult Executor::fetchChunks(
     return gpu_payload;
   };
 
+  // Each input descriptor belongs to this execution unit. Its scan and the selected
+  // fragments are fixed across both the prefetch and materialization loops. Keep
+  // aliases separate and resolve only the metadata each loop actually needs.
+  const bool reuse_metadata = g_enable_fetch_metadata_reuse &&
+                              std::any_of(selected_fragments_crossjoin.begin(),
+                                          selected_fragments_crossjoin.end(),
+                                          [](const auto& ids) { return ids.size() > 1; });
+  struct FetchMetadata {
+    std::optional<const ColumnDescriptor*> descriptor;
+    std::optional<bool> fetch_all;
+  };
+  std::unordered_map<const InputColDescriptor*, FetchMetadata> fetch_metadata;
+  const auto column_descriptor = [&](const InputColDescriptor* input) {
+    if (!reuse_metadata) {
+      return try_get_column_descriptor(input);
+    }
+    auto& descriptor = fetch_metadata[input].descriptor;
+    if (!descriptor.has_value()) {
+      descriptor = try_get_column_descriptor(input);
+    }
+    return *descriptor;
+  };
+  const auto fetch_all_fragments_for = [&](const InputColDescriptor* input) {
+    const auto compute = [&] {
+      return needFetchAllFragments(
+          *input, ra_exe_unit, selected_fragments, all_tables_fragments);
+    };
+    if (!reuse_metadata) {
+      return compute();
+    }
+    auto& fetch_all = fetch_metadata[input].fetch_all;
+    if (!fetch_all.has_value()) {
+      fetch_all = compute();
+    }
+    return *fetch_all;
+  };
+
   struct InputChunkPrefetch {
     const ColumnDescriptor* column_descriptor;
     ChunkKey chunk_key;
@@ -7659,7 +7697,7 @@ FetchResult Executor::fetchChunks(
         for (const auto& selected_frag_ids : frag_ids_crossjoin) {
           for (const auto& col_id : col_global_ids) {
             CHECK(col_id);
-            const auto cd = try_get_column_descriptor(col_id.get());
+            const auto cd = column_descriptor(col_id.get());
             if (!cd || cd->isVirtualCol) {
               continue;
             }
@@ -7678,8 +7716,7 @@ FetchResult Executor::fetchChunks(
             if (cd->columnType.is_varlen() && !cd->columnType.is_fixlen_array()) {
               continue;
             }
-            if (needFetchAllFragments(
-                    *col_id, ra_exe_unit, selected_fragments, all_tables_fragments)) {
+            if (fetch_all_fragments_for(col_id.get())) {
               continue;
             }
 
@@ -7972,7 +8009,7 @@ FetchResult Executor::fetchChunks(
         if (g_enable_dynamic_watchdog && interrupted_.load()) {
           throw QueryExecutionError(ErrorCode::INTERRUPTED);
         }
-        const auto cd = try_get_column_descriptor(col_id.get());
+        const auto cd = column_descriptor(col_id.get());
         if (cd && cd->isVirtualCol) {
           CHECK_EQ("rowid", cd->columnName);
           continue;
@@ -8008,9 +8045,7 @@ FetchResult Executor::fetchChunks(
               !cd->columnType.is_array() && !cd->columnType.is_geometry() &&
               !cd->columnType.usesFlatBuffer() && cd->columnType.get_size() > 0;
           const bool fetches_all_table_fragments =
-              deferred_source &&
-              needFetchAllFragments(
-                  *col_id, ra_exe_unit, selected_fragments, all_tables_fragments);
+              deferred_source && fetch_all_fragments_for(col_id.get());
           if (deferred_source) {
             auto& column_metadata = lazy_fetch_source_metadata[it->second];
             auto& seen_metadata = seen_lazy_fetch_source_metadata[it->second];
@@ -8174,8 +8209,7 @@ FetchResult Executor::fetchChunks(
               plan_state_->isColumnToFetchSegmented(*col_id);
           if (use_segmented_column_fetch) {
             std::vector<size_t> segmented_frag_ids;
-            const bool fetch_all_fragments = needFetchAllFragments(
-                *col_id, ra_exe_unit, selected_fragments, all_tables_fragments);
+            const bool fetch_all_fragments = fetch_all_fragments_for(col_id.get());
             if (fetch_all_fragments) {
               const auto nest_level = col_id->getScanDesc().getNestLevel();
               CHECK_GE(nest_level, 0);
@@ -8198,8 +8232,7 @@ FetchResult Executor::fetchChunks(
             frag_col_buffer_layouts[it->second] = ColumnBufferLayout::Segmented;
             continue;
           }
-          const bool fetch_all_fragments = needFetchAllFragments(
-              *col_id, ra_exe_unit, selected_fragments, all_tables_fragments);
+          const bool fetch_all_fragments = fetch_all_fragments_for(col_id.get());
           if (fetch_all_fragments) {
             // determine if we need special treatment to linearlize multi-frag table
             // i.e., a column that is classified as varlen type, i.e., array
