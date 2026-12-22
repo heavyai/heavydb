@@ -323,7 +323,12 @@ std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoFunct
                                         "ST_Union"sv,
                                         "ST_Buffer"sv,
                                         "ST_ConcaveHull"sv,
-                                        "ST_ConvexHull"sv)) {
+                                        "ST_ConvexHull"sv,
+                                        "ST_OrientedEnvelope"sv,
+                                        "ST_MinimumBoundingCircle"sv,
+                                        "ST_RemoveRepeatedPoints"sv,
+                                        "ST_ReducePrecision"sv,
+                                        "ST_Densify"sv)) {
         // TODO: the design of geo operators currently doesn't allow input srid overrides.
         // For example, in case of ST_Area(ST_Transform(ST_Buffer(geo_column,0), 900913))
         // we can ask geos runtime to transform ST_Buffer's output from 4326 to 900913,
@@ -796,7 +801,11 @@ std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoFunct
           std::vector<std::shared_ptr<Analyzer::Expr>>{geoargs.front()},
           legacy_transform_srid > 0 ? std::make_optional<int>(legacy_transform_srid)
                                     : std::nullopt)};
-    } else if (func_resolve(rex_function->getName(), "ST_ConvexHull"sv)) {
+    } else if (func_resolve(rex_function->getName(),
+                            "ST_ConvexHull"sv,
+                            "ST_OrientedEnvelope"sv,
+                            "ST_MinimumBoundingCircle"sv,
+                            "ST_RemoveRepeatedPoints"sv)) {
       CHECK_EQ(size_t(1), rex_function->size());
       // What geo type will the constructor return? Could be anything.
       return {translateUnaryGeoConstructor(rex_function, arg_ti, with_bounds)};
@@ -805,7 +814,9 @@ std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoFunct
                             "ST_Difference"sv,
                             "ST_Union"sv,
                             "ST_Buffer"sv,
-                            "ST_ConcaveHull"sv)) {
+                            "ST_ConcaveHull"sv,
+                            "ST_ReducePrecision"sv,
+                            "ST_Densify"sv)) {
       CHECK_EQ(size_t(2), rex_function->size());
       // What geo type will the constructor return? Could be anything.
       return {translateBinaryGeoConstructor(rex_function, arg_ti, with_bounds)};
@@ -912,7 +923,12 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateGeoProjection(
                                       "ST_Union"sv,
                                       "ST_Buffer"sv,
                                       "ST_ConcaveHull"sv,
-                                      "ST_ConvexHull"sv)) {
+                                      "ST_ConvexHull"sv,
+                                      "ST_OrientedEnvelope"sv,
+                                      "ST_MinimumBoundingCircle"sv,
+                                      "ST_RemoveRepeatedPoints"sv,
+                                      "ST_ReducePrecision"sv,
+                                      "ST_Densify"sv)) {
       // Allow projection of gdal-transformed geos outputs
       allow_gdal_transform = true;
     }
@@ -976,6 +992,10 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateBinaryGeoConstructor(
     op = Geospatial::GeoBase::GeoOp::kBUFFER;
   } else if (rex_function->getName() == "ST_ConcaveHull"sv) {
     op = Geospatial::GeoBase::GeoOp::kCONCAVEHULL;
+  } else if (rex_function->getName() == "ST_ReducePrecision"sv) {
+    op = Geospatial::GeoBase::GeoOp::kREDUCEPRECISION;
+  } else if (rex_function->getName() == "ST_Densify"sv) {
+    op = Geospatial::GeoBase::GeoOp::kDENSIFY;
   }
 
   Analyzer::ExpressionPtrVector geoargs0{};
@@ -987,7 +1007,9 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateBinaryGeoConstructor(
                    "ST_Difference"sv,
                    "ST_Union"sv,
                    "ST_Buffer"sv,
-                   "ST_ConcaveHull"sv)) {
+                   "ST_ConcaveHull"sv,
+                   "ST_ReducePrecision"sv,
+                   "ST_Densify"sv)) {
     // First arg: geometry
     geoargs0 = translateGeoFunctionArg(rex_function->getOperand(0),
                                        arg0_ti,
@@ -1015,7 +1037,11 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateBinaryGeoConstructor(
       throw QueryNotSupported(rex_function->getName() +
                               " geo constructor requires arguments with matching srids");
     }
-  } else if (func_resolve(rex_function->getName(), "ST_Buffer"sv, "ST_ConcaveHull"sv)) {
+  } else if (func_resolve(rex_function->getName(),
+                          "ST_Buffer"sv,
+                          "ST_ConcaveHull"sv,
+                          "ST_ReducePrecision"sv,
+                          "ST_Densify"sv)) {
     // Second arg: double scalar
     auto param_expr = translateScalarRex(rex_function->getOperand(1));
     arg1_ti = SQLTypeInfo(kDOUBLE, false);
@@ -1100,11 +1126,22 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateUnaryGeoConstructor(
   throw QueryNotSupported(rex_function->getName() +
                           " geo constructor requires enabled GEOS support");
 #endif
-  Geospatial::GeoBase::GeoOp op = Geospatial::GeoBase::GeoOp::kCONVEXHULL;
+  auto op = Geospatial::GeoBase::GeoOp::kCONVEXHULL;
+  if (rex_function->getName() == "ST_OrientedEnvelope"sv) {
+    op = Geospatial::GeoBase::GeoOp::kORIENTEDENVELOPE;
+  } else if (rex_function->getName() == "ST_MinimumBoundingCircle"sv) {
+    op = Geospatial::GeoBase::GeoOp::kMINIMUMBOUNDINGCIRCLE;
+  } else if (rex_function->getName() == "ST_RemoveRepeatedPoints"sv) {
+    op = Geospatial::GeoBase::GeoOp::kREMOVEREPEATEDPOINTS;
+  }
 
   Analyzer::ExpressionPtrVector geoargs0{};
   SQLTypeInfo arg0_ti;
-  if (func_resolve(rex_function->getName(), "ST_ConvexHull"sv)) {
+  if (func_resolve(rex_function->getName(),
+                   "ST_ConvexHull"sv,
+                   "ST_OrientedEnvelope"sv,
+                   "ST_MinimumBoundingCircle"sv,
+                   "ST_RemoveRepeatedPoints"sv)) {
     // First arg: geometry
     geoargs0 = translateGeoFunctionArg(rex_function->getOperand(0),
                                        arg0_ti,

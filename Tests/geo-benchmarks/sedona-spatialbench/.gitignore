@@ -1,0 +1,7 @@
+debug/
+target/
+__old/
+Cargo.lock
+.idea
+.venv/
+site/
