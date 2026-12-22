@@ -90,7 +90,9 @@ QueryDataType getDataTypeFromDataRefJSONObj(const JSONLocation& json_loc,
           data_loc, "Data table \"" + data_table_name + "\" doesn't exist."));
 
   auto column_names = getFieldsFromDataRef(json_loc, ctx, table);
-  CHECK(column_names.size());
+  RUNTIME_EX_ASSERT(column_names.size(),
+                    RapidJSONUtils::createJsonParseError(
+                        json_loc, "Data reference resolved to no columns."));
 
   auto rtn_type = table->getAttributeType(column_names[0]);
   for (size_t i = 1; i < column_names.size(); ++i) {
@@ -360,8 +362,9 @@ gfx::ColorType getColorTypeFromScaleInterpType(const ScaleInterpType interp_type
 }  // namespace
 
 ScaleInterpType getScaleInterpTypeFromJSONObj(const JSONLocation& json_loc) {
-  CHECK(json_loc.isValid() && json_loc.isObject())
-      << RapidJSONUtils::getPointerPath(json_loc.getPathRef());
+  RUNTIME_EX_ASSERT(json_loc.isValid() && json_loc.isObject(),
+                    RapidJSONUtils::createJsonParseError(
+                        json_loc, "Scale must be an object to read interpolator."));
   auto interp_loc = json_loc.getMember(JSONSchema_v1::Scales::kInterpolatorProp);
   if (!interp_loc.isValid()) {
     return ScaleInterpType::kUndefined;
@@ -402,12 +405,19 @@ std::pair<gfx::ColorType, ScaleInterpType> getScaleRangeColorTypeFromJSONObj(
     const JSONLocation& json_loc) {
   gfx::ColorType color_type = gfx::ColorType::RGBA;
 
-  CHECK(json_loc.isObject());
+  RUNTIME_EX_ASSERT(json_loc.isObject(),
+                    RapidJSONUtils::createJsonParseError(json_loc,
+                                                         "Scale must be an object."));
   const auto range_loc = json_loc.getMember(JSONSchema_v1::Scales::kRangeProp);
-  CHECK(range_loc.isValid() && range_loc.isArray() && range_loc.size());
+  RUNTIME_EX_ASSERT(range_loc.isValid() && range_loc.isArray() && range_loc.size(),
+                    RapidJSONUtils::createJsonParseError(
+                        json_loc,
+                        "Scale range must be a non-empty array of color strings."));
 
   const auto range_item_loc = range_loc[0];
-  CHECK(range_item_loc.isString());
+  RUNTIME_EX_ASSERT(range_item_loc.isString(),
+                    RapidJSONUtils::createJsonParseError(
+                        range_loc, "Scale range items must be color strings."));
 
   auto interp_type = getScaleInterpTypeFromJSONObj(json_loc);
   color_type = getColorTypeFromScaleInterpType(interp_type);

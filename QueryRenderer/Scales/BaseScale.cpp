@@ -229,8 +229,8 @@ BaseScale::DomainTypeUniforms BaseScale::getDomainTypeUniforms(
               QueryDataTypeSelector<QueryDataType::STRING>::type>::BufferType>();
           break;
         default:
-          CHECK(false) << "Unsupported sql type conversion from "
-                       << sql_type_info->get_type_name() << " to " << type;
+          THROW_RUNTIME_EX("Unsupported sql type conversion from " +
+                           sql_type_info->get_type_name() + " to " + to_string(type));
       }
       rtn.second.emplace(getNullGLSLAttrName(extra_suffix), null_val);
     }

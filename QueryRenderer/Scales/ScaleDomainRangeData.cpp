@@ -29,7 +29,9 @@ double ScaleDomainRangeData<ColorRGBA>::getDifference(const double divisor) cons
 template <>
 ColorRGBA ScaleDomainRangeData<ColorRGBA>::getDataValueFromJSONObj(
     const JSONLocation& json_loc) {
-  CHECK(json_loc.isValid()) << RapidJSONUtils::getPointerPath(json_loc.getPathRef());
+  RUNTIME_EX_ASSERT(
+      json_loc.isValid(),
+      RapidJSONUtils::createJsonParseError(json_loc, "Invalid JSON location."));
   return ColorRGBA(ColorUnion(json_loc.getString()));
 }
 
@@ -46,7 +48,8 @@ std::pair<bool, bool> ScaleDomainRangeData<ColorRGBA>::updateDataFromDataRef(
 template <>
 void ScaleDomainRangeData<ColorRGBA>::setFromStringValue(const JSONLocation& str_loc,
                                                          ScaleType type) {
-  CHECK(false) << RapidJSONUtils::getPointerPath(str_loc.getPathRef());
+  THROW_RUNTIME_EX(RapidJSONUtils::createJsonParseError(
+      str_loc, "Color domain/range values cannot be set from string values."));
 }
 
 /*
@@ -62,7 +65,9 @@ double ScaleDomainRangeData<ColorHSL>::getDifference(const double divisor) const
 template <>
 ColorHSL ScaleDomainRangeData<ColorHSL>::getDataValueFromJSONObj(
     const JSONLocation& json_loc) {
-  CHECK(json_loc.isValid()) << RapidJSONUtils::getPointerPath(json_loc.getPathRef());
+  RUNTIME_EX_ASSERT(
+      json_loc.isValid(),
+      RapidJSONUtils::createJsonParseError(json_loc, "Invalid JSON location."));
   return ColorHSL(ColorUnion(json_loc.getString()));
 }
 
@@ -79,7 +84,8 @@ std::pair<bool, bool> ScaleDomainRangeData<ColorHSL>::updateDataFromDataRef(
 template <>
 void ScaleDomainRangeData<ColorHSL>::setFromStringValue(const JSONLocation& str_loc,
                                                         ScaleType type) {
-  CHECK(false) << RapidJSONUtils::getPointerPath(str_loc.getPathRef());
+  THROW_RUNTIME_EX(RapidJSONUtils::createJsonParseError(
+      str_loc, "Color domain/range values cannot be set from string values."));
 }
 
 /*
@@ -95,7 +101,9 @@ double ScaleDomainRangeData<ColorLAB>::getDifference(const double divisor) const
 template <>
 ColorLAB ScaleDomainRangeData<ColorLAB>::getDataValueFromJSONObj(
     const JSONLocation& json_loc) {
-  CHECK(json_loc.isValid()) << RapidJSONUtils::getPointerPath(json_loc.getPathRef());
+  RUNTIME_EX_ASSERT(
+      json_loc.isValid(),
+      RapidJSONUtils::createJsonParseError(json_loc, "Invalid JSON location."));
   return ColorLAB(ColorUnion(json_loc.getString()));
 }
 
@@ -112,7 +120,8 @@ std::pair<bool, bool> ScaleDomainRangeData<ColorLAB>::updateDataFromDataRef(
 template <>
 void ScaleDomainRangeData<ColorLAB>::setFromStringValue(const JSONLocation& str_loc,
                                                         ScaleType type) {
-  CHECK(false) << RapidJSONUtils::getPointerPath(str_loc.getPathRef());
+  THROW_RUNTIME_EX(RapidJSONUtils::createJsonParseError(
+      str_loc, "Color domain/range values cannot be set from string values."));
 }
 
 /*
@@ -128,7 +137,9 @@ double ScaleDomainRangeData<ColorHCL>::getDifference(const double divisor) const
 template <>
 ColorHCL ScaleDomainRangeData<ColorHCL>::getDataValueFromJSONObj(
     const JSONLocation& json_loc) {
-  CHECK(json_loc.isValid()) << RapidJSONUtils::getPointerPath(json_loc.getPathRef());
+  RUNTIME_EX_ASSERT(
+      json_loc.isValid(),
+      RapidJSONUtils::createJsonParseError(json_loc, "Invalid JSON location."));
   return ColorHCL(ColorUnion(json_loc.getString()));
 }
 
@@ -145,7 +156,8 @@ std::pair<bool, bool> ScaleDomainRangeData<ColorHCL>::updateDataFromDataRef(
 template <>
 void ScaleDomainRangeData<ColorHCL>::setFromStringValue(const JSONLocation& str_loc,
                                                         ScaleType type) {
-  CHECK(false) << RapidJSONUtils::getPointerPath(str_loc.getPathRef());
+  THROW_RUNTIME_EX(RapidJSONUtils::createJsonParseError(
+      str_loc, "Color domain/range values cannot be set from string values."));
 }
 
 /*
@@ -161,7 +173,9 @@ double ScaleDomainRangeData<std::string>::getDifference(const double divisor) co
 template <>
 std::string ScaleDomainRangeData<std::string>::getDataValueFromJSONObj(
     const JSONLocation& json_loc) {
-  CHECK(json_loc.isValid()) << RapidJSONUtils::getPointerPath(json_loc.getPathRef());
+  RUNTIME_EX_ASSERT(
+      json_loc.isValid(),
+      RapidJSONUtils::createJsonParseError(json_loc, "Invalid JSON location."));
   return json_loc.getString();
 }
 
@@ -179,7 +193,8 @@ std::vector<std::string> ScaleDomainRangeData<std::string>::getDataFromSourcedDa
     const std::vector<std::string>& column_names,
     BaseDataTable* data_ref) {
   auto source_data = dynamic_cast<QuerySourceDataTable*>(data_ref);
-  CHECK(source_data);
+  RUNTIME_EX_ASSERT(source_data,
+                    "String domain/ranges can only reference source data tables.");
   const auto array_col =
       BaseScaleDomainRangeData::validateArrayColsFromDataRef(column_names, source_data);
   if (!array_col.size()) {
@@ -194,7 +209,8 @@ std::vector<std::string> ScaleDomainRangeData<std::string>::getDataFromSourcedDa
 template <>
 void ScaleDomainRangeData<std::string>::setFromStringValue(const JSONLocation& str_loc,
                                                            ScaleType type) {
-  CHECK(false) << RapidJSONUtils::getPointerPath(str_loc.getPathRef());
+  THROW_RUNTIME_EX(RapidJSONUtils::createJsonParseError(
+      str_loc, "String domain/range values cannot be set from string values."));
 }
 
 }  // namespace QueryRenderer

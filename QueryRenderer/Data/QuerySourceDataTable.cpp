@@ -28,8 +28,7 @@ QuerySourceDataTable::QuerySourceDataTable(QueryRendererContext& ctx,
 }
 
 bool QuerySourceDataTable::hasData() const {
-  CHECK(false) << "to be implemented";
-  return false;
+  THROW_RUNTIME_EX("QuerySourceDataTable::hasData is not implemented.");
 }
 
 bool QuerySourceDataTable::hasAttribute(const std::string& attr_name) const {
@@ -38,21 +37,19 @@ bool QuerySourceDataTable::hasAttribute(const std::string& attr_name) const {
 }
 
 std::set<std::string> QuerySourceDataTable::getAllAttrNames() const {
-  CHECK(false) << "to be implemented";
-  return {};
+  THROW_RUNTIME_EX("QuerySourceDataTable::getAllAttrNames is not implemented.");
 }
 
 QueryLayoutBufferWkPtr QuerySourceDataTable::getAttributeDataBuffer(
     const GpuId gpu_id,
     const std::string& attr_name) {
-  CHECK(false) << "to be implemented";
-  return QueryLayoutBufferWkPtr();
+  THROW_RUNTIME_EX("QuerySourceDataTable::getAttributeDataBuffer is not implemented.");
 }
 
 std::map<GpuId, QueryLayoutBufferWkPtr> QuerySourceDataTable::getAttributeDataBuffers(
     const std::string& attr_name) {
-  CHECK(false) << "to be implemented";
-  return {};
+  THROW_RUNTIME_EX(
+      "QuerySourceDataTable::getAttributeDataBuffers is not implemented.");
 }
 
 SQLTypeInfo QuerySourceDataTable::getAttributeTypeInfo(
@@ -79,8 +76,7 @@ BufferLayoutShPtr QuerySourceDataTable::getAttributeBufferLayout(
 }
 
 std::vector<GpuId> QuerySourceDataTable::getUsedGpuIds() const {
-  CHECK(false) << "to be implemented";
-  return {};
+  THROW_RUNTIME_EX("QuerySourceDataTable::getUsedGpuIds is not implemented.");
 }
 
 std::string QuerySourceDataTable::getSourceTableName() const {
