@@ -49,6 +49,8 @@ using namespace apache::thrift;
 using namespace apache::thrift::protocol;
 using namespace apache::thrift::transport;
 
+extern bool g_enable_join_key_normalization;
+extern bool g_enable_ranked_bitmap_hashjoin;
 extern bool g_enable_column_level_security;
 
 namespace {
@@ -83,6 +85,17 @@ static int start_calcite_server_as_daemon(const int db_port,
   std::string const xDebug = "-Xdebug";
   std::string const remoteDebug =
       "-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=5005";
+  // A planning preference only. Each query still has to pass the native
+  // device, key, filter and memory checks before using the prefilter.
+#ifdef HAVE_CUDA
+  const bool prefer_ranked_filter =
+      g_enable_ranked_bitmap_hashjoin && g_enable_join_key_normalization;
+#else
+  constexpr bool prefer_ranked_filter = false;
+#endif
+  const char* ranked_filter = prefer_ranked_filter
+                                  ? "-Dheavydb.preferRankedDictionaryFilter=true"
+                                  : "-Dheavydb.preferRankedDictionaryFilter=false";
   std::string xmxP = "-Xmx" + std::to_string(calcite_max_mem) + "m";
   std::string jarP = "-jar";
   std::string jarD =
@@ -125,6 +138,7 @@ static int start_calcite_server_as_daemon(const int db_port,
   args_vec.push_back(xDebug);
   args_vec.push_back(remoteDebug);
   args_vec.push_back(xmxP);
+  args_vec.emplace_back(ranked_filter);
   args_vec.push_back(logDirectory);
   args_vec.push_back(jarP);
   args_vec.push_back(jarD);
@@ -208,6 +222,7 @@ static int start_calcite_server_as_daemon(const int db_port,
                          xDebug.c_str(),
                          remoteDebug.c_str(),
                          xmxP.c_str(),
+                         ranked_filter,
                          logDirectory.c_str(),
                          jarP.c_str(),
                          jarD.c_str(),
@@ -236,6 +251,7 @@ static int start_calcite_server_as_daemon(const int db_port,
                          xDebug.c_str(),
                          remoteDebug.c_str(),
                          xmxP.c_str(),
+                         ranked_filter,
                          logDirectory.c_str(),
                          jarP.c_str(),
                          jarD.c_str(),
