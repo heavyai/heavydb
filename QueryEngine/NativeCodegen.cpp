@@ -3652,7 +3652,9 @@ bool is_gpu_shared_mem_supported(const QueryMemoryDescriptor* query_mem_desc_ptr
       for (size_t i = 0; i < target_infos.size(); ++i) {
         const auto& ti = target_infos[i];
         if (!gpu_shared_memory::supports_grouped_target(
-                ti, g_enable_smem_grouped_non_count_agg)) {
+                ti,
+                g_enable_smem_grouped_non_count_agg,
+                !query_mem_desc_ptr->hasKeylessHash())) {
           return false;
         }
         // A projected key must be read from the claimed key words. An extra

@@ -59,8 +59,20 @@ inline bool supports_non_grouped_target(const TargetInfo& ti, const bool allow_s
                                       (allow_sum && supports_non_grouped_sum(ti)));
 }
 
-inline bool supports_grouped_target(const TargetInfo& ti, const bool allow_non_count) {
-  return ti.wide_decimal_layout == WideDecimalLayout::None && !ti.sql_type.is_varlen() &&
+inline bool supports_grouped_target(const TargetInfo& ti,
+                                    const bool allow_non_count,
+                                    const bool keyed) {
+  if (ti.wide_decimal_layout != WideDecimalLayout::None) {
+    // Occupancy comes from the key. The row reducer merges the complete
+    // five-word subtotal (including presence or count) as one aggregate.
+    return keyed && allow_non_count && ti.is_agg && !ti.is_distinct &&
+           ti.agg_arg_type.is_decimal() &&
+           ((ti.wide_decimal_layout == WideDecimalLayout::Sum256 && ti.agg_kind == kSUM &&
+             ti.sql_type.is_decimal()) ||
+            (ti.wide_decimal_layout == WideDecimalLayout::Avg256 && ti.agg_kind == kAVG &&
+             ti.sql_type.get_type() == kDOUBLE));
+  }
+  return !ti.sql_type.is_varlen() &&
          (shared::is_any<kCOUNT, kCOUNT_IF>(ti.agg_kind) ||
           (allow_non_count &&
            shared::is_any<kMIN, kMAX, kSUM, kSUM_IF, kAVG>(ti.agg_kind)));
