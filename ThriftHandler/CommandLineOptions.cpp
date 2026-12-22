@@ -88,6 +88,7 @@ extern bool g_enable_gpu_input_batched_prefetch;
 extern size_t g_gpu_input_prefetch_workers;
 extern bool g_enable_gpu_aggregate_payload_host_mapping;
 extern bool g_enable_gpu_selected_dense_aggregate_payload_fetch;
+extern bool g_enable_fetch_metadata_reuse;
 extern size_t g_gpu_input_cpu_buffer_bypass_staging_buffer_bytes;
 extern size_t g_gpu_input_cpu_buffer_bypass_reader_threads;
 extern size_t g_gpu_input_compressed_batch_max_bytes;
@@ -1194,6 +1195,12 @@ void CommandLineOptions::fillDeveloperOptions() {
                          ->default_value(g_enable_lazy_fetch)
                          ->implicit_value(true),
                      "Enable lazy fetch columns in query results.");
+  desc.add_options()("enable-fetch-metadata-reuse",
+                     po::value<bool>(&g_enable_fetch_metadata_reuse)
+                         ->default_value(false)
+                         ->implicit_value(true),
+                     "Reuse column descriptors and fragment selection decisions within a "
+                     "multi-fragment input fetch.");
   desc.add_options()(
       "enable-deferred-lazy-fetch",
       po::value<bool>(&g_enable_deferred_lazy_fetch)
