@@ -7,6 +7,11 @@
 #include <cstdio>
 #include <cstdlib>
 
+#ifndef __CUDACC__
+#include <algorithm>
+#include <vector>
+#endif
+
 #include "Geospatial/CompressionRuntime.h"
 #include "QueryEngine/CompareKeysInl.h"
 #include "QueryEngine/MurmurHash.h"
@@ -331,6 +336,60 @@ get_candidate_rows(int32_t* out_arr,
 
   return elem_count;
 }
+
+#ifndef __CUDACC__
+// CPU variant of get_candidate_rows with an unbounded candidate buffer:
+// a thread_local vector grown once to the per-thread peak and reused for
+// every subsequent probe row -- no per-row malloc, no overflow error.
+// The buffer address is published only after the scan completes, so a
+// mid-scan realloc can never leave the consumer holding a stale pointer.
+extern "C" RUNTIME_EXPORT NEVER_INLINE int64_t
+get_candidate_rows_dynamic_buffer(int32_t** out_arr_ptr,
+                                  const int8_t* range_bytes,
+                                  const double bucket_size_x,
+                                  const double bucket_size_y,
+                                  const int64_t key_component_count,
+                                  int64_t* hash_table_ptr,
+                                  const int64_t entry_count,
+                                  const int64_t offset_buffer_ptr_offset,
+                                  const int64_t sub_buff_size) {
+  static thread_local std::vector<int32_t> buf;
+  buf.clear();
+  const auto range = reinterpret_cast<const double*>(range_bytes);
+
+  size_t elem_count = 0;
+  const auto bounds = Bounds{range[0], range[1], range[2], range[3]};
+
+  for (int64_t x = floor(bounds.min_X * bucket_size_x);
+       x <= floor(bounds.max_X * bucket_size_x);
+       x++) {
+    for (int64_t y = floor(bounds.min_Y * bucket_size_y);
+         y <= floor(bounds.max_Y * bucket_size_y);
+         y++) {
+      int64_t cur_key[2];
+      cur_key[0] = static_cast<int64_t>(x);
+      cur_key[1] = static_cast<int64_t>(y);
+
+      const auto buffer_range = get_row_id_buffer_ptr(hash_table_ptr,
+                                                      cur_key,
+                                                      key_component_count,
+                                                      entry_count,
+                                                      offset_buffer_ptr_offset,
+                                                      sub_buff_size);
+
+      for (int64_t j = 0; j < buffer_range.element_count; j++) {
+        const auto rowid = buffer_range.buffer[j];
+        if (elem_count == buf.size()) {
+          buf.resize(std::max<size_t>(buf.size() * 2, 4096));
+        }
+        elem_count += insert_sorted(buf.data(), elem_count, rowid);
+      }
+    }
+  }
+  *out_arr_ptr = buf.data();
+  return elem_count;
+}
+#endif  // __CUDACC__
 
 // /// Given the bounding box and the bucket size,
 // /// return the number of buckets the bounding box
