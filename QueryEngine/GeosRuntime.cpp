@@ -18,6 +18,7 @@
 #include "Geospatial/Compression.h"
 #include "Geospatial/Types.h"
 #include "QueryEngine/GeosRuntime.h"
+#include "QueryEngine/RuntimeModuleAbiVersion.h"
 #include "QueryEngine/WKB.h"
 #include "Shared/funcannotations.h"
 
@@ -37,6 +38,9 @@ struct FreeDeleter {
 };
 using WkbUniquePtr = std::unique_ptr<uint8_t, FreeDeleter>;
 }  // namespace
+
+extern "C" __attribute__((used)) const int64_t heavydb_bc_abi_version =
+    heavyai::k_bc_abi_version;
 
 // called by GEOS on notice
 static void geos_notice_handler(const char* fmt, ...) {

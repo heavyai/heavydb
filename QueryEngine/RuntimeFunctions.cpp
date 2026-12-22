@@ -8,6 +8,7 @@
 #endif  // __CUDACC__
 
 #include "RuntimeFunctions.h"
+#include "QueryEngine/RuntimeModuleAbiVersion.h"
 #include "BufferCompaction.h"
 #include "DecimalDivision.h"
 #include "DecisionTreeEntry.h"
@@ -31,6 +32,9 @@
 // decoder implementations
 
 #include "DecodersImpl.h"
+
+extern "C" __attribute__((used)) const int64_t heavydb_bc_abi_version =
+    heavyai::k_bc_abi_version;
 
 // arithmetic operator implementations
 
