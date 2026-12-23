@@ -23650,6 +23650,35 @@ TEST_F(Select, WindowFunctionLead) {
   }
 }
 
+TEST_F(Select, WindowFunctionNonLiteralFrameBound) {
+  auto dt = ExecutorDeviceType::CPU;
+  // Frame bound expressions containing column references must raise a clean
+  // error; previously an undisambiguated RexAbstractInput inside the bound
+  // aborted the server during a visitor walk, and the translator's literal
+  // check itself dereferenced a null BinOper
+  // (https://github.com/heavyai/heavydb/issues/1223).
+  ASSERT_ANY_THROW(run_multiple_agg(
+      "SELECT x, SUM(x) OVER (ORDER BY t ROWS BETWEEN x PRECEDING AND CURRENT "
+      "ROW) FROM test_window_func;",
+      dt));
+  ASSERT_ANY_THROW(run_multiple_agg(
+      "SELECT x, SUM(x) OVER (ORDER BY t ROWS BETWEEN COALESCE(x, 1) PRECEDING "
+      "AND CURRENT ROW) FROM test_window_func;",
+      dt));
+  // Literal bounds keep working.
+  {
+    const std::string heavydb_query{
+        "SELECT x, s FROM (SELECT x, SUM(x) OVER (ORDER BY t ASC NULLS FIRST "
+        "ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) s FROM test_window_func WHERE "
+        "y = 'aaa') ORDER BY x ASC NULLS FIRST;"};
+    const std::string sqlite_query{
+        "SELECT x, s FROM (SELECT x, SUM(x) OVER (ORDER BY t ASC NULLS FIRST "
+        "ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) s FROM test_window_func WHERE "
+        "y = 'aaa') ORDER BY x ASC NULLS FIRST;"};
+    c(heavydb_query, sqlite_query, dt);
+  }
+}
+
 TEST_F(Select, WindowFunctionFirstLastAndNthValues) {
   auto dt = ExecutorDeviceType::CPU;
   for (std::string table_name : {"test_window_func", "test_window_func_multi_frag"}) {

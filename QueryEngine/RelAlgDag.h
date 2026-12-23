@@ -748,6 +748,14 @@ class RexWindowFunctionOperator : public RexFunctionOperator {
     partition_keys_[offset] = std::move(new_partition_key);
   }
 
+  void setFrameStartBoundExpr(std::shared_ptr<const RexScalar> bound_expr) {
+    frame_start_bound_.bound_expr = std::move(bound_expr);
+  }
+
+  void setFrameEndBoundExpr(std::shared_ptr<const RexScalar> bound_expr) {
+    frame_end_bound_.bound_expr = std::move(bound_expr);
+  }
+
   void replaceOrderKey(size_t offset, std::unique_ptr<const RexScalar>&& new_order_key) {
     CHECK_LT(offset, order_keys_.size());
     order_keys_[offset] = std::move(new_order_key);
@@ -769,15 +777,25 @@ class RexWindowFunctionOperator : public RexFunctionOperator {
       ConstRexScalarPtrVector& operands,
       ConstRexScalarPtrVector& partition_keys,
       ConstRexScalarPtrVector& order_keys,
-      const std::vector<SortField>& collation) const {
+      const std::vector<SortField>& collation,
+      std::shared_ptr<const RexScalar> frame_start_bound_expr = nullptr,
+      std::shared_ptr<const RexScalar> frame_end_bound_expr = nullptr) const {
+    auto start_bound = getFrameStartBound();
+    auto end_bound = getFrameEndBound();
+    if (frame_start_bound_expr) {
+      start_bound.bound_expr = std::move(frame_start_bound_expr);
+    }
+    if (frame_end_bound_expr) {
+      end_bound.bound_expr = std::move(frame_end_bound_expr);
+    }
     return std::unique_ptr<const RexOperator>(
         new RexWindowFunctionOperator(kind_,
                                       operands,
                                       partition_keys,
                                       order_keys,
                                       collation,
-                                      getFrameStartBound(),
-                                      getFrameEndBound(),
+                                      start_bound,
+                                      end_bound,
                                       isRows(),
                                       getType()));
   }

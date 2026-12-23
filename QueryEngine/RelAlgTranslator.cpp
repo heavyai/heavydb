@@ -2439,9 +2439,14 @@ RelAlgTranslator::translateFrameBoundExpr(const RexScalar* bound_expr) const {
   if (dynamic_cast<const RexOperator*>(bound_expr)) {
     auto translated_expr = translateScalarRex(bound_expr);
     const auto bin_oper = dynamic_cast<const Analyzer::BinOper*>(translated_expr.get());
-    auto time_literal_expr =
-        dynamic_cast<const Analyzer::Constant*>(bin_oper->get_left_operand());
-    CHECK(time_literal_expr);
+    const auto time_literal_expr =
+        bin_oper ? dynamic_cast<const Analyzer::Constant*>(bin_oper->get_left_operand())
+                 : nullptr;
+    if (!time_literal_expr) {
+      // non-literal bound expressions are not supported; report it as invalid
+      // so the caller raises the "literal expression" error instead of crashing
+      return std::make_tuple(true, negative_constant, nullptr);
+    }
     negative_constant =
         is_negative_framing_bound(time_literal_expr->get_type_info().get_type(),
                                   time_literal_expr->get_constval(),

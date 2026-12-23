@@ -321,6 +321,32 @@ class PushDownGenericExpressionInWindowFunction
       CHECK(new_input);
       deconst_window_expr->replaceOrderKey(idx, std::move(new_input));
     }
+
+    // Frame bound expressions can carry RexInputs (e.g. a column reference
+    // inside a non-literal bound), so rebase them onto the new child
+    // projection the same way as the operands and keys above.
+    const auto rebase_bound_expr =
+        [this](const RexWindowFunctionOperator::RexWindowBound& bound,
+               bool is_start_bound) {
+          if (!bound.bound_expr) {
+            return;
+          }
+          std::shared_ptr<const RexScalar> new_bound_expr;
+          if (dynamic_cast<const RexLiteral*>(bound.bound_expr.get())) {
+            new_bound_expr = deep_copier_.visit(bound.bound_expr.get());
+          } else {
+            const auto new_offset = pushDownExpressionImpl(bound.bound_expr.get());
+            new_bound_expr =
+                std::make_shared<const RexInput>(new_project_.get(), new_offset);
+          }
+          if (is_start_bound) {
+            deconst_window_expr->setFrameStartBoundExpr(std::move(new_bound_expr));
+          } else {
+            deconst_window_expr->setFrameEndBoundExpr(std::move(new_bound_expr));
+          }
+        };
+    rebase_bound_expr(window_expr->getFrameStartBound(), true);
+    rebase_bound_expr(window_expr->getFrameEndBound(), false);
   }
 
   std::unique_ptr<const RexScalar> visitInput(const RexInput* rex_input) const override {
@@ -1716,11 +1742,24 @@ std::unique_ptr<const RexOperator> disambiguate_operator(
     for (const auto& order_key : order_keys) {
       disambiguated_order_keys.emplace_back(disambiguate_rex(order_key.get(), ra_output));
     }
+    std::shared_ptr<const RexScalar> disambiguated_start_bound_expr;
+    if (const auto& bound_expr =
+            rex_window_function_operator->getFrameStartBound().bound_expr) {
+      disambiguated_start_bound_expr =
+          disambiguate_rex(bound_expr.get(), ra_output);
+    }
+    std::shared_ptr<const RexScalar> disambiguated_end_bound_expr;
+    if (const auto& bound_expr =
+            rex_window_function_operator->getFrameEndBound().bound_expr) {
+      disambiguated_end_bound_expr = disambiguate_rex(bound_expr.get(), ra_output);
+    }
     return rex_window_function_operator->disambiguatedOperands(
         disambiguated_operands,
         disambiguated_partition_keys,
         disambiguated_order_keys,
-        rex_window_function_operator->getCollation());
+        rex_window_function_operator->getCollation(),
+        std::move(disambiguated_start_bound_expr),
+        std::move(disambiguated_end_bound_expr));
   }
   return rex_operator->getDisambiguated(disambiguated_operands);
 }
