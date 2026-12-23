@@ -68,6 +68,7 @@
 using QR = QueryRunner::QueryRunner;
 
 extern bool g_is_test_env;
+extern bool g_enable_compact_arrow_dictionary_remap;
 extern bool g_enable_watchdog;
 extern bool g_allow_cpu_retry;
 extern bool g_allow_query_step_cpu_retry;
@@ -487,10 +488,12 @@ TEST(JoinReordering, SparseGroupCountChangesOnlyTheOptInPermutation) {
 }
 
 TEST(SparseArrowDictionary, StoredAndTransientIdsAcrossSegments) {
-  ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline] {
+  ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline,
+                        compact = g_enable_compact_arrow_dictionary_remap] {
     g_enable_result_reduction_pipeline = pipeline;
+    g_enable_compact_arrow_dictionary_remap = compact;
   };
-  constexpr size_t n = 10017;  // Above the parallel collection threshold.
+  constexpr size_t n = 33017;  // Above both collection and append thresholds.
   auto owner = std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(),
                                                    Executor::UNITARY_EXECUTOR_ID);
   const shared::StringDictKey key{-1, 7};
@@ -529,9 +532,14 @@ TEST(SparseArrowDictionary, StoredAndTransientIdsAcrossSegments) {
     write_int(row + desc.getColOffInBytes(1), r % 3 ? stored : null_id, 8);
     write_int(row + desc.getColOffInBytes(2), transient, 8);
   }
-  for (const bool pipeline : {false, true}) {
+  for (const auto& [pipeline, compact] : {std::pair{false, false},
+                                          std::pair{false, true},
+                                          std::pair{true, false},
+                                          std::pair{true, true}}) {
     SCOPED_TRACE(pipeline);
+    SCOPED_TRACE(compact);
     g_enable_result_reduction_pipeline = pipeline;
+    g_enable_compact_arrow_dictionary_remap = compact;
     const auto pairs = rows->getUniqueStringsForDictEncodedTargetCols({1, 0});
     ASSERT_EQ(2u, pairs.size());
     for (size_t i = 0; i < pairs.size(); ++i) {
@@ -634,12 +642,21 @@ TEST(SparseArrowDictionary, StoredEmptyTextSurvivesBothDictionaryBuilders) {
   auto qr = QR::get();
   qr->runDDLStatement(
       "CREATE TABLE arrow_nn_empty (id INT, s TEXT NOT NULL ENCODING DICT(32));");
-  ScopeGuard cleanup = [qr] { qr->runDDLStatement("DROP TABLE arrow_nn_empty;"); };
+  ScopeGuard cleanup = [qr, compact = g_enable_compact_arrow_dictionary_remap] {
+    g_enable_compact_arrow_dictionary_remap = compact;
+    qr->runDDLStatement("DROP TABLE arrow_nn_empty;");
+  };
   qr->runSQL("INSERT INTO arrow_nn_empty VALUES (1,'b'),(2,''),(3,'a'),(4,'');",
              ExecutorDeviceType::CPU);
   const auto rows =
       qr->runSQL("SELECT s FROM arrow_nn_empty ORDER BY id;", ExecutorDeviceType::CPU);
-  for (const bool bulk : {false, true}) {
+  for (const auto& [bulk, compact] : {std::pair{false, false},
+                                      std::pair{false, true},
+                                      std::pair{true, false},
+                                      std::pair{true, true}}) {
+    SCOPED_TRACE(bulk);
+    SCOPED_TRACE(compact);
+    g_enable_compact_arrow_dictionary_remap = compact;
     ArrowResultSetConverter converter(rows,
                                       nullptr,
                                       ExecutorDeviceType::CPU,
@@ -660,6 +677,44 @@ TEST(SparseArrowDictionary, StoredEmptyTextSurvivesBothDictionaryBuilders) {
     const std::vector<std::string> expected{"b", "", "a", ""};
     for (int i = 0; i < 4; ++i) {
       EXPECT_EQ(expected[i], dict->GetString(col->GetValueIndex(i)));
+    }
+  }
+}
+
+TEST(SparseArrowDictionary, CompactRemapWithBulkAndArrayNeighbors) {
+  auto qr = QR::get();
+  qr->runDDLStatement(
+      "CREATE TABLE arrow_mixed (id INT, b TEXT, s TEXT, a TEXT[] ENCODING DICT(32));");
+  ScopeGuard cleanup = [qr, compact = g_enable_compact_arrow_dictionary_remap] {
+    g_enable_compact_arrow_dictionary_remap = compact;
+    qr->runDDLStatement("DROP TABLE arrow_mixed;");
+  };
+  qr->runSQL(
+      "INSERT INTO arrow_mixed VALUES "
+      "(1,'b','unused',{'y'}),(2,'b','kept',{'x',NULL,'x'});",
+      ExecutorDeviceType::CPU);
+  const auto rows =
+      qr->runSQL("SELECT b,s,a FROM arrow_mixed WHERE id=2;", ExecutorDeviceType::CPU);
+  std::shared_ptr<arrow::RecordBatch> baseline;
+  for (const bool compact : {false, true}) {
+    g_enable_compact_arrow_dictionary_remap = compact;
+    // One output row: only b has a small enough dictionary for bulk fetch.
+    ArrowResultSetConverter converter(rows,
+                                      nullptr,
+                                      ExecutorDeviceType::CPU,
+                                      0,
+                                      {"b", "s", "a"},
+                                      -1,
+                                      ArrowTransport::WIRE,
+                                      0,
+                                      1.0);
+    const auto batch = converter.convertToArrow();
+    ASSERT_TRUE(batch->ValidateFull().ok());
+    ASSERT_EQ(1, batch->num_rows());
+    if (compact) {
+      ASSERT_TRUE(batch->Equals(*baseline));
+    } else {
+      baseline = batch;
     }
   }
 }
