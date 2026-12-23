@@ -257,6 +257,67 @@ public class HeavyDBAggregateJoinReductionRuleTest {
                     relBuilder.field(2, 1, "p_partkey")));
   }
 
+  @Test
+  public void restrictsOnlyCompleteGroupsUsingDistinctLookupKeys() {
+    final RelNode original = membershipPlan(false, false, false);
+    final RelNode reduced = optimize(original, HeavyDBGroupedMembershipRule.INSTANCE);
+    final String plan = RelOptUtil.toString(reduced);
+    assertEquals(original.getRowType(), reduced.getRowType());
+    assertEquals(plan, 2, countOccurrences(plan, "table=[[lookup]]"));
+    assertEquals(plan, 2, countOccurrences(plan, "table=[[region]]"));
+    assertEquals(plan, 1, countOccurrences(plan, "table=[[facts]]"));
+    assertEquals(plan, 1, countOccurrences(plan, "table=[[selected]]"));
+    assertEquals(plan, 3, countOccurrences(plan, "LogicalAggregate(group=[{0}])"));
+    assertEquals(plan,
+            RelOptUtil.toString(optimize(reduced, HeavyDBGroupedMembershipRule.INSTANCE)));
+  }
+
+  @Test
+  public void leavesChangedKeysAndDependentFiltersAlone() {
+    for (RelNode input : ImmutableList.of(
+                 membershipPlan(true, false, false),
+                 membershipPlan(false, true, false),
+                 membershipPlan(false, false, true))) {
+      assertEquals(RelOptUtil.toString(input),
+              RelOptUtil.toString(optimize(input, HeavyDBGroupedMembershipRule.INSTANCE)));
+    }
+  }
+
+  private static RelNode membershipPlan(
+          boolean computedKey, boolean dependentFilter, boolean aggregateKey) {
+    final FrameworkConfig config = Frameworks.newConfigBuilder()
+                                           .defaultSchema(Frameworks.createRootSchema(true))
+                                           .build();
+    config.getDefaultSchema().add("lookup",
+            new TestTable(100, ImmutableList.of(), "id", "region_id"));
+    config.getDefaultSchema().add("region",
+            new TestTable(10, ImmutableList.of(ImmutableBitSet.of(0)), "rid", "flag"));
+    config.getDefaultSchema().add("items",
+            new TestTable(1000, ImmutableList.of(), "item", "owner"));
+    config.getDefaultSchema().add("selected",
+            new TestTable(10, ImmutableList.of(), "item", "tag"));
+    config.getDefaultSchema().add("facts",
+            new TestTable(10000, ImmutableList.of(), "fk", "amount"));
+    final RelBuilder b = RelBuilder.create(config);
+    b.scan("lookup").scan("region").join(JoinRelType.INNER, b.literal(true));
+    b.scan("items").scan("selected").project(b.field(0)).distinct();
+    b.join(JoinRelType.INNER, b.equals(b.field(2, 0, 0), b.field(2, 1, 0)));
+    b.scan("facts").join(JoinRelType.LEFT, b.equals(b.field(2, 0, 0), b.field(2, 1, 0)));
+    b.aggregate(b.groupKey(0, 1), b.sum(b.field(4)).as("total"));
+    b.filter(b.greaterThan(b.field(2), b.literal(0)));
+    if (computedKey) {
+      b.project(b.call(org.apache.calcite.sql.fun.SqlStdOperatorTable.PLUS,
+              b.field(1), b.literal(1)));
+    } else {
+      b.project(b.field(aggregateKey ? 2 : 1));
+    }
+    b.distinct();
+    b.join(JoinRelType.INNER, b.equals(b.field(2, 0, 0), b.field(2, 1, 0)));
+    b.filter(b.equals(b.field(1), b.field(2)),
+            b.equals(b.field(dependentFilter ? 4 : 3), b.literal(1)));
+    return b.build();
+  }
+
   private static RelNode optimize(RelNode rel, RelOptRule... rules) {
     final HepProgramBuilder programBuilder = new HepProgramBuilder();
     for (RelOptRule rule : rules) {

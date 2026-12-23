@@ -21,6 +21,7 @@ import com.mapd.calcite.rel.rules.HeavyDBDistinctAggregateJoinPruneRule;
 import com.mapd.calcite.rel.rules.HeavyDBExistenceCountToGroupByRule;
 import com.mapd.calcite.rel.rules.HeavyDBFilterMultiJoinMergeRule;
 import com.mapd.calcite.rel.rules.HeavyDBFilteredUniqueKeysetJoinRule;
+import com.mapd.calcite.rel.rules.HeavyDBGroupedMembershipRule;
 import com.mapd.calcite.rel.rules.HeavyDBJoinFilterSplitRule;
 import com.mapd.calcite.rel.rules.HeavyDBJoinToMultiJoinRule;
 import com.mapd.calcite.rel.rules.HeavyDBJoinTreeKeysetReductionRule;
@@ -381,6 +382,10 @@ public class HeavyDBPlanner extends PlannerImpl {
     HepProgramBuilder firstOptPhaseProgram = HepProgram.builder();
     if (enableExperimentalQueryRewrites) {
       firstOptPhaseProgram.addMatchLimit(MAX_EXPERIMENTAL_MATCHES);
+      if (!foundView && (restrictions == null || restrictions.isEmpty())
+              && filterPushDownInfo.isEmpty()) {
+        firstOptPhaseProgram.addRuleInstance(HeavyDBGroupedMembershipRule.INSTANCE);
+      }
     }
     if (ENABLE_SCALABLE_DECIMAL_OPS) {
       firstOptPhaseProgram.addRuleInstance(HeavyDBDecimalProductDistinctRule.INSTANCE);
