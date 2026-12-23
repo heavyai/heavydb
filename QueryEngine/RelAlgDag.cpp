@@ -3431,9 +3431,13 @@ void add_window_function_pre_project(
     auto join_node = std::dynamic_pointer_cast<RelJoin>(prev_node);
 
     auto scan_node = std::dynamic_pointer_cast<RelScan>(prev_node);
+    // If the table's fragmenter has not been instantiated yet the fragment
+    // count cannot be queried; conservatively treat the scan as potentially
+    // multi-fragment so the (correctness-required) pre-project is inserted.
     const bool has_multi_fragment_scan_input =
         (scan_node &&
-         (scan_node->getNumShards() > 0 || scan_node->getNumFragments() > 1));
+         (scan_node->getNumShards() > 0 || !scan_node->hasFragmenter() ||
+          scan_node->getNumFragments() > 1));
     auto const [has_generic_expr_in_window_func, needs_expr_pushdown] =
         need_pushdown_generic_expr(window_func_project_node.get());
 

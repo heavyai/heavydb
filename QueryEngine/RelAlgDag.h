@@ -1314,6 +1314,8 @@ class RelScan : public RelAlgNode {
 
   const size_t getNumFragments() const { return td_->fragmenter->getNumFragments(); }
 
+  bool hasFragmenter() const { return td_->fragmenter != nullptr; }
+
   const size_t getNumShards() const { return td_->nShards; }
 
   const std::vector<std::string>& getFieldNames() const { return field_names_; }
