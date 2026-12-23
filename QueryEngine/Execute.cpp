@@ -92,6 +92,7 @@ size_t g_in_clause_num_elem_skip_bitmap{100};
 bool g_enable_cpu_sub_tasks{false};
 bool g_enable_result_reduction_pipeline{false};
 bool g_enable_partitioned_baseline_gpu_reduction{false};
+bool g_enable_packed_count_transfers{false};
 size_t g_cpu_sub_task_size{500'000};
 bool g_enable_filter_function{true};
 unsigned g_dynamic_watchdog_time_limit{10000};
@@ -3549,11 +3550,49 @@ constexpr size_t kMinGpuPerfectHashReductionTotalInputBytes = size_t{32} << 20;
 constexpr size_t kMinGpuPerfectHashTreeReductionTotalInputBytes = size_t{1} << 30;
 
 #ifdef HAVE_CUDA
+bool try_copy_packed_counts(Executor& executor,
+                            const ResultSet::DeviceRowwiseBufferFragment& source,
+                            int8_t* destination,
+                            const int destination_device_id,
+                            CUstream destination_stream) {
+  auto allocator = executor.getCudaAllocatorShared(source.device_id);
+  CudaAllocatorRollbackGuard guard;
+  guard.track(allocator);
+  int8_t* packed;
+  int* overflow;
+  try {
+    packed = allocator->alloc(source.entry_count);
+    overflow = reinterpret_cast<int*>(allocator->alloc(sizeof(int)));
+  } catch (const OutOfMemory&) {
+    return false;
+  }
+  auto cuda_mgr = executor.getDataMgr()->getCudaMgr();
+  cuda_mgr->setContext(source.device_id);
+  allocator->waitForReadyEvent(source.ready_event);
+  // Recheck every round: two byte-sized children can have a wider sum.
+  if (!try_pack_counts_on_device(source.buffer,
+                                 packed,
+                                 source.entry_count,
+                                 overflow,
+                                 allocator->getCudaStream())) {
+    return false;
+  }
+  // Complete the peer read before releasing the source scratch.
+  cuda_mgr->copyDeviceToDevice(destination,
+                               packed,
+                               source.entry_count,
+                               destination_device_id,
+                               source.device_id,
+                               "GPU perfect hash tree packed counts",
+                               destination_stream);
+  return true;
+}
+
 std::optional<ResultSet::DeviceRowwiseBufferFragment>
 try_reduce_perfect_hash_fragments_as_tree_on_gpu(
     const size_t executor_id,
     std::vector<ResultSet::DeviceRowwiseBufferFragment> source_fragments,
-    const QueryMemoryDescriptor& query_mem_desc,
+    const ResultSet& first,
     const PerfectHashGpuKeylessInfo& keyless_info,
     const std::vector<DeviceBaselineHashReductionSlot>& slots) {
   if (source_fragments.size() < size_t(4) ||
@@ -3565,6 +3604,7 @@ try_reduce_perfect_hash_fragments_as_tree_on_gpu(
     return std::nullopt;
   }
   const auto entry_count = source_fragments.front().entry_count;
+  const auto& query_mem_desc = first.getQueryMemDesc();
   const auto row_size = query_mem_desc.getRowSize();
   const auto buffer_bytes = checked_size_multiply(entry_count, row_size);
   const auto total_input_bytes =
@@ -3587,6 +3627,14 @@ try_reduce_perfect_hash_fragments_as_tree_on_gpu(
       source_fragments.end(),
       [](const auto& lhs, const auto& rhs) { return lhs.device_id < rhs.device_id; });
 
+  const auto& targets = first.getTargetInfos();
+  const bool pack_counts =
+      g_enable_packed_count_transfers && keyless_info.keyless &&
+      row_size == sizeof(int64_t) && slots.size() == 1 && slots.front().offset == 0 &&
+      slots.front().width == sizeof(int64_t) &&
+      std::any_of(targets.begin(), targets.end(), [](const auto& target) {
+        return target.is_agg && target.agg_kind == kCOUNT;
+      });
   auto cuda_mgr = executor->getDataMgr()->getCudaMgr();
   CHECK(cuda_mgr);
   auto reduce_pair = [&](const ResultSet::DeviceRowwiseBufferFragment& lhs,
@@ -3607,6 +3655,18 @@ try_reduce_perfect_hash_fragments_as_tree_on_gpu(
     transient_allocator->waitForReadyEvent(rhs.ready_event);
 
     auto* destination_buffer = retained_allocator->alloc(*buffer_bytes);
+    auto* local_source_buffer = transient_allocator->alloc(*buffer_bytes);
+    // Before seeding, the new destination can stage a packed peer copy. Restore
+    // the full-width rows on the same stream before the seed overwrites them.
+    const bool packed =
+        pack_counts &&
+        try_copy_packed_counts(
+            *executor, rhs, destination_buffer, destination_device_id, cuda_stream);
+    if (packed) {
+      cuda_mgr->setContext(destination_device_id);
+      unpack_counts_on_device(
+          destination_buffer, local_source_buffer, entry_count, cuda_stream);
+    }
     cuda_mgr->copyDeviceToDevice(destination_buffer,
                                  const_cast<int8_t*>(lhs.buffer),
                                  *buffer_bytes,
@@ -3614,14 +3674,15 @@ try_reduce_perfect_hash_fragments_as_tree_on_gpu(
                                  lhs.device_id,
                                  "GPU perfect hash tree seed rows",
                                  cuda_stream);
-    auto* local_source_buffer = transient_allocator->alloc(*buffer_bytes);
-    cuda_mgr->copyDeviceToDevice(local_source_buffer,
-                                 const_cast<int8_t*>(rhs.buffer),
-                                 *buffer_bytes,
-                                 destination_device_id,
-                                 rhs.device_id,
-                                 "GPU perfect hash tree source rows",
-                                 cuda_stream);
+    if (!packed) {
+      cuda_mgr->copyDeviceToDevice(local_source_buffer,
+                                   const_cast<int8_t*>(rhs.buffer),
+                                   *buffer_bytes,
+                                   destination_device_id,
+                                   rhs.device_id,
+                                   "GPU perfect hash tree source rows",
+                                   cuda_stream);
+    }
 
     DeviceBaselineHashReductionSlot* slots_device{nullptr};
     if (!slots.empty()) {
@@ -3768,12 +3829,8 @@ ResultSetPtr try_reduce_perfect_hash_result_sets_on_gpu(
     return nullptr;
   }
 
-  if (auto tree_reduced =
-          try_reduce_perfect_hash_fragments_as_tree_on_gpu(executor_id,
-                                                           source_fragments,
-                                                           first.getQueryMemDesc(),
-                                                           *keyless_info,
-                                                           *slots)) {
+  if (auto tree_reduced = try_reduce_perfect_hash_fragments_as_tree_on_gpu(
+          executor_id, source_fragments, first, *keyless_info, *slots)) {
     source_fragments.clear();
     source_fragments.push_back(std::move(*tree_reduced));
   }

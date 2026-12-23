@@ -253,6 +253,17 @@ bool reduce_baseline_hash_buffers_on_device(int8_t* destination_buffer,
                                             int* error_code,
                                             CUstream cuda_stream = 0);
 
+bool try_pack_counts_on_device(const int8_t* counts,
+                               int8_t* packed,
+                               size_t entry_count,
+                               int* overflow,
+                               CUstream cuda_stream);
+
+void unpack_counts_on_device(const int8_t* packed,
+                             int8_t* counts,
+                             size_t entry_count,
+                             CUstream cuda_stream);
+
 bool reduce_perfect_hash_rows_on_device(int8_t* destination_buffer,
                                         const int8_t* source_buffer,
                                         const size_t entry_count,

@@ -18,6 +18,7 @@
 #include "QueryEngine/ColumnarResults.h"
 #ifdef HAVE_CUDA
 #include "QueryEngine/DeviceColumnarFragmentStats.h"
+#include "QueryEngine/GpuInitGroups.h"
 #include "QueryEngine/GpuMemUtils.h"
 #include "QueryEngine/GroupByAndAggregate.h"
 #include "QueryEngine/InPlaceSort.h"
@@ -75,6 +76,7 @@ extern bool g_enable_result_reduction_pipeline;
 extern bool g_enable_deferred_lazy_fetch;
 extern bool g_enable_temporary_resultset_payload_peer_access;
 extern bool g_enable_partitioned_baseline_gpu_reduction;
+extern bool g_enable_packed_count_transfers;
 extern size_t g_max_memory_allocation_size;
 extern size_t g_parallel_top_min;
 extern size_t g_parallel_top_max;
@@ -2870,6 +2872,112 @@ TEST(DeviceColumnarFragments, MetadataUsesOwningContextAndRestoresCaller) {
       }
     }
     mgr->setContext(device);
+  }
+}
+
+TEST(DeviceRowwiseFragments, PackedCountTransferRange) {
+  if (!QR::get()->gpusPresent()) {
+    GTEST_SKIP() << "GPU not available";
+  }
+  auto& data_mgr = Catalog_Namespace::SysCatalog::instance().getDataMgr();
+  const auto stream = data_mgr.getCudaMgr()->getDeviceTransferStream(0);
+  CudaAllocator allocator(&data_mgr, 0, stream);
+  std::array<int64_t, 513> counts{};
+  auto* input = allocator.alloc(sizeof(counts));
+  auto* packed = allocator.alloc(counts.size());
+  auto* overflow = reinterpret_cast<int*>(allocator.alloc(sizeof(int)));
+  auto* output = allocator.alloc(sizeof(counts));
+  auto pack = [&] {
+    allocator.copyToDevice(input, counts.data(), sizeof(counts), "Count bins");
+    return try_pack_counts_on_device(input, packed, counts.size(), overflow, stream);
+  };
+  counts[0] = 255;
+  counts[1] = 128;
+  counts[256] = 1;
+  for (const int64_t wide :
+       std::array<int64_t, 4>{256, int64_t{1} << 32, INT64_MAX, -1}) {
+    counts.back() = wide;
+    EXPECT_FALSE(pack());
+    std::array<int64_t, 513> original;
+    allocator.copyFromDevice(original.data(), input, sizeof(original), "Wide counts");
+    EXPECT_EQ(counts, original);
+  }
+  counts.back() = 254;
+  ASSERT_TRUE(pack());
+  unpack_counts_on_device(packed, output, counts.size(), stream);
+  std::array<int64_t, 513> restored;
+  allocator.copyFromDevice(restored.data(), output, sizeof(restored), "Restored counts");
+  EXPECT_EQ(counts, restored);
+}
+
+TEST(DeviceRowwiseFragments, PackedCountTreePreservesWideSums) {
+  const auto qr = QR::get();
+  const auto mgr = Catalog_Namespace::SysCatalog::instance().getDataMgr().getCudaMgr();
+  if (!mgr || mgr->getDeviceCount() < 4 || !mgr->canAccessPeer(0, 1) ||
+      !mgr->canAccessPeer(2, 3) || !mgr->canAccessPeer(0, 2)) {
+    GTEST_SKIP() << "Requires four GPUs with direct peer access";
+  }
+  ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline,
+                        packed = g_enable_packed_count_transfers,
+                        peer = g_peer_copy_mode,
+                        columnar = g_enable_columnar_output,
+                        wide = g_bigint_count,
+                        cache = g_use_query_resultset_cache,
+                        retry = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry] {
+    g_enable_result_reduction_pipeline = pipeline;
+    g_enable_packed_count_transfers = packed;
+    g_peer_copy_mode = peer;
+    g_enable_columnar_output = columnar;
+    g_bigint_count = wide;
+    g_use_query_resultset_cache = cache;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step;
+  };
+  g_enable_result_reduction_pipeline = g_bigint_count = true;
+  g_peer_copy_mode = CudaMgr_Namespace::kPeerCopyModeDirect;
+  g_enable_columnar_output = g_use_query_resultset_cache = false;
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = false;
+  const auto drop = [qr] { qr->runDDLStatement("DROP TABLE IF EXISTS count_tree;"); };
+  drop();
+  ScopeGuard cleanup = drop;
+  qr->runDDLStatement(
+      "CREATE TABLE count_tree (k BIGINT NOT NULL, n INT NOT NULL, "
+      "f INT NOT NULL) WITH (fragment_size=320);");
+  TestHelpers::TempFile csv;
+  for (int f = 0; f < 4; ++f) {
+    for (int n = 0; n < 319; ++n) {
+      csv << "0," << n << "," << f << '\n';
+    }
+    csv << "1,0," << f << '\n';
+  }
+  csv.close();
+  qr->runDDLStatement("COPY count_tree FROM '" + csv.path() + "' WITH (header='false');");
+  // Four 256 MiB partials reach the tree threshold. With 200 hits per
+  // fragment, each leaf fits but the next round must transfer 400. Including
+  // all of fragment 1 also forces a mixed-width first round.
+  for (bool enabled : {false, true}) {
+    g_enable_packed_count_transfers = enabled;
+    for (const auto& [filter, expected] : std::vector<std::pair<std::string, int64_t>>{
+             {"n < 5", 20}, {"n < 200", 800}, {"n < 200 OR f = 1", 919}}) {
+      SCOPED_TRACE(::testing::Message() << enabled << "/" << filter);
+      const auto rows = qr->runSQL(
+          "SELECT COUNT(*) FROM count_tree WHERE " + filter + " GROUP BY k * 33554432;",
+          ExecutorDeviceType::GPU);
+      ASSERT_TRUE(rows->getQueryMemDesc().hasKeylessHash());
+      ASSERT_EQ(rows->getQueryMemDesc().getRowSize(), sizeof(int64_t));
+      ASSERT_GE(rows->entryCount(), size_t{1} << 25);
+      std::vector<int64_t> counts;
+      while (true) {
+        auto row = rows->getNextRow(false, false);
+        if (row.empty()) {
+          break;
+        }
+        counts.push_back(v<int64_t>(row.front()));
+      }
+      std::sort(counts.begin(), counts.end());
+      EXPECT_EQ(counts, (std::vector<int64_t>{4, expected}));
+    }
   }
 }
 
