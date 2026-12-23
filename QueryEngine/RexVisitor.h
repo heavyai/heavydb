@@ -124,6 +124,13 @@ class RexVisitor : public RexVisitorBase<T> {
       T partial_result = RexVisitorBase<T>::visit(key.get());
       result = aggregateResult(result, partial_result);
     }
+    for (const auto& bound : {rex_window_func_operator->getFrameStartBound(),
+                              rex_window_func_operator->getFrameEndBound()}) {
+      if (bound.bound_expr) {
+        result =
+            aggregateResult(result, RexVisitorBase<T>::visit(bound.bound_expr.get()));
+      }
+    }
     return result;
   }
 };
@@ -181,11 +188,23 @@ class RexDeepCopyVisitor : public RexVisitorBase<std::unique_ptr<const RexScalar
     for (const auto& order_key : order_keys) {
       disambiguated_order_keys.emplace_back(visit(order_key.get()));
     }
-    return rex_window_function_operator->disambiguatedOperands(
+    const auto copy_bound = [this](const RexWindowFunctionOperator::RexWindowBound& bound) {
+      auto new_bound = bound;
+      if (new_bound.bound_expr) {
+        new_bound.bound_expr = visit(new_bound.bound_expr.get());
+      }
+      return new_bound;
+    };
+    return std::unique_ptr<const RexScalar>(new RexWindowFunctionOperator(
+        rex_window_function_operator->getKind(),
         new_opnds,
         disambiguated_partition_keys,
         disambiguated_order_keys,
-        rex_window_function_operator->getCollation());
+        rex_window_function_operator->getCollation(),
+        copy_bound(rex_window_function_operator->getFrameStartBound()),
+        copy_bound(rex_window_function_operator->getFrameEndBound()),
+        rex_window_function_operator->isRows(),
+        rex_window_function_operator->getType()));
   }
 
   RetType visitCase(const RexCase* rex_case) const override {

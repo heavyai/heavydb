@@ -23650,6 +23650,73 @@ TEST_F(Select, WindowFunctionLead) {
   }
 }
 
+TEST_F(Select, WindowFunctionConsumersAboveFoldedFilters) {
+  auto dt = ExecutorDeviceType::CPU;
+  // Regression test for https://github.com/heavyai/heavydb/issues/1219: Filter,
+  // Project and Sort nodes above a window function project aborted the server
+  // when stacked filters below the project were folded away, because window
+  // operator operands were not rebound and kept a dangling RexInput source.
+  const std::string view_name{"test_window_func_filtered"};
+  run_ddl_statement("DROP VIEW IF EXISTS " + view_name + ";");
+  run_ddl_statement("CREATE VIEW " + view_name +
+                    " AS SELECT * FROM test_window_func WHERE x IS NOT NULL;");
+  {
+    // Filter and Sort consumers above the window project.
+    const std::string heavydb_query{
+        "SELECT x, l FROM (SELECT x, LEAD(x) OVER (ORDER BY x ASC NULLS FIRST) l "
+        "FROM " +
+        view_name + " WHERE y = 'aaa') WHERE x >= 0 ORDER BY x ASC NULLS FIRST, l "
+                    "ASC NULLS FIRST;"};
+    const std::string sqlite_query{
+        "SELECT x, l FROM (SELECT x, LEAD(x) OVER (ORDER BY x ASC NULLS FIRST) l "
+        "FROM test_window_func WHERE x IS NOT NULL AND y = 'aaa') WHERE x >= 0 "
+        "ORDER BY x ASC NULLS FIRST, l ASC NULLS FIRST;"};
+    c(heavydb_query, sqlite_query, dt);
+  }
+  {
+    // Scalar project consumer above the window project.
+    const std::string heavydb_query{
+        "SELECT x, l - t AS gap FROM (SELECT x, t, LEAD(t) OVER (ORDER BY t ASC "
+        "NULLS FIRST) l FROM " +
+        view_name + " WHERE y = 'bbb') WHERE x >= 0 ORDER BY x ASC NULLS FIRST;"};
+    const std::string sqlite_query{
+        "SELECT x, l - t AS gap FROM (SELECT x, t, LEAD(t) OVER (ORDER BY t ASC "
+        "NULLS FIRST) l FROM test_window_func WHERE x IS NOT NULL AND y = 'bbb') "
+        "WHERE x >= 0 ORDER BY x ASC NULLS FIRST;"};
+    c(heavydb_query, sqlite_query, dt);
+  }
+  {
+    // TIMESTAMPDIFF over window output: the originally reported query shape.
+    ASSERT_NO_THROW(run_multiple_agg(
+        "SELECT TIMESTAMPDIFF(DAY, d, l) FROM (SELECT d, LEAD(d) OVER (ORDER BY d "
+        "ASC NULLS FIRST) l FROM " +
+            view_name + " WHERE d IS NOT NULL) WHERE l IS NOT NULL;",
+        dt));
+  }
+  {
+    // Multi-fragment input exercises the same consumer path and returns
+    // correct results rather than crashing.
+    const std::string multi_frag_view{"test_window_func_multi_frag_filtered"};
+    run_ddl_statement("DROP VIEW IF EXISTS " + multi_frag_view + ";");
+    run_ddl_statement("CREATE VIEW " + multi_frag_view +
+                      " AS SELECT * FROM test_window_func_multi_frag WHERE x IS NOT "
+                      "NULL;");
+    const std::string heavydb_query{
+        "SELECT x, l FROM (SELECT x, LEAD(x) OVER (ORDER BY x ASC NULLS FIRST, t) "
+        "l FROM " +
+        multi_frag_view +
+        " WHERE y = 'aaa') WHERE x >= 0 ORDER BY x ASC NULLS FIRST, l ASC NULLS "
+        "FIRST;"};
+    const std::string sqlite_query{
+        "SELECT x, l FROM (SELECT x, LEAD(x) OVER (ORDER BY x ASC NULLS FIRST, t) "
+        "l FROM test_window_func_multi_frag WHERE x IS NOT NULL AND y = 'aaa') "
+        "WHERE x >= 0 ORDER BY x ASC NULLS FIRST, l ASC NULLS FIRST;"};
+    c(heavydb_query, sqlite_query, dt);
+    run_ddl_statement("DROP VIEW " + multi_frag_view + ";");
+  }
+  run_ddl_statement("DROP VIEW " + view_name + ";");
+}
+
 TEST_F(Select, WindowFunctionFirstLastAndNthValues) {
   auto dt = ExecutorDeviceType::CPU;
   for (std::string table_name : {"test_window_func", "test_window_func_multi_frag"}) {
