@@ -140,6 +140,60 @@ void WindowFunctionContext::addColumnBufferForWindowFunctionExpression(
   }
 };
 
+void WindowFunctionContext::addConstantColumnBufferForWindowFunctionExpression(
+    const SQLTypeInfo& ti,
+    const Datum value,
+    const bool is_null,
+    const size_t elem_count) {
+  const auto elem_size = ti.get_size();
+  if (ti.is_varlen() || elem_size <= 0) {
+    throw QueryNotSupported("Window aggregate over a frame on a literal of type " +
+                            ::toString(ti.get_type()) + " is not supported.");
+  }
+  int8_t* const column =
+      row_set_mem_owner_->allocate(elem_count * static_cast<size_t>(elem_size));
+  CHECK(column);
+  switch (ti.get_type()) {
+    case kFLOAT: {
+      const auto v = is_null ? inline_null_value<float>() : value.floatval;
+      for (size_t i = 0; i < elem_count; ++i) {
+        std::memcpy(column + i * sizeof(v), &v, sizeof(v));
+      }
+      break;
+    }
+    case kDOUBLE: {
+      const auto v = is_null ? inline_null_value<double>() : value.doubleval;
+      for (size_t i = 0; i < elem_count; ++i) {
+        std::memcpy(column + i * sizeof(v), &v, sizeof(v));
+      }
+      break;
+    }
+    default: {
+      int64_t v{0};
+      switch (elem_size) {
+        case 8:
+          v = is_null ? inline_null_value<int64_t>() : value.bigintval;
+          break;
+        case 4:
+          v = is_null ? inline_null_value<int32_t>() : value.intval;
+          break;
+        case 2:
+          v = is_null ? inline_null_value<int16_t>() : value.smallintval;
+          break;
+        case 1:
+          v = is_null ? inline_null_value<int8_t>() : value.tinyintval;
+          break;
+        default:
+          UNREACHABLE() << ti.get_size();
+      }
+      for (size_t i = 0; i < elem_count; ++i) {
+        std::memcpy(column + i * elem_size, &v, elem_size);
+      }
+    }
+  }
+  column_chunk_owned_.window_func_expr_columns_.push_back(column);
+}
+
 const std::vector<const int8_t*>&
 WindowFunctionContext::getColumnBufferForWindowFunctionExpressions() const {
   return device_type_ == ExecutorDeviceType::CPU

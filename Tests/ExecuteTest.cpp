@@ -23650,6 +23650,50 @@ TEST_F(Select, WindowFunctionLead) {
   }
 }
 
+TEST_F(Select, WindowFunctionConstantOperandFrame) {
+  auto dt = ExecutorDeviceType::CPU;
+  // Regression test for https://github.com/heavyai/heavydb/issues/1221:
+  // literal arguments of framed window aggregates are materialized as constant
+  // columns; previously the segment tree build dereferenced a null column
+  // buffer and killed the server process. On GPU a literal operand raises
+  // QueryNotSupported instead of crashing.
+  {
+    const std::string heavydb_query{
+        "SELECT x, s FROM (SELECT x, SUM(1) OVER (ORDER BY t ASC NULLS FIRST "
+        "ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) s FROM test_window_func WHERE "
+        "y = 'aaa') ORDER BY x ASC NULLS FIRST;"};
+    const std::string sqlite_query{
+        "SELECT x, s FROM (SELECT x, SUM(1) OVER (ORDER BY t ASC NULLS FIRST "
+        "ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) s FROM test_window_func WHERE "
+        "y = 'aaa') ORDER BY x ASC NULLS FIRST;"};
+    c(heavydb_query, sqlite_query, dt);
+  }
+  {
+    const std::string heavydb_query{
+        "SELECT x, s FROM (SELECT x, SUM(2.5) OVER (ORDER BY t ASC NULLS FIRST "
+        "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) s FROM "
+        "test_window_func WHERE y = 'bbb') WHERE s IS NOT NULL ORDER BY x ASC NULLS "
+        "FIRST;"};
+    const std::string sqlite_query{
+        "SELECT x, s FROM (SELECT x, SUM(2.5) OVER (ORDER BY t ASC NULLS FIRST "
+        "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) s FROM "
+        "test_window_func WHERE y = 'bbb') WHERE s IS NOT NULL ORDER BY x ASC "
+        "NULLS FIRST;"};
+    c(heavydb_query, sqlite_query, dt);
+  }
+  {
+    const std::string heavydb_query{
+        "SELECT x, m FROM (SELECT x, MIN(10) OVER (ORDER BY t ASC NULLS FIRST "
+        "ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) m FROM test_window_func WHERE "
+        "y = 'ccc') ORDER BY x ASC NULLS FIRST;"};
+    const std::string sqlite_query{
+        "SELECT x, m FROM (SELECT x, MIN(10) OVER (ORDER BY t ASC NULLS FIRST "
+        "ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) m FROM test_window_func WHERE "
+        "y = 'ccc') ORDER BY x ASC NULLS FIRST;"};
+    c(heavydb_query, sqlite_query, dt);
+  }
+}
+
 TEST_F(Select, WindowFunctionFirstLastAndNthValues) {
   auto dt = ExecutorDeviceType::CPU;
   for (std::string table_name : {"test_window_func", "test_window_func_multi_frag"}) {

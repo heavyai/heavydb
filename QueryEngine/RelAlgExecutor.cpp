@@ -3022,6 +3022,26 @@ std::unique_ptr<WindowFunctionContext> RelAlgExecutor::createWindowFunctionConte
                 gpu_column, chunks_owner, ExecutorDeviceType::GPU);
           }
         }
+      } else if (window_func->hasAggregateTreeRequiredWindowFunc()) {
+        // Framed window aggregates read their operands from column buffers, so
+        // a literal operand is materialized as a constant column.
+        const auto arg_const =
+            std::dynamic_pointer_cast<const Analyzer::Constant>(expr);
+        if (!arg_const) {
+          throw QueryNotSupported(
+              "Window aggregate over a frame requires its arguments to be "
+              "columns or literals.");
+        }
+        if (co.device_type == ExecutorDeviceType::GPU) {
+          throw QueryNotSupported(
+              "Window aggregate over a frame on a literal operand is not "
+              "supported on GPU.");
+        }
+        context->addConstantColumnBufferForWindowFunctionExpression(
+            arg_const->get_type_info(),
+            arg_const->get_constval(),
+            arg_const->get_is_null(),
+            elem_count);
       }
     }
   }

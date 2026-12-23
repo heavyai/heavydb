@@ -362,6 +362,13 @@ class WindowFunctionContext {
       const std::vector<std::shared_ptr<Chunk_NS::Chunk>>& chunks_owner,
       ExecutorDeviceType device_type);
 
+  // Materializes a literal argument of a window function expression as a
+  // constant column buffer so framed window aggregates can consume it.
+  void addConstantColumnBufferForWindowFunctionExpression(const SQLTypeInfo& ti,
+                                                          const Datum value,
+                                                          const bool is_null,
+                                                          const size_t elem_count);
+
   enum class WindowComparatorResult { LT, EQ, GT };
   using Comparator =
       std::function<WindowFunctionContext::WindowComparatorResult(const int64_t lhs,
