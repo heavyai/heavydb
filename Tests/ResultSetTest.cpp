@@ -486,6 +486,62 @@ TEST(JoinReordering, SparseGroupCountChangesOnlyTheOptInPermutation) {
   }
 }
 
+TEST(DictionaryUpload, OnlyMissingDevicesAndNoPartialBatchOnFailure) {
+  using Buffer = TestHelpers::TestBuffer;
+  using Uploaded = std::shared_ptr<Data_Namespace::AbstractBuffer>;
+  const int8_t data[] = {0, 1};
+  std::weak_ptr<Buffer> retired;
+  {
+    RowSetMemoryOwner owner(65536, Executor::UNITARY_EXECUTOR_ID);
+    auto make = [](int id) { return std::make_shared<Buffer>(std::vector<int32_t>{id}); };
+    auto* first = owner.getOrAddStringProxyTranslationDeviceBuffer(
+        data, 2, sizeof(data), [&] { return make(2); });
+    std::atomic<int> calls{0};
+    EXPECT_THROW(owner.prefetchStringProxyTranslationDeviceBuffers(
+                     data,
+                     {2, 4, 7},
+                     sizeof(data),
+                     [&](int id) -> Uploaded {
+                       ++calls;
+                       if (id == 7) {
+                         throw std::runtime_error("upload failed");
+                       }
+                       auto buffer = make(id);
+                       if (id == 4) {
+                         retired = buffer;
+                       }
+                       return buffer;
+                     }),
+                 std::runtime_error);
+    EXPECT_EQ(2, calls.load());
+    EXPECT_TRUE(retired.expired());
+    for (int i = 0; i < 2; ++i) {
+      owner.prefetchStringProxyTranslationDeviceBuffers(
+          data, {2, 4, 7}, sizeof(data), [&](int id) -> Uploaded {
+            ++calls;
+            auto buffer = make(id);
+            if (id == 7) {
+              retired = buffer;
+            }
+            return buffer;
+          });
+      EXPECT_EQ(4, calls.load());
+    }
+    auto lookup = [&](int id) {
+      return owner.getOrAddStringProxyTranslationDeviceBuffer(
+          data, id, sizeof(data), [&] {
+            ADD_FAILURE() << "Unexpected upload";
+            return make(id);
+          });
+    };
+    EXPECT_EQ(first, lookup(2));
+    EXPECT_EQ(retired.lock().get(), lookup(7));
+    EXPECT_NE(lookup(4), lookup(7));
+    EXPECT_FALSE(retired.expired());
+  }
+  EXPECT_TRUE(retired.expired());
+}
+
 TEST(SparseArrowDictionary, StoredAndTransientIdsAcrossSegments) {
   ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline] {
     g_enable_result_reduction_pipeline = pipeline;
