@@ -784,6 +784,33 @@ __global__ void reduce_baseline_hash_buffers_kernel(
   }
 }
 
+__global__ void pack_counts_kernel(const uint64_t* counts,
+                                   uint8_t* packed,
+                                   const size_t entry_count,
+                                   int* overflow) {
+  const size_t start = blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t step = blockDim.x * gridDim.x;
+  bool too_wide = false;
+  for (size_t i = start; i < entry_count; i += step) {
+    const auto count = counts[i];
+    too_wide |= count > UINT8_MAX;
+    packed[i] = static_cast<uint8_t>(count);
+  }
+  if (__syncthreads_or(too_wide) && threadIdx.x == 0) {
+    atomicExch(overflow, 1);
+  }
+}
+
+__global__ void unpack_counts_kernel(const uint8_t* packed,
+                                     uint64_t* counts,
+                                     const size_t entry_count) {
+  const size_t start = blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t step = blockDim.x * gridDim.x;
+  for (size_t i = start; i < entry_count; i += step) {
+    counts[i] = packed[i];
+  }
+}
+
 __global__ void reduce_perfect_hash_rows_kernel(
     int8_t* destination_buffer,
     const int8_t* source_buffer,
@@ -1961,6 +1988,40 @@ bool reduce_baseline_hash_buffers_on_device(int8_t* destination_buffer,
                                   cuda_stream));
   checkCudaErrors(cudaStreamSynchronize(cuda_stream));
   return host_error_code == 0;
+}
+
+bool try_pack_counts_on_device(const int8_t* counts,
+                               int8_t* packed,
+                               const size_t entry_count,
+                               int* overflow,
+                               CUstream cuda_stream) {
+  checkCudaErrors(cudaMemsetAsync(overflow, 0, sizeof(int), cuda_stream));
+  pack_counts_kernel<<<compact_grid_size(entry_count),
+                       compact_block_size,
+                       0,
+                       cuda_stream>>>(reinterpret_cast<const uint64_t*>(counts),
+                                      reinterpret_cast<uint8_t*>(packed),
+                                      entry_count,
+                                      overflow);
+  checkCudaErrors(cudaGetLastError());
+  int host_overflow{0};
+  checkCudaErrors(cudaMemcpyAsync(
+      &host_overflow, overflow, sizeof(int), cudaMemcpyDeviceToHost, cuda_stream));
+  checkCudaErrors(cudaStreamSynchronize(cuda_stream));
+  return !host_overflow;
+}
+
+void unpack_counts_on_device(const int8_t* packed,
+                             int8_t* counts,
+                             const size_t entry_count,
+                             CUstream cuda_stream) {
+  unpack_counts_kernel<<<compact_grid_size(entry_count),
+                         compact_block_size,
+                         0,
+                         cuda_stream>>>(reinterpret_cast<const uint8_t*>(packed),
+                                        reinterpret_cast<uint64_t*>(counts),
+                                        entry_count);
+  checkCudaErrors(cudaGetLastError());
 }
 
 bool reduce_perfect_hash_rows_on_device(int8_t* destination_buffer,

@@ -100,6 +100,7 @@ extern bool g_enable_lazy_jump_buffer_allocation;
 extern bool g_enable_background_jump_buffer_allocation;
 extern std::string g_peer_copy_mode_name;
 extern int g_peer_copy_mode;
+extern bool g_enable_packed_count_transfers;
 extern bool g_enable_temporary_resultset_peer_access;
 extern bool g_enable_temporary_resultset_payload_peer_access;
 extern bool g_enable_partitioned_baseline_gpu_reduction;
@@ -1557,6 +1558,13 @@ void CommandLineOptions::fillDeveloperOptions() {
           ->implicit_value(true),
       "Enable experimental partitioned GPU reduction for baseline hash result sets.");
   desc.add_options()(
+      "enable-packed-count-transfers",
+      po::value<bool>(&g_enable_packed_count_transfers)
+          ->default_value(g_enable_packed_count_transfers)
+          ->implicit_value(true),
+      "Pack eligible GPU perfect hash COUNT buffers for direct peer transfers when all "
+      "counts fit in one byte.");
+  desc.add_options()(
       "cpu-sub-task-size",
       po::value<size_t>(&g_cpu_sub_task_size)->default_value(g_cpu_sub_task_size),
       "Set CPU sub-task size in rows.");
@@ -2582,6 +2590,8 @@ void CommandLineOptions::validate() {
             << g_enable_temporary_resultset_payload_peer_access;
   LOG(INFO) << "Partitioned baseline GPU result reduction is set to "
             << g_enable_partitioned_baseline_gpu_reduction;
+  LOG(INFO) << "Packed GPU count transfers are set to "
+            << g_enable_packed_count_transfers;
   LOG(INFO) << "Query acceleration: " << std::boolalpha
             << "enable-result-reduction-pipeline=" << g_enable_result_reduction_pipeline
             << " enable-bitmap-hashjoin=" << g_enable_bitmap_hashjoin
