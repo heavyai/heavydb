@@ -61,6 +61,7 @@ extern size_t g_approx_quantile_centroids;
 extern size_t g_parallel_top_min;
 extern size_t g_parallel_top_max;
 extern size_t g_watchdog_baseline_sort_max;
+extern bool g_enable_compact_arrow_dictionary_remap;
 extern size_t g_streaming_topn_max;
 extern size_t g_estimator_failure_max_groupby_size;
 extern double g_ndv_groups_estimator_multiplier;
@@ -1550,6 +1551,13 @@ void CommandLineOptions::fillDeveloperOptions() {
       "Enable experimental device-resident intermediate results, aggregate result "
       "reuse, and asynchronous GPU result reduction. Unsupported shapes use the "
       "existing materialization and reduction paths.");
+  desc.add_options()(
+      "enable-compact-arrow-dictionary-remap",
+      po::value<bool>(&g_enable_compact_arrow_dictionary_remap)
+          ->default_value(false)
+          ->implicit_value(true),
+      "Pre-size sparse Arrow string ID maps for distinct scalar values and use "
+      "flat hash storage when available.");
   desc.add_options()(
       "enable-partitioned-baseline-gpu-reduction",
       po::value<bool>(&g_enable_partitioned_baseline_gpu_reduction)

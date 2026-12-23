@@ -37,6 +37,8 @@
 
 #define ARROW_CONVERTER_DEBUG true
 
+bool g_enable_compact_arrow_dictionary_remap{false};
+
 #define ARROW_LOG(category) \
   VLOG(1) << "[Arrow]"      \
           << "[" << category "] "
@@ -1458,12 +1460,19 @@ void ArrowResultSetConverter::initializeColumnBuilder(
       // We need to remap ALL string id values given the Arrow dictionary
       // will have "holes", i.e. it is a sparse representation of the underlying
       // StringDictionary
-      for (int32_t unique_string_idx = 0; unique_string_idx < num_unique_strings;
-           ++unique_string_idx) {
-        CHECK(
-            column_builder.string_remapping
-                .insert(std::make_pair(unique_ids[unique_string_idx], unique_string_idx))
-                .second);
+      const auto populate = [&](auto& remapping) {
+        for (int32_t idx = 0; idx < num_unique_strings; ++idx) {
+          CHECK(remapping.emplace(unique_ids[idx], idx).second);
+        }
+      };
+      if (g_enable_compact_arrow_dictionary_remap && !col_type.is_array()) {
+        // Size for distinct output IDs, independent of row count and source ID range.
+        auto map = std::make_unique<ColumnBuilder::SparseIdMap>();
+        map->reserve(unique_ids.size());
+        populate(*map);
+        column_builder.sparse_remapping = std::move(map);
+      } else {
+        populate(column_builder.string_remapping);
       }
       // Note we don't need to get transients from proxy as they are already handled in
       // ResultSet::getUniqueStringsForDictEncodedTargetCol
@@ -1620,7 +1629,8 @@ void appendToColumnBuilder<arrow::StringDictionary32Builder, int32_t>(
     if ((column_builder.string_remap_mode == ArrowStringRemapMode::ALL_STRINGS_REMAPPED ||
          val < 0) &&
         valid) {
-      vals[i] = column_builder.string_remapping.at(val);
+      vals[i] = column_builder.sparse_remapping ? column_builder.sparse_remapping->at(val)
+                                                : column_builder.string_remapping.at(val);
     }
   }
 

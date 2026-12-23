@@ -14,6 +14,11 @@
 
 #include <type_traits>
 
+#include <boost/version.hpp>
+#if BOOST_VERSION >= 108100
+#include <boost/unordered/unordered_flat_map.hpp>
+#endif
+
 #include "arrow/api.h"
 #include "arrow/ipc/api.h"
 #ifdef HAVE_CUDA
@@ -271,6 +276,11 @@ class ArrowResultSetConverter {
   struct ColumnBuilder {
     using StrId = int32_t;
     using ArrowStrId = int32_t;
+#if BOOST_VERSION >= 108100
+    using SparseIdMap = boost::unordered_flat_map<StrId, ArrowStrId>;
+#else
+    using SparseIdMap = std::unordered_map<StrId, ArrowStrId>;
+#endif
 
     std::shared_ptr<arrow::Field> field;
     std::unique_ptr<arrow::ArrayBuilder> builder;
@@ -279,6 +289,7 @@ class ArrowResultSetConverter {
     SQLTypes physical_type;
     ArrowStringRemapMode string_remap_mode{ArrowStringRemapMode::INVALID};
     std::unordered_map<StrId, ArrowStrId> string_remapping;
+    std::unique_ptr<SparseIdMap> sparse_remapping;
     bool has_stored_empty_key{false};
   };
 
