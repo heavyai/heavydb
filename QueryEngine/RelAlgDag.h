@@ -711,6 +711,7 @@ class RexWindowFunctionOperator : public RexFunctionOperator {
   virtual ~RexWindowFunctionOperator() = default;
 
   virtual void acceptChildren(Visitor& v) const override {
+    RexFunctionOperator::acceptChildren(v);
     for (auto const& partition_key : getPartitionKeys()) {
       if (partition_key) {
         partition_key->accept(v, "partition");
@@ -720,6 +721,12 @@ class RexWindowFunctionOperator : public RexFunctionOperator {
       if (order_key) {
         order_key->accept(v, "order");
       }
+    }
+    if (getFrameStartBound().bound_expr) {
+      getFrameStartBound().bound_expr->accept(v, "frame_start_bound");
+    }
+    if (getFrameEndBound().bound_expr) {
+      getFrameEndBound().bound_expr->accept(v, "frame_end_bound");
     }
   }
   virtual void accept(Visitor& v, std::string name) const override {
