@@ -120,6 +120,7 @@ extern bool g_is_test_env;
 
 extern int g_hll_precision_bits;
 extern int64_t g_bitmap_memory_limit;
+extern bool g_enable_parallel_in_bitmap_uploads;
 extern bool g_force_exact_count_for_approx_count_distinct;
 
 using QR = QueryRunner::QueryRunner;
@@ -16152,6 +16153,58 @@ TEST_F(Select, PipelinedGpuReductionPreservesBaselineHashAverageSlots) {
   };
   ASSERT_NO_FATAL_FAILURE(assert_consumed_averages(ExecutorDeviceType::CPU));
   ASSERT_NO_FATAL_FAILURE(assert_consumed_averages(dt));
+}
+
+TEST_F(Select, ParallelInBitmapUploads) {
+  SKIP_WITH_TEMP_TABLES();
+  constexpr auto dt = ExecutorDeviceType::GPU;
+  SKIP_NO_GPU_P(dt);
+  if (!hasAtLeastGpuDeviceCount(2)) {
+    GTEST_SKIP() << "Concurrent IN bitmap uploads require at least two GPUs";
+  }
+
+  const ScopeGuard restore = [uploads = g_enable_parallel_in_bitmap_uploads,
+                              retry = g_allow_cpu_retry,
+                              step_retry = g_allow_query_step_cpu_retry] {
+    g_enable_parallel_in_bitmap_uploads = uploads;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step_retry;
+    run_ddl_statement("DROP TABLE IF EXISTS upload_probe;");
+    run_ddl_statement("DROP TABLE IF EXISTS upload_rhs;");
+  };
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = false;
+  run_ddl_statement("DROP TABLE IF EXISTS upload_probe;");
+  run_ddl_statement("DROP TABLE IF EXISTS upload_rhs;");
+  run_ddl_statement("CREATE TABLE upload_probe (id INT, x INT) WITH (fragment_size=2);");
+  run_ddl_statement("CREATE TABLE upload_rhs (v INT);");
+  run_multiple_agg(
+      "INSERT INTO upload_probe VALUES (0,0),(1,1),(2,268435455),(3,268435454),"
+      "(4,8),(5,NULL),(6,7),(7,268435456);",
+      ExecutorDeviceType::CPU);
+
+  // [0, 2^28 - 1] fills exactly 32 MiB at the default upload threshold.
+  TestHelpers::TempFile csv;
+  for (int i = 0; i < 65536; ++i) {
+    csv << (i % 128) * 2 << '\n';
+  }
+  csv << "268435455\n";
+  csv.close();
+  run_ddl_statement("COPY upload_rhs FROM '" + csv.path() + "' WITH (header='false');");
+  const std::vector<int64_t> expected{
+      1, 0, 1, 0, 1, inline_int_null_value<int8_t>(), 0, 0};
+  for (bool uploads : {false, true}) {
+    SCOPED_TRACE(uploads);
+    g_enable_parallel_in_bitmap_uploads = uploads;
+    const auto rows = run_multiple_agg(
+        "SELECT x IN (SELECT v FROM upload_rhs) FROM upload_probe ORDER BY id;", dt);
+    ASSERT_TRUE(rows);
+    ASSERT_EQ(expected.size(), rows->rowCount());
+    for (auto value : expected) {
+      const auto row = rows->getNextRow(true, false);
+      ASSERT_EQ(1u, row.size());
+      EXPECT_EQ(value, v<int64_t>(row[0]));
+    }
+  }
 }
 
 TEST_F(Select, PipelinedGpuReductionMergesLargePerfectHashInputsAsPeerTree) {

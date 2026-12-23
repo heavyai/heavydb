@@ -4,6 +4,7 @@
  */
 
 #include "../QueryRunner/QueryRunner.h"
+#include "../QueryEngine/InValuesBitmap.h"
 
 #include <gtest/gtest.h>
 
@@ -19,6 +20,7 @@
 #endif
 
 using QR = QueryRunner::QueryRunner;
+extern bool g_enable_parallel_in_values_bitmap;
 extern size_t g_in_clause_num_elem_skip_bitmap;
 extern size_t g_watchdog_in_clause_max_num_elem_non_bitmap;
 extern int64_t g_bitmap_memory_limit;
@@ -1611,6 +1613,114 @@ TEST(Select, JoinCorrelation_InClause) {
   val = getIntValue(select_crt_row5[1]);
   ASSERT_EQ(id, 4);
   ASSERT_EQ(val, 4);
+}
+
+TEST(Select, ParallelInBitmapSharedBytes) {
+  auto executor = QR::get()->getExecutor();
+  const ScopeGuard restore = [executor,
+                              enabled = g_enable_parallel_in_values_bitmap,
+                              limit = g_bitmap_memory_limit] {
+    g_enable_parallel_in_values_bitmap = enabled;
+    g_bitmap_memory_limit = limit;
+    executor->clearDevicesToUse();
+  };
+  executor->clearDevicesToUse();
+  executor->mockDeviceIdSelectionLogicToOnlyUseSingleDevice();
+  constexpr size_t bytes = 32768;
+  // Each of eight disjoint ranges contributes one bit per byte, exactly once.
+  std::vector<int64_t> values;
+  for (const auto bit : {2, 0, 4, 6, 1, 7, 5, 3}) {
+    for (size_t i = 0; i < bytes; ++i) {
+      values.push_back(int64_t(8 * i + bit) - 17);
+    }
+  }
+  values.insert(values.begin() + 3 * bytes, NULL_BIGINT);
+  values.insert(values.begin() + 4 * bytes, -18);
+  g_bitmap_memory_limit = bytes * 8;
+  const auto co = CompilationOptions::defaults(ExecutorDeviceType::CPU);
+  for (bool enabled : {false, true}) {
+    g_enable_parallel_in_values_bitmap = enabled;
+    ASSERT_FALSE(InValuesBitmap::shouldBuildInParallel(8));
+    ASSERT_EQ(enabled, InValuesBitmap::shouldBuildInParallel(values.size()));
+    InValuesBitmap bitmap(
+        values, NULL_BIGINT, Data_Namespace::CPU_LEVEL, executor.get(), co, -18);
+    ASSERT_TRUE(bitmap.hasNull());
+    ASSERT_EQ(-17, bitmap.min_val_);
+    ASSERT_EQ(int64_t(bytes * 8) - 18, bitmap.max_val_);
+    const auto* data = bitmap.bitsets_per_devices_.at(0);
+    for (size_t i = 0; i < bytes; ++i) {
+      ASSERT_EQ(0xff, static_cast<uint8_t>(data[i])) << i;
+    }
+  }
+}
+
+TEST(Select, ParallelInBitmapPreservesMembershipAndNulls) {
+  auto* qr = QR::get();
+  const auto cpu = ExecutorDeviceType::CPU;
+  const ScopeGuard restore = [qr,
+                              enabled = g_enable_parallel_in_values_bitmap,
+                              limit = g_bitmap_memory_limit,
+                              retry = g_allow_cpu_retry,
+                              step_retry = g_allow_query_step_cpu_retry] {
+    g_enable_parallel_in_values_bitmap = enabled;
+    g_bitmap_memory_limit = limit;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step_retry;
+    qr->runDDLStatement("DROP TABLE IF EXISTS bitmap_probe;");
+    qr->runDDLStatement("DROP TABLE IF EXISTS bitmap_rhs;");
+  };
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = false;
+  qr->runDDLStatement("DROP TABLE IF EXISTS bitmap_probe;");
+  qr->runDDLStatement("DROP TABLE IF EXISTS bitmap_rhs;");
+  qr->runDDLStatement("CREATE TABLE bitmap_probe (id INT, x INT);");
+  qr->runDDLStatement("CREATE TABLE bitmap_rhs (v INT);");
+  qr->runSQL(
+      "INSERT INTO bitmap_probe VALUES (0,-4),(1,-3),(2,-2),(3,-1),(4,0),"
+      "(5,1),(6,2),(7,3),(8,4),(9,5),(10,NULL);",
+      cpu);
+  // Repeated IDs share the first byte. Leave a hole at 1 and set the ninth bit.
+  TestHelpers::TempFile csv;
+  for (int i = 0; i < 65536; ++i) {
+    const int v = i % 8 - 4;
+    csv << (v == 1 ? -4 : v) << '\n';
+  }
+  csv.close();
+  qr->runDDLStatement("COPY bitmap_rhs FROM '" + csv.path() + "' WITH (header='false');");
+  qr->runSQL("INSERT INTO bitmap_rhs VALUES (4),(NULL);", cpu);
+  const auto query = [](bool with_null) {
+    return std::string("SELECT x IN (SELECT v FROM bitmap_rhs") +
+           (with_null ? "" : " WHERE v IS NOT NULL") + ") FROM bitmap_probe ORDER BY id;";
+  };
+  g_bitmap_memory_limit = 9;
+  for (const auto dt : {cpu, ExecutorDeviceType::GPU}) {
+    if (skip_tests_on_gpu(dt)) {
+      continue;
+    }
+    for (bool enabled : {false, true}) {
+      g_enable_parallel_in_values_bitmap = enabled;
+      for (bool with_null : {false, true}) {
+        SCOPED_TRACE(::testing::Message()
+                     << int(dt) << "/" << enabled << "/" << with_null);
+        auto result = qr->runSQL(query(with_null), dt);
+        ASSERT_EQ(11u, result->rowCount());
+        for (int i = 0; i < 11; ++i) {
+          const bool match = i < 9 && i != 5;
+          const auto expected =
+              match ? 1 : (i == 10 || with_null ? inline_int_null_value<int8_t>() : 0);
+          EXPECT_EQ(expected, getIntValue(result->getNextRow(true, false).at(0))) << i;
+        }
+      }
+    }
+  }
+  g_enable_parallel_in_values_bitmap = true;
+  g_bitmap_memory_limit = 8;
+  try {
+    qr->runSQL(query(true), cpu);
+    FAIL() << "Expected the nine-bit set to exceed the bitmap budget";
+  } catch (const std::runtime_error& e) {
+    EXPECT_NE(std::string(e.what()).find("comparison limit"), std::string::npos)
+        << e.what();
+  }
 }
 
 TEST(Select, Very_Large_In) {

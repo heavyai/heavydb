@@ -17,9 +17,31 @@
 #include "QueryEngine/QueryEngine.h"
 #include "RuntimeFunctions.h"
 
+#include <tbb/parallel_for.h>
+#include <tbb/parallel_reduce.h>
+#include <tbb/task_group.h>
+
+#include <algorithm>
+#include <future>
 #include <limits>
+#include <memory>
 
 extern int64_t g_bitmap_memory_limit;
+bool g_enable_parallel_in_values_bitmap{false};
+bool g_enable_parallel_in_bitmap_uploads{false};
+
+namespace {
+constexpr size_t bitmap_grain_size = 16 * 1024;
+struct ValueBounds {
+  int64_t min{std::numeric_limits<int64_t>::max()};
+  int64_t max{std::numeric_limits<int64_t>::min()};
+  bool has_null{false};
+};
+}  // namespace
+
+bool InValuesBitmap::shouldBuildInParallel(size_t count) {
+  return g_enable_parallel_in_values_bitmap && count > bitmap_grain_size;
+}
 
 InValuesBitmap::InValuesBitmap(const std::vector<int64_t>& values,
                                const int64_t null_val,
@@ -43,20 +65,39 @@ InValuesBitmap::InValuesBitmap(const std::vector<int64_t>& values,
   if (values.empty()) {
     return;
   }
-  min_val_ = std::numeric_limits<int64_t>::max();
-  max_val_ = std::numeric_limits<int64_t>::min();
-  for (const auto value : values) {
-    if (value == null_val || (alternate_null_val_ && value == *alternate_null_val_)) {
-      rhs_has_null_ = true;
-      continue;
+  const auto is_null = [&](int64_t value) {
+    return value == null_val || (alternate_null_val_ && value == *alternate_null_val_);
+  };
+  // Keep short lists serial. The grain controls scheduling, not the bitmap budget.
+  const tbb::blocked_range<size_t> all(0, values.size(), bitmap_grain_size);
+  const bool parallel = shouldBuildInParallel(values.size());
+  const auto scan = [&](const auto& range, ValueBounds bounds) {
+    for (size_t i = range.begin(); i < range.end(); ++i) {
+      const auto value = values[i];
+      if (is_null(value)) {
+        bounds.has_null = true;
+      } else {
+        bounds.min = std::min(bounds.min, value);
+        bounds.max = std::max(bounds.max, value);
+      }
     }
-    if (value < min_val_) {
-      min_val_ = value;
+    return bounds;
+  };
+  const auto merge = [](const ValueBounds& a, const ValueBounds& b) {
+    return ValueBounds{
+        std::min(a.min, b.min), std::max(a.max, b.max), a.has_null || b.has_null};
+  };
+  // An incomplete bounds pass cannot be used to size the allocation for the fill.
+  const auto bounds = [&] {
+    if (!parallel) {
+      return scan(all, ValueBounds{});
     }
-    if (value > max_val_) {
-      max_val_ = value;
-    }
-  }
+    tbb::task_group_context context(tbb::task_group_context::isolated);
+    return tbb::parallel_reduce(all, ValueBounds{}, scan, merge, context);
+  }();
+  min_val_ = bounds.min;
+  max_val_ = bounds.max;
+  rhs_has_null_ = bounds.has_null;
   if (max_val_ < min_val_) {
     CHECK_EQ(std::numeric_limits<int64_t>::max(), min_val_);
     CHECK_EQ(std::numeric_limits<int64_t>::min(), max_val_);
@@ -70,33 +111,77 @@ InValuesBitmap::InValuesBitmap(const std::vector<int64_t>& values,
   }
   // bitmap_sz_bytes = ceil(bitmap_sz_bits / 8.0) = (bitmap_sz_bits-1) / 8 + 1
   uint64_t const bitmap_sz_bytes = bitmap_sz_bits_minus_one / 8 + 1;
-  auto cpu_bitset = static_cast<int8_t*>(checked_calloc(bitmap_sz_bytes, 1));
-  for (const auto value : values) {
-    if (value == null_val || (alternate_null_val_ && value == *alternate_null_val_)) {
-      continue;
+  std::unique_ptr<int8_t, decltype(&free)> host_bitmap(
+      static_cast<int8_t*>(checked_calloc(bitmap_sz_bytes, 1)), &free);
+  auto cpu_bitset = host_bitmap.get();
+  if (parallel) {
+    tbb::task_group_context context(tbb::task_group_context::isolated);
+    tbb::parallel_for(
+        all,
+        [&](const auto& range) {
+          for (size_t i = range.begin(); i < range.end(); ++i) {
+            const auto value = values[i];
+            if (is_null(value)) {
+              continue;
+            }
+            const auto bit =
+                static_cast<uint64_t>(value) - static_cast<uint64_t>(min_val_);
+            auto* byte = reinterpret_cast<uint8_t*>(cpu_bitset) + (bit >> 3);
+            const auto mask = static_cast<uint8_t>(1u << (bit & 7));
+            // Distinct IDs can share a byte. Bits only transition from zero to one;
+            // skip the read-modify-write on duplicates. Readers wait for the join.
+            if (!(__atomic_load_n(byte, __ATOMIC_RELAXED) & mask)) {
+              __atomic_fetch_or(byte, mask, __ATOMIC_RELAXED);
+            }
+          }
+        },
+        context);
+  } else {
+    for (const auto value : values) {
+      if (!is_null(value)) {
+        agg_count_distinct_bitmap(
+            reinterpret_cast<int64_t*>(&cpu_bitset), value, min_val_, 0);
+      }
     }
-    agg_count_distinct_bitmap(
-        reinterpret_cast<int64_t*>(&cpu_bitset), value, min_val_, 0);
   }
   constexpr int cpu_device_id = 0;
 #ifdef HAVE_CUDA
   if (memory_level_ == Data_Namespace::GPU_LEVEL) {
-    for (auto const device_id : executor->getAvailableDevicesToProcessQuery()) {
+    const auto& devices = executor->getAvailableDevicesToProcessQuery();
+    const bool parallel_upload =
+        g_enable_parallel_in_bitmap_uploads && devices.size() > 1 &&
+        bitmap_sz_bytes >= g_jump_buffer_min_h2d_transfer_threshold;
+    // Allocation and map updates stay on the calling thread. Even on an
+    // exception, the async futures join before host_bitmap goes out of scope.
+    std::vector<std::future<void>> uploads;
+    if (parallel_upload) {
+      uploads.reserve(devices.size());
+    }
+    for (const auto device_id : devices) {
       auto device_allocator = executor->getCudaAllocator(device_id);
       CHECK(device_allocator);
       auto gpu_bitset = device_allocator->alloc(bitmap_sz_bytes);
-      device_allocator->copyToDevice(
-          gpu_bitset, cpu_bitset, bitmap_sz_bytes, "In-value bitset");
+      const auto copy = [=] {
+        device_allocator->copyToDevice(
+            gpu_bitset, cpu_bitset, bitmap_sz_bytes, "In-value bitset");
+      };
+      if (parallel_upload) {
+        uploads.emplace_back(std::async(std::launch::async, copy));
+      } else {
+        copy();
+      }
       bitsets_per_devices_.emplace(device_id, gpu_bitset);
     }
-    free(cpu_bitset);
-  } else {
-    bitsets_per_devices_.emplace(cpu_device_id, cpu_bitset);
+    for (auto& upload : uploads) {
+      upload.get();
+    }
+    return;
   }
 #else
   CHECK_EQ(1u, executor->getAvailableDevicesToProcessQuery().size());
-  bitsets_per_devices_.emplace(cpu_device_id, cpu_bitset);
 #endif  // HAVE_CUDA
+  bitsets_per_devices_.emplace(cpu_device_id, cpu_bitset);
+  host_bitmap.release();
 }
 
 InValuesBitmap::~InValuesBitmap() {
