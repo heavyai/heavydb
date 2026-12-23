@@ -22,11 +22,13 @@
 #include <tbb/task_group.h>
 
 #include <algorithm>
+#include <future>
 #include <limits>
 #include <memory>
 
 extern int64_t g_bitmap_memory_limit;
 bool g_enable_parallel_in_values_bitmap{false};
+bool g_enable_parallel_in_bitmap_uploads{false};
 
 namespace {
 constexpr size_t bitmap_grain_size = 16 * 1024;
@@ -145,13 +147,33 @@ InValuesBitmap::InValuesBitmap(const std::vector<int64_t>& values,
   constexpr int cpu_device_id = 0;
 #ifdef HAVE_CUDA
   if (memory_level_ == Data_Namespace::GPU_LEVEL) {
-    for (auto const device_id : executor->getAvailableDevicesToProcessQuery()) {
+    const auto& devices = executor->getAvailableDevicesToProcessQuery();
+    const bool parallel_upload =
+        g_enable_parallel_in_bitmap_uploads && devices.size() > 1 &&
+        bitmap_sz_bytes >= g_jump_buffer_min_h2d_transfer_threshold;
+    // Allocation and map updates stay on the calling thread. Even on an
+    // exception, the async futures join before host_bitmap goes out of scope.
+    std::vector<std::future<void>> uploads;
+    if (parallel_upload) {
+      uploads.reserve(devices.size());
+    }
+    for (const auto device_id : devices) {
       auto device_allocator = executor->getCudaAllocator(device_id);
       CHECK(device_allocator);
       auto gpu_bitset = device_allocator->alloc(bitmap_sz_bytes);
-      device_allocator->copyToDevice(
-          gpu_bitset, cpu_bitset, bitmap_sz_bytes, "In-value bitset");
+      const auto copy = [=] {
+        device_allocator->copyToDevice(
+            gpu_bitset, cpu_bitset, bitmap_sz_bytes, "In-value bitset");
+      };
+      if (parallel_upload) {
+        uploads.emplace_back(std::async(std::launch::async, copy));
+      } else {
+        copy();
+      }
       bitsets_per_devices_.emplace(device_id, gpu_bitset);
+    }
+    for (auto& upload : uploads) {
+      upload.get();
     }
     return;
   }

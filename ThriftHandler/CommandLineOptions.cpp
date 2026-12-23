@@ -59,6 +59,7 @@ extern bool g_enable_foreign_table_scheduled_refresh;
 extern size_t g_approx_quantile_buffer;
 extern size_t g_approx_quantile_centroids;
 extern bool g_enable_parallel_in_values_bitmap;
+extern bool g_enable_parallel_in_bitmap_uploads;
 extern size_t g_parallel_top_min;
 extern size_t g_parallel_top_max;
 extern size_t g_watchdog_baseline_sort_max;
@@ -1760,6 +1761,13 @@ void CommandLineOptions::fillDeveloperOptions() {
           ->default_value(false)
           ->implicit_value(true),
       "Build large IN and dictionary pattern bitmaps in parallel on the host.");
+  desc.add_options()(
+      "enable-parallel-in-bitmap-uploads",
+      po::value<bool>(&g_enable_parallel_in_bitmap_uploads)
+          ->default_value(false)
+          ->implicit_value(true),
+      "Upload IN and dictionary pattern bitmaps to multiple GPUs concurrently at "
+      "or above the jump-buffer-min-h2d-transfer-threshold.");
   desc.add_options()(
       "bitmap-memory-limit",
       po::value<int64_t>(&g_bitmap_memory_limit)->default_value(g_bitmap_memory_limit),
