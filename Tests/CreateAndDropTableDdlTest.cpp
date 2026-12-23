@@ -611,6 +611,35 @@ TEST_F(JoinRewriteRowsTest, MembershipReadsColumnarSubqueryKeys) {
                ExpectedResult{});
 }
 
+TEST_F(JoinRewriteRowsTest, FilteredMembershipPreservesGroupMultiplicity) {
+  sql("CREATE TABLE rw_lookup (id INT, owner_id INT, region_id INT);");
+  sql("CREATE TABLE rw_region (id INT NOT NULL, flag INT, PRIMARY KEY(id));");
+  sql("CREATE TABLE rw_item (k INT NOT NULL, owner_id INT NOT NULL, qty INT, "
+      "PRIMARY KEY(k,owner_id));");
+  sql("CREATE TABLE rw_selected (k INT);");
+  sql("CREATE TABLE rw_detail (k INT, owner_id INT, qty INT);");
+  sql("INSERT INTO rw_region VALUES (1,1),(2,0);");
+  sql("INSERT INTO rw_lookup VALUES (1,7,1),(2,7,1),(3,8,2),(4,NULL,1),(5,9,1);");
+  sql("INSERT INTO rw_item VALUES (10,7,4),(11,8,8),(12,9,8),(13,11,8),(14,6,4);");
+  sql("INSERT INTO rw_selected VALUES (10),(10),(11),(12),(13),(14);");
+  sql("INSERT INTO rw_detail VALUES "
+      "(10,7,3),(10,7,2),(11,8,1),(12,9,NULL),(13,NULL,1),(14,6,5);");
+
+  const auto query = [](const std::string& key) {
+    return "SELECT l.id FROM rw_lookup l, rw_region r "
+           "WHERE l.owner_id IN (SELECT " +
+           key +
+           " FROM rw_item p WHERE p.k IN (SELECT k FROM rw_selected) "
+           "AND p.qty > (SELECT 0.5 * SUM(d.qty) FROM rw_detail d "
+           "WHERE d.k=p.k AND d.owner_id=p.owner_id)) "
+           "AND l.region_id=r.id AND r.flag=1 ORDER BY l.id";
+  };
+  // Both rows for owner 7 pass 4 > 0.5 * 5. Duplicating detail rows makes it 4 > 5.
+  checkResults(query("p.owner_id"), {{i(1)}, {i(2)}});
+  // Filtering on the raw grouping key would discard owners 6 and 8 before the +1.
+  checkResults(query("p.owner_id + 1"), {{i(1)}, {i(2)}, {i(5)}});
+}
+
 TEST_F(JoinRewriteRowsTest, PayloadGroupingPreservesWindowMultiplicity) {
   sql("CREATE TABLE rw_payload (k INT, a INT NOT NULL, b INT NOT NULL);");
   sql("INSERT INTO rw_payload VALUES (1,12,3), (1,6,2), (1,6,2), (NULL,5,0);");
