@@ -29,7 +29,9 @@ import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.tools.RelBuilder;
 import org.apache.calcite.tools.RelBuilderFactory;
+import org.apache.calcite.util.NlsString;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -65,8 +67,37 @@ public class UnionFilterConstantPruningRule extends QueryOptimizationRules {
     if (!(node instanceof RexLiteral)) {
       return null;
     }
-    Object value = ((RexLiteral) node).getValue();
-    return value == null ? null : value.toString();
+    RexLiteral literal = (RexLiteral) node;
+    Object value = literal.getValue();
+    if (value == null) {
+      return null;
+    }
+    // Keys must compare literals by SQL value, not textual form: DECIMAL 1.0
+    // and 1.00 stringify differently but compare equal under '=', and SQL '='
+    // pads CHARs so 'abc' equals 'abc '. The type-family prefix keeps distinct
+    // types (e.g. numeric 1 vs char '1' vs DATE) from producing colliding
+    // keys.
+    String key;
+    if (value instanceof BigDecimal) {
+      BigDecimal bd = (BigDecimal) value;
+      // stripTrailingZeros has inconsistent behavior on zero across JDKs
+      // (e.g. "0.00" -> "0E+2"); canonicalize every zero to the same key.
+      key = (bd.signum() == 0 ? BigDecimal.ZERO : bd.stripTrailingZeros())
+              .toPlainString();
+    } else if (value instanceof NlsString) {
+      key = trimTrailingSpaces(((NlsString) value).getValue());
+    } else {
+      key = value.toString();
+    }
+    return literal.getType().getSqlTypeName().getFamily() + ":" + key;
+  }
+
+  private static String trimTrailingSpaces(String s) {
+    int end = s.length();
+    while (end > 0 && s.charAt(end - 1) == ' ') {
+      end--;
+    }
+    return s.substring(0, end);
   }
 
   private static void collectEqualityConstraints(
