@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <boost/locale/conversion.hpp>
+#include <numeric>
 #include <unordered_set>
 
 #include "Logger/Logger.h"
@@ -967,6 +968,7 @@ translate_bounding_box_intersect_with_reordering(
     std::list<std::shared_ptr<const InputColDescriptor>>& input_col_desc,
     const BoundingBoxIntersectJoinRewriteType rewrite_type,
     const JoinType join_type,
+    bool& input_order_swapped,
     Executor const* executor) {
   auto collect_table_cardinality = [&executor](const Analyzer::Expr* lhs,
                                                const Analyzer::Expr* rhs) {
@@ -997,13 +999,15 @@ translate_bounding_box_intersect_with_reordering(
   bool swap_args = false;
   // Backstop for geo join quals whose required hash-build side did not land on
   // the inner input — e.g. table reordering was disabled or could not handle
-  // the case. Swaps the rte indices of the two join inputs along with the
-  // associated input metadata so that the build side becomes inner, mirroring
-  // the range-join swap below. Restricted to two-input inner joins between
-  // different tables: rte indices distinguish self-join scans but the
-  // bookkeeping is keyed by table, and swapping outer/inner is only valid for
-  // inner joins. The quals' column vars are retargeted uniformly afterwards by
-  // rebind_join_condition_column_vars.
+  // the case. Ensures the build side is the inner input, swapping the rte
+  // indices of the two join inputs along with the associated input metadata
+  // when it is not, mirroring the range-join swap below. Restricted to
+  // two-input inner joins between different tables: rte indices distinguish
+  // self-join scans but the bookkeeping is keyed by table, and swapping
+  // outer/inner is only valid for inner joins. Returns true when the build
+  // side is (or was made) the inner input; callers must fall back to the
+  // original qual on false. The quals' column vars are retargeted uniformly
+  // afterwards by rebind_join_condition_column_vars.
   auto swap_join_input_order = [&](const Analyzer::Expr* probe_side_expr,
                                    const Analyzer::Expr* build_side_expr) -> bool {
     if (join_type != JoinType::INNER || input_descs.size() != 2) {
@@ -1014,11 +1018,6 @@ translate_bounding_box_intersect_with_reordering(
     std::set<int> build_rte_set;
     build_side_expr->collect_rte_idx(build_rte_set);
     if (probe_rte_set.size() != 1 || build_rte_set.size() != 1) {
-      return false;
-    }
-    const auto probe_rte_idx = *probe_rte_set.begin();
-    const auto build_rte_idx = *build_rte_set.begin();
-    if (probe_rte_idx <= build_rte_idx) {
       return false;
     }
     using ColvarSet =
@@ -1033,43 +1032,79 @@ translate_bounding_box_intersect_with_reordering(
     }
     const auto probe_col_key = (*probe_cvs.begin())->getColumnKey();
     const auto build_col_key = (*build_cvs.begin())->getColumnKey();
-    if (probe_col_key.db_id == build_col_key.db_id &&
-        probe_col_key.table_id == build_col_key.table_id) {
+    const bool same_table = probe_col_key.db_id == build_col_key.db_id &&
+                            probe_col_key.table_id == build_col_key.table_id;
+    // Decide from the current nest levels rather than the colvar rte indices,
+    // which keep their original values until
+    // rebind_join_condition_column_vars runs after all quals are rewritten: an
+    // earlier qual's swap would otherwise look like an unsatisfied order. For
+    // two different tables consult `input_descs`, which earlier swaps keep
+    // current. For a self-join the table-keyed descriptors cannot distinguish
+    // the two scans, but no earlier swap can have touched them either (swaps
+    // require distinct tables), so the colvar rte indices are authoritative.
+    int32_t probe_nest_level = -1;
+    int32_t build_nest_level = -1;
+    if (same_table) {
+      probe_nest_level = *probe_rte_set.begin();
+      build_nest_level = *build_rte_set.begin();
+    } else {
+      for (const auto& input_desc : input_descs) {
+        const auto tbl_key = input_desc.getTableKey();
+        if (tbl_key.db_id == probe_col_key.db_id &&
+            tbl_key.table_id == probe_col_key.table_id) {
+          probe_nest_level = input_desc.getNestLevel();
+        }
+        if (tbl_key.db_id == build_col_key.db_id &&
+            tbl_key.table_id == build_col_key.table_id) {
+          build_nest_level = input_desc.getNestLevel();
+        }
+      }
+    }
+    if (probe_nest_level < 0 || build_nest_level < 0 ||
+        probe_nest_level == build_nest_level) {
       return false;
     }
-    const auto input_desc_has_table = [&input_descs](shared::ColumnKey const& key) {
-      return std::any_of(input_descs.begin(),
-                         input_descs.end(),
-                         [&key](const InputDescriptor& desc) {
-                           auto const tbl_key = desc.getTableKey();
-                           return tbl_key.db_id == key.db_id &&
-                                  tbl_key.table_id == key.table_id;
-                         });
-    };
-    if (!input_desc_has_table(probe_col_key) || !input_desc_has_table(build_col_key)) {
+    if (build_nest_level > probe_nest_level) {
+      // The build side is already the inner input — either the original order
+      // or a previous qual's swap already satisfies this qual.
+      return true;
+    }
+    if (same_table || input_order_swapped) {
+      // A swap cannot fix a self-join (the scans' bookkeeping is
+      // indistinguishable), and a second swap would invalidate quals already
+      // emitted under the current order.
       return false;
     }
-    update_input_to_nest_lv(input_to_nest_level, probe_col_key, build_rte_idx);
-    update_input_to_nest_lv(input_to_nest_level, build_col_key, probe_rte_idx);
+    update_input_to_nest_lv(input_to_nest_level, probe_col_key, build_nest_level);
+    update_input_to_nest_lv(input_to_nest_level, build_col_key, probe_nest_level);
     auto const probe_input_desc_idx =
-        update_input_desc(input_descs, probe_col_key, build_rte_idx);
+        update_input_desc(input_descs, probe_col_key, build_nest_level);
     CHECK_GE(probe_input_desc_idx, 0);
     auto const build_input_desc_idx =
-        update_input_desc(input_descs, build_col_key, probe_rte_idx);
+        update_input_desc(input_descs, build_col_key, probe_nest_level);
     CHECK_GE(build_input_desc_idx, 0);
-    CHECK(update_input_col_desc(input_col_desc, probe_col_key, build_rte_idx));
-    CHECK(update_input_col_desc(input_col_desc, build_col_key, probe_rte_idx));
-    if (!input_permutation.empty()) {
-      auto probe_itr = std::find(
-          input_permutation.begin(), input_permutation.end(), probe_rte_idx);
-      CHECK(probe_itr != input_permutation.end());
-      auto build_itr = std::find(
-          input_permutation.begin(), input_permutation.end(), build_rte_idx);
-      CHECK(build_itr != input_permutation.end());
-      std::swap(*probe_itr, *build_itr);
+    // `input_descs` must stay sorted by nest level — downstream code indexes it
+    // by input position — which the positional swap below relies on.
+    CHECK_EQ(probe_input_desc_idx, probe_nest_level);
+    CHECK_EQ(build_input_desc_idx, build_nest_level);
+    CHECK(update_input_col_desc(input_col_desc, probe_col_key, build_nest_level));
+    CHECK(update_input_col_desc(input_col_desc, build_col_key, probe_nest_level));
+    if (input_permutation.empty()) {
+      // No cost-based reordering ran, but consumers such as filter push-down map
+      // rte indices back to original node inputs through this permutation —
+      // materialize the identity so the swap is still recorded.
+      input_permutation.resize(input_descs.size());
+      std::iota(input_permutation.begin(), input_permutation.end(), size_t{0});
     }
+    CHECK_EQ(input_permutation.size(), input_descs.size());
+    CHECK_LT(static_cast<size_t>(probe_nest_level), input_permutation.size());
+    CHECK_LT(static_cast<size_t>(build_nest_level), input_permutation.size());
+    // Exchange the original-input assignments at the two swapped nest levels.
+    std::swap(input_permutation[probe_nest_level],
+              input_permutation[build_nest_level]);
     std::swap(input_descs[probe_input_desc_idx], input_descs[build_input_desc_idx]);
     swap_args = true;
+    input_order_swapped = true;
     VLOG(1) << "Swapped join input order to place the bounding-box hash build "
                "on the inner input";
     return true;
@@ -1135,6 +1170,14 @@ translate_bounding_box_intersect_with_reordering(
       } else if (card_info.first >= 0 && card_info.first < card_info.second) {
         swap_args = true;
       }
+      if (swap_args && input_order_swapped) {
+        // A previous qual already exchanged the join input order and emitted
+        // its quals against the current order; swapping again would invalidate
+        // them. Fall back to the original expression.
+        VLOG(1) << "Unable to swap range join arguments: the join input order "
+                   "was already exchanged by an earlier qual";
+        return nullptr;
+      }
       if (swap_args) {
         // todo (yoonmin) : find the best reordering scheme when a query has multiple
         // range join candidates; it needs a (cost-based) plan enumeration logic
@@ -1150,6 +1193,13 @@ translate_bounding_box_intersect_with_reordering(
           // input tables; but it is enough to cover most of immerse use-cases
           auto const r_col_key = r_cv->getColumnKey();
           auto const l_col_key = l_cv->getColumnKey();
+          if (r_col_key.db_id == l_col_key.db_id &&
+              r_col_key.table_id == l_col_key.table_id) {
+            // Self-join: the table-keyed bookkeeping cannot distinguish the two
+            // scans, so the input order cannot be exchanged — fall back to the
+            // original expression.
+            return nullptr;
+          }
           int r_rte_idx = r_cv->get_rte_idx();
           int l_rte_idx = l_cv->get_rte_idx();
           r_cv->set_rte_idx(l_rte_idx);
@@ -1162,17 +1212,28 @@ translate_bounding_box_intersect_with_reordering(
           auto const l_input_desc_idx =
               update_input_desc(input_descs, l_col_key, r_rte_idx);
           CHECK_GE(l_input_desc_idx, 0);
+          // `input_descs` must stay sorted by nest level — downstream code
+          // indexes it by input position — which the positional swap below
+          // relies on.
+          CHECK_EQ(r_input_desc_idx, r_rte_idx);
+          CHECK_EQ(l_input_desc_idx, l_rte_idx);
           CHECK(update_input_col_desc(input_col_desc, r_col_key, l_rte_idx));
           CHECK(update_input_col_desc(input_col_desc, l_col_key, r_rte_idx));
-          if (!input_permutation.empty()) {
-            auto r_itr =
-                std::find(input_permutation.begin(), input_permutation.end(), r_rte_idx);
-            CHECK(r_itr != input_permutation.end());
-            auto l_itr =
-                std::find(input_permutation.begin(), input_permutation.end(), l_rte_idx);
-            CHECK(l_itr != input_permutation.end());
-            std::swap(*r_itr, *l_itr);
+          if (input_permutation.empty()) {
+            // No cost-based reordering ran, but consumers such as filter
+            // push-down map rte indices back to original node inputs through
+            // this permutation — materialize the identity so the swap is still
+            // recorded.
+            input_permutation.resize(input_descs.size());
+            std::iota(input_permutation.begin(), input_permutation.end(), size_t{0});
           }
+          CHECK_EQ(input_permutation.size(), input_descs.size());
+          CHECK_GE(r_rte_idx, 0);
+          CHECK_GE(l_rte_idx, 0);
+          CHECK_LT(static_cast<size_t>(r_rte_idx), input_permutation.size());
+          CHECK_LT(static_cast<size_t>(l_rte_idx), input_permutation.size());
+          std::swap(input_permutation[r_rte_idx], input_permutation[l_rte_idx]);
+          input_order_swapped = true;
           std::swap(input_descs[r_input_desc_idx], input_descs[l_input_desc_idx]);
           r_arg = lhs->getOperand(0);
           l_arg = lhs->getOperand(1);
@@ -1279,9 +1340,16 @@ translate_bounding_box_intersect_with_reordering(
       // Note that we choose them from right-to-left argument order in the past
       CHECK_GE(func_oper->getArity(), size_t(4));
       auto lhs = func_oper->getOwnArg(1);
+      auto rhs = func_oper->getOwnArg(3);
+      if (!swap_join_input_order(lhs.get(), rhs.get())) {
+        LOG(INFO) << "Unable to rewrite " << func_name
+                  << " to bounding box intersection conjunction. Cannot build hash "
+                     "table over the inner input. Check join order.\n"
+                  << func_oper->toString();
+        return BoundingBoxIntersectJoinTranslationResult::createEmptyResult();
+      }
       auto rewritten_lhs = deep_copy_visitor.visit(lhs.get());
       CHECK(rewritten_lhs);
-      auto rhs = func_oper->getOwnArg(3);
       auto rewritten_rhs = deep_copy_visitor.visit(rhs.get());
       CHECK(rewritten_rhs);
 
@@ -1310,11 +1378,16 @@ translate_bounding_box_intersect_with_reordering(
       auto poly_cv = func_oper->getOwnArg(poly_arg_idx);
       CHECK_EQ(point_cv->get_type_info().get_type(), kPOINT);
       CHECK_EQ(poly_cv->get_type_info().get_type(), kARRAY);
-      if (has_invalid_join_col_order(point_cv.get(), poly_cv.get()).first) {
-        // Try to recover by swapping the input order. If the swap does not apply
-        // (outer join, self join, or more than two inputs) fall through and emit
-        // the join qual as before.
-        swap_join_input_order(point_cv.get(), poly_cv.get());
+      if (!swap_join_input_order(point_cv.get(), poly_cv.get())) {
+        // The hash build requires the poly input as the inner relation. If the
+        // input order cannot provide that (outer join, self join, more than two
+        // inputs, or a conflicting swap already emitted by an earlier qual)
+        // emit the original qual rather than an invalid-order bbox join.
+        LOG(INFO) << "Unable to rewrite " << func_name
+                  << " to bounding box intersection conjunction. Cannot build hash "
+                     "table over the poly input. Check join order.\n"
+                  << func_oper->toString();
+        return BoundingBoxIntersectJoinTranslationResult::createEmptyResult();
       }
       auto rewritten_lhs = deep_copy_visitor.visit(point_cv.get());
       CHECK(rewritten_lhs);
@@ -1354,8 +1427,7 @@ translate_bounding_box_intersect_with_reordering(
       // rhs is coordinates of the poly col
       auto rhs = func_oper->getOwnArg(1);
 
-      if (has_invalid_join_col_order(lhs.get(), rhs.get()).first &&
-          !swap_join_input_order(lhs.get(), rhs.get())) {
+      if (!swap_join_input_order(lhs.get(), rhs.get())) {
         LOG(INFO) << "Unable to rewrite " << func_name
                   << " to bounding box intersection conjunction. Cannot build hash table "
                      "over LHS type. "
@@ -1423,6 +1495,11 @@ BoundingBoxIntersectJoinTranslationInfo convert_bbox_intersect_join(
   JoinQualsPerNestingLevel join_condition_per_nesting_level;
   bool is_reordered{false};
   bool has_bbox_intersect{false};
+  // The geo join-order backstop and the range-join swap both exchange the two
+  // join inputs' rte bookkeeping in place. Only one such exchange may happen
+  // per work unit: quals already rewritten have their column vars rebound
+  // against the final input order, so a second swap would invalidate them.
+  bool input_order_swapped{false};
   for (const auto& join_condition_in : join_quals) {
     JoinCondition join_condition{{}, join_condition_in.type};
     join_condition.query_hint = join_condition_in.query_hint;
@@ -1460,6 +1537,7 @@ BoundingBoxIntersectJoinTranslationInfo convert_bbox_intersect_join(
                                                              input_col_desc,
                                                              rewrite_type,
                                                              join_condition_in.type,
+                                                             input_order_swapped,
                                                              executor);
       }
       if (translation_res.converted_bbox_intersect_join_info) {

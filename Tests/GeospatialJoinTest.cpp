@@ -639,6 +639,18 @@ TEST_F(GeospatialJoinTest, InnerJoinGeoInputSwapBackstop) {
         auto q = "SELECT count(*) from does_intersect_a a, does_intersect_b b WHERE "
                  "ST_Intersects(b.pt, a.mpoly);";
         ASSERT_EQ(static_cast<int64_t>(3), v<int64_t>(execSQL(q, ctx.device_type)));
+        // A second geo qual satisfied by the already-swapped input order must not
+        // trigger another swap; its colvars keep stale rte indices until the
+        // final rebind, so the swap decision consults current nest levels.
+        q = "SELECT count(*) from does_intersect_a a, does_intersect_b b WHERE "
+            "ST_Contains(a.mpoly, b.pt) AND ST_Intersects(a.mpoly, b.pt);";
+        ASSERT_EQ(static_cast<int64_t>(3), v<int64_t>(execSQL(q, ctx.device_type)));
+        // A qual whose build side conflicts with an earlier swap must fall back
+        // to native evaluation — swapping back would invalidate the bbox qual
+        // already emitted under the current order.
+        q = "SELECT count(*) from does_intersect_a a, does_intersect_b b WHERE "
+            "ST_Contains(a.mpoly, b.pt) AND ST_Contains(b.mpoly, a.pt);";
+        ASSERT_EQ(static_cast<int64_t>(0), v<int64_t>(execSQL(q, ctx.device_type)));
       },
       {true});
 }
