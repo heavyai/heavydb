@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <cmath>
 #include <memory>
 #include <vector>
 
@@ -702,6 +703,19 @@ std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoFunct
       auto folded_coord2 = fold_expr(cast_coord2.get());
       auto const_coord1 = std::dynamic_pointer_cast<Analyzer::Constant>(folded_coord1);
       auto const_coord2 = std::dynamic_pointer_cast<Analyzer::Constant>(folded_coord2);
+      for (const auto& const_coord : {const_coord1, const_coord2}) {
+        if (const_coord &&
+            (const_coord->get_is_null() ||
+             !std::isfinite(const_coord->get_constval().doubleval))) {
+          // Same situation as the ST_MakeEnvelope bounds below: a null datum
+          // or NaN/inf folds to a bogus coordinate (a null constant codegen's
+          // as 0.0, not the sentinel, so the runtime operand null-check can't
+          // rescue it). Error loudly like the typed-null literal handling at
+          // the bottom of this function.
+          throw QueryNotSupported(rex_function->getName() +
+                                  " requires non-null finite literal coordinates");
+        }
+      }
       if (const_coord1 && const_coord2 && !use_geo_expressions) {
         CHECK(const_coord1->get_type_info().get_type() == kDOUBLE);
         CHECK(const_coord2->get_type_info().get_type() == kDOUBLE);
@@ -765,7 +779,7 @@ std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoFunct
         }
         const auto e = translateLiteral(rex_literal);
         auto ce = std::dynamic_pointer_cast<Analyzer::Constant>(e);
-        if (!ce || !e->get_type_info().is_integer()) {
+        if (!ce || ce->get_is_null() || !e->get_type_info().is_integer()) {
           throw QueryNotSupported(rex_function->getName() + ": expecting integer SRID");
         }
         if (e->get_type_info().get_type() == kSMALLINT) {
@@ -799,7 +813,21 @@ std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoFunct
           throw QueryNotSupported(
               rex_function->getName() + " requires constant bounds");
         }
+        if (bounds[i]->get_is_null()) {
+          // The literal forms emitted below cannot carry NULL (a null geo
+          // literal is an error elsewhere in this file — see the typed-null
+          // check on the RexLiteral path). A null bound would silently fold
+          // its zero-initialized datum into a bogus polygon.
+          throw QueryNotSupported("Geospatial functions require typed nulls.");
+        }
         CHECK(bounds[i]->get_type_info().get_type() == kDOUBLE);
+        if (!std::isfinite(bounds[i]->get_constval().doubleval)) {
+          // NaN/inf serializes to malformed WKT ("nan"/"inf") and trips the
+          // CHECK on the geo factory result below — a server crash on a bad
+          // literal.
+          throw QueryNotSupported(rex_function->getName() +
+                                  " requires finite bounds");
+        }
       }
       const auto& xmin = bounds[0]->get_constval().doubleval;
       const auto& ymin = bounds[1]->get_constval().doubleval;
@@ -876,7 +904,9 @@ std::vector<std::shared_ptr<Analyzer::Expr>> RelAlgTranslator::translateGeoFunct
               auto cast_coord = coord->add_cast(SQLTypeInfo(kDOUBLE, false));
               auto folded = fold_expr(cast_coord.get());
               auto cc = std::dynamic_pointer_cast<Analyzer::Constant>(folded);
-              if (!cc || cc->get_type_info().get_type() != kDOUBLE) {
+              if (!cc || cc->get_type_info().get_type() != kDOUBLE ||
+                  cc->get_is_null() ||
+                  !std::isfinite(cc->get_constval().doubleval)) {
                 return std::nullopt;
               }
               xy[i] = cc->get_constval().doubleval;
