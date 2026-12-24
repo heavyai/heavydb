@@ -1602,11 +1602,12 @@ TEST_P(GeoSpatialTestTablesFixture, LLVMOptimization) {
   }
 }
 
-TEST_P(GeoSpatialTestTablesFixture, CompressedCoordsLiteralPoint) {
-  // Literal point args are admitted to the compressed-coords fast path
-  // (ST_cContains / ST_cIntersects) the same way column args are: the
-  // literal is GEOINT-compressed at translate time and hoisted-literal
-  // codegen marshals its buffer/size like a column's.
+TEST_P(GeoSpatialTestTablesFixture, LiteralPointUncompressedCoords) {
+  // Literal point args are excluded from the compressed-coords fast path
+  // (ST_cContains / ST_cIntersects): the compressed predicates evaluate
+  // orientation with int64 products of int32-scaled coords, which overflow at
+  // world-bbox magnitudes and return wrong results. Literals stay on the
+  // uncompressed (double) path.
   SKIP_ALL_ON_AGGREGATOR();
   if (!g_enable_geo_ops_on_uncompressed_coords) {
     return;
@@ -1644,13 +1645,22 @@ TEST_P(GeoSpatialTestTablesFixture, CompressedCoordsLiteralPoint) {
         "SELECT COUNT(*) FROM geospatial_test WHERE ST_Intersects(gpoly4326, "
         "ST_GeomFromText('POINT(0.1 0.1)', 4326));";
 
-    EXPECT_NE(get_explain_result(contains_lit, dt).find("ST_cContains_Polygon_Point"),
-              std::string::npos);
-    EXPECT_NE(get_explain_result(within_lit, dt).find("ST_cContains_Polygon_Point"),
-              std::string::npos);
-    EXPECT_NE(
-        get_explain_result(intersects_lit, dt).find("ST_cIntersects_Polygon_Point"),
-        std::string::npos);
+    const std::string contains_explain = get_explain_result(contains_lit, dt);
+    EXPECT_EQ(contains_explain.find("ST_cContains_Polygon_Point"), std::string::npos)
+        << contains_explain;
+    EXPECT_NE(contains_explain.find("ST_Contains_Polygon_Point"), std::string::npos)
+        << contains_explain;
+    const std::string within_explain = get_explain_result(within_lit, dt);
+    EXPECT_EQ(within_explain.find("ST_cContains_Polygon_Point"), std::string::npos)
+        << within_explain;
+    EXPECT_NE(within_explain.find("ST_Contains_Polygon_Point"), std::string::npos)
+        << within_explain;
+    const std::string intersects_explain = get_explain_result(intersects_lit, dt);
+    EXPECT_EQ(intersects_explain.find("ST_cIntersects_Polygon_Point"),
+              std::string::npos)
+        << intersects_explain;
+    EXPECT_NE(intersects_explain.find("ST_Intersects_Polygon_Point"), std::string::npos)
+        << intersects_explain;
 
     EXPECT_EQ(static_cast<int64_t>(g_num_rows),
               v<int64_t>(run_simple_agg(contains_lit, dt)));
