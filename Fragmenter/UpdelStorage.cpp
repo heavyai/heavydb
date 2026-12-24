@@ -330,28 +330,12 @@ void InsertOrderFragmenter::updateColumns(
       sourceDataConverters[indexOfTargetColumn] = std::move(converter);
 
       if (targetDescriptor->columnType.is_geometry()) {
-        // geometry columns are composites
-        // need to skip chunks, depending on geo type
-        switch (targetDescriptor->columnType.get_type()) {
-          case kMULTIPOLYGON:
-            indexOfChunk += 4;
-            break;
-          case kPOLYGON:
-            indexOfChunk += 3;
-            break;
-          case kMULTILINESTRING:
-            indexOfChunk += 3;
-            break;
-          case kLINESTRING:
-          case kMULTIPOINT:
-            indexOfChunk += 2;
-            break;
-          case kPOINT:
-            indexOfChunk += 1;
-            break;
-          default:
-            CHECK(false);  // not supported
-        }
+        // A geometry column is a composite: the logical column's chunk is
+        // immediately followed by its physical columns' chunks (coords,
+        // sizes, bounds) in ascending columnId order. Skip exactly
+        // get_physical_cols() of them — the same layout constant the
+        // catalog uses to walk physical columns.
+        indexOfChunk += targetDescriptor->columnType.get_physical_cols();
       }
     } else {
       if (chunk_cd->columnType.is_varlen() || chunk_cd->columnType.is_fixlen_array()) {
