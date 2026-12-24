@@ -321,7 +321,17 @@ int CudaMgr::getDeviceNumFromDevicePtr(CUdeviceptr cu_device_ptr,
     // Pool-allocated scratch memory (cuMemAllocFromPoolAsync) is not tracked
     // in the allocation map; ask the driver for the owning device ordinal and
     // convert back to the start_gpu_-relative device numbering. A current
-    // context is required for the query.
+    // context is required for the query; save and restore the caller's
+    // context so this does not leave the thread pinned to device 0.
+    CUcontext original_context{nullptr};
+    checkError(cuCtxGetCurrent(&original_context));
+    ScopeGuard restore_context = [original_context] {
+      const auto status = cuCtxSetCurrent(original_context);
+      if (status != CUDA_SUCCESS && status != CUDA_ERROR_DEINITIALIZED) {
+        LOG(ERROR) << "Failed to restore CUDA context after device-pointer query: "
+                   << error_message(status);
+      }
+    };
     setContext(0);
     unsigned int device_ordinal = 0;
     checkError(cuPointerGetAttribute(&device_ordinal,

@@ -101,7 +101,13 @@ class CudaAllocator : public DeviceAllocator {
 
   void waitForReadyEvent(std::shared_ptr<CudaStreamReadyEvent> ready_event) const;
 
-  size_t allocationCheckpoint() const { return owned_buffers_.size(); }
+  // Pool-allocated scratch is tracked in owned_device_ptrs_ (populated only
+  // under HAVE_CUDA), buffer-backed allocations in owned_buffers_ (populated
+  // only without HAVE_CUDA); the checkpoint covers both so rollback can free
+  // pool scratch allocated after it.
+  size_t allocationCheckpoint() const {
+    return owned_buffers_.size() + owned_device_ptrs_.size();
+  }
   void rollbackAllocationsTo(size_t checkpoint) noexcept;
 
  private:
