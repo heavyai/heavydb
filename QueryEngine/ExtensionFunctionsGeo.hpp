@@ -467,21 +467,40 @@ DEVICE ALWAYS_INLINE bool point_on_segment_exact(const T px, const T py,
                                                  const T e1x, const T e1y) {
   const T ex = e1x - e0x;
   const T ey = e1y - e0y;
-  const T m2 = ex * ex + ey * ey;
-  if (m2 <= T(0)) {
-    return px == e0x && py == e0y;  // degenerate edge: coincident vertex only
-  }
   const T dx = px - e0x;
   const T dy = py - e0y;
   if constexpr (std::is_floating_point<T>::value) {
+    const T m2 = ex * ex + ey * ey;
+    if (m2 <= T(0)) {
+      return px == e0x && py == e0y;  // degenerate edge: coincident vertex only
+    }
     if (cross_sign_exact8(e1x, e0x, py, e0y, px, e0x, e1y, e0y) != 0) {
       return false;  // ex*dy - dx*ey != 0 -> strictly off the line
     }
-  } else if (orientation_sign_exact(ex, dy, dx, ey) != 0) {
-    return false;
+    const T dot = dx * ex + dy * ey;
+    return dot >= T(0) && dot <= m2;
+  } else {
+    // Compressed int coords: differences reach 2^33 so every product here
+    // (m2, the orientation determinant, dot) overflows int64 — the old code
+    // wrapped and could report on-segment for strictly-off points or drop a
+    // real boundary hit. The operands are exactly representable as doubles:
+    // the orientation sign via the double expansion is exact, and dot/m2 in
+    // double are only ambiguous at ulp level — ties land on the endpoints,
+    // where both sides round identically.
+    const double exd = (double)ex;
+    const double eyd = (double)ey;
+    const double m2d = exd * exd + eyd * eyd;
+    if (m2d <= 0.0) {
+      return px == e0x && py == e0y;  // degenerate edge: coincident vertex
+    }
+    const double dxd = (double)dx;
+    const double dyd = (double)dy;
+    if (exact_sign_ad_minus_cd(exd, dyd, dxd, eyd) != 0) {
+      return false;  // ex*dy - dx*ey != 0 -> strictly off the line
+    }
+    const double dotd = dxd * exd + dyd * eyd;
+    return dotd >= 0.0 && dotd <= m2d;
   }
-  const T dot = dx * ex + dy * ey;
-  return dot >= T(0) && dot <= m2;
 }
 
 DEVICE ALWAYS_INLINE int16_t
@@ -835,36 +854,48 @@ DEVICE ALWAYS_INLINE bool point_in_polygon_winding_number(const int8_t* poly,
     // strictly-interior points up to ~3% of edge length from the boundary.
     const T ex = e1x - e0x;
     const T ey = e1y - e0y;
-    const T edge_vec_magnitude = ex * ex + ey * ey;
+    // Degeneracy is ex==0 && ey==0 — do NOT measure ex*ex+ey*ey: for
+    // compressed int64 coords the squares overflow and wrap negative,
+    // which flipped real edges to "degenerate" and emptied whole rings.
+    const bool nondegenerate_edge = (ex != T(0)) || (ey != T(0));
     if (point_on_segment_exact(px, py, e0x, e0y, e1x, e1y)) {
-      if (edge_vec_magnitude > T(0)) {
+      if (nondegenerate_edge) {
         return include_point_on_edge;
       }
       // Zero-length edge (repeated vertex): record, decide after the loop —
       // a fully-degenerate ring resolves as empty.
       saw_degenerate_vertex = true;
     }
-    saw_nondegenerate_edge |= (edge_vec_magnitude > T(0));
+    saw_nondegenerate_edge |= nondegenerate_edge;
 
     if (e0y <= py) {
       if (e1y > py) {
         // upward crossing
         DEBUG_STMT(printf("upward crossing\n"));
-        const auto is_left_val = is_left(e0x, e0y, e1x, e1y, px, py);
         // The epsilon is a fast-path filter, NOT a snap: inside the band,
         // recover the exact orientation sign. The old code returned
         // "on edge" here — that is what lost pip.near_vertex_in (a point
         // 1e-9 inside, treated as boundary -> contains FALSE) and inverted
         // tri.hyp_eps_in/out on the slanted edge.
-        const int is_left_sgn =
-            tol_zero_template(is_left_val, epsilon)
-                ? (std::is_floating_point<T>::value
-                       ? cross_sign_exact8(e1x, e0x, py, e0y, px, e0x, e1y, e0y)
-                       : orientation_sign_exact(ex, py - e0y, px - e0x, ey))
-                : (is_left_val > T(0) ? 1 : (is_left_val < T(0) ? -1 : 0));
-        DEBUG_STMT(printf("Left val %f sgn %d\n",
-                          (double)is_left_val,
-                          is_left_sgn));
+        // Integer (compressed) path: coordinate differences reach 2^32 so
+        // is_left's products overflow int64 — its sign is garbage and even
+        // orientation_sign_exact's int64 a*b - c*d wraps. The differences
+        // are exactly representable as doubles, so the expansion sign of
+        // ex*(py-e0y) - (px-e0x)*ey is exact; use it unconditionally.
+        int is_left_sgn;
+        if constexpr (std::is_floating_point<T>::value) {
+          const auto is_left_val = is_left(e0x, e0y, e1x, e1y, px, py);
+          is_left_sgn =
+              tol_zero_template(is_left_val, epsilon)
+                  ? cross_sign_exact8(e1x, e0x, py, e0y, px, e0x, e1y, e0y)
+                  : (is_left_val > T(0) ? 1 : (is_left_val < T(0) ? -1 : 0));
+        } else {
+          is_left_sgn = exact_sign_ad_minus_cd((double)ex,
+                                               (double)(py - e0y),
+                                               (double)(px - e0x),
+                                               (double)ey);
+        }
+        DEBUG_STMT(printf("Left sgn %d\n", is_left_sgn));
         if (UNLIKELY(is_left_sgn == 0)) {
           // p is exactly on the edge
           return include_point_on_edge;
@@ -877,17 +908,22 @@ DEVICE ALWAYS_INLINE bool point_in_polygon_winding_number(const int8_t* poly,
     } else if (e1y <= py) {
       // downward crossing
       DEBUG_STMT(printf("downward crossing\n"));
-      const auto is_left_val = is_left(e0x, e0y, e1x, e1y, px, py);
-      // Same filter-then-escalate pattern as the upward branch.
-      const int is_left_sgn =
-          tol_zero_template(is_left_val, epsilon)
-              ? (std::is_floating_point<T>::value
-                     ? cross_sign_exact8(e1x, e0x, py, e0y, px, e0x, e1y, e0y)
-                     : orientation_sign_exact(ex, py - e0y, px - e0x, ey))
-              : (is_left_val > T(0) ? 1 : (is_left_val < T(0) ? -1 : 0));
-      DEBUG_STMT(printf("Left val %f sgn %d\n",
-                        (double)is_left_val,
-                        is_left_sgn));
+      // Same filter-then-escalate pattern as the upward branch, and the
+      // same int64-overflow workaround for compressed coordinates.
+      int is_left_sgn;
+      if constexpr (std::is_floating_point<T>::value) {
+        const auto is_left_val = is_left(e0x, e0y, e1x, e1y, px, py);
+        is_left_sgn =
+            tol_zero_template(is_left_val, epsilon)
+                ? cross_sign_exact8(e1x, e0x, py, e0y, px, e0x, e1y, e0y)
+                : (is_left_val > T(0) ? 1 : (is_left_val < T(0) ? -1 : 0));
+      } else {
+        is_left_sgn = exact_sign_ad_minus_cd((double)ex,
+                                             (double)(py - e0y),
+                                             (double)(px - e0x),
+                                             (double)ey);
+      }
+      DEBUG_STMT(printf("Left sgn %d\n", is_left_sgn));
       if (UNLIKELY(is_left_sgn == 0)) {
         // p is exactly on the edge
         return include_point_on_edge;
@@ -1129,19 +1165,33 @@ DEVICE ALWAYS_INLINE bool line_properly_crosses_line(const double l1x,
   return o1 != 0 && o2 != 0 && o3 != 0 && o4 != 0 && o1 != o2 && o3 != o4;
 }
 
-// True iff segment l1->l2 properly crosses any edge of any polygon ring.
-DEVICE ALWAYS_INLINE bool polygon_rings_properly_crossed_by_line(
+// Smallest parameter t in (t_lo, 1) at which the open segment a->b touches
+// the polygon's boundary: a ring vertex lying on the segment (covers touches
+// at ring vertices AND the endpoints of collinear edge/segment overlaps —
+// both kinds are vertex events) or a transversal edge crossing. Returns
+// 2.0 when no contact remains above t_lo. Every boundary contact of a
+// straight segment is one of these two forms, so iterating this scan walks
+// the segment through every point where its interior/exterior status can
+// change — the sampling hole in the old midpoint/transversal check, which
+// missed exits through a ring vertex (hole diagonal) and transits over a
+// notch mouth between boundary vertices.
+DEVICE ALWAYS_INLINE double polygon_rings_segment_next_contact(
     const int8_t* poly_coords,
     const int64_t poly_num_coords,
     const int32_t* poly_ring_sizes,
     const int64_t poly_num_rings,
-    const double l1x,
-    const double l1y,
-    const double l2x,
-    const double l2y,
+    const double ax,
+    const double ay,
+    const double bx,
+    const double by,
+    const double t_lo,
     const int32_t ic1,
     const int32_t isr1,
     const int32_t osr) {
+  const double dx = bx - ax;
+  const double dy = by - ay;
+  const double dd = dx * dx + dy * dy;  // > 0: caller rejects degenerate segs
+  double best = 2.0;
   auto ring = poly_coords;
   const int64_t num_rings = poly_num_rings > 0 ? poly_num_rings : 1;
   for (auto r = 0; r < num_rings; r++) {
@@ -1150,25 +1200,41 @@ DEVICE ALWAYS_INLINE bool polygon_rings_properly_crossed_by_line(
     Point2D e1 = get_point(ring, ring_num_coords - 2, ic1, isr1, osr);
     for (int64_t i = 0; i < ring_num_coords; i += 2) {
       Point2D e2 = get_point(ring, i, ic1, isr1, osr);
-      if (line_properly_crosses_line(
-              l1x, l1y, l2x, l2y, e1.x, e1.y, e2.x, e2.y)) {
-        return true;
+      if (line_properly_crosses_line(ax, ay, bx, by, e1.x, e1.y, e2.x, e2.y)) {
+        // Transversal crossing interior to both: solve a + t*d = e1 + s*e.
+        const double ex = e2.x - e1.x;
+        const double ey = e2.y - e1.y;
+        const double t =
+            ((e1.x - ax) * ey - (e1.y - ay) * ex) / (dx * ey - dy * ex);
+        if (t > t_lo && t < 1.0 && t < best) {
+          best = t;
+        }
+      }
+      if (point_on_segment_exact(e2.x, e2.y, ax, ay, bx, by)) {
+        // Ring vertex on the segment: its projection parameter.
+        const double t = ((e2.x - ax) * dx + (e2.y - ay) * dy) / dd;
+        if (t > t_lo && t < 1.0 && t < best) {
+          best = t;
+        }
       }
       e1 = e2;
     }
     ring += ring_num_coords * compression_unit_size(ic1);
   }
-  return false;
+  return best;
 }
 
-// Reports whether the open interior of segment a->b reaches the polygon's
-// interior. Probes dyadic interior fractions (1/2, then 1/4,3/4, then
-// eighths, sixteenths): a segment that grazes the boundary at isolated
-// sample points — e.g. transit through a reflex vertex at its midpoint —
-// still finds strictly-interior points on either side, while a segment
-// running along the boundary returns false at every probe. Called only
-// when vertex/midpoint probes found no strict-interior hit.
-DEVICE ALWAYS_INLINE bool segment_reaches_interior(
+// True iff the open interior of segment a->b stays in the polygon's closure,
+// updating *interior_hit when an interval is found strictly inside. Boundary
+// contacts split the segment into open intervals; each lies fully in the
+// interior, on the boundary, or in the exterior, so classifying one midpoint
+// per interval is exact — unlike fixed-fraction sampling, which can skip a
+// narrow exit between two close contacts. Intervals are walked by repeated
+// next-contact scans: O(contacts x ring edges) and no scratch storage, so it
+// stays device-compilable. A probe that lands ulp-adjacent to a contact (two
+// events computed a hair apart) is still a valid witness: a strictly-exterior
+// midpoint means the segment truly leaves the closure there.
+DEVICE ALWAYS_INLINE bool segment_respects_polygon_closure(
     const int8_t* poly_coords,
     const int64_t poly_coords_size,
     const int32_t* poly_ring_sizes,
@@ -1179,29 +1245,71 @@ DEVICE ALWAYS_INLINE bool segment_reaches_interior(
     const double by,
     const int32_t ic1,
     const int32_t isr1,
-    const int32_t osr) {
-  for (int64_t d = 2; d <= 16; d *= 2) {
-    for (int64_t k = 1; k < d; k += 2) {
-      const double t = static_cast<double>(k) / static_cast<double>(d);
-      if (point_in_polygon_impl<double, EdgeBehavior::kExcludePointOnEdge>(
+    const int32_t osr,
+    bool* interior_hit) {
+  const auto poly_num_coords = poly_coords_size / compression_unit_size(ic1);
+  if (ax == bx && ay == by) {
+    return true;  // degenerate segment: its vertex was already classified
+  }
+  double t_lo = 0.0;
+  while (true) {
+    const double t_next =
+        polygon_rings_segment_next_contact(poly_coords,
+                                           poly_num_coords,
+                                           poly_ring_sizes,
+                                           poly_num_rings,
+                                           ax,
+                                           ay,
+                                           bx,
+                                           by,
+                                           t_lo,
+                                           ic1,
+                                           isr1,
+                                           osr);
+    const double t_hi = t_next < 1.0 ? t_next : 1.0;
+    if (t_hi > t_lo) {
+      const double tm = 0.5 * (t_lo + t_hi);
+      const double mx = ax + tm * (bx - ax);
+      const double my = ay + tm * (by - ay);
+      if (!point_in_polygon_impl<double, EdgeBehavior::kIncludePointOnEdge>(
               poly_coords,
               poly_coords_size,
               poly_ring_sizes,
               poly_num_rings,
-              ax + t * (bx - ax),
-              ay + t * (by - ay),
+              mx,
+              my,
               ic1,
               isr1,
               osr)) {
-        return true;
+        return false;
+      }
+      if (!*interior_hit &&
+          point_in_polygon_impl<double, EdgeBehavior::kExcludePointOnEdge>(
+              poly_coords,
+              poly_coords_size,
+              poly_ring_sizes,
+              poly_num_rings,
+              mx,
+              my,
+              ic1,
+              isr1,
+              osr)) {
+        *interior_hit = true;
       }
     }
+    if (t_next >= 1.0) {
+      return true;
+    }
+    t_lo = t_next;
   }
-  return false;
 }
 
 // The curve lies in the polygon's closure: every vertex is inside or on the
-// boundary (holes-aware), and no segment properly crosses a ring edge.
+// boundary (holes-aware), and every segment's interior intervals stay in the
+// closure — real segment classification catches exits through ring vertices
+// and notch mouths, not just transversal crossings. `closed` treats the
+// vertex list as a ring and also classifies the last->first closing edge,
+// which heavydb does not store explicitly.
 // interior_hit reports whether the curve also reaches the strict interior —
 // OGC Contains requires it for curves, which can lie entirely on the boundary
 // (a polygon's own ring as the curve needs no such check: its interior is
@@ -1218,10 +1326,16 @@ bool polygon_covers_linestring(const int8_t* poly_coords,
                                const int32_t ic2,
                                const int32_t isr2,
                                const int32_t osr,
+                               const bool closed,
                                bool* interior_hit) {
-  const auto poly_num_coords = poly_coords_size / compression_unit_size(ic1);
+  if (lnum_coords <= 0) {
+    // Empty curve operand: nothing is covered and no interior point exists.
+    *interior_hit = false;
+    return false;
+  }
   bool hit = false;
-  Point2D l1 = get_point(l, 0, ic2, isr2, osr);
+  const Point2D l_first = get_point(l, 0, ic2, isr2, osr);
+  Point2D l1 = l_first;
   for (int64_t i = 0; i < lnum_coords; i += 2) {
     Point2D l2 = get_point(l, i, ic2, isr2, osr);
     if (!point_in_polygon_impl<double, EdgeBehavior::kIncludePointOnEdge>(
@@ -1248,51 +1362,36 @@ bool polygon_covers_linestring(const int8_t* poly_coords,
                     osr)) {
       hit = true;
     }
-    if (i > 0) {
-      if (polygon_rings_properly_crossed_by_line(poly_coords,
-                                                 poly_num_coords,
-                                                 poly_ring_sizes,
-                                                 poly_num_rings,
-                                                 l1.x,
-                                                 l1.y,
-                                                 l2.x,
-                                                 l2.y,
-                                                 ic1,
-                                                 isr1,
-                                                 osr)) {
-        return false;
-      }
-      // Midpoint must be in closure too — guards escapes through a ring
-      // vertex, which transversal-crossing tests cannot see.
-      const double mx = (l1.x + l2.x) / 2.0;
-      const double my = (l1.y + l2.y) / 2.0;
-      if (!point_in_polygon_impl<double, EdgeBehavior::kIncludePointOnEdge>(
-              poly_coords,
-              poly_coords_size,
-              poly_ring_sizes,
-              poly_num_rings,
-              mx,
-              my,
-              ic1,
-              isr1,
-              osr)) {
-        return false;
-      }
-      if (!hit && segment_reaches_interior(poly_coords,
-                                           poly_coords_size,
-                                           poly_ring_sizes,
-                                           poly_num_rings,
-                                           l1.x,
-                                           l1.y,
-                                           l2.x,
-                                           l2.y,
-                                           ic1,
-                                           isr1,
-                                           osr)) {
-        hit = true;
-      }
+    if (i > 0 && !segment_respects_polygon_closure(poly_coords,
+                                                   poly_coords_size,
+                                                   poly_ring_sizes,
+                                                   poly_num_rings,
+                                                   l1.x,
+                                                   l1.y,
+                                                   l2.x,
+                                                   l2.y,
+                                                   ic1,
+                                                   isr1,
+                                                   osr,
+                                                   &hit)) {
+      return false;
     }
     l1 = l2;
+  }
+  if (closed && lnum_coords > 2 &&
+      !segment_respects_polygon_closure(poly_coords,
+                                        poly_coords_size,
+                                        poly_ring_sizes,
+                                        poly_num_rings,
+                                        l1.x,
+                                        l1.y,
+                                        l_first.x,
+                                        l_first.y,
+                                        ic1,
+                                        isr1,
+                                        osr,
+                                        &hit)) {
+    return false;
   }
   *interior_hit = hit;
   return true;
@@ -4680,6 +4779,7 @@ bool ST_Contains_Polygon_LineString(int8_t* poly_coords,
                                    ic2,
                                    isr2,
                                    osr,
+                                   /*closed=*/false,
                                    &interior_hit) &&
          interior_hit;
 }
@@ -4756,26 +4856,34 @@ bool ST_Contains_Polygon_Polygon(int8_t* poly1_coords,
     }
   }
 
-  // poly2's exterior ring must lie in poly1's closure. For a valid polygon
-  // operand this implies interior containment unless the ring coincides
-  // with a hole boundary — handled by the hole-interior probe below.
-  const int64_t poly2_exterior_ring_num_coords =
-      poly2_num_rings > 0 ? 2 * poly2_ring_sizes[0]
-                          : poly2_coords_size / compression_unit_size(ic2);
-  bool interior_hit = false;
-  if (!polygon_covers_linestring(poly1_coords,
-                                 poly1_coords_size,
-                                 poly1_ring_sizes,
-                                 poly1_num_rings,
-                                 poly2_coords,
-                                 poly2_exterior_ring_num_coords,
-                                 ic1,
-                                 isr1,
-                                 ic2,
-                                 isr2,
-                                 osr,
-                                 &interior_hit)) {
-    return false;
+  // Every poly2 ring (exterior AND holes — all are boundary(poly2)) must lie
+  // in poly1's closure, classified as a closed ring so the implicit
+  // last->first edge is tested too. For a valid polygon operand this implies
+  // interior containment unless the ring coincides with a hole boundary —
+  // handled by the hole-interior probe below.
+  auto poly2_ring = poly2_coords;
+  const int64_t poly2_num_rings_checked = poly2_num_rings > 0 ? poly2_num_rings : 1;
+  for (int64_t r = 0; r < poly2_num_rings_checked; r++) {
+    const int64_t poly2_ring_num_coords =
+        poly2_num_rings > 0 ? 2 * poly2_ring_sizes[r]
+                            : poly2_coords_size / compression_unit_size(ic2);
+    bool interior_hit = false;
+    if (!polygon_covers_linestring(poly1_coords,
+                                   poly1_coords_size,
+                                   poly1_ring_sizes,
+                                   poly1_num_rings,
+                                   poly2_ring,
+                                   poly2_ring_num_coords,
+                                   ic1,
+                                   isr1,
+                                   ic2,
+                                   isr2,
+                                   osr,
+                                   /*closed=*/true,
+                                   &interior_hit)) {
+      return false;
+    }
+    poly2_ring += poly2_ring_num_coords * compression_unit_size(ic2);
   }
 
   // interior(poly2) must not cover any hole of poly1: a hole-ring vertex or
