@@ -343,6 +343,10 @@ class ResultSet {
 
   bool isRowAtEmpty(const size_t index) const;
 
+  // Half-open range of logical entries covering at most max_rows after OFFSET/LIMIT.
+  // Empty slots within the range still need to be skipped.
+  std::pair<size_t, size_t> getOutputEntryRange(size_t max_rows) const;
+
   std::shared_ptr<ResultSet> projectWideDecimal(const wide_decimal_project::Plan& plan,
                                                 const std::vector<TargetMetaInfo>& meta,
                                                 Executor* executor,
@@ -807,7 +811,14 @@ class ResultSet {
       const size_t col_idx) const;
 
   std::vector<UniqueStringsForDictEncodedTargetCol>
-  getUniqueStringsForDictEncodedTargetCols(const std::vector<size_t>& col_indices) const;
+  getUniqueStringsForDictEncodedTargetCols(const std::vector<size_t>& col_indices) const {
+    return getUniqueStringsForDictEncodedTargetCols(col_indices,
+                                                    getOutputEntryRange(entryCount()));
+  }
+
+  std::vector<UniqueStringsForDictEncodedTargetCol>
+  getUniqueStringsForDictEncodedTargetCols(const std::vector<size_t>& col_indices,
+                                           std::pair<size_t, size_t> range) const;
 
   StringDictionaryProxy* getStringDictionaryProxy(
       const shared::StringDictKey& dict_key) const;

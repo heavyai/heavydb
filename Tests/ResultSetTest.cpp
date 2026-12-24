@@ -664,6 +664,97 @@ TEST(SparseArrowDictionary, StoredEmptyTextSurvivesBothDictionaryBuilders) {
   }
 }
 
+TEST(ArrowOutput, LimitAndOffsetRespectSortedRows) {
+  auto qr = QR::get();
+  qr->runDDLStatement(
+      "CREATE TABLE arrow_slice (id INT NOT NULL, s TEXT ENCODING DICT(32)) "
+      "WITH (fragment_size=2);");
+  ScopeGuard cleanup = [qr,
+                        pipeline = g_enable_result_reduction_pipeline,
+                        deferred = g_enable_deferred_lazy_fetch] {
+    g_enable_result_reduction_pipeline = pipeline;
+    g_enable_deferred_lazy_fetch = deferred;
+    qr->runDDLStatement("DROP TABLE arrow_slice;");
+  };
+  qr->runSQL(
+      "INSERT INTO arrow_slice VALUES "
+      "(5,'e'),(4,'d'),(6,'f'),(3,'c'),(1,'a'),(2,'b');",
+      ExecutorDeviceType::CPU);
+  for (const auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    for (const bool pipeline : {false, true}) {
+      g_enable_result_reduction_pipeline = pipeline;
+      g_enable_deferred_lazy_fetch = pipeline;
+      const auto check = [&](const std::string& order,
+                             int32_t first_n,
+                             const std::vector<int32_t>& ids) {
+        SCOPED_TRACE(order);
+        SCOPED_TRACE(first_n);
+        SCOPED_TRACE(pipeline);
+        const auto rows =
+            qr->runSQL("SELECT id, s FROM arrow_slice ORDER BY " + order + ";", dt);
+        if (dt == ExecutorDeviceType::GPU && pipeline && first_n == 2) {
+          ASSERT_TRUE(rows->hasDeferredLazyFetchChunks());
+          ASSERT_TRUE(rows->getLazyFetchInfo().at(1).is_lazily_fetched);
+        }
+        // Force sparse collection, so the dictionary itself exposes any extra reads.
+        ArrowResultSetConverter converter(rows, {"id", "s"}, first_n, 0, 0.0);
+        const auto batch = converter.convertToArrow();
+        ASSERT_EQ(static_cast<int64_t>(ids.size()), batch->num_rows());
+        ASSERT_TRUE(batch->ValidateFull().ok());
+        if (ids.empty()) {
+          return;
+        }
+        const auto keys = std::dynamic_pointer_cast<arrow::Int32Array>(batch->column(0));
+        const auto col =
+            std::dynamic_pointer_cast<arrow::DictionaryArray>(batch->column(1));
+        ASSERT_TRUE(keys);
+        ASSERT_TRUE(col);
+        const auto dict =
+            std::dynamic_pointer_cast<arrow::StringArray>(col->dictionary());
+        ASSERT_TRUE(dict);
+        EXPECT_EQ(static_cast<int64_t>(ids.size()), dict->length());
+        for (size_t i = 0; i < ids.size(); ++i) {
+          EXPECT_EQ(ids[i], keys->Value(i));
+          EXPECT_EQ(std::string(1, 'a' + ids[i] - 1),
+                    dict->GetString(col->GetValueIndex(i)));
+        }
+      };
+      check("s LIMIT 2 OFFSET 2", -1, {3, 4});
+      check("id DESC LIMIT 2 OFFSET 1", -1, {5, 4});
+      check("id LIMIT 4 OFFSET 1", 2, {2, 3});
+      check("id LIMIT 4 OFFSET 1", 0, {});
+      check("id LIMIT 2 OFFSET 5", -1, {6});
+      check("id LIMIT 2 OFFSET 6", -1, {});
+      check("id LIMIT 2", -1, {1, 2});
+    }
+  }
+}
+
+TEST(ArrowOutput, OffsetCountsOccupiedGroups) {
+  auto qr = QR::get();
+  qr->runDDLStatement("CREATE TABLE arrow_groups (k INT NOT NULL);");
+  ScopeGuard cleanup = [qr] { qr->runDDLStatement("DROP TABLE arrow_groups;"); };
+  qr->runSQL("INSERT INTO arrow_groups VALUES (1),(10),(20),(30),(30);",
+             ExecutorDeviceType::CPU);
+  const auto rows =
+      qr->runSQL("SELECT k FROM arrow_groups GROUP BY k;", ExecutorDeviceType::CPU);
+  ASSERT_GT(rows->entryCount(), rows->rowCount());
+  rows->dropFirstN(1);
+  rows->keepFirstN(2);
+  ArrowResultSetConverter converter(
+      rows, nullptr, ExecutorDeviceType::CPU, 0, {"k"}, -1, ArrowTransport::WIRE);
+  const auto batch = converter.convertToArrow();
+  ASSERT_EQ(2, batch->num_rows());
+  const auto keys = std::dynamic_pointer_cast<arrow::Int32Array>(batch->column(0));
+  ASSERT_TRUE(keys);
+  for (int i = 0; i < 2; ++i) {
+    const auto row = rows->getNextRow(false, false);
+    ASSERT_EQ(1u, row.size());
+    EXPECT_EQ(TestHelpers::v<int64_t>(row.front()), keys->Value(i));
+  }
+}
+
 TEST(SparseArrowDictionary, DistinctArrayElements) {
   auto qr = QR::get();
   qr->runDDLStatement("CREATE TABLE sparse_array_ids (a TEXT[] ENCODING DICT(32));");
