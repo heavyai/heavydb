@@ -76,6 +76,8 @@ extern bool g_allow_cpu_retry;
 extern bool g_allow_query_step_cpu_retry;
 extern bool g_enable_dynamic_watchdog;
 extern bool g_enable_result_reduction_pipeline;
+extern bool g_enable_gpu_resident_probe;
+extern float g_vacuum_min_selectivity;
 extern int g_peer_copy_mode;
 extern bool g_enable_watchdog;
 extern bool g_skip_intermediate_count;
@@ -18196,6 +18198,132 @@ TEST_F(Select, RankedBitmapJoinPreservesGlobalRowIdsAcrossSparseBuildFragments) 
   EXPECT_GT(QR::get()->getNumberOfCachedItem(QueryRunner::CacheItemStatus::CLEAN_ONLY,
                                              CacheItemType::RANKED_BITMAP_HT),
             size_t(0));
+}
+
+TEST_F(Select, ResidentAggregateProbeCachesPhysicalBuild) {
+  SKIP_WITH_TEMP_TABLES();
+  constexpr auto dt = ExecutorDeviceType::GPU;
+  SKIP_NO_GPU_P(dt);
+  if (!hasAtLeastGpuDeviceCount(3)) {
+    GTEST_SKIP() << "Requires at least three GPUs";
+  }
+  const auto drop = [] {
+    run_ddl_statement("DROP TABLE IF EXISTS rp_dim;");
+    run_ddl_statement("DROP TABLE IF EXISTS rp_fact;");
+    run_ddl_statement("DROP TABLE IF EXISTS rp_labels;");
+  };
+  drop();
+  ScopeGuard cleanup = [&] { drop(); };
+  run_ddl_statement(
+      "CREATE TABLE rp_dim (k BIGINT NOT NULL, v INT NOT NULL, "
+      "CONSTRAINT rp_pk PRIMARY KEY (k)) WITH (fragment_size=3);");
+  run_ddl_statement(
+      "CREATE TABLE rp_fact (k BIGINT NOT NULL, v BIGINT NOT NULL) "
+      "WITH (fragment_size=3);");
+  run_ddl_statement(
+      "CREATE TABLE rp_labels (k BIGINT NOT NULL, v INT NOT NULL, "
+      "CONSTRAINT rp_labels_pk PRIMARY KEY (k));");
+  run_multiple_agg("INSERT INTO rp_labels VALUES (1,101),(2,102),(3,103),(4,104);",
+                   ExecutorDeviceType::CPU);
+  run_multiple_agg(
+      "INSERT INTO rp_dim VALUES (1,10),(2,20),(3,30),(4,40),"
+      "(5,50),(6,60),(7,70),(8,80);",
+      ExecutorDeviceType::CPU);
+  // A sparse domain exercises GPU reduction and produces four compact keys.
+  run_multiple_agg(
+      "INSERT INTO rp_fact VALUES (1,1),(4000001,9),(1,4),(4000001,9),"
+      "(2,5),(4000001,9),(3,5),(4000001,9);",
+      ExecutorDeviceType::CPU);
+  RankedBitmapHashJoinTestMode ranked;
+  ExperimentalConstraintTrustTestMode trusted(true, true);
+  ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline,
+                        deferred = g_enable_deferred_lazy_fetch,
+                        recycler = g_enable_data_recycler,
+                        cache = g_use_hashtable_cache,
+                        results = g_use_query_resultset_cache,
+                        vacuum = g_vacuum_min_selectivity,
+                        cache_limit = g_max_cacheable_hashtable_size_bytes,
+                        probe = g_enable_gpu_resident_probe] {
+    g_enable_result_reduction_pipeline = pipeline;
+    g_enable_deferred_lazy_fetch = deferred;
+    g_enable_data_recycler = recycler;
+    g_use_hashtable_cache = cache;
+    g_use_query_resultset_cache = results;
+    g_vacuum_min_selectivity = vacuum;
+    g_max_cacheable_hashtable_size_bytes = cache_limit;
+    g_enable_gpu_resident_probe = probe;
+  };
+  g_enable_result_reduction_pipeline = g_enable_deferred_lazy_fetch = true;
+  g_enable_data_recycler = g_use_hashtable_cache = true;
+  g_use_query_resultset_cache = false;
+  const auto check_payload = [] {
+    assertInt64RowSetEqual(
+        run_multiple_agg("SELECT r.k, d.v FROM rp_dim d JOIN "
+                         "(SELECT k FROM rp_fact GROUP BY k) r ON r.k=d.k;",
+                         ExecutorDeviceType::GPU),
+        {{1, 10}, {2, 20}, {3, 30}});
+  };
+  const auto keys = [] {
+    return run_multiple_agg(
+        "SELECT r.k, d.k FROM rp_dim d JOIN "
+        "(SELECT k FROM rp_fact GROUP BY k) r ON r.k=d.k;",
+        ExecutorDeviceType::GPU);
+  };
+  const auto check = [&] { assertInt64RowSetEqual(keys(), {{1, 1}, {2, 2}, {3, 3}}); };
+  const auto entries = [] {
+    return QR::get()->getNumberOfCachedItem(QueryRunner::CacheItemStatus::CLEAN_ONLY,
+                                            CacheItemType::RANKED_BITMAP_HT);
+  };
+  // Only the physical build in this two-input join can be globally recycled.
+  g_enable_gpu_resident_probe = false;
+  check();
+  EXPECT_EQ(entries(), size_t(0));
+  g_enable_gpu_resident_probe = true;
+  g_enable_deferred_lazy_fetch = false;
+  check();
+  EXPECT_EQ(entries(), size_t(0));
+  g_enable_deferred_lazy_fetch = true;
+  // An uncompressed multi-fragment payload would merge on every query.
+  check_payload();
+  EXPECT_EQ(entries(), size_t(0));
+  const auto cache_limit = g_max_cacheable_hashtable_size_bytes;
+  // Leave the recycler itself enabled so this tests the planner's size check.
+  g_max_cacheable_hashtable_size_bytes = 1;
+  check();
+  EXPECT_EQ(entries(), size_t(0));
+  g_max_cacheable_hashtable_size_bytes = cache_limit;
+  check();
+  const auto cached = entries();
+  ASSERT_EQ(cached, size_t(1));
+  check();
+  EXPECT_EQ(entries(), cached);
+
+  // A single-fragment payload needs no merge. Both physical builds must
+  // stay on the aggregate's GPU even when the project feeds a sort.
+  RankedBitmapJoinHashTable::invalidateCache();
+  const std::string top =
+      "SELECT r.k, l.v FROM rp_dim d JOIN "
+      "(SELECT k FROM rp_fact GROUP BY k) r ON r.k=d.k "
+      "JOIN rp_labels l ON r.k=l.k ORDER BY r.k DESC LIMIT 2";
+  assertInt64RowSetEqual(run_multiple_agg(top + ";", dt), {{3, 103}, {2, 102}});
+  EXPECT_EQ(entries(), size_t(2));
+  assertInt64RowSetEqual(run_multiple_agg("SELECT COUNT(*) FROM (" + top + ") s;", dt),
+                         {{2}});
+  check();
+
+  // Keep both physical versions even on a small fragment.
+  g_vacuum_min_selectivity = 1.1f;
+  // Delete an interior key: physical count and range still look dense.
+  run_multiple_agg("DELETE FROM rp_dim WHERE k=2;", ExecutorDeviceType::CPU);
+  auto& catalog = QR::get()->getSession()->getCatalog();
+  ASSERT_TRUE(
+      catalog.getDeletedColumnIfRowsDeleted(catalog.getMetadataForTable("rp_dim")));
+  RankedBitmapJoinHashTable::invalidateCache();
+  assertInt64RowSetEqual(keys(), {{1, 1}, {3, 3}});
+  EXPECT_EQ(entries(), size_t(0));
+  run_multiple_agg("INSERT INTO rp_dim VALUES (2,20);", ExecutorDeviceType::CPU);
+  check();
+  EXPECT_EQ(entries(), size_t(0));
 }
 
 TEST_F(Select, RankedBitmapJoinDoesNotTrustUnenforcedUniqueConstraint) {

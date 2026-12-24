@@ -17,6 +17,98 @@
 #include "SqliteConnector/SqliteConnector.h"
 #include "TestHelpers.h"
 
+TEST(Ordering, ResidentProbeBuildKeys) {
+  std::vector<InputTableInfo> inputs(3);
+  inputs[0].table_key = {1, 10};
+  inputs[1].table_key = {1, 20};
+  inputs[2].table_key = {0, -3};
+  const auto col = [&](int i) {
+    return std::make_shared<Analyzer::ColumnVar>(
+        SQLTypeInfo{kINT, true}, shared::ColumnKey{inputs[i].table_key, 1}, i);
+  };
+  const auto a = col(0), b = col(1), temp = col(2);
+  const auto ab = std::make_shared<Analyzer::BinOper>(kBOOLEAN, kEQ, kONE, a, b);
+  const auto ta = std::make_shared<Analyzer::BinOper>(kBOOLEAN, kEQ, kONE, temp, a);
+  JoinQualsPerNestingLevel levels{{{ab}, JoinType::INNER}, {{ta}, JoinType::INNER}};
+  const std::vector<size_t> order{0, 2, 1};
+  const auto keys = resident_probe_build_keys(order, levels, inputs);
+  ASSERT_EQ(keys.size(), 2u);
+  EXPECT_EQ(keys[0], a.get());
+  EXPECT_EQ(keys[1], b.get());
+  EXPECT_TRUE(resident_probe_build_keys({1, 2, 0}, levels, inputs).empty());
+  EXPECT_TRUE(resident_probe_build_keys({0, 1, 2}, levels, inputs).empty());
+  EXPECT_TRUE(resident_probe_build_keys({0, 2, 0}, levels, inputs).empty());
+  levels[1].type = JoinType::LEFT;
+  EXPECT_TRUE(resident_probe_build_keys(order, levels, inputs).empty());
+  levels[1].type = JoinType::INNER;
+  auto& qual = levels[1].quals.front();
+  qual = std::make_shared<Analyzer::BinOper>(kBOOLEAN, kNE, kONE, temp, a);
+  EXPECT_TRUE(resident_probe_build_keys(order, levels, inputs).empty());
+  qual = std::make_shared<Analyzer::BinOper>(kBOOLEAN, kEQ, kANY, temp, a);
+  EXPECT_TRUE(resident_probe_build_keys(order, levels, inputs).empty());
+  const auto wide = std::make_shared<Analyzer::ColumnVar>(
+      SQLTypeInfo{kBIGINT, true}, a->getColumnKey(), 0);
+  qual = std::make_shared<Analyzer::BinOper>(kBOOLEAN, kEQ, kONE, temp, wide);
+  EXPECT_TRUE(resident_probe_build_keys(order, levels, inputs).empty());
+  const auto var = std::make_shared<Analyzer::Var>(
+      a->get_type_info(), a->getColumnKey(), 0, Analyzer::Var::kOUTPUT, 1);
+  qual = std::make_shared<Analyzer::BinOper>(kBOOLEAN, kEQ, kONE, temp, var);
+  EXPECT_TRUE(resident_probe_build_keys(order, levels, inputs).empty());
+  qual = ta;
+  inputs[0].table_key = inputs[1].table_key;
+  EXPECT_TRUE(resident_probe_build_keys(order, levels, inputs).empty());
+  inputs[0].table_key = {1, 30};
+  EXPECT_TRUE(resident_probe_build_keys(order, levels, inputs).empty());
+  inputs[0].table_key = {1, 10};
+  auto hinted = levels;
+  hinted[0].query_hint.registerHint(QueryHint::kCpuMode);
+  EXPECT_TRUE(resident_probe_build_keys(order, hinted, inputs).empty());
+  levels[1].quals.push_back(ab);
+  EXPECT_TRUE(resident_probe_build_keys(order, levels, inputs).empty());
+}
+
+TEST(Ordering, ResidentProbeCost) {
+  // Three 800-byte builds tie a single 2400-byte physical build.
+  // Per GPU: 400 probe, 800 projection, 800 hash, 3200 input and scratch.
+  ResidentProbeCost cost{50, 8, 16, {{100, 16, -50, 49}}};
+  const auto fits = [&](size_t devices = 4,
+                        size_t allocation = 800,
+                        size_t available = 20800,
+                        size_t item = 800,
+                        size_t cache = 800) {
+    return resident_probe_fits(cost, devices, allocation, available, item, cache);
+  };
+  EXPECT_TRUE(fits());
+  EXPECT_FALSE(fits(3));
+  EXPECT_FALSE(fits(2));
+  EXPECT_FALSE(fits(4, 799));
+  cost.projection_width = 24;
+  EXPECT_FALSE(fits(4, 1199, 22400));
+  EXPECT_TRUE(fits(4, 1200, 22400));
+  cost.projection_width = 16;
+  cost.rows = 101;
+  EXPECT_FALSE(fits(4, 4096, 65536));
+  cost.rows = 50;
+  EXPECT_FALSE(fits(4, 800, 20799));
+  EXPECT_FALSE(fits(4, 800, std::numeric_limits<size_t>::max()));
+  EXPECT_FALSE(fits(4, 800, 20800, 799));
+  cost.builds.push_back({10, 4, 0, 9});
+  EXPECT_FALSE(fits(4, 800, 21440, 800, 879));
+  EXPECT_FALSE(fits(4, 800, 21439, 800, 880));
+  EXPECT_TRUE(fits(4, 800, 21440, 800, 880));
+  cost.builds.pop_back();
+  ++cost.builds.front().key_max;
+  EXPECT_FALSE(fits());
+  cost.builds.front().key_min = std::numeric_limits<int64_t>::min();
+  cost.builds.front().key_max = std::numeric_limits<int64_t>::max();
+  EXPECT_FALSE(fits());
+  cost = {};
+  EXPECT_FALSE(fits());
+  // A wide dimension fits in memory but costs more than the broadcast.
+  cost = {40, 8, 16, {{100, 60, 1, 100}}};
+  EXPECT_FALSE(fits(4, 800, 60000));
+}
+
 TEST(Ordering, Basic) {
   // Basic test of inner join ordering. Equal table sizes.
   {
