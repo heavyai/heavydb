@@ -767,14 +767,177 @@ std::string get_malformed_config_error_message(const std::string& config_key) {
          "\"root-path-1\", \"root-path-2\", ... ]";
 }
 
+namespace {
+
+// GDAL VSI subdrivers whose operand is a real local filesystem path (GDAL
+// opens it through the local filesystem), so the local path blacklist and
+// whitelist must be applied to that operand. Remote-only schemes (/vsis3/,
+// /vsicurl/, /vsigs/, /vsiaz/, /vsiswift/, /vsioss/, /vsihdfs/, /vsimem/,
+// /vsicached/) embed no local path and stay exempt from local path checks.
+const std::vector<std::string> kLocalVsiSchemes{"/vsisubfile/",
+                                                "/vsizip/",
+                                                "/vsigzip/",
+                                                "/vsitar/",
+                                                "/vsi7z/",
+                                                "/vsirar/"};
+
+// The "/vsi<name>" scheme prefix of a VSI path, i.e. everything up to the '/'
+// that begins the operand.
+std::string vsi_scheme(const std::string& vsi_path) {
+  return vsi_path.substr(0, vsi_path.find('/', 1));
+}
+
+// Extract the local-path operand of a local-backed /vsi path, or an empty
+// string when the path's scheme does not embed a local path.
+std::string vsi_embedded_local_path(const std::string& file_path) {
+  for (const auto& scheme : kLocalVsiSchemes) {
+    if (!boost::istarts_with(file_path, scheme)) {
+      continue;
+    }
+    const auto operand = file_path.substr(scheme.size());
+    if (scheme != "/vsisubfile/") {
+      return operand;
+    }
+    // /vsisubfile/<offset>[_<size>]_<inner> (GDAL also accepts a ','
+    // separator): strip the numeric prefix and its separator.
+    size_t pos = 0;
+    while (pos < operand.size() && std::isdigit(operand[pos])) {
+      ++pos;
+    }
+    if (pos < operand.size() && operand[pos] == '_') {
+      size_t size_end = pos + 1;
+      while (size_end < operand.size() && std::isdigit(operand[size_end])) {
+        ++size_end;
+      }
+      if (size_end < operand.size() &&
+          (operand[size_end] == '_' || operand[size_end] == ',')) {
+        pos = size_end;
+      }
+    }
+    if (pos < operand.size() && (operand[pos] == '_' || operand[pos] == ',')) {
+      return operand.substr(pos + 1);
+    }
+    return {};
+  }
+  return {};
+}
+
+// Lexically normalize a path without touching the filesystem: collapse
+// duplicate slashes and resolve "." and ".." textually. ".." at the root is
+// dropped, matching POSIX open-time resolution ("/a/../../b" opens "/b").
+std::string normalize_path(const std::string& path) {
+  const bool is_absolute = !path.empty() && path.front() == '/';
+  std::vector<std::string> segments;
+  size_t pos = 0;
+  while (pos <= path.size()) {
+    const auto sep = path.find('/', pos);
+    const auto segment =
+        path.substr(pos, sep == std::string::npos ? std::string::npos : sep - pos);
+    if (segment == "..") {
+      if (!segments.empty() && segments.back() != "..") {
+        segments.pop_back();
+      } else if (!is_absolute) {
+        segments.push_back(segment);
+      }
+    } else if (!segment.empty() && segment != ".") {
+      segments.push_back(segment);
+    }
+    if (sep == std::string::npos) {
+      break;
+    }
+    pos = sep + 1;
+  }
+  std::string result = is_absolute ? "/" : "";
+  for (size_t i = 0; i < segments.size(); ++i) {
+    if (i > 0) {
+      result += '/';
+    }
+    result += segments[i];
+  }
+  return result.empty() ? "." : result;
+}
+
+// Resolve a path for comparison: canonical() when it exists (resolves
+// symlinks), else lexical normalization of the absolute path, since a /vsi
+// operand may name a file that does not exist on the local filesystem.
+std::string resolve_path(const std::string& path) {
+  try {
+    return boost::filesystem::canonical(path).string();
+  } catch (const std::exception&) {
+    return normalize_path(boost::filesystem::absolute(path).string());
+  }
+}
+
+// Whether path equals root_path or begins with it at a path boundary: a raw
+// prefix match would let "/whitelisted/dir" admit "/whitelisted/dir-evil".
+bool path_matches_root(const std::string& path, const std::string& root_path) {
+  if (!boost::istarts_with(path, root_path)) {
+    return false;
+  }
+  return path.size() == root_path.size() ||
+         (!root_path.empty() && root_path.back() == '/') || path[root_path.size()] == '/';
+}
+
+}  // namespace
+
 void validate_expanded_file_path(const std::string& file_path,
                                  const std::vector<std::string>& whitelisted_root_paths) {
   if (boost::istarts_with(file_path, "/vsi")) {
-    // GDAL VSI paths have no local filesystem meaning: canonical() would throw.
-    // Validate by direct prefix match against whitelisted roots (which are
-    // stored verbatim for /vsi entries).
+    // Local-backed VSI subdrivers embed a real local path, so the local
+    // blacklist applies to the operand (e.g. /vsisubfile/0_/etc/passwd or
+    // /vsizip//blacklisted/dir) even though the /vsi path itself has no
+    // local canonical form.
+    if (FilePathBlacklist::isBlacklistedPath(file_path)) {
+      throw std::runtime_error{"Access to file or directory path \"" + file_path +
+                               "\" is not allowed."};
+    }
+    const auto inner_path = vsi_embedded_local_path(file_path);
+    if (!inner_path.empty()) {
+      // The operand is a local path: its effective whitelist roots are the
+      // plain local roots plus the operands of same-scheme /vsi roots, so
+      // "/vsizip//allowed" authorizes local paths under "/allowed" only.
+      std::vector<std::string> inner_roots;
+      for (const auto& root_path : whitelisted_root_paths) {
+        if (!boost::istarts_with(root_path, "/vsi")) {
+          inner_roots.push_back(root_path);
+        } else if (boost::iequals(vsi_scheme(root_path), vsi_scheme(file_path))) {
+          const auto root_operand = vsi_embedded_local_path(root_path);
+          // A bare scheme root such as "/vsizip/" wraps the whole filesystem.
+          inner_roots.push_back(root_operand.empty() ? "/" : root_operand);
+        }
+      }
+      if (boost::istarts_with(inner_path, "/vsi")) {
+        // Nested wrapper (e.g. /vsizip//vsigzip//dir/file.gz): revalidate the
+        // embedded path against the same effective roots.
+        validate_expanded_file_path(inner_path, inner_roots);
+        return;
+      }
+      // Boundary match on the resolved operand so ".." segments cannot
+      // escape the whitelisted root (e.g. "/vsizip//allowed/../secret").
+      const auto resolved_inner = resolve_path(inner_path);
+      for (const auto& inner_root : inner_roots) {
+        if (!boost::istarts_with(inner_root, "/vsi") &&
+            path_matches_root(resolved_inner, resolve_path(inner_root))) {
+          return;
+        }
+      }
+      throw std::runtime_error{"File or directory path \"" + file_path +
+                               "\" is not whitelisted."};
+    }
+    // Remote-only scheme: no local operand exists. Match the scheme
+    // verbatim, then the remainder on a path boundary after lexical
+    // normalization, so "/vsis3/company-bucket" admits neither
+    // "/vsis3/company-bucket-evil" nor "/vsis3/company-bucket/../other".
     for (const auto& root_path : whitelisted_root_paths) {
-      if (boost::istarts_with(file_path, root_path)) {
+      if (!boost::istarts_with(root_path, "/vsi") ||
+          !boost::iequals(vsi_scheme(root_path), vsi_scheme(file_path))) {
+        continue;
+      }
+      const auto file_rest =
+          normalize_path(file_path.substr(vsi_scheme(file_path).size()));
+      const auto root_rest =
+          normalize_path(root_path.substr(vsi_scheme(root_path).size()));
+      if (path_matches_root(file_rest, root_rest)) {
         return;
       }
     }
@@ -845,6 +1008,11 @@ void validate_allowed_file_path(const std::string& file_path,
       get_expanded_file_paths(file_path, data_transfer_type);
   for (const auto& path : expanded_file_paths) {
     if (FilePathBlacklist::isBlacklistedPath(path)) {
+      if (boost::istarts_with(path, "/vsi")) {
+        // /vsi paths have no local canonical form; report the path verbatim.
+        throw std::runtime_error{"Access to file or directory path \"" + file_path +
+                                 "\" is not allowed."};
+      }
       const auto& canonical_file_path = boost::filesystem::canonical(file_path);
       if (canonical_file_path == boost::filesystem::absolute(file_path)) {
         throw std::runtime_error{"Access to file or directory path \"" + file_path +
@@ -940,10 +1108,28 @@ void FilePathBlacklist::addToBlacklist(const std::string& path) {
 }
 
 bool FilePathBlacklist::isBlacklistedPath(const std::string& path) {
-  if (blacklisted_paths_.empty() || boost::istarts_with(path, "/vsi")) {
+  if (blacklisted_paths_.empty()) {
     return false;
   }
-  const auto canonical_path = boost::filesystem::canonical(path).string();
+  std::string resolved_path;
+  if (boost::istarts_with(path, "/vsi")) {
+    // Local-backed VSI subdrivers wrap a real local path operand, so a raw
+    // /vsi exemption would let e.g. /vsisubfile/0_/etc/passwd or
+    // /vsizip//blacklisted/dir reach blacklisted files. Check the operand
+    // instead; remote-only schemes have no local operand and stay exempt.
+    const auto inner_path = vsi_embedded_local_path(path);
+    if (inner_path.empty()) {
+      return false;
+    }
+    if (boost::istarts_with(inner_path, "/vsi")) {
+      // Nested wrapper (e.g. /vsizip//vsigzip//etc/passwd.gz): peel layers
+      // until a local path remains.
+      return isBlacklistedPath(inner_path);
+    }
+    resolved_path = resolve_path(inner_path);
+  } else {
+    resolved_path = boost::filesystem::canonical(path).string();
+  }
   for (const auto& blacklisted_path : blacklisted_paths_) {
     std::string full_path;
     try {
@@ -957,7 +1143,7 @@ bool FilePathBlacklist::isBlacklistedPath(const std::string& path) {
        */
       full_path = boost::filesystem::absolute(blacklisted_path).string();
     }
-    if (boost::istarts_with(canonical_path, full_path)) {
+    if (boost::istarts_with(resolved_path, full_path)) {
       return true;
     }
   }
