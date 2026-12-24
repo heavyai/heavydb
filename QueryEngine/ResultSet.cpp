@@ -4489,6 +4489,32 @@ void ResultSet::radixSortOnCpu(
   }
 }
 
+std::pair<size_t, size_t> ResultSet::getOutputEntryRange(size_t max_rows) const {
+  const auto entries = entryCount();
+  if (!isTruncated() && (max_rows >= entries || max_rows >= rowCount())) {
+    return {0, entries};
+  }
+  const auto limit = keep_first_ ? std::min(max_rows, keep_first_) : max_rows;
+  // A sort permutation already contains only occupied entries.
+  const auto advance = [&](size_t pos, size_t rows) {
+    if (rows >= entries - pos) {
+      return entries;
+    }
+    if (!permutation_.empty()) {
+      return pos + rows;
+    }
+    while (pos < entries && rows) {
+      if (!isRowAtEmpty(pos)) {
+        --rows;
+      }
+      ++pos;
+    }
+    return pos;
+  };
+  const auto begin = advance(0, drop_first_);
+  return {begin, advance(begin, limit)};
+}
+
 size_t ResultSet::getLimit() const {
   return keep_first_;
 }
@@ -4510,7 +4536,10 @@ ResultSet::getUniqueStringsForDictEncodedTargetCol(const size_t col_idx) const {
 
 std::vector<ResultSet::UniqueStringsForDictEncodedTargetCol>
 ResultSet::getUniqueStringsForDictEncodedTargetCols(
-    const std::vector<size_t>& col_indices) const {
+    const std::vector<size_t>& col_indices,
+    const std::pair<size_t, size_t> range) const {
+  CHECK_LE(range.first, range.second);
+  CHECK_LE(range.second, entryCount());
   if (col_indices.empty()) {
     return {};
   }
@@ -4558,13 +4587,14 @@ ResultSet::getUniqueStringsForDictEncodedTargetCols(
     auto strings = proxy->getStrings(unique_ids);
     unique_strings.emplace_back(std::move(unique_ids), std::move(strings));
   };
-  const size_t num_entries = entryCount();
+  // Only output rows are guaranteed to have their deferred columns available.
+  const auto num_entries = range.second - range.first;
   if (!pipeline) {
     for (size_t i = 0; i < col_indices.size(); ++i) {
       const auto col = col_indices[i];
       targets_to_skip[col] = false;
       std::unordered_set<int32_t> ids;
-      for (size_t r = 0; r < num_entries; ++r) {
+      for (size_t r = range.first; r < range.second; ++r) {
         const auto row = getRowAtNoTranslations(r, targets_to_skip);
         if (!row.empty()) {
           collect_value(ids, row[col], null_values[i]);
@@ -4606,7 +4636,8 @@ ResultSet::getUniqueStringsForDictEncodedTargetCols(
           : size_t(1);
   std::vector<Interval<size_t>> intervals;
   intervals.reserve(worker_count);
-  for (const auto& interval : makeIntervals<size_t>(0, num_entries, worker_count)) {
+  for (const auto& interval :
+       makeIntervals<size_t>(range.first, range.second, worker_count)) {
     intervals.push_back(interval);
   }
   std::vector<StringIdsByColumn> string_id_segments(

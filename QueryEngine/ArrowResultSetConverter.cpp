@@ -719,8 +719,9 @@ std::shared_ptr<arrow::RecordBatch> ArrowResultSetConverter::getArrowBatch(
   // First, check if the result set is empty.
   // If so, we return an arrow result set that only
   // contains the schema (no record batch will be serialized).
-  if (results_->isEmpty()) {
-    return ARROW_RECORDBATCH_MAKE(schema, 0, result_columns);
+  if (top_n_ == 0 || results_->isEmpty()) {
+    ARROW_ASSIGN_OR_THROW(auto empty, arrow::RecordBatch::MakeEmpty(schema));
+    return empty;
   }
 
   if (results_->hasDeferredLazyFetchChunks()) {
@@ -736,9 +737,9 @@ std::shared_ptr<arrow::RecordBatch> ArrowResultSetConverter::getArrowBatch(
     results_->materializeDeferredLazyFetchColumnsForOutputRows(lazy_column_indices);
   }
 
-  const size_t entry_count = top_n_ < 0
-                                 ? results_->entryCount()
-                                 : std::min(size_t(top_n_), results_->entryCount());
+  const auto range = results_->getOutputEntryRange(
+      top_n_ < 0 ? results_->entryCount() : static_cast<size_t>(top_n_));
+  const auto entry_count = range.second - range.first;
 
   const auto col_count = results_->colCount();
   size_t row_count = 0;
@@ -764,7 +765,8 @@ std::shared_ptr<arrow::RecordBatch> ArrowResultSetConverter::getArrowBatch(
   }
   auto sparse_dictionary_values = [&] {
     auto timer = DEBUG_TIMER("collect sparse Arrow dictionaries");
-    return results_->getUniqueStringsForDictEncodedTargetCols(sparse_dictionary_columns);
+    return results_->getUniqueStringsForDictEncodedTargetCols(sparse_dictionary_columns,
+                                                              range);
   }();
   CHECK_EQ(sparse_dictionary_columns.size(), sparse_dictionary_values.size());
   std::vector<const ResultSet::UniqueStringsForDictEncodedTargetCol*>
@@ -825,7 +827,7 @@ std::shared_ptr<arrow::RecordBatch> ArrowResultSetConverter::getArrowBatch(
     const auto local_entry_count = end_entry - start_entry;
     size_t seg_row_count = 0;
     for (size_t i = start_entry; i < end_entry; ++i) {
-      auto row = results_->getRowAtNoTranslations(i, non_lazy_cols);
+      auto row = results_->getRowAtNoTranslations(range.first + i, non_lazy_cols);
       if (row.empty()) {
         continue;
       }
