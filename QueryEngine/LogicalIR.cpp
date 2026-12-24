@@ -447,24 +447,24 @@ llvm::Value* CodeGenerator::codegenIsNull(const Analyzer::UOper* uoper,
     char const* const fname = spatial_type::Codegen::pointIsNullFunctionName(ti);
     return cgen_state_->emitCall(fname, {operand_lv});
   }
-  // Constructor/GEOS-op output (GeoUOper/GeoBinOper): the leading llvm value
-  // is a malloc'd coords buffer pointer, not a chunk iterator, so the
-  // array_is_null path below would reinterpret coordinate bytes as a
-  // ChunkIter and dereference wild pointers (SIGSEGV). NULL input is
+  // Computed geo operands (GeoExpr/GeoUOper/GeoBinOper/GeoH3Oper/FunctionOper
+  // results): the leading llvm value is a coords buffer pointer, not a chunk
+  // iterator, so the array_is_null path below would reinterpret coordinate
+  // bytes as a ChunkIter and dereference wild pointers (SIGSEGV). NULL is
   // propagated by the Geos_Wkb* entries as a nullptr result_coords buffer —
-  // detect that marker directly. GeoOperator outputs keep their dedicated
-  // nullcheck codegen (POINT handled above); any other computed-geo class
-  // without a null channel still folds to false.
+  // detect that marker directly. POINT GeoOperator outputs keep their
+  // dedicated sentinel check above.
   if (ti.is_geometry() &&
-      (dynamic_cast<const Analyzer::GeoUOper*>(operand) ||
-       dynamic_cast<const Analyzer::GeoBinOper*>(operand))) {
+      (dynamic_cast<const Analyzer::GeoExpr*>(operand) ||
+       dynamic_cast<const Analyzer::GeoUOper*>(operand) ||
+       dynamic_cast<const Analyzer::GeoBinOper*>(operand) ||
+       dynamic_cast<const Analyzer::GeoH3Oper*>(operand) ||
+       dynamic_cast<const Analyzer::FunctionOper*>(operand))) {
     if (operand_lv->getType()->isPointerTy()) {
-      return cgen_state_->ir_builder_.CreateICmpEQ(
-          operand_lv, llvm::Constant::getNullValue(operand_lv->getType()));
+      return cgen_state_->ir_builder_.CreateIsNull(operand_lv);
     }
-    return llvm::ConstantInt::get(get_int_type(1, cgen_state_->context_), 0);
-  }
-  if (ti.is_geometry() && dynamic_cast<const Analyzer::GeoOperator*>(operand)) {
+    // A non-pointer computed-geo lv has no null channel; fold to false
+    // rather than falling into the chunk-iterator path below.
     return llvm::ConstantInt::get(get_int_type(1, cgen_state_->context_), 0);
   }
   if (ti.is_array() || ti.is_geometry()) {

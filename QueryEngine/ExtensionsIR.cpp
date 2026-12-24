@@ -728,22 +728,47 @@ llvm::Value* CodeGenerator::codegenFunctionOperNullArg(
       continue;
     }
 #ifdef ENABLE_GEOS
-    // If geo arg is coming from geos, skip the null check, assume it's a valid geo
     if (arg_ti.is_geometry()) {
-      auto* coords_load = llvm::dyn_cast<llvm::LoadInst>(orig_arg_lvs[i]);
-      if (coords_load) {
+      // Computed geo operands arrive as raw pointers (load/phi/alloca), not
+      // chunk iterators: check the value's own null encoding directly.
+      auto* arg_lv = orig_arg_lvs[j];
+      const bool is_ptr_typed =
+          arg_lv->getType()->isPointerTy() &&
+          arg_lv->getType()->getPointerElementType()->isSingleValueType() &&
+          (llvm::isa<llvm::LoadInst>(arg_lv) || llvm::isa<llvm::PHINode>(arg_lv) ||
+           llvm::isa<llvm::AllocaInst>(arg_lv));
+      if (is_ptr_typed) {
+        llvm::Value* is_null_lv{nullptr};
+        if (arg_ti.get_type() == kPOINT) {
+          auto* point_ty = arg_ti.get_compression() == kENCODING_GEOINT
+                               ? llvm::Type::getInt32PtrTy(cgen_state_->context_)
+                               : llvm::Type::getDoublePtrTy(cgen_state_->context_);
+          if (arg_lv->getType() != point_ty) {
+            arg_lv = cgen_state_->ir_builder_.CreateBitCast(arg_lv, point_ty);
+          }
+          is_null_lv = cgen_state_->emitExternalCall(
+              arg_ti.get_compression() == kENCODING_GEOINT ? "point_int32_is_null"
+                                                           : "point_double_is_null",
+              get_int_type(1, cgen_state_->context_),
+              {arg_lv});
+        } else {
+          is_null_lv = cgen_state_->ir_builder_.CreateIsNull(arg_lv);
+        }
+        one_arg_null =
+            cgen_state_->ir_builder_.CreateOr(one_arg_null, is_null_lv);
         continue;
       }
-    }
-#endif
-    if (arg_ti.is_geometry()) {
       auto* coords_alloca = llvm::dyn_cast<llvm::AllocaInst>(orig_arg_lvs[j]);
       auto* coords_phi = llvm::dyn_cast<llvm::PHINode>(orig_arg_lvs[j]);
       if (coords_alloca || coords_phi) {
         // TODO: null check dynamically generated geometries
         continue;
       }
+      if (llvm::isa<llvm::LoadInst>(orig_arg_lvs[j])) {
+        continue;
+      }
     }
+#endif
     if (arg_ti.is_text_encoding_dict()) {
       one_arg_null = cgen_state_->ir_builder_.CreateOr(
           one_arg_null, codegenIsNullNumber(orig_arg_lvs[j], arg_ti));

@@ -243,7 +243,11 @@ std::vector<llvm::Value*> CodeGenerator::codegenGeoUOper(
   // Deal with unary geo predicates
   if (geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kISEMPTY ||
       geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kISVALID) {
-    return codegenGeosPredicateCall(func, argument_list, co);
+    return codegenGeosPredicateCallChecked(
+        func,
+        argument_list,
+        {{argument_list[2], geo_expr->getTypeInfo0()}},
+        co);
   }
 
   if (geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kCONVEXHULL ||
@@ -454,12 +458,22 @@ std::vector<llvm::Value*> CodeGenerator::codegenGeoBinOper(
     // whose ABI has no pattern slot).
     func = "Geos_Wkb_Wkb_RelatePattern"s;
     argument_list.emplace_back(cgen_state_->addStringConstant(relate_pattern));
-    return codegenGeosPredicateCall(func, argument_list, co);
+    return codegenGeosPredicateCallChecked(
+        func,
+        argument_list,
+        {{argument_list[2], geo_expr->getTypeInfo0()},
+         {arg1_list[1], geo_expr->getTypeInfo1()}},
+        co);
   }
 
   // Deal with binary geo predicates
   if (is_binary_predicate) {
-    return codegenGeosPredicateCall(func, argument_list, co);
+    return codegenGeosPredicateCallChecked(
+        func,
+        argument_list,
+        {{argument_list[2], geo_expr->getTypeInfo0()},
+         {arg1_list[1], geo_expr->getTypeInfo1()}},
+        co);
   }
 
   // geo x geo -> scalar ops (ST_LineLocatePoint fraction)
@@ -665,6 +679,56 @@ std::vector<llvm::Value*> CodeGenerator::codegenGeosScalarCall(
   return {res};
 }
 
+std::vector<llvm::Value*> CodeGenerator::codegenGeosPredicateCallChecked(
+    const std::string& func,
+    std::vector<llvm::Value*> argument_list,
+    const std::vector<std::pair<llvm::Value*, SQLTypeInfo>>& operand_checks,
+    const CompilationOptions& co) {
+  // A NULL geo operand yields NULL, never enters the runtime: varlen and
+  // computed geo encode NULL as a null coords pointer, fixed-size POINT
+  // encodes it as null-sentinel coords.
+  auto& builder = cgen_state_->ir_builder_;
+  llvm::Value* any_operand_null{nullptr};
+  for (const auto& [coords_ptr, operand_ti] : operand_checks) {
+    if (operand_ti.get_notnull()) {
+      continue;
+    }
+    llvm::Value* operand_null = builder.CreateIsNull(coords_ptr);
+    if (operand_ti.get_type() == kPOINT) {
+      operand_null = builder.CreateOr(
+          operand_null,
+          cgen_state_->emitExternalCall("point_double_is_null",
+                                        llvm::Type::getInt1Ty(cgen_state_->context_),
+                                        {coords_ptr}));
+    }
+    any_operand_null = any_operand_null
+                           ? builder.CreateOr(any_operand_null, operand_null)
+                           : operand_null;
+  }
+  if (!any_operand_null) {
+    return codegenGeosPredicateCall(func, argument_list, co);
+  }
+  auto* const operand_null_bb = llvm::BasicBlock::Create(
+      cgen_state_->context_, "geo_pred_null", cgen_state_->current_func_);
+  auto* const call_bb = llvm::BasicBlock::Create(
+      cgen_state_->context_, "geo_pred_call", cgen_state_->current_func_);
+  auto* const merge_bb = llvm::BasicBlock::Create(
+      cgen_state_->context_, "geo_pred_merge", cgen_state_->current_func_);
+  builder.CreateCondBr(any_operand_null, operand_null_bb, call_bb);
+  builder.SetInsertPoint(operand_null_bb);
+  builder.CreateBr(merge_bb);
+  builder.SetInsertPoint(call_bb);
+  auto res_lvs = codegenGeosPredicateCall(func, argument_list, co);
+  auto* const call_exit_bb = builder.GetInsertBlock();
+  builder.CreateBr(merge_bb);
+  builder.SetInsertPoint(merge_bb);
+  auto* const result_phi = builder.CreatePHI(res_lvs.front()->getType(), 2);
+  result_phi->addIncoming(
+      cgen_state_->inlineIntNull(SQLTypeInfo(kBOOLEAN, false)), operand_null_bb);
+  result_phi->addIncoming(res_lvs.front(), call_exit_bb);
+  return {result_phi};
+}
+
 std::vector<llvm::Value*> CodeGenerator::codegenGeoConstructorCall(
     const std::string& func,
     const SQLTypes output_type,
@@ -744,7 +808,7 @@ std::vector<llvm::Value*> CodeGenerator::codegenGeoConstructorCall(
   }
 
   // Generate call to GEOS or H3 wrapper
-  cgen_state_->needs_geos_ = needs_geos;
+  cgen_state_->needs_geos_ |= needs_geos;
   auto status_lv = cgen_state_->emitExternalCall(
       func, llvm::Type::getInt1Ty(cgen_state_->context_), argument_list);
   // Need to check the status and throw an error if this call has failed.

@@ -83,6 +83,23 @@ class Centroid : public Codegen {
     // use the points array size argument for nullability
     llvm::Value* null_check_operand_lv{nullptr};
     if (is_nullable_) {
+      if (!dynamic_cast<const Analyzer::ColumnVar*>(operand)) {
+        // Computed operand: null is encoded in the coords pointer itself
+        // (null double*), not in its (constant) size LV.
+        auto* ptr_lv = operand_lvs[0];
+        CHECK(ptr_lv->getType()->isPointerTy());
+        auto* is_null = builder.CreateICmpEQ(
+            ptr_lv,
+            llvm::ConstantPointerNull::get(
+                llvm::cast<llvm::PointerType>(ptr_lv->getType())));
+        return std::make_tuple(
+            operand_lvs,
+            builder.CreateSelect(
+                is_null,
+                cgen_state->llInt(
+                    static_cast<int32_t>(inline_int_null_value<int32_t>())),
+                cgen_state->llInt(int32_t(0))));
+      }
       null_check_operand_lv = operand_lvs[1];
       if (null_check_operand_lv->getType() !=
           llvm::Type::getInt32Ty(cgen_state->context_)) {
