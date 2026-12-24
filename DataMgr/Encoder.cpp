@@ -335,10 +335,12 @@ void Encoder::writeMetadata(FILE* f) {
 void Encoder::copyMetadata(const Encoder* copy_from_encoder) {
   num_elems_ = copy_from_encoder->getNumElems();
   raster_tile_ = copy_from_encoder->getRasterTileInfo();
+  copyChunkStats(copy_from_encoder);
+  // Positional stats are copied after copyChunkStats because encoder overrides may
+  // invalidate positional stats while replacing element stats.
   positional_min_values_ = copy_from_encoder->getPositionalMinStats();
   positional_max_values_ = copy_from_encoder->getPositionalMaxStats();
   positional_stats_valid_ = copy_from_encoder->getPositionalStatsValid();
-  copyChunkStats(copy_from_encoder);
 }
 
 void Encoder::setMetadata(const ChunkMetadata& meta) {
@@ -348,6 +350,16 @@ void Encoder::setMetadata(const ChunkMetadata& meta) {
   positional_min_values_ = meta.positionalMin;
   positional_max_values_ = meta.positionalMax;
   positional_stats_valid_ = meta.positionalStatsValid;
+  if (positional_stats_valid_ &&
+      (positional_min_values_.size() != positional_max_values_.size() ||
+       (positional_min_values_.empty() && num_elems_ > 0))) {
+    // Positional stats are missing or inconsistent for a non-empty chunk. Do not
+    // allow future appends to build partial stats covering only the newly appended
+    // rows; degrade to conservative no-prune instead.
+    positional_stats_valid_ = false;
+    positional_min_values_.clear();
+    positional_max_values_.clear();
+  }
 }
 
 void Encoder::updatePositionalStats(const size_t position, const double value) {

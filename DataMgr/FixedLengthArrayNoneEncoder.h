@@ -218,6 +218,10 @@ class FixedLengthArrayNoneEncoder : public Encoder {
     elem_max = array_encoder->elem_max;
     has_nulls = array_encoder->has_nulls;
     initialized = array_encoder->initialized;
+    // copyChunkStats replaces element stats without recomputing positional stats;
+    // conservatively invalidate them in case this encoder is used outside
+    // copyMetadata (which re-copies positional stats right after this call).
+    invalidatePositionalStats();
   }
 
   void updateMetadata(int8_t* array) {
