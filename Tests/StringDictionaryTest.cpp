@@ -1838,6 +1838,42 @@ TEST_F(StringDictionaryProxyTest, SortedPermutation) {
   }
 }
 
+TEST_F(StringDictionaryProxyTest, SortShortStoredIdsRespectsVisibleGeneration) {
+  const DictRef ref(-1, 5);
+  auto dict =
+      std::make_shared<StringDictionary>(ref, "", true, false, g_cache_string_hash);
+  const auto z = dict->getOrAdd("z");
+  const auto a = dict->getOrAdd("a");
+  const auto aa = dict->getOrAdd("aa");
+  constexpr size_t capacity = sizeof(std::string) - sizeof(int32_t);
+  const auto fits = dict->getOrAdd(std::string(capacity, 'a'));
+  const auto exceeds = dict->getOrAdd(std::string(capacity + 1, 'a'));
+  const auto embedded_zero = dict->getOrAdd(std::string{"a\0b", 3});
+  StringDictionaryProxy reader(dict, ref, dict->storageEntryCount());
+  const auto later = dict->getOrAdd("b");
+  const auto transient = reader.getOrAddTransient(std::string_view{"c"});
+  const int32_t null_id = inline_int_null_value<int32_t>();
+  for (const auto special : {later,
+                             transient,
+                             StringDictionary::INVALID_STR_ID,
+                             null_id,
+                             exceeds,
+                             embedded_zero}) {
+    const std::vector<int32_t> original{z, aa, a, special};
+    auto ids = original;
+    EXPECT_FALSE(reader.trySortShortStoredIds(ids));
+    EXPECT_EQ(original, ids);
+  }
+  std::vector<int32_t> ids{z, aa, fits, a, aa};
+  ASSERT_TRUE(reader.trySortShortStoredIds(ids));
+  EXPECT_EQ((std::vector<int32_t>{a, aa, aa, fits, z}), ids);
+  EXPECT_FALSE(reader.isSortedPermutationCacheComplete());
+  StringDictionaryProxy live(dict, ref, -1);
+  ids = {z, later, a};
+  ASSERT_TRUE(live.trySortShortStoredIds(ids));
+  EXPECT_EQ((std::vector<int32_t>{a, later, z}), ids);
+}
+
 TEST_F(StringDictionaryProxyTest, ParallelSortedPermutationMatchesSerialUtf8) {
   ScopeGuard reset_parallel_mode = [original = g_enable_stringdict_parallel_sort] {
     g_enable_stringdict_parallel_sort = original;
@@ -1874,8 +1910,11 @@ TEST_F(StringDictionaryProxyTest, ParallelSortedPermutationMatchesSerialUtf8) {
     string_dict->getOrAddBulk(strings, string_ids.data());
     StringDictionaryProxy string_dict_proxy(
         string_dict, test_source_dict_key, string_dict->storageEntryCount());
+    auto stored_ids = string_ids;
+    EXPECT_TRUE(string_dict_proxy.trySortShortStoredIds(stored_ids));
     const auto permutation = string_dict_proxy.getSortedPermutation(false);
     std::sort(string_ids.begin(), string_ids.end(), permutation);
+    EXPECT_EQ(string_ids, stored_ids);
 
     std::vector<std::string> result;
     result.reserve(string_ids.size());

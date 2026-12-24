@@ -3754,6 +3754,21 @@ ResultSet::MaterializedSortBuffers<BUFFER_ITERATOR_TYPE>::
     local_string_ids.erase(std::unique(local_string_ids.begin(), local_string_ids.end()),
                            local_string_ids.end());
 
+    // The IDs are sorted, so a negative sentinel or transient would be first.
+    if (parallelize_local_sort &&
+        local_string_ids.size() >= auto_parallel_row_count_threshold &&
+        local_string_ids.front() >= 0 &&
+        string_dict_proxy->trySortShortStoredIds(local_string_ids)) {
+      MaterializedSortBuffersBase::DictionaryStringSortPermutation::LocalStringRankMap
+          ranks;
+      ranks.reserve(local_string_ids.size());
+      for (size_t i = 0; i < local_string_ids.size(); ++i) {
+        ranks.emplace(local_string_ids[i], static_cast<int32_t>(i));
+      }
+      return MaterializedSortBuffersBase::DictionaryStringSortPermutation(
+          std::move(ranks));
+    }
+
     std::vector<std::pair<std::string, int32_t>> local_strings(local_string_ids.size());
     const auto decode_local_strings = [&](const size_t begin, const size_t end) {
       for (size_t i = begin; i < end; ++i) {
