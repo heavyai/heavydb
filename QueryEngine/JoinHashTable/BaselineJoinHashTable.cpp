@@ -5,7 +5,10 @@
 
 #include "QueryEngine/JoinHashTable/BaselineJoinHashTable.h"
 
+#include <algorithm>
+#include <boost/functional/hash.hpp>
 #include <future>
+#include <string_view>
 
 #include "DataMgr/Allocators/CudaAllocator.h"
 #include "QueryEngine/CodeGenerator.h"
@@ -14,9 +17,26 @@
 #include "QueryEngine/ExpressionRewrite.h"
 #include "QueryEngine/JoinHashTable/BaselineHashTable.h"
 #include "QueryEngine/JoinHashTable/Builders/BaselineHashTableBuilder.h"
+#include "QueryEngine/JoinHashTable/JoinColumnFetchPolicy.h"
 #include "QueryEngine/JoinHashTable/PerfectJoinHashTable.h"
 #include "QueryEngine/JoinHashTable/Runtime/HashJoinKeyHandlers.h"
 #include "QueryEngine/JoinHashTable/Runtime/JoinHashTableGpuUtils.h"
+
+namespace {
+// Zero means the ordinary build-column representation suffices.
+int mixed_integer_key_width(const SQLTypeInfo& build, const SQLTypeInfo& probe) {
+  if (!build.is_integer() || !probe.is_integer() ||
+      build.get_logical_size() == probe.get_logical_size()) {
+    return 0;
+  }
+  return std::max({4, build.get_logical_size(), probe.get_logical_size()});
+}
+
+int64_t mixed_integer_key_null(const int width) {
+  CHECK(width == 4 || width == 8);
+  return width == 8 ? inline_int_null_value<int64_t>() : inline_int_null_value<int32_t>();
+}
+}  // namespace
 
 // let's only consider CPU hashtable recycler at this moment
 // todo (yoonmin): support GPU hashtable cache without regression
@@ -57,6 +77,8 @@ std::shared_ptr<BaselineJoinHashTable> BaselineJoinHashTable::getInstance(
       HashJoin::normalizeColumnPairs(condition.get(), executor->getTemporaryTables());
   const auto& inner_outer_cols = inner_outer_pairs.first;
   const auto& col_pairs_string_op_infos = inner_outer_pairs.second;
+  HashJoin::checkStringEncodingForHashJoin(
+      inner_outer_cols, executor, table_id_to_node_map);
   auto join_hash_table = std::shared_ptr<BaselineJoinHashTable>(
       new BaselineJoinHashTable(condition,
                                 join_type,
@@ -70,6 +92,41 @@ std::shared_ptr<BaselineJoinHashTable> BaselineJoinHashTable::getInstance(
                                 query_hints,
                                 hashtable_build_dag_map,
                                 table_id_to_node_map));
+  for (size_t i = 0; i < inner_outer_cols.size(); ++i) {
+    const auto width =
+        mixed_integer_key_width(inner_outer_cols[i].first->get_type_info(),
+                                inner_outer_cols[i].second->get_type_info());
+    if (width) {
+      auto& widths = join_hash_table->mixed_integer_key_widths_;
+      if (widths.empty()) {
+        widths.resize(inner_outer_cols.size());
+      }
+      widths[i] = width;
+    }
+    if (!inner_outer_cols[i].first->get_type_info().is_dict_encoded_string()) {
+      continue;
+    }
+    const auto marker = dictionary_join_marker(inner_outer_cols[i],
+                                               col_pairs_string_op_infos[i],
+                                               join_type,
+                                               executor,
+                                               table_id_to_node_map);
+    if (marker != DictionaryJoinMarker::Default) {
+      auto& markers = join_hash_table->dictionary_join_markers_;
+      if (markers.empty()) {
+        markers.resize(inner_outer_cols.size(), DictionaryJoinMarker::Default);
+      }
+      markers[i] = marker;
+      if (uses_logical_dictionary_empty(marker)) {
+        auto& local_keys = join_hash_table->query_local_dictionary_keys_;
+        if (local_keys.empty()) {
+          local_keys.resize(inner_outer_cols.size());
+        }
+        local_keys[i].probe_empty_id = dictionary_join_probe_empty_id(
+            inner_outer_cols[i], executor, table_id_to_node_map);
+      }
+    }
+  }
   try {
     join_hash_table->reify(hash_type);
   } catch (const HashJoinFail& e) {
@@ -83,7 +140,8 @@ std::shared_ptr<BaselineJoinHashTable> BaselineJoinHashTable::getInstance(
     throw HashJoinFail(std::string("Could not build hash tables for equijoin | ") +
                        e.what());
   } catch (const OutOfMemory& e) {
-    throw HashJoinFail(
+    join_hash_table->freeHashBufferMemory();
+    throw HashJoinOutOfMemory(
         std::string("Ran out of memory while building hash tables for equijoin | ") +
         e.what());
   } catch (const JoinHashTableTooBig& e) {
@@ -224,13 +282,15 @@ std::set<DecodedJoinHashBufferEntry> BaselineJoinHashTable::toSet(
 bool needs_dictionary_translation(
     const std::vector<InnerOuter>& inner_outer_pairs,
     const std::vector<InnerOuterStringOpInfos>& inner_outer_string_op_infos_pairs,
-    const Executor* executor) {
+    const Executor* executor,
+    const TableIdToNodeMap& table_id_to_node_map) {
   const auto num_col_pairs = inner_outer_pairs.size();
   CHECK_EQ(num_col_pairs, inner_outer_string_op_infos_pairs.size());
   for (size_t col_pair_idx = 0; col_pair_idx < num_col_pairs; ++col_pair_idx) {
     if (needs_dictionary_translation(inner_outer_pairs[col_pair_idx],
                                      inner_outer_string_op_infos_pairs[col_pair_idx],
-                                     executor)) {
+                                     executor,
+                                     table_id_to_node_map)) {
       return true;
     }
   }
@@ -294,10 +354,7 @@ void BaselineJoinHashTable::reifyWithLayout(const HashType layout) {
     return;
   }
 
-  const auto total_entries = 2 * query_info.getNumTuplesUpperBound();
-  if (total_entries > HashJoin::MAX_NUM_HASH_ENTRIES) {
-    throw TooManyHashEntries();
-  }
+  const auto total_entries = get_hash_join_table_slot_count(query_info, memory_level_);
 
   std::unordered_map<int, std::vector<Fragmenter_Namespace::FragmentInfo>>
       fragments_per_device;
@@ -371,8 +428,29 @@ void BaselineJoinHashTable::reifyWithLayout(const HashType layout) {
     }
   }
 
-  // register a mapping between cache key and input tables of the hash table
-  const auto invalid_cache_key =
+  // The same SQL operator can now build different physical keys, component by
+  // component. Apply the policy to both plan-derived and fallback cache keys.
+  if (!dictionary_join_markers_.empty()) {
+    for (auto& entry : hashtable_cache_key_) {
+      if (entry.second != EMPTY_HASHED_PLAN_DAG_KEY) {
+        for (const auto marker : dictionary_join_markers_) {
+          boost::hash_combine(entry.second, static_cast<int>(marker));
+        }
+      }
+    }
+  }
+  if (!mixed_integer_key_widths_.empty()) {
+    for (auto& [device, key] : hashtable_cache_key_) {
+      if (key != EMPTY_HASHED_PLAN_DAG_KEY) {
+        boost::hash_combine(key, std::string_view{"baseline-mixed-integer"});
+        boost::hash_range(
+            key, mixed_integer_key_widths_.begin(), mixed_integer_key_widths_.end());
+      }
+    }
+  }
+  // Equal transient IDs from different query owners need not name equal strings.
+  const bool invalid_cache_key =
+      !query_local_dictionary_keys_.empty() ||
       HashtableRecycler::isInvalidHashTableCacheKey(hashtable_cache_key_);
   if (!invalid_cache_key) {
     if (!shard_count) {
@@ -393,11 +471,35 @@ void BaselineJoinHashTable::reifyWithLayout(const HashType layout) {
   if (effective_memory_level == Data_Namespace::CPU_LEVEL) {
     std::unique_lock<std::mutex> str_proxy_translation_lock(str_proxy_translation_mutex_);
     if (str_proxy_translation_maps_.empty()) {
-      const auto composite_key_info = HashJoin::getCompositeKeyInfo(
-          inner_outer_pairs_, executor_, inner_outer_string_op_infos_pairs_);
+      auto composite_key_info =
+          HashJoin::getCompositeKeyInfo(inner_outer_pairs_,
+                                        executor_,
+                                        inner_outer_string_op_infos_pairs_,
+                                        &table_id_to_node_map_);
+      for (size_t i = 0; i < query_local_dictionary_keys_.size(); ++i) {
+        auto& local = query_local_dictionary_keys_[i];
+        const auto* src = static_cast<const StringDictionaryProxy*>(
+            composite_key_info.sd_inner_proxy_per_key[i]);
+        const auto* dst = static_cast<const StringDictionaryProxy*>(
+            composite_key_info.sd_outer_proxy_per_key[i]);
+        if (local.probe_empty_id == StringDictionary::INVALID_STR_ID || !src || !dst) {
+          continue;
+        }
+        // An earlier map for the same dictionaries may predate materialization
+        // or the new empty ID. Snapshot these keys after both domains are ready.
+        local.translation = std::make_unique<StringDictionaryProxy::IdMap>(
+            src->buildIntersectionTranslationMapToOtherProxy(dst, {}));
+        composite_key_info.sd_inner_proxy_per_key[i] = nullptr;
+        composite_key_info.sd_outer_proxy_per_key[i] = nullptr;
+      }
       str_proxy_translation_maps_ = HashJoin::translateCompositeStrDictProxies(
           composite_key_info, inner_outer_string_op_infos_pairs_, executor_);
       CHECK_EQ(str_proxy_translation_maps_.size(), inner_outer_pairs_.size());
+      for (size_t i = 0; i < query_local_dictionary_keys_.size(); ++i) {
+        if (const auto* map = query_local_dictionary_keys_[i].translation.get()) {
+          str_proxy_translation_maps_[i] = map;
+        }
+      }
     }
   }
 
@@ -407,9 +509,11 @@ void BaselineJoinHashTable::reifyWithLayout(const HashType layout) {
                                                 inner_outer_string_op_infos_pairs_,
                                                 getInnerTableId(inner_outer_pairs_));
   bool has_invalid_cached_hash_table = false;
+  const auto allow_full_cpu_hashtable_recycling =
+      allow_hashtable_recycling && getInnerTableId(inner_outer_pairs_).table_id >= 0;
   if (effective_memory_level == Data_Namespace::CPU_LEVEL &&
       HashJoin::canAccessHashTable(
-          allow_hashtable_recycling, invalid_cache_key, join_type_)) {
+          allow_full_cpu_hashtable_recycling, invalid_cache_key, join_type_)) {
     // build a hash table on CPU, and we have a chance to recycle the cached one if
     // available
     for (auto device_id : device_ids_) {
@@ -447,15 +551,41 @@ void BaselineJoinHashTable::reifyWithLayout(const HashType layout) {
 
   // we have no cached hash table for this qual
   // so, start building the hash table by fetching columns for devices
-  for (auto device_id : device_ids_) {
+  const auto fetch_columns = [this, &fragments_per_device](const int device_id) {
     DeviceAllocator* device_allocator{nullptr};
     if (memory_level_ == Data_Namespace::MemoryLevel::GPU_LEVEL) {
       device_allocator = executor_->getCudaAllocator(device_id);
       CHECK(device_allocator);
     }
-    const auto columns_for_device = fetchColumnsForDevice(
-        fragments_per_device[device_id], device_id, device_allocator);
-    columns_per_device.emplace(device_id, columns_for_device);
+    return fetchColumnsForDevice(
+        fragments_per_device.at(device_id), device_id, device_allocator);
+  };
+  if (device_ids_.size() == 1 ||
+      !can_fetch_join_columns_in_parallel(getInnerTableId(), effective_memory_level)) {
+    for (const auto device_id : device_ids_) {
+      columns_per_device.emplace(device_id, fetch_columns(device_id));
+    }
+  } else {
+    std::vector<std::future<std::pair<int, ColumnsForDevice>>> column_fetch_threads;
+    column_fetch_threads.reserve(device_ids_.size());
+    const auto parent_thread_local_ids = logger::thread_local_ids();
+    for (auto device_id : device_ids_) {
+      column_fetch_threads.push_back(std::async(
+          std::launch::async, [device_id, &fetch_columns, parent_thread_local_ids] {
+            logger::LocalIdsScopeGuard lisg = parent_thread_local_ids.setNewThreadId();
+            DEBUG_TIMER_NEW_THREAD(parent_thread_local_ids.thread_id_);
+            return std::make_pair(device_id, fetch_columns(device_id));
+          }));
+    }
+    for (auto& column_fetch_thread : column_fetch_threads) {
+      column_fetch_thread.wait();
+    }
+    for (auto& column_fetch_thread : column_fetch_threads) {
+      auto [device_id, columns_for_device] = column_fetch_thread.get();
+      const auto inserted =
+          columns_per_device.emplace(device_id, std::move(columns_for_device)).second;
+      CHECK(inserted);
+    }
   }
 
   auto hashtable_layout_type = layout;
@@ -565,6 +695,7 @@ std::pair<size_t, size_t> BaselineJoinHashTable::approximateTupleCount(
                                 join_columns_gpu,
                                 join_column_types_gpu,
                                 nullptr,
+                                nullptr,
                                 nullptr);
           const auto key_handler_gpu = transfer_flat_object_to_gpu(
               key_handler, *device_allocator, "Baseline hash join key handler");
@@ -631,12 +762,33 @@ ColumnsForDevice BaselineJoinHashTable::fetchColumnsForDevice(
                                               executor_,
                                               &column_cache_));
     const auto& ti = inner_col->get_type_info();
+    const auto marker = dictionary_join_markers_.empty()
+                            ? DictionaryJoinMarker::Default
+                            : dictionary_join_markers_[join_column_types.size()];
+    const auto physical_null = inline_fixed_encoding_null_val(ti);
+    // A stored empty is either the shared raw key or a value in the probe proxy.
+    // A logical build must skip SQL NULL, even for BW_EQ against a NOT NULL key.
+    const bool use_probe_empty = marker == DictionaryJoinMarker::StoredBuildLogicalProbe;
+    const bool match_marker = marker == DictionaryJoinMarker::MatchEmpty ||
+                              use_probe_empty ||
+                              (marker == DictionaryJoinMarker::Default && isBitwiseEq());
+    auto translated_null = physical_null;
+    if (use_probe_empty) {
+      translated_null =
+          query_local_dictionary_keys_[join_column_types.size()].probe_empty_id;
+    } else if (marker == DictionaryJoinMarker::MatchEmpty) {
+      translated_null = NULL_INT;
+    } else if (match_marker && !mixed_integer_key_widths_.empty() &&
+               mixed_integer_key_widths_[join_column_types.size()]) {
+      translated_null =
+          mixed_integer_key_null(mixed_integer_key_widths_[join_column_types.size()]);
+    }
     join_column_types.emplace_back(JoinColumnTypeInfo{static_cast<size_t>(ti.get_size()),
                                                       0,
                                                       0,
-                                                      inline_fixed_encoding_null_val(ti),
-                                                      isBitwiseEq(),
-                                                      0,
+                                                      physical_null,
+                                                      match_marker,
+                                                      translated_null,
                                                       get_join_column_type_kind(ti)});
   }
   return {join_columns, join_column_types, chunks_owner, join_bucket_info, malloc_owner};
@@ -678,6 +830,10 @@ size_t BaselineJoinHashTable::getKeyComponentWidth() const {
   // todo: relax the assumption that all keys have the same width
   // (i.e., 3 join keys having different integer types: (smallint, int, bigint)
   // current: 3 * 8 = 24 bytes / ideal: 2 + 4 + 8 = 14 bytes)
+  if (std::find(mixed_integer_key_widths_.begin(), mixed_integer_key_widths_.end(), 8) !=
+      mixed_integer_key_widths_.end()) {
+    return 8;
+  }
   for (const auto& inner_outer_pair : inner_outer_pairs_) {
     const auto inner_col = inner_outer_pair.first;
     const auto& inner_col_ti = inner_col->get_type_info();
@@ -695,8 +851,10 @@ size_t BaselineJoinHashTable::getKeyComponentCount() const {
 
 Data_Namespace::MemoryLevel BaselineJoinHashTable::getEffectiveMemoryLevel(
     const std::vector<InnerOuter>& inner_outer_pairs) const {
-  if (needs_dictionary_translation(
-          inner_outer_pairs, inner_outer_string_op_infos_pairs_, executor_)) {
+  if (needs_dictionary_translation(inner_outer_pairs,
+                                   inner_outer_string_op_infos_pairs_,
+                                   executor_,
+                                   table_id_to_node_map_)) {
     needs_dict_translation_ = true;
     return Data_Namespace::CPU_LEVEL;
   }
@@ -728,21 +886,23 @@ void BaselineJoinHashTable::copyCpuHashTableToGpu(
 StrProxyTranslationMapsPtrsAndOffsets decomposeStrDictTranslationMaps(
     const std::vector<const StringDictionaryProxy::IdMap*>& str_proxy_translation_maps) {
   StrProxyTranslationMapsPtrsAndOffsets translation_map_ptrs_and_offsets;
-  // First element of pair is vector of int32_t* pointing to translation map "vector"
-  // Second element of pair is vector of int32_t of min inner dictionary ids (offsets)
   const size_t num_translation_maps = str_proxy_translation_maps.size();
-  translation_map_ptrs_and_offsets.first.reserve(num_translation_maps);
-  translation_map_ptrs_and_offsets.second.reserve(num_translation_maps);
+  translation_map_ptrs_and_offsets.maps.reserve(num_translation_maps);
+  translation_map_ptrs_and_offsets.min_inner_elems.reserve(num_translation_maps);
+  translation_map_ptrs_and_offsets.max_inner_elems.reserve(num_translation_maps);
   for (const auto& str_proxy_translation_map : str_proxy_translation_maps) {
     if (str_proxy_translation_map) {
-      translation_map_ptrs_and_offsets.first.emplace_back(
+      translation_map_ptrs_and_offsets.maps.emplace_back(
           str_proxy_translation_map->data());
-      translation_map_ptrs_and_offsets.second.emplace_back(
+      translation_map_ptrs_and_offsets.min_inner_elems.emplace_back(
           str_proxy_translation_map->domainStart());
+      translation_map_ptrs_and_offsets.max_inner_elems.emplace_back(
+          str_proxy_translation_map->domainEnd());
     } else {
       // dummy values
-      translation_map_ptrs_and_offsets.first.emplace_back(nullptr);
-      translation_map_ptrs_and_offsets.second.emplace_back(0);
+      translation_map_ptrs_and_offsets.maps.emplace_back(nullptr);
+      translation_map_ptrs_and_offsets.min_inner_elems.emplace_back(0);
+      translation_map_ptrs_and_offsets.max_inner_elems.emplace_back(0);
     }
   }
   return translation_map_ptrs_and_offsets;
@@ -762,6 +922,7 @@ int BaselineJoinHashTable::initHashTableForDevice(
   decltype(std::chrono::steady_clock::now()) ts1, ts2;
   ts1 = std::chrono::steady_clock::now();
   auto allow_hashtable_recycling =
+      query_local_dictionary_keys_.empty() &&
       HashtableRecycler::isSafeToCacheHashtable(table_id_to_node_map_,
                                                 needs_dict_translation_,
                                                 inner_outer_string_op_infos_pairs_,
@@ -769,8 +930,11 @@ int BaselineJoinHashTable::initHashTableForDevice(
   if (effective_memory_level == Data_Namespace::CPU_LEVEL) {
     std::lock_guard<std::mutex> cpu_hash_table_buff_lock(cpu_hash_table_buff_mutex_);
 
-    const auto composite_key_info = HashJoin::getCompositeKeyInfo(
-        inner_outer_pairs_, executor_, inner_outer_string_op_infos_pairs_);
+    const auto composite_key_info =
+        HashJoin::getCompositeKeyInfo(inner_outer_pairs_,
+                                      executor_,
+                                      inner_outer_string_op_infos_pairs_,
+                                      &table_id_to_node_map_);
 
     CHECK(!join_columns.empty());
 
@@ -787,8 +951,9 @@ int BaselineJoinHashTable::initHashTableForDevice(
                           true,
                           &join_columns[0],
                           &join_column_types[0],
-                          &str_proxy_translation_map_ptrs_and_offsets.first[0],
-                          &str_proxy_translation_map_ptrs_and_offsets.second[0]);
+                          &str_proxy_translation_map_ptrs_and_offsets.maps[0],
+                          &str_proxy_translation_map_ptrs_and_offsets.min_inner_elems[0],
+                          &str_proxy_translation_map_ptrs_and_offsets.max_inner_elems[0]);
     err = builder.initHashTableOnCpu(&key_handler,
                                      composite_key_info,
                                      join_columns,
@@ -804,7 +969,9 @@ int BaselineJoinHashTable::initHashTableForDevice(
     auto hashtable_build_time =
         std::chrono::duration_cast<std::chrono::milliseconds>(ts2 - ts1).count();
     hash_table = getHashTableForDevice(device_id);
-    if (!err && allow_hashtable_recycling &&
+    const auto allow_full_cpu_hashtable_recycling =
+        allow_hashtable_recycling && getInnerTableId(inner_outer_pairs_).table_id >= 0;
+    if (!err && allow_full_cpu_hashtable_recycling &&
         hash_table->getHashTableBufferSize(ExecutorDeviceType::CPU) > 0) {
       // add ht-related items to cache iff we have a valid hashtable
       putHashTableOnCpuToCache(hashtable_cache_key_[device_id],
@@ -849,6 +1016,7 @@ int BaselineJoinHashTable::initHashTableForDevice(
                                                true,
                                                join_columns_gpu,
                                                join_column_types_gpu,
+                                               nullptr,
                                                nullptr,
                                                nullptr);
 
@@ -1026,8 +1194,44 @@ llvm::Value* BaselineJoinHashTable::codegenKey(const CompilationOptions& co) {
     }
     auto key_lv = HashJoin::codegenColOrStringOper(
         outer_col, inner_outer_string_op_infos_pairs_[i].second, code_generator, co);
-    const auto key_lv_ext =
-        LL_BUILDER.CreateSExt(key_lv, get_int_type(key_component_width * 8, LL_CONTEXT));
+    const auto key_type = get_int_type(key_component_width * 8, LL_CONTEXT);
+    if (!key_lv->getType()->isIntegerTy() ||
+        key_lv->getType()->getIntegerBitWidth() > key_type->getIntegerBitWidth()) {
+      throw std::runtime_error(
+          "Baseline hash join probe does not fit the selected key type");
+    }
+    auto key_lv_ext = LL_BUILDER.CreateSExt(key_lv, key_type);
+    // Sign extension preserves values, but not NULL when one integer type has
+    // a narrower sentinel. For EQ the build skips NULL; for BW_EQ it stores
+    // the same canonical NULL. A valid wide value equal to the narrow
+    // sentinel remains an ordinary key.
+    if (!mixed_integer_key_widths_.empty() && mixed_integer_key_widths_[i] &&
+        !outer_col->get_type_info().get_notnull()) {
+      const auto null = inline_int_null_val(outer_col->get_type_info());
+      const auto canonical = mixed_integer_key_null(mixed_integer_key_widths_[i]);
+      if (canonical != null) {
+        auto is_null = LL_BUILDER.CreateICmpEQ(
+            key_lv, llvm::ConstantInt::getSigned(key_lv->getType(), null));
+        key_lv_ext = LL_BUILDER.CreateSelect(
+            is_null, llvm::ConstantInt::getSigned(key_type, canonical), key_lv_ext);
+      }
+    }
+    if (!dictionary_join_markers_.empty() &&
+        dictionary_join_markers_[i] != DictionaryJoinMarker::Default &&
+        dictionary_join_markers_[i] != DictionaryJoinMarker::StoredBuildLogicalProbe) {
+      const auto marker = dictionary_join_probe_null(outer_col);
+      const auto lookup_key =
+          dictionary_join_markers_[i] == DictionaryJoinMarker::LogicalBuildStoredProbe
+              ? query_local_dictionary_keys_[i].probe_empty_id
+              : NULL_INT;
+      if (marker != lookup_key) {
+        // Change only the raw marker; e.g. a wide dictionary's 255 is a real ID.
+        const auto is_marker = LL_BUILDER.CreateICmpEQ(
+            key_lv_ext, llvm::ConstantInt::getSigned(key_type, marker));
+        key_lv_ext = LL_BUILDER.CreateSelect(
+            is_marker, llvm::ConstantInt::getSigned(key_type, lookup_key), key_lv_ext);
+      }
+    }
     LL_BUILDER.CreateStore(key_lv_ext, key_comp_dest_lv);
   }
   return key_buff_lv;

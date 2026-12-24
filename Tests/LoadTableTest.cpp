@@ -8,16 +8,21 @@
 #include <arrow/ipc/api.h>
 #include <arrow/ipc/writer.h>
 #include <gtest/gtest.h>
+#include <array>
 #include <boost/filesystem.hpp>
+#include <chrono>
+#include <future>
 
 #ifdef HAVE_AWS_S3
 #include "AwsHelpers.h"
 #include "DataMgr/HeavyDbAwsSdk.h"
-#include "Shared/ThriftTypesConvert.h"
 #endif  // HAVE_AWS_S3
 #include "Geospatial/ColumnNames.h"
 #include "Geospatial/GDAL.h"
+#include "LockMgr/LockMgr.h"
 #include "Shared/ArrowUtil.h"
+#include "Shared/ThriftTypesConvert.h"
+#include "Shared/scope.h"
 #include "Tests/DBHandlerTestHelpers.h"
 #include "Tests/TestHelpers.h"
 
@@ -109,6 +114,124 @@ TEST_F(LoadTableTest, AllColumnsNoGeo) {
   row.cols = {getSV("1"), getSV("s"), getSV("nns")};
   handler->load_table(session, "load_test", {row}, {});
   sqlAndCompareResult("SELECT * FROM load_test", {{i(1), "s", "nns"}});
+}
+
+TEST_F(LoadTableTest, ValidationDoesNotWaitForInsertLock) {
+  if (g_multi_instance) {
+    GTEST_SKIP() << "Multi-instance loads refresh dictionary state under the insert lock";
+  }
+  auto* handler = getDbHandlerAndSessionId().first;
+  const TSessionId session = getDbHandlerAndSessionId().second;
+  auto strings = nns_column;
+  strings.nulls.push_back(false);
+  strings.data.str_col.emplace_back("second");
+  const std::vector<TColumn> columns{strings, i1_column};
+  std::future<void> load;
+  std::future_status before_unlock;
+  {
+    const auto lock =
+        lockmgr::InsertDataLockMgr::getWriteLockForTable(getCatalog(), "load_test");
+    load = std::async(std::launch::async, [handler, session, &columns] {
+      handler->load_table_binary_columnar(session, "load_test", columns, {"nns", "i1"});
+    });
+    before_unlock = load.wait_for(std::chrono::seconds(10));
+  }
+  // Release before get() or any assertion: a regression must not strand the worker.
+  EXPECT_EQ(std::future_status::ready, before_unlock);
+  executeLambdaAndAssertPartialException([&] { load.get(); },
+                                         "Inconsistent number of rows in column i1");
+  sqlAndCompareResult("SELECT * FROM load_test", {});
+}
+
+TEST_F(LoadTableTest, ConcurrentDictionaryLoadsPreserveRows) {
+  auto* handler = getDbHandlerAndSessionId().first;
+  std::array<TSessionId, 2> sessions{getDbHandlerAndSessionId().second, {}};
+  handler->internal_connect(sessions[1], getCurrentUser().userName, getCatalog().name());
+  ScopeGuard disconnect = [&] { logout(sessions[1]); };
+  ASSERT_NE(sessions[0], sessions[1]);
+
+  const auto row = [&](const char* id, const char* value, const char* owner) {
+    TStringRow result;
+    result.cols = {getSV(id), getSV(value), getSV(owner)};
+    return result;
+  };
+  const std::array<std::vector<TStringRow>, 2> batches{
+      std::vector<TStringRow>{row("1", "common", "left"), row("2", "alpha", "left")},
+      std::vector<TStringRow>{row("3", "common", "right"), row("4", "beta", "right")}};
+
+  std::array<std::promise<void>, 2> ready;
+  std::array<std::future<void>, 2> loads;
+  // Destroy the promise before the futures if starting a worker throws.
+  std::promise<void> start;
+  const auto gate = start.get_future().share();
+  for (size_t i = 0; i < loads.size(); ++i) {
+    loads[i] = std::async(std::launch::async, [&, i, gate] {
+      ready[i].set_value();
+      gate.get();
+      handler->load_table(sessions[i], "load_test", batches[i], {});
+    });
+  }
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  for (auto& signal : ready) {
+    EXPECT_EQ(std::future_status::ready, signal.get_future().wait_until(deadline));
+  }
+  start.set_value();
+  for (auto& load : loads) {
+    load.get();
+  }
+  sqlAndCompareResult("SELECT i1, s, nns FROM load_test ORDER BY i1",
+                      {{i(1), "common", "left"},
+                       {i(2), "alpha", "left"},
+                       {i(3), "common", "right"},
+                       {i(4), "beta", "right"}});
+}
+
+TEST_F(LoadTableTest, DictionaryTelemetryCountsOnlyResidentOwners) {
+  sql("CREATE TABLE telemetry_owner(s TEXT ENCODING DICT(32))");
+  ScopeGuard drop = [&] { sql("DROP TABLE IF EXISTS telemetry_owner"); };
+  auto& catalog = getCatalog();
+  const auto* table = catalog.getMetadataForTable("telemetry_owner", false);
+  ASSERT_TRUE(table);
+  const int table_id = table->tableId;
+  const auto* column = catalog.getMetadataForColumn(table_id, "s");
+  ASSERT_TRUE(column);
+  const int dict_id = column->columnType.get_comp_param();
+  ASSERT_TRUE(catalog.getMetadataForDict(dict_id, false));
+  const auto resident = [&] {
+    const auto* descriptor = catalog.getMetadataForDict(dict_id, false);
+    std::lock_guard lock(*descriptor->string_dict_mutex);
+    return descriptor->stringDict;
+  };
+  const auto bytes = [] {
+    return Catalog_Namespace::SysCatalog::instance().getDictionaryCacheSize();
+  };
+  const auto cold = bytes();
+  ASSERT_FALSE(resident());  // Sampling must not load the dictionary.
+
+  sql("INSERT INTO telemetry_owner VALUES ('retained')");
+  const auto old = resident();
+  ASSERT_TRUE(old);
+  EXPECT_EQ(cold + old->computeCacheSize(), bytes());
+  {
+    auto lock = lockmgr::TableDataLockMgr::getWriteLockForTable(
+        ChunkKey{catalog.getDatabaseId(), table_id});
+    catalog.invalidateCachesForTable(table_id);
+  }
+  const auto current = resident();
+  ASSERT_TRUE(current);
+  ASSERT_NE(old, current);
+  const auto reloaded = bytes();
+  EXPECT_EQ(cold + current->computeCacheSize(), reloaded);
+
+  const std::vector<std::string> expected{"retained"};
+  const auto old_size = old->computeCacheSize();
+  EXPECT_EQ(expected, old->copyStrings());
+  EXPECT_GT(old->computeCacheSize(), old_size);
+  EXPECT_EQ(reloaded, bytes());
+  const auto current_size = current->computeCacheSize();
+  EXPECT_EQ(expected, current->copyStrings());
+  ASSERT_GT(current->computeCacheSize(), current_size);
+  EXPECT_EQ(reloaded + (current->computeCacheSize() - current_size), bytes());
 }
 
 TEST_F(LoadTableTest, AllColumns) {
@@ -1127,7 +1250,7 @@ class ThriftDetectServerPrivilegeTest : public DBHandlerTestFixture {
     }
     oss << "\n";
     for (const auto& tct : thrift_result.row_set.row_desc) {
-      oss << type_info_from_thrift(tct.col_type).get_type_name();
+      oss << thrift_to_name(tct.col_type);
     }
     oss << "\n";
     for (const auto& row : thrift_result.row_set.rows) {
@@ -1139,17 +1262,9 @@ class ThriftDetectServerPrivilegeTest : public DBHandlerTestFixture {
     oss << "\nCREATE TABLE your_table_name(";
     for (size_t i = 0; i < thrift_result.row_set.row_desc.size(); ++i) {
       const auto tct = thrift_result.row_set.row_desc[i];
-      oss << (i ? ", " : "") << tct.col_name << " "
-          << type_info_from_thrift(tct.col_type).get_type_name();
-      if (type_info_from_thrift(tct.col_type).is_string()) {
+      oss << (i ? ", " : "") << tct.col_name << " " << thrift_to_name(tct.col_type);
+      if (!tct.col_type.is_array && tct.col_type.type == TDatumType::STR) {
         oss << " ENCODING DICT";
-      }
-      if (type_info_from_thrift(tct.col_type).is_array()) {
-        oss << "[";
-        if (type_info_from_thrift(tct.col_type).get_size() > 0) {
-          oss << type_info_from_thrift(tct.col_type).get_size();
-        }
-        oss << "]";
       }
     }
     oss << ");\n";
@@ -1562,6 +1677,9 @@ class ThriftDetectGeoFileTest : public DBHandlerTestFixture {
     ASSERT_EQ(row_set.row_desc[0].col_type.type, TDatumType::STR);
     ASSERT_EQ(row_set.row_desc[0].col_type.encoding, TEncodingType::type::DICT);
     ASSERT_EQ(row_set.row_desc[0].col_type.comp_param, 0);
+    // Detection proposes an encoding before the table or dictionary exists.
+    EXPECT_FALSE(row_set.row_desc[0].col_type.__isset.dict_key);
+    EXPECT_EQ("TEXT", thrift_to_name(row_set.row_desc[0].col_type));
 
     ASSERT_EQ(row_set.row_desc[1].col_name, "test_mls");
     ASSERT_EQ(row_set.row_desc[1].col_type.type, TDatumType::STR);
@@ -1572,6 +1690,8 @@ class ThriftDetectGeoFileTest : public DBHandlerTestFixture {
     ASSERT_EQ(row_set.row_desc[2].col_type.type, TDatumType::MULTILINESTRING);
     ASSERT_EQ(row_set.row_desc[2].col_type.encoding, TEncodingType::type::GEOINT);
     ASSERT_EQ(row_set.row_desc[2].col_type.comp_param, 32);
+    EXPECT_EQ("GEOMETRY(MULTILINESTRING, 4326)",
+              thrift_to_name(row_set.row_desc[2].col_type));
   }
 };
 

@@ -25,6 +25,7 @@
 #include "DataMgr/ForeignStorage/ForeignTableRefresh.h"
 #include "LockMgr/LockMgr.h"
 #include "Parser/ParserNode.h"
+#include "Shared/JsonUtils.h"
 #include "Shared/StringTransform.h"
 #include "Shared/SysDefinitions.h"
 #include "ThriftHandler/QueryAuth.h"
@@ -492,6 +493,7 @@ const rapidjson::Value* extractFilters(const rapidjson::Value& payload) {
   }
   return filters;
 }
+
 }  // namespace
 
 DdlCommandExecutor::DdlCommandExecutor(
@@ -1844,8 +1846,8 @@ ExecutionResult ShowCreateTableCommand::execute(bool read_only_mode) {
     auto calcite_mgr = catalog.getCalciteMgr();
     const auto calciteQueryParsingOption =
         calcite_mgr->getCalciteQueryParsingOption(true, false, false);
-    const auto calciteOptimizationOption =
-        calcite_mgr->getCalciteOptimizationOption(false, g_enable_watchdog, {});
+    const auto calciteOptimizationOption = calcite_mgr->getCalciteOptimizationOption(
+        false, g_enable_watchdog, {}, false, false);
     auto result = calcite_mgr->process(query_state_proxy,
                                        td->viewSQL,
                                        calciteQueryParsingOption,
@@ -3248,12 +3250,15 @@ void AlterTableAlterColumnCommand::alterColumn() {
   }
 
   Parser::check_alter_table_privilege(*session_ptr_, td);
+  td->checkStorageCompressionWriteAllowed();
 
   for (const auto& coldef : columns) {
     const auto& column_name = *coldef.get_column_name();
-    if (catalog.getMetadataForColumn(td->tableId, column_name) == nullptr) {
+    const auto cd = catalog.getMetadataForColumn(td->tableId, column_name);
+    if (!cd) {
       throw std::runtime_error("Column " + column_name + " does not exist.");
     }
+    catalog.validateColumnConstraintDependencies(td, cd, "alter");
   }
 
   CHECK(td->fragmenter);
@@ -3330,25 +3335,76 @@ ExecutionResult AlterTableCommand::execute(bool read_only_mode) {
 
   } else if (type == "ALTER_COLUMN") {
     return AlterTableAlterColumnCommand{ddl_data_, session_ptr_}.execute(read_only_mode);
+  } else if (type == "ADD_CONSTRAINT") {
+    if (!ddl_payload.HasMember("constraintData") ||
+        !ddl_payload["constraintData"].IsArray()) {
+      throw std::runtime_error("ALTER TABLE ADD CONSTRAINT is missing constraint data.");
+    }
+    if (ddl_payload["constraintData"].GetArray().Size() != size_t(1)) {
+      throw std::runtime_error(
+          "ALTER TABLE ADD supports one table constraint at a time.");
+    }
+
+    const auto execute_write_lock = legacylockmgr::getExecuteWriteLock();
+    auto& catalog = session_ptr_->getCatalog();
+    const auto td_with_lock =
+        lockmgr::TableSchemaLockContainer<lockmgr::WriteLock>::acquireTableDescriptor(
+            catalog, tableName, false);
+    const auto td = td_with_lock();
+    if (!td) {
+      throw std::runtime_error("Table " + tableName + " does not exist.");
+    }
+    Parser::check_alter_table_privilege(*session_ptr_, td);
+    validate_table_type(td, ddl_utils::TableType::TABLE, "ALTER");
+    catalog.validateConstraintOwner(td);
+    const auto constraint =
+        Parser::table_constraint_from_json(*ddl_payload["constraintData"].Begin());
+    Parser::check_foreign_key_privilege(*session_ptr_, tableName, constraint);
+    catalog.addTableConstraint(td, constraint);
+    return {};
+  } else if (type == "DROP_CONSTRAINT") {
+    if (!ddl_payload.HasMember("constraintName") ||
+        !ddl_payload["constraintName"].IsString()) {
+      throw std::runtime_error(
+          "ALTER TABLE DROP CONSTRAINT is missing a constraint name.");
+    }
+
+    const auto execute_write_lock = legacylockmgr::getExecuteWriteLock();
+    auto& catalog = session_ptr_->getCatalog();
+    const auto td_with_lock =
+        lockmgr::TableSchemaLockContainer<lockmgr::WriteLock>::acquireTableDescriptor(
+            catalog, tableName, false);
+    const auto td = td_with_lock();
+    if (!td) {
+      throw std::runtime_error("Table " + tableName + " does not exist.");
+    }
+    Parser::check_alter_table_privilege(*session_ptr_, td);
+    validate_table_type(td, ddl_utils::TableType::TABLE, "ALTER");
+    catalog.validateConstraintOwner(td);
+    catalog.dropTableConstraint(td, json_str(ddl_payload["constraintName"]));
+    return {};
   } else if (type == "ADD_COLUMN") {
     CHECK(ddl_payload.HasMember("columnData"));
     CHECK(ddl_payload["columnData"].IsArray());
 
-    // New Columns go into this list
-    std::list<Parser::ColumnDef*>* table_element_list_ =
-        new std::list<Parser::ColumnDef*>;
-
+    // Reject table-level elements before allocating column definitions.
     const auto elements = ddl_payload["columnData"].GetArray();
     for (const auto& element : elements) {
       CHECK(element.IsObject());
       CHECK(element.HasMember("type"));
-      if (json_str(element["type"]) == "SQL_COLUMN_DECLARATION") {
-        auto col_def = Parser::column_from_json(element);
-        table_element_list_->emplace_back(col_def.release());
-      } else {
-        LOG(FATAL) << "Unsupported element type for ALTER TABLE: "
-                   << element["type"].GetString();
+      if (json_str(element["type"]) != "SQL_COLUMN_DECLARATION") {
+        throw std::runtime_error(
+            "ALTER TABLE ADD COLUMN does not support table constraints or storage "
+            "directives.");
       }
+    }
+
+    // New Columns go into this list
+    std::list<Parser::ColumnDef*>* table_element_list_ =
+        new std::list<Parser::ColumnDef*>;
+    for (const auto& element : elements) {
+      auto col_def = Parser::column_from_json(element);
+      table_element_list_->emplace_back(col_def.release());
     }
 
     std::unique_ptr<Parser::DDLStmt>(
@@ -3380,35 +3436,39 @@ ExecutionResult AlterTableCommand::execute(bool read_only_mode) {
     CHECK(ddl_payload.HasMember("options"));
     const auto& options = ddl_payload["options"];
     if (options.IsObject()) {
+      if (options.MemberCount() > 1) {
+        throw std::runtime_error("ALTER TABLE can set only one table option at a time.");
+      }
       for (auto itr = options.MemberBegin(); itr != options.MemberEnd(); ++itr) {
-        std::string* option_name = new std::string(json_str(itr->name));
-        Parser::Literal* literal_value;
-        if (itr->value.IsString()) {
-          std::string literal_string = json_str(itr->value);
-
-          // iff this string can be converted to INT
-          //   ... do so because it is necessary for AlterTableParamStmt
-          std::size_t sz;
-          int iVal = std::stoi(literal_string, &sz);
-          if (sz == literal_string.size()) {
-            literal_value = new Parser::IntLiteral(iVal);
-          } else {
-            literal_value = new Parser::StringLiteral(&literal_string);
+        const auto option_name = json_str(itr->name);
+        const auto is_policy = boost::iequals(option_name, "STORAGE_COMPRESSION") ||
+                               boost::iequals(option_name, "STORAGE_METADATA");
+        std::unique_ptr<Parser::Literal> literal_value;
+        if (is_policy && (itr->value.IsString() || itr->value.IsBool())) {
+          const auto value = itr->value.IsString()
+                                 ? json_str(itr->value)
+                                 : (itr->value.GetBool() ? "true" : "false");
+          literal_value = std::make_unique<Parser::StringLiteral>(new std::string(value));
+        } else if (itr->value.IsString()) {
+          const auto value = json_str(itr->value);
+          size_t consumed;
+          const int number = std::stoi(value, &consumed);
+          if (consumed != value.size()) {
+            throw std::runtime_error("Expected integer value for " + option_name);
           }
+          literal_value = std::make_unique<Parser::IntLiteral>(number);
         } else if (itr->value.IsInt() || itr->value.IsInt64()) {
-          literal_value = new Parser::IntLiteral(json_i64(itr->value));
+          literal_value = std::make_unique<Parser::IntLiteral>(json_i64(itr->value));
         } else if (itr->value.IsNull()) {
-          literal_value = new Parser::NullLiteral();
+          literal_value = std::make_unique<Parser::NullLiteral>();
         } else {
-          throw std::runtime_error("Unable to handle literal for " + *option_name);
+          throw std::runtime_error("Unable to handle literal for " + option_name);
         }
-        CHECK(literal_value);
 
-        Parser::NameValueAssign* nv =
-            new Parser::NameValueAssign(option_name, literal_value);
-        std::unique_ptr<Parser::DDLStmt>(
-            new Parser::AlterTableParamStmt(new std::string(tableName), nv))
-            ->execute(*session_ptr_, read_only_mode);
+        auto* nv = new Parser::NameValueAssign(new std::string(option_name),
+                                               literal_value.release());
+        Parser::AlterTableParamStmt(new std::string(tableName), nv)
+            .execute(*session_ptr_, read_only_mode);
         return {};
       }
     } else {

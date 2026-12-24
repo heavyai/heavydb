@@ -28,6 +28,10 @@ class GpuCudaBufferMgr : public BufferMgr {
   ~GpuCudaBufferMgr() override;
 
  private:
+  void fetchFromParent(const ChunkKey& key, AbstractBuffer* dest, size_t size) override;
+  void fetchBatchFromParent(
+      const std::vector<Data_Namespace::BufferFetchRequest>& requests,
+      const std::vector<AbstractBuffer*>& destinations) override;
   void addSlab(const size_t slab_size) override;
   void freeAllMem() override;
   Buffer* createBuffer(BufferList::iterator seg_it, size_t page_size) override;

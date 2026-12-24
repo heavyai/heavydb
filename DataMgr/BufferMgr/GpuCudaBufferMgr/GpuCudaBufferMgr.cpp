@@ -6,10 +6,37 @@
 #include "DataMgr/BufferMgr/GpuCudaBufferMgr/GpuCudaBufferMgr.h"
 
 #include "CudaMgr/CudaMgr.h"
+#include "DataMgr/BufferMgr/CpuBufferMgr/CpuBufferMgr.h"
 #include "DataMgr/BufferMgr/GpuCudaBufferMgr/GpuCudaBuffer.h"
 #include "Logger/Logger.h"
 
+extern bool g_enable_gpu_input_cpu_buffer_bypass;
+
 namespace Buffer_Namespace {
+
+void GpuCudaBufferMgr::fetchFromParent(const ChunkKey& key,
+                                       AbstractBuffer* dest,
+                                       size_t size) {
+  if (g_enable_gpu_input_cpu_buffer_bypass) {
+    if (auto* cpu = dynamic_cast<CpuBufferMgr*>(getParentMgr())) {
+      cpu->fetchBufferBypassingCpuPool(key, dest, size);
+      return;
+    }
+  }
+  BufferMgr::fetchFromParent(key, dest, size);
+}
+
+void GpuCudaBufferMgr::fetchBatchFromParent(
+    const std::vector<Data_Namespace::BufferFetchRequest>& requests,
+    const std::vector<AbstractBuffer*>& destinations) {
+  if (g_enable_gpu_input_cpu_buffer_bypass) {
+    if (auto* cpu = dynamic_cast<CpuBufferMgr*>(getParentMgr())) {
+      cpu->fetchBuffersBypassingCpuPool(requests, destinations);
+      return;
+    }
+  }
+  BufferMgr::fetchBatchFromParent(requests, destinations);
+}
 
 GpuCudaBufferMgr::GpuCudaBufferMgr(const int device_id,
                                    const size_t max_buffer_pool_size,
@@ -30,8 +57,10 @@ GpuCudaBufferMgr::GpuCudaBufferMgr(const int device_id,
 
 GpuCudaBufferMgr::~GpuCudaBufferMgr() {
   try {
-    cuda_mgr_->synchronizeDevices();
-    freeAllMem();
+    if (!slabs_.empty()) {
+      cuda_mgr_->synchronizeDevices();
+      freeAllMem();
+    }
 #ifdef HAVE_CUDA
   } catch (const CudaMgr_Namespace::CudaErrorException& e) {
     if (e.getStatus() == CUDA_ERROR_DEINITIALIZED) {
@@ -49,7 +78,7 @@ void GpuCudaBufferMgr::addSlab(const size_t slab_size) {
   try {
     slabs_.back() =
         cuda_mgr_->allocateDeviceMem(slab_size, device_id_, /* is_slab */ true);
-  } catch (std::runtime_error& error) {
+  } catch (const std::exception& error) {
     slabs_.resize(slabs_.size() - 1);
     throw FailedToCreateSlab(slab_size);
   }

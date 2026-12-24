@@ -9,6 +9,9 @@
 
 #include "DataMgr/Allocators/ArenaAllocator.h"
 
+#include <memory>
+#include <vector>
+
 namespace CudaMgr_Namespace {
 class CudaMgr;
 }
@@ -36,12 +39,17 @@ class CpuBufferMgr : public BufferMgr {
     initializeMem();
   }
 
-  ~CpuBufferMgr() override {
-    /* the destruction of the allocator automatically frees all memory */
-  }
+  ~CpuBufferMgr() override;
 
   inline MgrType getMgrType() override { return CPU_MGR; }
   inline std::string getStringMgrType() override { return ToString(CPU_MGR); }
+
+  void fetchBufferBypassingCpuPool(const ChunkKey& key,
+                                   AbstractBuffer* dest_buffer,
+                                   const size_t num_bytes = 0);
+  void fetchBuffersBypassingCpuPool(
+      const std::vector<Data_Namespace::BufferFetchRequest>& requests,
+      const std::vector<AbstractBuffer*>& dest_buffers);
 
   // Used for testing.
   void setAllocator(std::unique_ptr<DramArena> allocator) {

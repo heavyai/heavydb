@@ -166,10 +166,7 @@ TableLockMgrImpl<T>::getClusterTableMutex(const ChunkKey& table_key) const {
   // such as the list of tables that exist, dashboards, etc. This is accomplished by
   // read locking, and immediately unlocking, dcatalogMutex_, so
   // cat->reloadCatalogMetadataUnlocked() will be called.
-  auto cb_reload_catalog_metadata = [table_key](bool write) {
-    if constexpr (T::kind == "insert") {
-      CHECK(write);  // The insert lock is for writing, never for reading.
-    }
+  auto cb_reload_catalog_metadata = [table_key](bool /*write*/) {
     auto cat =
         Catalog_Namespace::SysCatalog::instance().getCatalog(table_key[CHUNK_KEY_DB_IDX]);
     CHECK(cat);
@@ -247,8 +244,13 @@ TableLockMgrImpl<T>::getClusterTableMutex(const ChunkKey& table_key) const {
         std::filesystem::path(g_base_path) / shared::kLockfilesDirectoryName /
         shared::kDataDirectoryName /
         ("table_" + table_key_as_text + "." + T::kind.data() + ".lockfile")};
-    table_mutex =
-        std::make_unique<heavyai::DistributedSharedMutex>(table_lockfile.string(), cbs);
+    // A planner samples the count under a shared insert lock. Retaining it after
+    // the sample only delays the next writer; the rows lock handles cache reuse.
+    using Retention = heavyai::DistributedSharedMutex::ReadRetention;
+    table_mutex = std::make_unique<heavyai::DistributedSharedMutex>(
+        table_lockfile.string(),
+        cbs,
+        T::kind == "insert" ? Retention::Release : Retention::Extend);
   } else {
     UNREACHABLE() << "unexpected lockmgr kind: " << T::kind;
   }

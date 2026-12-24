@@ -20,6 +20,7 @@
 #include <atomic>
 #include <cstdint>
 #include <ctime>
+#include <functional>
 #include <limits>
 #include <list>
 #include <map>
@@ -38,6 +39,7 @@
 #include "Catalog/LinkDescriptor.h"
 #include "Catalog/SessionInfo.h"
 #include "Catalog/SysCatalog.h"
+#include "Catalog/TableConstraints.h"
 #include "Catalog/TableDescriptor.h"
 #include "Catalog/TableMetadata.h"
 #include "Catalog/Types.h"
@@ -74,7 +76,9 @@ class TableArchiver;
 
 namespace File_Namespace {
 struct FileMgrParams;
-}
+struct StorageRewriteStats;
+struct NativeStorageCompressionConfig;
+}  // namespace File_Namespace
 namespace Catalog_Namespace {
 struct TableEpochInfo {
   int32_t table_id, table_epoch;
@@ -137,7 +141,7 @@ class Catalog final {
           std::shared_ptr<Calcite> calcite,
           bool is_new_db,
           const std::map<int32_t, std::string>& user_id_name_map,
-          const UserMetadata& root_user);
+          const UserMetadata* system_objects_owner);
 
   /**
    * @brief Destructor - deletes all
@@ -176,7 +180,29 @@ class Catalog final {
   void dropColumn(const TableDescriptor& td, const ColumnDescriptor& cd);
   void dropColumnPolicies(const TableDescriptor& td, const ColumnDescriptor& cd);
   void invalidateCachesForTable(const int table_id);
+  void markTableStatisticsDirty(int table_id) const;
   void removeFragmenterForTable(const int table_id) const;
+  File_Namespace::StorageRewriteStats rewriteTableStorage(
+      const int table_id,
+      const File_Namespace::NativeStorageCompressionConfig& config) const;
+  void rewriteTableStorageMetadata(int32_t table_id) const;
+  std::vector<TableConstraint> getTableConstraints(const TableDescriptor* td) const;
+  std::vector<std::pair<std::string, TableConstraint>> getReferencingConstraints(
+      int parent_id) const;
+  static void validateConstraintOwner(const TableDescriptor* td);
+  std::map<std::string, std::vector<int32_t>> getForeignKeyColumnOrdinals(
+      const TableDescriptor* td) const;
+  void validateColumnConstraintDependencies(const TableDescriptor* td,
+                                            const ColumnDescriptor* cd,
+                                            const std::string& operation) const;
+  TableConstraint normalizeTableConstraint(const TableDescriptor* td,
+                                           const TableConstraint& constraint) const;
+  std::vector<TableConstraint> normalizeTableConstraintsForCreate(
+      const TableDescriptor* td,
+      std::list<ColumnDescriptor>& columns,
+      const std::vector<TableConstraint>& constraints) const;
+  void addTableConstraint(const TableDescriptor* td, const TableConstraint& constraint);
+  void dropTableConstraint(const TableDescriptor* td, const std::string& constraint_name);
 
   const std::map<int, const ColumnDescriptor*> getDictionaryToColumnMapping();
 
@@ -254,6 +280,8 @@ class Catalog final {
 
   const ColumnDescriptor* getShardColumnMetadataForTable(const TableDescriptor* td) const;
 
+  std::vector<int32_t> getPhysicalTableIds(int32_t table_id) const;
+
   std::vector<const TableDescriptor*> getPhysicalTablesDescriptors(
       const TableDescriptor* logical_table_desc,
       bool populate_fragmenter = true) const;
@@ -289,6 +317,8 @@ class Catalog final {
   int32_t getTableEpoch(const int32_t db_id, const int32_t table_id) const;
   void setTableEpoch(const int db_id, const int table_id, const int new_epoch);
   void setMaxRollbackEpochs(const int32_t table_id, const int32_t max_rollback_epochs);
+  void setStorageCompression(int32_t table_id, const std::string& codec);
+  void setStorageMetadata(int32_t table_id, File_Namespace::TableMetadataPolicy policy);
   void setMaxRows(const int32_t table_id, const int64_t max_rows);
 
   std::vector<TableEpochInfo> getTableEpochs(const int32_t db_id,
@@ -698,6 +728,7 @@ class Catalog final {
                       const std::string& new_owner);
 
   bool isInfoSchemaDb() const;
+  void conditionallyInitializeSystemObjects(const UserMetadata& root_user);
 
   void checkDateInDaysColumnMigration();
   bool checkDropRenderGroupColumnsMigration();
@@ -770,12 +801,10 @@ class Catalog final {
   void removeTableFromMap(const std::string& tableName,
                           const int tableId,
                           const bool is_on_error = false);
-  void eraseTableMetadata(const TableDescriptor* td);
   void executeDropTableSqliteQueries(const TableDescriptor* td);
   void doTruncateTable(const TableDescriptor* td);
-  void renamePhysicalTable(const TableDescriptor* td, const std::string& newTableName);
-  void renamePhysicalTables(std::vector<std::pair<std::string, std::string>>& names,
-                            std::vector<int>& tableIds);
+  void renamePhysicalTables(const std::vector<std::pair<std::string, std::string>>& names,
+                            const std::vector<int>& tableIds);
   void instantiateFragmenter(TableDescriptor* td) const;
   void getAllColumnMetadataForTableImpl(const TableDescriptor* td,
                                         std::list<const ColumnDescriptor*>& colDescs,
@@ -799,6 +828,8 @@ class Catalog final {
 
   std::string basePath_;
   TableDescriptorMap tableDescriptorMap_;
+  mutable std::mutex planner_fk_warning_mutex_;
+  mutable std::map<int, std::set<std::string>> warned_planner_foreign_keys_;
   TableDescriptorMapById tableDescriptorMapById_;
   ColumnDescriptorMap columnDescriptorMap_;
   ColumnDescriptorMapById columnDescriptorMapById_;
@@ -812,7 +843,7 @@ class Catalog final {
   CustomExpressionMapById custom_expr_map_by_id_;
   TableDictColumnsMap dict_columns_by_table_id_;
 
-  SqliteConnector sqliteConnector_;
+  mutable SqliteConnector sqliteConnector_;
   const DBMetadata currentDB_;
   std::shared_ptr<Data_Namespace::DataMgr> dataMgr_;
 
@@ -856,6 +887,9 @@ class Catalog final {
       const std::map<int32_t, std::string>& user_name_by_user_id);
   void refreshDictionaryCachesForTableUnlocked(const TableDescriptor& td);
   void buildTablesMapUnlocked();
+  void publishTableStoragePolicies(const TableDescriptor& td) const;
+  void clearTableStoragePolicies(int32_t table_id) const;
+  void validateStorageForRollback(const TableDescriptor* td) const;
   void buildColumnsMapUnlocked();
   void updateViewsInMapUnlocked();
   void updateViewUnlocked(TableDescriptor&);
@@ -869,6 +903,15 @@ class Catalog final {
                             std::set<std::string>& shared_dict_column_names,
                             const TableDescriptor* td) const;
   std::string quoteIfRequired(const std::string& column_name) const;
+  void gatherTableConstraintInfo(std::vector<std::string>& definitions,
+                                 const TableDescriptor* td,
+                                 bool for_archive) const;
+  void insertConstraintRecords(const TableDescriptor& td,
+                               const std::vector<StoredConstraint>& constraints);
+  void updateTableConstraintMetadata(
+      const TableDescriptor* td,
+      const std::function<std::string(const std::string&)>& update,
+      const std::string& operation);
   DeletedColumnPerTableMap deletedColumnPerTable_;
   void adjustAlteredTableFiles(
       const std::string& temp_data_dir,
@@ -927,7 +970,6 @@ class Catalog final {
       const std::map<int32_t, std::vector<DBObject>>& old_owner_db_objects,
       int32_t new_owner_id);
 
-  void conditionallyInitializeSystemObjects(const UserMetadata& root_user);
   void initializeSystemServers();
   void initializeSystemTables();
   void initializeUsersSystemTable();

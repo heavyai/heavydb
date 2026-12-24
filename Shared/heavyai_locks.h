@@ -108,6 +108,7 @@ class SharedMutexInterface : public MutexInterface {
 // (Meaning that we now need to reload our caches.)
 class DistributedSharedMutex final : public SharedMutexInterface {
  public:
+  enum class ReadRetention { Extend, Release };
   struct Callbacks {
     std::function<void(bool /*write*/)> pre_lock_callback;
     std::function<void(size_t /*version*/)> reload_cache_callback;
@@ -121,8 +122,10 @@ class DistributedSharedMutex final : public SharedMutexInterface {
       : lockfilename_(lockfilename)
       , callbacks_(Callbacks{{}, reload_cache_callback, {}, {}, {}}) {}
 
-  DistributedSharedMutex(std::filesystem::path lockfilename, Callbacks callbacks)
-      : lockfilename_(lockfilename), callbacks_(callbacks) {}
+  DistributedSharedMutex(std::filesystem::path lockfilename,
+                         Callbacks callbacks,
+                         ReadRetention retention = ReadRetention::Extend)
+      : lockfilename_(lockfilename), callbacks_(callbacks), read_retention_(retention) {}
 
   ~DistributedSharedMutex();
 
@@ -172,6 +175,7 @@ class DistributedSharedMutex final : public SharedMutexInterface {
 
   const std::string lockfilename_;
   Callbacks callbacks_;
+  const ReadRetention read_retention_{ReadRetention::Extend};
   std::recursive_mutex mutex_;
   std::queue<std::pair<Mode, std::promise<bool>*>> thread_queue_;
   std::invoke_result_t<decltype(std::chrono::steady_clock::now)> lock_start_time_;

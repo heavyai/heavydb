@@ -19,6 +19,7 @@
 #include "DBHandlerTestHelpers.h"
 #include "Shared/SysDefinitions.h"
 #include "Shared/scope.h"
+#include "SqliteConnector/SqliteConnector.h"
 #include "TestHelpers.h"
 #include "ThriftHandler/QueryAuth.h"
 #include "ThriftHandler/QueryParsing.h"
@@ -359,6 +360,34 @@ TEST_F(DatabaseDdlTest, ChangeOwner) {
   assertExpectedDatabase(createDatabaseMetadata("test_database", shared::kRootUserId));
   sql("ALTER DATABASE test_database OWNER TO test_user;");
   assertExpectedDatabase(createDatabaseMetadata("test_database", getTestUser().userId));
+}
+
+TEST_F(DatabaseDdlTest, ChangeOwnerMigratesColdCatalog) {
+  createTestDatabase();
+  DBMetadata db;
+  ASSERT_TRUE(sys_cat.getMetadataForDB("test_database", db));
+  ASSERT_EQ(shared::kRootUserId, db.dbOwner);
+  {
+    TSessionId session;
+    login(shared::kRootUsername, shared::kDefaultRootPasswd, db.dbName, session);
+    ScopeGuard disconnect = [&] { logout(session); };
+    TQueryResult result;
+    sql(result, "CREATE TABLE owner_probe (i INT);", session);
+  }
+
+  // Model the first access after upgrading a catalog that predates storage_metadata.
+  sys_cat.removeCatalog(db.dbName);
+  SqliteConnector disk(
+      db.dbName, sys_cat.getCatalogBasePath() + "/" + shared::kCatalogDirectoryName);
+  disk.query("ALTER TABLE mapd_tables DROP COLUMN storage_metadata");
+  ASSERT_EQ(nullptr, sys_cat.getCatalog(db.dbId));
+
+  sys_cat.changeDatabaseOwner(db.dbName, "test_user");
+  ASSERT_TRUE(sys_cat.getMetadataForDB("test_database", db));
+  EXPECT_EQ(getTestUser().userId, db.dbOwner);
+  disk.query("SELECT storage_metadata FROM mapd_tables WHERE name = 'owner_probe'");
+  ASSERT_EQ(1u, disk.getNumRows());
+  EXPECT_EQ("PAGES", disk.getData<std::string>(0, 0));
 }
 
 TEST_F(DatabaseDdlTest, ChangeOwnerPreviousOwnerDropped) {
@@ -1339,7 +1368,7 @@ TEST_F(ViewObject, CalciteViewResolution) {
   auto calciteQueryParsingOption =
       g_calcite->getCalciteQueryParsingOption(true, false, false);
   auto calciteOptimizationOption =
-      g_calcite->getCalciteOptimizationOption(false, false, {});
+      g_calcite->getCalciteOptimizationOption(false, false, {}, false, false);
 
   auto query_state1 =
       QR::create_query_state(QR::get()->getSession(), "select * from bill_table");
@@ -4739,8 +4768,8 @@ class ColumnCapturerPermissionTest : public DBHandlerTestFixture {
 
     const auto calciteQueryParsingOption =
         calcite_mgr->getCalciteQueryParsingOption(true, false, false);
-    const auto calciteOptimizationOption =
-        calcite_mgr->getCalciteOptimizationOption(false, g_enable_watchdog, {});
+    const auto calciteOptimizationOption = calcite_mgr->getCalciteOptimizationOption(
+        false, g_enable_watchdog, {}, false, false);
     auto result =
         query_parsing::process_and_check_access_privileges(calcite_mgr.get(),
                                                            query_state_proxy,
@@ -5100,6 +5129,46 @@ TEST_F(GrantRevokeSelectColumnTest, GrantMultiple) {
   queryAndAssertException("SELECT id FROM test_table;",
                           "Violation of access privileges: user test_user has no "
                           "proper privileges for object test_table");
+}
+
+TEST_F(GrantRevokeSelectColumnTest, GeometryGrantChecksLogicalColumns) {
+  sql("CREATE TABLE created_test_table (pt GEOMETRY(POINT,4326) ENCODING NONE, "
+      "other_pt GEOMETRY(POINT,4326) ENCODING NONE);");
+  sql("INSERT INTO created_test_table VALUES ('POINT(1 2)', 'POINT(8 9)');");
+  const std::string denied =
+      "Violation of access privileges: user test_user has no "
+      "proper privileges for object created_test_table";
+  loginTestUser();
+  queryAndAssertException("SELECT pt FROM created_test_table;", denied);
+
+  loginAdmin();
+  sql("GRANT SELECT (pt) ON TABLE created_test_table TO test_user;");
+  loginTestUser();
+  sqlAndCompareResult("SELECT pt FROM created_test_table;", {{"POINT (1 2)"}});
+  sqlAndCompareResult("SELECT ST_X(pt) FROM created_test_table;", {{1.0}});
+  sqlAndCompareResult("SELECT COUNT(*) FROM created_test_table WHERE ST_Y(pt) = 2;",
+                      {{1L}});
+  queryAndAssertException("SELECT other_pt FROM created_test_table;", denied);
+  queryAndAssertException(
+      "SELECT ST_X(pt) FROM created_test_table WHERE ST_Y(other_pt) = 9;", denied);
+}
+
+TEST_F(GrantRevokeSelectColumnTest, PolygonGrantAllowsContainmentFilter) {
+  sql("CREATE TABLE created_test_table (region POLYGON, label INT);");
+  sql("INSERT INTO created_test_table VALUES ('POLYGON((0 0,4 0,4 4,0 4,0 0))', 7);");
+  sql("GRANT SELECT (region) ON TABLE created_test_table TO test_user;");
+
+  loginTestUser();
+  sqlAndCompareResult(
+      "SELECT COUNT(*) FROM created_test_table WHERE ST_Contains(region, 'POINT(1 2)');",
+      {{1L}});
+  sqlAndCompareResult(
+      "SELECT COUNT(*) FROM created_test_table WHERE ST_Contains(region, 'POINT(8 9)');",
+      {{0L}});
+  queryAndAssertException(
+      "SELECT label FROM created_test_table WHERE ST_Contains(region, 'POINT(1 2)');",
+      "Violation of access privileges: user test_user has no "
+      "proper privileges for object created_test_table");
 }
 
 TEST_F(GrantRevokeSelectColumnTest, RevokeColumnPrivilegesDirect) {

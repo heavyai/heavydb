@@ -6,6 +6,7 @@
 #include "TableOptimizer.h"
 
 #include "Analyzer/Analyzer.h"
+#include "DataMgr/FileMgr/FileBuffer.h"
 #include "LockMgr/LockMgr.h"
 #include "Logger/Logger.h"
 #include "QueryEngine/Execute.h"
@@ -118,6 +119,14 @@ inline ExecutionOptions get_execution_options() {
 }
 
 }  // namespace
+
+void TableOptimizer::rewriteStorageMetadata() const {
+  auto timer = DEBUG_TIMER(__func__);
+  heavyai::unique_lock<heavyai::shared_mutex> execute_lock(executor_->execute_mutex_);
+  const auto table_lock = lockmgr::TableDataLockMgr::getWriteLockForTable(
+      {cat_.getDatabaseId(), td_->tableId});
+  cat_.rewriteTableStorageMetadata(td_->tableId);
+}
 
 void TableOptimizer::recomputeMetadata() const {
   auto timer = DEBUG_TIMER(__func__);
@@ -445,6 +454,24 @@ void TableOptimizer::vacuumDeletedRows() const {
   }
 }
 
+void TableOptimizer::rewriteStoragePayloads(
+    const File_Namespace::NativeStorageCompressionConfig& compression_config) const {
+  auto timer = DEBUG_TIMER(__func__);
+  heavyai::unique_lock<heavyai::shared_mutex> execute_lock(executor_->execute_mutex_);
+  const auto db_id = cat_.getDatabaseId();
+  const auto table_lock =
+      lockmgr::TableDataLockMgr::getWriteLockForTable({db_id, td_->tableId});
+  const auto total = cat_.rewriteTableStorage(td_->tableId, compression_config);
+
+  LOG(INFO) << "Rewrote native storage payloads for " << td_->tableName
+            << " chunks_seen=" << total.chunks_seen
+            << " chunks_rewritten=" << total.chunks_rewritten
+            << " chunks_already_compressed=" << total.chunks_already_compressed
+            << " logical_bytes=" << total.logical_bytes
+            << " old_physical_bytes=" << total.old_physical_bytes
+            << " new_physical_bytes=" << total.new_physical_bytes;
+}
+
 namespace {
 std::set<ChunkKey> get_uncached_cpu_chunk_keys(const Catalog_Namespace::Catalog& catalog,
                                                int32_t table_id,
@@ -528,7 +555,11 @@ void TableOptimizer::vacuumFragments(const TableDescriptor* td,
       delete_cpu_chunks(cat_, cpu_chunks_to_delete);
     }
   }
+  const auto previous_num_rows = td->fragmenter->getNumRows();
   td->fragmenter->resetSizesFromFragments();
+  if (td->fragmenter->getNumRows() != previous_num_rows) {
+    cat_.markTableStatisticsDirty(td->tableId);
+  }
 }
 
 void TableOptimizer::vacuumFragmentsAboveMinSelectivity(

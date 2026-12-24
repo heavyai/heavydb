@@ -10,12 +10,19 @@
  */
 
 #include "TargetExprBuilder.h"
+#include "WideDecimalAggregate.h"
 
 #include "CodeGenerator.h"
 #include "Execute.h"
 #include "GroupByAndAggregate.h"
 #include "Logger/Logger.h"
 #include "OutputBufferInitialization.h"
+#include "ResultSetDictionaryKey.h"
+#include "Shared/scope.h"
+
+#include <optional>
+
+extern bool g_enable_result_reduction_pipeline;
 
 #define LL_CONTEXT executor->cgen_state_->context_
 #define LL_BUILDER executor->cgen_state_->ir_builder_
@@ -119,15 +126,98 @@ void TargetExprCodegen::codegen(
   AUTOMATIC_IR_METADATA(executor->cgen_state_.get());
   auto agg_out_ptr_w_idx = agg_out_ptr_w_idx_in;
   const auto arg_expr = agg_arg(target_expr);
+  if (const auto slots = wide_decimal_slot_count(target_info.wide_decimal_layout)) {
+    const bool aggregate = is_wide_decimal_aggregate(target_info.wide_decimal_layout);
+    if (!aggregate &&
+        query_mem_desc.getQueryDescriptionType() != QueryDescriptionType::Projection) {
+      throw std::runtime_error("Wide decimal values require an ordinary projection");
+    }
+    CodeGenerator code_generator(executor);
+    std::vector<llvm::Value*> args;
+    for (size_t i = 0; i < slots; ++i) {
+      const auto slot = base_slot_index + i;
+      CHECK_EQ(query_mem_desc.getPaddedSlotWidthBytes(slot), 8);
+      args.push_back(
+          is_group_by ? group_by_and_agg->codegenAggColumnPtr(output_buffer_byte_stream,
+                                                              out_row_idx,
+                                                              agg_out_ptr_w_idx,
+                                                              query_mem_desc,
+                                                              8,
+                                                              slot,
+                                                              target_idx)
+                      : agg_out_vec.at(slot));
+    }
+    if (!aggregate) {
+      const auto* product = dynamic_cast<const Analyzer::BinOper*>(target_expr);
+      CHECK(product && product->get_optype() == kWIDE_DECIMAL_PRODUCT);
+      const auto value = code_generator.codegenWideDecimalProduct(product, co);
+      LL_BUILDER.CreateStore(value.low, args[0]);
+      LL_BUILDER.CreateStore(value.high, args[1]);
+      LL_BUILDER.CreateStore(LL_BUILDER.CreateZExt(value.valid, LL_BUILDER.getInt64Ty()),
+                             args[2]);
+      return;
+    }
+    CHECK(target_info.is_agg && !target_info.is_distinct);
+    const auto term = code_generator.codegenWideDecimalAggregateTerm(arg_expr, co);
+    args.insert(args.end(), term.words.begin(), term.words.end());
+    args.push_back(LL_BUILDER.CreateZExt(term.valid, LL_BUILDER.getInt64Ty()));
+    const auto merge =
+        wide_decimal_aggregate::merge_name(target_info.wide_decimal_layout) +
+        (is_group_by ? "_shared" : "");
+    if (co.device_type == ExecutorDeviceType::GPU &&
+        (target_info.wide_decimal_layout == WideDecimalLayout::Min256 ||
+         target_info.wide_decimal_layout == WideDecimalLayout::Max256)) {
+      // The CUDA implementation provides device-scope locking and warp progress.
+      executor->cgen_state_->emitExternalCall(merge, LL_BUILDER.getVoidTy(), args);
+    } else {
+      group_by_and_agg->emitCall(merge, args);
+    }
+    return;
+  }
+  // Other targets can share this ColumnVar. Only the exact counter consumes
+  // encoded days (and their physical NULL); the HLL hashes decoded DATE values.
+  auto& encoded_dates = executor->cgen_state_->count_distinct_on_encoded_date_arg_;
+  const bool marked = target_info.is_distinct && target_info.agg_kind == kCOUNT &&
+                      dynamic_cast<const Analyzer::ColumnVar*>(arg_expr) &&
+                      arg_expr->get_type_info().is_date_in_days() &&
+                      encoded_dates.insert(arg_expr).second;
+  ScopeGuard restore_date_decoder = [&] {
+    if (marked) {
+      encoded_dates.erase(arg_expr);
+    }
+  };
   const bool varlen_projection = is_varlen_projection(target_expr, target_info.sql_type);
   const bool uses_flatbuffer = target_info.sql_type.usesFlatBuffer();
   const auto agg_fn_names = agg_fn_base_names(target_info, varlen_projection);
   const auto window_func = dynamic_cast<const Analyzer::WindowFunction*>(target_expr);
   WindowProjectNodeContext::resetWindowFunctionContext(executor);
+  const auto& target_expr_ti = target_expr->get_type_info();
+  const auto column_projection_target =
+      dynamic_cast<const Analyzer::ColumnVar*>(target_expr);
+  const auto materialized_projection_target =
+      !target_info.is_agg && !column_projection_target && !target_expr_ti.is_geometry() &&
+      !target_expr_ti.is_buffer() &&
+      query_mem_desc.getQueryDescriptionType() == QueryDescriptionType::Projection &&
+      (query_mem_desc.targetGroupbyIndicesSize() == 0 ||
+       query_mem_desc.getTargetGroupbyIndex(target_idx) < 0);
   auto target_lvs =
       window_func
           ? std::vector<llvm::Value*>{executor->codegenWindowFunction(target_idx, co)}
-          : group_by_and_agg->codegenAggArg(target_expr, co);
+          : group_by_and_agg->codegenAggArg(
+                target_expr, co, materialized_projection_target);
+  if (column_projection_target && target_expr_ti.is_dict_encoded_string() &&
+      target_expr_ti.get_size() < target_expr_ti.get_logical_size() &&
+      query_mem_desc.getQueryDescriptionType() == QueryDescriptionType::Projection &&
+      !executor->plan_state_->isLazyFetchColumn(target_expr) &&
+      column_projection_target->getColumnKey().table_id > 0 &&
+      is_stored_notnull_dictionary_target(target_expr, executor)) {
+    // Eager projections must use the same logical marker as lazy-decoded slots.
+    const auto marker =
+        static_cast<int32_t>(inline_fixed_encoding_null_val(target_expr_ti));
+    auto& value = target_lvs.front();
+    value = LL_BUILDER.CreateSelect(
+        LL_BUILDER.CreateICmpEQ(value, LL_INT(marker)), LL_INT(int32_t(NULL_INT)), value);
+  }
   const auto window_row_ptr = window_func
                                   ? group_by_and_agg->codegenWindowRowPointer(
                                         window_func, query_mem_desc, co, diamond_codegen)
@@ -361,11 +451,9 @@ void TargetExprCodegen::codegenAggregate(
     const auto chosen_bytes =
         static_cast<size_t>(query_mem_desc.getPaddedSlotWidthBytes(slot_index));
     const auto& chosen_type = get_compact_type(target_info);
-    const auto& arg_type =
-        ((arg_expr && arg_expr->get_type_info().get_type() != kNULLT) &&
-         !target_info.is_distinct)
-            ? target_info.agg_arg_type
-            : target_info.sql_type;
+    const auto& arg_type = (arg_expr && arg_expr->get_type_info().get_type() != kNULLT)
+                               ? target_info.agg_arg_type
+                               : target_info.sql_type;
     const bool is_fp_arg =
         !lazy_fetched && arg_type.get_type() != kNULLT && arg_type.is_fp();
     if (is_group_by) {
@@ -474,7 +562,13 @@ void TargetExprCodegen::codegenAggregate(
 
     auto target_lv = target_lvs[target_lv_idx];
     const auto need_skip_null = target_info.skip_null_val;
-    if (need_skip_null && !is_agg_domain_range_equivalent(target_info.agg_kind)) {
+    // Exact integer DISTINCT can pass the widened input sentinel directly to
+    // the skip-value aggregate; it need not remap every row to the COUNT null.
+    const bool skip_input_null = !g_enable_result_reduction_pipeline &&
+                                 target_info.agg_kind == kCOUNT &&
+                                 target_info.is_distinct && arg_type.is_integer();
+    if (need_skip_null && !skip_input_null &&
+        !is_agg_domain_range_equivalent(target_info.agg_kind)) {
       target_lv = group_by_and_agg->convertNullIfAny(arg_type, target_info, target_lv);
     } else if (is_fp_arg) {
       target_lv = executor->castToFP(target_lv, arg_type, target_info.sql_type);
@@ -526,8 +620,24 @@ void TargetExprCodegen::codegenAggregate(
     if (is_distinct_target(target_info)) {
       CHECK_EQ(agg_chosen_bytes, sizeof(int64_t));
       CHECK(!chosen_type.is_fp());
-      group_by_and_agg->codegenCountDistinct(
-          target_idx, target_expr, agg_args, query_mem_desc, co.device_type);
+      std::optional<DiamondCodegen> non_null_hll_key;
+      if (target_info.agg_kind == kAPPROX_COUNT_DISTINCT && need_skip_null &&
+          !arg_type.get_notnull()) {
+        // HLL hashes the key bits. Compare the input in its SQL type before
+        // widening or reinterpreting it, and skip only this aggregate update.
+        auto* input = target_lvs[target_lv_idx];
+        auto* null_key = executor->cgen_state_->inlineNull(arg_type);
+        auto* non_null = arg_type.is_fp() ? LL_BUILDER.CreateFCmpUNE(input, null_key)
+                                          : LL_BUILDER.CreateICmpNE(input, null_key);
+        non_null_hll_key.emplace(
+            non_null, executor, true, "non_null_hll_key", nullptr, false);
+      }
+      group_by_and_agg->codegenCountDistinct(target_idx,
+                                             target_expr,
+                                             agg_args,
+                                             query_mem_desc,
+                                             co.device_type,
+                                             skip_input_null);
     } else if (target_info.agg_kind == kAPPROX_QUANTILE) {
       CHECK_EQ(agg_chosen_bytes, sizeof(int64_t));
       group_by_and_agg->codegenApproxQuantile(
@@ -583,44 +693,47 @@ void TargetExprCodegen::codegenAggregate(
         window_function_requires_peer_handling(window_func)) {
       const auto window_func_context =
           WindowProjectNodeContext::getActiveWindowFunctionContext(executor);
-      const auto pending_outputs =
-          LL_INT(window_func_context->aggregateStatePendingOutputs());
-      executor->cgen_state_->emitExternalCall("add_window_pending_output",
-                                              llvm::Type::getVoidTy(LL_CONTEXT),
-                                              {agg_args.front(), pending_outputs});
-      const auto& window_func_ti = window_func->get_type_info();
-      std::string apply_window_pending_outputs_name = "apply_window_pending_outputs";
-      switch (window_func_ti.get_type()) {
-        case kFLOAT: {
-          apply_window_pending_outputs_name += "_float";
-          if (query_mem_desc.didOutputColumnar()) {
-            apply_window_pending_outputs_name += "_columnar";
+      if (window_func_context->elementCount() > 0 &&
+          !window_func_context->hasPrecomputedOutput()) {
+        const auto pending_outputs =
+            LL_INT(window_func_context->aggregateStatePendingOutputs());
+        executor->cgen_state_->emitExternalCall("add_window_pending_output",
+                                                llvm::Type::getVoidTy(LL_CONTEXT),
+                                                {agg_args.front(), pending_outputs});
+        const auto& window_func_ti = window_func->get_type_info();
+        std::string apply_window_pending_outputs_name = "apply_window_pending_outputs";
+        switch (window_func_ti.get_type()) {
+          case kFLOAT: {
+            apply_window_pending_outputs_name += "_float";
+            if (query_mem_desc.didOutputColumnar()) {
+              apply_window_pending_outputs_name += "_columnar";
+            }
+            break;
           }
-          break;
-        }
-        case kDOUBLE: {
-          apply_window_pending_outputs_name += "_double";
-          break;
-        }
-        default: {
-          apply_window_pending_outputs_name += "_int";
-          if (query_mem_desc.didOutputColumnar()) {
-            apply_window_pending_outputs_name +=
-                std::to_string(window_func_ti.get_size() * 8);
-          } else {
-            apply_window_pending_outputs_name += "64";
+          case kDOUBLE: {
+            apply_window_pending_outputs_name += "_double";
+            break;
           }
-          break;
+          default: {
+            apply_window_pending_outputs_name += "_int";
+            if (query_mem_desc.didOutputColumnar()) {
+              apply_window_pending_outputs_name +=
+                  std::to_string(window_func_ti.get_size() * 8);
+            } else {
+              apply_window_pending_outputs_name += "64";
+            }
+            break;
+          }
         }
+        const auto partition_end = LL_INT(reinterpret_cast<int64_t>(
+            window_func_context->getPartitionEndBitmapBuf(ExecutorDeviceType::CPU)));
+        executor->cgen_state_->emitExternalCall(apply_window_pending_outputs_name,
+                                                llvm::Type::getVoidTy(LL_CONTEXT),
+                                                {pending_outputs,
+                                                 target_lvs.front(),
+                                                 partition_end,
+                                                 code_generator.posArg(nullptr)});
       }
-      const auto partition_end = LL_INT(reinterpret_cast<int64_t>(
-          window_func_context->getPartitionEndBitmapBuf(ExecutorDeviceType::CPU)));
-      executor->cgen_state_->emitExternalCall(apply_window_pending_outputs_name,
-                                              llvm::Type::getVoidTy(LL_CONTEXT),
-                                              {pending_outputs,
-                                               target_lvs.front(),
-                                               partition_end,
-                                               code_generator.posArg(nullptr)});
     }
 
     ++slot_index;
@@ -679,11 +792,6 @@ void TargetExprCodegenBuilder::operator()(const Analyzer::Expr* target_expr,
     } else if (constrained_not_null(arg_expr, ra_exe_unit.quals)) {
       target_info.skip_null_val = false;
     }
-    if (dynamic_cast<const Analyzer::ColumnVar*>(arg_expr) && target_info.is_distinct &&
-        target_info.agg_kind == kCOUNT && arg_expr->get_type_info().get_type() == kDATE &&
-        arg_expr->get_type_info().get_compression() == kENCODING_DATE_IN_DAYS) {
-      executor->cgen_state_->count_distinct_on_encoded_date_arg_.insert(arg_expr);
-    }
   }
 
   if (!(query_mem_desc.getQueryDescriptionType() ==
@@ -703,9 +811,13 @@ void TargetExprCodegenBuilder::operator()(const Analyzer::Expr* target_expr,
                                          is_group_by);
   }
 
-  const auto agg_fn_names = agg_fn_base_names(
-      target_info, is_varlen_projection(target_expr, target_info.sql_type));
-  slot_index_counter += agg_fn_names.size();
+  if (const auto slots = wide_decimal_slot_count(target_info.wide_decimal_layout)) {
+    slot_index_counter += slots;
+  } else {
+    const auto agg_fn_names = agg_fn_base_names(
+        target_info, is_varlen_projection(target_expr, target_info.sql_type));
+    slot_index_counter += agg_fn_names.size();
+  }
 }
 
 namespace {

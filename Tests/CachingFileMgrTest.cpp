@@ -16,6 +16,7 @@
 
 #include "DataMgr/FileMgr/CachingFileMgr.h"
 #include "DataMgrTestHelpers.h"
+#include "Shared/scope.h"
 
 constexpr char test_path[] = "./CacheTest";
 namespace bf = boost::filesystem;
@@ -194,6 +195,27 @@ TEST_F(CachingFileMgrTest, InitializeFromCheckpointedData) {
   ASSERT_EQ(read_buffer, small_buffer_);
 }
 
+TEST_F(CachingFileMgrTest, ReopenUsesDiskCachePagesWithTableManifestsOnOrOff) {
+  const bool saved = fn::g_enable_file_mgr_manifests;
+  ScopeGuard restore = [&] { fn::g_enable_file_mgr_manifests = saved; };
+  fn::g_enable_file_mgr_manifests = true;
+  {
+    auto cfm = initializeCFM(1);
+    ASSERT_EQ(cfm->getBuffer(key_)->pageCount(), 1U);
+  }
+  for (const bool enabled : {true, false}) {
+    SCOPED_TRACE(enabled);
+    fn::g_enable_file_mgr_manifests = enabled;
+    auto cfm = initializeCFM();
+    auto* buffer = cfm->getBuffer(key_);
+    ASSERT_EQ(buffer->size(), page_data_size_);
+    std::vector<int8_t> actual(page_data_size_);
+    buffer->read(actual.data(), actual.size());
+    EXPECT_EQ(actual, full_page_buffer_);
+    EXPECT_FALSE(bf::exists(bf::path(test_path) / "file_buffer_metadata_manifest_v1"));
+  }
+}
+
 TEST_F(CachingFileMgrTest, InitializeFromUncheckpointedData) {
   std::vector<int8_t> read_buffer(4);
   {
@@ -253,6 +275,40 @@ TEST_F(CachingFileMgrTest, InitializeFromPartiallyFreedDataFirstPage) {
   ASSERT_EQ(buffer->size(), (page_data_size_)*2);
   ASSERT_EQ(buffer->pageCount(), 0U);
   ASSERT_EQ(buffer->numMetadataPages(), 1U);
+}
+
+TEST_F(CachingFileMgrTest, InitializeDiscardsCompressedChunkWithInteriorHole) {
+  {
+    auto cfm = initializeCFM();
+    TestHelpers::TestBuffer source{std::vector<int8_t>(page_data_size_ * 64, -1)};
+    source.clearDirtyBits();
+    auto* buf = cfm->putBuffer(key_, &source);
+    // Seed a legacy compressed cache entry without opting future cache writes in.
+    buf->rewriteStoragePayload(cfm->epoch(db_, tb_), {true, "snappy", 128});
+    cfm->checkpoint(db_, tb_);
+    ASSERT_TRUE(buf->isSnappyStorageCompressed());
+    const auto pages = buf->getMultiPage();
+    ASSERT_GE(pages.size(), size_t{3});
+    buf->freePage(pages[1].current().page);
+  }
+  auto cfm = initializeCFM();
+  auto* buf = cfm->getBuffer(key_);
+  EXPECT_EQ(buf->size(), page_data_size_ * 64);
+  EXPECT_EQ(buf->pageCount(), size_t{0});
+}
+
+TEST_F(CachingFileMgrTest, InitializeDiscardsTrailingDataPages) {
+  {
+    auto cfm = initializeCFM(2);
+    auto* buffer = cfm->getBuffer(key_);
+    buffer->setSize(page_data_size_);
+    buffer->setDirty();
+    cfm->checkpoint(1, 1);
+  }
+  auto cfm = initializeCFM();
+  auto* buffer = cfm->getBuffer(key_);
+  EXPECT_EQ(buffer->size(), page_data_size_);
+  EXPECT_EQ(buffer->pageCount(), size_t{0});
 }
 
 TEST_F(CachingFileMgrTest, InitializeFromFreedMetadata) {

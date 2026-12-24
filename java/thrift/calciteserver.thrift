@@ -54,6 +54,12 @@ struct TOptimizationOption {
   1: bool is_view_optimize;
   2: bool enable_watchdog;
   3: list<TFilterPushDownInfo> filter_push_down_info;
+  4: bool enable_experimental_query_rewrites;
+  5: bool trust_unenforced_table_constraints;
+  6: optional bool bigint_count;
+  7: optional bool enable_window_functions;
+  8: optional bool enable_union;
+  9: optional bool null_div_by_zero;
 }
 
 service CalciteServer {
@@ -68,7 +74,7 @@ service CalciteServer {
    string getUserDefinedFunctionWhitelist()
    string getRuntimeExtensionFunctionWhitelist()
    void setRuntimeExtensionFunctions(1: list<extension_functions.TUserDefinedFunction> udfs, 2: list<extension_functions.TUserDefinedTableFunction> udtfs, 3:bool isruntime)
-   void updateMetadata(1: string catalog, 2:string table)
+   void updateMetadata(1: string catalog, 2:string table, 3:bool statistics_only = false)
    list<completion_hints.TCompletionHint> getCompletionHints(1:string user, 2:string passwd, 3:string catalog,
     4:list<string> visible_tables, 5:string sql, 6:i32 cursor)
 

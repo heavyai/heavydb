@@ -6,6 +6,7 @@
 #pragma once
 
 #include <future>
+#include <unordered_map>
 
 #include "Fragmenter/InsertOrderFragmenter.h"
 #include "LockMgr/LockMgr.h"
@@ -178,6 +179,28 @@ class StorageIOFacility {
     auto const& getUpdateColumnNames() const { return update_column_names_; }
     auto isVarlenUpdateRequired() const { return varlen_update_required_; }
 
+    void stageDictionaryUpdate(std::function<void()> pack,
+                               std::function<void()> publish) {
+      dictionary_updates_.emplace_back(std::move(pack), std::move(publish));
+    }
+
+    void publishDictionaryUpdates() {
+      if (dictionary_updates_.empty()) {
+        return;
+      }
+      const auto lock = lockmgr::TableDataLockMgr::getWriteLockForTable(
+          {getCatalog().getCurrentDB().dbId, getTableDescriptor()->tableId});
+      // Every fragment has passed its NOT NULL check. Finish all dictionary/width
+      // checks before changing any column bytes.
+      for (auto& update : dictionary_updates_) {
+        update.first();
+      }
+      for (auto& update : dictionary_updates_) {
+        update.second();
+      }
+      dictionary_updates_.clear();
+    }
+
    private:
     UpdateTransactionParameters(UpdateTransactionParameters const& other) = delete;
     UpdateTransactionParameters& operator=(UpdateTransactionParameters const& other) =
@@ -186,6 +209,8 @@ class StorageIOFacility {
     UpdateTargetColumnNamesList update_column_names_;
     UpdateTargetTypeList const& targets_meta_;
     bool varlen_update_required_ = false;
+    std::vector<std::pair<std::function<void()>, std::function<void()>>>
+        dictionary_updates_;
   };
 
   StorageIOFacility(Executor* executor) : executor_(executor) {}
@@ -271,39 +296,84 @@ class StorageIOFacility {
                                                chunk_metadata->second->numBytes,
                                                chunk_metadata->second->numElements);
         CHECK(chunk);
-        auto chunk_buffer = chunk->getBuffer();
-        CHECK(chunk_buffer);
+        const auto row_count = rs->rowCount();
+        auto publish = [chunk,
+                        cd,
+                        td,
+                        row_count,
+                        &catalog,
+                        chunk_key,
+                        fragment_id = fragment_info.fragmentId](int8_t* buffer) {
+          auto chunk_buffer = chunk->getBuffer();
+          CHECK(chunk_buffer);
+          auto encoder = chunk_buffer->getEncoder();
+          CHECK(encoder);
 
-        auto encoder = chunk_buffer->getEncoder();
-        CHECK(encoder);
+          const auto new_chunk_metadata =
+              encoder->appendData(buffer, row_count, cd->columnType, false, 0);
+          CHECK(new_chunk_metadata);
 
-        auto owned_buffer = StorageIOFacility::getRsBufferNoPadding(
-            rs.get(), 0, cd->columnType, rs->rowCount());
-        auto buffer = reinterpret_cast<int8_t*>(owned_buffer.get());
+          auto fragmenter = td->fragmenter.get();
+          CHECK(fragmenter);
 
-        const auto new_chunk_metadata =
-            encoder->appendData(buffer, rs->rowCount(), cd->columnType, false, 0);
-        CHECK(new_chunk_metadata);
+          // The fragmenter copy of the fragment info differs from the copy used by the
+          // query engine. Update metadata in the fragmenter directly.
+          auto fragment = fragmenter->getFragmentInfo(fragment_id);
+          // TODO: we may want to put this directly in the fragmenter so we are under the
+          // fragmenter lock. But, concurrent queries on the same fragmenter should not be
+          // allowed in this path.
 
-        auto fragmenter = td->fragmenter.get();
-        CHECK(fragmenter);
+          fragment->setChunkMetadata(cd->columnId, new_chunk_metadata);
+          fragment->shadowChunkMetadataMap =
+              fragment->getChunkMetadataMapPhysicalCopy();  // TODO(adb): needed?
 
-        // The fragmenter copy of the fragment info differs from the copy used by the
-        // query engine. Update metadata in the fragmenter directly.
-        auto fragment = fragmenter->getFragmentInfo(fragment_info.fragmentId);
-        // TODO: we may want to put this directly in the fragmenter so we are under the
-        // fragmenter lock. But, concurrent queries on the same fragmenter should not be
-        // allowed in this path.
-
-        fragment->setChunkMetadata(cd->columnId, new_chunk_metadata);
-        fragment->shadowChunkMetadataMap =
-            fragment->getChunkMetadataMapPhysicalCopy();  // TODO(adb): needed?
-
-        auto& data_mgr = catalog.getDataMgr();
-        if (data_mgr.gpusPresent()) {
-          // flush any GPU copies of the updated chunk
-          data_mgr.deleteChunksWithPrefix(chunk_key,
-                                          Data_Namespace::MemoryLevel::GPU_LEVEL);
+          auto& data_mgr = catalog.getDataMgr();
+          if (data_mgr.gpusPresent()) {
+            // flush any GPU copies of the updated chunk
+            data_mgr.deleteChunksWithPrefix(chunk_key,
+                                            Data_Namespace::MemoryLevel::GPU_LEVEL);
+          }
+        };
+        if (cd->columnType.is_dict_encoded_string()) {
+          const auto width = rs->getPaddedSlotWidthBytes(0);
+          CHECK(width == 4 || width == 8);
+          if (row_count > std::numeric_limits<size_t>::max() / size_t(width)) {
+            throw std::runtime_error("Dictionary UPDATE result size is too large");
+          }
+          const auto bytes = row_count * size_t(width);
+          auto slots = std::shared_ptr<int8_t[]>(new int8_t[bytes]);
+          rs->copyColumnIntoBuffer(0, slots.get(), bytes);
+          if (cd->columnType.get_notnull()) {
+            for (size_t i = 0; i < row_count; ++i) {
+              if (isNullDictionaryId(readDictionaryId(slots.get() + width * i, width))) {
+                throw std::runtime_error("Cannot assign NULL to NOT NULL column " +
+                                         cd->columnName);
+              }
+            }
+          }
+          auto* source =
+              rs->getStringDictionaryProxy(rs->getColType(0).getStringDictKey());
+          auto dest =
+              catalog.getMetadataForDict(cd->columnType.getStringDictKey().dict_id);
+          CHECK(source && dest && dest->stringDict);
+          update_parameters.stageDictionaryUpdate(
+              [slots,
+               width,
+               row_count,
+               source,
+               owner = rs->getRowSetMemOwner(),
+               dict = dest->stringDict,
+               cd] {
+                // The source proxy belongs to this result's query, including for
+                // literals.
+                CHECK(owner);
+                packDictionaryIds(
+                    slots.get(), width, row_count, cd->columnType, source, *dict);
+              },
+              [slots, publish] { publish(slots.get()); });
+        } else {
+          auto buffer = getRsBufferNoPadding(rs.get(), 0, cd->columnType, row_count);
+          publish(buffer.get());
         }
       };
       return callback;
@@ -635,6 +705,100 @@ class StorageIOFacility {
 
  private:
   int normalized_cpu_threads() const { return cpu_threads() / 2; }
+
+  static bool isNullDictionaryId(int32_t id) {
+    return id == NULL_INT || id == StringDictionary::INVALID_STR_ID;
+  }
+
+  static int32_t readDictionaryId(const int8_t* slot, size_t width) {
+    if (width == sizeof(int32_t)) {
+      int32_t value;
+      std::memcpy(&value, slot, sizeof(value));
+      return value;
+    }
+    int64_t value;
+    std::memcpy(&value, slot, sizeof(value));
+    if (value == inline_int_null_value<int64_t>()) {
+      return NULL_INT;
+    }
+    if (value < INT32_MIN || value > INT32_MAX) {
+      throw std::runtime_error("Invalid dictionary UPDATE result slot");
+    }
+    return static_cast<int32_t>(value);
+  }
+
+  template <typename Key>
+  static void packDictionaryIds(int8_t* slots,
+                                size_t width,
+                                size_t count,
+                                StringDictionaryProxy* source,
+                                StringDictionary& dest) {
+    std::unordered_map<int32_t, Key> translations;
+    const auto visible = source->storageEntryCount();
+    const bool same_dictionary = source->getDictionary() == &dest;
+    const auto checked_key = [](int32_t id) -> Key {
+      if (id < 0 || id > max_valid_int_value<Key>()) {
+        throw std::runtime_error("Dictionary ID does not fit the UPDATE column");
+      }
+      return static_cast<Key>(id);
+    };
+    for (size_t i = 0; i < count; ++i) {
+      const auto id = readDictionaryId(slots + i * width, width);
+      Key key = inline_int_null_value<Key>();
+      if (!isNullDictionaryId(id)) {
+        if (id >= 0 && static_cast<size_t>(id) >= visible) {
+          throw std::runtime_error("Invalid source dictionary ID in UPDATE");
+        }
+        if (id >= 0 && same_dictionary) {
+          key = checked_key(id);
+        } else {
+          const auto [it, inserted] = translations.try_emplace(id, key);
+          if (inserted) {
+            if (id < 0 && !source->canDecodeStringId(id)) {
+              throw std::runtime_error("Invalid transient dictionary ID in UPDATE");
+            }
+            const auto text = source->getString(id);
+            if (text.size() > StringDictionary::MAX_STRLEN) {
+              throw std::runtime_error("UPDATE string exceeds dictionary length limit");
+            }
+            if (!text.empty()) {
+              auto stored = dest.getIdOfString(text);
+              if (stored == StringDictionary::INVALID_STR_ID) {
+                if (dest.storageEntryCount() >= StringDictionary::MAX_STRCOUNT) {
+                  throw std::runtime_error("No more dictionary IDs for UPDATE");
+                }
+                dest.getOrAddBulk(std::vector<std::string>{text}, &key);
+                // Another table may share the dictionary with a different width.
+                stored = dest.getIdOfString(text);
+              }
+              it->second = checked_key(stored);
+            }
+          }
+          key = it->second;
+        }
+      }
+      // The physical key is no wider than its query slot; pack forward in place.
+      std::memcpy(slots + i * sizeof(Key), &key, sizeof(key));
+    }
+  }
+
+  static void packDictionaryIds(int8_t* slots,
+                                size_t width,
+                                size_t count,
+                                const SQLTypeInfo& type,
+                                StringDictionaryProxy* source,
+                                StringDictionary& dest) {
+    switch (type.get_size()) {
+      case 1:
+        return packDictionaryIds<uint8_t>(slots, width, count, source, dest);
+      case 2:
+        return packDictionaryIds<uint16_t>(slots, width, count, source, dest);
+      case 4:
+        return packDictionaryIds<int32_t>(slots, width, count, source, dest);
+      default:
+        UNREACHABLE();
+    }
+  }
 
   static std::unique_ptr<int8_t[]> getRsBufferNoPadding(const ResultSet* rs,
                                                         size_t col_idx,

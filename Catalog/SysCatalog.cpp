@@ -226,15 +226,24 @@ void SysCatalog::init(const std::string& basePath,
   }
   buildMaps(is_new_db);
   if (!is_new_db && g_enable_system_tables) {
-    // info shcmea db is only initialized when the server is run (not initdb AKA
-    // is_new_db) because we don't have the runtime context (we don't know what server
-    // flags are going to be enabled).
     if (DBMetadata db_metadata;
         getMetadataForDB(shared::kInfoSchemaDbName, db_metadata)) {
-      // Initializing the info schema db can lead to the DataMgr erasing data while
-      // calling back into the SysCatalog and cause lock-order inversions.  If we
-      // initialize that catalog here then we can avoid any concurrency issues.
-      getCatalog(db_metadata, is_new_db);
+      std::optional<UserMetadata> deferred_owner;
+      auto catalog = getOrCreateCatalog(
+          db_metadata, false, g_multi_instance ? nullptr : &deferred_owner);
+      if (deferred_owner) {
+        // Rebuilding a system table enters storage, which can look its catalog up
+        // again. Run this after publication and before accepting queries, without
+        // either the catalog-construction lock or the system catalog locks.
+        sqlite_lock.unlock();
+        write_lock.unlock();
+        try {
+          catalog->conditionallyInitializeSystemObjects(*deferred_owner);
+        } catch (...) {
+          removeCatalog(db_metadata.dbName);
+          throw;
+        }
+      }
     }
   }
 
@@ -1397,6 +1406,23 @@ std::vector<Catalog*> SysCatalog::getCatalogsForAllDbs() {
   return catalogs;
 }
 
+size_t SysCatalog::getDictionaryCacheSize() const {
+  std::vector<std::shared_ptr<Catalog>> catalogs;
+  {
+    sys_read_lock read_lock(this);
+    catalogs.reserve(cat_map_.size());
+    for (const auto& entry : cat_map_) {
+      catalogs.push_back(entry.second);
+    }
+  }
+  // Count only resident catalogs, without holding the sys lock or opening a cold DB.
+  size_t bytes{0};
+  for (const auto& catalog : catalogs) {
+    bytes += catalog->getTotalMemorySizeForDictionariesForDatabase();
+  }
+  return bytes;
+}
+
 namespace {  // anonymous namespace
 
 auto append_with_commas = [](string& s, const string& t) {
@@ -1658,7 +1684,7 @@ void SysCatalog::changeDatabaseOwner(std::string const& dbname,
   }
 
   bool original_owner_exists = getMetadataForUserById(db.dbOwner, original_owner);
-  auto cat = getCatalog(db, true);
+  auto cat = getCatalog(db, false);
   DBObject db_object(db.dbName, DBObjectType::DatabaseDBObjectType);
   runUpdateQueriesAndChangeOwnership(
       user,
@@ -1744,6 +1770,8 @@ void SysCatalog::createDatabase(const string& name, int owner) {
         "frag_page_size integer, "
         "max_rows bigint, partitions text, shard_column_id integer, shard integer, "
         "sort_column_id integer default 0, storage_type text default '', "
+        "storage_compression text not null default 'none', "
+        "storage_metadata text not null default 'PAGES', "
         "max_rollback_epochs integer default -1, "
         "is_system_table boolean default 0, "
         "num_shards integer, key_metainfo TEXT, version_num "
@@ -3860,6 +3888,13 @@ std::shared_ptr<Catalog> SysCatalog::getCatalog(const int32_t db_id) {
 }
 
 std::shared_ptr<Catalog> SysCatalog::getCatalog(const DBMetadata& curDB, bool is_new_db) {
+  return getOrCreateCatalog(curDB, is_new_db, nullptr);
+}
+
+std::shared_ptr<Catalog> SysCatalog::getOrCreateCatalog(
+    const DBMetadata& curDB,
+    bool is_new_db,
+    std::optional<UserMetadata>* deferred_system_objects_owner) {
   const auto key = to_upper(curDB.dbName);
   {
     sys_read_lock read_lock(this);
@@ -3890,13 +3925,17 @@ std::shared_ptr<Catalog> SysCatalog::getCatalog(const DBMetadata& curDB, bool is
     if (auto it = init_cat_map_.find(key); it != init_cat_map_.end()) {
       cat = it->second;
     } else {
-      cat = std::make_shared<Catalog>(basePath_,
-                                      curDB,
-                                      dataMgr_,
-                                      calciteMgr_,
-                                      is_new_db,
-                                      user_name_by_user_id,
-                                      root_user);
+      cat =
+          std::make_shared<Catalog>(basePath_,
+                                    curDB,
+                                    dataMgr_,
+                                    calciteMgr_,
+                                    is_new_db,
+                                    user_name_by_user_id,
+                                    deferred_system_objects_owner ? nullptr : &root_user);
+      if (deferred_system_objects_owner) {
+        deferred_system_objects_owner->emplace(std::move(root_user));
+      }
       init_cat_map_.emplace(key, cat);
     }
   }

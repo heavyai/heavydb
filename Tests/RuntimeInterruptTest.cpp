@@ -6,10 +6,20 @@
 #include "TestHelpers.h"
 
 #include <gtest/gtest.h>
+#include <malloc.h>
+#include <algorithm>
+#include <atomic>
+#include <boost/filesystem.hpp>
 #include <boost/program_options.hpp>
 #include <exception>
+#include <fstream>
 #include <future>
+#include <optional>
 #include <stdexcept>
+#ifdef ENABLE_TBB
+#include <tbb/task_group.h>
+#endif
+#include <thread>
 
 #include "Catalog/Catalog.h"
 #include "Geospatial/ColumnNames.h"
@@ -18,6 +28,7 @@
 #include "QueryEngine/CompilationOptions.h"
 #include "QueryEngine/ErrorHandling.h"
 #include "QueryEngine/Execute.h"
+#include "QueryEngine/QueryMemoryInitializer.h"
 #include "QueryEngine/ResultSet.h"
 #include "QueryRunner/QueryRunner.h"
 #include "Shared/StringTransform.h"
@@ -86,6 +97,8 @@ int create_and_populate_table() {
     run_ddl_statement("DROP TABLE IF EXISTS t_small;");
     run_ddl_statement("DROP TABLE IF EXISTS t_geo");
     run_ddl_statement("DROP TABLE IF EXISTS t_gdal");
+    run_ddl_statement("DROP TABLE IF EXISTS t_status_phase;");
+    run_ddl_statement("DROP TABLE IF EXISTS t_cd_init_kill;");
     run_ddl_statement(
         "CREATE TABLE t_very_large_sharded (x int not null, y int not null, z int not "
         "null, SHARD KEY (x)) WITH (shard_count = 4);");
@@ -287,6 +300,35 @@ int create_and_populate_table() {
     run_ddl_statement(import_large_table_str);
     run_ddl_statement(import_very_large_table_str);
     run_ddl_statement(import_very_large_agg_table_str);
+
+    // Small fragments give the main step of the status test several kernels to run.
+    run_ddl_statement(
+        "CREATE TABLE t_status_phase (k BIGINT, d DOUBLE) "
+        "WITH (fragment_size = 100000);");
+    {
+      TestHelpers::TempFile csv;
+      for (size_t i = 0; i < 500000; ++i) {
+        // Unique keys spread over a wide range: baseline hash group by, which needs the
+        // cardinality estimation step.
+        csv << (static_cast<int64_t>(i) * 7919 + 1000000007) << "," << i << ".5\n";
+      }
+      csv.close();
+      run_ddl_statement("COPY t_status_phase FROM '" + csv.path() +
+                        "' WITH (header='false');");
+    }
+    // Keys 0 and 999999 give a 1M-entry perfect hash with only two real groups, and four
+    // fragments give the query four kernels.
+    run_ddl_statement(
+        "CREATE TABLE t_cd_init_kill (k INT, d DOUBLE) WITH (fragment_size = 1000);");
+    {
+      TestHelpers::TempFile csv;
+      for (size_t i = 0; i < 4000; ++i) {
+        csv << (i % 2 ? 999999 : 0) << "," << i << ".5\n";
+      }
+      csv.close();
+      run_ddl_statement("COPY t_cd_init_kill FROM '" + csv.path() +
+                        "' WITH (header='false');");
+    }
   } catch (...) {
     LOG(ERROR) << "Failed to (re-)create table";
     return -1;
@@ -303,6 +345,8 @@ int drop_table() {
     run_ddl_statement("DROP TABLE IF EXISTS t_large;");
     run_ddl_statement("DROP TABLE IF EXISTS t_medium;");
     run_ddl_statement("DROP TABLE IF EXISTS t_small;");
+    run_ddl_statement("DROP TABLE IF EXISTS t_status_phase;");
+    run_ddl_statement("DROP TABLE IF EXISTS t_cd_init_kill;");
     // keep interrupt_table_very_large.parquet
     boost::filesystem::remove("../../Tests/Import/datafiles/interrupt_table_small.csv");
     boost::filesystem::remove("../../Tests/Import/datafiles/interrupt_table_medium.csv");
@@ -1030,6 +1074,209 @@ TEST(Non_Kernel_Time_Interrupt, Interrupt_During_Reduction) {
     CHECK(false);
   }
 }
+
+// A query with a wide-range, high-cardinality group by first runs a cardinality
+// estimation step and then the main step, and each step ends in RUNNING_REDUCTION. The
+// main step's kernels must be reported as RUNNING_QUERY_KERNEL again; if the status stays
+// RUNNING_REDUCTION, SHOW QUERIES shows the wrong phase for the whole step, and a
+// KILL QUERY is not routed to the executor running its kernels.
+TEST(Interrupt, Status_Returns_To_Kernel_After_Estimator_Step) {
+  auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+  const std::string session = generate_random_string(32);
+  QR::get()->addSessionId(session, ExecutorDeviceType::CPU);
+
+  std::atomic<bool> done{false};
+  std::exception_ptr query_error;
+  auto query_future = std::async(std::launch::async, [&] {
+    try {
+      // A set-based COUNT(DISTINCT) keeps the main step busy for a while.
+      run_query(
+          "SELECT COUNT(*), SUM(c) FROM (SELECT k, COUNT(DISTINCT d) AS c FROM "
+          "t_status_phase GROUP BY k) x;",
+          ExecutorDeviceType::CPU,
+          session);
+    } catch (...) {
+      query_error = std::current_exception();
+    }
+    done.store(true);
+  });
+
+  // Record every status change the session goes through while the query runs.
+  std::vector<QuerySessionStatus::QueryStatus> seen;
+  while (!done.load()) {
+    {
+      heavyai::shared_lock<heavyai::shared_mutex> session_read_lock(
+          executor->getSessionLock());
+      auto infos = executor->getQuerySessionInfo(session, session_read_lock);
+      if (!infos.empty()) {
+        const auto status = infos.front().getQueryStatus();
+        if (seen.empty() || seen.back() != status) {
+          seen.push_back(status);
+        }
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::microseconds(500));
+  }
+  query_future.get();
+  if (query_error) {
+    std::rethrow_exception(query_error);
+  }
+
+  std::string trace;
+  for (const auto status : seen) {
+    trace += std::string(trace.empty() ? "" : " -> ") + to_string(status);
+  }
+  const auto first_reduction = std::find(
+      seen.begin(), seen.end(), QuerySessionStatus::QueryStatus::RUNNING_REDUCTION);
+  ASSERT_NE(first_reduction, seen.end())
+      << "never observed the estimation step's reduction phase; statuses: " << trace;
+  EXPECT_NE(std::find(first_reduction,
+                      seen.end(),
+                      QuerySessionStatus::QueryStatus::RUNNING_QUERY_KERNEL),
+            seen.end())
+      << "status stayed RUNNING_REDUCTION while the main step's kernels ran; statuses: "
+      << trace;
+}
+
+namespace {
+
+size_t process_anon_rss_mb() {
+  std::ifstream status("/proc/self/status");
+  std::string line;
+  while (std::getline(status, line)) {
+    if (line.rfind("RssAnon:", 0) == 0) {
+      return std::stoul(line.substr(8)) / 1024;  // kB -> MB
+    }
+  }
+  return 0;
+}
+
+struct SetInitRun {
+  size_t base_mb{0};  // RSS before the query
+  size_t kill_mb{0};  // RSS when the kill was issued (0 if it never was)
+  size_t peak_mb{0};  // highest RSS seen while the query ran (after the kill, if any)
+  bool finished_before_kill{false};
+  bool no_executor_found{false};
+  std::exception_ptr error;
+};
+
+// Runs the set-based COUNT(DISTINCT) query on t_cd_init_kill, sampling the process RSS
+// until it ends. With `kill_at_growth_mb`, issues KILL QUERY once RSS has grown by that
+// much.
+SetInitRun run_set_init_query(const std::optional<size_t> kill_at_growth_mb) {
+  auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+  const std::string session = generate_random_string(32);
+  // Return heap freed by earlier queries to the OS, so that the sets' growth shows in
+  // RSS instead of being served from pages the process already holds.
+  malloc_trim(0);
+  SetInitRun run;
+  run.base_mb = run.peak_mb = process_anon_rss_mb();
+  std::atomic<bool> done{false};
+  auto query_future = std::async(std::launch::async, [&] {
+    try {
+      run_query(
+          "SELECT k, COUNT(DISTINCT d), COUNT(DISTINCT d + 1), COUNT(DISTINCT d + 2), "
+          "COUNT(DISTINCT d + 3) FROM t_cd_init_kill GROUP BY k;",
+          ExecutorDeviceType::CPU,
+          session);
+    } catch (...) {
+      run.error = std::current_exception();
+    }
+    done.store(true);
+  });
+  ScopeGuard wait_for_query = [&query_future] { query_future.wait(); };
+
+  if (kill_at_growth_mb) {
+    while (!done.load() && process_anon_rss_mb() < run.base_mb + *kill_at_growth_mb) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    run.finished_before_kill = done.load();
+    const auto executor_ids = executor->getExecutorIdsRunningQuery(session);
+    run.no_executor_found = executor_ids.empty();
+    if (!run.finished_before_kill && !run.no_executor_found) {
+      run.kill_mb = process_anon_rss_mb();
+      run.peak_mb = run.kill_mb;
+      for (const auto executor_id : executor_ids) {
+        Executor::getExecutor(executor_id)->interrupt(session, session);
+      }
+    }
+  }
+  while (!done.load()) {
+    run.peak_mb = std::max(run.peak_mb, process_anon_rss_mb());
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  return run;
+}
+
+}  // namespace
+
+// Initializing the output buffer of a set-based COUNT(DISTINCT) allocates one set per
+// group-by entry and target. The keys span the widest perfect hash range but only two
+// groups exist, so nearly all of the query's time and memory go to that initialization.
+// A KILL QUERY issued while it runs must stop the allocation, not let it run to the end.
+TEST(Interrupt, Kill_During_CountDistinct_Set_Init) {
+  constexpr size_t kKillAtGrowthMb = 300;
+  // Each kernel allocates 1M entries x 4 sets (about 290 MB); without an abort check
+  // in the init loop, growth after the kill is several hundred MB.
+  constexpr size_t kMaxGrowthAfterKillMb = 300;
+
+  // Without a kill the query must grow past the kill point plus the allowed growth
+  // after it, otherwise the bound below could not fail in this environment.
+  const auto uninterrupted = run_set_init_query(std::nullopt);
+  ASSERT_FALSE(uninterrupted.error) << "the uninterrupted query failed";
+  ASSERT_GT(uninterrupted.peak_mb - uninterrupted.base_mb,
+            kKillAtGrowthMb + kMaxGrowthAfterKillMb)
+      << "the uninterrupted query's memory grew too little to tell a kill from a "
+         "completed run";
+
+  const auto killed = run_set_init_query(kKillAtGrowthMb);
+  ASSERT_FALSE(killed.finished_before_kill)
+      << "query finished before its memory grew by " << kKillAtGrowthMb << " MB";
+  ASSERT_FALSE(killed.no_executor_found) << "no executor is running the query's kernels";
+  ASSERT_TRUE(killed.error) << "query was not interrupted";
+  try {
+    std::rethrow_exception(killed.error);
+  } catch (const std::exception& e) {
+    EXPECT_NE(std::string(e.what()).find("interrupted"), std::string::npos) << e.what();
+  }
+  EXPECT_LE(killed.peak_mb - killed.kill_mb, kMaxGrowthAfterKillMb)
+      << "memory kept growing after KILL QUERY (killed at +"
+      << (killed.kill_mb - killed.base_mb) << " MB)";
+}
+
+#ifdef ENABLE_TBB
+// The group-by entry initialization loop of a set-based COUNT(DISTINCT) polls
+// QueryMemoryInitializer::throwIfInitShouldAbort. Besides KILL QUERY, it must stop a
+// kernel whose task group was cancelled because a sibling kernel of the same launch
+// failed (the task group keeps only the first exception, so this one is dropped and the
+// original error is what the query reports).
+TEST(Interrupt, Init_Loop_Aborts_When_Task_Group_Is_Cancelled) {
+  // Outside any task group, and with no interrupted session, there is nothing to abort.
+  EXPECT_NO_THROW(QueryMemoryInitializer::throwIfInitShouldAbort(0, nullptr, true));
+
+  tbb::task_group task_group;
+  int threw_before_cancel = 0;
+  int threw_interrupted_after_cancel = 0;
+  task_group.run([&] {
+    try {
+      QueryMemoryInitializer::throwIfInitShouldAbort(0, nullptr, true);
+    } catch (...) {
+      ++threw_before_cancel;
+    }
+    task_group.cancel();  // what the launch does when a sibling kernel has failed
+    try {
+      QueryMemoryInitializer::throwIfInitShouldAbort(0, nullptr, true);
+    } catch (const QueryExecutionError& e) {
+      if (e.hasErrorCode(ErrorCode::INTERRUPTED)) {
+        ++threw_interrupted_after_cancel;
+      }
+    }
+  });
+  task_group.wait();
+  EXPECT_EQ(threw_before_cancel, 0);
+  EXPECT_EQ(threw_interrupted_after_cancel, 1);
+}
+#endif  // ENABLE_TBB
 
 int main(int argc, char* argv[]) {
   testing::InitGoogleTest(&argc, argv);

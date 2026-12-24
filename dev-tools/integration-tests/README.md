@@ -5,7 +5,7 @@ SPDX-License-Identifier: Apache-2.0
 
 # Integration tests
 
-Docker-based integration tests for HeavyDB client features that need a multi-process environment to run (database server, message broker, TLS, client libraries).
+Integration tests for HeavyDB features that need a multi-process environment to run (database server, message broker, TLS, client libraries). Most are Docker-based; `count-distinct-memory` is not, see below.
 
 Each test lives in its own subdirectory under `dev-tools/integration-tests/` while its Docker Compose definitions live under `docker/dev-*`. For example docker/dev-kafka-import-test/docker-compose.yml.
 
@@ -17,6 +17,8 @@ dev-tools/dev.sh test integration-kafka-import --build-dir build
 dev-tools/integration-tests/encrypted-jdbc/run.sh --build-dir build
 dev-tools/integration-tests/kafka-import/run.sh --build-dir build
 ```
+
+`count-distinct-memory` is not Docker-based: it starts its own `heavydb` servers from the build directory and checks that a high-cardinality set-based `COUNT(DISTINCT)` cannot exhaust host memory or leave an unkillable query. Run it with `scripts/ci/run_count_distinct_memory.sh` (see its README); the sections below about Docker Compose do not apply to it.
 
 Nested build directories work the same way, for example `--build-dir xb` or `--build-dir build/release`.
 

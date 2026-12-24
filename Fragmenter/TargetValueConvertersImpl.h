@@ -288,7 +288,11 @@ struct DictionaryValueConverter : public NumericValueConverter<int64_t, TARGET_T
           if (src_id == buffer_null_sentinal_) {
             columnDataPtr[i] = this->null_value_;
           } else if (src_id < 0) {
-            columnDataPtr[i] = convertTransientStringIdToPermanentId(src_id);
+            const auto stored_id = convertTransientStringIdToPermanentId(src_id);
+            // Empty text resolves to the logical null marker even for a narrow target.
+            columnDataPtr[i] = stored_id == buffer_null_sentinal_
+                                   ? this->null_value_
+                                   : static_cast<TARGET_TYPE>(stored_id);
           } else {
             columnDataPtr[i] = static_cast<TARGET_TYPE>(src_id);
           }

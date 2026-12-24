@@ -22,12 +22,17 @@
 #include "gen-cpp/CalciteServer.h"
 
 #include "QueryEngine/ErrorHandling.h"
+#include "QueryEngine/JoinHashTable/BitmapJoinHashTable.h"
+#include "QueryEngine/JoinHashTable/RankedBitmapJoinHashTable.h"
 #include "QueryEngine/RelAlgExecutor.h"
 
 #include "Catalog/Catalog.h"
 #include "Catalog/DdlCommandExecutor.h"
 #include "DataMgr/BufferMgr/CpuBufferMgr/CpuBufferMgr.h"
+#include "DataMgr/FileMgr/FileInfo.h"
+#include "DataMgr/ForeignStorage/ForeignStorageMgr.h"
 #include "DataMgr/ForeignStorage/PassThroughBuffer.h"
+#include "DataMgr/PersistentStorageMgr/PersistentStorageMgr.h"
 #include "Fragmenter/InsertOrderFragmenter.h"
 #include "Geospatial/ColumnNames.h"
 #include "Geospatial/Compression.h"
@@ -45,11 +50,13 @@
 #include "QueryEngine/JoinFilterPushDown.h"
 #include "QueryEngine/JsonAccessors.h"
 #include "QueryEngine/QueryDispatchQueue.h"
+#include "QueryEngine/RelAlgOptimizer.h"
 #include "QueryEngine/ResultSetBuilder.h"
 #include "QueryEngine/TableFunctions/TableFunctionsFactory.h"
 #include "QueryEngine/TableOptimizer.h"
 #include "QueryEngine/ThriftSerializers.h"
 #include "RequestInfo.h"
+#include "ThriftHandler/CommandLineOptions.h"
 #include "ThriftHandler/QueryAuth.h"
 #include "ThriftHandler/QueryParsing.h"
 #ifdef HAVE_RUNTIME_LIBS
@@ -98,8 +105,10 @@
 #include <csignal>
 #include <fstream>
 #include <future>
+#include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <random>
 #include <string>
 #include <thread>
@@ -241,6 +250,10 @@ DBHandler::DBHandler(const std::string& base_data_path,
     , clang_path_(clang_path)
     , clang_options_(clang_options)
     , max_num_sessions_(-1) {
+  g_enable_experimental_query_rewrites =
+      system_parameters_.enable_experimental_query_rewrites;
+  g_trust_unenforced_table_constraints =
+      system_parameters_.trust_unenforced_table_constraints;
   LOG(INFO) << "HeavyDB Server " << MAPD_RELEASE;
   initialize(is_new_db);
   resetSessionsStore();
@@ -354,6 +367,13 @@ void DBHandler::init_executor_resource_mgr() {
       !g_use_cpu_mem_pool_for_output_buffers &&
           g_executor_resource_mgr_allow_cpu_result_mem_oversubscription_concurrency,
       g_executor_resource_mgr_max_available_resource_use_ratio);
+}
+
+void DBHandler::startBackgroundGpuTransferWarmup() {
+  auto* cuda_mgr = data_mgr_ ? data_mgr_->getCudaMgr() : nullptr;
+  if (cuda_mgr) {
+    cuda_mgr->startBackgroundJumpBufferAllocation();
+  }
 }
 
 void DBHandler::initialize(const bool is_new_db) {
@@ -1109,43 +1129,45 @@ TDatum DBHandler::value_to_thrift(const TargetValue& tv, const SQLTypeInfo& ti) 
 
     switch (ti.get_type()) {
       case kBOOLEAN:
-        datum.is_null = (datum.val.int_val == NULL_BOOLEAN);
+        datum.is_null = !ti.get_notnull() && (data == NULL_BOOLEAN);
         break;
       case kTINYINT:
-        datum.is_null = (datum.val.int_val == NULL_TINYINT);
+        datum.is_null = !ti.get_notnull() && (data == NULL_TINYINT);
         break;
       case kSMALLINT:
-        datum.is_null = (datum.val.int_val == NULL_SMALLINT);
+        datum.is_null = !ti.get_notnull() && (data == NULL_SMALLINT);
         break;
       case kINT:
-        datum.is_null = (datum.val.int_val == NULL_INT);
+        datum.is_null = !ti.get_notnull() && (data == NULL_INT);
         break;
       case kDECIMAL:
       case kNUMERIC:
       case kBIGINT:
-        datum.is_null = (datum.val.int_val == NULL_BIGINT);
+        datum.is_null = !ti.get_notnull() && (data == NULL_BIGINT);
         break;
       case kTIME:
       case kTIMESTAMP:
       case kDATE:
       case kINTERVAL_DAY_TIME:
       case kINTERVAL_YEAR_MONTH:
-        datum.is_null = (datum.val.int_val == NULL_BIGINT);
+        datum.is_null = !ti.get_notnull() && (data == NULL_BIGINT);
         break;
       default:
         datum.is_null = false;
     }
   } else if (boost::get<double>(scalar_tv)) {
-    datum.val.real_val = *(boost::get<double>(scalar_tv));
+    const auto data = *(boost::get<double>(scalar_tv));
+    datum.val.real_val = data;
     if (ti.get_type() == kFLOAT) {
-      datum.is_null = (datum.val.real_val == NULL_FLOAT);
+      datum.is_null = !ti.get_notnull() && (data == NULL_FLOAT);
     } else {
-      datum.is_null = (datum.val.real_val == NULL_DOUBLE);
+      datum.is_null = !ti.get_notnull() && (data == NULL_DOUBLE);
     }
   } else if (boost::get<float>(scalar_tv)) {
     CHECK_EQ(kFLOAT, ti.get_type());
-    datum.val.real_val = *(boost::get<float>(scalar_tv));
-    datum.is_null = (datum.val.real_val == NULL_FLOAT);
+    const auto data = *(boost::get<float>(scalar_tv));
+    datum.val.real_val = data;
+    datum.is_null = !ti.get_notnull() && (data == NULL_FLOAT);
   } else if (boost::get<NullableString>(scalar_tv)) {
     auto s_n = boost::get<NullableString>(scalar_tv);
     auto s = boost::get<std::string>(s_n);
@@ -2440,6 +2462,71 @@ void DBHandler::get_table_details_for_database(TTableDetails& _return,
 }
 
 namespace {
+int64_t saturated_num_rows(const size_t num_rows) {
+  const auto max_num_rows = static_cast<size_t>(std::numeric_limits<int64_t>::max());
+  return static_cast<int64_t>(std::min(num_rows, max_num_rows));
+}
+
+int64_t get_table_num_rows(const Catalog& cat, const TableDescriptor* td) {
+  if (td->isView || td->isForeignTable()) {
+    return -1;
+  }
+  // Inserts can replace a fragmenter on rollback; maintenance can change its count.
+  // Do not queue for a conflicting table lock. In multi-instance mode, acquiring
+  // an uncontended lock can still run a synchronous catalog reload callback.
+  std::vector<lockmgr::ReadLockBase> locks;
+  const auto try_lock_table = [&](int table_id) {
+    const ChunkKey key{cat.getDatabaseId(), table_id};
+    auto* insert = lockmgr::InsertDataLockMgr::instance().getTableMutex(key);
+    if (!locks.emplace_back(*insert, std::try_to_lock).owns_lock()) {
+      return false;
+    }
+    auto* data = lockmgr::TableDataLockMgr::instance().getTableMutex(key);
+    return locks.emplace_back(*data, std::try_to_lock).owns_lock();
+  };
+  const int logical_id = td->shard < 0 ? td->tableId : cat.getLogicalTableId(td->tableId);
+  const auto try_schema = [&](int table_id) {
+    if (table_id == td->tableId) {
+      return true;  // Already held by get_table_details_impl.
+    }
+    auto* schema = lockmgr::TableSchemaLockMgr::instance().getTableMutex(
+        {cat.getDatabaseId(), table_id});
+    return locks.emplace_back(*schema, std::try_to_lock).owns_lock();
+  };
+  if (!try_schema(logical_id)) {
+    cat.markTableStatisticsDirty(logical_id);
+    return -1;
+  }
+  const auto table_ids = cat.getPhysicalTableIds(td->tableId);
+  for (const auto id : table_ids) {
+    if (id != logical_id && !try_schema(id)) {
+      cat.markTableStatisticsDirty(logical_id);
+      return -1;
+    }
+  }
+  if (!try_lock_table(logical_id)) {
+    cat.markTableStatisticsDirty(logical_id);
+    return -1;
+  }
+  int64_t total = 0;
+  for (const auto id : table_ids) {
+    if (id != logical_id && !try_lock_table(id)) {
+      cat.markTableStatisticsDirty(logical_id);
+      return -1;
+    }
+    const auto* populated = cat.getMetadataForTable(id, true);
+    if (!populated || !populated->fragmenter) {
+      return -1;
+    }
+    const auto rows = saturated_num_rows(populated->fragmenter->getNumRows());
+    if (rows > std::numeric_limits<int64_t>::max() - total) {
+      return std::numeric_limits<int64_t>::max();
+    }
+    total += rows;
+  }
+  return total;
+}
+
 TTableRefreshInfo get_refresh_info(const TableDescriptor* td) {
   CHECK(td->isForeignTable());
   auto foreign_table = dynamic_cast<const foreign_storage::ForeignTable*>(td);
@@ -2520,101 +2607,111 @@ void DBHandler::get_table_details_impl(TTableDetails& _return,
     if (!cat) {
       THROW_DB_EXCEPTION("Database " + database_name + " does not exist.");
     }
-    const auto td_with_lock =
-        lockmgr::TableSchemaLockContainer<lockmgr::ReadLock>::acquireTableDescriptor(
-            *cat, table_name, false);
-    const auto td = td_with_lock();
-    CHECK(td);
+    std::shared_ptr<query_state::QueryState> view_query;
+    bool can_access_view = false;
+    {
+      const auto td_with_lock =
+          lockmgr::TableSchemaLockContainer<lockmgr::ReadLock>::acquireTableDescriptor(
+              *cat, table_name, false);
+      const auto td = td_with_lock();
+      CHECK(td);
 
-    bool have_privileges_on_view_sources = true;
-    if (td->isView) {
-      auto query_state = create_query_state(session_info, td->viewSQL);
-      stdlog.setQueryState(query_state);
-      try {
-        if (hasTableAccessPrivileges(td, *session_info)) {
-          const auto [query_ra, locks] = parse_to_ra(query_state->createQueryStateProxy(),
-                                                     query_state->getQueryStr(),
-                                                     {},
-                                                     true,
-                                                     system_parameters_,
-                                                     false);
-          try {
-            query_auth::check_access_privileges(query_state->createQueryStateProxy(),
-                                                query_ra);
-          } catch (const std::runtime_error&) {
-            have_privileges_on_view_sources = false;
-          }
-
-          _return.row_desc =
-              validateRelAlg(query_ra.plan_result, query_state->createQueryStateProxy());
-        } else {
+      if (td->isView) {
+        view_query = create_query_state(session_info, td->viewSQL);
+        stdlog.setQueryState(view_query);
+        can_access_view = hasTableAccessPrivileges(td, *session_info);
+      } else {
+        if (!hasTableAccessPrivileges(td, *session_info)) {
           throw std::runtime_error(
-              "Unable to access view " + table_name +
-              ". The view may not exist, or the logged in user may not "
-              "have permission to access the view.");
+              "Unable to access table " + table_name +
+              ". The table may not exist, or the logged in user may not "
+              "have permission to access the table.");
         }
-      } catch (const std::exception& e) {
-        throw std::runtime_error("View '" + table_name +
-                                 "' query has failed with an error: '" +
-                                 std::string(e.what()) +
-                                 "'.\nThe view must be dropped and re-created to "
-                                 "resolve the error. \nQuery:\n" +
-                                 query_state->getQueryStr());
-      }
-    } else {
-      if (hasTableAccessPrivileges(td, *session_info)) {
+        _return.view_sql = td->viewSQL;
         const auto col_descriptors = cat->getAllColumnMetadataForTable(
             td->tableId, get_system, true, get_physical);
         const auto deleted_cd = cat->getDeletedColumn(td);
         for (const auto cd : col_descriptors) {
-          if (cd == deleted_cd) {
-            continue;
+          if (cd != deleted_cd) {
+            _return.row_desc.push_back(populateThriftColumnType(cat, cd));
           }
-          _return.row_desc.push_back(populateThriftColumnType(cat, cd));
         }
+      }
+      _return.fragment_size = td->maxFragRows;
+      _return.page_size = td->fragPageSize;
+      _return.max_rows = td->maxRows;
+      // Planner ordinals include system columns and must match that schema.
+      if (get_system && system_parameters_.enable_experimental_query_rewrites) {
+        const auto num_rows = get_table_num_rows(*cat, td);
+        if (num_rows >= 0) {
+          _return.__set_num_rows(num_rows);
+        }
+        _return.__set_foreign_key_column_ordinals(cat->getForeignKeyColumnOrdinals(td));
+      }
+      _return.shard_count = td->nShards;
+      if (td->nShards > 0) {
+        auto cd = cat->getMetadataForColumn(td->tableId, td->shardedColumnId);
+        CHECK(cd);
+        _return.sharded_column_name = cd->columnName;
+      }
+      _return.key_metainfo = td->keyMetainfo;
+      _return.is_temporary =
+          td->persistenceLevel == Data_Namespace::MemoryLevel::CPU_LEVEL;
+      if (td->partitions.empty()) {
+        _return.partition_detail = TPartitionDetail::DEFAULT;
+      } else if (td->partitions == "SHARDED") {
+        _return.partition_detail = TPartitionDetail::SHARDED;
       } else {
-        throw std::runtime_error(
-            "Unable to access table " + table_name +
-            ". The table may not exist, or the logged in user may not "
-            "have permission to access the table.");
+        throw std::runtime_error("Invalid PARTITIONS value '" + td->partitions +
+                                 "' for table " + table_name);
+      }
+      if (td->comment.has_value()) {
+        _return.__set_comment(td->comment.value());
+      }
+      if (td->isView) {
+        _return.table_type = TTableType::VIEW;
+      } else if (td->isTemporaryTable()) {
+        _return.table_type = TTableType::TEMPORARY;
+      } else if (td->isForeignTable()) {
+        _return.table_type = TTableType::FOREIGN;
+        _return.refresh_info = get_refresh_info(td);
+      } else {
+        _return.table_type = TTableType::DEFAULT;
       }
     }
-    _return.fragment_size = td->maxFragRows;
-    _return.page_size = td->fragPageSize;
-    _return.max_rows = td->maxRows;
-    _return.view_sql =
-        (have_privileges_on_view_sources ? td->viewSQL
-                                         : "[Not enough privileges to see the view SQL]");
-    _return.shard_count = td->nShards;
-    if (td->nShards > 0) {
-      auto cd = cat->getMetadataForColumn(td->tableId, td->shardedColumnId);
-      CHECK(cd);
-      _return.sharded_column_name = cd->columnName;
-    }
-    _return.key_metainfo = td->keyMetainfo;
-    _return.is_temporary = td->persistenceLevel == Data_Namespace::MemoryLevel::CPU_LEVEL;
-    if (td->partitions.empty()) {
-      _return.partition_detail = TPartitionDetail::DEFAULT;
-    } else if (td->partitions == "SHARDED") {
-      _return.partition_detail = TPartitionDetail::SHARDED;
-    } else {
-      throw std::runtime_error("Invalid PARTITIONS value '" + td->partitions +
-                               "' for table " + table_name);
-    }
-    if (td->comment.has_value()) {
-      _return.__set_comment(td->comment.value());
-    }
-    if (td->isView) {
-      _return.table_type = TTableType::VIEW;
-    } else if (td->isTemporaryTable()) {
-      _return.table_type = TTableType::TEMPORARY;
-    } else if (td->isForeignTable()) {
-      _return.table_type = TTableType::FOREIGN;
-      _return.refresh_info = get_refresh_info(td);
-    } else {
-      _return.table_type = TTableType::DEFAULT;
-    }
 
+    if (!view_query) {
+      return;
+    }
+    // The view definition is a snapshot. Lock its sources in the planner's normal
+    // order, without holding the view's (potentially higher-ID) schema lock.
+    try {
+      if (!can_access_view) {
+        throw std::runtime_error(
+            "Unable to access view " + table_name +
+            ". The view may not exist, or the logged in user may not "
+            "have permission to access the view.");
+      }
+      auto proxy = view_query->createQueryStateProxy();
+      const auto [query_ra, locks] = parse_to_ra(
+          proxy, view_query->getQueryStr(), {}, true, system_parameters_, false);
+      bool show_view_sql = true;
+      try {
+        query_auth::check_access_privileges(proxy, query_ra);
+      } catch (const std::runtime_error&) {
+        show_view_sql = false;
+      }
+      _return.row_desc = validateRelAlg(query_ra.plan_result, proxy);
+      _return.view_sql = show_view_sql ? view_query->getQueryStr()
+                                       : "[Not enough privileges to see the view SQL]";
+    } catch (const std::exception& e) {
+      throw std::runtime_error("View '" + table_name +
+                               "' query has failed with an error: '" +
+                               std::string(e.what()) +
+                               "'.\nThe view must be dropped and re-created to "
+                               "resolve the error. \nQuery:\n" +
+                               view_query->getQueryStr());
+    }
   } catch (const std::runtime_error& e) {
     THROW_DB_EXCEPTION(std::string(e.what()));
   }
@@ -3190,12 +3287,14 @@ std::vector<int> column_ids_by_names(const std::list<const ColumnDescriptor*>& d
 struct CacheMemoryUsage {
   size_t query_resultset{0};
   size_t hash_tables{0};
+  size_t gpu_bitmap_hash_tables{0};
+  size_t gpu_ranked_bitmap_hash_tables{0};
   size_t chunk_metadata{0};
   size_t query_plan_dag{0};
   size_t compiled_gpu_code{0};
   size_t string_dictionary{0};
 
-  size_t total() const {
+  size_t hostTotal() const {
     return query_resultset + hash_tables + chunk_metadata + query_plan_dag +
            compiled_gpu_code + string_dictionary;
   }
@@ -3205,6 +3304,8 @@ std::ostream& operator<<(std::ostream& os, const CacheMemoryUsage& mu) {
   return os << "\"CacheMemoryUsage\": {"
             << "\"query_resultset\": " << mu.query_resultset
             << ", \"hash_tables\": " << mu.hash_tables
+            << ", \"gpu_bitmap_hash_tables\": " << mu.gpu_bitmap_hash_tables
+            << ", \"gpu_ranked_bitmap_hash_tables\": " << mu.gpu_ranked_bitmap_hash_tables
             << ", \"chunk_metadata\": " << mu.chunk_metadata
             << ", \"query_plan_dag\": " << mu.query_plan_dag
             << ", \"compiled_GPU_code\": " << mu.compiled_gpu_code
@@ -3240,6 +3341,16 @@ CacheMemoryUsage get_cache_size() {
       BoundingBoxIntersectJoinHashTable::getBoundingBoxIntersectTuningParamCache()
           ->getCurrentCacheSizeForDevice(CacheItemType::BBOX_INTERSECT_AUTO_TUNER_PARAM,
                                          DataRecyclerUtil::CPU_DEVICE_IDENTIFIER);
+  for (int device_identifier = 1;
+       device_identifier <= DataRecyclerUtil::MAX_GPU_CACHE_DEVICE_COUNT;
+       ++device_identifier) {
+    cmu.gpu_bitmap_hash_tables +=
+        BitmapJoinHashTable::getHashTableCache()->getCurrentCacheSizeForDevice(
+            CacheItemType::BITMAP_HT, device_identifier);
+    cmu.gpu_ranked_bitmap_hash_tables +=
+        RankedBitmapJoinHashTable::getHashTableCache()->getCurrentCacheSizeForDevice(
+            CacheItemType::RANKED_BITMAP_HT, device_identifier);
+  }
   cmu.hash_tables = perfect_join_ht_cache_size + baseline_join_ht_cache_size +
                     bbox_intersect_ht_cache_size + bbox_intersect_ht_tuner_cache_size;
 
@@ -3257,10 +3368,7 @@ CacheMemoryUsage get_cache_size() {
   cmu.compiled_gpu_code = QueryEngine::getInstance()->gpu_code_accessor->getCacheSize();
 
   // 4. String Dictionary
-  cmu.string_dictionary = 0;
-  for (const auto& cat : SysCatalog::instance().getCatalogsForAllDbs()) {
-    cmu.string_dictionary += cat->getTotalMemorySizeForDictionariesForDatabase();
-  }
+  cmu.string_dictionary = SysCatalog::instance().getDictionaryCacheSize();
   return cmu;
 }
 
@@ -3284,8 +3392,8 @@ void log_system_cpu_memory_status(std::string const& query,
       oss << ", " << cpu_mgr_mem << ", " << string_dict_mem << ", " << import_buf_mem
           << ", \"num_queued_imports\": " << num_imports_in_queue;
       oss << ", \"total_MB\": "
-          << (cpu_mgr_mem.allocated + cache_mem.total() + import_buf_mem.fixed_length +
-              string_dict_mem.total()) /
+          << (cpu_mgr_mem.allocated + cache_mem.hostTotal() +
+              import_buf_mem.fixed_length + string_dict_mem.total()) /
                  (1024 * 1024);
     }
     oss << "}";
@@ -3400,7 +3508,7 @@ void DBHandler::load_table_binary(const TSessionId& session_id_or_json,
     const auto execute_read_lock = legacylockmgr::getExecuteReadLock();
     std::unique_ptr<import_export::Loader> loader;
     std::vector<std::unique_ptr<import_export::TypedImportBuffer>> import_buffers;
-    auto schema_read_lock = prepare_loader_generic(*session_ptr,
+    auto load_table_locks = prepare_loader_generic(*session_ptr,
                                                    table_name,
                                                    rows.front().cols.size(),
                                                    &loader,
@@ -3449,18 +3557,13 @@ void DBHandler::load_table_binary(const TSessionId& session_id_or_json,
                        desc_id_to_column_id,
                        rows_completed,
                        table_name);
-    auto insert_data_lock = lockmgr::InsertDataLockMgr::getWriteLockForTable(
-        session_ptr->getCatalog(), table_name);
-    if (!loader->load(import_buffers, rows.size(), session_ptr.get())) {
-      THROW_DB_EXCEPTION(loader->getErrorMessage());
-    }
+    load_table_locks.load(*loader, import_buffers, rows.size(), *session_ptr);
   } catch (const std::exception& e) {
     THROW_DB_EXCEPTION(std::string(e.what()));
   }
 }
 
-std::unique_ptr<lockmgr::AbstractLockContainer<const TableDescriptor*>>
-DBHandler::prepare_loader_generic(
+DBHandler::LoadTableLocks DBHandler::prepare_loader_generic(
     const Catalog_Namespace::SessionInfo& session_info,
     const std::string& table_name,
     size_t num_cols,
@@ -3476,11 +3579,20 @@ DBHandler::prepare_loader_generic(
   auto td_with_lock =
       std::make_unique<lockmgr::TableSchemaLockContainer<lockmgr::ReadLock>>(
           lockmgr::TableSchemaLockContainer<lockmgr::ReadLock>::acquireTableDescriptor(
-              cat, table_name, true));
+              cat, table_name, /*populate_fragmenter=*/false));
   const auto td = (*td_with_lock)();
   CHECK(td);
 
-  check_table_load_privileges(session_info, table_name);
+  check_table_load_allowed(session_info, *td);
+
+  const ChunkKey table_key{cat.getDatabaseId(), td->tableId};
+  lockmgr::WriteLockBase insert_lock(
+      *lockmgr::InsertDataLockMgr::instance().getTableMutex(table_key), std::defer_lock);
+  if (g_multi_instance) {
+    // A peer write can cause lock acquisition to reload dictionaries. Do that before
+    // Loader saves dictionary pointers, and keep them valid through the insert.
+    insert_lock.lock();
+  }
 
   loader->reset(new import_export::Loader(cat, td));
 
@@ -3507,8 +3619,27 @@ DBHandler::prepare_loader_generic(
   }
 
   *import_buffers = import_export::setup_column_loaders(td, loader->get());
-  return std::move(td_with_lock);
+  return {std::move(td_with_lock), std::move(insert_lock)};
 }
+
+void DBHandler::LoadTableLocks::load(
+    import_export::Loader& loader,
+    const std::vector<std::unique_ptr<import_export::TypedImportBuffer>>& buffers,
+    size_t num_rows,
+    const Catalog_Namespace::SessionInfo& session) {
+  if (!insert_data_lock.owns_lock()) {
+    insert_data_lock.lock();
+  }
+  // A preceding writer can reset the fragmenter on rollback. Populate it only
+  // after acquiring the insert lock, with the original descriptor still pinned.
+  const auto* td = (*schema_read_lock)();
+  const auto* target = loader.getCatalog().getMetadataForTable(td->tableId, true);
+  CHECK_EQ(target, td);
+  if (!loader.load(buffers, num_rows, &session)) {
+    THROW_DB_EXCEPTION(loader.getErrorMessage());
+  }
+}
+
 namespace {
 
 size_t get_column_size(const TColumn& column) {
@@ -3539,7 +3670,7 @@ void DBHandler::load_table_binary_columnar(const TSessionId& session_id_or_json,
   const auto execute_read_lock = legacylockmgr::getExecuteReadLock();
   std::unique_ptr<import_export::Loader> loader;
   std::vector<std::unique_ptr<import_export::TypedImportBuffer>> import_buffers;
-  auto schema_read_lock = prepare_loader_generic(*session_ptr,
+  auto load_table_locks = prepare_loader_generic(*session_ptr,
                                                  table_name,
                                                  cols.size(),
                                                  &loader,
@@ -3615,11 +3746,7 @@ void DBHandler::load_table_binary_columnar(const TSessionId& session_id_or_json,
                      desc_id_to_column_id,
                      num_rows,
                      table_name);
-  auto insert_data_lock = lockmgr::InsertDataLockMgr::getWriteLockForTable(
-      session_ptr->getCatalog(), table_name);
-  if (!loader->load(import_buffers, num_rows, session_ptr.get())) {
-    THROW_DB_EXCEPTION(loader->getErrorMessage());
-  }
+  load_table_locks.load(*loader, import_buffers, num_rows, *session_ptr);
 }
 
 using RecordBatchVector = std::vector<std::shared_ptr<arrow::RecordBatch>>;
@@ -3691,7 +3818,7 @@ void DBHandler::load_table_binary_arrow(const TSessionId& session_id_or_json,
     column_names = batch->schema()->field_names();
   }
   const auto execute_read_lock = legacylockmgr::getExecuteReadLock();
-  auto schema_read_lock =
+  auto load_table_locks =
       prepare_loader_generic(*session_ptr,
                              table_name,
                              static_cast<size_t>(batch->num_columns()),
@@ -3768,11 +3895,7 @@ void DBHandler::load_table_binary_arrow(const TSessionId& session_id_or_json,
                      desc_id_to_column_id,
                      num_rows,
                      table_name);
-  auto insert_data_lock = lockmgr::InsertDataLockMgr::getWriteLockForTable(
-      session_ptr->getCatalog(), table_name);
-  if (!loader->load(import_buffers, num_rows, session_ptr.get())) {
-    THROW_DB_EXCEPTION(loader->getErrorMessage());
-  }
+  load_table_locks.load(*loader, import_buffers, num_rows, *session_ptr);
 }
 
 void DBHandler::load_table(const TSessionId& session_id_or_json,
@@ -3802,7 +3925,7 @@ void DBHandler::load_table(const TSessionId& session_id_or_json,
     const auto execute_read_lock = legacylockmgr::getExecuteReadLock();
     std::unique_ptr<import_export::Loader> loader;
     std::vector<std::unique_ptr<import_export::TypedImportBuffer>> import_buffers;
-    auto schema_read_lock =
+    auto load_table_locks =
         prepare_loader_generic(*session_ptr,
                                table_name,
                                static_cast<size_t>(rows.front().cols.size()),
@@ -3894,11 +4017,7 @@ void DBHandler::load_table(const TSessionId& session_id_or_json,
                        desc_id_to_column_id,
                        rows_completed,
                        table_name);
-    auto insert_data_lock = lockmgr::InsertDataLockMgr::getWriteLockForTable(
-        session_ptr->getCatalog(), table_name);
-    if (!loader->load(import_buffers, rows_completed, session_ptr.get())) {
-      THROW_DB_EXCEPTION(loader->getErrorMessage());
-    }
+    load_table_locks.load(*loader, import_buffers, rows_completed, *session_ptr);
 
   } catch (const std::exception& e) {
     THROW_DB_EXCEPTION(std::string(e.what()));
@@ -5380,7 +5499,7 @@ void DBHandler::import_table(const TSessionId& session_id_or_json,
             cat, table_name);
     const auto td = td_with_lock();
     CHECK(td);
-    check_table_load_privileges(*session_ptr, table_name);
+    check_table_load_allowed(*session_ptr, *td);
 
     std::string copy_from_source;
     import_export::CopyParams copy_params = thrift_to_copyparams(cp);
@@ -5895,7 +6014,7 @@ void DBHandler::importGeoTableSingle(const TSessionId& session_id,
     }
 
     try {
-      check_table_load_privileges(*session_ptr, this_table_name);
+      check_table_load_allowed(*session_ptr, *td);
     } catch (const std::exception& e) {
       // capture the error and abort this layer
       caught_exception_messages.emplace_back(e.what());
@@ -6236,12 +6355,12 @@ std::shared_ptr<Catalog_Namespace::SessionInfo> DBHandler::get_session_ptr(
   return ptr;
 }
 
-void DBHandler::check_table_load_privileges(
+void DBHandler::check_table_load_allowed(
     const Catalog_Namespace::SessionInfo& session_info,
-    const std::string& table_name) {
+    const TableDescriptor& table) {
   auto user_metadata = session_info.get_currentUser();
   auto& cat = session_info.getCatalog();
-  DBObject dbObject(table_name, TableDBObjectType);
+  DBObject dbObject(table.tableName, TableDBObjectType);
   dbObject.loadKey(cat);
   dbObject.setPrivileges(AccessPrivileges::INSERT_INTO_TABLE);
   std::vector<DBObject> privObjects;
@@ -6249,7 +6368,12 @@ void DBHandler::check_table_load_privileges(
   if (!SysCatalog::instance().checkPrivileges(user_metadata, privObjects)) {
     THROW_DB_EXCEPTION("Violation of access privileges: user " +
                        user_metadata.userLoggable() +
-                       " has no insert privileges for table " + table_name + ".");
+                       " has no insert privileges for table " + table.tableName + ".");
+  }
+  try {
+    table.checkStorageCompressionWriteAllowed();
+  } catch (const std::runtime_error& e) {
+    THROW_DB_EXCEPTION(e.what());
   }
 }
 
@@ -6346,6 +6470,7 @@ std::vector<PushedDownFilterInfo> DBHandler::execute_rel_alg(
       g_running_query_interrupt_freq,
       g_pending_query_interrupt_freq,
       g_optimize_cuda_block_and_grid_sizes};
+  eo.allow_local_distinct_planning = !g_multi_instance;
   auto execution_time_ms =
       _return.getExecutionTime() + measure<>::execution([&]() {
         _return = ra_executor.executeRelAlgQuery(
@@ -6926,11 +7051,19 @@ bool check_and_reset_in_memory_system_table(const Catalog& catalog,
           lockmgr::TableSchemaLockMgr::getWriteLockForTable(catalog, td.tableName);
       auto table_data_lock =
           lockmgr::TableDataLockMgr::getWriteLockForTable(catalog, td.tableName);
-      catalog.removeFragmenterForTable(td.tableId);
 
       const auto foreign_table = dynamic_cast<const foreign_storage::ForeignTable*>(&td);
       CHECK(foreign_table);
       CHECK(foreign_table->foreign_server);
+      Executor::clearExternalCaches(true, foreign_table, catalog.getDatabaseId());
+      const ChunkKey table_key{catalog.getDatabaseId(), td.tableId};
+      catalog.getDataMgr().deleteChunksWithPrefix(table_key, Data_Namespace::CPU_LEVEL);
+      catalog.getDataMgr().deleteChunksWithPrefix(table_key, Data_Namespace::GPU_LEVEL);
+      catalog.removeFragmenterForTable(td.tableId);
+      auto foreign_storage_mgr =
+          catalog.getDataMgr().getPersistentStorageMgr()->getForeignStorageMgr();
+      CHECK(foreign_storage_mgr);
+      foreign_storage_mgr->refreshTable(table_key, true);
       if (foreign_table->foreign_server->data_wrapper_type ==
           foreign_storage::DataWrapperType::INTERNAL_MEMORY_STATS) {
         Catalog_Namespace::SysCatalog::instance().getDataMgr().takeMemoryInfoSnapshot(
@@ -6984,8 +7117,14 @@ TPlanResult DBHandler::processCalciteRequest(
   auto optimization_option = calcite_->getCalciteOptimizationOption(
       system_parameters.enable_calcite_view_optimize,
       g_enable_watchdog,
-      filter_push_down_info);
+      filter_push_down_info,
+      system_parameters.enable_experimental_query_rewrites,
+      system_parameters.trust_unenforced_table_constraints);
 
+  optimization_option.__set_bigint_count(g_bigint_count);
+  optimization_option.__set_enable_window_functions(g_enable_window_functions);
+  optimization_option.__set_enable_union(g_enable_union);
+  optimization_option.__set_null_div_by_zero(g_null_div_by_zero);
   TPlanResult result = query_parsing::process_and_check_access_privileges(
       calcite_.get(),
       timer.createQueryStateProxy(),
@@ -7293,6 +7432,8 @@ void DBHandler::shutdown() {
   emergency_shutdown();
 
   Executor::clearExternalCaches(false, nullptr, -1);
+  // Cached executors hold a raw DataMgr pointer and must not survive this handler.
+  Executor::nukeCacheOfExecutors();
 
   query_engine_.reset();
 
@@ -7592,19 +7733,13 @@ ExecutionResult DBHandler::getQueries(
                                                   session_read_lock);
     }
     // if there exists query info fired from this session we report it to user
-    const std::string getQueryStatusStr[] = {"UNDEFINED",
-                                             "PENDING_QUEUE",
-                                             "PENDING_EXECUTOR",
-                                             "RUNNING_QUERY_KERNEL",
-                                             "RUNNING_REDUCTION",
-                                             "RUNNING_IMPORTER"};
     bool is_table_import_session = false;
     for (QuerySessionStatus& query_info : query_infos) {
       logical_values.emplace_back(RelLogicalValues::RowValues{});
       logical_values.back().emplace_back(
           genLiteralStr(query_session_ptr->get_public_session_id()));
       auto query_status = query_info.getQueryStatus();
-      logical_values.back().emplace_back(genLiteralStr(getQueryStatusStr[query_status]));
+      logical_values.back().emplace_back(genLiteralStr(to_string(query_status)));
       if (query_status == QuerySessionStatus::QueryStatus::RUNNING_IMPORTER) {
         is_table_import_session = true;
       }
@@ -7655,17 +7790,11 @@ void DBHandler::get_queries_info(std::vector<TQueryInfo>& _return,
                                                   session_read_lock);
     }
     // if there exists query info fired from this session we report it to user
-    const std::string getQueryStatusStr[] = {"UNDEFINED",
-                                             "PENDING_QUEUE",
-                                             "PENDING_EXECUTOR",
-                                             "RUNNING_QUERY_KERNEL",
-                                             "RUNNING_REDUCTION",
-                                             "RUNNING_IMPORTER"};
     TQueryInfo info;
     for (QuerySessionStatus& query_info : query_infos) {
       info.query_session_id = query_session_ptr->get_session_id();
       info.query_public_session_id = query_session_ptr->get_public_session_id();
-      info.current_status = getQueryStatusStr[query_info.getQueryStatus()];
+      info.current_status = to_string(query_info.getQueryStatus());
       info.query_str = query_info.getQueryStr();
       info.executor_id = query_info.getExecutorId();
       info.submitted = query_info.getQuerySubmittedTime();

@@ -376,8 +376,8 @@ bool DistributedSharedMutex::innerReleaseLock() {
 
 void DistributedSharedMutex::maybeExtendLockDuration() {
   // At this point we hold a lock on mutex_.
-  if (!is_extended_ && mode_ == Mode::RO && ref_count_ == 1 &&
-      g_lockfile_lock_extension_milliseconds) {
+  if (read_retention_ == ReadRetention::Extend && !is_extended_ && mode_ == Mode::RO &&
+      ref_count_ == 1 && g_lockfile_lock_extension_milliseconds) {
     // At this point, if extended_lock_thread_ is not null, then it must be ready to
     // join, because its execution point can't be before its mutex_ critical section
     // where is_extended_ would be true, and it can't be inside its mutex_ critical

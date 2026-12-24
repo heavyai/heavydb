@@ -50,6 +50,25 @@ Execution Modes:
 * **Multi-fragment Kernels**: Outer table fragments are assigned across a number of kernels equal to the number of available execution devices. Currently, multi-fragment kernels are only used on GPU. Because the GPU parallelizes within a kernel, multi-fragment kernels are more efficient, as they run in parallel across all fragments and require fewer GPU kernel launches.
 
 
+Projection watchdog for intermediate results
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The server enables the static watchdog by default, independently of the result
+reduction pipeline. Before dispatching a projection that reads a single
+intermediate result, the watchdog checks the work unit if kernels were scheduled
+and there is no rowid lookup. The projection row limit applies to ungrouped,
+non-aggregate projections; streaming top-N and bump allocation bypass this check.
+
+Without a scan limit, the input must contain **fewer** logical rows than the
+per-device threshold (128,000,000 by default, overridable by the
+``watchdog_max_projected_rows_per_device`` query hint). This counts rows in the
+materialized result, not allocated hash slots. Previously a single temporary
+fragment could report zero physical tuples and pass this check despite containing
+rows. For example, with a threshold of two, an unbounded projection of four rows
+is now rejected even with the pipeline off; two rows are also rejected, and one
+row passes. A nonzero scan limit, by contrast, is allowed up to **and including**
+the threshold on CPU, or the threshold times the number of selected GPUs on GPU.
+
 Execution Kernel
 ----------------------------------
 

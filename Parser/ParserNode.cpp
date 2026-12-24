@@ -28,13 +28,16 @@
 #include <regex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <typeinfo>
 
 #include "Analyzer/RangeTableEntry.h"
 #include "Catalog/Catalog.h"
 #include "Catalog/SharedDictionaryValidator.h"
+#include "Catalog/TableConstraints.h"
 #include "DataMgr/FileMgr/FileBuffer.h"
+#include "DataMgr/FileMgr/TableMetadataPolicy.h"
 #include "Fragmenter/InsertOrderFragmenter.h"
 #include "Fragmenter/SortedOrderFragmenter.h"
 #include "Fragmenter/TargetValueConvertersFactories.h"
@@ -51,13 +54,16 @@
 #include "QueryEngine/ExtensionFunctionsWhitelist.h"
 #include "QueryEngine/JsonAccessors.h"
 #include "QueryEngine/RelAlgExecutor.h"
+#include "QueryEngine/ResultSetDictionaryKey.h"
 #include "QueryEngine/TableFunctions/SystemFunctions/ML/MLModel.h"
 #include "QueryEngine/TableOptimizer.h"
 #include "ReservedKeywords.h"
 #include "Shared/DbObjectKeys.h"
+#include "Shared/JsonUtils.h"
 #include "Shared/QuotedIdentifierUtil.h"
 #include "Shared/StringTransform.h"
 #include "Shared/SysDefinitions.h"
+#include "Shared/heavyai_locks.h"
 #include "Shared/measure.h"
 #include "Shared/shard_key.h"
 #include "TableArchiver/TableArchiver.h"
@@ -71,6 +77,7 @@
 bool g_test_drop_column_rollback{false};
 bool g_enable_legacy_raster_import{true};
 extern bool g_enable_string_functions;
+extern bool g_null_div_by_zero;
 extern bool g_enable_fsi;
 
 bool g_enable_legacy_delimited_import{true};
@@ -367,17 +374,64 @@ SQLTypeInfo common_string_type(const SQLTypeInfo& lhs_type_info,
   return ret_ti;
 }
 
+namespace {
+std::shared_ptr<Analyzer::Expr> logical_dictionary_value(
+    std::shared_ptr<Analyzer::Expr> value,
+    const Executor* executor) {
+  if (!is_stored_notnull_dictionary_target(value.get(), executor)) {
+    return value;
+  }
+  return makeExpr<Analyzer::UOper>(get_nullable_logical_type_info(value->get_type_info()),
+                                   value->get_contains_agg(),
+                                   kCAST,
+                                   value);
+}
+
+bool compares_logical_dictionary_value(const Analyzer::Expr* value,
+                                       const Analyzer::Expr* peer) {
+  if (dynamic_cast<const Analyzer::CaseExpr*>(value)) {
+    return true;
+  }
+  // After materialization, a nullable value and a stored key can be columns of
+  // the same intermediate result. Do not wrap column keys across a join.
+  const auto* col = dynamic_cast<const Analyzer::ColumnVar*>(value);
+  const auto* other = dynamic_cast<const Analyzer::ColumnVar*>(peer);
+  return col && other && !col->get_type_info().get_notnull() &&
+         col->getColumnKey().table_id < 0 &&
+         col->getColumnKey().table_id == other->getColumnKey().table_id &&
+         col->get_rte_idx() == other->get_rte_idx();
+}
+}  // namespace
+
 std::shared_ptr<Analyzer::Expr> OperExpr::normalize(
     const SQLOps optype,
     const SQLQualifier qual,
     std::shared_ptr<Analyzer::Expr> left_expr,
     std::shared_ptr<Analyzer::Expr> right_expr,
     const Executor* executor) {
+  if (optype == kWIDE_DECIMAL_PRODUCT) {
+    if (qual != kONE) {
+      throw std::invalid_argument("An exact decimal product requires scalar operands");
+    }
+    return Analyzer::BinOper::make_wide_decimal_product(left_expr, right_expr);
+  }
   if (left_expr->get_type_info().is_date_in_days() ||
       right_expr->get_type_info().is_date_in_days()) {
     // Do not propogate encoding
     left_expr = left_expr->decompress();
     right_expr = right_expr->decompress();
+  }
+  if (executor && qual == kONE && IS_COMPARISON(optype) &&
+      left_expr->get_type_info().is_dict_encoded_string() &&
+      right_expr->get_type_info().is_dict_encoded_string() &&
+      left_expr->get_type_info().get_notnull() !=
+          right_expr->get_type_info().get_notnull()) {
+    const bool left_notnull = left_expr->get_type_info().get_notnull();
+    auto& stored = left_notnull ? left_expr : right_expr;
+    const auto& logical = left_notnull ? right_expr : left_expr;
+    if (compares_logical_dictionary_value(logical.get(), stored.get())) {
+      stored = logical_dictionary_value(stored, executor);
+    }
   }
   const auto& left_type = left_expr->get_type_info();
   auto right_type = right_expr->get_type_info();
@@ -396,6 +450,9 @@ std::shared_ptr<Analyzer::Expr> OperExpr::normalize(
   SQLTypeInfo new_right_type;
   auto result_type = Analyzer::BinOper::analyze_type_info(
       optype, left_type, right_type, &new_left_type, &new_right_type);
+  if (optype == kDIVIDE && g_null_div_by_zero) {
+    result_type.set_notnull(false);
+  }
   if (result_type.is_timeinterval()) {
     return makeExpr<Analyzer::BinOper>(
         result_type, false, optype, qual, left_expr, right_expr);
@@ -1780,12 +1837,23 @@ std::shared_ptr<Analyzer::Expr> CaseExpr::normalize(
 
   std::list<std::pair<std::shared_ptr<Analyzer::Expr>, std::shared_ptr<Analyzer::Expr>>>
       cast_expr_pair_list;
+  if (ti.is_dict_encoded_string()) {
+    ti = get_nullable_logical_type_info(ti);
+  }
+  auto cast_arm = [&](std::shared_ptr<Analyzer::Expr> arm) {
+    if (executor && ti.is_dict_encoded_string()) {
+      // Materialize the stored empty marker before mixing it with a genuine NULL,
+      // or translating the value to a different dictionary.
+      arm = logical_dictionary_value(arm, executor);
+    }
+    return arm->add_cast(ti);
+  };
   for (auto p : expr_pair_list) {
     ti.set_notnull(false);
-    cast_expr_pair_list.emplace_back(p.first, p.second->add_cast(ti));
+    cast_expr_pair_list.emplace_back(p.first, cast_arm(p.second));
   }
   if (else_e != nullptr) {
-    else_e = else_e->add_cast(ti);
+    else_e = cast_arm(else_e);
   } else {
     Datum d;
     // always create an else expr so that executor doesn't need to worry about it
@@ -2063,6 +2131,12 @@ void parse_options(const rapidjson::Value& payload,
           literal_value =
               std::make_unique<StringLiteral>(unique_literal_string.release());
         }
+      } else if (itr->value.IsBool() &&
+                 (boost::iequals(*option_name, "STORAGE_COMPRESSION") ||
+                  boost::iequals(*option_name, "NATIVE_STORAGE_COMPRESSION"))) {
+        auto value =
+            std::make_unique<std::string>(itr->value.GetBool() ? "true" : "false");
+        literal_value = std::make_unique<StringLiteral>(value.release());
       } else if (itr->value.IsInt() || itr->value.IsInt64()) {
         literal_value = std::make_unique<IntLiteral>(json_i64(itr->value));
       } else if (itr->value.IsDouble()) {
@@ -2180,6 +2254,8 @@ std::string OperExpr::to_string() const {
     str = "UNNEST(" + left_->to_string() + ")";
   } else if (optype_ == kIN) {
     str = "(" + left_->to_string() + " IN " + right_->to_string() + ")";
+  } else if (optype_ == kWIDE_DECIMAL_PRODUCT) {
+    str = "(" + left_->to_string() + " * " + right_->to_string() + ")";
   } else {
     str = "(" + left_->to_string() + op_str[optype_] + right_->to_string() + ")";
   }
@@ -2750,6 +2826,9 @@ void InsertValuesStmt::execute(const Catalog_Namespace::SessionInfo& session,
                                        *table_)) {
     throw std::runtime_error("User has no insert privileges on " + *table_ + ".");
   }
+  const auto td = td_with_lock();
+  CHECK(td);
+  td->checkStorageCompressionWriteAllowed();
   Analyzer::Query query;
   analyze(catalog, query);
 
@@ -2760,8 +2839,6 @@ void InsertValuesStmt::execute(const Catalog_Namespace::SessionInfo& session,
   // NOTE(max): we do the same checks as below just a few calls earlier in analyze().
   // Do we keep those intentionally to make sure nothing changed in between w/o
   // catalog locks or is it just a duplicate work?
-  auto td = td_with_lock();
-  CHECK(td);
   if (td->isView) {
     throw std::runtime_error("Singleton inserts on views is not supported.");
   }
@@ -2859,7 +2936,8 @@ void set_string_field(rapidjson::Value& obj,
 
 std::string serialize_key_metainfo(
     const ShardKeyDef* shard_key_def,
-    const std::vector<SharedDictionaryDef>& shared_dict_defs) {
+    const std::vector<SharedDictionaryDef>& shared_dict_defs,
+    const std::vector<Catalog_Namespace::TableConstraint>& table_constraints = {}) {
   rapidjson::Document document;
   auto& allocator = document.GetAllocator();
   rapidjson::Value arr(rapidjson::kArrayType);
@@ -2884,7 +2962,12 @@ std::string serialize_key_metainfo(
   rapidjson::StringBuffer buffer;
   rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
   arr.Accept(writer);
-  return buffer.GetString();
+  std::string key_metainfo = buffer.GetString();
+  for (const auto& table_constraint : table_constraints) {
+    key_metainfo = Catalog_Namespace::append_table_constraint_to_key_metainfo(
+        key_metainfo, table_constraint);
+  }
+  return key_metainfo;
 }
 
 template <typename LITERAL_TYPE,
@@ -3013,6 +3096,70 @@ static const std::map<const std::string, const TableDefFuncPtr> tableDefFuncMap 
     {"storage_type"s, get_storage_type},
     {"max_rollback_epochs", get_max_rollback_epochs_def}};
 
+void validate_table_storage_policy_target(const TableDescriptor& td) {
+  if (!td.supportsStorageCompression()) {
+    throw std::runtime_error(
+        "STORAGE_COMPRESSION requires an unsharded persistent native table "
+        "and is not supported on system tables.");
+  }
+}
+
+std::string table_storage_policy(const TableDescriptor& td,
+                                 const NameValueAssign& option) {
+  validate_table_storage_policy_target(td);
+  auto codec = *validate_and_get_str(&option);
+  if (boost::iequals(codec, "true")) {
+    const auto configured = File_Namespace::configured_native_storage_compression();
+    if (!configured.enabled || configured.codec.empty() ||
+        boost::iequals(configured.codec, "none")) {
+      throw std::runtime_error(
+          "STORAGE_COMPRESSION=TRUE requires enabled native storage compression "
+          "with a configured codec.");
+    }
+    codec = configured.codec;
+  }
+  const auto config = File_Namespace::table_storage_compression_config(codec);
+  if (config.codec == "gdeflate" && td.maxRollbackEpochs != 0) {
+    throw std::runtime_error("Native GDeflate storage requires zero rollback epochs.");
+  }
+  return config.codec;
+}
+
+template <typename ApplyOption>
+void apply_create_table_options(
+    TableDescriptor& td,
+    const std::list<std::unique_ptr<NameValueAssign>>& options,
+    ApplyOption apply_option) {
+  const NameValueAssign* compression = nullptr;
+  const NameValueAssign* metadata = nullptr;
+  for (const auto& option : options) {
+    if (boost::iequals(*option->get_name(), "STORAGE_COMPRESSION")) {
+      if (compression) {
+        throw std::runtime_error("STORAGE_COMPRESSION may be specified only once.");
+      }
+      compression = option.get();
+    } else if (boost::iequals(*option->get_name(), "STORAGE_METADATA")) {
+      if (metadata) {
+        throw std::runtime_error("STORAGE_METADATA may be specified only once.");
+      }
+      metadata = option.get();
+    } else {
+      apply_option(option);
+    }
+  }
+  // Sharding, retention and the other storage policy can follow either option in WITH.
+  if (compression) {
+    td.storageCompression = table_storage_policy(td, *compression);
+  }
+  if (metadata) {
+    td.storageMetadata =
+        File_Namespace::parse_table_metadata_policy(*validate_and_get_str(metadata));
+  }
+  if (metadata || td.storageCompression == "gdeflate") {
+    td.validateStorageMetadataPolicy(td.storageMetadata);
+  }
+}
+
 void get_table_definitions(TableDescriptor& td,
                            const std::unique_ptr<NameValueAssign>& p,
                            const std::list<ColumnDescriptor>& columns) {
@@ -3022,7 +3169,8 @@ void get_table_definitions(TableDescriptor& td,
         "Invalid CREATE TABLE option " + *p->get_name() +
         ". Should be FRAGMENT_SIZE, MAX_CHUNK_SIZE, PAGE_SIZE, MAX_ROLLBACK_EPOCHS, "
         "MAX_ROWS, "
-        "PARTITIONS, SHARD_COUNT, VACUUM, SORT_COLUMN, STORAGE_TYPE.");
+        "PARTITIONS, SHARD_COUNT, VACUUM, SORT_COLUMN, STORAGE_TYPE, "
+        "STORAGE_COMPRESSION or STORAGE_METADATA.");
   }
   return it->second(td, p.get(), columns);
 }
@@ -3036,7 +3184,8 @@ void get_table_definitions_for_ctas(TableDescriptor& td,
         "Invalid CREATE TABLE AS option " + *p->get_name() +
         ". Should be FRAGMENT_SIZE, MAX_CHUNK_SIZE, PAGE_SIZE, MAX_ROLLBACK_EPOCHS, "
         "MAX_ROWS, "
-        "PARTITIONS, SHARD_COUNT, VACUUM, SORT_COLUMN, STORAGE_TYPE,  "
+        "PARTITIONS, SHARD_COUNT, VACUUM, SORT_COLUMN, STORAGE_TYPE, "
+        "STORAGE_COMPRESSION, STORAGE_METADATA, "
         "USE_SHARED_DICTIONARIES or FORCE_GEO_COMPRESSION.");
   }
   return it->second(td, p.get(), columns);
@@ -3054,8 +3203,12 @@ void parse_elements(const rapidjson::Value& payload,
       auto col_def = column_from_json(element);
       table_element_list.emplace_back(std::move(col_def));
     } else if (json_str(element["type"]) == "SQL_COLUMN_CONSTRAINT") {
-      CHECK(element.HasMember("name"));
-      if (json_str(element["name"]) == "SHARD_KEY") {
+      if (!element.HasMember("constraintType") || !element["constraintType"].IsString()) {
+        throw std::runtime_error(
+            "CREATE TABLE constraint is missing a string constraintType.");
+      }
+      const auto constraint_type = json_str(element["constraintType"]);
+      if (constraint_type == "SHARD KEY") {
         CHECK(element.HasMember("columns"));
         CHECK(element["columns"].IsArray());
         const auto& columns = element["columns"].GetArray();
@@ -3064,7 +3217,7 @@ void parse_elements(const rapidjson::Value& payload,
         }
         auto shard_key_def = std::make_unique<ShardKeyDef>(json_str(columns[0]));
         table_element_list.emplace_back(std::move(shard_key_def));
-      } else if (json_str(element["name"]) == "SHARED_DICT") {
+      } else if (constraint_type == "SHARED DICTIONARY") {
         CHECK(element.HasMember("columns"));
         CHECK(element["columns"].IsArray());
         const auto& columns = element["columns"].GetArray();
@@ -3087,8 +3240,20 @@ void parse_elements(const rapidjson::Value& payload,
         table_element_list.emplace_back(std::move(shared_dict_def));
 
       } else {
-        LOG(FATAL) << "Unsupported type for SQL_COLUMN_CONSTRAINT: "
-                   << json_str(element["name"]);
+        auto constraint = table_constraint_from_json(element);
+        if (constraint.type == Catalog_Namespace::TableConstraintType::ForeignKey) {
+          auto& reference = constraint.foreign_key_reference.value();
+          table_element_list.emplace_back(
+              std::make_unique<ForeignKeyDef>(std::move(constraint.column_names),
+                                              std::move(reference.table_name),
+                                              std::move(reference.column_names),
+                                              std::move(constraint.name)));
+        } else {
+          table_element_list.emplace_back(std::make_unique<UniqueDef>(
+              constraint.type == Catalog_Namespace::TableConstraintType::PrimaryKey,
+              std::move(constraint.column_names),
+              std::move(constraint.name)));
+        }
       }
     } else {
       LOG(FATAL) << "Unsupported element type for CREATE TABLE: "
@@ -3097,6 +3262,58 @@ void parse_elements(const rapidjson::Value& payload,
   }
 }
 }  // namespace
+
+Catalog_Namespace::TableConstraint table_constraint_from_json(
+    const rapidjson::Value& constraint_json) {
+  if (!constraint_json.IsObject()) {
+    throw std::runtime_error("Table constraint payload must be an object.");
+  }
+  if (!constraint_json.HasMember("constraintType") ||
+      !constraint_json["constraintType"].IsString()) {
+    throw std::runtime_error(
+        "Table constraint payload is missing a string constraintType.");
+  }
+  if (!constraint_json.HasMember("columns")) {
+    throw std::runtime_error("Table constraint payload is missing columns.");
+  }
+
+  Catalog_Namespace::TableConstraint constraint;
+  const auto constraint_type = Catalog_Namespace::table_constraint_type_from_string(
+      json_str(constraint_json["constraintType"]));
+  if (!constraint_type) {
+    throw std::runtime_error("Unsupported table constraint type: " +
+                             json_str(constraint_json["constraintType"]));
+  }
+  constraint.type = *constraint_type;
+  if (constraint_json.HasMember("name") && !constraint_json["name"].IsNull()) {
+    if (!constraint_json["name"].IsString()) {
+      throw std::runtime_error("Table constraint name must be a string or null.");
+    }
+    constraint.name = json_str(constraint_json["name"]);
+  }
+  json_utils::get_value_from_object(constraint_json, constraint.column_names, "columns");
+
+  if (constraint.type == Catalog_Namespace::TableConstraintType::ForeignKey) {
+    if (!constraint_json.HasMember("references") ||
+        !constraint_json["references"].IsObject()) {
+      throw std::runtime_error("FOREIGN KEY constraint is missing a references object.");
+    }
+    const auto& references = constraint_json["references"].GetObject();
+    if (!references.HasMember("table") || !references["table"].IsString()) {
+      throw std::runtime_error(
+          "FOREIGN KEY references must include a string table name.");
+    }
+    if (!references.HasMember("columns")) {
+      throw std::runtime_error("FOREIGN KEY references must include columns.");
+    }
+
+    Catalog_Namespace::ForeignKeyReference reference;
+    reference.table_name = json_str(references["table"]);
+    json_utils::get_value(references["columns"], reference.column_names);
+    constraint.foreign_key_reference = reference;
+  }
+  return constraint;
+}
 
 std::unique_ptr<ColumnDef> column_from_json(const rapidjson::Value& element) {
   CHECK(element.HasMember("name"));
@@ -3216,10 +3433,57 @@ CreateTableStmt::CreateTableStmt(const rapidjson::Value& payload) {
   parse_options(payload, storage_options_);
 }
 
-void CreateTableStmt::executeDryRun(const Catalog_Namespace::SessionInfo& session,
-                                    TableDescriptor& td,
-                                    std::list<ColumnDescriptor>& columns,
-                                    std::vector<SharedDictionaryDef>& shared_dict_defs) {
+namespace {
+
+std::vector<std::string> table_constraint_column_names(
+    const std::list<std::unique_ptr<std::string>>& column_list) {
+  std::vector<std::string> column_names;
+  column_names.reserve(column_list.size());
+  for (const auto& column_name : column_list) {
+    column_names.emplace_back(*column_name);
+  }
+  return column_names;
+}
+
+Catalog_Namespace::TableConstraint table_constraint_from_unique_def(
+    const UniqueDef& unique_def) {
+  Catalog_Namespace::TableConstraint constraint;
+  constraint.type = unique_def.get_is_primarykey()
+                        ? Catalog_Namespace::TableConstraintType::PrimaryKey
+                        : Catalog_Namespace::TableConstraintType::Unique;
+  if (const auto constraint_name = unique_def.get_constraint_name()) {
+    constraint.name = *constraint_name;
+  }
+  constraint.column_names = table_constraint_column_names(unique_def.get_column_list());
+  return constraint;
+}
+
+Catalog_Namespace::TableConstraint table_constraint_from_foreign_key_def(
+    const ForeignKeyDef& foreign_key_def) {
+  Catalog_Namespace::TableConstraint constraint;
+  constraint.type = Catalog_Namespace::TableConstraintType::ForeignKey;
+  if (const auto constraint_name = foreign_key_def.get_constraint_name()) {
+    constraint.name = *constraint_name;
+  }
+  constraint.column_names =
+      table_constraint_column_names(foreign_key_def.get_column_list());
+
+  Catalog_Namespace::ForeignKeyReference reference;
+  reference.table_name = *foreign_key_def.get_foreign_table();
+  reference.column_names =
+      table_constraint_column_names(foreign_key_def.get_foreign_column_list());
+  constraint.foreign_key_reference = reference;
+  return constraint;
+}
+
+}  // namespace
+
+void CreateTableStmt::executeDryRun(
+    const Catalog_Namespace::SessionInfo& session,
+    TableDescriptor& td,
+    std::list<ColumnDescriptor>& columns,
+    std::vector<SharedDictionaryDef>& shared_dict_defs,
+    std::vector<Catalog_Namespace::TableConstraint>& table_constraints) {
   std::unordered_set<std::string> uc_col_names;
   const auto& catalog = session.getCatalog();
   const ShardKeyDef* shard_key_def{nullptr};
@@ -3236,6 +3500,16 @@ void CreateTableStmt::executeDryRun(const Catalog_Namespace::SessionInfo& sessio
         throw std::runtime_error("Specified more than one shard key");
       }
       shard_key_def = static_cast<const ShardKeyDef*>(e.get());
+      continue;
+    }
+    if (dynamic_cast<UniqueDef*>(e.get())) {
+      table_constraints.emplace_back(
+          table_constraint_from_unique_def(*static_cast<UniqueDef*>(e.get())));
+      continue;
+    }
+    if (dynamic_cast<ForeignKeyDef*>(e.get())) {
+      table_constraints.emplace_back(
+          table_constraint_from_foreign_key_def(*static_cast<ForeignKeyDef*>(e.get())));
       continue;
     }
     if (!dynamic_cast<ColumnDef*>(e.get())) {
@@ -3263,15 +3537,27 @@ void CreateTableStmt::executeDryRun(const Catalog_Namespace::SessionInfo& sessio
   } else {
     td.persistenceLevel = Data_Namespace::MemoryLevel::DISK_LEVEL;
   }
-  if (!storage_options_.empty()) {
-    for (auto& p : storage_options_) {
-      get_table_definitions(td, p, columns);
-    }
-  }
+  apply_create_table_options(td, storage_options_, [&](const auto& option) {
+    get_table_definitions(td, option, columns);
+  });
   if (td.shardedColumnId && !td.nShards) {
     throw std::runtime_error("SHARD_COUNT needs to be specified with SHARD_KEY.");
   }
-  td.keyMetainfo = serialize_key_metainfo(shard_key_def, shared_dict_defs);
+  for (const auto& constraint : table_constraints) {
+    check_foreign_key_privilege(session, td.tableName, constraint);
+  }
+  table_constraints =
+      catalog.normalizeTableConstraintsForCreate(&td, columns, table_constraints);
+  td.keyMetainfo =
+      serialize_key_metainfo(shard_key_def, shared_dict_defs, table_constraints);
+}
+
+void CreateTableStmt::executeDryRun(const Catalog_Namespace::SessionInfo& session,
+                                    TableDescriptor& td,
+                                    std::list<ColumnDescriptor>& columns,
+                                    std::vector<SharedDictionaryDef>& shared_dict_defs) {
+  std::vector<Catalog_Namespace::TableConstraint> table_constraints;
+  executeDryRun(session, td, columns, shared_dict_defs, table_constraints);
 }
 
 void CreateTableStmt::execute(const Catalog_Namespace::SessionInfo& session,
@@ -3300,8 +3586,9 @@ void CreateTableStmt::execute(const Catalog_Namespace::SessionInfo& session,
   TableDescriptor td;
   std::list<ColumnDescriptor> columns;
   std::vector<SharedDictionaryDef> shared_dict_defs;
+  std::vector<Catalog_Namespace::TableConstraint> table_constraints;
 
-  executeDryRun(session, td, columns, shared_dict_defs);
+  executeDryRun(session, td, columns, shared_dict_defs, table_constraints);
   td.userId = session.get_currentUser().userId;
 
   catalog.createShardedTable(td, columns, shared_dict_defs);
@@ -3750,8 +4037,8 @@ std::shared_ptr<ResultSet> getResultSet(QueryStateProxy query_state_proxy,
   // view optimization
   const auto calciteQueryParsingOption =
       calcite_mgr->getCalciteQueryParsingOption(true, false, false);
-  const auto calciteOptimizationOption =
-      calcite_mgr->getCalciteOptimizationOption(false, g_enable_watchdog, {});
+  const auto calciteOptimizationOption = calcite_mgr->getCalciteOptimizationOption(
+      false, g_enable_watchdog, {}, false, false);
   const auto query_ra =
       query_parsing::process_and_check_access_privileges(calcite_mgr.get(),
                                                          query_state_proxy,
@@ -3787,6 +4074,7 @@ std::shared_ptr<ResultSet> getResultSet(QueryStateProxy query_state_proxy,
                          g_from_table_reordering,
                          false,
                          std::numeric_limits<size_t>::max(),
+                         0,
                          ExecutorType::Native,
                          outer_fragment_indices};
 
@@ -3820,8 +4108,8 @@ size_t LocalQueryConnector::getOuterFragmentCount(QueryStateProxy query_state_pr
   // view optimization
   const auto calciteQueryParsingOption =
       calcite_mgr->getCalciteQueryParsingOption(true, false, false);
-  const auto calciteOptimizationOption =
-      calcite_mgr->getCalciteOptimizationOption(false, g_enable_watchdog, {});
+  const auto calciteOptimizationOption = calcite_mgr->getCalciteOptimizationOption(
+      false, g_enable_watchdog, {}, false, false);
   const auto query_ra =
       query_parsing::process_and_check_access_privileges(calcite_mgr.get(),
                                                          query_state_proxy,
@@ -3989,13 +4277,13 @@ void InsertIntoTableAsSelectStmt::populateData(QueryStateProxy query_state_proxy
     return target_column_descriptors;
   };
 
+  if (!td) {
+    throw std::runtime_error("Table " + table_name_ + " does not exist.");
+  }
   bool is_temporary = table_is_temporary(td);
 
   if (validate_table) {
     // check access privileges
-    if (!td) {
-      throw std::runtime_error("Table " + table_name_ + " does not exist.");
-    }
     if (td->isView) {
       throw std::runtime_error("Insert to views is not supported yet.");
     }
@@ -4005,6 +4293,8 @@ void InsertIntoTableAsSelectStmt::populateData(QueryStateProxy query_state_proxy
                                           table_name_)) {
       throw std::runtime_error("User has no insert privileges on " + table_name_ + ".");
     }
+    td->checkStorageCompressionWriteAllowed();
+    Executor::clearExternalCaches(true, td, catalog.getCurrentDB().dbId);
 
     // only validate the select query so we get the target types
     // correctly, but do not populate the result set
@@ -4347,7 +4637,16 @@ void InsertIntoTableAsSelectStmt::populateData(QueryStateProxy query_state_proxy
           value_converters.clear();
           int colNum = 0;
           for (const auto targetDescriptor : target_column_descriptors) {
-            auto sourceDataMetaInfo = res.targets_meta[colNum++];
+            const auto col_idx = colNum++;
+            const auto& target_infos = result_rows->getTargetInfos();
+            if (static_cast<size_t>(col_idx) < target_infos.size() &&
+                target_infos[col_idx].wide_decimal_layout != WideDecimalLayout::None &&
+                target_infos[col_idx].sql_type.is_decimal()) {
+              value_converters.push_back(factory.createForFinalizedDecimal(
+                  targetDescriptor, target_infos[col_idx].sql_type, num_rows_this_itr));
+              continue;
+            }
+            auto sourceDataMetaInfo = res.targets_meta[col_idx];
             ConverterCreateParameter param{
                 num_rows_this_itr,
                 sourceDataMetaInfo,
@@ -4476,8 +4775,8 @@ lockmgr::LockedTableDescriptors acquire_query_table_locks(
   auto& calcite_mgr = sys_catalog.getCalciteMgr();
   const auto calciteQueryParsingOption =
       calcite_mgr.getCalciteQueryParsingOption(true, false, false);
-  const auto calciteOptimizationOption =
-      calcite_mgr.getCalciteOptimizationOption(false, g_enable_watchdog, {});
+  const auto calciteOptimizationOption = calcite_mgr.getCalciteOptimizationOption(
+      false, g_enable_watchdog, {}, false, false);
   const auto result =
       query_parsing::process_and_check_access_privileges(&calcite_mgr,
                                                          query_state_proxy,
@@ -4537,7 +4836,7 @@ void InsertIntoTableAsSelectStmt::execute(const Catalog_Namespace::SessionInfo& 
 
   const auto execute_read_lock = legacylockmgr::getExecuteReadLock();
 
-  if (catalog.getMetadataForTable(table_name_) == nullptr) {
+  if (catalog.getMetadataForTable(table_name_, false) == nullptr) {
     throw std::runtime_error("ITAS failed: table " + table_name_ + " does not exist.");
   }
 
@@ -4545,13 +4844,7 @@ void InsertIntoTableAsSelectStmt::execute(const Catalog_Namespace::SessionInfo& 
       catalog.name(), select_query_, query_state->createQueryStateProxy(), table_name_);
   const TableDescriptor* td = catalog.getMetadataForTable(table_name_);
 
-  Executor::clearExternalCaches(true, td, catalog.getCurrentDB().dbId);
-
-  try {
-    populateData(query_state->createQueryStateProxy(), td, true, false);
-  } catch (...) {
-    throw;
-  }
+  populateData(query_state->createQueryStateProxy(), td, true, false);
 }
 
 CreateTableAsSelectStmt::CreateTableAsSelectStmt(const rapidjson::Value& payload)
@@ -4648,32 +4941,25 @@ void CreateTableAsSelectStmt::execute(const Catalog_Namespace::SessionInfo& sess
     std::optional<bool> force_use_of_shared_dictionaries;
     bool force_geo_compression = true;
 
-    if (!storage_options_.empty()) {
-      for (auto& p : storage_options_) {
-        if (boost::to_lower_copy<std::string>(*p->get_name()) ==
-            "use_shared_dictionaries") {
-          const StringLiteral* literal =
-              dynamic_cast<const StringLiteral*>(p->get_value());
-          if (nullptr == literal) {
-            throw std::runtime_error(
-                "USE_SHARED_DICTIONARIES must be a string parameter");
-          }
-          std::string val = boost::to_lower_copy<std::string>(*literal->get_stringval());
-          force_use_of_shared_dictionaries = (val == "true" || val == "1" || val == "t");
-        } else if (boost::to_lower_copy<std::string>(*p->get_name()) ==
-                   "force_geo_compression") {
-          const StringLiteral* literal =
-              dynamic_cast<const StringLiteral*>(p->get_value());
-          if (nullptr == literal) {
-            throw std::runtime_error("FORCE_GEO_COMPRESSION must be a string parameter");
-          }
-          std::string val = boost::to_lower_copy<std::string>(*literal->get_stringval());
-          force_geo_compression = val == "true" || val == "1" || val == "t";
-        } else {
-          get_table_definitions_for_ctas(td, p, column_descriptors_for_create);
+    apply_create_table_options(td, storage_options_, [&](const auto& p) {
+      if (boost::iequals(*p->get_name(), "use_shared_dictionaries")) {
+        const StringLiteral* literal = dynamic_cast<const StringLiteral*>(p->get_value());
+        if (nullptr == literal) {
+          throw std::runtime_error("USE_SHARED_DICTIONARIES must be a string parameter");
         }
+        std::string val = boost::to_lower_copy<std::string>(*literal->get_stringval());
+        force_use_of_shared_dictionaries = (val == "true" || val == "1" || val == "t");
+      } else if (boost::iequals(*p->get_name(), "force_geo_compression")) {
+        const StringLiteral* literal = dynamic_cast<const StringLiteral*>(p->get_value());
+        if (nullptr == literal) {
+          throw std::runtime_error("FORCE_GEO_COMPRESSION must be a string parameter");
+        }
+        std::string val = boost::to_lower_copy<std::string>(*literal->get_stringval());
+        force_geo_compression = val == "true" || val == "1" || val == "t";
+      } else {
+        get_table_definitions_for_ctas(td, p, column_descriptors_for_create);
       }
-    }
+    });
 
     std::vector<SharedDictionaryDef> sharedDictionaryRefs;
 
@@ -4746,6 +5032,17 @@ void CreateTableAsSelectStmt::execute(const Catalog_Namespace::SessionInfo& sess
   auto locks = acquire_query_table_locks(
       catalog.name(), select_query_, query_state->createQueryStateProxy(), table_name_);
   const TableDescriptor* td = catalog.getMetadataForTable(table_name_);
+  if (!td) {
+    throw std::runtime_error("Table " + table_name_ + " does not exist.");
+  }
+  if (!create_table &&
+      !session.checkDBAccessPrivileges(DBObjectType::TableDBObjectType,
+                                       AccessPrivileges::INSERT_INTO_TABLE,
+                                       table_name_)) {
+    throw std::runtime_error("User has no insert privileges on " + table_name_ + ".");
+  }
+  // Check before the CTAS failure cleanup: refusing a write must not drop the table.
+  td->checkStorageCompressionWriteAllowed();
   try {
     populateData(query_state->createQueryStateProxy(), td, false, true);
   } catch (...) {
@@ -4871,6 +5168,33 @@ OptimizeTableStmt::OptimizeTableStmt(const rapidjson::Value& payload) {
   parse_options(payload, options_);
 }
 
+std::string OptimizeTableStmt::storageCompressionRewriteOption() const {
+  const NameValueAssign* option = nullptr;
+  for (const auto& e : options_) {
+    if (boost::iequals(*e->get_name(), "STORAGE_COMPRESSION") ||
+        boost::iequals(*e->get_name(), "NATIVE_STORAGE_COMPRESSION")) {
+      if (option) {
+        throw std::runtime_error("STORAGE_COMPRESSION may be specified only once.");
+      }
+      option = e.get();
+    }
+  }
+  if (!option) {
+    return {};
+  }
+  const auto value = boost::to_lower_copy(*validate_and_get_str(option));
+  if (value == "rewrite" || value == "current") {
+    return "current";
+  }
+  if (value == "true" || value == "1") {
+    return "true";
+  }
+  if (value == "false" || value == "0") {
+    return {};
+  }
+  return File_Namespace::canonical_table_storage_compression_codec(value);
+}
+
 namespace {
 bool user_can_access_table(const Catalog_Namespace::SessionInfo& session_info,
                            const TableDescriptor* td,
@@ -4893,12 +5217,21 @@ void OptimizeTableStmt::execute(const Catalog_Namespace::SessionInfo& session,
     throw std::runtime_error("OPTIMIZE TABLE invalid in read only mode.");
   }
   auto& catalog = session.getCatalog();
+  const auto metadata_option =
+      std::find_if(options_.begin(), options_.end(), [](const auto& e) {
+        return boost::iequals(*e->get_name(), "STORAGE_METADATA");
+      });
+  const bool rewrite_storage_metadata = metadata_option != options_.end();
+  const auto storage_compression_option = storageCompressionRewriteOption();
+  const bool rewrite_storage_payloads = !storage_compression_option.empty();
 
   const auto execute_read_lock = legacylockmgr::getExecuteReadLock();
 
   const auto td_with_lock =
       lockmgr::TableSchemaLockContainer<lockmgr::WriteLock>::acquireTableDescriptor(
-          catalog, *table_);
+          catalog,
+          *table_,
+          /*populate_fragmenter=*/!rewrite_storage_payloads && !rewrite_storage_metadata);
   const auto td = td_with_lock();
 
   if (!td || !user_can_access_table(session, td, AccessPrivileges::DELETE_FROM_TABLE)) {
@@ -4909,12 +5242,62 @@ void OptimizeTableStmt::execute(const Catalog_Namespace::SessionInfo& session,
     throw std::runtime_error("OPTIMIZE TABLE command is not supported on views.");
   }
 
-  // invalidate cached item
-  Executor::clearExternalCaches(true, td, catalog.getDatabaseId());
-
+  if (rewrite_storage_metadata) {
+    if (options_.size() != 1) {
+      throw std::runtime_error(
+          "Run STORAGE_METADATA as the only option in OPTIMIZE TABLE.");
+    }
+    if (!boost::iequals(*validate_and_get_str(metadata_option->get()), "CURRENT")) {
+      throw std::runtime_error(
+          "OPTIMIZE TABLE STORAGE_METADATA requires 'CURRENT'. "
+          "Use ALTER TABLE SET (STORAGE_METADATA=...) to change the policy.");
+    }
+    if (g_multi_instance) {
+      throw std::runtime_error(
+          "OPTIMIZE TABLE STORAGE_METADATA is not supported in multi-instance mode.");
+    }
+  }
+  if (rewrite_storage_metadata ||
+      td->storageMetadata == File_Namespace::TableMetadataPolicy::SidecarOnly) {
+    // Vacuum, recomputation and payload rewrites can also checkpoint this table.
+    td->validateStorageMetadataPolicy(td->storageMetadata);
+  }
   auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID).get();
   const TableOptimizer optimizer(td, executor, catalog);
-  if (shouldVacuumDeletedRows()) {
+  if (rewrite_storage_metadata) {
+    optimizer.rewriteStorageMetadata();
+    return;
+  }
+  const bool vacuum_deleted_rows = shouldVacuumDeletedRows();
+  if (rewrite_storage_payloads) {
+    if (!File_Namespace::g_enable_native_storage_compression) {
+      throw std::runtime_error(
+          "OPTIMIZE TABLE with STORAGE_COMPRESSION requires "
+          "--enable-native-storage-compression=true, including rewrites to NONE.");
+    }
+    if (vacuum_deleted_rows) {
+      throw std::runtime_error(
+          "Run VACUUM and STORAGE_COMPRESSION in separate OPTIMIZE TABLE commands.");
+    }
+    validate_table_storage_policy_target(*td);
+    if (storage_compression_option == "true" && td->storageCompression == "none") {
+      throw std::runtime_error(
+          "OPTIMIZE TABLE STORAGE_COMPRESSION=TRUE requires a compressed table policy. "
+          "Use ALTER TABLE SET (STORAGE_COMPRESSION=...) first.");
+    }
+    if (storage_compression_option != "current" && storage_compression_option != "true" &&
+        storage_compression_option != td->storageCompression) {
+      throw std::runtime_error(
+          "Requested STORAGE_COMPRESSION does not match the table policy (" +
+          td->storageCompression +
+          "). Use ALTER TABLE SET (STORAGE_COMPRESSION=...) first.");
+    }
+    optimizer.rewriteStoragePayloads(
+        File_Namespace::table_storage_compression_config(td->storageCompression));
+    return;
+  }
+  Executor::clearExternalCaches(true, td, catalog.getDatabaseId());
+  if (vacuum_deleted_rows) {
     optimizer.vacuumDeletedRows();
   }
   optimizer.recomputeMetadata();
@@ -4962,6 +5345,46 @@ ValidateStmt::ValidateStmt(const rapidjson::Value& payload) {
   parse_options(payload, options);
 
   isRepairTypeRemove_ = repair_type(options);
+}
+
+void check_foreign_key_privilege(const Catalog_Namespace::SessionInfo& session,
+                                 const std::string& source_table,
+                                 const Catalog_Namespace::TableConstraint& constraint) {
+  if (!constraint.foreign_key_reference ||
+      boost::iequals(source_table, constraint.foreign_key_reference->table_name)) {
+    return;
+  }
+  const auto& referenced_table = constraint.foreign_key_reference->table_name;
+  const auto parent = session.getCatalog().getMetadataForTable(referenced_table, false);
+  if (!parent && session.get_currentUser().isSuper) {
+    throw std::runtime_error("Referenced table " + referenced_table + " does not exist.");
+  }
+  if (!parent || !session.checkDBAccessPrivileges(
+                     parent->isView ? DBObjectType::ViewDBObjectType
+                                    : DBObjectType::TableDBObjectType,
+                     parent->isView ? AccessPrivileges::SELECT_FROM_VIEW
+                                    : AccessPrivileges::SELECT_FROM_TABLE,
+                     referenced_table)) {
+    throw std::runtime_error("Referenced table " + referenced_table +
+                             " does not exist or is not readable with SELECT.");
+  }
+  if (parent->shard >= 0) {
+    throw std::runtime_error("A foreign key cannot reference physical shard " +
+                             referenced_table + ". Reference the logical table instead.");
+  }
+  if (parent->isView || parent->isForeignTable()) {
+    throw std::runtime_error("A foreign key cannot reference " +
+                             std::string(parent->isView ? "view " : "foreign table ") +
+                             referenced_table + ".");
+  }
+  // A foreign key restricts future DDL on its parent, not just access to metadata.
+  if (!session.checkDBAccessPrivileges(DBObjectType::TableDBObjectType,
+                                       AccessPrivileges::ALTER_TABLE,
+                                       referenced_table)) {
+    throw std::runtime_error(
+        "Current user does not have ALTER privileges on referenced table: " +
+        referenced_table);
+  }
 }
 
 void check_alter_table_privilege(const Catalog_Namespace::SessionInfo& session,
@@ -5267,6 +5690,8 @@ void AddColumnStmt::check_executable(const Catalog_Namespace::SessionInfo& sessi
 
   check_alter_table_privilege(session, td);
 
+  // ADD COLUMN backfills existing rows and can populate a new string dictionary.
+  td->checkStorageCompressionWriteAllowed();
   if (0 == coldefs_.size()) {
     coldefs_.push_back(std::move(coldef_));
   }
@@ -5452,11 +5877,19 @@ void DropColumnStmt::execute(const Catalog_Namespace::SessionInfo& session,
   }
 
   check_alter_table_privilege(session, td);
+  td->checkStorageMetadataWriteAllowed();
 
+  // A rejected column must not leave earlier columns' policies or privileges changed.
   for (const auto& column : columns_) {
-    if (nullptr == catalog.getMetadataForColumn(td->tableId, *column)) {
+    const auto cd = catalog.getMetadataForColumn(td->tableId, *column);
+    if (!cd) {
       throw std::runtime_error("Column " + *column + " does not exist.");
     }
+    if (td->nShards > 0 && td->shardedColumnId == cd->columnId) {
+      throw std::runtime_error("Dropping sharding column " + cd->columnName +
+                               " is not supported.");
+    }
+    catalog.validateColumnConstraintDependencies(td, cd, "drop");
   }
 
   if (td->nColumns <= (td->hasDeletedCol ? 3 : 2)) {
@@ -5471,10 +5904,6 @@ void DropColumnStmt::execute(const Catalog_Namespace::SessionInfo& session,
     std::vector<int> columnIds;
     for (const auto& column : columns_) {
       ColumnDescriptor cd = *catalog.getMetadataForColumn(td->tableId, *column);
-      if (td->nShards > 0 && td->shardedColumnId == cd.columnId) {
-        throw std::runtime_error("Dropping sharding column " + cd.columnName +
-                                 " is not supported.");
-      }
       catalog.dropColumn(*td, cd);
       columnIds.push_back(cd.columnId);
       for (int i = 0; i < cd.columnType.get_physical_cols(); i++) {
@@ -5553,6 +5982,18 @@ void AlterTableParamStmt::execute(const Catalog_Namespace::SessionInfo& session,
   if (!td) {
     throw std::runtime_error("Table " + *table_ + " does not exist.");
   }
+  if (boost::iequals(*param_->get_name(), "STORAGE_COMPRESSION")) {
+    check_alter_table_privilege(session, td);
+    catalog.setStorageCompression(td->tableId, table_storage_policy(*td, *param_));
+    return;
+  }
+  if (boost::iequals(*param_->get_name(), "STORAGE_METADATA")) {
+    check_alter_table_privilege(session, td);
+    const auto policy =
+        File_Namespace::parse_table_metadata_policy(*validate_and_get_str(param_.get()));
+    catalog.setStorageMetadata(td->tableId, policy);
+    return;
+  }
   if (td->isView) {
     throw std::runtime_error("Setting parameters for a view is not supported.");
   }
@@ -5561,9 +6002,6 @@ void AlterTableParamStmt::execute(const Catalog_Namespace::SessionInfo& session,
         "Setting parameters for a temporary table is not yet supported.");
   }
   check_alter_table_privilege(session, td);
-
-  // invalidate cached item
-  Executor::clearExternalCaches(true, td, catalog.getDatabaseId());
 
   std::string param_name(*param_->get_name());
   boost::algorithm::to_lower(param_name);
@@ -5577,6 +6015,10 @@ void AlterTableParamStmt::execute(const Catalog_Namespace::SessionInfo& session,
   const auto param_it = param_map.find(param_name);
   if (param_it == param_map.end()) {
     throw std::runtime_error(param_name + " is not a settable table parameter.");
+  }
+  // Catalog checks physical retention compatibility before invalidating its caches.
+  if (param_it->second != TableParamType::MaxRollbackEpochs) {
+    Executor::clearExternalCaches(true, td, catalog.getDatabaseId());
   }
   switch (param_it->second) {
     case MaxRollbackEpochs: {
@@ -5686,6 +6128,7 @@ void CopyTableStmt::execute(
                                session.get_currentUser().userLoggable() +
                                " has no insert privileges for table " + *table_ + ".");
     }
+    td->checkStorageCompressionWriteAllowed();
 
     // invalidate cached item
     Executor::clearExternalCaches(true, td, catalog.getCurrentDB().dbId);
@@ -6745,8 +7188,8 @@ void CreateViewStmt::execute(const Catalog_Namespace::SessionInfo& session,
   // this now also ensures that access permissions are checked
   const auto calciteQueryParsingOption =
       calcite_mgr->getCalciteQueryParsingOption(true, false, false);
-  const auto calciteOptimizationOption =
-      calcite_mgr->getCalciteOptimizationOption(false, g_enable_watchdog, {});
+  const auto calciteOptimizationOption = calcite_mgr->getCalciteOptimizationOption(
+      false, g_enable_watchdog, {}, false, false);
 
   query_parsing::process_and_check_access_privileges(calcite_mgr.get(),
                                                      query_state->createQueryStateProxy(),
@@ -7264,8 +7707,8 @@ std::unique_ptr<Parser::Stmt> create_stmt_for_query(
   auto calcite_mgr = cat.getCalciteMgr();
   const auto calciteQueryParsingOption =
       calcite_mgr->getCalciteQueryParsingOption(true, false, false);
-  const auto calciteOptimizationOption =
-      calcite_mgr->getCalciteOptimizationOption(false, g_enable_watchdog, {});
+  const auto calciteOptimizationOption = calcite_mgr->getCalciteOptimizationOption(
+      false, g_enable_watchdog, {}, false, false);
   const auto query_json = query_parsing::process_and_check_access_privileges(
                               calcite_mgr.get(),
                               query_state->createQueryStateProxy(),

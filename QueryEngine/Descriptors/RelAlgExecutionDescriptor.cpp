@@ -4,13 +4,100 @@
  */
 
 #include "QueryEngine/Descriptors/RelAlgExecutionDescriptor.h"
+#include "Catalog/Catalog.h"
 #include "QueryEngine/GroupByAndAggregate.h"
 #include "QueryEngine/QueryPlanDagExtractor.h"
 #include "QueryEngine/RelAlgDag.h"
+#include "QueryEngine/ResultCacheLayout.h"
+#include "Shared/ScalableDecimalOps.h"
 
 #include <boost/graph/topological_sort.hpp>
 
 #include <algorithm>
+
+namespace {
+std::optional<int> base_decimal_precision(const RexScalar* factor) {
+  // Never use cached output metadata to establish cache eligibility. A base
+  // scan or an explicit cast supplies an independent type; otherwise defer.
+  const SQLTypeInfo* ti = nullptr;
+  if (const auto input = dynamic_cast<const RexInput*>(factor)) {
+    const auto scan = dynamic_cast<const RelScan*>(input->getSourceNode());
+    if (scan && scan->getTableDescriptor() && input->getIndex() < scan->size()) {
+      const auto cd = scan->getCatalog().getMetadataForColumnBySpi(
+          scan->getTableDescriptor()->tableId, input->getIndex() + 1);
+      if (cd) {
+        ti = &cd->columnType;
+      }
+    }
+  } else if (const auto cast = dynamic_cast<const RexOperator*>(factor);
+             cast && cast->getOperator() == kCAST) {
+    ti = &cast->getType();
+  }
+  if (!ti) {
+    return std::nullopt;
+  }
+  return ti->is_decimal() ? ti->get_dimension() : 0;
+}
+
+bool may_mark_product(const Rex* target, const bool for_sum) {
+  auto op = dynamic_cast<const RexOperator*>(target);
+  if (op && op->getOperator() == kCAST && op->size() == 1 && op->getType().is_decimal()) {
+    op = dynamic_cast<const RexOperator*>(op->getOperand(0));
+  }
+  if (!op || op->getOperator() != kMULTIPLY || op->size() != 2) {
+    return false;
+  }
+  const auto left = base_decimal_precision(op->getOperand(0));
+  const auto right = base_decimal_precision(op->getOperand(1));
+  return (!left || *left > 0) && (!right || *right > 0) &&
+         (for_sum || !left || !right ||
+          *left + *right > sql_constants::kMaxNumericPrecision);
+}
+
+bool compound_may_mark_product(const RelCompound* compound) {
+  for (size_t i = 0; i < compound->size(); ++i) {
+    const auto target = compound->getTargetExpr(i);
+    if (const auto agg = dynamic_cast<const RexAgg*>(target)) {
+      const auto kind = agg->getKind();
+      const bool accumulates = kind == kSUM || kind == kAVG;
+      if (((accumulates && !agg->isDistinct()) || kind == kMIN || kind == kMAX) &&
+          agg->size() == 1 &&
+          may_mark_product(compound->getScalarSource(agg->getOperand(0)), accumulates)) {
+        return true;
+      }
+    } else if (may_mark_product(target, false)) {
+      return true;
+    }
+  }
+  return false;
+}
+}  // namespace
+
+bool has_context_dependent_decimal_output(const RelAlgNode* node) {
+  if (!g_enable_scalable_decimal_ops) {
+    return false;
+  }
+  if (const auto sort = dynamic_cast<const RelSort*>(node)) {
+    node = sort->getInput(0);
+  }
+  if (const auto compound = dynamic_cast<const RelCompound*>(node)) {
+    return compound_may_mark_product(compound);
+  }
+  if (const auto project = dynamic_cast<const RelProject*>(node)) {
+    for (size_t i = 0; i < project->size(); ++i) {
+      if (may_mark_product(project->getProjectAt(i), false)) {
+        return true;
+      }
+    }
+    // A final project can consume a completed wide sum directly. The same
+    // project on an intermediate path can consume a scalar temporary instead.
+    const auto input = project->inputCount() == 1
+                           ? dynamic_cast<const RelCompound*>(project->getInput(0))
+                           : nullptr;
+    return input && input->isAggregate() && compound_may_mark_product(input);
+  }
+  return false;
+}
 
 ExecutionResult::ExecutionResult()
     : filter_push_down_enabled_(false)
@@ -263,7 +350,9 @@ RaExecutionDesc* RaExecutionSequence::next() {
     }
     auto extracted_query_plan_dag =
         QueryPlanDagExtractor::extractQueryPlanDag(node, executor_);
-    if (g_allow_query_step_skipping && !just_validation_ &&
+    if (g_enable_data_recycler && g_use_query_resultset_cache &&
+        g_allow_query_step_skipping && !just_validation_ &&
+        !has_context_dependent_decimal_output(node) &&
         !boost::iequals(extracted_query_plan_dag.extracted_dag, EMPTY_QUERY_PLAN)) {
       SortInfo sort_info;
       if (auto sort_node = dynamic_cast<const RelSort*>(node)) {

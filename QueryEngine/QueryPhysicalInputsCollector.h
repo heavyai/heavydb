@@ -41,6 +41,8 @@ struct hash<PhysicalInput> {
 }  // namespace std
 
 std::unordered_set<PhysicalInput> get_physical_inputs(const RelAlgNode*);
+// Referenced scan columns, without synthesizing geometry storage components.
+std::unordered_set<PhysicalInput> get_logical_column_inputs(const RelAlgNode*);
 std::unordered_set<shared::TableKey> get_physical_table_inputs(const RelAlgNode*);
 
 #endif  // QUERYENGINE_QUERYPHYSICALINPUTSCOLLECTOR_H

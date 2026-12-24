@@ -17,13 +17,18 @@
 #include "QueryEngine/DotProductReturnTypes.h"
 #include "RangeTableEntry.h"
 #include "Shared/DateConverters.h"
+#include "Shared/ScalableDecimalOps.h"
 #include "Shared/misc.h"
 #include "Shared/sqltypes.h"
+#include "StringOps/StringOpInfo.h"
 
 #include <algorithm>
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
+
+bool g_enable_extended_fragment_skipping{false};
+bool g_enable_scalable_decimal_ops{false};
 
 namespace Analyzer {
 
@@ -270,6 +275,67 @@ std::shared_ptr<Analyzer::Expr> GeoBinOper::deep_copy() const {
 
 std::shared_ptr<Analyzer::Expr> GeoH3Oper::deep_copy() const {
   return makeExpr<GeoH3Oper>(func_name_, type_info, args0_);
+}
+
+namespace {
+unsigned decimal_factor_count(const Expr* e) {
+  const auto* bin = dynamic_cast<const BinOper*>(e);
+  if (bin && bin->get_optype() == kWIDE_DECIMAL_PRODUCT) {
+    const auto l = decimal_factor_count(bin->get_left_operand());
+    const auto r = decimal_factor_count(bin->get_right_operand());
+    return l && r ? l + r : 0;
+  }
+  if (!e) {
+    return 0;
+  }
+  const auto& ti = e->get_type_info();
+  return ti.is_decimal() && ti.get_dimension() >= 1 && ti.get_dimension() <= 18 &&
+         ti.get_scale() >= 0 && ti.get_scale() <= ti.get_dimension();
+}
+}  // namespace
+
+bool BinOper::supports_wide_decimal_product(const Expr* left, const Expr* right) {
+  const auto l = decimal_factor_count(left);
+  const auto r = decimal_factor_count(right);
+  return l && r && l + r <= 3 &&
+         left->get_type_info().get_scale() + right->get_type_info().get_scale() <= 38;
+}
+
+const BinOper* BinOper::narrow_decimal_cast_operand(const Expr* expr) {
+  const auto* cast = dynamic_cast<const UOper*>(expr);
+  if (!cast || cast->get_optype() != kCAST) {
+    return nullptr;
+  }
+  const auto& ti = cast->get_type_info();
+  if (!ti.is_decimal() || ti.get_compression() != kENCODING_NONE ||
+      ti.get_dimension() < 1 || ti.get_dimension() > 18 || ti.get_scale() < 0 ||
+      ti.get_scale() > ti.get_dimension()) {
+    return nullptr;
+  }
+  const auto* product = dynamic_cast<const BinOper*>(cast->get_operand());
+  return product && product->get_optype() == kWIDE_DECIMAL_PRODUCT ? product : nullptr;
+}
+
+bool BinOper::is_wide_decimal_aggregate_arg(const Expr* expr) {
+  const auto* bin = dynamic_cast<const BinOper*>(expr);
+  return (bin && bin->get_optype() == kWIDE_DECIMAL_PRODUCT) ||
+         narrow_decimal_cast_operand(expr);
+}
+
+std::shared_ptr<BinOper> BinOper::make_wide_decimal_product(std::shared_ptr<Expr> left,
+                                                            std::shared_ptr<Expr> right) {
+  if (!supports_wide_decimal_product(left.get(), right.get())) {
+    throw std::invalid_argument("Unsupported operands for exact wide decimal product");
+  }
+  const auto& l = left->get_type_info();
+  const auto& r = right->get_type_info();
+  // The term retains the full product even if the finalized SQL type is capped.
+  SQLTypeInfo ti(kDECIMAL,
+                 std::min(38, l.get_dimension() + r.get_dimension()),
+                 l.get_scale() + r.get_scale(),
+                 l.get_notnull() && r.get_notnull());
+  const bool has_agg = left->get_contains_agg() || right->get_contains_agg();
+  return makeExpr<BinOper>(ti, has_agg, kWIDE_DECIMAL_PRODUCT, kONE, left, right);
 }
 
 SQLTypeInfo BinOper::analyze_type_info(SQLOps op,
@@ -1577,6 +1643,11 @@ bool BinOper::simple_predicate_has_simple_cast(
     } else if (ti.is_integer() && u_expr->get_operand()->get_type_info().is_integer()) {
       // Allow casts between integer types to pass through
       return true;
+    } else if (g_enable_extended_fragment_skipping && ti.is_decimal()) {
+      const auto& source = u_expr->get_operand()->get_type_info();
+      // Widening precision preserves both the range and the scaled integer domain.
+      return source.is_decimal() && ti.get_scale() == source.get_scale() &&
+             ti.get_precision() >= source.get_precision();
     }
   }
   return false;
@@ -1714,7 +1785,14 @@ void InValues::group_predicates(std::list<const Expr*>& scan_predicates,
 InIntegerSet::InIntegerSet(const std::shared_ptr<const Analyzer::Expr> a,
                            const std::vector<int64_t>& l,
                            const bool not_null)
-    : Expr(kBOOLEAN, not_null), arg(a), value_list(l) {}
+    : InIntegerSet(a, std::make_shared<const std::vector<int64_t>>(l), not_null) {}
+
+InIntegerSet::InIntegerSet(const std::shared_ptr<const Analyzer::Expr> a,
+                           std::shared_ptr<const std::vector<int64_t>> l,
+                           const bool not_null)
+    : Expr(kBOOLEAN, not_null), arg(a), value_list(std::move(l)) {
+  CHECK(value_list);
+}
 
 void CharLengthExpr::group_predicates(std::list<const Expr*>& scan_predicates,
                                       std::list<const Expr*>& join_predicates,
@@ -2882,6 +2960,9 @@ std::string BinOper::toString() const {
     case kMULTIPLY:
       op = "* ";
       break;
+    case kWIDE_DECIMAL_PRODUCT:
+      op = "WIDE_DECIMAL_PRODUCT ";
+      break;
     case kDIVIDE:
       op = "/ ";
       break;
@@ -2979,7 +3060,7 @@ bool InIntegerSet::operator==(const Expr& rhs) const {
     return false;
   }
   const auto& rhs_in_integer_set = static_cast<const InIntegerSet&>(rhs);
-  return *arg == *rhs_in_integer_set.arg && value_list == rhs_in_integer_set.value_list;
+  return *arg == *rhs_in_integer_set.arg && *value_list == *rhs_in_integer_set.value_list;
 }
 
 std::string InIntegerSet::toString() const {
@@ -2988,7 +3069,7 @@ std::string InIntegerSet::toString() const {
   str += "( ";
   int cnt = 0;
   bool shorted_value_list_str = false;
-  for (const auto e : value_list) {
+  for (const auto e : *value_list) {
     str += std::to_string(e) + " ";
     cnt++;
     if (cnt > 4) {
@@ -2999,7 +3080,7 @@ std::string InIntegerSet::toString() const {
   if (shorted_value_list_str) {
     str += "... | ";
     str += "Total # values: ";
-    str += std::to_string(value_list.size());
+    str += std::to_string(value_list->size());
   }
   str += ") ";
   return str;
@@ -4461,6 +4542,17 @@ SQLTypeInfo StringOper::get_return_type(
   }
   if (num_var_string_inputs > 1UL) {
     return SQLTypeInfo(kTEXT, kENCODING_DICT, 0, kNULLT);
+  }
+  const bool can_introduce_null = kind == SqlStringOpKind::JSON_VALUE ||
+                                  kind == SqlStringOpKind::REGEXP_SUBSTR ||
+                                  kind == SqlStringOpKind::SPLIT_PART;
+  if (can_introduce_null) {
+    return_ti.set_notnull(false);
+  }
+  if (return_ti.is_dict_encoded_string() &&
+      (can_introduce_null ||
+       StringOps_Namespace::isNullableCaseTransform(kind, return_ti))) {
+    return_ti.set_size(sizeof(int32_t));
   }
   return return_ti;
 }

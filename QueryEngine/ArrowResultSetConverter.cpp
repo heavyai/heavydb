@@ -4,8 +4,10 @@
  */
 
 #include "../Shared/DateConverters.h"
+#include "ArrowDecimalTarget.h"
 #include "ArrowResultSet.h"
 #include "Execute.h"
+#include "ResultSetDictionaryKey.h"
 #include "arrow/ipc/dictionary.h"
 #include "arrow/ipc/options.h"
 
@@ -337,9 +339,17 @@ std::pair<key_t, void*> get_shm(size_t shmsz) {
 }
 
 std::pair<key_t, std::shared_ptr<arrow::Buffer>> get_shm_buffer(size_t size) {
-  auto [key, ipc_ptr] = get_shm(size);
+  auto shm = get_shm(size);
+  auto key = shm.first;
+  auto ipc_ptr = shm.second;
   std::shared_ptr<arrow::Buffer> buffer(
-      new arrow::MutableBuffer(static_cast<uint8_t*>(ipc_ptr), size));
+      new arrow::MutableBuffer(static_cast<uint8_t*>(ipc_ptr), size),
+      [ipc_ptr](arrow::Buffer* buffer) {
+        delete buffer;
+        if (shmdt(ipc_ptr) < 0) {
+          LOG(ERROR) << "Failed to detach Arrow shared-memory buffer: errno " << errno;
+        }
+      });
   return std::make_pair<key_t, std::shared_ptr<arrow::Buffer>>(std::move(key),
                                                                std::move(buffer));
 }
@@ -713,6 +723,19 @@ std::shared_ptr<arrow::RecordBatch> ArrowResultSetConverter::getArrowBatch(
     return ARROW_RECORDBATCH_MAKE(schema, 0, result_columns);
   }
 
+  if (results_->hasDeferredLazyFetchChunks()) {
+    auto timer = DEBUG_TIMER("materialize deferred lazy fetch for Arrow");
+    std::vector<size_t> lazy_column_indices;
+    const auto& lazy_fetch_info = results_->getLazyFetchInfo();
+    lazy_column_indices.reserve(lazy_fetch_info.size());
+    for (size_t target_idx = 0; target_idx < lazy_fetch_info.size(); ++target_idx) {
+      if (lazy_fetch_info[target_idx].is_lazily_fetched) {
+        lazy_column_indices.push_back(target_idx);
+      }
+    }
+    results_->materializeDeferredLazyFetchColumnsForOutputRows(lazy_column_indices);
+  }
+
   const size_t entry_count = top_n_ < 0
                                  ? results_->entryCount()
                                  : std::min(size_t(top_n_), results_->entryCount());
@@ -723,9 +746,72 @@ std::shared_ptr<arrow::RecordBatch> ArrowResultSetConverter::getArrowBatch(
   result_columns.resize(col_count);
   std::vector<ColumnBuilder> builders(col_count);
 
-  // Create array builders
+  std::vector<size_t> sparse_dictionary_columns;
+  const auto result_row_count = results_->rowCount();
+  CHECK_GT(result_row_count, size_t(0));
+  std::vector<SQLTypeInfo> col_types;
+  col_types.reserve(col_count);
   for (size_t i = 0; i < col_count; ++i) {
-    initializeColumnBuilder(builders[i], results_->getColType(i), i, schema->field(i));
+    const auto& col_type = col_types.emplace_back(results_->getColType(i));
+    if (!col_type.is_dict_encoded_type()) {
+      continue;
+    }
+    const auto sdp = results_->getStringDictionaryProxy(col_type.getStringDictKey());
+    CHECK(sdp);
+    if (!shouldUseBulkDictionaryFetch(result_row_count, sdp->entryCount())) {
+      sparse_dictionary_columns.push_back(i);
+    }
+  }
+  auto sparse_dictionary_values = [&] {
+    auto timer = DEBUG_TIMER("collect sparse Arrow dictionaries");
+    return results_->getUniqueStringsForDictEncodedTargetCols(sparse_dictionary_columns);
+  }();
+  CHECK_EQ(sparse_dictionary_columns.size(), sparse_dictionary_values.size());
+  std::vector<const ResultSet::UniqueStringsForDictEncodedTargetCol*>
+      sparse_dictionary_values_by_column(col_count, nullptr);
+  for (size_t i = 0; i < sparse_dictionary_columns.size(); ++i) {
+    sparse_dictionary_values_by_column[sparse_dictionary_columns[i]] =
+        &sparse_dictionary_values[i];
+  }
+
+  const auto initialize_builder = [&](size_t i) {
+    initializeColumnBuilder(builders[i],
+                            col_types[i],
+                            i,
+                            schema->field(i),
+                            sparse_dictionary_values_by_column[i]);
+  };
+  const size_t sparse_workers =
+      g_enable_result_reduction_pipeline && result_row_count > 10000
+          ? std::min({sparse_dictionary_columns.size(),
+                      results_->getQueryMemDesc().getAvailableCpuThreads(),
+                      static_cast<size_t>(cpu_threads())})
+          : 0;
+  for (size_t i = 0; i < col_count; ++i) {
+    if (sparse_workers <= 1 || !sparse_dictionary_values_by_column[i]) {
+      initialize_builder(i);
+    }
+  }
+  if (sparse_workers > 1) {
+    const auto build_sparse = [&](size_t worker) {
+      for (size_t i = worker; i < sparse_dictionary_columns.size(); i += sparse_workers) {
+        initialize_builder(sparse_dictionary_columns[i]);
+      }
+    };
+    const auto parent_thread_local_ids = logger::thread_local_ids();
+    std::vector<std::future<void>> tasks;
+    tasks.reserve(sparse_workers - 1);
+    for (size_t worker = 1; worker < sparse_workers; ++worker) {
+      tasks.emplace_back(std::async(std::launch::async, [&, worker] {
+        logger::LocalIdsScopeGuard lisg = parent_thread_local_ids.setNewThreadId();
+        DEBUG_TIMER_NEW_THREAD(parent_thread_local_ids.thread_id_);
+        build_sparse(worker);
+      }));
+    }
+    build_sparse(0);
+    for (auto& task : tasks) {
+      task.get();
+    }
   }
 
   // TODO(miyu): speed up for columnar buffers
@@ -784,6 +870,7 @@ std::shared_ptr<arrow::RecordBatch> ArrowResultSetConverter::getArrowBatch(
               create_or_append_validity<int64_t>(
                   *scalar_value, column.col_type, null_bitmap_seg[j], local_entry_count);
               break;
+            case kNUMERIC:
             case kDECIMAL:
               create_or_append_value<int64_t, int64_t>(
                   *scalar_value, value_seg[j], local_entry_count);
@@ -834,6 +921,14 @@ std::shared_ptr<arrow::RecordBatch> ArrowResultSetConverter::getArrowBatch(
               throw std::runtime_error(column.col_type.get_type_name() +
                                        " is not supported in Arrow result sets.");
           }
+        } else if (const auto* exact =
+                       boost::get<result_set::FinalizedDecimalTarget>(&row[j])) {
+          using Decimals = std::vector<result_set::FinalizedDecimalTarget>;
+          if (!value_seg[j]) {
+            value_seg[j] = std::make_shared<ValueArray>(Decimals{});
+            boost::get<Decimals>(*value_seg[j]).reserve(local_entry_count);
+          }
+          boost::get<Decimals>(*value_seg[j]).push_back(*exact);
         } else if (auto array = boost::get<ArrayTargetValue>(&row[j])) {
           // array := Boost::optional<std::vector<ScalarTargetValue>>
           const auto& column = builders[j];
@@ -939,12 +1034,24 @@ std::shared_ptr<arrow::RecordBatch> ArrowResultSetConverter::getArrowBatch(
   const bool multithreaded = entry_count > 10000 && !results_->isTruncated();
   // Don't believe we ever output directly from a table function, but this
   // might be possible with a future query plan optimization
-  bool use_columnar_converter = results_->isDirectColumnarConversionPossible() &&
+  const auto logical_row_count = results_->rowCount();
+  // The direct column converter expects one physical slot per logical target.
+  const auto has_wide = [&] {
+    for (size_t col = 0; col < results_->getTargetInfos().size(); ++col) {
+      if (results_->hasWideDecimalColumn(col)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  bool use_columnar_converter = entry_count == results_->entryCount() &&
+                                results_->isDirectColumnarConversionPossible() &&
+                                logical_row_count == entry_count &&
                                 (results_->getQueryMemDesc().getQueryDescriptionType() ==
                                      QueryDescriptionType::Projection ||
                                  results_->getQueryMemDesc().getQueryDescriptionType() ==
                                      QueryDescriptionType::TableFunction) &&
-                                entry_count == results_->entryCount();
+                                !has_wide();
   std::vector<bool> non_lazy_cols;
   if (use_columnar_converter) {
     auto timer = DEBUG_TIMER("columnar converter");
@@ -960,6 +1067,9 @@ std::shared_ptr<arrow::RecordBatch> ArrowResultSetConverter::getArrowBatch(
       // Currently column converter cannot handle some data types.
       // Treat them as lazy.
       switch (builders[i].physical_type) {
+        // Even a one-slot coefficient needs widening to Arrow's Decimal128.
+        case kNUMERIC:
+        case kDECIMAL:
         case kBOOLEAN:
         case kTIME:
         case kDATE:
@@ -1015,7 +1125,12 @@ std::shared_ptr<arrow::RecordBatch> ArrowResultSetConverter::getArrowBatch(
     auto timer = DEBUG_TIMER("row converter");
     row_count = 0;
     if (multithreaded) {
-      const size_t cpu_count = cpu_threads();
+      constexpr size_t min_rows_per_worker{16384};
+      const size_t cpu_count =
+          std::max<size_t>(1,
+                           std::min<size_t>(cpu_threads(),
+                                            (entry_count + min_rows_per_worker - 1) /
+                                                min_rows_per_worker));
       std::vector<std::future<size_t>> child_threads;
       std::vector<std::vector<std::shared_ptr<ValueArray>>> column_value_segs(
           cpu_count, std::vector<std::shared_ptr<ValueArray>>(col_count, nullptr));
@@ -1181,6 +1296,17 @@ std::shared_ptr<arrow::Field> ArrowResultSetConverter::makeField(
       name, get_arrow_type(target_type, device_type_), !target_type.get_notnull());
 }
 
+bool ArrowResultSetConverter::shouldUseBulkDictionaryFetch(
+    const size_t result_row_count,
+    const size_t dictionary_entry_count) const {
+  CHECK_GT(result_row_count, size_t(0));
+  const auto dictionary_to_result_size_ratio =
+      static_cast<double>(dictionary_entry_count) / result_row_count;
+  return result_row_count > min_result_size_for_bulk_dictionary_fetch_ &&
+         dictionary_to_result_size_ratio <=
+             max_dictionary_to_result_size_ratio_for_bulk_dictionary_fetch_;
+}
+
 void ArrowResultSet::deallocateArrowResultBuffer(
     const ArrowResult& result,
     const ExecutorDeviceType device_type,
@@ -1223,7 +1349,9 @@ void ArrowResultSetConverter::initializeColumnBuilder(
     ColumnBuilder& column_builder,
     const SQLTypeInfo& col_type,
     const size_t results_col_slot_idx,
-    const std::shared_ptr<arrow::Field>& field) const {
+    const std::shared_ptr<arrow::Field>& field,
+    const ResultSet::UniqueStringsForDictEncodedTargetCol* sparse_dictionary_values)
+    const {
   column_builder.field = field;
   column_builder.col_type = col_type;
   column_builder.physical_type = col_type.is_dict_encoded_string()
@@ -1235,6 +1363,12 @@ void ArrowResultSetConverter::initializeColumnBuilder(
     auto timer = DEBUG_TIMER("Translate string dictionary to Arrow dictionary");
     if (!col_type.is_array()) {
       column_builder.builder.reset(new arrow::StringDictionary32Builder());
+      column_builder.has_stored_empty_key =
+          !field->nullable() &&
+          is_empty_dictionary_result(col_type,
+                                     results_->getTargetInfos()[results_col_slot_idx],
+                                     results_->getQueryMemDesc(),
+                                     NULL_INT);
     }
     // add values to the builder
     const auto& dict_key = col_type.getStringDictKey();
@@ -1248,8 +1382,6 @@ void ArrowResultSetConverter::initializeColumnBuilder(
 
     const auto sdp = results_->getStringDictionaryProxy(dict_key);
     const size_t dictionary_proxy_entries = sdp->entryCount();
-    const double dictionary_to_result_size_ratio =
-        static_cast<double>(dictionary_proxy_entries) / result_set_rows;
 
     // We are conservative with when we do a bulk dictionary fetch,
     // even though it is generally more efficient than dictionary unique value "plucking",
@@ -1266,13 +1398,12 @@ void ArrowResultSetConverter::initializeColumnBuilder(
     // resources than our server.)
 
     const bool do_dictionary_bulk_fetch =
-        result_set_rows > min_result_size_for_bulk_dictionary_fetch_ &&
-        dictionary_to_result_size_ratio <=
-            max_dictionary_to_result_size_ratio_for_bulk_dictionary_fetch_;
+        shouldUseBulkDictionaryFetch(result_set_rows, dictionary_proxy_entries);
 
     arrow::StringBuilder str_array_builder;
 
     if (do_dictionary_bulk_fetch) {
+      CHECK(!sparse_dictionary_values);
       VLOG(1) << "Arrow dictionary creation: bulk copying all dictionary "
               << " entries for column at offset " << results_col_slot_idx << ". "
               << "Column has " << dictionary_proxy_entries << " string entries"
@@ -1312,10 +1443,15 @@ void ArrowResultSetConverter::initializeColumnBuilder(
       // unique strings. Note that the unique string for a unique string id are both
       // placed at the same offset in their respective vectors
 
-      auto unique_ids_and_strings =
-          results_->getUniqueStringsForDictEncodedTargetCol(results_col_slot_idx);
-      const auto& unique_ids = unique_ids_and_strings.first;
-      const auto& unique_strings = unique_ids_and_strings.second;
+      std::optional<ResultSet::UniqueStringsForDictEncodedTargetCol>
+          local_sparse_dictionary_values;
+      if (!sparse_dictionary_values) {
+        local_sparse_dictionary_values =
+            results_->getUniqueStringsForDictEncodedTargetCol(results_col_slot_idx);
+        sparse_dictionary_values = &*local_sparse_dictionary_values;
+      }
+      const auto& unique_ids = sparse_dictionary_values->first;
+      const auto& unique_strings = sparse_dictionary_values->second;
       ARROW_THROW_NOT_OK(str_array_builder.AppendValues(unique_strings));
       const int32_t num_unique_strings = unique_strings.size();
       CHECK_EQ(num_unique_strings, unique_ids.size());
@@ -1396,13 +1532,21 @@ void appendToColumnBuilder<arrow::Decimal128Builder, int64_t>(
     ArrowResultSetConverter::ColumnBuilder& column_builder,
     const ValueArray& values,
     const std::shared_ptr<std::vector<bool>>& is_valid) {
-  std::vector<int64_t> vals = boost::get<std::vector<int64_t>>(values);
   auto typed_builder =
       dynamic_cast<arrow::Decimal128Builder*>(column_builder.builder.get());
   CHECK(typed_builder);
-  CHECK_EQ(is_valid->size(), vals.size());
+  if (const auto* exact =
+          boost::get<std::vector<result_set::FinalizedDecimalTarget>>(&values)) {
+    for (const auto& value : *exact) {
+      ARROW_THROW_NOT_OK(result_set::appendFinalizedDecimal(
+          *typed_builder, value, column_builder.field->nullable()));
+    }
+    return;
+  }
+  const auto& vals = boost::get<std::vector<int64_t>>(values);
   if (column_builder.field->nullable()) {
     CHECK(is_valid.get());
+    CHECK_EQ(is_valid->size(), vals.size());
     for (size_t i = 0; i < vals.size(); i++) {
       const auto v = vals[i];
       const auto valid = (*is_valid)[i];
@@ -1427,10 +1571,10 @@ void appendToColumnBuilder<arrow::StringBuilder, std::string>(
   std::vector<std::string> vals = boost::get<std::vector<std::string>>(values);
   auto typed_builder = dynamic_cast<arrow::StringBuilder*>(column_builder.builder.get());
   CHECK(typed_builder);
-  CHECK_EQ(is_valid->size(), vals.size());
 
   if (column_builder.field->nullable()) {
     CHECK(is_valid.get());
+    CHECK_EQ(is_valid->size(), vals.size());
 
     // TODO: Generate this instead of the boolean bitmap
     std::vector<uint8_t> transformed_bitmap;
@@ -1458,11 +1602,24 @@ void appendToColumnBuilder<arrow::StringDictionary32Builder, int32_t>(
   // remap negative values if ArrowStringRemapMode == ONLY_TRANSIENT_STRINGS_REMAPPED or
   // everything if ALL_STRINGS_REMAPPED
   CHECK(column_builder.string_remap_mode != ArrowStringRemapMode::INVALID);
+  size_t begin = 0;
+  CHECK(!is_valid || is_valid->size() == vals.size());
   for (size_t i = 0; i < vals.size(); i++) {
     auto& val = vals[i];
+    if (column_builder.has_stored_empty_key && val == NULL_INT) {
+      // Append the value through Arrow's memo. This also reuses an ordinary
+      // dictionary entry for empty text if one was already serialized.
+      if (i != begin) {
+        ARROW_THROW_NOT_OK(typed_builder->AppendIndices(vals.data() + begin, i - begin));
+      }
+      ARROW_THROW_NOT_OK(typed_builder->Append(""));
+      begin = i + 1;
+      continue;
+    }
+    const bool valid = !is_valid || (*is_valid)[i];
     if ((column_builder.string_remap_mode == ArrowStringRemapMode::ALL_STRINGS_REMAPPED ||
          val < 0) &&
-        (*is_valid)[i]) {
+        valid) {
       vals[i] = column_builder.string_remapping.at(val);
     }
   }
@@ -1479,9 +1636,9 @@ void appendToColumnBuilder<arrow::StringDictionary32Builder, int32_t>(
 
     ARROW_THROW_NOT_OK(typed_builder->AppendIndices(
         vals.data(), static_cast<int64_t>(vals.size()), transformed_bitmap.data()));
-  } else {
+  } else if (begin < vals.size()) {
     ARROW_THROW_NOT_OK(
-        typed_builder->AppendIndices(vals.data(), static_cast<int64_t>(vals.size())));
+        typed_builder->AppendIndices(vals.data() + begin, vals.size() - begin));
   }
 }
 
@@ -1496,6 +1653,8 @@ void appendToListColumnBuilder(ArrowResultSetConverter::ColumnBuilder& column_bu
   auto value_builder = static_cast<BUILDER_TYPE*>(list_builder->value_builder());
 
   if (column_builder.field->nullable()) {
+    CHECK(is_valid);
+    CHECK_EQ(is_valid->size(), vals.size());
     for (size_t i = 0; i < vals.size(); i++) {
       if ((*is_valid)[i]) {
         const auto& val = vals[i];
@@ -1518,19 +1677,20 @@ void appendToListColumnBuilder(ArrowResultSetConverter::ColumnBuilder& column_bu
       }
     }
   } else {
-    for (size_t i = 0; i < vals.size(); i++) {
-      if ((*is_valid)[i]) {
-        const auto& val = vals[i];
-        ARROW_THROW_NOT_OK(list_builder->Append());
-        if constexpr (std::is_same_v<BUILDER_TYPE, arrow::BooleanBuilder>) {
-          std::vector<uint8_t> bval(val.size());
-          std::copy(val.begin(), val.end(), bval.begin());
-          ARROW_THROW_NOT_OK(value_builder->AppendValues(bval.data(), bval.size()));
-        } else {
-          ARROW_THROW_NOT_OK(value_builder->AppendValues(val.data(), val.size()));
-        }
+    for (const auto& val : vals) {
+      std::vector<uint8_t> bitmap(val.size());
+      std::transform(val.begin(), val.end(), bitmap.begin(), [](VALUE_TYPE pvalue) {
+        return static_cast<VALUE_TYPE>(pvalue) != null_type<VALUE_TYPE>::value;
+      });
+      ARROW_THROW_NOT_OK(list_builder->Append());
+      if constexpr (std::is_same_v<BUILDER_TYPE, arrow::BooleanBuilder>) {
+        std::vector<uint8_t> bval(val.size());
+        std::copy(val.begin(), val.end(), bval.begin());
+        ARROW_THROW_NOT_OK(
+            value_builder->AppendValues(bval.data(), bval.size(), bitmap.data()));
       } else {
-        ARROW_THROW_NOT_OK(list_builder->AppendNull());
+        ARROW_THROW_NOT_OK(
+            value_builder->AppendValues(val.data(), val.size(), bitmap.data()));
       }
     }
   }
@@ -1553,6 +1713,8 @@ void appendToListColumnBuilder<arrow::StringDictionaryBuilder, int64_t>(
   CHECK(value_builder);
 
   if (column_builder.field->nullable()) {
+    CHECK(is_valid);
+    CHECK_EQ(is_valid->size(), vec2d.size());
     for (size_t i = 0; i < vec2d.size(); i++) {
       if ((*is_valid)[i]) {
         auto& vec1d = vec2d[i];
@@ -1570,15 +1732,16 @@ void appendToListColumnBuilder<arrow::StringDictionaryBuilder, int64_t>(
       }
     }
   } else {
-    for (size_t i = 0; i < vec2d.size(); i++) {
-      if ((*is_valid)[i]) {
-        auto& vec1d = vec2d[i];
-        ARROW_THROW_NOT_OK(list_builder->Append());
-        remap_string_values(column_builder, {}, vec1d);
-        ARROW_THROW_NOT_OK(value_builder->AppendIndices(vec1d.data(), vec1d.size()));
-      } else {
-        ARROW_THROW_NOT_OK(list_builder->AppendNull());
-      }
+    for (auto& vec1d : vec2d) {
+      std::vector<uint8_t> bitmap(vec1d.size());
+      std::transform(vec1d.begin(), vec1d.end(), bitmap.begin(), [](int64_t pvalue) {
+        return pvalue != null_type<int32_t>::value;
+      });
+      ARROW_THROW_NOT_OK(list_builder->Append());
+      ARROW_THROW_NOT_OK(value_builder->InsertMemoValues(*column_builder.string_array));
+      remap_string_values(column_builder, bitmap, vec1d);
+      ARROW_THROW_NOT_OK(value_builder->AppendIndices(
+          vec1d.data(), static_cast<int64_t>(vec1d.size()), bitmap.data()));
     }
   }
 }
@@ -1616,6 +1779,7 @@ void ArrowResultSetConverter::append(
       appendToColumnBuilder<arrow::Int64Builder, int64_t>(
           column_builder, values, is_valid);
       break;
+    case kNUMERIC:
     case kDECIMAL:
       appendToColumnBuilder<arrow::Decimal128Builder, int64_t>(
           column_builder, values, is_valid);

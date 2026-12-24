@@ -359,7 +359,7 @@ _build_geos_dsos() {
 
         rm -rf "geos-${GEOS_VERSION}.tar.bz2" "geos-${GEOS_VERSION}"
 
-        wget -q "https://download.osgeo.org/geos/geos-${GEOS_VERSION}.tar.bz2"
+        wget -q "https://github.com/libgeos/geos/releases/download/${GEOS_VERSION}/geos-${GEOS_VERSION}.tar.bz2"
         tar xf "geos-${GEOS_VERSION}.tar.bz2"
 
         pushd "geos-${GEOS_VERSION}"

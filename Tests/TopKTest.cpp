@@ -75,6 +75,22 @@ class SQLiteComparator {
     compare_impl(omnisci_results.get(), query_string, device_type, false);
   }
 
+  void compareStreamingTopN(const std::string& sql,
+                            const ExecutorDeviceType device_type,
+                            const size_t key_target) {
+    SCOPED_TRACE(sql);
+    const auto results = run_multiple_agg(sql, device_type);
+    if (device_type == ExecutorDeviceType::GPU) {
+      ASSERT_EQ(device_type, results->getDeviceType());
+      const auto& layout = results->getQueryMemDesc();
+      ASSERT_TRUE(layout.useStreamingTopN());
+      const auto& slots = layout.getColSlotContext().getSlotsForCol(key_target);
+      ASSERT_EQ(size_t(1), slots.size());
+      ASSERT_GT(slots.front(), key_target);
+    }
+    compare_impl(results.get(), sql, device_type, false);
+  }
+
   void compare_arrow_output(const std::string& query_string,
                             const std::string& sqlite_query_string,
                             const ExecutorDeviceType device_type) {
@@ -381,7 +397,50 @@ void drop_tables() {
   run_ddl_statement(drop_test_inner);
   g_sqlite_comparator.query(drop_test_inner);
 }
+
+void checkOrderKeyAfterVarlenTarget(const ExecutorDeviceType device_type) {
+  const std::string drop{"DROP TABLE IF EXISTS tdata_varlen;"};
+  run_ddl_statement(drop);
+  g_sqlite_comparator.query(drop);
+  run_ddl_statement(
+      "CREATE TABLE tdata_varlen (id INT, s TEXT ENCODING NONE, k BIGINT, f FLOAT);");
+  g_sqlite_comparator.query(
+      "CREATE TABLE tdata_varlen (id INT, s TEXT, k BIGINT, f FLOAT);");
+  for (int i = 1; i <= 12; ++i) {
+    // The low 32 bits alone would produce a different ordering.
+    const int64_t key = (int64_t{(i * 37) % 101} << 32) + (12 - i);
+    const std::string insert = "INSERT INTO tdata_varlen VALUES(" + std::to_string(i) +
+                               ", 'str" + std::to_string(i) + "', " +
+                               std::to_string(key) + ", " + std::to_string(i * 1.5) +
+                               ");";
+    run_multiple_agg(insert, ExecutorDeviceType::CPU);
+    g_sqlite_comparator.query(insert);
+  }
+  g_sqlite_comparator.compareStreamingTopN(
+      "SELECT s, k FROM tdata_varlen ORDER BY k LIMIT 5;", device_type, 1);
+  g_sqlite_comparator.compareStreamingTopN(
+      "SELECT s, k FROM tdata_varlen ORDER BY k DESC LIMIT 5;", device_type, 1);
+  g_sqlite_comparator.compareStreamingTopN(
+      "SELECT s, id, f FROM tdata_varlen ORDER BY f DESC LIMIT 4;", device_type, 2);
+  g_sqlite_comparator.compareStreamingTopN(
+      "SELECT id, s, s, k FROM tdata_varlen ORDER BY k LIMIT 6 OFFSET 2;",
+      device_type,
+      3);
+  run_ddl_statement(drop);
+  g_sqlite_comparator.query(drop);
+}
 }  // namespace
+
+TEST(Select, TopK_LIMIT_OrderKeyAfterVarlenTargetCpu) {
+  checkOrderKeyAfterVarlenTarget(ExecutorDeviceType::CPU);
+}
+
+TEST(Select, TopK_LIMIT_OrderKeyAfterVarlenTargetGpu) {
+  if (skip_tests(ExecutorDeviceType::GPU)) {
+    GTEST_SKIP() << "CUDA device required for streaming Top-N heap merge";
+  }
+  checkOrderKeyAfterVarlenTarget(ExecutorDeviceType::GPU);
+}
 
 TEST(Select, TopK_LIMIT_AscendSort) {
   for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {

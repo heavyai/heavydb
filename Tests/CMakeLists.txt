@@ -49,6 +49,11 @@ if("${S3CLIENT_CONF}" MATCHES "AWS_REGION=([^\n]+)")
 endif()
 
 set(TEST_ARGS "--gtest_output=xml:../")
+
+add_executable(WideDecimalSumStateTest WideDecimalSumStateTest.cpp)
+target_link_libraries(WideDecimalSumStateTest gtest ${CMAKE_THREAD_LIBS_INIT})
+add_test(WideDecimalSumStateTest WideDecimalSumStateTest ${TEST_ARGS})
+list(APPEND SANITY_TEST_PROGRAMS WideDecimalSumStateTest)
 # Keep unavailable public-S3 fixture tests named normally in source, but omit
 # them from CTest sanity runs until the fixture access issue is resolved.
 string(CONCAT IMPORT_EXPORT_UNAVAILABLE_S3_FILTER
@@ -118,8 +123,7 @@ if(ENABLE_CUDA)
   add_dependencies(BufferMgrTest QueryEngineCudaTargets)
   target_link_libraries(BufferMgrTest CudaMgr)
 endif()
-target_link_libraries(BufferMgrTest gtest DataMgr QueryEngine Geospatial LockMgr ${Parquet_LIBRARIES}
-    ImportExport Parser)
+target_link_libraries(BufferMgrTest DataMgr ${EXECUTE_TEST_LIBS})
 if(ENABLE_RENDERING)
   target_link_libraries(BufferMgrTest QueryRenderer GfxDriver GfxInterop)
 endif()
@@ -128,10 +132,24 @@ list(APPEND SANITY_TEST_PROGRAMS BufferMgrTest)
 
 ##########
 
+add_executable(UnionDictionaryTest UnionDictionaryTest.cpp)
+target_link_libraries(UnionDictionaryTest ${EXECUTE_TEST_LIBS})
+add_test(UnionDictionaryTest UnionDictionaryTest ${TEST_ARGS})
+list(APPEND SANITY_TEST_PROGRAMS UnionDictionaryTest)
+
+##########
+
 add_executable(BumpAllocatorTest BumpAllocatorTest.cpp)
 target_link_libraries(BumpAllocatorTest ${EXECUTE_TEST_LIBS})
 add_test(BumpAllocatorTest BumpAllocatorTest ${TEST_ARGS})
 list(APPEND SANITY_TEST_PROGRAMS BumpAllocatorTest)
+
+##########
+
+add_executable(CardinalityEstimatorTest CardinalityEstimatorTest.cpp)
+target_link_libraries(CardinalityEstimatorTest ${EXECUTE_TEST_LIBS})
+add_test(CardinalityEstimatorTest CardinalityEstimatorTest ${TEST_ARGS})
+list(APPEND SANITY_TEST_PROGRAMS CardinalityEstimatorTest)
 
 ##########
 
@@ -149,6 +167,13 @@ list(APPEND SANITY_TEST_PROGRAMS CachingFileMgrTest)
 
 ##########
 
+add_executable(FragmentSkippingTest FragmentSkippingTest.cpp)
+target_link_libraries(FragmentSkippingTest ${EXECUTE_TEST_LIBS})
+add_test(FragmentSkippingTest FragmentSkippingTest ${TEST_ARGS})
+list(APPEND SANITY_TEST_PROGRAMS FragmentSkippingTest)
+
+##########
+
 add_executable(CalciteOptimizeTest CalciteOptimizeTest.cpp)
 target_link_libraries(CalciteOptimizeTest ${THRIFT_HANDLER_TEST_LIBRARIES})
 add_test(CalciteOptimizeTest CalciteOptimizeTest ${TEST_ARGS})
@@ -163,6 +188,13 @@ list(APPEND SANITY_TEST_PROGRAMS CatalogMigrationTest)
 
 ##########
 
+add_executable(LazyComparisonTest LazyComparisonTest.cpp)
+target_link_libraries(LazyComparisonTest ${EXECUTE_TEST_LIBS})
+add_test(LazyComparisonTest LazyComparisonTest ${TEST_ARGS})
+list(APPEND SANITY_TEST_PROGRAMS LazyComparisonTest)
+
+##########
+
 add_executable(CodeCacheTest CodeCacheTest.cpp)
 target_link_libraries(CodeCacheTest ${THRIFT_HANDLER_TEST_LIBRARIES})
 add_test(CodeCacheTest CodeCacheTest ${TEST_ARGS})
@@ -170,7 +202,10 @@ list(APPEND SANITY_TEST_PROGRAMS CodeCacheTest)
 
 ##########
 
-add_executable(CodeGeneratorTest CodeGeneratorTest.cpp)
+add_executable(CodeGeneratorTest CodeGeneratorTest.cpp WideDecimalIRTest.cpp)
+if(ENABLE_CUDA)
+  target_sources(CodeGeneratorTest PRIVATE CachedCubinLoadTest.cpp)
+endif()
 target_link_libraries(CodeGeneratorTest ${EXECUTE_TEST_LIBS})
 add_test(CodeGeneratorTest CodeGeneratorTest ${TEST_ARGS})
 list(APPEND SANITY_TEST_PROGRAMS CodeGeneratorTest)
@@ -185,7 +220,7 @@ list(APPEND SANITY_TEST_PROGRAMS ColumnarResultsTest)
 ##########
 
 add_executable(CommandLineTest CommandLineTest.cpp)
-target_link_libraries(CommandLineTest gtest Logger Shared ${Boost_LIBRARIES})
+target_link_libraries(CommandLineTest ${THRIFT_HANDLER_TEST_LIBRARIES})
 add_test(CommandLineTest CommandLineTest ${TEST_ARGS})
 list(APPEND SANITY_TEST_PROGRAMS CommandLineTest)
 
@@ -217,10 +252,38 @@ target_link_libraries(SysCatalogConcurrencyTest ${THRIFT_HANDLER_TEST_LIBRARIES}
 add_test(SysCatalogConcurrencyTest SysCatalogConcurrencyTest ${TEST_ARGS})
 list(APPEND SANITY_TEST_PROGRAMS SysCatalogConcurrencyTest)
 
+add_executable(DBHandlerLifecycleTest DBHandlerLifecycleTest.cpp)
+target_link_libraries(DBHandlerLifecycleTest ${THRIFT_HANDLER_TEST_LIBRARIES})
+add_test(DBHandlerLifecycleTest DBHandlerLifecycleTest ${TEST_ARGS})
+list(APPEND SANITY_TEST_PROGRAMS DBHandlerLifecycleTest)
+
 add_executable(CreateAndDropTableDdlTest CreateAndDropTableDdlTest.cpp)
 target_link_libraries(CreateAndDropTableDdlTest ${THRIFT_HANDLER_TEST_LIBRARIES})
 add_test(CreateAndDropTableDdlTest CreateAndDropTableDdlTest ${TEST_ARGS})
 list(APPEND SANITY_TEST_PROGRAMS CreateAndDropTableDdlTest)
+
+find_package(Java REQUIRED COMPONENTS Runtime Development)
+set(STATISTICS_TEST_JAR ${CMAKE_BINARY_DIR}/bin/calcite-1.41.0-SNAPSHOT-jar-with-dependencies.jar)
+set(STATISTICS_TEST_CLASSES ${CMAKE_CURRENT_BINARY_DIR}/java)
+add_custom_command(
+  OUTPUT ${STATISTICS_TEST_CLASSES}/com/mapd/calcite/parser/PlannerMetadataProbe.class
+  COMMAND ${CMAKE_COMMAND} -E make_directory ${STATISTICS_TEST_CLASSES}
+  COMMAND ${Java_JAVAC_EXECUTABLE} -source 8 -target 8
+    -cp ${STATISTICS_TEST_JAR} -d ${STATISTICS_TEST_CLASSES}
+    ${CMAKE_CURRENT_SOURCE_DIR}/PlannerMetadataProbe.java
+  DEPENDS mapd_java_components ${STATISTICS_TEST_JAR} PlannerMetadataProbe.java
+  VERBATIM)
+add_custom_target(planner_metadata_probe DEPENDS ${STATISTICS_TEST_CLASSES}/com/mapd/calcite/parser/PlannerMetadataProbe.class)
+add_executable(TableStatisticsTest TableStatisticsTest.cpp CalciteMetadataTest.cpp)
+add_dependencies(TableStatisticsTest planner_metadata_probe)
+target_link_libraries(TableStatisticsTest ${THRIFT_HANDLER_TEST_LIBRARIES})
+add_test(TableStatisticsTest TableStatisticsTest ${TEST_ARGS})
+list(APPEND SANITY_TEST_PROGRAMS TableStatisticsTest)
+
+add_executable(TableConstraintTransactionTest TableConstraintTransactionTest.cpp)
+target_link_libraries(TableConstraintTransactionTest ${EXECUTE_TEST_LIBS})
+add_test(TableConstraintTransactionTest TableConstraintTransactionTest ${TEST_ARGS})
+list(APPEND SANITY_TEST_PROGRAMS TableConstraintTransactionTest)
 
 ##########
 
@@ -231,7 +294,7 @@ list(APPEND SANITY_TEST_PROGRAMS CrossDatabaseQueryTest)
 
 ##########
 
-add_executable(CtasUpdateTest CtasUpdateTest.cpp)
+add_executable(CtasUpdateTest CtasUpdateTest.cpp FinalizedDecimalInsertTest.cpp)
 target_link_libraries(CtasUpdateTest ${THRIFT_HANDLER_TEST_LIBRARIES})
 add_test(CtasUpdateTest CtasUpdateTest ${TEST_ARGS})
 list(APPEND SANITY_TEST_PROGRAMS CtasUpdateTest)
@@ -239,6 +302,13 @@ list(APPEND SANITY_TEST_PROGRAMS CtasUpdateTest)
 ##########
 
 if(ENABLE_CUDA)
+  # Exercise the host-side jump queue with a private driver double, without GPUs.
+  add_executable(JumpBufferQueueTest JumpBufferQueueTest.cpp ../CudaMgr/JumpBufferTransferMgr.cpp)
+  target_link_libraries(JumpBufferQueueTest gtest Logger Shared)
+  add_test(JumpBufferQueueTest JumpBufferQueueTest ${TEST_ARGS})
+  set_tests_properties(JumpBufferQueueTest PROPERTIES TIMEOUT 60)
+  list(APPEND SANITY_TEST_PROGRAMS JumpBufferQueueTest)
+
   add_executable(CudaMgrTest CudaMgrTest.cpp)
 
   # CudaMgr constructor requires the dependency on QueryEngine.
@@ -281,6 +351,12 @@ add_executable(DateTimeUtilsTest Shared/DateTimeUtilsTest.cpp)
 target_link_libraries(DateTimeUtilsTest gtest Logger Shared ${LLVM_LINKER_FLAGS})
 add_test(DateTimeUtilsTest DateTimeUtilsTest ${TEST_ARGS})
 list(APPEND SANITY_TEST_PROGRAMS DateTimeUtilsTest)
+
+add_executable(WideDecimalTest Shared/WideDecimalTest.cpp
+                               ${CMAKE_SOURCE_DIR}/QueryEngine/WideDecimalAverage.cpp)
+target_link_libraries(WideDecimalTest gtest)
+add_test(WideDecimalTest WideDecimalTest ${TEST_ARGS})
+list(APPEND SANITY_TEST_PROGRAMS WideDecimalTest)
 
 ##########
 
@@ -335,8 +411,23 @@ list(LENGTH SANITY_TESTS _P2_START_T)
 
 ##########
 
-add_executable(ExecuteTest ExecuteTest.cpp)
+add_executable(ExecuteTest ExecuteTest.cpp DecimalProductTest.cpp)
+if(ENABLE_CUDA)
+  target_sources(ExecuteTest PRIVATE PersistentCubinTest.cpp)
+endif()
 target_link_libraries(ExecuteTest ${EXECUTE_TEST_LIBS})
+if(ENABLE_CUDA AND nvcomp_INCLUDE_DIR AND nvcomp_LIBRARY)
+  target_compile_definitions(ExecuteTest PRIVATE HAVE_NVCOMP)
+endif()
+if(ENABLE_CUDA AND nvcomp_cpu_INCLUDE_DIR AND nvcomp_cpu_LIBRARY)
+  target_compile_definitions(ExecuteTest PRIVATE HAVE_NVCOMP_GDEFLATE)
+endif()
+if(nvcomp_cpu_INCLUDE_DIR AND nvcomp_cpu_LIBRARY)
+  target_compile_definitions(ExecuteTest PRIVATE HAVE_NVCOMP_GDEFLATE_CPU)
+endif()
+if(ENABLE_CUDA AND nvcomp_BITCOMP_FOUND)
+  target_compile_definitions(ExecuteTest PRIVATE HAVE_NVCOMP_BITCOMP)
+endif()
 if(ENABLE_TSAN)
   set(_EXECUTE_TEST_TSAN_SHARDS 4)
   math(EXPR _EXECUTE_TEST_TSAN_LAST_SHARD "${_EXECUTE_TEST_TSAN_SHARDS} - 1")
@@ -403,6 +494,12 @@ list(APPEND SANITY_TEST_PROGRAMS ExplainTest)
 
 add_executable(FileMgrTest FileMgrTest.cpp)
 target_link_libraries(FileMgrTest DataMgr ${EXECUTE_TEST_LIBS})
+if(nvcomp_cpu_INCLUDE_DIR AND nvcomp_cpu_LIBRARY)
+  target_compile_definitions(FileMgrTest PRIVATE HAVE_NVCOMP_GDEFLATE)
+endif()
+if(ENABLE_CUDA AND nvcomp_BITCOMP_FOUND)
+  target_compile_definitions(FileMgrTest PRIVATE HAVE_NVCOMP_BITCOMP)
+endif()
 add_test(FileMgrTest FileMgrTest ${TEST_ARGS})
 list(APPEND SANITY_TEST_PROGRAMS FileMgrTest)
 
@@ -516,19 +613,16 @@ list(APPEND SANITY_TEST_PROGRAMS JSONTest)
 ##########
 
 if(ENABLE_CUDA)
-  add_executable(JumpBufferBenchmark JumpBufferBenchmark/JumpBufferBenchmark.cpp)
-
-  # CudaMgr constructor requires the dependency on QueryEngine.
-  # Explicit transitive deps required for mold linker (single-pass) on aarch64.
-  add_dependencies(JumpBufferBenchmark QueryEngineCudaTargets)
-  target_link_libraries(JumpBufferBenchmark benchmark::benchmark CudaMgr gtest DataMgr QueryEngine Geospatial LockMgr ${Parquet_LIBRARIES} ImportExport Parser)
-  if(ENABLE_RENDERING)
-    target_link_libraries(JumpBufferBenchmark QueryRenderer GfxDriver GfxInterop)
-  endif()
-
-  target_include_directories(JumpBufferBenchmark INTERFACE ThirdParty/googlebenchmark/include)
-
-  list(APPEND CUDA_BENCHMARK_PROGRAMS JumpBufferBenchmark)
+  foreach(bench IN ITEMS JumpBufferBenchmark DeviceToDeviceBenchmark)
+    add_executable(${bench} ${bench}/${bench}.cpp)
+    # CudaMgr needs QueryEngine. Keep its transitive dependencies for static linkers.
+    add_dependencies(${bench} QueryEngineCudaTargets)
+    target_link_libraries(${bench} benchmark::benchmark CudaMgr gtest DataMgr QueryEngine Geospatial LockMgr ${Parquet_LIBRARIES} ImportExport Parser)
+    if(ENABLE_RENDERING)
+      target_link_libraries(${bench} QueryRenderer GfxDriver GfxInterop)
+    endif()
+    list(APPEND CUDA_BENCHMARK_PROGRAMS ${bench})
+  endforeach()
 endif()
 
 ##########
@@ -627,6 +721,9 @@ list(APPEND SANITY_TESTS ParallelExecutorsResourceMgrTest)
 
 add_executable(PersistentStorageTest PersistentStorageTest.cpp)
 target_link_libraries(PersistentStorageTest gtest ${MAPD_LIBRARIES} ${CURL_LIBRARY})
+if(ENABLE_CUDA AND nvcomp_BITCOMP_FOUND)
+  target_compile_definitions(PersistentStorageTest PRIVATE HAVE_NVCOMP_BITCOMP)
+endif()
 add_test(PersistentStorageTest PersistentStorageTest ${TEST_ARGS})
 list(APPEND SANITY_TEST_PROGRAMS PersistentStorageTest)
 
@@ -882,10 +979,31 @@ endif()  # Partition 4
 ##########
 
 find_library(URIPARSER_LIBRARY uriparser REQUIRED)
+add_executable(FinalizedDecimalArrowTest FinalizedDecimalArrowTest.cpp)
+target_link_libraries(FinalizedDecimalArrowTest gtest ${Arrow_LIBRARIES} ${URIPARSER_LIBRARY} ${ZLIB_LIBRARIES})
+if(ZSTD_LIBRARY)
+  target_link_libraries(FinalizedDecimalArrowTest ${ZSTD_LIBRARY})
+endif()
+add_test(FinalizedDecimalArrowTest FinalizedDecimalArrowTest ${TEST_ARGS})
+list(APPEND SANITY_TEST_PROGRAMS FinalizedDecimalArrowTest)
+
 add_executable(ArrowIpcIntegrationTest ArrowIpcIntegrationTest.cpp)
 target_link_libraries(ArrowIpcIntegrationTest gtest absl::str_format ThriftClient mapd_thrift Logger Shared ${Arrow_LIBRARIES} ${CUDA_LIBRARIES} ${URIPARSER_LIBRARY})
-add_test(ArrowIpcIntegrationTest ArrowIpcIntegrationTest ${TEST_ARGS})
-list(APPEND INSANITY_TEST_PROGRAMS ArrowIpcIntegrationTest)
+set(_arrow_ipc_server
+    ${CMAKE_COMMAND} -E env
+    BUILD_DIR=${CMAKE_BINARY_DIR}
+    DATA=Tests/tmp
+    BINARY=Tests/ArrowIpcIntegrationTest
+    ${CMAKE_SOURCE_DIR}/scripts/ci/run_server.sh)
+add_test(NAME ArrowIpcIntegrationTest COMMAND ${_arrow_ipc_server})
+add_test(NAME ArrowIpcIntegrationTestAccelerationFlags
+         COMMAND ${_arrow_ipc_server}
+                 --enable-result-reduction-pipeline=true
+                 --enable-deferred-lazy-fetch=true
+                 --enable-partitioned-baseline-gpu-reduction=true)
+# Both clients start a server on the same ports and use the same test catalog.
+set_tests_properties(ArrowIpcIntegrationTest ArrowIpcIntegrationTestAccelerationFlags
+                     PROPERTIES RESOURCE_LOCK heavydb_server)
 
 ##########
 
@@ -935,7 +1053,8 @@ target_link_libraries(QuantileCpuTest gtest ${MAPD_LIBRARIES} ${ZLIB_LIBRARIES})
 
 add_executable(RunQueryLoop RunQueryLoop.cpp)
 target_link_libraries(RunQueryLoop ${EXECUTE_TEST_LIBS} rg3_bcrypt)
-# RunQueryLoop is a dev tool requiring --path and --query args; not a ctest test.
+# RunQueryLoop is a benchmark/helper binary requiring a storage path and SQL query;
+# it is built by all_tests, but it is not a self-contained CTest test.
 
 
 ##########
@@ -1038,12 +1157,25 @@ add_custom_target(insanity_tests
 
 endif()  # Partition 1
 
+set(ALL_TEST_EXTRA_PROGRAMS
+    ArrowIpcIntegrationTest
+    UtilTest
+    RunQueryLoop
+    StringTransformTest
+    StoragePerfTest)
+foreach(_all_test_optional_target StringDictionaryTest MultiInstanceTest)
+  if(TARGET ${_all_test_optional_target})
+    list(APPEND ALL_TEST_EXTRA_PROGRAMS ${_all_test_optional_target})
+  endif()
+endforeach()
+list(APPEND ALL_TEST_EXTRA_PROGRAMS ${CUDA_BENCHMARK_PROGRAMS})
+
 add_custom_target(all_tests
     COMMAND env AWS_REGION=${AWS_REGION}
                 AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID}
                 AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}
                 ${CMAKE_CTEST_COMMAND} --verbose
-    DEPENDS init_test_dir ${SANITY_TEST_BUILD_TARGETS} ${INSANITY_TEST_PROGRAMS} UtilTest RunQueryLoop StringDictionaryTest StringTransformTest StoragePerfTest ${CUDA_BENCHMARK_PROGRAMS}
+    DEPENDS init_test_dir ${SANITY_TEST_PROGRAMS} ${INSANITY_TEST_PROGRAMS} ${ALL_TEST_EXTRA_PROGRAMS}
     USES_TERMINAL)
 
 add_custom_target(storage_perf_tests

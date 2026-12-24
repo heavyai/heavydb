@@ -15,6 +15,7 @@
 #include <boost/algorithm/string/predicate.hpp>
 #include <boost/filesystem.hpp>
 #include <boost/range/adaptor/map.hpp>
+#include <boost/range/combine.hpp>
 #include <boost/version.hpp>
 #include <cassert>
 #include <cerrno>
@@ -27,6 +28,8 @@
 #include <random>
 #include <regex>
 #include <sstream>
+#include <unordered_map>
+#include <unordered_set>
 
 #if BOOST_VERSION >= 106600
 #include <boost/uuid/detail/sha1.hpp>
@@ -43,6 +46,7 @@
 #include "QueryEngine/Execute.h"
 #include "QueryEngine/TableOptimizer.h"
 
+#include "DataMgr/FileMgr/FileBuffer.h"
 #include "DataMgr/FileMgr/FileMgr.h"
 #include "DataMgr/FileMgr/GlobalFileMgr.h"
 #include "DataMgr/ForeignStorage/AbstractFileStorageDataWrapper.h"
@@ -72,6 +76,7 @@
 #include "SharedDictionaryValidator.h"
 
 using Chunk_NS::Chunk;
+using File_Namespace::TableMetadataPolicy;
 using Fragmenter_Namespace::InsertOrderFragmenter;
 using Fragmenter_Namespace::RasterFragmenter;
 using Fragmenter_Namespace::SortedOrderFragmenter;
@@ -94,6 +99,82 @@ extern bool g_enable_system_tables;
 // Serialize temp tables to a json file in the Catalogs directory for Calcite parsing
 // under unit testing.
 bool g_serialize_temp_tables{false};
+
+namespace {
+void require_gdeflate_metadata(TableMetadataPolicy policy, int32_t max_rollback_epochs) {
+  if (max_rollback_epochs != 0) {
+    throw std::runtime_error("Native GDeflate storage requires zero rollback epochs.");
+  }
+  if (policy != TableMetadataPolicy::SidecarOnly) {
+    throw std::runtime_error(
+        "Native GDeflate storage requires STORAGE_METADATA='SIDECAR_ONLY'.");
+  }
+}
+}  // namespace
+
+void TableDescriptor::checkStorageCompressionWriteAllowed() const {
+  if (!File_Namespace::g_enable_native_storage_compression &&
+      storageCompression != "none") {
+    throw std::runtime_error("Writing to table " + tableName +
+                             " with STORAGE_COMPRESSION='" + storageCompression +
+                             "' requires --enable-native-storage-compression. "
+                             "To write new chunks uncompressed, ALTER TABLE to set "
+                             "STORAGE_COMPRESSION='NONE'.");
+  }
+  checkStorageMetadataWriteAllowed();
+}
+
+void TableDescriptor::checkStorageMetadataWriteAllowed() const {
+  if (storageMetadata == TableMetadataPolicy::SidecarOnly &&
+      (g_multi_instance || !File_Namespace::g_enable_file_buffer_metadata_sidecar_only)) {
+    throw std::runtime_error(
+        "Writing to table " + tableName +
+        " with STORAGE_METADATA='SIDECAR_ONLY' requires "
+        "--enable-file-buffer-metadata-sidecar-only in single-instance mode.");
+  }
+}
+
+bool TableDescriptor::supportsStorageCompression() const {
+  return persistenceLevel == Data_Namespace::MemoryLevel::DISK_LEVEL && !isView &&
+         !is_system_table && !is_in_memory_system_table && storageType.empty() &&
+         !nShards && shard < 0 && !shardedColumnId &&
+         !boost::iequals(partitions, "SHARDED");
+}
+
+void TableDescriptor::validateStorageMetadataPolicy(
+    const TableMetadataPolicy policy) const {
+  if (!supportsStorageCompression()) {
+    throw std::runtime_error(
+        "STORAGE_METADATA requires an unsharded persistent native user table.");
+  }
+  if (g_multi_instance && policy != TableMetadataPolicy::Pages) {
+    throw std::runtime_error(
+        "Sidecar metadata policies are not supported in multi-instance mode.");
+  }
+  if (storageCompression == "gdeflate") {
+    require_gdeflate_metadata(policy, maxRollbackEpochs);
+  }
+  switch (policy) {
+    case TableMetadataPolicy::Pages:
+      return;
+    case TableMetadataPolicy::SidecarCache:
+      if (!File_Namespace::g_enable_file_mgr_manifests) {
+        throw std::runtime_error(
+            "SIDECAR_CACHE metadata requires --enable-file-mgr-manifests.");
+      }
+      return;
+    case TableMetadataPolicy::SidecarOnly:
+      if (maxRollbackEpochs != 0) {
+        throw std::runtime_error("SIDECAR_ONLY metadata requires zero rollback epochs.");
+      }
+      if (!File_Namespace::g_enable_file_buffer_metadata_sidecar_only) {
+        throw std::runtime_error(
+            "SIDECAR_ONLY metadata requires --enable-file-buffer-metadata-sidecar-only.");
+      }
+      return;
+  }
+  throw std::runtime_error("Unknown STORAGE_METADATA policy.");
+}
 
 namespace Catalog_Namespace {
 
@@ -164,7 +245,7 @@ Catalog::Catalog(const string& basePath,
                  std::shared_ptr<Calcite> calcite,
                  bool is_new_db,
                  const std::map<int32_t, std::string>& user_id_name_map,
-                 const UserMetadata& root_user)
+                 const UserMetadata* system_objects_owner)
     : basePath_(basePath)
     , sqliteConnector_(curDB.dbName, basePath + "/" + shared::kCatalogDirectoryName + "/")
     , currentDB_(curDB)
@@ -208,7 +289,9 @@ Catalog::Catalog(const string& basePath,
   if (g_serialize_temp_tables) {
     boost::filesystem::remove(table_json_filepath(basePath_, currentDB_.dbName));
   }
-  conditionallyInitializeSystemObjects(root_user);
+  if (system_objects_owner) {
+    conditionallyInitializeSystemObjects(*system_objects_owner);
+  }
   // once all initialized use real object
   initialized_ = true;
 }
@@ -307,6 +390,19 @@ void Catalog::updateTableDescriptorSchema() {
     if (std::find(cols.begin(), cols.end(), std::string("storage_type")) == cols.end()) {
       string queryString("ALTER TABLE mapd_tables ADD storage_type TEXT DEFAULT ''");
       sqliteConnector_.query(queryString);
+    }
+    if (std::find(cols.begin(), cols.end(), "storage_compression") == cols.end()) {
+      sqliteConnector_.query(
+          "ALTER TABLE mapd_tables ADD storage_compression TEXT NOT NULL DEFAULT 'none'");
+    }
+    if (std::find(cols.begin(), cols.end(), "storage_metadata") == cols.end()) {
+      sqliteConnector_.query(
+          "ALTER TABLE mapd_tables ADD storage_metadata TEXT NOT NULL DEFAULT 'PAGES'");
+      // GDeflate is the only prior declared codec that requires sidecar-only metadata.
+      // Existing physical sidecars on other tables do not opt in their future chunks.
+      sqliteConnector_.query(
+          "UPDATE mapd_tables SET storage_metadata = 'SIDECAR_ONLY' "
+          "WHERE storage_compression = 'gdeflate' COLLATE NOCASE");
     }
     if (std::find(cols.begin(), cols.end(), std::string("max_rollback_epochs")) ==
         cols.end()) {
@@ -1145,6 +1241,9 @@ void Catalog::reloadTableMetadataUnlocked(int table_id) {
     td = createTableFromDiskUnlocked(table_id);
   } catch (const NoTableFoundException& e) {
     // No entry found for table on disk.  Another node may have deleted it.
+    if (original_td && original_td->supportsStorageCompression()) {
+      clearTableStoragePolicies(table_id);
+    }
     return;
   }
 
@@ -1158,6 +1257,11 @@ void Catalog::reloadTableMetadataUnlocked(int table_id) {
   auto cds = sqliteGetColumnsForTableUnlocked(table_id);
 
   // Store the descriptors into the cache.
+  if (original_td && original_td->supportsStorageCompression() &&
+      !td->supportsStorageCompression()) {
+    clearTableStoragePolicies(table_id);
+  }
+  publishTableStoragePolicies(*td);
   if (original_td) {
     td->mutex_ = original_td->mutex_;  // TODO(sy): Unnecessary?
     delete original_td;
@@ -1204,6 +1308,7 @@ void Catalog::reloadCatalogMetadataUnlocked(
 
   sqliteConnector_.reset(basePath_ + "/" + shared::kCatalogDirectoryName + "/" +
                          currentDB_.dbName);
+  initialize_constraint_storage(sqliteConnector_);
 
   // Notice when tables or columns have been created, dropped, or changed by other nodes.
   // Needed so that users will see reasonably-correct lists of what objects exist.
@@ -1248,6 +1353,13 @@ void Catalog::reloadCatalogMetadataUnlocked(
   // Reload tables.
   for (auto const& reload_table_id : reload_table_ids) {
     reloadTableMetadataUnlocked(reload_table_id);
+  }
+
+  // Reopening SQLite discards TEMP records. Rebuild only for surviving local tables.
+  for (const auto& [id, td] : tableDescriptorMapById_) {
+    if (table_is_temporary(td) && td->shard < 0) {
+      insertConstraintRecords(*td, split_key_metadata(td->keyMetainfo).constraints);
+    }
   }
 
   ////////// NON-TABLES //////////
@@ -1344,6 +1456,10 @@ void populate_table_descriptor(TableDescriptor* td,
   if (!sqlite_connector.isNull(r, 20)) {
     td->comment = sqlite_connector.getData<std::string>(r, 20);
   }
+  td->storageCompression = File_Namespace::canonical_table_storage_compression_codec(
+      sqlite_connector.getData<std::string>(r, 21));
+  td->storageMetadata = File_Namespace::parse_table_metadata_policy(
+      sqlite_connector.getData<std::string>(r, 22));
 
   td->hasDeletedCol = false;
 }
@@ -1353,9 +1469,11 @@ std::unique_ptr<TableDescriptor> Catalog::getTableFromStorage(const int table_id
   std::string table_query(
       "SELECT tableid, name, ncolumns, isview, fragments, frag_type, max_frag_rows, "
       "max_chunk_size, frag_page_size, "
-      "max_rows, partitions, shard_column_id, shard, num_shards, key_metainfo, userid, "
-      "sort_column_id, storage_type, max_rollback_epochs, is_system_table, comment "
-      "FROM mapd_tables WHERE tableid = ?");
+      "max_rows, partitions, shard_column_id, shard, num_shards, "
+      "(SELECT m.key_metainfo FROM mapd_table_key_metadata m WHERE "
+      "m.tableid=mapd_tables.tableid), userid, "
+      "sort_column_id, storage_type, max_rollback_epochs, is_system_table, comment, "
+      "storage_compression, storage_metadata FROM mapd_tables WHERE tableid = ?");
 
   sqliteConnector_.query_with_text_param(table_query, std::to_string(table_id));
   auto num_rows = sqliteConnector_.getNumRows();
@@ -1375,18 +1493,22 @@ void Catalog::buildTablesMapUnlocked() {
   std::string tableQuery(
       "SELECT tableid, name, ncolumns, isview, fragments, frag_type, max_frag_rows, "
       "max_chunk_size, frag_page_size, "
-      "max_rows, partitions, shard_column_id, shard, num_shards, key_metainfo, userid, "
-      "sort_column_id, storage_type, max_rollback_epochs, is_system_table, comment "
-      "from mapd_tables");
+      "max_rows, partitions, shard_column_id, shard, num_shards, "
+      "(SELECT m.key_metainfo FROM mapd_table_key_metadata m WHERE "
+      "m.tableid=mapd_tables.tableid), userid, "
+      "sort_column_id, storage_type, max_rollback_epochs, is_system_table, comment, "
+      "storage_compression, storage_metadata from mapd_tables");
   sqliteConnector_.query(tableQuery);
   auto numRows = sqliteConnector_.getNumRows();
   for (size_t r = 0; r < numRows; ++r) {
-    TableDescriptor* td;
+    std::unique_ptr<TableDescriptor> td;
     initialize_table_descriptor(td, r, sqliteConnector_, currentDB_.dbName);
-    populate_table_descriptor(td, r, sqliteConnector_);
+    populate_table_descriptor(td.get(), r, sqliteConnector_);
+    publishTableStoragePolicies(*td);
 
-    tableDescriptorMap_[to_upper(td->tableName)] = td;
-    tableDescriptorMapById_[td->tableId] = td;
+    tableDescriptorMap_[to_upper(td->tableName)] = td.get();
+    tableDescriptorMapById_[td->tableId] = td.get();
+    td.release();
   }
 }
 
@@ -1597,6 +1719,7 @@ void Catalog::buildMaps(const std::map<int32_t, std::string>& user_name_by_user_
   cat_write_lock write_lock(this);
   cat_sqlite_lock sqlite_lock(this);
 
+  initialize_constraint_storage(sqliteConnector_);
   buildDictionaryMapUnlocked();
   buildTablesMapUnlocked();
 
@@ -1733,12 +1856,17 @@ void Catalog::removeTableFromMap(const string& tableName,
 
   TableDescriptor* td = tableDescIt->second;
 
+  if (td->storageCompression != "none" ||
+      td->storageMetadata != TableMetadataPolicy::Pages) {
+    clearTableStoragePolicies(tableId);
+  }
   if (td->hasDeletedCol) {
     const auto ret = deletedColumnPerTable_.erase(td);
     CHECK_EQ(ret, size_t(1));
   }
 
   tableDescriptorMapById_.erase(tableDescIt);
+  warned_planner_foreign_keys_.erase(tableId);  // Exclusive catalog lock.
   tableDescriptorMap_.erase(to_upper(tableName));
   td->fragmenter = nullptr;
   dict_columns_by_table_id_.erase(tableId);
@@ -2474,10 +2602,14 @@ void Catalog::delDictionaryNontransactional(const ColumnDescriptor& cd) {
     return;
   }
   const auto dictId = cd.columnType.get_comp_param();
-  CHECK_GT(dictId, 0);
-  // decrement and zero check dict ref count
   const auto td = getMetadataForTable(cd.tableId, false);
   CHECK(td);
+  // Physical shards can carry a dummy dictionary rather than an owned reference.
+  if (dictId == 0 && td->shard >= 0) {
+    return;
+  }
+  CHECK_GT(dictId, 0);
+  // decrement and zero check dict ref count
   sqliteConnector_.query_with_text_param(
       "UPDATE mapd_dictionaries SET refcount = refcount - 1 WHERE dictid = ?",
       std::to_string(dictId));
@@ -2552,16 +2684,23 @@ void Catalog::getDictionary(const ColumnDescriptor& cd,
 }
 
 size_t Catalog::getTotalMemorySizeForDictionariesForDatabase() const {
-  size_t ret{0};
-  for (auto const& kv : dictDescriptorMapByRef_) {
-    if (kv.first.dbId == currentDB_.dbId) {
-      auto dictionary = kv.second.get()->stringDict.get();
-      if (dictionary) {
-        ret += dictionary->computeCacheSize();
+  std::vector<std::shared_ptr<StringDictionary>> dictionaries;
+  {
+    cat_read_lock read_lock(this);
+    for (const auto& [ref, descriptor] : dictDescriptorMapByRef_) {
+      if (ref.dbId == currentDB_.dbId) {
+        std::lock_guard dict_lock(*descriptor->string_dict_mutex);
+        if (descriptor->stringDict) {
+          dictionaries.push_back(descriptor->stringDict);
+        }
       }
     }
   }
-  return ret;
+  size_t bytes{0};
+  for (const auto& dictionary : dictionaries) {
+    bytes += dictionary->computeCacheSize();
+  }
+  return bytes;
 }
 
 void Catalog::alterColumnTypeTransactional(const ColumnDescriptor& cd) {
@@ -2772,8 +2911,17 @@ void Catalog::addColumn(const TableDescriptor& td, ColumnDescriptor& cd) {
   columnDescriptorsForRoll.emplace_back(nullptr, ncd);
 }
 
+namespace {
+void validate_table_constraint_dependencies_for_column_change(
+    const Catalog& catalog,
+    const TableDescriptor* td,
+    const ColumnDescriptor* cd,
+    const std::string& operation);
+}
+
 void Catalog::dropColumnTransactional(const TableDescriptor& td,
                                       const ColumnDescriptor& cd) {
+  validate_table_constraint_dependencies_for_column_change(*this, &td, &cd, "drop");
   {
     // In order to avoid a lock-order inversion, system catalog operations need
     // to occur outside catalog locks
@@ -2850,6 +2998,7 @@ void Catalog::dropColumnPolicies(const TableDescriptor& td, const ColumnDescript
 
 // NOTE: this function is deprecated
 void Catalog::dropColumn(const TableDescriptor& td, const ColumnDescriptor& cd) {
+  validate_table_constraint_dependencies_for_column_change(*this, &td, &cd, "drop");
   SysCatalog::instance().revokeDBObjectPrivilegesFromAll(
       DBObject(td.tableName, cd.columnName, ColumnDBObjectType), this);
   SysCatalog::instance().dropPoliciesForColumn(*this, td.tableName, cd.columnName);
@@ -3143,6 +3292,18 @@ void Catalog::createTable(
     const std::vector<Parser::SharedDictionaryDef>& shared_dict_defs,
     bool isLogicalTable) {
   cat_write_lock write_lock(this);
+  if (td.storageCompression != "none") {
+    if (!td.supportsStorageCompression()) {
+      throw std::runtime_error(
+          "STORAGE_COMPRESSION requires an unsharded persistent native user table.");
+    }
+    td.storageCompression =
+        File_Namespace::table_storage_compression_config(td.storageCompression).codec;
+  }
+  if (td.storageMetadata != TableMetadataPolicy::Pages ||
+      td.storageCompression == "gdeflate") {
+    td.validateStorageMetadataPolicy(td.storageMetadata);
+  }
   list<ColumnDescriptor> cds = cols;
   list<DictDescriptor> dds;
   std::set<std::string> toplevel_column_names;
@@ -3191,32 +3352,36 @@ void Catalog::createTable(
   }
 
   td.nColumns = columns.size();
+  const auto keys = split_key_metadata(td.keyMetainfo);
   // TODO(sy): don't take disk locks or touch sqlite connector for temporary tables
   cat_sqlite_lock sqlite_lock(this);
   sqliteConnector_.query("BEGIN TRANSACTION");
   if (td.persistenceLevel == Data_Namespace::MemoryLevel::DISK_LEVEL) {
     try {
       sqliteConnector_.query_with_text_params(
-          R"(INSERT INTO mapd_tables (name, userid, ncolumns, isview, fragments, frag_type, max_frag_rows, max_chunk_size, frag_page_size, max_rows, partitions, shard_column_id, shard, num_shards, sort_column_id, storage_type, max_rollback_epochs, is_system_table, key_metainfo) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?))",
-          std::vector<std::string>{td.tableName,
-                                   std::to_string(td.userId),
-                                   std::to_string(td.nColumns),
-                                   std::to_string(td.isView),
-                                   "",
-                                   std::to_string(td.fragType),
-                                   std::to_string(td.maxFragRows),
-                                   std::to_string(td.maxChunkSize),
-                                   std::to_string(td.fragPageSize),
-                                   std::to_string(td.maxRows),
-                                   td.partitions,
-                                   std::to_string(td.shardedColumnId),
-                                   std::to_string(td.shard),
-                                   std::to_string(td.nShards),
-                                   std::to_string(td.sortedColumnId),
-                                   td.storageType,
-                                   std::to_string(td.maxRollbackEpochs),
-                                   std::to_string(td.is_system_table),
-                                   td.keyMetainfo});
+          R"(INSERT INTO mapd_tables (name, userid, ncolumns, isview, fragments, frag_type, max_frag_rows, max_chunk_size, frag_page_size, max_rows, partitions, shard_column_id, shard, num_shards, sort_column_id, storage_type, storage_compression, storage_metadata, max_rollback_epochs, is_system_table, key_metainfo) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?))",
+          std::vector<std::string>{
+              td.tableName,
+              std::to_string(td.userId),
+              std::to_string(td.nColumns),
+              std::to_string(td.isView),
+              "",
+              std::to_string(td.fragType),
+              std::to_string(td.maxFragRows),
+              std::to_string(td.maxChunkSize),
+              std::to_string(td.fragPageSize),
+              std::to_string(td.maxRows),
+              td.partitions,
+              std::to_string(td.shardedColumnId),
+              std::to_string(td.shard),
+              std::to_string(td.nShards),
+              std::to_string(td.sortedColumnId),
+              td.storageType,
+              td.storageCompression,
+              File_Namespace::table_metadata_policy_name(td.storageMetadata),
+              std::to_string(td.maxRollbackEpochs),
+              std::to_string(td.is_system_table),
+              keys.directives});
 
       // now get the auto generated tableid
       sqliteConnector_.query_with_text_param(
@@ -3354,12 +3519,22 @@ void Catalog::createTable(
              "delete or clear cache before continuing";
     }
 
+    publishTableStoragePolicies(td);
     addTableToMap(&td, cds, dds);
+    if (isLogicalTable) {
+      insertConstraintRecords(td, keys.constraints);
+    }
     calciteMgr_->updateMetadata(currentDB_.dbName, td.tableName);
   } catch (std::exception& e) {
     end_transaction_or_abort(
         sqliteConnector_, "ROLLBACK TRANSACTION", "CREATE TABLE " + td.tableName);
-    removeTableFromMap(td.tableName, td.tableId, true);
+    if (getMutableMetadataForTableUnlocked(td.tableId)) {
+      removeTableFromMap(td.tableName, td.tableId, true);
+    } else if (td.storageCompression != "none" ||
+               td.storageMetadata != TableMetadataPolicy::Pages) {
+      // Registration precedes publication of the in-memory descriptor.
+      clearTableStoragePolicies(td.tableId);
+    }
     throw;
   }
   // Catalog access is serialized by the catalog locks, so a transaction can only fail to
@@ -4026,6 +4201,8 @@ void Catalog::setTableEpoch(const int db_id, const int table_id, int new_epoch) 
     // having to repopulate data on error
     removeChunks(table_id);
     dataMgr_->getGlobalFileMgr()->setFileMgrParams(db_id, table_id, file_mgr_params);
+    Executor::invalidateCardinalityCacheForTable({db_id, getLogicalTableId(table_id)});
+    markTableStatisticsDirty(table_id);
   }
 }
 
@@ -4081,6 +4258,28 @@ void Catalog::alterTableMetadata(const TableDescriptor* td,
   sqliteConnector_.query("END TRANSACTION");
 }
 
+void Catalog::validateStorageForRollback(const TableDescriptor* td) const {
+  if (td->storageCompression == "gdeflate") {
+    throw std::runtime_error("Native GDeflate storage requires zero rollback epochs.");
+  }
+  if (td->storageMetadata == TableMetadataPolicy::SidecarOnly) {
+    throw std::runtime_error("SIDECAR_ONLY metadata requires zero rollback epochs.");
+  }
+  if (td->isView || !td->storageType.empty() ||
+      td->persistenceLevel != Data_Namespace::MemoryLevel::DISK_LEVEL) {
+    return;
+  }
+  // ALTER changes only future writes. Earlier chunks may still use GDeflate or
+  // sidecar-only metadata. Inspect all zero-retention tables before changing any;
+  // positive-to-positive changes need no chunk scan.
+  for (const auto* physical : getPhysicalTablesDescriptors(td, false)) {
+    if (physical->maxRollbackEpochs == 0) {
+      dataMgr_->getGlobalFileMgr()->validateTableStorageForRollback(
+          currentDB_.dbId, physical->tableId, physical->maxRollbackEpochs);
+    }
+  }
+}
+
 void Catalog::setMaxRollbackEpochs(const int32_t table_id,
                                    const int32_t max_rollback_epochs) {
   // Must be called from AlterTableParamStmt or other method that takes executor and
@@ -4099,11 +4298,91 @@ void Catalog::setMaxRollbackEpochs(const int32_t table_id,
               << " to existing value, skipping operation";
     return;
   }
+  if (max_rollback_epochs != 0) {
+    validateStorageForRollback(td);
+  }
+  Executor::clearExternalCaches(true, td, getDatabaseId());
   File_Namespace::FileMgrParams file_mgr_params;
   file_mgr_params.epoch = -1;  // Use existing epoch
   file_mgr_params.max_rollback_epochs = max_rollback_epochs;
   setTableFileMgrParams(table_id, file_mgr_params);
   alterTableMetadata(td, table_update_params);
+}
+
+void Catalog::clearTableStoragePolicies(int32_t table_id) const {
+  auto* gfm = dataMgr_->getGlobalFileMgr();
+  gfm->setTableStorageCompression(currentDB_.dbId, table_id, "none");
+  gfm->setTableMetadataPolicy(currentDB_.dbId, table_id, TableMetadataPolicy::Pages);
+}
+
+void Catalog::publishTableStoragePolicies(const TableDescriptor& td) const {
+  // Metadata-only catalog migrations have no storage manager. Read-only servers do:
+  // register their persisted policies without requiring either writer to be enabled.
+  if (dataMgr_ && td.supportsStorageCompression()) {
+    auto* gfm = dataMgr_->getGlobalFileMgr();
+    gfm->setTableMetadataPolicy(currentDB_.dbId, td.tableId, td.storageMetadata);
+    gfm->setTableStorageCompression(currentDB_.dbId, td.tableId, td.storageCompression);
+  }
+}
+
+void Catalog::setStorageCompression(int32_t table_id, const std::string& codec) {
+  // The caller holds the table schema write lock, excluding writers during publication.
+  cat_write_lock write_lock(this);
+  cat_sqlite_lock sqlite_lock(this);
+  auto* td = getMutableMetadataForTableUnlocked(table_id);
+  if (!td) {
+    throw std::runtime_error("Table not found: " + std::to_string(table_id));
+  }
+  if (!td->supportsStorageCompression()) {
+    throw std::runtime_error(
+        "STORAGE_COMPRESSION requires an unsharded persistent native user table.");
+  }
+  auto policy = File_Namespace::table_storage_compression_config(codec).codec;
+  if (policy == "gdeflate") {
+    require_gdeflate_metadata(td->storageMetadata, td->maxRollbackEpochs);
+    td->validateStorageMetadataPolicy(td->storageMetadata);
+  }
+  if (policy == td->storageCompression) {
+    return;
+  }
+  auto* gfm = dataMgr_->getGlobalFileMgr();
+  gfm->setTableStorageCompression(currentDB_.dbId, table_id, policy);
+  try {
+    // One autocommit statement: on failure both the descriptor and disk keep the old
+    // policy. Restore the writer policy before releasing the schema lock.
+    sqliteConnector_.query_with_text_params(
+        "UPDATE mapd_tables SET storage_compression = ? WHERE tableid = ?",
+        {policy, std::to_string(table_id)});
+  } catch (...) {
+    gfm->setTableStorageCompression(currentDB_.dbId, table_id, td->storageCompression);
+    throw;
+  }
+  td->storageCompression.swap(policy);
+}
+
+void Catalog::setStorageMetadata(int32_t table_id, TableMetadataPolicy policy) {
+  // The caller holds the table schema write lock throughout publication.
+  cat_write_lock write_lock(this);
+  cat_sqlite_lock sqlite_lock(this);
+  auto* td = getMutableMetadataForTableUnlocked(table_id);
+  if (!td) {
+    throw std::runtime_error("Table not found: " + std::to_string(table_id));
+  }
+  td->validateStorageMetadataPolicy(policy);
+  if (policy == td->storageMetadata) {
+    return;
+  }
+  auto* gfm = dataMgr_->getGlobalFileMgr();
+  gfm->setTableMetadataPolicy(currentDB_.dbId, table_id, policy);
+  try {
+    sqliteConnector_.query_with_text_params(
+        "UPDATE mapd_tables SET storage_metadata = ? WHERE tableid = ?",
+        {File_Namespace::table_metadata_policy_name(policy), std::to_string(table_id)});
+  } catch (...) {
+    gfm->setTableMetadataPolicy(currentDB_.dbId, table_id, td->storageMetadata);
+    throw;
+  }
+  td->storageMetadata = policy;
 }
 
 void Catalog::setMaxRows(const int32_t table_id, const int64_t max_rows) {
@@ -4126,16 +4405,17 @@ void Catalog::setMaxRows(const int32_t table_id, const int64_t max_rows) {
 
 // For testing purposes only
 void Catalog::setUncappedTableEpoch(const std::string& table_name) {
-  cat_write_lock write_lock(this);
-  auto td_entry = tableDescriptorMap_.find(to_upper(table_name));
-  CHECK(td_entry != tableDescriptorMap_.end());
-  auto td = td_entry->second;
+  const auto locked_td =
+      lockmgr::TableSchemaLockContainer<lockmgr::WriteLock>::acquireTableDescriptor(
+          *this, table_name, false);
+  const auto* td = locked_td();
+  CHECK(td);
+  validateStorageForRollback(td);
 
   Executor::clearExternalCaches(true, td, getDatabaseId());
 
   TableDescriptorUpdateParams table_update_params(td);
   table_update_params.max_rollback_epochs = -1;
-  write_lock.unlock();
 
   alterTableMetadata(td, table_update_params);
   File_Namespace::FileMgrParams file_mgr_params;
@@ -4210,6 +4490,10 @@ void Catalog::setTableEpochs(const int32_t db_id,
     file_mgr_params.epoch = table_epoch_info.table_epoch;
     dataMgr_->getGlobalFileMgr()->setFileMgrParams(
         db_id, table_epoch_info.table_id, file_mgr_params);
+    Executor::invalidateCardinalityCacheForTable(
+        {db_id, getLogicalTableId(table_epoch_info.table_id)});
+    // Keep successful shard resets dirty even if a later epoch is rejected.
+    markTableStatisticsDirty(table_epoch_info.table_id);
     LOG(INFO) << "Set table epoch for db id: " << db_id
               << ", table id: " << table_epoch_info.table_id
               << ", back to epoch: " << table_epoch_info.table_epoch;
@@ -4312,6 +4596,17 @@ const ColumnDescriptor* get_foreign_col(
   return cat.getMetadataForColumn(td->tableId, foreign_col_name);
 }
 
+void copy_shared_dictionary_type(SQLTypeInfo& target, const SQLTypeInfo& source) {
+  const bool scalar_text =
+      target.is_dict_encoded_string() && source.is_dict_encoded_string();
+  const bool notnull = target.get_notnull();
+  target = source;
+  if (scalar_text) {
+    // Sharing a dictionary does not share the source column's NULL constraint.
+    target.set_notnull(notnull);
+  }
+}
+
 }  // namespace
 
 void Catalog::addReferenceToForeignDict(ColumnDescriptor& referencing_column,
@@ -4320,7 +4615,7 @@ void Catalog::addReferenceToForeignDict(ColumnDescriptor& referencing_column,
   cat_write_lock write_lock(this);
   const auto foreign_ref_col = get_foreign_col(*this, shared_dict_def);
   CHECK(foreign_ref_col);
-  referencing_column.columnType = foreign_ref_col->columnType;
+  copy_shared_dictionary_type(referencing_column.columnType, foreign_ref_col->columnType);
   const int dict_id = referencing_column.columnType.get_comp_param();
   const DictRef dict_ref(currentDB_.dbId, dict_id);
   const auto dictIt = dictDescriptorMapByRef_.find(dict_ref);
@@ -4360,7 +4655,7 @@ bool Catalog::setColumnSharedDictionary(
               return !ref_column.compare(it.columnName);
             });
         CHECK(colIt != cdd.end());
-        cd.columnType = colIt->columnType;
+        copy_shared_dictionary_type(cd.columnType, colIt->columnType);
 
         const int dict_id = colIt->columnType.get_comp_param();
         CHECK_GE(dict_id, 1);
@@ -4489,6 +4784,7 @@ void Catalog::truncateTable(const TableDescriptor* td) {
   const auto physical_tables = getPhysicalTablesDescriptors(td);
   for (const auto table : physical_tables) {
     doTruncateTable(table);
+    markTableStatisticsDirty(table->tableId);
   }
 }
 
@@ -4503,6 +4799,8 @@ void Catalog::doTruncateTable(const TableDescriptor* td) {
   dataMgr_->deleteChunksWithPrefix(chunkKeyPrefix, MemoryLevel::GPU_LEVEL);
 
   dataMgr_->removeTableRelatedDS(currentDB_.dbId, tableId);
+  // Truncate destroys the old physical store, not the table's future-write policy.
+  publishTableStoragePolicies(*td);
 
   cat_write_lock write_lock(this);
   // clean up any dictionaries
@@ -4557,7 +4855,8 @@ void Catalog::refreshDictionaryCachesForTableUnlocked(const TableDescriptor& td)
         if (auto dict_it = dictDescriptorMapByRef_.find(dict_ref);
             dict_it != dictDescriptorMapByRef_.end()) {
           // getMetadataForDict() will only reload if the stringDict is null.
-          dict_it->second->stringDict = nullptr;
+          std::lock_guard dict_lock(*dict_it->second->string_dict_mutex);
+          dict_it->second->stringDict.reset();
         }
         getMetadataForDict(dict_id, true);
       }
@@ -4568,33 +4867,49 @@ void Catalog::refreshDictionaryCachesForTableUnlocked(const TableDescriptor& td)
 // NOTE(sy): Only used by --multi-instance clusters.
 void Catalog::invalidateCachesForTable(const int table_id) {
   // When called, exactly one thread has a LockMgr data or insert lock for the table.
-  cat_read_lock read_lock(this);
   ChunkKey const table_key{getDatabaseId(), table_id};
-  auto td = getMutableMetadataForTableUnlocked(table_id);
-  CHECK(td);
+  std::shared_ptr<std::mutex> fragmenter_mutex;
+  {
+    cat_read_lock read_lock(this);
+    auto td = getMutableMetadataForTableUnlocked(table_id);
+    CHECK(td);
+    fragmenter_mutex = td->mutex_;
+  }
+
+  // The table lock spans the reload. Invalidate by the fragmenter's physical key
+  // before taking its mutex: dropping cached owners can call back into storage.
+  Executor::clearExternalCachesForTable(false, {getDatabaseId(), table_id}, table_key);
+
+  // Keep metadata readers from repopulating the fragmenter from the old file manager.
+  // Storage calls back into the catalog, so do not hold the catalog lock across I/O.
+  std::unique_lock fragmenter_lock(*fragmenter_mutex);
+  bool is_foreign;
+  bool refresh_statistics;
+  {
+    cat_read_lock read_lock(this);
+    auto td = getMutableMetadataForTableUnlocked(table_id);
+    CHECK(td);
+    CHECK(td->mutex_ == fragmenter_mutex);
+    refreshDictionaryCachesForTableUnlocked(*td);
+    is_foreign = dynamic_cast<foreign_storage::ForeignTable*>(td) != nullptr;
+    refresh_statistics = !td->isView && !td->isForeignTable();
+    td->fragmenter.reset();
+  }
   getDataMgr().deleteChunksWithPrefix(table_key, MemoryLevel::GPU_LEVEL);
   getDataMgr().deleteChunksWithPrefix(table_key, MemoryLevel::CPU_LEVEL);
-  Executor::clearExternalCaches(false, td, getDatabaseId());
-
-  refreshDictionaryCachesForTableUnlocked(*td);
-
-  // TODO(sy): doTruncateTable() says "destroy fragmenter before deleteChunks is called"
-  // removeFragmenterForTable(table_key[CHUNK_KEY_TABLE_IDX]);
-  if (td->fragmenter != nullptr) {
-    auto tableDescIt = tableDescriptorMapById_.find(table_id);
-    CHECK(tableDescIt != tableDescriptorMapById_.end());
-    tableDescIt->second->fragmenter = nullptr;
-    CHECK(td->fragmenter == nullptr);
-  }
   getDataMgr().getGlobalFileMgr()->closeFileMgr(table_key[CHUNK_KEY_DB_IDX],
                                                 table_key[CHUNK_KEY_TABLE_IDX]);
-  if (dynamic_cast<foreign_storage::ForeignTable*>(td)) {
+  if (is_foreign) {
     dataMgr_->getPersistentStorageMgr()->getForeignStorageMgr()->refreshTable(table_key,
                                                                               true);
   } else {
     dataMgr_->removeMutableTableDiskCacheData(currentDB_.dbId, table_id);
   }
-  instantiateFragmenter(td);
+  fragmenter_lock.unlock();
+  CHECK(getMetadataForTable(table_id, true));
+  if (refresh_statistics) {
+    markTableStatisticsDirty(table_id);
+  }
 }
 
 void Catalog::removeFragmenterForTable(const int table_id) const {
@@ -4606,6 +4921,845 @@ void Catalog::removeFragmenterForTable(const int table_id) const {
     tableDescIt->second->fragmenter = nullptr;
     CHECK(td->fragmenter == nullptr);
   }
+}
+
+File_Namespace::StorageRewriteStats Catalog::rewriteTableStorage(
+    const int table_id,
+    const File_Namespace::NativeStorageCompressionConfig& config) const {
+  // The caller's schema write lock keeps td and its retention policy stable.
+  cat_read_lock lock(this);
+  auto td = getMutableMetadataForTableUnlocked(table_id);
+  CHECK(td);
+  lock.unlock();
+  if (td->isView || td->isForeignTable() || td->isTemporaryTable() || td->nShards ||
+      td->shard >= 0) {
+    throw std::runtime_error(
+        "STORAGE_COMPRESSION requires an unsharded persistent native table.");
+  }
+  if (config.enabled && boost::iequals(config.codec, "gdeflate")) {
+    require_gdeflate_metadata(td->storageMetadata, td->maxRollbackEpochs);
+    td->validateStorageMetadataPolicy(td->storageMetadata);
+  }
+  const auto db_id = getDatabaseId();
+  const ChunkKey prefix{db_id, table_id};
+  auto* file_mgr = dataMgr_->getGlobalFileMgr();
+  file_mgr->prepareTableStorageRewrite(db_id, table_id, td->maxRollbackEpochs);
+  Executor::clearExternalCachesForTable(true, {db_id, table_id}, prefix);
+
+  // getTotalNumRows and cold metadata lookup can both instantiate a fragmenter
+  // and replace its file manager. Do not acquire catalog or DataMgr buffer
+  // locks while holding this mutex; use only the native storage operations.
+  std::lock_guard<std::mutex> table_lock(*td->mutex_);
+  try {
+    const auto stats = file_mgr->rewriteStoragePayloadsWithPrefix(prefix, config);
+    file_mgr->checkpoint(db_id, table_id);
+    return stats;
+  } catch (...) {
+    // Drop staged pages, not the published epoch. A checkpoint may already
+    // have published the complete new representation; zero-retention tables
+    // cannot be rewound to an older version.
+    td->fragmenter.reset();
+    file_mgr->closeFileMgr(db_id, table_id);
+    throw;
+  }
+}
+
+void Catalog::rewriteTableStorageMetadata(int32_t table_id) const {
+  // The caller holds the table schema write lock, as for a payload rewrite.
+  cat_read_lock lock(this);
+  auto* td = getMutableMetadataForTableUnlocked(table_id);
+  CHECK(td);
+  lock.unlock();
+  if (g_multi_instance) {
+    throw std::runtime_error(
+        "Storage metadata maintenance is not supported in multi-instance mode.");
+  }
+  td->validateStorageMetadataPolicy(td->storageMetadata);
+  const auto db_id = getDatabaseId();
+  const ChunkKey prefix{db_id, table_id};
+  auto* file_mgr = dataMgr_->getGlobalFileMgr();
+  file_mgr->prepareTableStorageRewrite(db_id, table_id, td->maxRollbackEpochs);
+  Executor::clearExternalCachesForTable(true, {db_id, table_id}, prefix);
+  std::lock_guard<std::mutex> table_lock(*td->mutex_);
+  try {
+    file_mgr->rewriteTableMetadata(db_id, table_id);
+  } catch (const File_Namespace::TableMetadataRewriteError&) {
+    // Only a failure after physical conversion started requires reopening at
+    // the published epoch. A preflight rejection preserves the live manager.
+    td->fragmenter.reset();
+    file_mgr->closeFileMgr(db_id, table_id);
+    throw;
+  }
+}
+
+namespace {
+
+std::string constraint_column_list_to_string(const std::vector<std::string>& columns) {
+  return boost::algorithm::join(columns, ", ");
+}
+
+void validate_constraint_column(const std::string& table_name,
+                                const ColumnDescriptor& cd) {
+  if (cd.isSystemCol || cd.isVirtualCol) {
+    throw std::runtime_error("Column " + cd.columnName +
+                             " cannot be used in a table constraint.");
+  }
+  if (cd.columnType.is_array() || cd.columnType.is_geometry()) {
+    throw std::runtime_error("Column " + table_name + "." + cd.columnName + " has type " +
+                             cd.columnType.toString() +
+                             ", which is not supported in a table constraint.");
+  }
+}
+
+std::vector<std::string> normalize_constraint_columns(
+    const Catalog& catalog,
+    const TableDescriptor* td,
+    const std::vector<std::string>& column_names) {
+  if (column_names.empty()) {
+    throw std::runtime_error("Table constraint must reference at least one column.");
+  }
+
+  std::unordered_set<std::string> normalized_column_names;
+  std::vector<std::string> result;
+  result.reserve(column_names.size());
+  for (const auto& column_name : column_names) {
+    const auto cd = catalog.getMetadataForColumn(td->tableId, column_name);
+    if (!cd) {
+      throw std::runtime_error("Column " + column_name + " does not exist for table " +
+                               td->tableName + ".");
+    }
+    validate_constraint_column(td->tableName, *cd);
+    const auto normalized_name = boost::to_upper_copy<std::string>(cd->columnName);
+    if (!normalized_column_names.insert(normalized_name).second) {
+      throw std::runtime_error("Column " + cd->columnName +
+                               " appears more than once in a table constraint.");
+    }
+    result.emplace_back(cd->columnName);
+  }
+  return result;
+}
+
+std::vector<std::string> normalize_constraint_columns(
+    const std::string& table_name,
+    const std::list<ColumnDescriptor>& columns,
+    const std::vector<std::string>& column_names) {
+  if (column_names.empty()) {
+    throw std::runtime_error("Table constraint must reference at least one column.");
+  }
+
+  std::unordered_set<std::string> normalized_column_names;
+  std::vector<std::string> result;
+  result.reserve(column_names.size());
+  for (const auto& column_name : column_names) {
+    const auto column_it =
+        std::find_if(columns.begin(), columns.end(), [&column_name](const auto& cd) {
+          return boost::iequals(cd.columnName, column_name);
+        });
+    if (column_it == columns.end()) {
+      throw std::runtime_error("Column " + column_name + " does not exist for table " +
+                               table_name + ".");
+    }
+    validate_constraint_column(table_name, *column_it);
+    const auto normalized_name = boost::to_upper_copy<std::string>(column_it->columnName);
+    if (!normalized_column_names.insert(normalized_name).second) {
+      throw std::runtime_error("Column " + column_it->columnName +
+                               " appears more than once in a table constraint.");
+    }
+    result.emplace_back(column_it->columnName);
+  }
+  return result;
+}
+
+std::optional<std::vector<int32_t>> get_column_ordinals_for_table(
+    const Catalog& catalog,
+    const TableDescriptor* td,
+    const std::vector<std::string>& column_names) {
+  std::unordered_map<std::string, int32_t> column_ordinals;
+  const auto deleted_cd = catalog.getDeletedColumn(td);
+  int32_t ordinal = 0;
+  for (const auto cd :
+       catalog.getAllColumnMetadataForTable(td->tableId, true, true, false)) {
+    if (cd == deleted_cd) {
+      continue;
+    }
+    column_ordinals.emplace(boost::to_upper_copy<std::string>(cd->columnName), ordinal++);
+  }
+
+  std::vector<int32_t> ordinals;
+  ordinals.reserve(column_names.size());
+  for (const auto& column_name : column_names) {
+    const auto it = column_ordinals.find(boost::to_upper_copy<std::string>(column_name));
+    if (it == column_ordinals.end()) {
+      return std::nullopt;
+    }
+    ordinals.emplace_back(it->second);
+  }
+  return ordinals;
+}
+
+std::vector<SQLTypeInfo> get_column_types_for_table(
+    const Catalog& catalog,
+    const TableDescriptor* td,
+    const std::vector<std::string>& column_names) {
+  std::vector<SQLTypeInfo> types;
+  types.reserve(column_names.size());
+  for (const auto& column_name : column_names) {
+    const auto cd = catalog.getMetadataForColumn(td->tableId, column_name);
+    if (!cd) {
+      throw std::runtime_error("Column " + column_name + " does not exist for table " +
+                               td->tableName + ".");
+    }
+    types.emplace_back(cd->columnType);
+  }
+  return types;
+}
+
+std::vector<SQLTypeInfo> get_column_types_for_columns(
+    const std::string& table_name,
+    const std::list<ColumnDescriptor>& columns,
+    const std::vector<std::string>& column_names) {
+  std::vector<SQLTypeInfo> types;
+  types.reserve(column_names.size());
+  for (const auto& column_name : column_names) {
+    const auto column_it =
+        std::find_if(columns.begin(), columns.end(), [&column_name](const auto& cd) {
+          return boost::iequals(cd.columnName, column_name);
+        });
+    if (column_it == columns.end()) {
+      throw std::runtime_error("Column " + column_name + " does not exist for table " +
+                               table_name + ".");
+    }
+    types.emplace_back(column_it->columnType);
+  }
+  return types;
+}
+
+bool foreign_key_column_types_match(const SQLTypeInfo& source,
+                                    const SQLTypeInfo& referenced) {
+  // Physical encodings and nullability do not change the referential value domain.
+  // Precision, scale, and collection element type do.
+  return source.get_type() == referenced.get_type() &&
+         source.get_subtype() == referenced.get_subtype() &&
+         source.get_dimension() == referenced.get_dimension() &&
+         source.get_scale() == referenced.get_scale();
+}
+
+void validate_foreign_key_column_types(
+    const std::string& source_table_name,
+    const std::vector<std::string>& source_column_names,
+    const std::vector<SQLTypeInfo>& source_types,
+    const std::string& referenced_table_name,
+    const std::vector<std::string>& referenced_column_names,
+    const std::vector<SQLTypeInfo>& referenced_types) {
+  CHECK_EQ(source_column_names.size(), source_types.size());
+  CHECK_EQ(referenced_column_names.size(), referenced_types.size());
+  CHECK_EQ(source_types.size(), referenced_types.size());
+  for (size_t i = 0; i < source_types.size(); ++i) {
+    if (!foreign_key_column_types_match(source_types[i], referenced_types[i])) {
+      throw std::runtime_error("Foreign key column " + source_table_name + "." +
+                               source_column_names[i] + " has type " +
+                               source_types[i].toString() + ", but referenced column " +
+                               referenced_table_name + "." + referenced_column_names[i] +
+                               " has type " + referenced_types[i].toString() + ".");
+    }
+  }
+}
+
+bool foreign_keys_match(const TableConstraint& lhs, const TableConstraint& rhs) {
+  const auto& lref = lhs.foreign_key_reference;
+  const auto& rref = rhs.foreign_key_reference;
+  // Duplicate detection runs before the referenced columns have been validated.
+  if (!lref || !rref || !boost::iequals(lref->table_name, rref->table_name) ||
+      lhs.column_names.size() != lref->column_names.size() ||
+      rhs.column_names.size() != rref->column_names.size()) {
+    return false;
+  }
+  const auto lpairs = boost::combine(lhs.column_names, lref->column_names);
+  const auto rpairs = boost::combine(rhs.column_names, rref->column_names);
+  const auto same_pair = [](const auto& l, const auto& r) {
+    return boost::iequals(boost::get<0>(l), boost::get<0>(r)) &&
+           boost::iequals(boost::get<1>(l), boost::get<1>(r));
+  };
+  return std::is_permutation(
+      lpairs.begin(), lpairs.end(), rpairs.begin(), rpairs.end(), same_pair);
+}
+
+bool column_sets_match(const std::vector<std::string>& lhs,
+                       const std::vector<std::string>& rhs) {
+  return std::is_permutation(
+      lhs.begin(), lhs.end(), rhs.begin(), rhs.end(), [](const auto& l, const auto& r) {
+        return boost::iequals(l, r);
+      });
+}
+
+bool is_unique_constraint(const TableConstraint& constraint) {
+  return constraint.type == TableConstraintType::PrimaryKey ||
+         constraint.type == TableConstraintType::Unique;
+}
+
+bool constraint_names_match(const TableConstraint& lhs, const TableConstraint& rhs) {
+  return lhs.name && rhs.name && boost::iequals(*lhs.name, *rhs.name);
+}
+
+std::vector<std::string> get_constraint_names(
+    const std::vector<TableConstraint>& constraints) {
+  std::vector<std::string> names;
+  names.reserve(constraints.size());
+  for (const auto& constraint : constraints) {
+    if (constraint.name && !constraint.name->empty()) {
+      names.emplace_back(*constraint.name);
+    }
+  }
+  return names;
+}
+
+std::string generated_constraint_name(const std::string& table_name,
+                                      const TableConstraint& constraint,
+                                      const std::vector<std::string>& reserved_names) {
+  const auto suffix = [&] {
+    switch (constraint.type) {
+      case TableConstraintType::PrimaryKey:
+        return std::string{"pkey"};
+      case TableConstraintType::Unique:
+        return std::string{"key"};
+      case TableConstraintType::ForeignKey:
+        return std::string{"fkey"};
+    }
+    throw std::runtime_error("Unknown table constraint type.");
+  }();
+  const auto base_name = table_name + "_" +
+                         boost::algorithm::join(constraint.column_names, "_") + "_" +
+                         suffix;
+  auto candidate = base_name;
+  size_t suffix_number = 2;
+  const auto name_exists = [&](const std::string& name) {
+    return std::any_of(
+        reserved_names.begin(), reserved_names.end(), [&](const auto& reserved_name) {
+          return boost::iequals(reserved_name, name);
+        });
+  };
+  while (name_exists(candidate)) {
+    candidate = base_name + "_" + std::to_string(suffix_number++);
+  }
+  return candidate;
+}
+
+void validate_new_constraint_against_existing(
+    const std::string& table_name,
+    const std::vector<TableConstraint>& existing_constraints,
+    const TableConstraint& normalized_constraint) {
+  for (const auto& existing_constraint : existing_constraints) {
+    if (constraint_names_match(existing_constraint, normalized_constraint)) {
+      throw std::runtime_error("Constraint " + *normalized_constraint.name +
+                               " already exists on table " + table_name + ".");
+    }
+    if (normalized_constraint.type == TableConstraintType::PrimaryKey &&
+        existing_constraint.type == TableConstraintType::PrimaryKey) {
+      throw std::runtime_error("Table " + table_name + " already has a primary key.");
+    }
+    if (existing_constraint.type != normalized_constraint.type) {
+      continue;
+    }
+    const bool equivalent =
+        normalized_constraint.type == TableConstraintType::ForeignKey
+            ? foreign_keys_match(existing_constraint, normalized_constraint)
+            : column_sets_match(existing_constraint.column_names,
+                                normalized_constraint.column_names);
+    if (equivalent) {
+      throw std::runtime_error(
+          "Equivalent " + table_constraint_type_to_string(normalized_constraint.type) +
+          " constraint already exists on table " + table_name + ".");
+    }
+  }
+}
+
+bool references_unique_constraint(
+    const std::vector<TableConstraint>& referenced_constraints,
+    const std::vector<std::string>& reference_column_names) {
+  for (const auto& referenced_constraint : referenced_constraints) {
+    if (is_unique_constraint(referenced_constraint) &&
+        column_sets_match(referenced_constraint.column_names, reference_column_names)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void validate_foreign_key_lifetime(const TableDescriptor* child,
+                                   const TableDescriptor* parent) {
+  if (table_is_temporary(parent) && !table_is_temporary(child)) {
+    throw std::runtime_error("Persistent tables cannot reference temporary table " +
+                             parent->tableName + ".");
+  }
+  if (g_multi_instance && table_is_temporary(child) && !table_is_temporary(parent)) {
+    throw std::runtime_error(
+        "Temporary tables cannot reference shared persistent table " + parent->tableName +
+        " in multi-instance mode.");
+  }
+}
+
+bool constraint_uses_source_column(const TableConstraint& constraint,
+                                   const std::string& column_name) {
+  return std::any_of(constraint.column_names.begin(),
+                     constraint.column_names.end(),
+                     [&column_name](const auto& constrained_column) {
+                       return boost::iequals(constrained_column, column_name);
+                     });
+}
+
+bool foreign_key_references_table(const TableConstraint& constraint,
+                                  const std::string& table_name) {
+  return constraint.type == TableConstraintType::ForeignKey &&
+         constraint.foreign_key_reference &&
+         boost::iequals(constraint.foreign_key_reference->table_name, table_name);
+}
+
+bool foreign_key_references_column(const TableConstraint& constraint,
+                                   const std::string& column_name) {
+  return std::any_of(constraint.foreign_key_reference->column_names.begin(),
+                     constraint.foreign_key_reference->column_names.end(),
+                     [&column_name](const auto& referenced_column) {
+                       return boost::iequals(referenced_column, column_name);
+                     });
+}
+
+void validate_table_constraint_dependencies_for_drop(const Catalog& catalog,
+                                                     const TableDescriptor* td) {
+  CHECK(td);
+  for (const auto& [source, constraint] :
+       catalog.getReferencingConstraints(td->tableId)) {
+    if (source == td->tableName) {
+      continue;
+    }
+    throw std::runtime_error("Cannot drop table " + td->tableName +
+                             " because foreign key " +
+                             constraint.name.value_or("<unnamed>") + " on table " +
+                             source + " references it.");
+  }
+}
+
+void validate_table_constraint_dependencies_for_rename(const Catalog& catalog,
+                                                       const TableDescriptor* td) {
+  CHECK(td);
+  for (const auto& [source, constraint] :
+       catalog.getReferencingConstraints(td->tableId)) {
+    if (source == td->tableName) {
+      throw std::runtime_error(
+          "Renaming table " + td->tableName + " with self-referencing foreign key " +
+          constraint.name.value_or("<unnamed>") +
+          " is not supported. Drop the constraint before renaming and recreate it "
+          "afterward.");
+    }
+    throw std::runtime_error("Cannot rename table " + td->tableName +
+                             " because foreign key " +
+                             constraint.name.value_or("<unnamed>") + " on table " +
+                             source + " references it.");
+  }
+}
+
+void validate_table_constraint_dependencies_for_column_change(
+    const Catalog& catalog,
+    const TableDescriptor* td,
+    const ColumnDescriptor* cd,
+    const std::string& operation) {
+  CHECK(td);
+  CHECK(cd);
+  const auto reject = [&](const std::string& source, const TableConstraint& constraint) {
+    throw std::runtime_error("Cannot " + operation + " column " + td->tableName + "." +
+                             cd->columnName + " because constraint " +
+                             constraint.name.value_or("<unnamed>") + " on table " +
+                             source + " depends on it.");
+  };
+  for (const auto& constraint : catalog.getTableConstraints(td)) {
+    if (constraint_uses_source_column(constraint, cd->columnName)) {
+      reject(td->tableName, constraint);
+    }
+  }
+  for (const auto& [source, constraint] :
+       catalog.getReferencingConstraints(td->tableId)) {
+    if (foreign_key_references_column(constraint, cd->columnName)) {
+      reject(source, constraint);
+    }
+  }
+}
+
+void validate_table_constraint_dependencies_for_constraint_drop(
+    const Catalog& catalog,
+    const TableDescriptor* td,
+    const TableConstraint& dropped_constraint) {
+  if (!is_unique_constraint(dropped_constraint)) {
+    return;
+  }
+  const auto existing_constraints = catalog.getTableConstraints(td);
+  if (std::any_of(existing_constraints.begin(),
+                  existing_constraints.end(),
+                  [&](const auto& constraint) {
+                    return is_unique_constraint(constraint) &&
+                           !constraint_names_match(constraint, dropped_constraint) &&
+                           column_sets_match(constraint.column_names,
+                                             dropped_constraint.column_names);
+                  })) {
+    return;
+  }
+  for (const auto& [source, constraint] :
+       catalog.getReferencingConstraints(td->tableId)) {
+    if (column_sets_match(constraint.foreign_key_reference->column_names,
+                          dropped_constraint.column_names)) {
+      throw std::runtime_error("Cannot drop constraint " +
+                               dropped_constraint.name.value_or("<unnamed>") +
+                               " on table " + td->tableName + " because foreign key " +
+                               constraint.name.value_or("<unnamed>") + " on table " +
+                               source + " depends on it.");
+    }
+  }
+}
+
+}  // namespace
+
+void Catalog::insertConstraintRecords(const TableDescriptor& td,
+                                      const std::vector<StoredConstraint>& constraints) {
+  insert_constraint_records(
+      sqliteConnector_,
+      td.tableId,
+      table_is_temporary(&td),
+      constraints,
+      [&](const std::string& name) {
+        const auto parent = getMutableMetadataForTableUnlocked(name);
+        if (!parent || parent->shard >= 0 ||
+            (table_is_temporary(parent) && !table_is_temporary(&td))) {
+          throw std::runtime_error("Invalid referenced table " + name + " for " +
+                                   td.tableName + ".");
+        }
+        return parent->tableId;
+      });
+}
+
+std::vector<std::pair<std::string, TableConstraint>> Catalog::getReferencingConstraints(
+    int parent_id) const {
+  cat_sqlite_lock lock(this);
+  sqliteConnector_.query_with_text_param(
+      "SELECT owner,definition FROM mapd_constraints WHERE parent=?1 UNION ALL "
+      "SELECT owner,definition FROM mapd_temp_constraints WHERE parent=?1 "
+      "ORDER BY owner",
+      std::to_string(parent_id));
+  std::vector<std::pair<std::string, TableConstraint>> result;
+  for (size_t i = 0; i < sqliteConnector_.getNumRows(); ++i) {
+    const auto source = tableDescriptorMapById_.at(sqliteConnector_.getData<int>(i, 0));
+    auto keys = parse_table_constraints_from_key_metainfo(
+        "[" + sqliteConnector_.getData<std::string>(i, 1) + "]");
+    if (keys.size() != 1 || !keys.front().foreign_key_reference) {
+      throw std::runtime_error("Invalid indexed foreign key on table " +
+                               source->tableName + ".");
+    }
+    result.emplace_back(source->tableName, std::move(keys.front()));
+  }
+  return result;
+}
+
+std::vector<TableConstraint> Catalog::getTableConstraints(
+    const TableDescriptor* td) const {
+  CHECK(td);
+  cat_read_lock read_lock(this);
+  try {
+    return parse_table_constraints_from_key_metainfo(td->keyMetainfo);
+  } catch (const std::runtime_error& e) {
+    throw std::runtime_error("Invalid constraint metadata for table " + td->tableName +
+                             ": " + e.what());
+  }
+}
+
+std::map<std::string, std::vector<int32_t>> Catalog::getForeignKeyColumnOrdinals(
+    const TableDescriptor* td) const {
+  cat_read_lock read_lock(this);
+  std::map<std::string, std::vector<int32_t>> ordinals;
+  for (const auto& constraint : getTableConstraints(td)) {
+    if (!constraint.foreign_key_reference || !constraint.name) {
+      continue;
+    }
+    const auto& reference = *constraint.foreign_key_reference;
+    const auto foreign_td = getMetadataForTable(reference.table_name, false);
+    auto columns = foreign_td ? get_column_ordinals_for_table(
+                                    *this, foreign_td, reference.column_names)
+                              : std::nullopt;
+    if (!columns) {
+      {
+        // Catalog readers can discover the same invalid declaration concurrently.
+        std::lock_guard<std::mutex> lock(planner_fk_warning_mutex_);
+        if (!warned_planner_foreign_keys_[td->tableId].insert(*constraint.name).second) {
+          continue;
+        }
+      }
+      LOG(WARNING) << "Skipping foreign key " << *constraint.name << " on table "
+                   << td->tableName << " in planner statistics: "
+                   << (foreign_td ? "missing referenced column in "
+                                  : "missing referenced table ")
+                   << reference.table_name << "("
+                   << constraint_column_list_to_string(reference.column_names) << ").";
+      continue;
+    }
+    ordinals.emplace(*constraint.name, std::move(*columns));
+  }
+  return ordinals;
+}
+
+void Catalog::validateColumnConstraintDependencies(const TableDescriptor* td,
+                                                   const ColumnDescriptor* cd,
+                                                   const std::string& operation) const {
+  validate_table_constraint_dependencies_for_column_change(*this, td, cd, operation);
+}
+
+TableConstraint Catalog::normalizeTableConstraint(
+    const TableDescriptor* td,
+    const TableConstraint& constraint) const {
+  CHECK(td);
+  if (td->isView) {
+    throw std::runtime_error("Table constraints cannot be added to views.");
+  }
+
+  TableConstraint normalized_constraint = constraint;
+  normalized_constraint.enforced = false;
+  normalized_constraint.column_names =
+      normalize_constraint_columns(*this, td, constraint.column_names);
+  if (normalized_constraint.type == TableConstraintType::PrimaryKey) {
+    for (const auto& column : normalized_constraint.column_names) {
+      if (!getMetadataForColumn(td->tableId, column)->columnType.get_notnull()) {
+        throw std::runtime_error("Primary key column " + td->tableName + "." + column +
+                                 " must be NOT NULL before adding a primary key.");
+      }
+    }
+  }
+
+  const auto existing_constraints = getTableConstraints(td);
+  if (!normalized_constraint.name || normalized_constraint.name->empty()) {
+    normalized_constraint.name = generated_constraint_name(
+        td->tableName, normalized_constraint, get_constraint_names(existing_constraints));
+  }
+  validate_new_constraint_against_existing(
+      td->tableName, existing_constraints, normalized_constraint);
+
+  if (normalized_constraint.type != TableConstraintType::ForeignKey) {
+    normalized_constraint.foreign_key_reference = {};
+    return normalized_constraint;
+  }
+
+  if (!constraint.foreign_key_reference) {
+    throw std::runtime_error("Foreign key constraint is missing a referenced table.");
+  }
+  auto reference = *constraint.foreign_key_reference;
+  const auto foreign_td = getMetadataForTable(reference.table_name, false);
+  if (!foreign_td) {
+    throw std::runtime_error("Referenced table " + reference.table_name +
+                             " does not exist.");
+  }
+  reference.table_name = foreign_td->tableName;
+  validate_foreign_key_lifetime(td, foreign_td);
+  reference.column_names =
+      normalize_constraint_columns(*this, foreign_td, reference.column_names);
+  if (reference.column_names.size() != normalized_constraint.column_names.size()) {
+    throw std::runtime_error(
+        "Foreign key column count does not match referenced key "
+        "column count.");
+  }
+  validate_foreign_key_column_types(
+      td->tableName,
+      normalized_constraint.column_names,
+      get_column_types_for_table(*this, td, normalized_constraint.column_names),
+      foreign_td->tableName,
+      reference.column_names,
+      get_column_types_for_table(*this, foreign_td, reference.column_names));
+
+  const auto referenced_constraints = getTableConstraints(foreign_td);
+  if (!references_unique_constraint(referenced_constraints, reference.column_names)) {
+    throw std::runtime_error("Foreign key on table " + td->tableName +
+                             " references non-unique columns " +
+                             constraint_column_list_to_string(reference.column_names) +
+                             " on table " + foreign_td->tableName + ".");
+  }
+
+  normalized_constraint.foreign_key_reference = reference;
+  return normalized_constraint;
+}
+
+std::vector<TableConstraint> Catalog::normalizeTableConstraintsForCreate(
+    const TableDescriptor* td,
+    std::list<ColumnDescriptor>& columns,
+    const std::vector<TableConstraint>& constraints) const {
+  CHECK(td);
+  if (td->isView) {
+    throw std::runtime_error("Table constraints cannot be added to views.");
+  }
+
+  std::vector<TableConstraint> normalized_constraints;
+  normalized_constraints.reserve(constraints.size());
+  // Explicit names take priority even when their declarations appear later.
+  auto reserved_names = get_constraint_names(constraints);
+
+  for (const auto& constraint : constraints) {
+    TableConstraint normalized_constraint = constraint;
+    normalized_constraint.enforced = false;
+    normalized_constraint.column_names =
+        normalize_constraint_columns(td->tableName, columns, constraint.column_names);
+    if (!normalized_constraint.name || normalized_constraint.name->empty()) {
+      normalized_constraint.name =
+          generated_constraint_name(td->tableName, normalized_constraint, reserved_names);
+      reserved_names.emplace_back(*normalized_constraint.name);
+    }
+    validate_new_constraint_against_existing(
+        td->tableName, normalized_constraints, normalized_constraint);
+    if (normalized_constraint.type != TableConstraintType::ForeignKey) {
+      normalized_constraint.foreign_key_reference = {};
+    }
+    normalized_constraints.emplace_back(std::move(normalized_constraint));
+  }
+
+  for (const auto& constraint : normalized_constraints) {
+    if (constraint.type == TableConstraintType::PrimaryKey) {
+      for (auto& cd : columns) {
+        if (constraint_uses_source_column(constraint, cd.columnName)) {
+          cd.columnType.set_notnull(true);
+        }
+      }
+    }
+  }
+
+  for (auto& normalized_constraint : normalized_constraints) {
+    if (normalized_constraint.type != TableConstraintType::ForeignKey) {
+      continue;
+    }
+    if (!normalized_constraint.foreign_key_reference) {
+      throw std::runtime_error("Foreign key constraint is missing a referenced table.");
+    }
+
+    auto reference = *normalized_constraint.foreign_key_reference;
+    const auto self_reference = boost::iequals(reference.table_name, td->tableName);
+    const TableDescriptor* foreign_td = nullptr;
+    if (!self_reference) {
+      foreign_td = getMetadataForTable(reference.table_name, false);
+      if (!foreign_td) {
+        throw std::runtime_error("Referenced table " + reference.table_name +
+                                 " does not exist.");
+      }
+    }
+
+    reference.table_name = self_reference ? td->tableName : foreign_td->tableName;
+    if (!self_reference) {
+      validate_foreign_key_lifetime(td, foreign_td);
+    }
+    reference.column_names =
+        self_reference
+            ? normalize_constraint_columns(td->tableName, columns, reference.column_names)
+            : normalize_constraint_columns(*this, foreign_td, reference.column_names);
+
+    if (reference.column_names.size() != normalized_constraint.column_names.size()) {
+      throw std::runtime_error(
+          "Foreign key column count does not match referenced key "
+          "column count.");
+    }
+    validate_foreign_key_column_types(
+        td->tableName,
+        normalized_constraint.column_names,
+        get_column_types_for_columns(
+            td->tableName, columns, normalized_constraint.column_names),
+        reference.table_name,
+        reference.column_names,
+        self_reference
+            ? get_column_types_for_columns(td->tableName, columns, reference.column_names)
+            : get_column_types_for_table(*this, foreign_td, reference.column_names));
+
+    const auto referenced_constraints =
+        self_reference ? normalized_constraints : getTableConstraints(foreign_td);
+    if (!references_unique_constraint(referenced_constraints, reference.column_names)) {
+      const auto foreign_table_name =
+          self_reference ? td->tableName : foreign_td->tableName;
+      throw std::runtime_error("Foreign key on table " + td->tableName +
+                               " references non-unique columns " +
+                               constraint_column_list_to_string(reference.column_names) +
+                               " on table " + foreign_table_name + ".");
+    }
+
+    normalized_constraint.foreign_key_reference = reference;
+  }
+
+  return normalized_constraints;
+}
+
+void Catalog::addTableConstraint(const TableDescriptor* td,
+                                 const TableConstraint& constraint) {
+  CHECK(td);
+  const auto normalized_constraint = normalizeTableConstraint(td, constraint);
+  updateTableConstraintMetadata(
+      td,
+      [&](const auto& metadata) {
+        return append_table_constraint_to_key_metainfo(metadata, normalized_constraint);
+      },
+      "ADD CONSTRAINT");
+}
+
+void Catalog::dropTableConstraint(const TableDescriptor* td,
+                                  const std::string& constraint_name) {
+  if (!td) {
+    throw std::invalid_argument("Cannot drop a constraint from a null table.");
+  }
+  if (constraint_name.empty()) {
+    throw std::invalid_argument("Table constraint name cannot be empty.");
+  }
+
+  const auto constraints = getTableConstraints(td);
+  const auto constraint_it =
+      std::find_if(constraints.begin(), constraints.end(), [&](const auto& constraint) {
+        return constraint.name && boost::iequals(*constraint.name, constraint_name);
+      });
+  if (constraint_it == constraints.end()) {
+    throw std::runtime_error("Constraint " + constraint_name +
+                             " does not exist on table " + td->tableName + ".");
+  }
+  validate_table_constraint_dependencies_for_constraint_drop(*this, td, *constraint_it);
+  updateTableConstraintMetadata(
+      td,
+      [&](const auto& metadata) {
+        return remove_table_constraint_from_key_metainfo(metadata, constraint_name);
+      },
+      "DROP CONSTRAINT");
+}
+
+void Catalog::validateConstraintOwner(const TableDescriptor* td) {
+  if (td->shard >= 0) {
+    throw std::runtime_error("Cannot alter constraints on physical shard " +
+                             td->tableName + ". Alter the logical table instead.");
+  }
+}
+
+void Catalog::updateTableConstraintMetadata(
+    const TableDescriptor* td,
+    const std::function<std::string(const std::string&)>& update,
+    const std::string& operation) {
+  validateConstraintOwner(td);
+  cat_write_lock write_lock(this);
+  cat_sqlite_lock sqlite_lock(this);
+  std::map<int, std::string> updated_metadata;
+  updated_metadata.emplace(td->tableId, update(td->keyMetainfo));
+  for (const auto shard : getPhysicalTablesDescriptors(td, false)) {
+    if (shard->tableId != td->tableId) {
+      updated_metadata.emplace(shard->tableId, update(shard->keyMetainfo));
+    }
+  }
+  const auto context = "ALTER TABLE " + td->tableName + " " + operation;
+  calciteMgr_->publishTableMetadata(currentDB_.dbName, td->tableName, [&] {
+    sqliteConnector_.query("BEGIN TRANSACTION");
+    try {
+      delete_constraint_records(sqliteConnector_, td->tableId, table_is_temporary(td));
+      insertConstraintRecords(
+          *td, split_key_metadata(updated_metadata.at(td->tableId)).constraints);
+    } catch (const std::exception&) {
+      end_transaction_or_abort(sqliteConnector_, "ROLLBACK TRANSACTION", context);
+      throw;
+    }
+    end_transaction_or_abort(sqliteConnector_, "END TRANSACTION", context);
+    for (auto& [table_id, metadata] : updated_metadata) {
+      tableDescriptorMapById_.at(table_id)->keyMetainfo.swap(metadata);
+      warned_planner_foreign_keys_.erase(table_id);
+    }
+  });
 }
 
 // used by rollback_table_epoch to clean up in memory artifacts after a rollback
@@ -4620,6 +5774,7 @@ void Catalog::removeChunks(const int table_id) const {
 }
 
 void Catalog::dropTable(const TableDescriptor* td) {
+  validate_table_constraint_dependencies_for_drop(*this, td);
   SysCatalog::instance().revokeDBObjectPrivilegesFromAll(
       DBObject(td->tableName, td->isView ? ViewDBObjectType : TableDBObjectType), this);
   SysCatalog::instance().dropPoliciesForTable(*this, td->tableName);
@@ -4653,37 +5808,38 @@ void Catalog::deleteTableCatalogMetadata(
     const std::vector<const TableDescriptor*>& physical_tables) {
   cat_write_lock write_lock(this);
   cat_sqlite_lock sqlite_lock(this);
-  sqliteConnector_.query("BEGIN TRANSACTION");
-  try {
-    // remove corresponding record from the logicalToPhysicalTableMap in sqlite database
-    sqliteConnector_.query_with_text_param(
-        "DELETE FROM mapd_logical_to_physical WHERE logical_table_id = ?",
-        std::to_string(logical_table->tableId));
+  std::set<std::string> names;
+  for (const auto table : physical_tables) {
+    names.insert(table->tableName);
+  }
+  calciteMgr_->publishTablesMetadata(currentDB_.dbName, names, [&] {
+    sqliteConnector_.query("BEGIN TRANSACTION");
+    try {
+      sqliteConnector_.query_with_text_param(
+          "DELETE FROM mapd_logical_to_physical WHERE logical_table_id = ?",
+          std::to_string(logical_table->tableId));
+      for (auto table : physical_tables) {
+        executeDropTableSqliteQueries(table);
+      }
+      sqliteConnector_.query("END TRANSACTION");
+    } catch (...) {
+      end_transaction_or_abort(sqliteConnector_, "ROLLBACK TRANSACTION", "drop table");
+      throw;
+    }
     logicalToPhysicalTableMapById_.erase(logical_table->tableId);
     for (auto table : physical_tables) {
-      eraseTableMetadata(table);
+      if (g_serialize_temp_tables && table_is_temporary(table)) {
+        dropTableFromJsonUnlocked(table->tableName);
+      }
+      INJECT_TIMER(removeTableFromMap_);
+      removeTableFromMap(table->tableName, table->tableId);
     }
-  } catch (std::exception& e) {
-    sqliteConnector_.query("ROLLBACK TRANSACTION");
-    throw;
-  }
-  sqliteConnector_.query("END TRANSACTION");
-}
-
-void Catalog::eraseTableMetadata(const TableDescriptor* td) {
-  executeDropTableSqliteQueries(td);
-  if (g_serialize_temp_tables && table_is_temporary(td)) {
-    dropTableFromJsonUnlocked(td->tableName);
-  }
-  calciteMgr_->updateMetadata(currentDB_.dbName, td->tableName);
-  {
-    INJECT_TIMER(removeTableFromMap_);
-    removeTableFromMap(td->tableName, td->tableId);
-  }
+  });
 }
 
 void Catalog::executeDropTableSqliteQueries(const TableDescriptor* td) {
   const int tableId = td->tableId;
+  delete_constraint_records(sqliteConnector_, tableId, table_is_temporary(td));
   sqliteConnector_.query_with_text_param("DELETE FROM mapd_tables WHERE tableid = ?",
                                          std::to_string(tableId));
   sqliteConnector_.query_with_text_params(
@@ -4716,32 +5872,6 @@ void Catalog::executeDropTableSqliteQueries(const TableDescriptor* td) {
   }
 }
 
-void Catalog::renamePhysicalTable(const TableDescriptor* td, const string& newTableName) {
-  cat_write_lock write_lock(this);
-  cat_sqlite_lock sqlite_lock(this);
-
-  sqliteConnector_.query("BEGIN TRANSACTION");
-  try {
-    sqliteConnector_.query_with_text_params(
-        "UPDATE mapd_tables SET name = ? WHERE tableid = ?",
-        std::vector<std::string>{newTableName, std::to_string(td->tableId)});
-  } catch (std::exception& e) {
-    sqliteConnector_.query("ROLLBACK TRANSACTION");
-    throw;
-  }
-  sqliteConnector_.query("END TRANSACTION");
-  TableDescriptorMap::iterator tableDescIt =
-      tableDescriptorMap_.find(to_upper(td->tableName));
-  CHECK(tableDescIt != tableDescriptorMap_.end());
-  calciteMgr_->updateMetadata(currentDB_.dbName, td->tableName);
-  // Get table descriptor to change it
-  TableDescriptor* changeTd = tableDescIt->second;
-  changeTd->tableName = newTableName;
-  tableDescriptorMap_.erase(tableDescIt);  // erase entry under old name
-  tableDescriptorMap_[to_upper(newTableName)] = changeTd;
-  calciteMgr_->updateMetadata(currentDB_.dbName, td->tableName);
-}
-
 namespace {
 void rename_column(const std::string& renamed_table,
                    const std::string& renamed_column,
@@ -4769,24 +5899,31 @@ void rename_column(const std::string& renamed_table,
 }  // namespace
 
 void Catalog::renameTable(const TableDescriptor* td, const string& newTableName) {
+  validate_table_constraint_dependencies_for_rename(*this, td);
   {
     cat_write_lock write_lock(this);
     cat_sqlite_lock sqlite_lock(this);
     // rename all corresponding physical tables if this is a logical table
+    std::vector<std::pair<std::string, std::string>> names;
+    std::vector<int> ids;
     const auto physicalTableIt = logicalToPhysicalTableMapById_.find(td->tableId);
     if (physicalTableIt != logicalToPhysicalTableMapById_.end()) {
       const auto physicalTables = physicalTableIt->second;
       CHECK(!physicalTables.empty());
       for (size_t i = 0; i < physicalTables.size(); i++) {
         int32_t physical_tb_id = physicalTables[i];
-        const TableDescriptor* phys_td = getMetadataForTable(physical_tb_id);
+        const TableDescriptor* phys_td =
+            getMutableMetadataForTableUnlocked(physical_tb_id);
         CHECK(phys_td);
         std::string newPhysTableName =
             generatePhysicalTableName(newTableName, static_cast<int32_t>(i + 1));
-        renamePhysicalTable(phys_td, newPhysTableName);
+        names.emplace_back(phys_td->tableName, newPhysTableName);
+        ids.push_back(phys_td->tableId);
       }
     }
-    renamePhysicalTable(td, newTableName);
+    names.emplace_back(td->tableName, newTableName);
+    ids.push_back(td->tableId);
+    renamePhysicalTables(names, ids);
   }
   {
     DBObject object(newTableName, TableDBObjectType);
@@ -4824,36 +5961,45 @@ void Catalog::renameTable(const TableDescriptor* td, const string& newTableName)
 }
 
 void Catalog::renamePhysicalTables(
-    std::vector<std::pair<std::string, std::string>>& names,
-    std::vector<int>& tableIds) {
+    const std::vector<std::pair<std::string, std::string>>& names,
+    const std::vector<int>& tableIds) {
   cat_write_lock write_lock(this);
   cat_sqlite_lock sqlite_lock(this);
 
-  // execute the SQL query
-  for (size_t i = 0; i < names.size(); i++) {
-    int tableId = tableIds[i];
-    const std::string& newTableName = names[i].second;
-    sqliteConnector_.query_with_text_params(
-        "UPDATE mapd_tables SET name = ? WHERE tableid = ?",
-        std::vector<std::string>{newTableName, std::to_string(tableId)});
+  std::set<std::string> changed;
+  for (const auto& [from, to] : names) {
+    changed.insert(from);
+    changed.insert(to);
   }
+  calciteMgr_->publishTablesMetadata(currentDB_.dbName, changed, [&] {
+    sqliteConnector_.query("BEGIN TRANSACTION");
+    try {
+      for (size_t i = 0; i < names.size(); i++) {
+        int tableId = tableIds[i];
+        const std::string& newTableName = names[i].second;
+        sqliteConnector_.query_with_text_params(
+            "UPDATE mapd_tables SET name = ? WHERE tableid = ?",
+            std::vector<std::string>{newTableName, std::to_string(tableId)});
+      }
+      sqliteConnector_.query("END TRANSACTION");
+    } catch (...) {
+      end_transaction_or_abort(sqliteConnector_, "ROLLBACK TRANSACTION", "rename tables");
+      throw;
+    }
+    for (size_t i = 0; i < names.size(); i++) {
+      const auto& [curTableName, newTableName] = names[i];
 
-  // reset the table descriptors, give Calcite a kick
-  for (size_t i = 0; i < names.size(); i++) {
-    const auto& [curTableName, newTableName] = names[i];
+      TableDescriptorMap::iterator tableDescIt =
+          tableDescriptorMap_.find(to_upper(curTableName));
+      CHECK(tableDescIt != tableDescriptorMap_.end());
 
-    TableDescriptorMap::iterator tableDescIt =
-        tableDescriptorMap_.find(to_upper(curTableName));
-    CHECK(tableDescIt != tableDescriptorMap_.end());
-    calciteMgr_->updateMetadata(currentDB_.dbName, curTableName);
-
-    // Get table descriptor to change it
-    TableDescriptor* changeTd = tableDescIt->second;
-    changeTd->tableName = newTableName;
-    tableDescriptorMap_.erase(tableDescIt);  // erase entry under old name
-    tableDescriptorMap_[to_upper(newTableName)] = changeTd;
-    calciteMgr_->updateMetadata(currentDB_.dbName, curTableName);
-  }
+      // Get table descriptor to change it
+      TableDescriptor* changeTd = tableDescIt->second;
+      changeTd->tableName = newTableName;
+      tableDescriptorMap_.erase(tableDescIt);  // erase entry under old name
+      tableDescriptorMap_[to_upper(newTableName)] = changeTd;
+    }
+  });
 }
 
 // Collect an 'overlay' mapping of the tableNames->tableId
@@ -4908,6 +6054,7 @@ void Catalog::renameTables(
     //    or will exist when executed in 'name' order
     auto td = getCachedTableDescriptor(cachedTableMap, curTableName);
     CHECK(td);
+    validate_table_constraint_dependencies_for_rename(*this, td);
 
     tableIds.push_back(td->tableId);
     if (uniqueOrderedTableIds.find(td->tableId) == uniqueOrderedTableIds.end()) {
@@ -4958,7 +6105,8 @@ void Catalog::renameTables(
         CHECK(!physicalTables.empty());
         for (size_t k = 0; k < physicalTables.size(); k++) {
           int32_t physical_tb_id = physicalTables[k];
-          const TableDescriptor* phys_td = getMetadataForTable(physical_tb_id);
+          const TableDescriptor* phys_td =
+              getMutableMetadataForTableUnlocked(physical_tb_id);
           CHECK(phys_td);
           std::string newPhysTableName = generatePhysicalTableName(newTableName, (k + 1));
           allNames.emplace_back(phys_td->tableName, newPhysTableName);
@@ -4969,13 +6117,7 @@ void Catalog::renameTables(
       allTableIds.push_back(tableId);
     }
 
-    // rename all tables in one transaction
-    execInTransaction(std::bind(&Catalog::renamePhysicalTables,
-                                this,
-                                std::placeholders::_1,
-                                std::placeholders::_2),
-                      allNames,
-                      allTableIds);
+    renamePhysicalTables(allNames, allTableIds);
   }
 
   // now update the SysCatalog
@@ -5023,41 +6165,43 @@ void Catalog::renameTables(
 void Catalog::renameColumn(const TableDescriptor* td,
                            const ColumnDescriptor* cd,
                            const string& newColumnName) {
+  validate_table_constraint_dependencies_for_column_change(*this, td, cd, "rename");
   {
     cat_write_lock write_lock(this);
     cat_sqlite_lock sqlite_lock(this);
-    sqliteConnector_.query("BEGIN TRANSACTION");
-    try {
+    const auto old_prefix_size = cd->columnName.size();
+    calciteMgr_->publishTableMetadata(currentDB_.dbName, td->tableName, [&] {
+      sqliteConnector_.query("BEGIN TRANSACTION");
+      try {
+        for (int i = 0; i <= cd->columnType.get_physical_cols(); ++i) {
+          auto cdx = getMetadataForColumn(td->tableId, cd->columnId + i);
+          CHECK(cdx);
+          std::string new_column_name = cdx->columnName;
+          new_column_name.replace(0, cd->columnName.size(), newColumnName);
+          sqliteConnector_.query_with_text_params(
+              "UPDATE mapd_columns SET name = ? WHERE tableid = ? AND columnid = ?",
+              std::vector<std::string>{new_column_name,
+                                       std::to_string(td->tableId),
+                                       std::to_string(cdx->columnId)});
+        }
+      } catch (std::exception& e) {
+        sqliteConnector_.query("ROLLBACK TRANSACTION");
+        throw;
+      }
+      sqliteConnector_.query("END TRANSACTION");
       for (int i = 0; i <= cd->columnType.get_physical_cols(); ++i) {
         auto cdx = getMetadataForColumn(td->tableId, cd->columnId + i);
         CHECK(cdx);
-        std::string new_column_name = cdx->columnName;
-        new_column_name.replace(0, cd->columnName.size(), newColumnName);
-        sqliteConnector_.query_with_text_params(
-            "UPDATE mapd_columns SET name = ? WHERE tableid = ? AND columnid = ?",
-            std::vector<std::string>{new_column_name,
-                                     std::to_string(td->tableId),
-                                     std::to_string(cdx->columnId)});
+        ColumnDescriptorMap::iterator columnDescIt = columnDescriptorMap_.find(
+            std::make_tuple(td->tableId, to_upper(cdx->columnName)));
+        CHECK(columnDescIt != columnDescriptorMap_.end());
+        ColumnDescriptor* changeCd = columnDescIt->second;
+        changeCd->columnName.replace(0, old_prefix_size, newColumnName);
+        columnDescriptorMap_.erase(columnDescIt);  // erase entry under old name
+        columnDescriptorMap_[std::make_tuple(td->tableId,
+                                             to_upper(changeCd->columnName))] = changeCd;
       }
-    } catch (std::exception& e) {
-      sqliteConnector_.query("ROLLBACK TRANSACTION");
-      throw;
-    }
-    sqliteConnector_.query("END TRANSACTION");
-    calciteMgr_->updateMetadata(currentDB_.dbName, td->tableName);
-    for (int i = 0; i <= cd->columnType.get_physical_cols(); ++i) {
-      auto cdx = getMetadataForColumn(td->tableId, cd->columnId + i);
-      CHECK(cdx);
-      ColumnDescriptorMap::iterator columnDescIt = columnDescriptorMap_.find(
-          std::make_tuple(td->tableId, to_upper(cdx->columnName)));
-      CHECK(columnDescIt != columnDescriptorMap_.end());
-      ColumnDescriptor* changeCd = columnDescIt->second;
-      changeCd->columnName.replace(0, cd->columnName.size(), newColumnName);
-      columnDescriptorMap_.erase(columnDescIt);  // erase entry under old name
-      columnDescriptorMap_[std::make_tuple(td->tableId, to_upper(changeCd->columnName))] =
-          changeCd;
-    }
-    calciteMgr_->updateMetadata(currentDB_.dbName, td->tableName);
+    });
   }
   rename_column(
       td->tableName, newColumnName, cd->columnId, td->tableId, currentDB_.dbId, *this);
@@ -5272,6 +6416,13 @@ const ColumnDescriptor* Catalog::getShardColumnMetadataForTable(
   return shard_cd;
 }
 
+std::vector<int32_t> Catalog::getPhysicalTableIds(int32_t table_id) const {
+  cat_read_lock lock(this);
+  auto it = logicalToPhysicalTableMapById_.find(table_id);
+  return it == logicalToPhysicalTableMapById_.end() ? std::vector<int32_t>{table_id}
+                                                    : it->second;
+}
+
 std::vector<const TableDescriptor*> Catalog::getPhysicalTablesDescriptors(
     const TableDescriptor* logical_table_desc,
     bool populate_fragmenter) const {
@@ -5426,6 +6577,14 @@ int Catalog::getLogicalTableId(const int physicalTableId) const {
   return physicalTableId;
 }
 
+void Catalog::markTableStatisticsDirty(int table_id) const {
+  cat_read_lock read_lock(this);
+  const auto td = getMetadataForTable(getLogicalTableId(table_id), false);
+  if (td) {
+    calciteMgr_->markTableStatisticsDirty(currentDB_.dbName, td->tableName);
+  }
+}
+
 void Catalog::checkpoint(const int logicalTableId) const {
   const auto td = getMetadataForTable(logicalTableId);
   const auto shards = getPhysicalTablesDescriptors(td);
@@ -5454,14 +6613,22 @@ void Catalog::resetTableEpochFloor(const int logicalTableId) const {
 }
 
 void Catalog::eraseDbMetadata() {
+  // Pin the table descriptors and take catalog locks before Calcite's publication lock.
+  cat_write_lock write_lock(this);
+  cat_sqlite_lock sqlite_lock(this);
   const auto tables = getAllTableMetadata();
-  for (const auto table : tables) {
-    eraseTableMetadata(table);
-  }
-  // Physically erase database metadata
-  boost::filesystem::remove(basePath_ + "/" + shared::kCatalogDirectoryName + "/" +
-                            currentDB_.dbName);
-  calciteMgr_->updateMetadata(currentDB_.dbName, "");
+  calciteMgr_->publishTableMetadata(currentDB_.dbName, "", [&] {
+    for (const auto table : tables) {
+      executeDropTableSqliteQueries(table);
+      if (g_serialize_temp_tables && table_is_temporary(table)) {
+        dropTableFromJsonUnlocked(table->tableName);
+      }
+      removeTableFromMap(table->tableName, table->tableId);
+    }
+    // Physically erase database metadata
+    boost::filesystem::remove(basePath_ + "/" + shared::kCatalogDirectoryName + "/" +
+                              currentDB_.dbName);
+  });
 }
 
 void Catalog::eraseDbPhysicalData() {
@@ -5486,6 +6653,12 @@ void Catalog::eraseTablePhysicalData(const TableDescriptor* td) {
   if (!td->isView) {
     INJECT_TIMER(Remove_Table);
     dataMgr_->removeTableRelatedDS(currentDB_.dbId, tableId);
+    if (td->storageCompression != "none" ||
+        td->storageMetadata != TableMetadataPolicy::Pages) {
+      // Erasing physical data and retiring catalog metadata are separate operations.
+      // A rolled-back DROP must not leave a surviving table with a raw writer.
+      publishTableStoragePolicies(*td);
+    }
   }
 }
 
@@ -5666,58 +6839,10 @@ std::list<ColumnDescriptor*> Catalog::sqliteGetColumnsForTableUnlocked(int32_t t
 }
 
 TableDescriptor* Catalog::createTableFromDiskUnlocked(int32_t table_id) {
-  std::string query(
-      "SELECT tableid, name, ncolumns, isview, fragments, frag_type, max_frag_rows, "
-      "max_chunk_size, frag_page_size, max_rows, partitions, shard_column_id, shard, "
-      "num_shards, key_metainfo, userid, sort_column_id, storage_type, "
-      "max_rollback_epochs, is_system_table from mapd_tables WHERE tableid = " +
-      std::to_string(table_id));
-  sqliteConnector_.query(query);
-  auto numRows = sqliteConnector_.getNumRows();
-  if (!numRows) {
+  auto td = getTableFromStorage(table_id);
+  if (!td) {
     throw NoTableFoundException(table_id);
   }
-
-  const auto& storage_type = sqliteConnector_.getData<string>(0, 17);
-  if (!storage_type.empty() && storage_type != StorageType::FOREIGN_TABLE) {
-    const auto& table_name = sqliteConnector_.getData<string>(0, 1);
-    LOG(FATAL) << "Unable to read Catalog metadata: storage type is currently not a "
-                  "supported table option (table "
-               << table_name << " [" << table_id << "] in database " << currentDB_.dbName
-               << ").";
-  }
-
-  // TODO(Misiu): Get rid of manual memory allocation and use smart pointers for
-  // TableDecriptorMap_.  Currently we use a smartpointer to cleanup if we catch
-  // exceptions during initialization and then release ownership into the existing system.
-  std::unique_ptr<TableDescriptor> td;
-  td = (storage_type == StorageType::FOREIGN_TABLE)
-           ? std::make_unique<foreign_storage::ForeignTable>()
-           : std::make_unique<TableDescriptor>();
-
-  td->tableId = sqliteConnector_.getData<int>(0, 0);
-  td->tableName = sqliteConnector_.getData<string>(0, 1);
-  td->nColumns = sqliteConnector_.getData<int>(0, 2);
-  td->isView = sqliteConnector_.getData<bool>(0, 3);
-  td->fragments = sqliteConnector_.getData<string>(0, 4);
-  td->fragType = static_cast<Fragmenter_Namespace::FragmenterType>(
-      sqliteConnector_.getData<int>(0, 5));
-  td->maxFragRows = sqliteConnector_.getData<int>(0, 6);
-  td->maxChunkSize = sqliteConnector_.getData<int64_t>(0, 7);
-  td->fragPageSize = sqliteConnector_.getData<int>(0, 8);
-  td->maxRows = sqliteConnector_.getData<int64_t>(0, 9);
-  td->partitions = sqliteConnector_.getData<string>(0, 10);
-  td->shardedColumnId = sqliteConnector_.getData<int>(0, 11);
-  td->shard = sqliteConnector_.getData<int>(0, 12);
-  td->nShards = sqliteConnector_.getData<int>(0, 13);
-  td->keyMetainfo = sqliteConnector_.getData<string>(0, 14);
-  td->userId = sqliteConnector_.getData<int>(0, 15);
-  td->sortedColumnId =
-      sqliteConnector_.isNull(0, 16) ? 0 : sqliteConnector_.getData<int>(0, 16);
-  td->storageType = storage_type;
-  td->maxRollbackEpochs = sqliteConnector_.getData<int>(0, 18);
-  td->is_system_table = sqliteConnector_.getData<bool>(0, 19);
-  td->hasDeletedCol = false;
 
   if (td->isView) {
     updateViewUnlocked(*td);
@@ -5922,12 +7047,25 @@ std::string Catalog::dumpSchema(const TableDescriptor* td) const {
   if (shared_dicts.size()) {
     os << ", " << boost::algorithm::join(shared_dicts, ", ");
   }
+  std::vector<std::string> constraint_definitions;
+  gatherTableConstraintInfo(constraint_definitions, td, true);
+  for (const auto& definition : constraint_definitions) {
+    os << ", " << definition;
+  }
   // gather WITH options ...
   std::vector<std::string> with_options;
   with_options.push_back("FRAGMENT_SIZE=" + std::to_string(td->maxFragRows));
   with_options.push_back("MAX_CHUNK_SIZE=" + std::to_string(td->maxChunkSize));
   with_options.push_back("PAGE_SIZE=" + std::to_string(td->fragPageSize));
   with_options.push_back("MAX_ROWS=" + std::to_string(td->maxRows));
+  if (td->storageCompression != "none") {
+    with_options.push_back("STORAGE_COMPRESSION='" + td->storageCompression + "'");
+  }
+  if (td->storageMetadata != TableMetadataPolicy::Pages) {
+    with_options.push_back(
+        std::string{"STORAGE_METADATA='"} +
+        File_Namespace::table_metadata_policy_name(td->storageMetadata) + "'");
+  }
   with_options.emplace_back(td->hasDeletedCol ? "VACUUM='DELAYED'"
                                               : "VACUUM='IMMEDIATE'");
   if (!td->partitions.empty()) {
@@ -6144,6 +7282,16 @@ std::string Catalog::dumpCreateTableUnlocked(const TableDescriptor* td,
   }
   if (!foreign_table && (dump_defaults || td->maxRows != DEFAULT_MAX_ROWS)) {
     with_options.push_back("MAX_ROWS=" + std::to_string(td->maxRows));
+  }
+  if (td->supportsStorageCompression() &&
+      (dump_defaults || td->storageCompression != "none")) {
+    with_options.push_back("STORAGE_COMPRESSION='" + td->storageCompression + "'");
+  }
+  if (td->supportsStorageCompression() &&
+      (dump_defaults || td->storageMetadata != TableMetadataPolicy::Pages)) {
+    with_options.push_back(
+        std::string{"STORAGE_METADATA='"} +
+        File_Namespace::table_metadata_policy_name(td->storageMetadata) + "'");
   }
   if ((dump_defaults || td->maxRollbackEpochs != DEFAULT_MAX_ROLLBACK_EPOCHS) &&
       td->maxRollbackEpochs != -1) {
@@ -6375,6 +7523,49 @@ void Catalog::gatherAdditionalInfo(std::vector<std::string>& additional_info,
         }
       }
     }
+  }
+  gatherTableConstraintInfo(additional_info, td, false);
+}
+
+void Catalog::gatherTableConstraintInfo(std::vector<std::string>& additional_info,
+                                        const TableDescriptor* td,
+                                        bool for_archive) const {
+  for (const auto& constraint : getTableConstraints(td)) {
+    // A single-table archive must not depend on tables it does not contain.
+    if (for_archive && constraint.type == TableConstraintType::ForeignKey &&
+        !foreign_key_references_table(constraint, td->tableName)) {
+      continue;
+    }
+    std::vector<std::string> quoted_columns;
+    quoted_columns.reserve(constraint.column_names.size());
+    for (const auto& column_name : constraint.column_names) {
+      quoted_columns.emplace_back(quoteIfRequired(column_name));
+    }
+
+    std::string constraint_sql;
+    if (constraint.name && !constraint.name->empty()) {
+      constraint_sql += "CONSTRAINT " + quoteIfRequired(*constraint.name) + " ";
+    }
+    constraint_sql += table_constraint_type_to_string(constraint.type) + " (" +
+                      boost::algorithm::join(quoted_columns, ", ") + ")";
+
+    if (constraint.type == TableConstraintType::ForeignKey &&
+        constraint.foreign_key_reference) {
+      std::vector<std::string> quoted_reference_columns;
+      quoted_reference_columns.reserve(
+          constraint.foreign_key_reference->column_names.size());
+      for (const auto& column_name : constraint.foreign_key_reference->column_names) {
+        quoted_reference_columns.emplace_back(quoteIfRequired(column_name));
+      }
+      const auto& referenced_table = constraint.foreign_key_reference->table_name;
+      const auto reference_name =
+          for_archive && boost::iequals(referenced_table, td->tableName)
+              ? std::string{"@T"}
+              : quoteIfRequired(referenced_table);
+      constraint_sql += " REFERENCES " + reference_name + " (" +
+                        boost::algorithm::join(quoted_reference_columns, ", ") + ")";
+    }
+    additional_info.emplace_back(constraint_sql);
   }
 }
 

@@ -99,7 +99,7 @@ void processVertex() {
 
 #if useUdirection == 0
   gDirection = float(getdirection(direction));
-  if (quantizeDirection == 1) {
+  if (quantizeDirection != 0) {
     gDirection = float((int(gDirection) + 5) / 10) * 10.0;
   }
   gDirection = radians(gDirection);

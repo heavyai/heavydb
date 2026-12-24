@@ -208,6 +208,10 @@ inline TRowDescriptor target_meta_infos_to_thrift(
 }
 
 inline TTargetInfo target_info_to_thrift(const TargetInfo& target_info) {
+  if (target_info.wide_decimal_layout != WideDecimalLayout::None) {
+    throw std::runtime_error(
+        "A wide DECIMAL result buffer cannot be sent as a legacy partial");
+  }
   TTargetInfo thrift_target_info;
   thrift_target_info.is_agg = target_info.is_agg;
   thrift_target_info.kind = agg_kind_to_thrift(target_info.agg_kind);
@@ -283,6 +287,8 @@ inline TCountDistinctDescriptor count_distinct_descriptor_to_thrift(
                                                                        : TDeviceType::CPU;
   thrift_count_distinct_descriptor.sub_bitmap_count =
       count_distinct_descriptor.sub_bitmap_count;
+  thrift_count_distinct_descriptor.__set_bucket_size(
+      count_distinct_descriptor.bucket_size);
   return thrift_count_distinct_descriptor;
 }
 
@@ -310,6 +316,11 @@ inline CountDistinctDescriptor count_distinct_descriptor_from_thrift(
   count_distinct_descriptor.impl_type_ =
       count_distinct_impl_type_from_thrift(thrift_count_distinct_descriptor.impl_type);
   count_distinct_descriptor.min_val = thrift_count_distinct_descriptor.min_val;
+  // Older senders did not transmit a bucket; use the unbucketed default.
+  count_distinct_descriptor.bucket_size =
+      thrift_count_distinct_descriptor.__isset.bucket_size
+          ? thrift_count_distinct_descriptor.bucket_size
+          : 0;
   count_distinct_descriptor.bitmap_sz_bits =
       thrift_count_distinct_descriptor.bitmap_sz_bits;
   count_distinct_descriptor.approximate = thrift_count_distinct_descriptor.approximate;

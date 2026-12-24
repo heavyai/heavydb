@@ -14,12 +14,14 @@
 #include <deque>
 #include <functional>
 #include <limits>
+#include <list>
 #include <map>
 #include <mutex>
 #include <queue>
 #include <stack>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 #include <llvm/IR/Function.h>
 #include <llvm/IR/Value.h>
@@ -34,6 +36,7 @@
 #include "QueryEngine/CodeCache.h"
 #include "QueryEngine/CodeCacheAccessor.h"
 #include "QueryEngine/CompilationOptions.h"
+#include "QueryEngine/CpuKernelInterrupt.h"
 #include "QueryEngine/DateTimeUtils.h"
 #include "QueryEngine/Descriptors/QueryCompilationDescriptor.h"
 #include "QueryEngine/Descriptors/QueryFragmentDescriptor.h"
@@ -62,6 +65,7 @@
 #include "Shared/funcannotations.h"
 #include "Shared/heavyai_shared_mutex.h"
 #include "Shared/measure.h"
+#include "Shared/scope.h"
 #include "Shared/thread_count.h"
 #include "Shared/toString.h"
 #include "StringDictionary/StringDictionary.h"
@@ -132,6 +136,8 @@ class QuerySessionStatus {
   void setExecutorId(const size_t executor_id) { executor_id_ = executor_id; }
 
  private:
+  friend class Executor;
+  std::weak_ptr<std::atomic_bool> unitary_reduction_interrupt_;
   const QuerySessionId query_session_;
   size_t executor_id_;
   const std::string query_str_;
@@ -144,10 +150,32 @@ class QuerySessionStatus {
   // 4) RUNNING_REDUCTION: a task is in the reduction phase
   QuerySessionStatus::QueryStatus query_status_;
 };
+
+// The name of a query status as SHOW QUERIES reports it.
+inline const char* to_string(const QuerySessionStatus::QueryStatus status) {
+  switch (status) {
+    case QuerySessionStatus::UNDEFINED:
+      return "UNDEFINED";
+    case QuerySessionStatus::PENDING_QUEUE:
+      return "PENDING_QUEUE";
+    case QuerySessionStatus::PENDING_EXECUTOR:
+      return "PENDING_EXECUTOR";
+    case QuerySessionStatus::RUNNING_QUERY_KERNEL:
+      return "RUNNING_QUERY_KERNEL";
+    case QuerySessionStatus::RUNNING_REDUCTION:
+      return "RUNNING_REDUCTION";
+    case QuerySessionStatus::RUNNING_IMPORTER:
+      return "RUNNING_IMPORTER";
+  }
+  UNREACHABLE();
+  return "UNDEFINED";
+}
+
 using QuerySessionMap =
     std::map<const QuerySessionId, std::map<std::string, QuerySessionStatus>>;
 
 class ColumnFetcher;
+class ResultSetColumnCache;
 
 class WatchdogException : public std::runtime_error {
  public:
@@ -157,6 +185,9 @@ class WatchdogException : public std::runtime_error {
 enum FragmentSkipStatus { SKIPPABLE, NOT_SKIPPABLE, INVALID };
 
 class Executor;
+namespace kernel_launch {
+struct Policy;
+}
 
 inline llvm::Value* get_arg_by_name(llvm::Function* func, const std::string& name) {
   for (auto& arg : func->args()) {
@@ -229,7 +260,9 @@ inline std::string numeric_type_name(const SQLTypeInfo& ti) {
 
 inline const ColumnDescriptor* get_column_descriptor_maybe(
     const shared::ColumnKey& column_key) {
-  return column_key.table_id > 0 ? get_column_descriptor(column_key) : nullptr;
+  return column_key.db_id > 0 && column_key.table_id > 0
+             ? get_column_descriptor(column_key)
+             : nullptr;
 }
 
 inline const ResultSetPtr& get_temporary_table(const TemporaryTables* temporary_tables,
@@ -251,7 +284,7 @@ inline const SQLTypeInfo get_column_type(const int col_id,
     return cd->columnType;
   }
   const auto& temp = get_temporary_table(temporary_tables, table_id);
-  return temp->getColType(col_id);
+  return temp->getPhysicalColType(col_id);
 }
 
 class CompilationRetryNoLazyFetch : public std::runtime_error {
@@ -376,8 +409,20 @@ struct ChunkRequestInfo;
 struct ResourcePoolInfo;
 };  // namespace ExecutorResourceMgr_Namespace
 
+struct TemporaryTableSourceInfo {
+  QueryPlanHash rel_alg_hash{EMPTY_HASHED_PLAN_DAG_KEY};
+  QueryPlanHash query_plan_dag_hash{EMPTY_HASHED_PLAN_DAG_KEY};
+  std::unordered_set<shared::TableKey> physical_table_keys;
+};
+
+using TemporaryTableSourceInfoMap = std::unordered_map<int32_t, TemporaryTableSourceInfo>;
+
+extern bool g_enable_filtered_count_cache;
+
 struct CardinalityCacheKey {
-  CardinalityCacheKey(const RelAlgExecutionUnit& ra_exe_unit);
+  CardinalityCacheKey(const RelAlgExecutionUnit& ra_exe_unit,
+                      const std::string& cache_context = {},
+                      const TemporaryTableSourceInfoMap* temporary_source_info = nullptr);
 
   bool operator==(const CardinalityCacheKey& other) const;
 
@@ -385,10 +430,13 @@ struct CardinalityCacheKey {
 
   bool containsTableKey(const shared::TableKey& table_key) const;
 
+  bool isCacheable() const { return cacheable; }
+
  private:
   std::string key;
   size_t query_plan_dag_hash;
   std::unordered_set<shared::TableKey> table_keys;
+  bool cacheable{true};
 };
 
 namespace std {
@@ -422,6 +470,19 @@ class Executor {
 
   std::string dumpCache() const;
 
+  static void clearExternalCachesForTable(const bool for_update,
+                                          const shared::TableKey& table,
+                                          const ChunkKey& prefix) {
+    const auto hash = boost::hash_value(prefix);
+    ResultSetCacheInvalidator::invalidateCachesByTable(hash);
+    if (for_update) {
+      UpdateTriggeredCacheInvalidator::invalidateCachesByTable(hash);
+    } else {
+      DeleteTriggeredCacheInvalidator::invalidateCachesByTable(hash);
+    }
+    Executor::invalidateCardinalityCacheForTable(table);
+  }
+
   static void clearExternalCaches(bool for_update,
                                   const TableDescriptor* td,
                                   const int current_db_id) {
@@ -429,14 +490,8 @@ class Executor {
     if (td) {
       const auto& table_chunk_key_prefix = td->getTableChunkKey(current_db_id);
       if (!table_chunk_key_prefix.empty()) {
-        auto table_key = boost::hash_value(table_chunk_key_prefix);
-        ResultSetCacheInvalidator::invalidateCachesByTable(table_key);
-        if (for_update) {
-          UpdateTriggeredCacheInvalidator::invalidateCachesByTable(table_key);
-        } else {
-          DeleteTriggeredCacheInvalidator::invalidateCachesByTable(table_key);
-        }
-        Executor::invalidateCardinalityCacheForTable({current_db_id, td->tableId});
+        clearExternalCachesForTable(
+            for_update, {current_db_id, td->tableId}, table_chunk_key_prefix);
         clearEntireCache = false;
       }
     }
@@ -608,6 +663,7 @@ class Executor {
   }
 
   const ColumnDescriptor* getColumnDescriptor(const Analyzer::ColumnVar*) const;
+  std::optional<int32_t> getStoredEmptyTextId(const Analyzer::ColumnVar*) const;
 
   const ColumnDescriptor* getPhysicalColumnDescriptor(const Analyzer::ColumnVar*,
                                                       int) const;
@@ -668,23 +724,30 @@ class Executor {
 
   bool hasLazyFetchColumns(const std::vector<Analyzer::Expr*>& target_exprs) const;
   std::vector<ColumnLazyFetchInfo> getColLazyFetchInfo(
-      const std::vector<Analyzer::Expr*>& target_exprs) const;
+      const std::vector<Analyzer::Expr*>& target_exprs,
+      bool may_use_storage_local_rowid,
+      const QueryMemoryDescriptor* output_layout = nullptr) const;
 
   void unregisterActiveModule(int device_id) const;
   void interrupt(const QuerySessionId& query_session = "",
                  const QuerySessionId& interrupt_session = "");
   void resetInterrupt();
+  CpuKernelInterruptScope registerCpuKernelInterrupt(bool runtime, bool watchdog);
+  std::shared_ptr<const std::atomic_bool> registerUnitaryReductionInterrupt(
+      const QuerySessionId& session,
+      const std::string& submitted);
+  CpuKernelInterruptScope::Binding reductionWatchdogBinding() const {
+    auto binding = CpuKernelInterruptScope::current();
+    binding.watchdog = &interrupted_;
+    return binding;
+  }
 
 #ifdef HAVE_CUDA
-  void initializeDynamicWatchdog(CUmodule module_ptr,
-                                 int device_id,
-                                 CUstream cuda_stream,
-                                 bool could_interrupt,
-                                 uint64_t cycle_budget,
-                                 unsigned time_limit) const;
-  void initializeRuntimeInterrupter(CUmodule module_ptr,
-                                    int device_id,
-                                    CUstream cuda_stream) const;
+  void registerGpuKernelInterrupt(CUmodule module,
+                                  int device_id,
+                                  CUstream stream,
+                                  bool runtime,
+                                  unsigned watchdog_time_limit) const;
 #endif
 
   // only for testing usage
@@ -701,6 +764,9 @@ class Executor {
   void resetBlockSize();
   size_t maxGpuSlabSize() const;
   size_t maxCpuSlabSize() const;
+  ResultSetColumnCache* activeResultSetColumnCache() const {
+    return active_result_set_column_cache_;
+  }
 
   ResultSetPtr executeWorkUnit(size_t& max_groups_buffer_entry_guess,
                                const bool is_agg,
@@ -710,7 +776,8 @@ class Executor {
                                const ExecutionOptions& options,
                                RenderInfo* render_info,
                                const bool has_cardinality_estimation,
-                               ColumnCacheMap& column_cache);
+                               ColumnCacheMap& column_cache,
+                               ResultSetColumnCache* result_set_column_cache = nullptr);
 
   TableUpdateMetadata executeUpdate(const RelAlgExecutionUnit& ra_exe_unit,
                                     const std::vector<InputTableInfo>& table_infos,
@@ -763,6 +830,11 @@ class Executor {
   // Generate code for an aggregate window function target.
   llvm::Value* codegenWindowFunctionAggregate(CodeGenerator* code_generator,
                                               const CompilationOptions& co);
+
+  llvm::Value* codegenPrecomputedWindowOutput(
+      const WindowFunctionContext* window_func_context,
+      const CompilationOptions& co,
+      llvm::Value* pos_arg);
 
   // The aggregate state requires a state reset when starting a new partition. Generate
   // the new partition check and return the continuation basic block.
@@ -888,13 +960,16 @@ class Executor {
 
   bool needFetchAllFragments(const InputColDescriptor& col_desc,
                              const RelAlgExecutionUnit& ra_exe_unit,
-                             const FragmentsList& selected_fragments) const;
+                             const FragmentsList& selected_fragments,
+                             const std::map<shared::TableKey, const TableFragments*>&
+                                 all_tables_fragments) const;
 
   bool needLinearizeAllFragments(const ColumnDescriptor* cd,
                                  const InputColDescriptor& inner_col_desc,
                                  const RelAlgExecutionUnit& ra_exe_unit,
                                  const FragmentsList& selected_fragments,
-                                 const Data_Namespace::MemoryLevel memory_level) const;
+                                 const Data_Namespace::MemoryLevel memory_level,
+                                 const size_t physical_fragment_count) const;
 
   using PerFragmentCallBack =
       std::function<void(ResultSetPtr, const Fragmenter_Namespace::FragmentInfo&)>;
@@ -971,7 +1046,8 @@ class Executor {
 
   void launchKernelsLocked(SharedKernelContext& shared_context,
                            std::vector<std::unique_ptr<ExecutionKernel>>&& kernels,
-                           const ExecutorDeviceType device_type);
+                           const ExecutorDeviceType device_type,
+                           const size_t batch_limit);
 
   /**
    * @brief Launches a vector of kernels for a given query step,
@@ -1003,6 +1079,8 @@ class Executor {
       const ExecutorDeviceType device_type,
       const std::vector<InputDescriptor>& input_descs,
       const QueryMemoryDescriptor& query_mem_desc,
+      const kernel_launch::Policy& policy,
+      const bool can_stream_kernel_results,
       const size_t available_cpus);
 
   std::vector<size_t> getTableFragmentIndices(
@@ -1051,6 +1129,7 @@ class Executor {
       const RelAlgExecutionUnit& ra_exe_unit,
       const CartesianProduct<std::vector<std::vector<size_t>>>& frag_ids_crossjoin,
       const std::vector<InputDescriptor>& input_descs,
+      const FragmentsList& selected_fragments,
       const std::map<shared::TableKey, const TableFragments*>& all_tables_fragments);
 
   void buildSelectedFragsMapping(
@@ -1058,16 +1137,19 @@ class Executor {
       std::vector<size_t>& local_col_to_frag_pos,
       const std::list<std::shared_ptr<const InputColDescriptor>>& col_global_ids,
       const FragmentsList& selected_fragments,
-      const RelAlgExecutionUnit& ra_exe_unit);
+      const RelAlgExecutionUnit& ra_exe_unit,
+      const std::map<shared::TableKey, const TableFragments*>& all_tables_fragments);
 
   void buildSelectedFragsMappingForUnion(
       std::vector<std::vector<size_t>>& selected_fragments_crossjoin,
       const FragmentsList& selected_fragments,
       const RelAlgExecutionUnit& ra_exe_unit);
 
-  std::vector<size_t> getFragmentCount(const FragmentsList& selected_fragments,
-                                       const size_t scan_idx,
-                                       const RelAlgExecutionUnit& ra_exe_unit);
+  std::vector<size_t> getFragmentCount(
+      const FragmentsList& selected_fragments,
+      const size_t scan_idx,
+      const RelAlgExecutionUnit& ra_exe_unit,
+      const std::map<shared::TableKey, const TableFragments*>& all_tables_fragments);
 
   // pass nullptr to results if it shouldn't be extracted from the execution context
   int32_t executePlanWithGroupBy(const RelAlgExecutionUnit& ra_exe_unit,
@@ -1085,6 +1167,8 @@ class Executor {
                                  const int64_t limit,
                                  const uint32_t start_rowid,
                                  const uint32_t num_tables,
+                                 const bool with_dynamic_watchdog,
+                                 const unsigned dynamic_watchdog_time_limit,
                                  const bool allow_runtime_interrupt,
                                  RenderInfo* render_info,
                                  const bool optimize_cuda_block_and_grid_sizes,
@@ -1103,6 +1187,8 @@ class Executor {
                                     const int device_id,
                                     const uint32_t start_rowid,
                                     const uint32_t num_tables,
+                                    const bool with_dynamic_watchdog,
+                                    const unsigned dynamic_watchdog_time_limit,
                                     const bool allow_runtime_interrupt,
                                     RenderInfo* render_info,
                                     const bool optimize_cuda_block_and_grid_sizes,
@@ -1127,7 +1213,8 @@ class Executor {
       const RelAlgExecutionUnit&,
       std::vector<std::pair<ResultSetPtr, std::vector<size_t>>>& all_fragment_results,
       std::shared_ptr<RowSetMemoryOwner>,
-      const QueryMemoryDescriptor&) const;
+      const QueryMemoryDescriptor&,
+      const std::vector<InputTableInfo>&) const;
   std::vector<std::pair<ResultSetPtr, std::vector<size_t>>>
   getUniqueThreadSharedResultSets(
       const std::vector<std::pair<ResultSetPtr, std::vector<size_t>>>& results_per_device)
@@ -1135,7 +1222,9 @@ class Executor {
   ResultSetPtr reduceMultiDeviceResultSets(
       std::vector<std::pair<ResultSetPtr, std::vector<size_t>>>& all_fragment_results,
       std::shared_ptr<RowSetMemoryOwner>,
-      const QueryMemoryDescriptor&) const;
+      const QueryMemoryDescriptor&,
+      const RelAlgExecutionUnit&,
+      const std::vector<InputTableInfo>&) const;
   ResultSetPtr reduceSpeculativeTopN(
       const RelAlgExecutionUnit&,
       std::vector<std::pair<ResultSetPtr, std::vector<size_t>>>& all_fragment_results,
@@ -1152,7 +1241,8 @@ class Executor {
                                    std::shared_ptr<RowSetMemoryOwner>,
                                    RenderInfo* render_info,
                                    const bool has_cardinality_estimation,
-                                   ColumnCacheMap& column_cache);
+                                   ColumnCacheMap& column_cache,
+                                   ResultSetColumnCache* result_set_column_cache);
 
   std::vector<llvm::Value*> inlineHoistedLiterals();
 
@@ -1251,7 +1341,9 @@ class Executor {
       ColumnCacheMap& column_cache,
       const HashTableBuildDagMap& hashtable_build_dag_map,
       const RegisteredQueryHint& query_hint,
-      const TableIdToNodeMap& table_id_to_node_map);
+      const TableIdToNodeMap& table_id_to_node_map,
+      const std::list<std::shared_ptr<Analyzer::Expr>>& build_side_quals = {},
+      bool payload_free_unique_probe = false);
   void nukeOldState(const bool allow_lazy_fetch,
                     const std::vector<InputTableInfo>& query_infos,
                     const PlanState::DeletedColumnsMap& deleted_cols_map,
@@ -1269,11 +1361,12 @@ class Executor {
       const bool no_inline,
       const CudaMgr_Namespace::CudaMgr* cuda_mgr,
       const bool is_gpu_smem_used,
+      std::string grouped_smem_callee_ir,
       const CompilationOptions&);
   std::string generatePTX(const std::string&) const;
   void initializeNVPTXBackend() const;
 
-  int64_t deviceCycles(int milliseconds) const;
+  uint64_t deviceCycles(int device_id, unsigned milliseconds) const;
 
   struct GroupColLLVMValue {
     llvm::Value* translated_value;
@@ -1390,6 +1483,12 @@ class Executor {
   void updateQuerySessionStatus(const QuerySessionId& query_session,
                                 const std::string& submitted_time_str,
                                 const QuerySessionStatus::QueryStatus new_query_status);
+  // Moves the session this executor is currently running (if it is enrolled) to the
+  // given status. No-op unless runtime query interrupt is enabled for the query.
+  void updateCurrentQuerySessionStatus(
+      const ExecutionOptions& eo,
+      const std::shared_ptr<const query_state::QueryState>& query_state,
+      const QuerySessionStatus::QueryStatus new_query_status);
   void enrollQuerySession(const QuerySessionId& query_session,
                           const std::string& query_str,
                           const std::string& submitted_time_str,
@@ -1408,12 +1507,37 @@ class Executor {
 
   // true when we have matched cardinality, and false otherwise
   using CachedCardinality = std::pair<bool, size_t>;
+  using PerDeviceCardinality = std::vector<std::pair<std::vector<size_t>, size_t>>;
+  struct FilteredCountCacheValue {
+    FilteredCountCacheValue() = default;
+
+    FilteredCountCacheValue(size_t count, PerDeviceCardinality per_device_cardinality)
+        : count(count), per_device_cardinality(std::move(per_device_cardinality)) {
+      for (auto& [fragment_ids, cardinality] : this->per_device_cardinality) {
+        (void)cardinality;
+        std::sort(fragment_ids.begin(), fragment_ids.end());
+      }
+      std::sort(this->per_device_cardinality.begin(), this->per_device_cardinality.end());
+    }
+
+    size_t count{0};
+    PerDeviceCardinality per_device_cardinality;
+
+    bool operator==(const FilteredCountCacheValue& that) const {
+      return count == that.count && per_device_cardinality == that.per_device_cardinality;
+    }
+  };
+  using CachedFilteredCount = std::pair<bool, FilteredCountCacheValue>;
   void addToCardinalityCache(const CardinalityCacheKey& cache_key,
                              const size_t cache_value);
   CachedCardinality getCachedCardinality(const CardinalityCacheKey& cache_key);
+  void addToFilteredCountCache(const CardinalityCacheKey& cache_key,
+                               const FilteredCountCacheValue& cache_value);
+  CachedFilteredCount getCachedFilteredCount(const CardinalityCacheKey& cache_key);
   static void clearCardinalityCache();
   static void invalidateCardinalityCacheForTable(const shared::TableKey& table_key);
   size_t getNumCachedCardinality() const;
+  size_t getNumCachedFilteredCounts() const;
 
   heavyai::shared_mutex& getDataRecyclerLock();
   QueryPlanDagCache& getQueryPlanDagCache();
@@ -1472,6 +1596,7 @@ class Executor {
   std::shared_ptr<CudaAllocator> getCudaAllocatorShared(int device_id) const;
   CUstream getCudaStream(int device_id) const;
   void clearCudaAllocator();
+  size_t getCudaAllocatorCount() const;
 
  private:
   std::vector<int8_t> serializeLiterals(
@@ -1547,9 +1672,15 @@ class Executor {
   static const size_t auto_num_threads{size_t(0)};
 
   std::mutex gpu_exec_mutex_[max_gpu_count];
-  static std::mutex gpu_active_modules_mutex_;
-  mutable std::unordered_map<int, void*> gpu_active_kernel_module_;
-  std::unordered_map<int, void*> const& getActiveKernelModule();
+  mutable std::mutex active_kernels_mutex_;
+#ifdef HAVE_CUDA
+  struct ActiveGpuKernel {
+    CUmodule module;
+    bool runtime;
+    bool watchdog;
+  };
+  mutable std::unordered_map<int, ActiveGpuKernel> gpu_active_kernel_module_;
+#endif
 
   // indicates whether this executor has been interrupted
   std::atomic<bool> interrupted_{false};
@@ -1577,6 +1708,7 @@ class Executor {
   static std::mutex last_selected_device_id_mutex_;
   const TemporaryTables* temporary_tables_;
   TableIdToNodeMap table_id_to_node_map_;
+  ResultSetColumnCache* active_result_set_column_cache_{nullptr};
 
   int64_t kernel_queue_time_ms_ = 0;
   int64_t compilation_queue_time_ms_ = 0;
@@ -1624,6 +1756,8 @@ class Executor {
   static heavyai::shared_mutex recycler_mutex_;
 
   static std::unordered_map<CardinalityCacheKey, size_t> cardinality_cache_;
+  static std::unordered_map<CardinalityCacheKey, std::optional<FilteredCountCacheValue>>
+      filtered_count_cache_;
   static ResultSetRecyclerHolder resultset_recycler_holder_;
 
   // a variable used for testing query plan DAG extractor when a query has a table
@@ -1660,6 +1794,8 @@ class Executor {
   friend class QueryMemoryDescriptor;
   friend class QueryMemoryInitializer;
   friend class QueryFragmentDescriptor;
+  friend class FragmentSkippingTest;
+  friend class CardinalityCacheSource;
   friend class QueryExecutionContext;
   friend class ResultSet;
   friend class InValuesBitmap;
@@ -1705,6 +1841,8 @@ inline bool is_constructed_point(const Analyzer::Expr* expr) {
 
 size_t get_loop_join_size(const std::vector<InputTableInfo>& query_infos,
                           const RelAlgExecutionUnit& ra_exe_unit);
+
+bool may_use_storage_local_lazy_fetch_rowid(const RelAlgExecutionUnit& ra_exe_unit);
 
 extern "C" RUNTIME_EXPORT void register_buffer_with_executor_rsm(int64_t exec,
                                                                  int8_t* buffer);

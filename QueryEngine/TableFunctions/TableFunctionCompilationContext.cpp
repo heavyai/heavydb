@@ -366,7 +366,9 @@ std::shared_ptr<CompilationContext> TableFunctionCompilationContext::compile(
 #endif
     return *cached_code;
   }
-  auto compile_start = timer_start();
+  const auto compile_start = co_.device_type == ExecutorDeviceType::GPU
+                                 ? CodeGenerator::startGpuCompileTimerWithoutDiskCache()
+                                 : std::nullopt;
   auto cgen_state = executor_->getCgenStatePtr();
   CHECK(cgen_state);
   CHECK(cgen_state->module_ == nullptr);
@@ -761,7 +763,7 @@ void TableFunctionCompilationContext::generateGpuKernel() {
 
 std::shared_ptr<CompilationContext> TableFunctionCompilationContext::finalize(
     bool emit_only_preflight_fn,
-    std::chrono::steady_clock::time_point& compile_start_timer) {
+    CodeGenerator::GpuCompileStart compile_start) {
   auto timer = DEBUG_TIMER(__func__);
   /*
     TODO 1: eliminate need for OverrideFromSrc
@@ -798,7 +800,8 @@ std::shared_ptr<CompilationContext> TableFunctionCompilationContext::finalize(
                                                 /*is_gpu_smem_used=*/false,
                                                 co_,
                                                 gpu_target,
-                                                compile_start_timer);
+                                                CodeCacheKey{},
+                                                compile_start);
   } else {
     auto ee =
         CodeGenerator::generateNativeCPUCode(entry_point_func_, {entry_point_func_}, co_);

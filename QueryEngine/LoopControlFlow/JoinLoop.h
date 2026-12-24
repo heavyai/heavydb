@@ -17,6 +17,8 @@
 #include <functional>
 #include <vector>
 
+extern bool g_enable_inner_loop_join_condition;
+
 enum class JoinLoopKind {
   UpperBound,  // loop join
   Set,         // one to many hash join
@@ -84,6 +86,13 @@ class JoinLoop {
       llvm::Value* have_more_inner_rows,
       llvm::Value* found_an_outer_match_ptr,
       llvm::Value* current_condition_match_ptr,
+      CgenState* cgen_state);
+
+  static std::pair<llvm::BasicBlock*, llvm::Value*> evaluateInnerJoinCondition(
+      const JoinLoop& join_loop,
+      const std::vector<llvm::Value*>& iterators,
+      llvm::Value* have_more_inner_rows,
+      llvm::BasicBlock* no_more_inner_rows_bb,
       CgenState* cgen_state);
 
   const JoinLoopKind kind_;

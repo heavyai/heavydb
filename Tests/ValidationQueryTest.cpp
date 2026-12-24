@@ -7,7 +7,10 @@
 #include "TestHelpers.h"
 
 #include "Logger/Logger.h"
+#include "Shared/ScalableDecimalOps.h"
 #include "ThriftHandler/DBHandler.h"
+
+#include <optional>
 
 using namespace TestHelpers;
 
@@ -252,6 +255,147 @@ TEST_F(ValidateQueryTest, QueryStepSkipping) {
 }
 #endif  // !HAVE_TSAN
 
+extern bool g_use_query_resultset_cache;
+extern bool g_allow_cpu_retry;
+extern bool g_allow_query_step_cpu_retry;
+
+class DecimalResultWire : public DBHandlerTestFixture {
+ protected:
+  void SetUp() override {
+    DBHandlerTestFixture::SetUp();
+    previous_mode_ = getExecuteMode();
+    ASSERT_TRUE(setExecuteMode(TExecuteMode::CPU));
+    g_use_query_resultset_cache = g_allow_cpu_retry = g_allow_query_step_cpu_retry =
+        false;
+    sql("DROP TABLE IF EXISTS decimal_result_wire;");
+  }
+  void TearDown() override {
+    g_use_query_resultset_cache = cache_;
+    g_allow_cpu_retry = retry_;
+    g_allow_query_step_cpu_retry = step_retry_;
+    sql("DROP TABLE IF EXISTS decimal_result_wire;");
+    setExecuteMode(previous_mode_);
+    DBHandlerTestFixture::TearDown();
+  }
+
+  // Both DECIMAL (with a scale) and AVG's nullable DOUBLE use the real fields.
+  void expectScalar(const std::string& query,
+                    std::optional<int> decimal_scale,
+                    double expected,
+                    bool is_null = false) {
+    for (const bool columnar : {false, true}) {
+      SCOPED_TRACE(query + (columnar ? " [column]" : " [row]"));
+      auto [handler, session] = getDbHandlerAndSessionId();
+      TQueryResult result;
+      handler->sql_execute(result, session, query, columnar, "", -1, -1);
+      const auto& rs = result.row_set;
+      ASSERT_EQ(columnar, rs.is_columnar);
+      ASSERT_EQ(size_t(1), rs.row_desc.size());
+      const auto& type = rs.row_desc[0].col_type;
+      if (decimal_scale) {
+        ASSERT_EQ(TDatumType::DECIMAL, type.type);
+        ASSERT_EQ(*decimal_scale, type.scale);
+      } else {
+        ASSERT_EQ(TDatumType::DOUBLE, type.type);
+        EXPECT_TRUE(type.nullable);
+        EXPECT_FALSE(type.is_array);
+      }
+      if (columnar) {
+        ASSERT_EQ(size_t(1), rs.columns.size());
+        const auto& col = rs.columns[0];
+        ASSERT_EQ(size_t(1), col.nulls.size());
+        ASSERT_EQ(size_t(1), col.data.real_col.size());
+        EXPECT_EQ(is_null, col.nulls[0]);
+        if (!is_null) {
+          EXPECT_EQ(expected, col.data.real_col[0]);
+        }
+      } else {
+        ASSERT_EQ(size_t(1), rs.rows.size());
+        ASSERT_EQ(size_t(1), rs.rows[0].cols.size());
+        const auto& datum = rs.rows[0].cols[0];
+        EXPECT_EQ(is_null, datum.is_null);
+        if (!is_null) {
+          EXPECT_EQ(expected, datum.val.real_val);
+        }
+      }
+    }
+  }
+
+  void expectCount(const std::string& expression, int64_t n) {
+    TQueryResult r;
+    sql(r, "SELECT " + expression + " FROM decimal_result_wire;");
+    ASSERT_EQ(size_t(1), r.row_set.columns.size());
+    ASSERT_EQ(size_t(1), r.row_set.columns[0].data.int_col.size());
+    EXPECT_EQ(n, r.row_set.columns[0].data.int_col[0]);
+  }
+
+ private:
+  const bool cache_ = g_use_query_resultset_cache;
+  const bool retry_ = g_allow_cpu_retry;
+  const bool step_retry_ = g_allow_query_step_cpu_retry;
+  TExecuteMode::type previous_mode_{TExecuteMode::CPU};
+};
+
+TEST_F(DecimalResultWire, LegacyNarrowDecimalAndSqlNull) {
+  sql("CREATE TABLE decimal_result_wire (k INT, v DECIMAL(9,2));");
+  sql("INSERT INTO decimal_result_wire VALUES (1,-12.34);");
+  sql("INSERT INTO decimal_result_wire VALUES (2,NULL);");
+  ASSERT_NO_FATAL_FAILURE(expectCount("COUNT(*)", 2));
+  ASSERT_NO_FATAL_FAILURE(expectCount("COUNT(v)", 1));
+  expectScalar("SELECT v FROM decimal_result_wire WHERE k=1;", 2, -12.34);
+  expectScalar("SELECT v FROM decimal_result_wire WHERE k=2;", 2, 0.0, true);
+}
+
+TEST_F(DecimalResultWire, Q1ReturnsDecimalAndPreservesNull) {
+  sql("CREATE TABLE decimal_result_wire (g INT, price DECIMAL(15,2), "
+      "disc DECIMAL(15,2), tax DECIMAL(15,2));");
+  sql("INSERT INTO decimal_result_wire VALUES (1,14.38,0.01,0.06);");
+  sql("INSERT INTO decimal_result_wire VALUES (1,14.68,0.02,0.05);");
+  sql("INSERT INTO decimal_result_wire VALUES (2,NULL,0.01,0.06);");
+  ASSERT_NO_FATAL_FAILURE(expectCount("COUNT(*)", 3));
+  const std::string q =
+      "SELECT SUM(price*(1-disc)*(1+tax)) FROM decimal_result_wire WHERE g=";
+  expectScalar(q + "1;", 6, 30.196092);
+  expectScalar(q + "2;", 6, 0.0, true);
+}
+
+TEST_F(DecimalResultWire, ProductExtremaUseExistingDecimalFields) {
+  sql("CREATE TABLE decimal_result_wire (a DECIMAL(15,2), b DECIMAL(15,3));");
+  sql("INSERT INTO decimal_result_wire VALUES (-2.00,0.150),(3.00,0.100),(NULL,1);");
+  expectScalar("SELECT MIN(a*b) FROM decimal_result_wire;", 5, -0.3);
+  expectScalar("SELECT MAX(a*b) FROM decimal_result_wire;", 5, 0.3);
+  expectScalar("SELECT MAX(a*b) FROM decimal_result_wire WHERE a IS NULL;", 5, 0, true);
+}
+
+TEST_F(DecimalResultWire, ProductAverageReturnsNullableDoubleInBothLayouts) {
+  SCOPED_TRACE(::testing::Message()
+               << "scalable decimals: " << g_enable_scalable_decimal_ops);
+  sql("CREATE TABLE decimal_result_wire (a DECIMAL(15,2), b DECIMAL(15,3)) "
+      "WITH (fragment_size=2);");
+  sql("INSERT INTO decimal_result_wire VALUES "
+      "(2.00,0.500),(3.00,0.750),(-1.00,0.250),(0.00,1.000),(NULL,1.000);");
+  const std::string q = "SELECT AVG(a*b) FROM decimal_result_wire";
+  expectScalar(q + ";", std::nullopt, 0.75);
+  expectScalar(q + " WHERE a IS NULL;", std::nullopt, 0.0, true);
+  expectScalar(q + " WHERE a > 10;", std::nullopt, 0.0, true);
+}
+
+TEST_F(DecimalResultWire, EightProductsAndFinalCentsUseLegacyRealField) {
+  sql("CREATE TABLE decimal_result_wire (price DECIMAL(15,2), tax DECIMAL(15,2)) "
+      "WITH (fragment_size=2);");
+  // Only the opt-in fixture requires a scale-12 sum beyond the scalar range.
+  const std::string price = g_enable_scalable_decimal_ops ? "7567369.19" : "756.19";
+  const double expected = g_enable_scalable_decimal_ops ? 60538953.52 : 6049.52;
+  for (int i = 0; i < 8; ++i) {
+    sql("INSERT INTO decimal_result_wire VALUES (" + price + ",1.00);");
+  }
+  ASSERT_NO_FATAL_FAILURE(expectCount("COUNT(*)", 8));
+  const std::string sum = "SUM(CAST(price AS DECIMAL(18,6))*CAST(tax AS DECIMAL(18,6)))";
+  const std::string from = " FROM decimal_result_wire;";
+  expectScalar("SELECT " + sum + from, 12, expected);
+  expectScalar("SELECT CAST(" + sum + " AS DECIMAL(18,2))" + from, 2, expected);
+}
+
 int main(int argc, char* argv[]) {
   g_is_test_env = true;
   ScopeGuard reset = [] { g_is_test_env = false; };
@@ -261,6 +405,10 @@ int main(int argc, char* argv[]) {
   logger::LogOptions log_options(argv[0]);
   log_options.max_files_ = 0;  // stderr only by default
   desc.add(log_options.get_options());
+  desc.add_options()(
+      "enable-scalable-decimal-ops",
+      po::value<bool>(&g_enable_scalable_decimal_ops)->implicit_value(true),
+      "Enable scalable decimal operations before Calcite starts");
 
   po::variables_map vm;
   po::store(po::command_line_parser(argc, argv).options(desc).allow_unregistered().run(),

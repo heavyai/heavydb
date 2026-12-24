@@ -65,6 +65,51 @@ Table metadata is stored in a metadata multipage file (or multiple files). Metad
 
 Metadata pages include a header much like a datafile, but with a fixed *page_id* of **-1** for each page. The page ID of **-1** identifies a metadata page. Chunk metadata is stored in the metadata pages, and a new metadata page is written out for a chunk each time the chunk contents change; the current metadata page for a chunk is the one with the highest valid epoch.
 
+Native table metadata policies
+------------------------------
+
+For persistent, unsharded native tables, the default, ``PAGES``, keeps
+metadata in physical pages. Neither of the following server switches
+changes the policy of a table.
+
+* ``SIDECAR_CACHE`` keeps physical pages and rollback history. With
+  ``--enable-file-mgr-manifests``, a validated copy of the latest metadata
+  can speed up reopening the table. With the switch off, or if the cache is
+  unavailable, the physical pages remain authoritative.
+* ``SIDECAR_ONLY`` requires ``MAX_ROLLBACK_EPOCHS=0`` and the
+  ``--enable-file-buffer-metadata-sidecar-only`` writer switch.
+  Data-bearing chunks can omit the physical metadata page. The table then
+  uses FileMgr version 3 and the sidecar must be kept with its data.
+  Turning off the switch still permits reading that data.
+
+For example, on a writable single-instance server:
+
+.. code-block:: sql
+
+    CREATE TABLE events (i INT) WITH (STORAGE_METADATA='SIDECAR_CACHE');
+    ALTER TABLE events SET (STORAGE_METADATA='PAGES');
+    OPTIMIZE TABLE events WITH (STORAGE_METADATA='CURRENT');
+
+``ALTER`` sets the policy for new chunks. The explicit ``OPTIMIZE`` applies
+the table's current setting to its existing chunks; ``CURRENT`` is not a
+server default. To restore rollback history on an ONLY table, first convert
+the existing metadata back to physical pages, then raise retention.
+
+An older experimental server could write sidecar-only metadata for shards.
+After upgrade, the table policy can say ``PAGES`` while its existing shards
+still use version 3. The table remains readable, but those shards cannot
+be converted in place: metadata policy maintenance is not supported for
+sharded tables. Rollback retention cannot be raised while any shard still
+depends on the sidecar, and physical file packing is skipped for v3 shards.
+
+To recover, pause writes and export the rows with ``COPY (SELECT ...) TO``.
+Create a new table with the intended schema, shard key and shard count,
+omitting ``STORAGE_METADATA`` to use the default physical pages. Load it with
+``COPY FROM`` using matching format and NULL options. Verify the rows and
+required grants before switching users to the replacement. Rollback
+retention on the new table covers its own history, not the original table's
+epochs. A native ``DUMP`` is not a logical export.
+
 Foreign Tables and Disk Cache
 =============================
 

@@ -89,10 +89,6 @@ public class HeavyDBSchema implements Schema {
     throw new UnsupportedOperationException("Not supported yet.");
   }
 
-  void updateMetaData(String schema, String table) {
-    metaConnect.updateMetaData(schema, table);
-  }
-
   @Override
   public Schema snapshot(SchemaVersion sv) {
     throw new UnsupportedOperationException("Not supported yet.");

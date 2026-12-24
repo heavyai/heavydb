@@ -418,6 +418,8 @@ class ArrowIpcBasic : public ::testing::Test {
     run_ddl_statement("DROP TABLE IF EXISTS test_data_text;");
     run_ddl_statement("DROP TABLE IF EXISTS test_data_array;");
     run_ddl_statement("DROP TABLE IF EXISTS test_data_array_text;");
+    run_ddl_statement("DROP TABLE IF EXISTS test_data_not_null_dict;");
+    run_ddl_statement("DROP TABLE IF EXISTS test_data_not_null_array;");
 
     run_ddl_statement(R"(
       CREATE TABLE
@@ -458,6 +460,17 @@ class ArrowIpcBasic : public ::testing::Test {
           test_data_array_text(t TEXT[] ENCODING DICT);
     )");
 
+    run_ddl_statement(R"(
+        CREATE TABLE
+          test_data_not_null_dict(t TEXT NOT NULL ENCODING DICT(32));
+    )");
+
+    run_ddl_statement(R"(
+        CREATE TABLE
+          test_data_not_null_array(i INTEGER[] NOT NULL,
+                                   t TEXT[] NOT NULL ENCODING DICT(32));
+    )");
+
     run_ddl_statement("INSERT INTO arrow_ipc_test VALUES (1, 1.1, 'foo');");
     run_ddl_statement("INSERT INTO arrow_ipc_test VALUES (2, 2.1, NULL);");
     run_ddl_statement("INSERT INTO arrow_ipc_test VALUES (NULL, 3.1, 'bar');");
@@ -474,6 +487,15 @@ class ArrowIpcBasic : public ::testing::Test {
     run_ddl_statement("INSERT INTO test_data_text VALUES ('world');");
     run_ddl_statement("INSERT INTO test_data_text VALUES ('');");
     run_ddl_statement("INSERT INTO test_data_text VALUES ('text');");
+
+    run_ddl_statement("INSERT INTO test_data_not_null_dict VALUES ('MAIL');");
+    run_ddl_statement("INSERT INTO test_data_not_null_dict VALUES ('SHIP');");
+    run_ddl_statement(
+        "INSERT INTO test_data_not_null_array VALUES ({1, NULL, 3}, "
+        "{'MAIL', NULL, 'SHIP'});");
+    run_ddl_statement(
+        "INSERT INTO test_data_not_null_array VALUES ({NULL, 5}, "
+        "{'SHIP', 'MAIL'});");
 
     {
       std::string arr = "{0, 1, 2}";
@@ -574,6 +596,160 @@ TEST_F(ArrowIpcBasic, IpcWire) {
   }
 }
 
+TEST_F(ArrowIpcBasic, IpcWireSparseDictionaryColumns) {
+  constexpr int32_t row_count = 20000;
+  const std::string table = "test_data_sparse_dict";
+  run_ddl_statement("DROP TABLE IF EXISTS " + table + ";");
+  run_ddl_statement("CREATE TABLE " + table +
+                    "(id INTEGER, a TEXT ENCODING DICT(32), c TEXT ENCODING DICT(32), "
+                    "b TEXT ENCODING DICT(32));");
+  ScopeGuard drop_table = [&] {
+    EXPECT_NO_THROW(run_ddl_statement("DROP TABLE " + table + ";"));
+  };
+
+  // The two 20001-entry dictionaries use sparse builders (eligible for parallel
+  // setup with the pipeline enabled); the intervening 6-entry dictionary is bulk copied.
+  std::vector<TColumn> input(4);
+  for (auto& column : input) {
+    column.nulls.assign(row_count + 1, false);
+  }
+  for (int32_t id = 0; id <= row_count; ++id) {
+    input[0].data.int_col.push_back(id);
+    input[1].data.str_col.push_back("a" + std::to_string(id));
+    input[2].data.str_col.push_back(id ? "c" + std::to_string(id % 5) : "c-unused");
+    input[3].data.str_col.push_back("b" + std::to_string(id * 7));
+  }
+  g_client->load_table_binary_columnar(g_session_id, table, input, {});
+  auto frame = execute_arrow_ipc("SELECT id, a, c, b FROM " + table + " WHERE id > 0;",
+                                 ExecutorDeviceType::CPU,
+                                 0,
+                                 -1,
+                                 TArrowTransport::WIRE);
+  ASSERT_FALSE(frame.df_buffer.empty());
+  ArrowOutput df(frame, ExecutorDeviceType::CPU, TArrowTransport::WIRE);
+  const auto& batch = df.record_batch;
+  ASSERT_TRUE(batch);
+  const auto status = batch->ValidateFull();
+  ASSERT_TRUE(status.ok()) << status.ToString();
+  ASSERT_THAT(batch->schema()->field_names(),
+              ::testing::ElementsAre("id", "a", "c", "b"));
+  ASSERT_EQ(batch->num_rows(), row_count);
+  const auto ids = std::dynamic_pointer_cast<arrow::Int32Array>(batch->column(0));
+  ASSERT_TRUE(ids);
+  ASSERT_EQ(ids->null_count(), 0);
+  std::vector<bool> seen(row_count, false);
+  for (int64_t row = 0; row < row_count; ++row) {
+    const auto id = ids->Value(row);
+    ASSERT_GE(id, 1);
+    ASSERT_LE(id, row_count);
+    ASSERT_FALSE(seen[id - 1]) << "duplicate id " << id;
+    seen[id - 1] = true;
+  }
+  for (int col = 1; col < 4; ++col) {
+    SCOPED_TRACE(::testing::Message() << "column " << col);
+    const auto array =
+        std::dynamic_pointer_cast<arrow::DictionaryArray>(batch->column(col));
+    ASSERT_TRUE(array);
+    const auto indices = std::dynamic_pointer_cast<arrow::Int32Array>(array->indices());
+    const auto dict = std::dynamic_pointer_cast<arrow::StringArray>(array->dictionary());
+    ASSERT_TRUE(indices);
+    ASSERT_TRUE(dict);
+    ASSERT_EQ(indices->null_count(), 0);
+    ASSERT_EQ(dict->null_count(), 0);
+    ASSERT_EQ(dict->length(), col == 2 ? 6 : row_count);
+    // Only the bulk dictionary should contain the value from the excluded row.
+    if (col == 2) {
+      bool has_unused = false;
+      for (int64_t i = 0; i < dict->length(); ++i) {
+        has_unused |= dict->GetString(i) == "c-unused";
+      }
+      ASSERT_TRUE(has_unused);
+    }
+    for (int64_t row = 0; row < row_count; ++row) {
+      const auto idx = indices->Value(row);
+      ASSERT_GE(idx, 0) << "row " << row;
+      ASSERT_LT(idx, dict->length()) << "row " << row;
+      const auto id = ids->Value(row);
+      const auto& expected = input[col].data.str_col[id];
+      ASSERT_EQ(dict->GetString(idx), expected) << "row " << row << ", id " << id;
+    }
+  }
+}
+
+TEST_F(ArrowIpcBasic, IpcWireNotNullDictionary) {
+  auto data_frame = execute_arrow_ipc("SELECT t FROM test_data_not_null_dict ORDER BY t;",
+                                      ExecutorDeviceType::CPU,
+                                      0,
+                                      -1,
+                                      TArrowTransport::type::WIRE);
+  auto df = ArrowOutput(data_frame, ExecutorDeviceType::CPU, TArrowTransport::type::WIRE);
+
+  ASSERT_EQ(df.schema->num_fields(), 1);
+  ASSERT_EQ(df.record_batch->num_rows(), 2);
+  const auto& dictionary_array =
+      static_cast<const arrow::DictionaryArray&>(*df.record_batch->column(0));
+  const auto& indices =
+      static_cast<const arrow::Int32Array&>(*dictionary_array.indices());
+  const auto& dictionary =
+      static_cast<const arrow::StringArray&>(*dictionary_array.dictionary());
+  ASSERT_FALSE(indices.IsNull(0));
+  ASSERT_FALSE(indices.IsNull(1));
+  EXPECT_EQ("MAIL", dictionary.GetString(indices.Value(0)));
+  EXPECT_EQ("SHIP", dictionary.GetString(indices.Value(1)));
+}
+
+TEST_F(ArrowIpcBasic, IpcWireNotNullArrays) {
+  auto data_frame = execute_arrow_ipc("SELECT i, t FROM test_data_not_null_array;",
+                                      ExecutorDeviceType::CPU,
+                                      0,
+                                      -1,
+                                      TArrowTransport::type::WIRE);
+  auto df = ArrowOutput(data_frame, ExecutorDeviceType::CPU, TArrowTransport::type::WIRE);
+
+  ASSERT_EQ(df.schema->num_fields(), 2);
+  ASSERT_EQ(df.record_batch->num_rows(), 2);
+
+  const auto& integer_list =
+      static_cast<const arrow::ListArray&>(*df.record_batch->column(0));
+  ASSERT_FALSE(integer_list.IsNull(0));
+  const auto integer_values =
+      std::static_pointer_cast<arrow::Int32Array>(integer_list.value_slice(0));
+  ASSERT_EQ(integer_values->length(), 3);
+  EXPECT_EQ(1, integer_values->Value(0));
+  EXPECT_TRUE(integer_values->IsNull(1));
+  EXPECT_EQ(3, integer_values->Value(2));
+
+  const auto& string_list =
+      static_cast<const arrow::ListArray&>(*df.record_batch->column(1));
+  ASSERT_FALSE(string_list.IsNull(0));
+  const auto dictionary_values =
+      std::static_pointer_cast<arrow::DictionaryArray>(string_list.value_slice(0));
+  ASSERT_EQ(dictionary_values->length(), 3);
+  const auto& indices =
+      static_cast<const arrow::Int32Array&>(*dictionary_values->indices());
+  const auto& dictionary =
+      static_cast<const arrow::StringArray&>(*dictionary_values->dictionary());
+  EXPECT_EQ("MAIL", dictionary.GetString(indices.Value(0)));
+  EXPECT_TRUE(indices.IsNull(1));
+  EXPECT_EQ("SHIP", dictionary.GetString(indices.Value(2)));
+
+  const auto second_integer_values =
+      std::static_pointer_cast<arrow::Int32Array>(integer_list.value_slice(1));
+  ASSERT_EQ(second_integer_values->length(), 2);
+  EXPECT_TRUE(second_integer_values->IsNull(0));
+  EXPECT_EQ(5, second_integer_values->Value(1));
+
+  const auto second_dictionary_values =
+      std::static_pointer_cast<arrow::DictionaryArray>(string_list.value_slice(1));
+  ASSERT_EQ(second_dictionary_values->length(), 2);
+  const auto& second_indices =
+      static_cast<const arrow::Int32Array&>(*second_dictionary_values->indices());
+  const auto& second_dictionary =
+      static_cast<const arrow::StringArray&>(*second_dictionary_values->dictionary());
+  EXPECT_EQ("SHIP", second_dictionary.GetString(second_indices.Value(0)));
+  EXPECT_EQ("MAIL", second_dictionary.GetString(second_indices.Value(1)));
+}
+
 namespace {
 
 void check_cpu_dataframe(TDataFrame& data_frame) {
@@ -644,6 +820,36 @@ TEST_F(ArrowIpcBasic, IpcCpu) {
   check_cpu_dataframe(data_frame);
 
   deallocate_df(data_frame, ExecutorDeviceType::CPU);
+}
+
+TEST_F(ArrowIpcBasic, IpcCpuSharedMemoryIsDetachedByServer) {
+  key_t key = IPC_PRIVATE;
+  const auto frame = execute_arrow_ipc("SELECT text_ FROM test_data_text;",
+                                       ExecutorDeviceType::CPU,
+                                       0,
+                                       -1,
+                                       TArrowTransport::SHARED_MEMORY);
+  ScopeGuard release = [&] {
+    if (key != IPC_PRIVATE) {
+      // SysV can look up an existing segment by key with size zero. Release only
+      // the validated CPU data handle, independently of the remaining metadata.
+      TDataFrame cpu_frame;
+      cpu_frame.df_handle = frame.df_handle;
+      cpu_frame.df_size = 0;
+      EXPECT_NO_THROW(deallocate_df(cpu_frame, ExecutorDeviceType::CPU));
+    }
+  };
+  ASSERT_EQ(frame.df_handle.size(), sizeof(key));
+  std::memcpy(&key, frame.df_handle.data(), sizeof(key));
+  ASSERT_NE(key, IPC_PRIVATE);
+  ASSERT_TRUE(frame.sm_handle.empty());
+  ASSERT_GT(frame.df_size, 0);
+  // IPC_STAT observes the server's mapping count without attaching a client.
+  const int segment = shmget(key, frame.df_size, 0);
+  ASSERT_GE(segment, 0);
+  struct shmid_ds info {};
+  ASSERT_EQ(shmctl(segment, IPC_STAT, &info), 0);
+  EXPECT_EQ(info.shm_nattch, 0U);
 }
 
 TEST_F(ArrowIpcBasic, IpcCpuDictionarySubquery) {

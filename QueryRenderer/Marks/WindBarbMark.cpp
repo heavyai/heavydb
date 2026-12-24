@@ -158,7 +158,7 @@ void WindBarbMark::initPropertiesFromJSONObj(const JSONLocation& obj_loc,
         nullptr,
         nullptr,
         nullptr,
-        [this](const JSONLocation&) { do_quantize_direction_.initializeValue(true); });
+        [this](const JSONLocation&) { do_quantize_direction_.initializeValue(1); });
 
     initIds(data_changed);
 
@@ -411,7 +411,7 @@ void WindBarbMark::setUniformAttributes(MarkPerGpuData& mark_gpu_data) {
                                       1.0f / (float)viewport_height);
   if (!direction_.isDataDriven()) {
     float direction = direction_.getUniformValue<float>();
-    direction = do_quantize_direction_.getUniformValue<float>()
+    direction = do_quantize_direction_.getUniformValue<int>() != 0
                     ? ((static_cast<int>(direction) + 5) / 10) * 10.0f
                     : direction;
     direction = -direction * 3.14159265359f / 180.0f;

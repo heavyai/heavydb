@@ -9,7 +9,6 @@
 #include "GpuInitGroups.h"
 #include "GpuRtConstants.h"
 #include "Logger/Logger.h"
-
 #define checkCudaErrors(err) CHECK_EQ(err, cudaSuccess)
 
 template <typename T>
@@ -128,17 +127,17 @@ inline __device__ void fill_empty_device_key(K* keys_ptr,
 
 __global__ void init_group_by_buffer_gpu(int64_t* groups_buffer,
                                          const int64_t* init_vals,
-                                         const uint32_t groups_buffer_entry_count,
+                                         const size_t groups_buffer_entry_count,
                                          const uint32_t key_count,
                                          const uint32_t key_width,
                                          const uint32_t row_size_quad,
                                          const bool keyless,
                                          const int8_t warp_size) {
-  const int32_t start = blockIdx.x * blockDim.x + threadIdx.x;
-  const int32_t step = blockDim.x * gridDim.x;
+  const size_t start = blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t step = blockDim.x * gridDim.x;
   if (keyless) {
-    for (int32_t i = start;
-         i < groups_buffer_entry_count * row_size_quad * static_cast<int32_t>(warp_size);
+    for (size_t i = start;
+         i < groups_buffer_entry_count * row_size_quad * static_cast<size_t>(warp_size);
          i += step) {
       groups_buffer[i] = init_vals[i % row_size_quad];
     }
@@ -146,7 +145,7 @@ __global__ void init_group_by_buffer_gpu(int64_t* groups_buffer,
     return;
   }
 
-  for (int32_t i = start; i < groups_buffer_entry_count; i += step) {
+  for (size_t i = start; i < groups_buffer_entry_count; i += step) {
     int64_t* keys_ptr = groups_buffer + i * row_size_quad;
     switch (key_width) {
       case 4:
@@ -162,13 +161,12 @@ __global__ void init_group_by_buffer_gpu(int64_t* groups_buffer,
     }
   }
 
-  const uint32_t values_off_quad =
-      align_to_int64(key_count * key_width) / sizeof(int64_t);
-  for (uint32_t i = start; i < groups_buffer_entry_count; i += step) {
+  const size_t values_off_quad = align_to_int64(key_count * key_width) / sizeof(int64_t);
+  for (size_t i = start; i < groups_buffer_entry_count; i += step) {
     int64_t* vals_ptr = groups_buffer + i * row_size_quad + values_off_quad;
-    const uint32_t val_count =
+    const size_t val_count =
         row_size_quad - values_off_quad;  // value slots are always 64-bit
-    for (uint32_t j = 0; j < val_count; ++j) {
+    for (size_t j = 0; j < val_count; ++j) {
       vals_ptr[j] = init_vals[j];
     }
   }
@@ -198,7 +196,7 @@ __global__ void init_columnar_group_by_buffer_gpu_wrapper(
 
 void init_group_by_buffer_on_device(int64_t* groups_buffer,
                                     const int64_t* init_vals,
-                                    const uint32_t groups_buffer_entry_count,
+                                    const size_t groups_buffer_entry_count,
                                     const uint32_t key_count,
                                     const uint32_t key_width,
                                     const uint32_t row_size_quad,

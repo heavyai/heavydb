@@ -4,6 +4,7 @@
  */
 
 #include "ExpressionRange.h"
+#include "Catalog/SysCatalog.h"
 #include "DateTimeTranslator.h"
 #include "DateTimeUtils.h"
 #include "DateTruncate.h"
@@ -11,11 +12,15 @@
 #include "Execute.h"
 #include "ExtractFromTime.h"
 #include "GroupByAndAggregate.h"
+#include "InputMetadata.h"
 #include "QueryPhysicalInputsCollector.h"
+#include "ResultSetDictionaryKey.h"
 
 #include <algorithm>
 #include <cfenv>
 #include <cmath>
+
+extern bool g_enable_result_reduction_pipeline;
 
 #define DEF_OPERATOR(fname, op)                                                    \
   ExpressionRange fname(const ExpressionRange& other) const {                      \
@@ -134,7 +139,7 @@ ExpressionRange apply_simple_quals(
     const Analyzer::ColumnVar* col_expr,
     const ExpressionRange& col_range,
     const boost::optional<std::list<std::shared_ptr<Analyzer::Expr>>> simple_quals) {
-  if (!simple_quals) {
+  if (!simple_quals || col_range.getType() == ExpressionRangeType::Invalid) {
     return col_range;
   }
   ExpressionRange qual_range(col_range);
@@ -437,40 +442,71 @@ ExpressionRange getExpressionRange(const Analyzer::Constant* constant_expr) {
   return ExpressionRange::makeInvalidRange();
 }
 
-#define FIND_STAT_FRAG(stat_name)                                                    \
-  const auto stat_name##_frag_index = std::stat_name##_element(                      \
-      nonempty_fragment_indices.begin(),                                             \
-      nonempty_fragment_indices.end(),                                               \
-      [&fragments, &has_nulls, col_id, col_ti](const size_t lhs_idx,                 \
-                                               const size_t rhs_idx) {               \
-        const auto& lhs = fragments[lhs_idx];                                        \
-        const auto& rhs = fragments[rhs_idx];                                        \
-        auto lhs_meta_it = lhs.getChunkMetadataMap().find(col_id);                   \
-        if (lhs_meta_it == lhs.getChunkMetadataMap().end()) {                        \
-          return false;                                                              \
-        }                                                                            \
-        auto rhs_meta_it = rhs.getChunkMetadataMap().find(col_id);                   \
-        CHECK(rhs_meta_it != rhs.getChunkMetadataMap().end());                       \
-        if (lhs_meta_it->second->chunkStats.has_nulls ||                             \
-            rhs_meta_it->second->chunkStats.has_nulls) {                             \
-          has_nulls = true;                                                          \
-        }                                                                            \
-        if (col_ti.is_fp()) {                                                        \
-          return extract_##stat_name##_stat_fp_type(lhs_meta_it->second->chunkStats, \
-                                                    col_ti) <                        \
-                 extract_##stat_name##_stat_fp_type(rhs_meta_it->second->chunkStats, \
-                                                    col_ti);                         \
-        }                                                                            \
-        return extract_##stat_name##_stat_int_type(lhs_meta_it->second->chunkStats,  \
-                                                   col_ti) <                         \
-               extract_##stat_name##_stat_int_type(rhs_meta_it->second->chunkStats,  \
-                                                   col_ti);                          \
-      });                                                                            \
-  if (stat_name##_frag_index == nonempty_fragment_indices.end()) {                   \
-    return ExpressionRange::makeInvalidRange();                                      \
-  }
-
 namespace {
+
+bool same_dictionary_storage(const SQLTypeInfo& stored, const SQLTypeInfo& column) {
+  if (!stored.is_dict_encoded_type() || !column.is_dict_encoded_type() ||
+      stored.get_comp_param() <= 0 || column.get_comp_param() <= 0 ||
+      stored.get_size() != column.get_size()) {
+    return false;
+  }
+  auto rebound = stored;
+  rebound.set_comp_param(column.get_comp_param());
+  rebound.setStringDictKey(column.getStringDictKey());
+  return rebound == column;
+}
+
+ExpressionRange get_chunk_range(const SQLTypeInfo& chunk_type,
+                                const ChunkStats& stats,
+                                const SQLTypeInfo& col_ti,
+                                bool temporary,
+                                int64_t bucket) {
+  const auto& physical_ti =
+      chunk_type.is_array() ? chunk_type.get_elem_type() : chunk_type;
+  auto stat_ti = get_logical_type_info(physical_ti);
+  stat_ti.set_notnull(col_ti.get_notnull());
+  // Read the producer's Datum, not the type of the consuming expression.
+  // A temporary INT statistic is representable in a BIGINT expression.
+  if (!(stat_ti == col_ti || (temporary && stat_ti.is_integer() && col_ti.is_integer() &&
+                              stat_ti.get_size() < col_ti.get_size()))) {
+    return ExpressionRange::makeInvalidRange();
+  }
+  if (stat_ti.is_fp()) {
+    const auto lo = extract_min_stat_fp_type(stats, stat_ti);
+    const auto hi = extract_max_stat_fp_type(stats, stat_ti);
+    if (!(lo <= hi)) {
+      const auto limit = stat_ti.get_type() == kFLOAT
+                             ? double(std::numeric_limits<float>::max())
+                             : std::numeric_limits<double>::max();
+      if (stats.has_nulls && ((lo == limit && hi == -limit) ||
+                              (chunk_type.is_array() && lo == 1 && hi == 0))) {
+        return ExpressionRange::makeNullRange();
+      }
+      return ExpressionRange::makeInvalidRange();
+    }
+    return stat_ti.get_type() == kFLOAT
+               ? ExpressionRange::makeFloatRange(lo, hi, stats.has_nulls)
+               : ExpressionRange::makeDoubleRange(lo, hi, stats.has_nulls);
+  } else {
+    const auto lo = extract_min_stat_int_type(stats, stat_ti);
+    const auto hi = extract_max_stat_int_type(stats, stat_ti);
+    if (lo > hi) {
+      // Empty encoders start at [max,lowest]; array element ranges use
+      // [1,0]. Other inversions, including placeholders, are unknown.
+      const auto lowest = inline_int_null_val(stat_ti);
+      const bool empty_unsigned_dict = physical_ti.is_dict_encoded_string() &&
+                                       physical_ti.get_size() < 4 && hi == 0 &&
+                                       lo == inline_fixed_encoding_null_val(physical_ti);
+      if (stats.has_nulls &&
+          ((lo == -(lowest + 1) && hi == lowest) ||
+           (chunk_type.is_array() && lo == 1 && hi == 0) || empty_unsigned_dict)) {
+        return ExpressionRange::makeNullRange();
+      }
+      return ExpressionRange::makeInvalidRange();
+    }
+    return ExpressionRange::makeIntRange(lo, hi, bucket, stats.has_nulls);
+  }
+}
 
 int64_t get_conservative_datetrunc_bucket(const DatetruncField datetrunc_field) {
   const int64_t day_seconds{24 * 3600};
@@ -553,64 +589,99 @@ ExpressionRange getLeafColumnRange(const Analyzer::ColumnVar* col_expr,
             0, std::max(num_tuples - 1, int64_t(0)), 0, has_nulls);
       }
       if (query_info.getNumTuples() == 0) {
-        // The column doesn't contain any values, synthesize an empty range.
+        // No stored values, but an unmatched outer row still contributes NULL.
         if (col_ti.is_fp()) {
           return col_ti.get_type() == kFLOAT
-                     ? ExpressionRange::makeFloatRange(0, -1, false)
-                     : ExpressionRange::makeDoubleRange(0, -1, false);
+                     ? ExpressionRange::makeFloatRange(0, -1, has_nulls)
+                     : ExpressionRange::makeDoubleRange(0, -1, has_nulls);
         }
-        return ExpressionRange::makeIntRange(0, -1, 0, false);
-      }
-      std::vector<size_t> nonempty_fragment_indices;
-      for (size_t i = 0; i < fragments.size(); ++i) {
-        const auto& fragment = fragments[i];
-        if (!fragment.isEmptyPhysicalFragment()) {
-          nonempty_fragment_indices.push_back(i);
-        }
-      }
-      FIND_STAT_FRAG(min);
-      FIND_STAT_FRAG(max);
-      const auto& min_frag = fragments[*min_frag_index];
-      const auto min_it = min_frag.getChunkMetadataMap().find(col_id);
-      if (min_it == min_frag.getChunkMetadataMap().end()) {
-        return ExpressionRange::makeInvalidRange();
-      }
-      const auto& max_frag = fragments[*max_frag_index];
-      const auto max_it = max_frag.getChunkMetadataMap().find(col_id);
-      CHECK(max_it != max_frag.getChunkMetadataMap().end());
-      for (const auto& fragment : fragments) {
-        const auto it = fragment.getChunkMetadataMap().find(col_id);
-        if (it != fragment.getChunkMetadataMap().end()) {
-          if (it->second->chunkStats.has_nulls) {
-            has_nulls = true;
-            break;
-          }
-        }
-      }
-
-      // Detect FSI placeholder metadata.  If we let this through it will be treated as an
-      // empty range, when it really implies an unknown range.
-      if (min_it->second->isPlaceholder() || max_it->second->isPlaceholder()) {
-        return ExpressionRange::makeInvalidRange();
-      }
-
-      if (col_ti.is_fp()) {
-        const auto min_val = extract_min_stat_fp_type(min_it->second->chunkStats, col_ti);
-        const auto max_val = extract_max_stat_fp_type(max_it->second->chunkStats, col_ti);
-        return col_ti.get_type() == kFLOAT
-                   ? ExpressionRange::makeFloatRange(min_val, max_val, has_nulls)
-                   : ExpressionRange::makeDoubleRange(min_val, max_val, has_nulls);
-      }
-      const auto min_val = extract_min_stat_int_type(min_it->second->chunkStats, col_ti);
-      const auto max_val = extract_max_stat_int_type(max_it->second->chunkStats, col_ti);
-      if (max_val < min_val) {
-        // The column doesn't contain any non-null values, synthesize an empty range.
-        CHECK_GT(min_val, 0);
         return ExpressionRange::makeIntRange(0, -1, 0, has_nulls);
       }
       const int64_t bucket =
           col_ti.get_type() == kDATE ? get_conservative_datetrunc_bucket(dtDAY) : 0;
-      return ExpressionRange::makeIntRange(min_val, max_val, bucket, has_nulls);
+      std::optional<ExpressionRange> bounds;
+      std::optional<bool> native_disk_table;
+      bool saw_null_range = false;
+      const ResultSet* last_rows = nullptr;
+      std::shared_ptr<ChunkMetadata> observed;
+      for (const auto& fragment : fragments) {
+        if (fragment.isEmptyPhysicalFragment()) {
+          continue;
+        }
+        const ChunkMetadata* meta = nullptr;
+        if (const auto rows = fragment.resultSet;
+            rows && !fragment.hasValidChunkMetadataMap() &&
+            rows->getQueryDescriptionType() != QueryDescriptionType::TableFunction &&
+            !can_synthesize_fragment_bounds(*rows)) {
+          if (rows->definitelyHasNoRows()) {
+            continue;
+          }
+          // Result fragments can refer to the same complete ResultSet. Keep these
+          // single-column bounds local; they are not a fragment metadata map.
+          if (rows != last_rows) {
+            observed = synthesize_integer_projection_bounds(*rows, col_id, executor);
+            last_rows = rows;
+          }
+          meta = observed.get();
+          // A NOT NULL computed integer can contain the sentinel bit pattern as
+          // a value. An encoder that classified it as NULL cannot bound that key.
+          if (meta && meta->sqlType.get_notnull() && meta->chunkStats.has_nulls) {
+            return ExpressionRange::makeInvalidRange();
+          }
+        } else {
+          const auto& metadata = fragment.getChunkMetadataMap();
+          const auto it = metadata.find(col_id);
+          if (it != metadata.end()) {
+            meta = it->second.get();
+          }
+        }
+        if (!meta) {
+          return ExpressionRange::makeInvalidRange();
+        }
+        const auto& chunk = *meta;
+        const auto* stats_type = &chunk.sqlType;
+        const auto& table_key = col_expr->getTableKey();
+        // RESTORE moves a native column's dictionary and data together. Its
+        // encoded bounds keep their meaning even if the archive names the old id.
+        if (cd && table_key.table_id > 0 && col_ti.is_dict_encoded_string() &&
+            stats_type->get_comp_param() != cd->columnType.get_comp_param() &&
+            same_dictionary_storage(*stats_type, cd->columnType)) {
+          if (!native_disk_table.has_value()) {
+            const auto td = Catalog_Namespace::get_metadata_for_table(table_key, false);
+            native_disk_table =
+                td && td->storageType.empty() && !td->isView && !td->is_system_table &&
+                td->persistenceLevel == Data_Namespace::MemoryLevel::DISK_LEVEL;
+          }
+          if (*native_disk_table) {
+            stats_type = &cd->columnType;
+          }
+        }
+        const auto next = get_chunk_range(
+            *stats_type, chunk.chunkStats, col_ti, table_key.table_id < 0, bucket);
+        if (next.getType() == ExpressionRangeType::Invalid) {
+          return next;
+        }
+        if (next.getType() == ExpressionRangeType::Null) {
+          saw_null_range = true;
+          has_nulls = true;
+          continue;
+        }
+        has_nulls |= next.hasNulls();
+        bounds = bounds ? (*bounds || next) : next;
+      }
+      if (bounds) {
+        bounds->setNulls(has_nulls);
+        return *bounds;
+      }
+      if (!saw_null_range) {
+        return ExpressionRange::makeInvalidRange();
+      }
+      if (col_ti.is_fp()) {
+        return col_ti.get_type() == kFLOAT
+                   ? ExpressionRange::makeFloatRange(0, -1, true)
+                   : ExpressionRange::makeDoubleRange(0, -1, true);
+      }
+      return ExpressionRange::makeIntRange(0, -1, 0, true);
     }
     default:
       break;
@@ -618,18 +689,65 @@ ExpressionRange getLeafColumnRange(const Analyzer::ColumnVar* col_expr,
   return ExpressionRange::makeInvalidRange();
 }
 
-#undef FIND_STAT_FRAG
-
-ExpressionRange getExpressionRange(
+static ExpressionRange get_input_column_range(
     const Analyzer::ColumnVar* col_expr,
     const std::vector<InputTableInfo>& query_infos,
     const Executor* executor,
-    boost::optional<std::list<std::shared_ptr<Analyzer::Expr>>> simple_quals) {
+    const boost::optional<std::list<std::shared_ptr<Analyzer::Expr>>>& simple_quals) {
   const int rte_idx = col_expr->get_rte_idx();
   CHECK_GE(rte_idx, 0);
   CHECK_LT(static_cast<size_t>(rte_idx), query_infos.size());
   bool is_outer_join_proj = rte_idx > 0 && executor->containsLeftDeepOuterJoin();
   const auto& column_key = col_expr->getColumnKey();
+  const auto& col_ti = col_expr->get_type_info();
+  if (!g_enable_result_reduction_pipeline && column_key.table_id < 0 &&
+      (col_ti.is_boolean() ||
+       (col_ti.is_dict_encoded_string() && col_ti.getStringDictKey().db_id > 0 &&
+        !col_ti.getStringDictKey().isTransientDict()))) {
+    const auto& fragments = query_infos[rte_idx].info.fragments;
+    // Chunk metadata for a temporary is synthesized for all its targets at once.
+    if (query_infos[rte_idx].table_key == col_expr->getTableKey() &&
+        std::all_of(fragments.begin(), fragments.end(), [](const auto& fragment) {
+          return !fragment.resultSet ||
+                 (fragment.resultSet->getQueryDescriptionType() !=
+                      QueryDescriptionType::TableFunction &&
+                  can_synthesize_fragment_bounds(*fragment.resultSet));
+        })) {
+      auto observed =
+          getLeafColumnRange(col_expr, query_infos, executor, is_outer_join_proj);
+      if (observed.getType() == ExpressionRangeType::Integer) {
+        return observed;
+      }
+    }
+  }
+  if (column_key.table_id < 0 && col_ti.is_boolean()) {
+    return ExpressionRange::makeIntRange(
+        0, 1, 0, !col_ti.get_notnull() || is_outer_join_proj);
+  }
+  if (column_key.table_id < 0 && col_ti.is_string()) {
+    if (col_ti.get_compression() == kENCODING_DICT) {
+      const auto& dict_key = col_ti.getStringDictKey();
+      if (dict_key.db_id > 0 && !dict_key.isTransientDict()) {
+        auto* sdp = executor->getStringDictionaryProxy(
+            dict_key, executor->getRowSetMemoryOwner(), true);
+        CHECK(sdp);
+        const auto persisted_entries = static_cast<int64_t>(sdp->storageEntryCount());
+        const auto transient_entries = static_cast<int64_t>(sdp->transientEntryCount());
+        const int64_t min_id = transient_entries ? -transient_entries - 1 : 0;
+        // A transient-only dictionary ends at -2. With no IDs, use the
+        // canonical empty non-NULL range [0, -1]; NULL rows can still exist.
+        const int64_t max_id =
+            transient_entries && !persisted_entries ? -2 : persisted_entries - 1;
+        // Dictionary bounds do not describe the storage marker. Even a NOT NULL
+        // result can carry it for empty text. Reserve its slot in this fallback;
+        // observed fragment bounds above already describe the actual values.
+        return ExpressionRange::makeIntRange(min_id, max_id, 0, true);
+      }
+    }
+    // Temporary result-set strings without a stable dictionary id can carry conservative
+    // integer metadata after dictionary translation. Treat those ranges as unknown.
+    return ExpressionRange::makeInvalidRange();
+  }
   if (column_key.table_id > 0) {
     auto col_range = executor->getColRange(
         PhysicalInput{column_key.column_id, column_key.table_id, column_key.db_id});
@@ -639,6 +757,21 @@ ExpressionRange getExpressionRange(
     return apply_simple_quals(col_expr, col_range, simple_quals);
   }
   return getLeafColumnRange(col_expr, query_infos, executor, is_outer_join_proj);
+}
+
+ExpressionRange getExpressionRange(
+    const Analyzer::ColumnVar* col_expr,
+    const std::vector<InputTableInfo>& query_infos,
+    const Executor* executor,
+    boost::optional<std::list<std::shared_ptr<Analyzer::Expr>>> simple_quals) {
+  auto range = get_input_column_range(col_expr, query_infos, executor, simple_quals);
+  if (col_expr->get_rte_idx() > 0 && col_expr->get_type_info().is_dict_encoded_string() &&
+      !col_expr->get_type_info().get_notnull() && executor->containsLeftDeepOuterJoin()) {
+    if (const auto id = executor->getStoredEmptyTextId(col_expr)) {
+      return range || ExpressionRange::makeIntRange(*id, *id, 0, true);
+    }
+  }
+  return range;
 }
 
 ExpressionRange getExpressionRange(const Analyzer::StringOper* string_oper_expr,
@@ -828,6 +961,11 @@ ExpressionRange getExpressionRange(
   }
   const auto& ti = u_expr->get_type_info();
   if (ti.is_string() && ti.get_compression() == kENCODING_DICT) {
+    if (const auto id = stored_empty_id_for_logical_cast(u_expr, executor)) {
+      const auto range =
+          getExpressionRange(u_expr->get_operand(), query_infos, executor, simple_quals);
+      return range || ExpressionRange::makeIntRange(*id, *id, 0, false);
+    }
     const auto sdp = executor->getStringDictionaryProxy(
         ti.getStringDictKey(), executor->getRowSetMemoryOwner(), true);
     CHECK(sdp);

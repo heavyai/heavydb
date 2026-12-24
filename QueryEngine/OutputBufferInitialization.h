@@ -25,6 +25,11 @@ class Expr;
 
 class QueryMemoryDescriptor;
 
+void append_wide_decimal_init_values(std::vector<int64_t>& init,
+                                     const TargetInfo& target,
+                                     size_t target_idx,
+                                     const QueryMemoryDescriptor& desc);
+
 std::pair<int64_t, int64_t> inline_int_max_min(const size_t byte_width);
 
 std::pair<uint64_t, uint64_t> inline_uint_max_min(const size_t byte_width);

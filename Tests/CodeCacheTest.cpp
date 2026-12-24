@@ -130,6 +130,22 @@ TEST_F(CPUCodeCacheTest, DuplicatedQuery) {
   EXPECT_LT(sz2, sz3);
 }
 
+TEST_F(CPUCodeCacheTest, DictionaryGrowthReusesMembershipCode) {
+  setExecuteMode(dt);
+  sql("DROP TABLE IF EXISTS membership_cache;");
+  sql("CREATE TABLE membership_cache(s TEXT ENCODING DICT(32));");
+  ScopeGuard drop = [&] { sql("DROP TABLE membership_cache;"); };
+  sql("INSERT INTO membership_cache VALUES ('hit1'), ('hit2'), ('miss1'), ('miss2');");
+  const std::string q = "SELECT COUNT(*) FROM membership_cache WHERE s LIKE 'hit%';";
+  sqlAndCompareResult(q, {{i(2)}});
+  sql("INSERT INTO membership_cache VALUES ('hit3');");
+  auto before = qe_instance->cpu_code_accessor->getCodeCacheMetric();
+  sqlAndCompareResult(q, {{i(3)}});
+  auto after = qe_instance->cpu_code_accessor->getCodeCacheMetric();
+  EXPECT_GT(after.found_count, before.found_count);
+  EXPECT_EQ(before.put_count, after.put_count);
+}
+
 TEST_F(CPUCodeCacheTest, EvictionMetricType_EntryCount) {
   setExecuteMode(dt);
   ScopeGuard reset = [this] {

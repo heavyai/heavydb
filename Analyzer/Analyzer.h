@@ -21,6 +21,7 @@
 #include <iostream>
 #include <list>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -30,6 +31,7 @@
 #include <vector>
 
 extern bool g_enable_string_functions;
+extern bool g_enable_extended_fragment_skipping;
 
 namespace Analyzer {
 class Expr;
@@ -441,6 +443,11 @@ class BinOper : public Expr {
       , right_operand(r) {}
   SQLOps get_optype() const { return optype; }
   bool is_bbox_intersect_oper() const { return optype == kBBOX_INTERSECT; }
+  static bool supports_wide_decimal_product(const Expr* left, const Expr* right);
+  static const BinOper* narrow_decimal_cast_operand(const Expr*);
+  static bool is_wide_decimal_aggregate_arg(const Expr*);
+  static std::shared_ptr<BinOper> make_wide_decimal_product(std::shared_ptr<Expr> left,
+                                                            std::shared_ptr<Expr> right);
   SQLQualifier get_qualifier() const { return qualifier; }
   const Expr* get_left_operand() const { return left_operand.get(); }
   const Expr* get_right_operand() const { return right_operand.get(); }
@@ -679,10 +686,16 @@ class InIntegerSet : public Expr {
   InIntegerSet(const std::shared_ptr<const Analyzer::Expr> a,
                const std::vector<int64_t>& values,
                const bool not_null);
+  InIntegerSet(const std::shared_ptr<const Analyzer::Expr> a,
+               std::shared_ptr<const std::vector<int64_t>> values,
+               const bool not_null);
 
   const Expr* get_arg() const { return arg.get(); }
 
-  const std::vector<int64_t>& get_value_list() const { return value_list; }
+  const std::vector<int64_t>& get_value_list() const { return *value_list; }
+  std::shared_ptr<const std::vector<int64_t>> get_value_list_shared() const {
+    return value_list;
+  }
 
   std::shared_ptr<Analyzer::Expr> deep_copy() const override;
 
@@ -691,7 +704,7 @@ class InIntegerSet : public Expr {
 
  private:
   const std::shared_ptr<const Analyzer::Expr> arg;  // the argument left of IN
-  const std::vector<int64_t> value_list;            // the list of values right of IN
+  const std::shared_ptr<const std::vector<int64_t>> value_list;
 };
 
 class MLPredictExpr : public Expr {

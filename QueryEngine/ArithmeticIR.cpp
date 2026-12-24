@@ -25,6 +25,107 @@ std::string numeric_or_time_interval_type_name(const SQLTypeInfo& ti1,
 
 }  // namespace
 
+namespace {
+// A marked tree contains exactly two or three signed i64 factors. Preserving
+// operand order also keeps explicit casts and non-product subexpressions intact.
+void collect_decimal_factors(const Analyzer::Expr* expr,
+                             std::vector<const Analyzer::Expr*>& factors) {
+  const auto* bin = dynamic_cast<const Analyzer::BinOper*>(expr);
+  if (bin && bin->get_optype() == kWIDE_DECIMAL_PRODUCT) {
+    collect_decimal_factors(bin->get_left_operand(), factors);
+    collect_decimal_factors(bin->get_right_operand(), factors);
+  } else {
+    factors.push_back(expr);
+  }
+}
+}  // namespace
+
+decimal_product_ir::Term CodeGenerator::codegenWideDecimalTerm(
+    const Analyzer::BinOper* bin,
+    const CompilationOptions& co) {
+  if (!bin || bin->get_optype() != kWIDE_DECIMAL_PRODUCT ||
+      !Analyzer::BinOper::supports_wide_decimal_product(bin->get_left_operand(),
+                                                        bin->get_right_operand())) {
+    throw std::invalid_argument("Expected a supported exact wide decimal product");
+  }
+  auto& b = cgen_state_->ir_builder_;
+  std::vector<const Analyzer::Expr*> factors;
+  collect_decimal_factors(bin, factors);
+  llvm::Value* valid = b.getTrue();
+  llvm::Value* value = nullptr;
+  unsigned bits = 0;
+  for (const auto factor : factors) {
+    const auto lv = codegen(factor, true, co);
+    if (lv.size() != 1 || lv[0]->getType() != b.getInt64Ty()) {
+      throw std::runtime_error("Expected a decoded i64 decimal product factor");
+    }
+    if (!factor->get_type_info().get_notnull()) {
+      valid = b.CreateAnd(valid, b.CreateICmpNE(lv[0], b.getInt64(INT64_MIN)));
+    }
+    bits += 64;
+    auto* ty = b.getIntNTy(bits);
+    // The exact product of n signed i64 inputs fits in 64*n signed bits.
+    value = value ? b.CreateMul(b.CreateSExt(value, ty), b.CreateSExt(lv[0], ty)) : lv[0];
+  }
+  value = b.CreateSelect(valid, value, llvm::ConstantInt::get(value->getType(), 0));
+  decimal_product_ir::Term term{{}, valid};
+  for (unsigned i = 0; i < bits / 64; ++i) {
+    term.words[i] = b.CreateTrunc(b.CreateLShr(value, 64 * i), b.getInt64Ty());
+  }
+  auto* sign = b.CreateAShr(term.words[bits / 64 - 1], 63);
+  for (unsigned i = bits / 64; i < term.words.size(); ++i) {
+    term.words[i] = sign;
+  }
+  return term;
+}
+
+decimal_product_ir::Coefficient CodeGenerator::codegenWideDecimalProduct(
+    const Analyzer::BinOper* bin,
+    const CompilationOptions& co) {
+  auto term = codegenWideDecimalTerm(bin, co);
+  auto& b = cgen_state_->ir_builder_;
+  const auto precision = bin->get_type_info().get_dimension();
+  if (precision < 1 || precision > 38) {
+    throw std::invalid_argument("Unsupported wide decimal result precision");
+  }
+  llvm::APInt limit(128, 1);
+  for (int i = 0; i < precision; ++i) {
+    limit *= 10;
+  }
+  auto* i128 = b.getIntNTy(128);
+  auto* coeff = b.CreateOr(b.CreateZExt(term.words[0], i128),
+                           b.CreateShl(b.CreateZExt(term.words[1], i128), 64));
+  auto* sign = b.CreateAShr(term.words[1], 63);
+  auto* fits = b.CreateAnd(b.CreateICmpEQ(term.words[2], sign),
+                           b.CreateICmpEQ(term.words[3], sign));
+  fits = b.CreateAnd(fits, b.CreateICmpSLT(coeff, llvm::ConstantInt::get(i128, limit)));
+  fits = b.CreateAnd(fits, b.CreateICmpSGT(coeff, llvm::ConstantInt::get(i128, -limit)));
+  auto* ok = llvm::BasicBlock::Create(
+      b.getContext(), "wide_product_ok", cgen_state_->current_func_);
+  auto* fail = llvm::BasicBlock::Create(
+      b.getContext(), "wide_product_overflow", cgen_state_->current_func_);
+  b.CreateCondBr(fits, ok, fail);
+  b.SetInsertPoint(fail);
+  b.CreateRet(cgen_state_->llInt(int32_t(ErrorCode::OVERFLOW_OR_UNDERFLOW)));
+  b.SetInsertPoint(ok);
+  cgen_state_->needs_error_check_ = true;
+  return {term.words[0], term.words[1], term.valid};
+}
+
+decimal_product_ir::Term CodeGenerator::codegenWideDecimalAggregateTerm(
+    const Analyzer::Expr* arg,
+    const CompilationOptions& co) {
+  if (!Analyzer::BinOper::narrow_decimal_cast_operand(arg)) {
+    return codegenWideDecimalTerm(dynamic_cast<const Analyzer::BinOper*>(arg), co);
+  }
+  auto& b = cgen_state_->ir_builder_;
+  auto* rounded = codegenCast(static_cast<const Analyzer::UOper*>(arg), co);
+  auto* valid = b.CreateICmpNE(rounded, b.getInt64(INT64_MIN));
+  auto* lo = b.CreateSelect(valid, rounded, b.getInt64(0));
+  auto* sign = b.CreateAShr(lo, 63);
+  return {{lo, sign, sign, sign}, valid};
+}
+
 llvm::Value* CodeGenerator::codegenArith(const Analyzer::BinOper* bin_oper,
                                          const CompilationOptions& co) {
   AUTOMATIC_IR_METADATA(cgen_state_);

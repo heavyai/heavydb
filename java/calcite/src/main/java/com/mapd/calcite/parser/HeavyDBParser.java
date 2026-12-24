@@ -28,15 +28,22 @@ import org.apache.calcite.prepare.SqlIdentifierCapturer;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.RelRoot;
 import org.apache.calcite.rel.RelShuttleImpl;
+import org.apache.calcite.rel.hint.RelHint;
 import org.apache.calcite.rel.RelVisitor;
 import org.apache.calcite.rel.RelWriter;
+import org.apache.calcite.rel.core.AggregateCall;
+import org.apache.calcite.rel.core.Join;
+import org.apache.calcite.rel.core.JoinRelType;
 import org.apache.calcite.rel.core.TableModify;
 import org.apache.calcite.rel.core.TableModify.Operation;
 import org.apache.calcite.rel.externalize.HeavyDBRelWriterImpl;
 import org.apache.calcite.rel.logical.LogicalAggregate;
+import org.apache.calcite.rel.logical.LogicalFilter;
 import org.apache.calcite.rel.logical.LogicalProject;
 import org.apache.calcite.rel.logical.LogicalTableModify;
 import org.apache.calcite.util.ImmutableBitSet;
+import org.apache.calcite.util.mapping.MappingType;
+import org.apache.calcite.util.mapping.Mappings;
 import com.google.common.collect.ImmutableSet;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
@@ -103,6 +110,8 @@ public final class HeavyDBParser {
   private int callCount = 0;
   private final int dbPort;
   private HeavyDBUser dbUser;
+  private final Map<HeavyDBView, HeavyDBView.Expansion> viewExpansions =
+          new IdentityHashMap<>();
   private SockTransportProperties sock_transport_properties = null;
 
   private static Map<String, Boolean> SubqueryCorrMemo = new ConcurrentHashMap<>();
@@ -507,8 +516,32 @@ public final class HeavyDBParser {
     return planner;
   }
 
+  HeavyDBView.Expansion expandView(HeavyDBView view) {
+    HeavyDBView.Expansion plan = viewExpansions.get(view);
+    if (plan == null) {
+      boolean restricted =
+              dbUser.getRestrictions() != null && !dbUser.getRestrictions().isEmpty();
+      plan = view.expand(this, restricted);
+      // Nested views can populate the same map while this one is being expanded.
+      viewExpansions.put(view, plan);
+    }
+    return plan;
+  }
+
+  boolean pinnedViewSourcesAreCurrent() {
+    return viewExpansions.values().stream().allMatch(plan -> plan.sources.isCurrent());
+  }
+
   public void setUser(HeavyDBUser dbUser) {
+    viewExpansions.clear();
     this.dbUser = dbUser;
+  }
+
+  private boolean allowExperimentalRewrites(HeavyDBParserOptions options) {
+    // Row policies are injected after the first optimization phase. A key can
+    // describe the whole table without describing the rows visible to this user.
+    return options.isExperimentalQueryRewritesEnabled()
+            && (dbUser.getRestrictions() == null || dbUser.getRestrictions().isEmpty());
   }
 
   public static class ProcessResult {
@@ -536,15 +569,25 @@ public final class HeavyDBParser {
 
   public String buildRATreeAndPerformQueryOptimization(
           String query, final HeavyDBParserOptions parserOptions) throws IOException {
-    HeavyDBSchema schema = new HeavyDBSchema(
-            dataDir, this, dbPort, dbUser, sock_transport_properties, dbUser.getDB());
-    HeavyDBPlanner planner = getPlanner(
-            true, parserOptions.isWatchdogEnabled());
+    final boolean previousMetadataState = HeavyDBTable.setOptimizerMetadataEnabled(
+            allowExperimentalRewrites(parserOptions));
+    final boolean previousConstraintTrustState =
+            HeavyDBTable.setTrustUnenforcedTableConstraints(
+                    parserOptions.trustUnenforcedTableConstraints());
+    try {
+      HeavyDBSchema schema = new HeavyDBSchema(
+              dataDir, this, dbPort, dbUser, sock_transport_properties, dbUser.getDB());
+      HeavyDBPlanner planner = getPlanner(
+              true, parserOptions.isWatchdogEnabled());
 
-    planner.setFilterPushDownInfo(parserOptions.getFilterPushDownInfo());
-    RelRoot optRel = planner.buildRATreeAndPerformQueryOptimization(query, schema);
-    optRel = replaceIsTrue(planner.getTypeFactory(), optRel);
-    return HeavyDBSerializer.toString(normalizeAggregateGroupKeys(optRel.project()));
+      planner.setFilterPushDownInfo(parserOptions.getFilterPushDownInfo());
+      RelRoot optRel = planner.buildRATreeAndPerformQueryOptimization(query, schema);
+      optRel = replaceIsTrue(planner.getTypeFactory(), optRel);
+      return HeavyDBSerializer.toString(normalizeAggregateGroupKeys(optRel.project()));
+    } finally {
+      HeavyDBTable.setTrustUnenforcedTableConstraints(previousConstraintTrustState);
+      HeavyDBTable.setOptimizerMetadataEnabled(previousMetadataState);
+    }
   }
 
   public Pair<String, Boolean> processSql(
@@ -564,37 +607,48 @@ public final class HeavyDBParser {
           throws SqlParseException, ValidationException, RelConversionException {
     callCount++;
 
-    if (sqlNode instanceof JsonSerializableDdl) {
-      return new Pair<String, Boolean>(
-              ((JsonSerializableDdl) sqlNode).toJsonString(), false);
-    }
+    final boolean previousMetadataState = HeavyDBTable.setOptimizerMetadataEnabled(
+            allowExperimentalRewrites(parserOptions));
+    final boolean previousConstraintTrustState =
+            HeavyDBTable.setTrustUnenforcedTableConstraints(
+                    parserOptions.trustUnenforcedTableConstraints());
+    try {
 
-    if (sqlNode instanceof SqlDdl) {
-      return new Pair<String, Boolean>(sqlNode.toString(), false);
-    }
+      if (sqlNode instanceof JsonSerializableDdl) {
+        return new Pair<String, Boolean>(
+                ((JsonSerializableDdl) sqlNode).toJsonString(), false);
+      }
 
-    final HeavyDBPlanner planner = getPlanner(
-            true, parserOptions.isWatchdogEnabled());
-    planner.advanceToValidate();
+      if (sqlNode instanceof SqlDdl) {
+        return new Pair<String, Boolean>(sqlNode.toString(), false);
+      }
 
-    final RelRoot sqlRel = convertSqlToRelNode(sqlNode, planner, parserOptions);
-    RelNode project = sqlRel.project();
-    if (project == null) {
-      throw new RuntimeException("Cannot convert the sql to AST");
+      final HeavyDBPlanner planner = getPlanner(
+              true, parserOptions.isWatchdogEnabled());
+      planner.advanceToValidate();
+
+      final RelRoot sqlRel = convertSqlToRelNode(sqlNode, planner, parserOptions);
+      RelNode project = sqlRel.project();
+      if (project == null) {
+        throw new RuntimeException("Cannot convert the sql to AST");
+      }
+      // Normalize non-prefix Aggregate group keys (a Calcite 1.41.0 decorrelation shape
+      // HeavyDB can't execute) before explain/serialization. See normalizeAggregateGroupKeys.
+      project = normalizeAggregateGroupKeys(project);
+      if (parserOptions.isExplainDetail()) {
+        StringWriter sw = new StringWriter();
+        RelWriter planWriter = new HeavyDBRelWriterImpl(
+                new PrintWriter(sw), SqlExplainLevel.EXPPLAN_ATTRIBUTES, false);
+        project.explain(planWriter);
+        return new Pair<String, Boolean>(sw.toString(), true);
+      } else if (parserOptions.isExplain()) {
+        return new Pair<String, Boolean>(RelOptUtil.toString(project), true);
+      }
+      return new Pair<String, Boolean>(HeavyDBSerializer.toString(project), true);
+    } finally {
+      HeavyDBTable.setTrustUnenforcedTableConstraints(previousConstraintTrustState);
+      HeavyDBTable.setOptimizerMetadataEnabled(previousMetadataState);
     }
-    // Normalize non-prefix Aggregate group keys (a Calcite 1.41.0 decorrelation shape
-    // HeavyDB can't execute) before explain/serialization. See normalizeAggregateGroupKeys.
-    project = normalizeAggregateGroupKeys(project);
-    if (parserOptions.isExplainDetail()) {
-      StringWriter sw = new StringWriter();
-      RelWriter planWriter = new HeavyDBRelWriterImpl(
-              new PrintWriter(sw), SqlExplainLevel.EXPPLAN_ATTRIBUTES, false);
-      project.explain(planWriter);
-      return new Pair<String, Boolean>(sw.toString(), true);
-    } else if (parserOptions.isExplain()) {
-      return new Pair<String, Boolean>(RelOptUtil.toString(project), true);
-    }
-    return new Pair<String, Boolean>(HeavyDBSerializer.toString(project), true);
   }
 
   // Calcite 1.41.0 (unlike 1.25.0) can emit a LogicalAggregate whose group keys aren't
@@ -607,10 +661,8 @@ public final class HeavyDBParser {
   //
   // Aggregate cases:
   //   * prefix group (with/without aggs) -> already valid; left untouched
-  //   * non-prefix, no agg calls         -> decorrelator DISTINCT-key aggs; normalized here
-  //   * non-prefix, with agg calls       -> not emitted by 1.41.0; throw if ever hit
-  //                                         (would also need agg-operand index remapping)
-  private static RelNode normalizeAggregateGroupKeys(RelNode root) {
+  //   * non-prefix group                 -> reorder the input and remap aggregate calls
+  static RelNode normalizeAggregateGroupKeys(RelNode root) {
     // Skip plans with nothing to rewrite (read-only scan).
     if (!hasNonPrefixGroupAggregate(root)) {
       return root;
@@ -635,41 +687,59 @@ public final class HeavyDBParser {
         final ImmutableBitSet groupSet = aggregate.getGroupSet();
         final int groupCount = groupSet.cardinality();
         final boolean isPrefix = groupSet.equals(ImmutableBitSet.range(groupCount));
-        // Already prefix, or GROUPING SETS (rejected by HeavyDB elsewhere): leave as-is,
-        // rebuilding only when a descendant actually changed.
-        if (isPrefix || aggregate.getGroupSets().size() != 1) {
+        // Already prefix: leave as-is, rebuilding only when a descendant changed.
+        if (isPrefix) {
           return input == aggregate.getInput()
                   ? aggregate
                   : aggregate.copy(aggregate.getTraitSet(), ImmutableList.of(input));
         }
-        if (!aggregate.getAggCallList().isEmpty()) {
-          throw new RuntimeException(
-                  "non-prefix aggregate group with agg calls is not handled");
-        }
         // Project the group columns to the front (ascending group-set order preserves
-        // the aggregate's output column order), then re-group on [0..N).
+        // the aggregate's output column order), followed by every non-group column.
+        // Keeping a full input permutation lets AggregateCall.transform remap arguments,
+        // FILTER columns, DISTINCT keys, and ordered-aggregate collations uniformly.
         final RexBuilder rexBuilder = aggregate.getCluster().getRexBuilder();
         final List<String> inNames = input.getRowType().getFieldNames();
         final List<RexNode> projExprs = new ArrayList<>();
         final List<String> projNames = new ArrayList<>();
+        final Mappings.TargetMapping inputMapping = Mappings.create(
+                MappingType.BIJECTION,
+                input.getRowType().getFieldCount(),
+                input.getRowType().getFieldCount());
         for (int col : groupSet) {
+          inputMapping.set(col, projExprs.size());
+          projExprs.add(rexBuilder.makeInputRef(input, col));
+          projNames.add(inNames.get(col));
+        }
+        for (int col = 0; col < input.getRowType().getFieldCount(); ++col) {
+          if (groupSet.get(col)) {
+            continue;
+          }
+          inputMapping.set(col, projExprs.size());
           projExprs.add(rexBuilder.makeInputRef(input, col));
           projNames.add(inNames.get(col));
         }
         final RelNode project = LogicalProject.create(
                 input, ImmutableList.of(), projExprs, projNames, ImmutableSet.of());
         final ImmutableBitSet newGroupSet = ImmutableBitSet.range(groupCount);
-        return LogicalAggregate.create(project,
-                ImmutableList.of(),
+        final List<ImmutableBitSet> remappedGroupSets = new ArrayList<>();
+        for (ImmutableBitSet aggregateGroupSet : aggregate.getGroupSets()) {
+          remappedGroupSets.add(aggregateGroupSet.permute(inputMapping));
+        }
+        final List<AggregateCall> remappedCalls = new ArrayList<>();
+        for (AggregateCall aggregateCall : aggregate.getAggCallList()) {
+          remappedCalls.add(aggregateCall.transform(inputMapping));
+        }
+        return aggregate.copy(aggregate.getTraitSet(),
+                project,
                 newGroupSet,
-                ImmutableList.of(newGroupSet),
-                ImmutableList.of());
+                remappedGroupSets,
+                remappedCalls);
       }
     });
   }
 
-  // Returns true iff the plan holds an aggregate whose single group set is not the
-  // leading [0..N) prefix
+  // Returns true iff the plan holds an aggregate whose group keys are not the leading
+  // [0..N) prefix.
   private static boolean hasNonPrefixGroupAggregate(RelNode root) {
     final boolean[] found = {false};
     new RelVisitor() {
@@ -677,8 +747,7 @@ public final class HeavyDBParser {
       public void visit(RelNode node, int ordinal, RelNode parent) {
         if (node instanceof LogicalAggregate) {
           final ImmutableBitSet g = ((LogicalAggregate) node).getGroupSet();
-          if (((LogicalAggregate) node).getGroupSets().size() == 1
-                  && !g.equals(ImmutableBitSet.range(g.cardinality()))) {
+          if (!g.equals(ImmutableBitSet.range(g.cardinality()))) {
             found[0] = true;
           }
         }
@@ -1140,11 +1209,10 @@ public final class HeavyDBParser {
   }
 
   RelRoot convertSqlToRelNode(final SqlNode sqlNode,
-          final HeavyDBPlanner HeavyDBPlanner,
+          HeavyDBPlanner planner,
           final HeavyDBParserOptions parserOptions)
           throws SqlParseException, ValidationException, RelConversionException {
     SqlNode node = sqlNode;
-    HeavyDBPlanner planner = HeavyDBPlanner;
     boolean allowCorrelatedSubQueryExpansion = true;
     boolean patchUpdateToDelete = false;
     if (node.isA(DELETE)) {
@@ -1208,19 +1276,84 @@ public final class HeavyDBParser {
     }
     RelRoot relRootNode = planner.getRelRoot(validateR);
     relRootNode = replaceIsTrue(planner.getTypeFactory(), relRootNode);
+    RelNode planningInput = relRootNode.project();
+    final List<RelHint> rootHints = relRootNode.hints;
+    if (rootHints.stream().anyMatch(HeavyDBPlanner::pinsJoinOrder)) {
+      planningInput = HeavyDBSqlToRelConverter.attachHintsToFirstHintable(
+              planningInput, rootHints);
+    }
     RelNode rootNode = planner.optimizeRATree(
-            relRootNode.project(), parserOptions.isViewOptimizeEnabled(), foundView);
+            planningInput,
+            parserOptions.isViewOptimizeEnabled(),
+            foundView,
+            allowExperimentalRewrites(parserOptions),
+            parserOptions.hasBigintCount(),
+            parserOptions.hasWindowFunctions(),
+            parserOptions.isUnionEnabled(),
+            parserOptions.nullDivByZero());
+    relRootNode = replaceIsTrue(planner.getTypeFactory(),
+            new RelRoot(rootNode,
+                    relRootNode.validatedRowType,
+                    relRootNode.kind,
+                    relRootNode.fields,
+                    relRootNode.collation,
+                    relRootNode.hints));
+    rootNode = relRootNode.rel;
+    rootNode = HeavyDBSqlToRelConverter.attachHintsToFirstHintable(rootNode, relRootNode.hints);
     planner.close();
     RelRoot rr = new RelRoot(rootNode,
             relRootNode.validatedRowType,
             relRootNode.kind,
             relRootNode.fields,
             relRootNode.collation,
-            Collections.emptyList());
+            relRootNode.hints);
     return rr;
   }
 
-  private RelRoot replaceIsTrue(final RelDataTypeFactory typeFactory, RelRoot root) {
+  private static RexNode collapseGuardedJoinKeys(RexNode expr, Join join) {
+    if (!(expr instanceof RexCall)) {
+      return expr;
+    }
+    final RexCall call = (RexCall) expr;
+    if (call.getKind() == SqlKind.AND) {
+      final List<RexNode> operands = new ArrayList<>();
+      for (RexNode operand : call.getOperands()) {
+        operands.add(collapseGuardedJoinKeys(operand, join));
+      }
+      return operands.equals(call.getOperands()) ? call
+              : join.getCluster().getRexBuilder().makeCall(call.getOperator(), operands);
+    }
+    // Limit the recursive Calcite matcher to the guarded OR at a positive
+    // conjunct. Never use a rewritten descendant of a nonmatching expression.
+    if (call.getKind() != SqlKind.OR || call.getOperands().size() != 2
+            || call.getOperands().stream().noneMatch(op -> op.getKind() == SqlKind.IS_TRUE)) {
+      return expr;
+    }
+    final RexCall key = RelOptUtil.collapseExpandedIsNotDistinctFromExpr(
+            call, join.getCluster().getRexBuilder());
+    if (key.getKind() != SqlKind.IS_NOT_DISTINCT_FROM
+            || !key.getOperands().stream().allMatch(op
+                    -> op instanceof RexInputRef && SqlTypeUtil.inCharFamily(op.getType()))) {
+      return expr;
+    }
+    final int leftFields = join.getLeft().getRowType().getFieldCount();
+    final int a = ((RexInputRef) key.getOperands().get(0)).getIndex();
+    final int b = ((RexInputRef) key.getOperands().get(1)).getIndex();
+    if ((a < leftFields) == (b < leftFields)) {
+      return expr;
+    }
+    // With one NOT NULL input there is no both-NULL match. In this positive
+    // filter only, FALSE and UNKNOWN both discard the row. Ordinary equality
+    // also avoids matching a nullable SQL NULL to a stored empty marker.
+    if (key.getOperands().get(0).getType().isNullable()
+            != key.getOperands().get(1).getType().isNullable()) {
+      return join.getCluster().getRexBuilder().makeCall(
+              SqlStdOperatorTable.EQUALS, key.getOperands());
+    }
+    return key;
+  }
+
+  static RelRoot replaceIsTrue(final RelDataTypeFactory typeFactory, RelRoot root) {
     final RexShuttle callShuttle = new RexShuttle() {
       RexBuilder builder = new HeavyDBRexBuilder(typeFactory);
 
@@ -1254,6 +1387,22 @@ public final class HeavyDBParser {
 
     RelNode node = root.rel.accept(new RelShuttleImpl() {
       @Override
+      public RelNode visit(LogicalFilter filter) {
+        if (filter.getInput() instanceof Join) {
+          final Join join = (Join) filter.getInput();
+          if (join.getJoinType() == JoinRelType.INNER) {
+            // SQL-to-Rel guards nullable equality with IS TRUE. Recover the join
+            // key before the generic truth lowering hides it from the executor.
+            final RexNode condition = collapseGuardedJoinKeys(filter.getCondition(), join);
+            if (condition != filter.getCondition()) {
+              filter = filter.copy(filter.getTraitSet(), join, condition);
+            }
+          }
+        }
+        return super.visit(filter);
+      }
+
+      @Override
       protected RelNode visitChild(RelNode parent, int i, RelNode child) {
         RelNode node = super.visitChild(parent, i, child);
         return node.accept(callShuttle);
@@ -1265,7 +1414,7 @@ public final class HeavyDBParser {
             root.kind,
             root.fields,
             root.collation,
-            Collections.emptyList());
+            root.hints);
   }
 
   private SqlNode parseSql(String sql, final boolean legacy_syntax, Planner planner)
@@ -1808,13 +1957,6 @@ public final class HeavyDBParser {
 
   public int getCallCount() {
     return callCount;
-  }
-
-  public void updateMetaData(String schema, String table) {
-    HEAVYDBLOGGER.debug("schema :" + schema + " table :" + table);
-    HeavyDBSchema db = new HeavyDBSchema(
-            dataDir, this, dbPort, null, sock_transport_properties, schema);
-    db.updateMetaData(schema, table);
   }
 
   protected RelDataTypeSystem createTypeSystem() {
