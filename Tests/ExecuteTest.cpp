@@ -18101,6 +18101,90 @@ TEST_F(Select, BitmapMembershipExecutesForNonNullAntiJoin) {
   ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(run_multiple_agg(query, dt), {{1, 1}}));
 }
 
+TEST_F(Select, RankedBitmapDisjunctionKeepsResidualAndSeparatesBounds) {
+  SKIP_WITH_TEMP_TABLES();
+  constexpr auto dt = ExecutorDeviceType::GPU;
+  SKIP_NO_GPU_P(dt);
+  const auto drop = [] {
+    run_ddl_statement("DROP TABLE IF EXISTS rb_or_probe;");
+    run_ddl_statement("DROP TABLE IF EXISTS rb_or_build;");
+  };
+  drop();
+  ScopeGuard cleanup = [&] { drop(); };
+  run_ddl_statement("CREATE TABLE rb_or_build (k INT NOT NULL, x INT, y INT NOT NULL, "
+                    "CONSTRAINT rb_or_pk PRIMARY KEY (k));");
+  run_ddl_statement("CREATE TABLE rb_or_probe (k INT NOT NULL, t INT);");
+  run_multiple_agg(
+      "INSERT INTO rb_or_build VALUES (1,2,30),(2,7,10),(3,13,2),"
+      "(4,25,-2147483648),(5,NULL,3),(6,-2,-1);",
+      ExecutorDeviceType::CPU);
+  run_multiple_agg(
+      "INSERT INTO rb_or_probe VALUES (1,1),(2,2),(3,3),(4,2),"
+      "(5,2),(6,1),(3,2),(2,1);",
+      ExecutorDeviceType::CPU);
+
+  RankedBitmapHashJoinTestMode ranked;
+  const auto check = [&](const std::string& condition,
+                         const std::vector<std::vector<int64_t>>& expected) {
+    SCOPED_TRACE(condition);
+    assertInt64RowSetEqual(
+        run_multiple_agg("SELECT p.k, p.t FROM rb_or_probe p JOIN rb_or_build b "
+                         "ON p.k=b.k WHERE " +
+                             condition + ";",
+                         dt),
+        expected);
+  };
+  const auto entries = [] {
+    return QR::get()->getNumberOfCachedItem(QueryRunner::CacheItemStatus::CLEAN_ONLY,
+                                            CacheItemType::RANKED_BITMAP_HT);
+  };
+  const std::string disjunction =
+      "(b.x<=5 AND p.t=1) OR (b.x<=10 AND p.t=2) OR (15>=b.x AND p.t=3)";
+  {
+    ExperimentalConstraintTrustTestMode disabled(false, true);
+    check(disjunction, {{1, 1}, {2, 2}, {3, 3}, {6, 1}});
+  }
+  const auto unfiltered = entries();
+  ASSERT_GT(unfiltered, size_t(0));
+  ExperimentalConstraintTrustTestMode enabled(true, true);
+  // A build-only x<=15 would also admit (2,1) and (3,2). A bound of 5 loses rows.
+  check(disjunction, {{1, 1}, {2, 2}, {3, 3}, {6, 1}});
+  EXPECT_EQ(entries(), 2 * unfiltered);
+  check("(b.x<=5 AND p.t=1) OR (b.x<=30 AND p.t=2)",
+        {{1, 1}, {2, 2}, {3, 2}, {4, 2}, {6, 1}});
+  EXPECT_EQ(entries(), 3 * unfiltered);
+  check(disjunction, {{1, 1}, {2, 2}, {3, 3}, {6, 1}});
+  EXPECT_EQ(entries(), 3 * unfiltered);
+
+  // INT_MIN in a NOT NULL column is a value, not a reason to discard row 4.
+  check("(b.y<=1 AND p.t=2) OR (b.y<=4 AND p.t=1)", {{4, 2}, {6, 1}});
+
+  // Each alternative must imply a bound on the same build column.
+  check("(b.x<=5 AND p.t=1) OR p.t=2", {{1, 1}, {2, 2}, {3, 2}, {4, 2}, {5, 2}, {6, 1}});
+  check("(b.x<=5 AND p.t=1) OR (b.y<=3 AND p.t=2)",
+        {{1, 1}, {3, 2}, {4, 2}, {5, 2}, {6, 1}});
+  check("(b.x<=5 AND p.t=1) OR (b.x IS NULL AND p.t=2)", {{1, 1}, {5, 2}, {6, 1}});
+
+  // Deleted versions of a key must not produce a second live match.
+  run_multiple_agg("DELETE FROM rb_or_build WHERE k=1;", ExecutorDeviceType::CPU);
+  run_multiple_agg("INSERT INTO rb_or_build VALUES (1,2,30);", ExecutorDeviceType::CPU);
+  RankedBitmapJoinHashTable::invalidateCache();
+  for (int i = 0; i < 2; ++i) {
+    check(disjunction, {{1, 1}, {2, 2}, {3, 3}, {6, 1}});
+    EXPECT_EQ(entries(), unfiltered);
+  }
+
+  // An untrusted declaration is not a uniqueness proof. Both matches must
+  // survive and the unfiltered one-to-many ranked table must be reusable.
+  ExperimentalConstraintTrustTestMode untrusted(true, false);
+  run_multiple_agg("INSERT INTO rb_or_build VALUES (1,3,4);", ExecutorDeviceType::CPU);
+  RankedBitmapJoinHashTable::invalidateCache();
+  for (int i = 0; i < 2; ++i) {
+    check(disjunction, {{1, 1}, {1, 1}, {2, 2}, {3, 3}, {6, 1}});
+    EXPECT_EQ(entries(), unfiltered);
+  }
+}
+
 TEST_F(Select, RankedBitmapJoinPreservesDuplicateAndFilteredBuildRows) {
   SKIP_WITH_TEMP_TABLES();
   constexpr auto dt = ExecutorDeviceType::GPU;

@@ -37,6 +37,7 @@
 #include "QueryEngine/JoinHashTable/Runtime/HashJoinRuntime.h"
 #include "QueryEngine/QueryEngine.h"
 #include "QueryEngine/QueryPlanDagCache.h"
+#include "QueryEngine/RelAlgOptimizer.h"
 #include "QueryEngine/RuntimeFunctions.h"
 #include "QueryEngine/enums.h"
 #include "Shared/InlineNullValues.h"
@@ -433,6 +434,46 @@ bool same_build_side_filter_column(const Analyzer::ColumnVar& lhs,
          lhs.get_type_info() == rhs.get_type_info();
 }
 
+// A necessary condition can prune the build, but cannot replace the residual OR.
+std::optional<BuildSideFilterCandidate> implied_upper_bound(
+    const std::shared_ptr<Analyzer::Expr>& expr,
+    const Analyzer::ColumnVar* inner_col,
+    const unsigned depth = 0) {
+  const auto op = dynamic_cast<const Analyzer::BinOper*>(expr.get());
+  // Give up on deeply nested expressions rather than growing the planner stack.
+  if (!op || op->get_qualifier() != kONE || depth >= 64) {
+    return std::nullopt;
+  }
+  if (op->get_optype() == kAND || op->get_optype() == kOR) {
+    auto left = implied_upper_bound(op->get_own_left_operand(), inner_col, depth + 1);
+    if (op->get_optype() == kAND) {
+      return left
+                 ? left
+                 : implied_upper_bound(op->get_own_right_operand(), inner_col, depth + 1);
+    }
+    if (!left) {
+      return std::nullopt;
+    }
+    auto right = implied_upper_bound(op->get_own_right_operand(), inner_col, depth + 1);
+    if (!right || !same_build_side_filter_column(*left->column, *right->column)) {
+      return std::nullopt;
+    }
+    return left->value >= right->value ? left : right;
+  }
+  if (op->get_optype() != kLE && op->get_optype() != kGE) {
+    return std::nullopt;
+  }
+  auto bound = build_side_filter_candidate(expr, inner_col);
+  if (!bound || bound->op != kLE || !bound->column->get_type_info().is_integer() ||
+      bound->column->get_type_info().get_compression() != kENCODING_NONE ||
+      dynamic_cast<const Analyzer::Var*>(bound->column.get()) ||
+      op->get_left_operand()->get_type_info().get_type() !=
+          op->get_right_operand()->get_type_info().get_type()) {
+    return std::nullopt;
+  }
+  return bound;
+}
+
 bool update_lower_bound(RankedBitmapJoinHashTable::BuildSideFilter& filter,
                         const int64_t value,
                         const bool inclusive) {
@@ -513,6 +554,32 @@ build_ranked_bitmap_build_side_filter(
     filter = std::move(updated_filter);
     pushed_down_build_quals.push_back(candidate->qual);
   }
+  if (!filter && g_enable_experimental_query_rewrites &&
+      inner_col->getTableKey().table_id > 0) {
+    for (const auto& qual : build_side_quals) {
+      const auto op = dynamic_cast<const Analyzer::BinOper*>(qual.get());
+      if (!op || op->get_optype() != kOR) {
+        continue;
+      }
+      if (auto bound = implied_upper_bound(qual, inner_col)) {
+        // Filtered payloads require unique keys. Leave one-to-many builds
+        // alone instead of repeatedly failing and falling back to another layout.
+        if (!base_columns_contain_unique_key({inner_col})) {
+          break;
+        }
+        const auto cd = get_column_descriptor_maybe(bound->column->getColumnKey());
+        if (!cd || cd->isVirtualCol || cd->isGeoPhyCol ||
+            bound->value == std::numeric_limits<int64_t>::max()) {
+          continue;
+        }
+        // Do not mark the OR as pushed down: the probe must still check every arm.
+        filter = RankedBitmapJoinHashTable::BuildSideFilter{bound->column};
+        update_upper_bound(*filter, bound->value, true);
+        filter->preserve_integer_min = cd->columnType.get_notnull();
+        break;
+      }
+    }
+  }
   return filter;
 }
 
@@ -532,6 +599,9 @@ std::string ranked_bitmap_filter_cache_key(
       << ",upper_enabled:" << build_side_filter->has_upper_bound
       << ",upper_inclusive:" << build_side_filter->upper_bound_inclusive
       << ",upper:" << build_side_filter->upper_bound;
+  if (build_side_filter->preserve_integer_min) {
+    oss << ",preserve_integer_min";
+  }
   return oss.str();
 }
 
@@ -1808,12 +1878,17 @@ void RankedBitmapJoinHashTable::reifyForDevice(
                                          preserve_result_set_fragment_offsets,
                                          physical_rowid_offsets);
     const auto& filter_ti = build_side_filter_->column->get_type_info();
+    // NOT NULL integers can use the storage null sentinel as data. For an
+    // inferred bound, choose a sentinel already excluded by the upper bound.
+    const auto null_value = build_side_filter_->preserve_integer_min
+                                ? std::numeric_limits<int64_t>::max()
+                                : inline_fixed_encoding_null_val(filter_ti);
     return JoinColumnFilter{true,
                             filter_column,
                             JoinColumnTypeInfo{static_cast<size_t>(filter_ti.get_size()),
                                                0,
                                                0,
-                                               inline_fixed_encoding_null_val(filter_ti),
+                                               null_value,
                                                false,
                                                0,
                                                get_join_column_type_kind(filter_ti)},

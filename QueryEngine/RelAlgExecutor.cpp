@@ -4976,6 +4976,8 @@ bool same_column_for_group_bound(const Analyzer::ColumnVar* lhs,
          lhs_key.table_id == rhs_key.table_id && lhs_key.column_id == rhs_key.column_id;
 }
 
+}  // namespace
+
 bool base_columns_contain_unique_key(
     const std::vector<const Analyzer::ColumnVar*>& columns) {
   if (columns.empty()) {
@@ -5050,6 +5052,8 @@ bool base_columns_contain_unique_key(
   }
   return false;
 }
+
+namespace {
 
 bool rel_output_columns_contain_unique_key(const RelAlgNode* node,
                                            const std::vector<size_t>& output_indices,
