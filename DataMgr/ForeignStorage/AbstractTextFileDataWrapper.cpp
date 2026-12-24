@@ -1098,6 +1098,15 @@ void resize_buffer_if_needed(std::unique_ptr<char[]>& buffer,
 
 void reset_multithreading_params(
     foreign_storage::MetadataScanMultiThreadingParams& multi_threading_params) {
+  // Precached chunk buffers were pinned by getChunkBufferForPrecaching; release
+  // the pins before dropping the Chunk objects that reference them.
+  for (auto& [chunk_key, chunk] : multi_threading_params.cached_chunks) {
+    for (auto* buffer : {chunk.getBuffer(), chunk.getIndexBuf()}) {
+      if (buffer && buffer->getPinCount() > 0) {
+        buffer->unPin();
+      }
+    }
+  }
   multi_threading_params.request_pool = {};
   multi_threading_params.cached_chunks = {};
   multi_threading_params.pending_requests = {};

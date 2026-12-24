@@ -72,6 +72,7 @@ class ForeignStorageCacheUnitTest : public testing::Test {
       buffer_map[chunk_key]->append(chunk->getBuffer()->getMemoryPtr(),
                                     chunk->getBuffer()->size());
       buffer_map[chunk_key]->syncEncoder(chunk->getBuffer());
+      buffer_map[chunk_key]->unPin();
       cache_->checkpoint(chunk_key[CHUNK_KEY_DB_IDX], chunk_key[CHUNK_KEY_TABLE_IDX]);
     }
 
@@ -192,6 +193,7 @@ TEST_F(ForeignStorageCacheUnitTest, CacheChunk) {
   AbstractBuffer* cached_buf = cache_->getCachedChunkIfExists(chunk_key1);
   ASSERT_NE(cached_buf, nullptr);
   ASSERT_TRUE(chunk_wrapper.test_buf->compare(cached_buf, 16));
+  cached_buf->unPin();
 }
 
 TEST_F(ForeignStorageCacheUnitTest, UpdateMetadata_ClearsChunk) {
@@ -207,7 +209,11 @@ TEST_F(ForeignStorageCacheUnitTest, UpdateMetadata_KeepChunkWithSameMeta) {
   ChunkWrapper<int32_t> chunk_wrapper2{kINT, {1, 2, 2}};
   chunk_wrapper1.cacheMetadataThenChunk(chunk_key1);
   chunk_wrapper2.cacheMetadata(chunk_key1);
-  ASSERT_NE(cache_->getCachedChunkIfExists(chunk_key1), nullptr);
+  if (auto cached = cache_->getCachedChunkIfExists(chunk_key1)) {
+    cached->unPin();
+  } else {
+    FAIL() << "Expected chunk to remain cached with matching metadata";
+  }
 }
 
 TEST_F(ForeignStorageCacheUnitTest, UpdateMetadata_UpdatesMetadata) {
@@ -345,6 +351,7 @@ TEST_F(CacheDiskStorageTest, RecoverCache_SingleChunk) {
   AbstractBuffer* cached_buf = cache_->getCachedChunkIfExists(chunk_key1);
   ASSERT_NE(cached_buf, nullptr);
   ASSERT_TRUE(chunk_wrapper1.test_buf->compare(cached_buf, 16));
+  cached_buf->unPin();
 }
 
 class ForeignStorageCacheFileTest : public testing::Test {
@@ -367,6 +374,7 @@ TEST_F(ForeignStorageCacheFileTest, FileCreation) {
     cache.cacheMetadataVec({std::make_pair(chunk_key1, cached_meta)});
     auto buffer_map = cache.getChunkBuffersForCaching(std::set<ChunkKey>{chunk_key1});
     buffer_map[chunk_key1]->append(source_buffer.getMemoryPtr(), source_buffer.size());
+    buffer_map[chunk_key1]->unPin();
     cache.checkpoint(chunk_key1[CHUNK_KEY_DB_IDX], chunk_key1[CHUNK_KEY_TABLE_IDX]);
     ASSERT_TRUE(boost::filesystem::exists(cache_path_ + "/0.4096" DATA_FILE_EXT));
     ASSERT_TRUE(boost::filesystem::exists(cache_path_ + "/1." +
