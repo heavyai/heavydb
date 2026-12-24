@@ -81,6 +81,57 @@ void set_null_geo_result(int32_t* result_type,
 void set_null_geo_predicate_result(bool* result) {
   *reinterpret_cast<int8_t*>(result) = static_cast<int8_t>(NULL_BOOLEAN);
 }
+
+// Scalar arg null probe. Nullable trailing scalars (buffer distance,
+// ring/member index, affine coefficients, envelope bounds) codegen as a
+// plain double load with no pre-call null check, so a NULL arrives as the
+// NULL_DOUBLE sentinel. The stored null-geo coord pair carries
+// {NULL_ARRAY_DOUBLE, NULL_DOUBLE}, and accessors over a null row leak
+// those as values, so either sentinel marks a null scalar.
+bool is_null_scalar_arg(const double v) {
+  return v == NULL_DOUBLE || v == NULL_ARRAY_DOUBLE;
+}
+
+// Emit the null result in the encoding the declared output type expects.
+// POINT is a fixed-size column whose native null encoding is the sentinel
+// coord pair, not a null pointer — consumers (accessors like ST_X,
+// predicates via is_null_geo_input) load coords eagerly and would
+// dereference a null pointer. Every other declared type detects null via
+// the null coords pointer + inline-null sizes. Returns false on alloc
+// failure so the caller surfaces the usual error status.
+bool set_null_geo_result_for_declared(const int32_t declared_type,
+                                      int32_t* result_type,
+                                      int8_t** result_coords,
+                                      int64_t* result_coords_size,
+                                      int32_t** result_meta1,
+                                      int64_t* result_meta1_size,
+                                      int32_t** result_meta2,
+                                      int64_t* result_meta2_size) {
+  if (declared_type == static_cast<int32_t>(kPOINT)) {
+    auto* buf = static_cast<double*>(malloc(2 * sizeof(double)));
+    if (!buf) {
+      return false;
+    }
+    buf[0] = NULL_ARRAY_DOUBLE;
+    buf[1] = NULL_DOUBLE;
+    *result_type = static_cast<int32_t>(kPOINT);
+    *result_coords = reinterpret_cast<int8_t*>(buf);
+    *result_coords_size = 2 * sizeof(double);
+    *result_meta1 = nullptr;
+    *result_meta1_size = 0;
+    *result_meta2 = nullptr;
+    *result_meta2_size = 0;
+    return true;
+  }
+  set_null_geo_result(result_type,
+                      result_coords,
+                      result_coords_size,
+                      result_meta1,
+                      result_meta1_size,
+                      result_meta2,
+                      result_meta2_size);
+  return true;
+}
 }  // namespace
 
 // called by GEOS on notice
@@ -380,15 +431,9 @@ extern "C" RUNTIME_EXPORT bool Geos_4d(
   if (static_cast<GeoBase::GeoOp>(op) != GeoBase::GeoOp::kMAKEENVELOPE) {
     return false;
   }
-  // NULL bound (e.g. MIN over an all-null group) -> null envelope. The
-  // stored null-geo coord array carries {NULL_ARRAY_DOUBLE, NULL_DOUBLE}
-  // sentinels, and accessors over a null row leak those as values, so
-  // either sentinel marks a null bound.
-  const auto is_null_bound = [](double v) {
-    return v == NULL_DOUBLE || v == NULL_ARRAY_DOUBLE;
-  };
-  if (is_null_bound(arg1) || is_null_bound(arg2) || is_null_bound(arg3) ||
-      is_null_bound(arg4)) {
+  // NULL bound (e.g. MIN over an all-null group) -> null envelope.
+  if (is_null_scalar_arg(arg1) || is_null_scalar_arg(arg2) ||
+      is_null_scalar_arg(arg3) || is_null_scalar_arg(arg4)) {
     set_null_geo_result(result_type,
                         result_coords,
                         result_coords_size,
@@ -948,35 +993,21 @@ extern "C" RUNTIME_EXPORT bool Geos_Wkb_double(
     int32_t result_srid_out,
     int32_t declared_type) {
 #ifndef __CUDACC__
-  if (is_null_geo_input(arg1_type, arg1_coords, arg1_coords_size, arg1_ic)) {
-    if (declared_type == static_cast<int>(kPOINT)) {
-      // POINT coords are a fixed-size column: the native null encoding is
-      // the sentinel coord pair, not a null pointer — consumers (accessors
-      // like ST_X, predicates via is_null_geo_input) load coords eagerly
-      // and would dereference a null pointer.
-      auto* buf = static_cast<double*>(malloc(2 * sizeof(double)));
-      if (!buf) {
-        return false;
-      }
-      buf[0] = NULL_ARRAY_DOUBLE;
-      buf[1] = NULL_DOUBLE;
-      *result_type = static_cast<int>(kPOINT);
-      *result_coords = reinterpret_cast<int8_t*>(buf);
-      *result_coords_size = 2 * sizeof(double);
-      *result_meta1 = nullptr;
-      *result_meta1_size = 0;
-      *result_meta2 = nullptr;
-      *result_meta2_size = 0;
-    } else {
-      set_null_geo_result(result_type,
-                          result_coords,
-                          result_coords_size,
-                          result_meta1,
-                          result_meta1_size,
-                          result_meta2,
-                          result_meta2_size);
-    }
-    return true;
+  // NULL in -> NULL out: the geo arg is probed by is_null_geo_input and
+  // the trailing scalar by sentinel. A null scalar must not reach GEOS —
+  // NULL_DOUBLE is DBL_MIN, which ST_Buffer would take as a real distance
+  // (degenerate polygon instead of NULL) and the index ops would
+  // static_cast to an unchecked ring/member index.
+  if (is_null_geo_input(arg1_type, arg1_coords, arg1_coords_size, arg1_ic) ||
+      is_null_scalar_arg(arg2)) {
+    return set_null_geo_result_for_declared(declared_type,
+                                            result_type,
+                                            result_coords,
+                                            result_coords_size,
+                                            result_meta1,
+                                            result_meta1_size,
+                                            result_meta2,
+                                            result_meta2_size);
   }
   int32_t best_planar_srid;
   int32_t* best_planar_srid_ptr = nullptr;
@@ -1034,9 +1065,16 @@ extern "C" RUNTIME_EXPORT bool Geos_Wkb_double(
       // returns a borrowed reference — clone before the owner is destroyed
       g = GEOSGeom_clone_r(context, GEOSGetExteriorRing_r(context, g1));
     } else if (static_cast<GeoBase::GeoOp>(op) == GeoBase::GeoOp::kINTERIORRINGN) {
-      // PostGIS N is 1-indexed, GEOS index is 0-based
-      g = GEOSGeom_clone_r(
-          context, GEOSGetInteriorRingN_r(context, g1, static_cast<int>(arg2) - 1));
+      // PostGIS N is 1-indexed, GEOS index is 0-based. Bound-checked
+      // explicitly: GEOS' interior-ring accessor is an unchecked index into
+      // the holes array, so an out-of-range N is UB rather than a null
+      // return. The miss leaves g null -> SQL NULL below (PostGIS
+      // semantics for a missing ring).
+      const auto n = static_cast<int>(arg2);
+      if (n >= 1 && n <= GEOSGetNumInteriorRings_r(context, g1)) {
+        g = GEOSGeom_clone_r(
+            context, GEOSGetInteriorRingN_r(context, g1, n - 1));
+      }
     } else if (static_cast<GeoBase::GeoOp>(op) == GeoBase::GeoOp::kSIMPLIFY) {
       g = GEOSSimplify_r(context, g1, arg2);
     } else if (static_cast<GeoBase::GeoOp>(op) ==
@@ -1077,10 +1115,10 @@ extern "C" RUNTIME_EXPORT bool Geos_Wkb_double(
     } else if (static_cast<GeoBase::GeoOp>(op) == GeoBase::GeoOp::kGEOMETRYN) {
       // 1-based member index (PostGIS). Singles return themselves at n=1 —
       // handled explicitly because GEOSGetGeometryN only indexes real
-      // collections (ids >= GEOS_MULTIPOINT). PostGIS returns NULL on an
-      // out-of-range index, but neither a SQL NULL nor an EMPTY member can
-      // pass result materialization (POINT EMPTY is rejected by the WKB
-      // import) — the miss leaves g null and surfaces as a query error.
+      // collections (ids >= GEOS_MULTIPOINT). An out-of-range index leaves
+      // g null -> SQL NULL below (PostGIS semantics); the null encoding
+      // bypasses WKB import, which could not represent an absent member
+      // anyway.
       const auto n = static_cast<int>(arg2);
       if (n >= 1) {
         if (GEOSGeomTypeId_r(context, g1) < GEOS_MULTIPOINT) {
@@ -1108,7 +1146,20 @@ extern "C" RUNTIME_EXPORT bool Geos_Wkb_double(
     if (!op_bypasses_postprocess(op)) {
       g = postprocess(context, g);
     }
-    if (g) {
+    if (!g &&
+        (static_cast<GeoBase::GeoOp>(op) == GeoBase::GeoOp::kGEOMETRYN ||
+         static_cast<GeoBase::GeoOp>(op) == GeoBase::GeoOp::kINTERIORRINGN)) {
+      // Out-of-range member/ring index is SQL NULL (PostGIS), not a query
+      // error — emit the declared type's null encoding.
+      status = set_null_geo_result_for_declared(declared_type,
+                                                result_type,
+                                                result_coords,
+                                                result_coords_size,
+                                                result_meta1,
+                                                result_meta1_size,
+                                                result_meta2,
+                                                result_meta2_size);
+    } else if (g) {
       size_t wkb_size = 0ULL;
       WkbUniquePtr wkb_unique_ptr(GEOSGeomToWKB_buf_r(context, g, &wkb_size));
       if (wkb_unique_ptr.get() && wkb_size) {
@@ -1162,15 +1213,17 @@ extern "C" RUNTIME_EXPORT bool Geos_Wkb_double_double(
     int32_t result_srid_out,
     int32_t declared_type) {
 #ifndef __CUDACC__
-  if (is_null_geo_input(arg1_type, arg1_coords, arg1_coords_size, arg1_ic)) {
-    set_null_geo_result(result_type,
-                        result_coords,
-                        result_coords_size,
-                        result_meta1,
-                        result_meta1_size,
-                        result_meta2,
-                        result_meta2_size);
-    return true;
+  // NULL in -> NULL out, geo arg or either scalar arg.
+  if (is_null_geo_input(arg1_type, arg1_coords, arg1_coords_size, arg1_ic) ||
+      is_null_scalar_arg(arg2) || is_null_scalar_arg(arg3)) {
+    return set_null_geo_result_for_declared(declared_type,
+                                            result_type,
+                                            result_coords,
+                                            result_coords_size,
+                                            result_meta1,
+                                            result_meta1_size,
+                                            result_meta2,
+                                            result_meta2_size);
   }
   size_t wkb_size{};
   WkbUniquePtr wkb_ptr(toWkb(&wkb_size,
@@ -1263,15 +1316,19 @@ extern "C" RUNTIME_EXPORT bool Geos_Wkb_affine(
     int32_t result_srid_out,
     int32_t declared_type) {
 #ifndef __CUDACC__
-  if (is_null_geo_input(arg1_type, arg1_coords, arg1_coords_size, arg1_ic)) {
-    set_null_geo_result(result_type,
-                        result_coords,
-                        result_coords_size,
-                        result_meta1,
-                        result_meta1_size,
-                        result_meta2,
-                        result_meta2_size);
-    return true;
+  // NULL in -> NULL out, geo arg or any matrix coefficient.
+  if (is_null_geo_input(arg1_type, arg1_coords, arg1_coords_size, arg1_ic) ||
+      is_null_scalar_arg(a) || is_null_scalar_arg(b) ||
+      is_null_scalar_arg(c) || is_null_scalar_arg(d) ||
+      is_null_scalar_arg(e) || is_null_scalar_arg(f)) {
+    return set_null_geo_result_for_declared(declared_type,
+                                            result_type,
+                                            result_coords,
+                                            result_coords_size,
+                                            result_meta1,
+                                            result_meta1_size,
+                                            result_meta2,
+                                            result_meta2_size);
   }
   size_t wkb_size{};
   WkbUniquePtr wkb_ptr(toWkb(&wkb_size,
