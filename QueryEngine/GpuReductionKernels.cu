@@ -857,14 +857,17 @@ __global__ void count_non_empty_keyless_hash_rows_kernel(const int8_t* groups_bu
   const size_t step = blockDim.x * gridDim.x;
   uint64_t local_count = 0;
   for (size_t entry_idx = start; entry_idx < entry_count; entry_idx += step) {
-    if (keyless_row_is_non_empty(groups_buffer + entry_idx * row_size,
-                                 key_slot_offset,
-                                 key_slot_width,
-                                 key_init_val)) {
-      ++local_count;
-    }
+    const auto* row = groups_buffer + entry_idx * row_size;
+    local_count +=
+        keyless_row_is_non_empty(row, key_slot_offset, key_slot_width, key_init_val);
   }
-  if (local_count) {
+  // Combine counts before contending on the single output counter. Even lanes
+  // past the end of the input participate with a zero count.
+  static_assert(compact_block_size % 32 == 0);
+  for (int offset = warpSize / 2; offset; offset /= 2) {
+    local_count += __shfl_down_sync(0xffffffffu, local_count, offset);
+  }
+  if (threadIdx.x % warpSize == 0 && local_count) {
     atomicAdd(reinterpret_cast<unsigned long long*>(row_count),
               static_cast<unsigned long long>(local_count));
   }

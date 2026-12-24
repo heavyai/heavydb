@@ -1611,6 +1611,38 @@ TEST(GpuResultReductionRuntime, PerfectHashRowsReduceAndCopyEmptyDestinations) {
       expect_int64_values(rows.at({3, 30}), Int64ReductionValues{5, 11, 8, 8}));
 }
 
+TEST(GpuResultReductionRuntime, KeylessCountIncludesPartialWarpsAndBlocks) {
+  constexpr size_t row_size = 2 * sizeof(int64_t);
+  constexpr size_t offset = sizeof(int64_t);
+  constexpr int64_t empty = -1;
+  constexpr size_t capacity = 513;
+  std::vector<int8_t> rows(capacity * row_size);
+  RuntimeDeviceBuffer device_rows(rows.size());
+  RuntimeDeviceBuffer counter(sizeof(uint64_t));
+  for (const size_t live_lanes : {0, 1, 31, 32}) {
+    std::vector<size_t> counts(capacity + 1);
+    for (size_t i = 0; i < capacity; ++i) {
+      // Keep the warp leader empty in the sparse cases.
+      const bool present = (i % 32) >= 32 - live_lanes;
+      write_i64(rows.data() + i * row_size, offset, present ? 0 : empty);
+      counts[i + 1] = counts[i] + present;
+    }
+    device_rows.copyFromHost(rows);
+    for (const size_t n : {1, 31, 32, 33, 255, 256, 257, 513}) {
+      EXPECT_EQ(counts[n],
+                count_non_empty_keyless_hash_rows_on_device(
+                    device_rows.ptr(),
+                    n,
+                    row_size,
+                    offset,
+                    sizeof(int64_t),
+                    empty,
+                    reinterpret_cast<uint64_t*>(counter.ptr())))
+          << "entries=" << n << " live lanes=" << live_lanes;
+    }
+  }
+}
+
 TEST(GpuResultReductionRuntime, PerfectHashKeylessRowsReduceAndCopyEmptyDestinations) {
   constexpr size_t row_size = 40;
   constexpr size_t entry_count = 5;
