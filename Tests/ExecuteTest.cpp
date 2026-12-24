@@ -16560,6 +16560,73 @@ TEST_F(Select, ExistenceCountPreservesDuplicatesNullsAndEmptyInputs) {
   }
 }
 
+TEST_F(Select, DensePerfectHashIntermediateFeedsGpuAggregates) {
+  SKIP_WITH_TEMP_TABLES();
+  constexpr auto dt = ExecutorDeviceType::GPU;
+  SKIP_NO_GPU_P(dt);
+  const std::string drop{"DROP TABLE IF EXISTS dense_group_input;"};
+  run_ddl_statement(drop);
+  ScopeGuard cleanup = [&] { run_ddl_statement(drop); };
+  run_ddl_statement(
+      "CREATE TABLE dense_group_input (k BIGINT NOT NULL, v BIGINT NOT NULL)"
+      " WITH (FRAGMENT_SIZE=1048576);");
+  // Two 8-byte slots per bin reach the 32 MiB GPU reduction threshold even
+  // on a single device. The repeated keys span separate fragments.
+  constexpr int64_t bins = 1 << 21;
+  const auto path = boost::filesystem::path("../../Tests/Import/datafiles") /
+                    boost::filesystem::unique_path("dense-%%%%-%%%%.csv");
+  ScopeGuard remove_file = [&] { boost::filesystem::remove(path); };
+  std::ofstream data(path.string());
+  ASSERT_TRUE(data);
+  for (int64_t k = 1; k <= bins; ++k) {
+    data << k << ",1\n";
+  }
+  data << "1,4\n" << bins << ",4\n";
+  data.close();
+  ASSERT_TRUE(data);
+  run_ddl_statement("COPY dense_group_input FROM '" + path.string() +
+                    "' WITH (HEADER='false');");
+
+  ResultReductionPipelineTestMode mode;
+  ScopeGuard restore = [columnar = g_enable_columnar_output,
+                        cache = g_use_query_resultset_cache] {
+    g_enable_columnar_output = columnar;
+    g_use_query_resultset_cache = cache;
+  };
+  g_enable_columnar_output = g_use_query_resultset_cache = false;
+  for (const bool pipeline : {false, true}) {
+    g_enable_result_reduction_pipeline = pipeline;
+    for (const bool hole : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "pipeline=" << pipeline << " hole=" << hole);
+      const std::string grouped =
+          std::string("SELECT k, SUM(v) AS s FROM dense_group_input ") +
+          (hole ? "WHERE k <> 2 " : "") + "GROUP BY k";
+      ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(
+          run_multiple_agg(
+              "SELECT COUNT(*), SUM(k), SUM(s), MAX(s) FROM (" + grouped + ") g;", dt),
+          {{bins - hole, bins * (bins + 1) / 2 - 2 * hole, bins + 8 - hole, 5}}));
+      ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(
+          run_multiple_agg("SELECT k, s FROM (" + grouped + ") g WHERE s > 1 ORDER BY k;",
+                           dt),
+          {{1, 5}, {bins, 5}}));
+      if (!hole) {
+        ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(
+            run_multiple_agg(
+                "SELECT COUNT(*) FROM (" + grouped + " LIMIT 10 OFFSET 2) g;", dt),
+            {{10}}));
+        ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(
+            run_multiple_agg(grouped + " ORDER BY k DESC LIMIT 2;", dt),
+            {{bins, 5}, {bins - 1, 1}}));
+        ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(
+            run_multiple_agg(
+                "SELECT COUNT(*), SUM(s) FROM (" + grouped + " HAVING SUM(v) * 2 > 5) g;",
+                dt),
+            {{2, 10}}));
+      }
+    }
+  }
+}
+
 TEST_F(Select, SparsePerfectHashBinsAreNotResultRows) {
   SKIP_WITH_TEMP_TABLES();
   const std::string drop{"DROP TABLE IF EXISTS sparse_perfect_bins;"};

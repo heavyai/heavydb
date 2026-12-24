@@ -2462,6 +2462,25 @@ std::vector<RowwiseColumnPublishSpec> collect_rowwise_column_publish_specs(
   return specs;
 }
 
+bool can_publish_dense_perfect_hash_columns(const ResultSet& result_set) {
+  const auto& desc = result_set.getQueryMemDesc();
+  for (size_t i = 0; i < result_set.colCount(); ++i) {
+    if (result_set.getColType(i).is_dict_encoded_string()) {
+      return false;
+    }
+    const auto spec = get_rowwise_column_publish_spec(result_set,
+                                                      desc,
+                                                      i,
+                                                      desc.getRowSize(),
+                                                      desc.getEffectiveKeyWidth(),
+                                                      /*allow_width_conversion=*/false);
+    if (!spec || spec->source_width != spec->output_width) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool can_publish_all_group_by_device_columns_from_rowwise(
     const ResultSet& result_set,
     const QueryMemoryDescriptor& query_mem_desc) {
@@ -3706,7 +3725,8 @@ ResultSetPtr try_reduce_perfect_hash_result_sets_on_gpu(
     const std::vector<ResultSetPtr>& perfect_hash_results,
     const ExecutorDeviceType device_type,
     const PerfectHashOutput output,
-    const ResultSetEntryFilter* deferred_entry_filter = nullptr) {
+    const ResultSetEntryFilter* deferred_entry_filter = nullptr,
+    const bool has_device_consumer = false) {
 #ifdef HAVE_CUDA
   if (!g_enable_result_reduction_pipeline || device_type != ExecutorDeviceType::GPU ||
       perfect_hash_results.empty()) {
@@ -4013,9 +4033,17 @@ ResultSetPtr try_reduce_perfect_hash_result_sets_on_gpu(
   if (device_entry_filter_ptr) {
     reduced_result->markEntryFilterApplied();
   }
-  if (retain_device_fragments) {
-    // Retain the full device domain for further reduction. Host demand will size
-    // storage from the compact view, or from the raw view if it is all we have.
+  // A fully occupied keyless table already has one row per logical group.
+  // Only expose it to a downstream GPU step when every target is directly
+  // readable. Preserve the physical bins for a later host read.
+  const bool publish_dense = output == PerfectHashOutput::FinalGroups &&
+                             has_device_consumer && !deferred_entry_filter &&
+                             !needs_compaction && keyless_info->keyless &&
+                             query_mem_desc.getGroupbyColCount() == 1 &&
+                             can_publish_dense_perfect_hash_columns(first);
+  if (retain_device_fragments || publish_dense) {
+    // Retain the physical bins for reduction or a later host read. Allocate
+    // full host storage only on demand.
     constexpr size_t placeholder_bytes = sizeof(int64_t);
     reduced_result->allocateStorage(
         first.getRowSetMemOwner()->allocate(placeholder_bytes, /*thread_idx=*/0),
@@ -4026,13 +4054,16 @@ ResultSetPtr try_reduce_perfect_hash_result_sets_on_gpu(
       // No admitted groups: expose an empty result, not the prefilter capacity.
       return reduced_result;
     }
+    const auto* logical_rows = publish_dense ? destination_buffer : compacted_buffer;
     if (final_groups &&
         publish_group_by_device_columns_from_rowwise(*reduced_result,
                                                      *retained_allocator,
-                                                     compacted_buffer,
+                                                     logical_rows,
                                                      compacted_row_count,
                                                      destination_device_id,
                                                      compacted_entry_indices)) {
+      VLOG(1) << "Published perfect hash result columns: rows=" << compacted_row_count
+              << " dense=" << publish_dense;
       reduced_result->markDeviceColumnarFragmentsCoverLogicalRows();
       if (reduced_result->canDeferDeviceColumnarCpuMaterialization()) {
         reduced_result->markDeviceColumnarFragmentsFormDenseCpuRows();
@@ -4061,6 +4092,7 @@ ResultSetPtr try_reduce_perfect_hash_result_sets_on_gpu(
   (void)output;
   (void)device_type;
   (void)deferred_entry_filter;
+  (void)has_device_consumer;
   return nullptr;
 #endif
 }
@@ -4080,13 +4112,15 @@ class AsyncResultSetReducer {
       const ExecutorDeviceType device_type,
       BaselineGroupByAppendPlan baseline_hash_append_plan = {},
       std::optional<ResultSetEntryFilter> deferred_sparse_baseline_filter = std::nullopt,
-      const bool defer_sparse_baseline_append_compaction = false)
+      const bool defer_sparse_baseline_append_compaction = false,
+      const bool has_device_consumer = false)
       : executor_id_(executor_id)
       , baseline_hash_reduction_(baseline_hash_reduction)
       , device_type_(device_type)
       , baseline_hash_append_plan_(std::move(baseline_hash_append_plan))
       , deferred_sparse_baseline_filter_(std::move(deferred_sparse_baseline_filter))
       , defer_sparse_baseline_append_compaction_(defer_sparse_baseline_append_compaction)
+      , has_device_consumer_(has_device_consumer)
       , parent_thread_local_ids_(logger::thread_local_ids()) {
     worker_ = std::thread([this] { run(); });
   }
@@ -4306,7 +4340,8 @@ class AsyncResultSetReducer {
                   device_type_,
                   PerfectHashOutput::FinalGroups,
                   deferred_sparse_baseline_filter_ ? &*deferred_sparse_baseline_filter_
-                                                   : nullptr);
+                                                   : nullptr,
+                  has_device_consumer_);
             })) {
       reduced_result_ = std::move(gpu_reduced);
       perfect_hash_gpu_reduced_ = true;
@@ -4487,6 +4522,7 @@ class AsyncResultSetReducer {
   BaselineGroupByAppendPlan baseline_hash_append_plan_;
   std::optional<ResultSetEntryFilter> deferred_sparse_baseline_filter_;
   const bool defer_sparse_baseline_append_compaction_;
+  const bool has_device_consumer_;
   const logger::ThreadLocalIds parent_thread_local_ids_;
   std::mutex mutex_;
   std::condition_variable cv_;
@@ -5857,7 +5893,10 @@ ResultSetPtr Executor::executeWorkUnitImpl(
                 can_pipeline_baseline_hash_append ? baseline_hash_append_plan
                                                   : BaselineGroupByAppendPlan{},
                 ra_exe_unit.deferred_sparse_baseline_filter,
-                ra_exe_unit.defer_sparse_baseline_append_compaction);
+                ra_exe_unit.defer_sparse_baseline_append_compaction,
+                ra_exe_unit.sort_info.order_entries.empty() &&
+                    !ra_exe_unit.sort_info.limit && !ra_exe_unit.sort_info.offset &&
+                    !ra_exe_unit.device_resident_output_column_indices.empty());
             shared_context.setResultConsumer([async_result_reducer](
                                                  ResultSetPtr&& result_set,
                                                  std::vector<size_t>&& fragment_ids) {
