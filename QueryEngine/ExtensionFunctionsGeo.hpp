@@ -1096,9 +1096,6 @@ double ST_XMin(int8_t* coords, int64_t size, int32_t ic, int32_t isr, int32_t os
     if (is_null_geo_coord(coords, i, ic)) {
       return NULL_DOUBLE;
     }
-    if (is_null_geo_coord(coords, i, ic)) {
-      return NULL_DOUBLE;
-    }
     double x = coord<X>(coords, i, ic, isr, osr).x;
     if (i == 0 || x < xmin) {
       xmin = x;
@@ -1118,9 +1115,6 @@ double ST_YMin(int8_t* coords, int64_t size, int32_t ic, int32_t isr, int32_t os
     if (is_null_geo_coord(coords, i+1, ic)) {
       return NULL_DOUBLE;
     }
-    if (is_null_geo_coord(coords, i+1, ic)) {
-      return NULL_DOUBLE;
-    }
     double y = coord<Y>(coords, i, ic, isr, osr).y;
     if (i == 0 || y < ymin) {
       ymin = y;
@@ -1137,6 +1131,9 @@ double ST_XMax(int8_t* coords, int64_t size, int32_t ic, int32_t isr, int32_t os
   auto num_coords = size / compression_unit_size(ic);
   double xmax = 0.0;
   for (int32_t i = 0; i < num_coords; i += 2) {
+    if (is_null_geo_coord(coords, i, ic)) {
+      return NULL_DOUBLE;
+    }
     double x = coord<X>(coords, i, ic, isr, osr).x;
     if (i == 0 || x > xmax) {
       xmax = x;
@@ -1153,6 +1150,9 @@ double ST_YMax(int8_t* coords, int64_t size, int32_t ic, int32_t isr, int32_t os
   auto num_coords = size / compression_unit_size(ic);
   double ymax = 0.0;
   for (int32_t i = 0; i < num_coords; i += 2) {
+    if (is_null_geo_coord(coords, i + 1, ic)) {
+      return NULL_DOUBLE;
+    }
     double y = coord<Y>(coords, i, ic, isr, osr).y;
     if (i == 0 || y > ymax) {
       ymax = y;
