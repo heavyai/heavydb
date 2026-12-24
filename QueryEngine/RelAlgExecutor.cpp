@@ -4828,7 +4828,8 @@ ExecutionResult RelAlgExecutor::executeSort(const RelSort* sort,
     auto const limit_val = get_limit_value(limit);
     if (sort->collationCount() != 0 && !rows_to_sort->definitelyHasNoRows() &&
         !use_speculative_top_n_sort) {
-      const size_t top_n = limit_val + offset;
+      // OFFSET alone needs the full ordering before we drop the prefix.
+      const size_t top_n = limit ? limit_val + offset : 0;
       rows_to_sort->sort(order_entries, top_n, co.device_type, executor_);
     }
     if (limit || offset) {
