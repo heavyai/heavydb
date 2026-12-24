@@ -113,6 +113,15 @@ CudaAllocator::~CudaAllocator() {
   for (auto& buffer_ptr : owned_buffers_) {
     data_mgr_->free(buffer_ptr);
   }
+#ifdef HAVE_CUDA
+  // Stream-ordered frees: safe even if device work referencing these buffers
+  // is still in flight on cuda_stream_ (e.g. during teardown the frees land
+  // after the enqueued kernels).
+  const auto cuda_mgr = data_mgr_->getCudaMgr();
+  for (auto* device_ptr : owned_device_ptrs_) {
+    cuda_mgr->freeDeviceMemAsync(device_ptr, device_id_, cuda_stream_);
+  }
+#endif
 }
 
 Data_Namespace::AbstractBuffer* CudaAllocator::allocGpuAbstractBuffer(
@@ -136,9 +145,42 @@ Data_Namespace::AbstractBuffer* CudaAllocator::allocGpuAbstractBuffer(
 
 int8_t* CudaAllocator::alloc(const size_t num_bytes) {
   CHECK(data_mgr_);
+#ifdef HAVE_CUDA
+  // Scratch allocations go through the device's CUmemoryPool rather than the
+  // DataMgr slab machinery: they never appear in the buffer manager's chunk
+  // index, so query scratch can no longer evict cached chunks.
+  const auto cuda_mgr = data_mgr_->getCudaMgr();
+  CHECK(cuda_mgr);
+  int8_t* device_ptr{nullptr};
+  try {
+    device_ptr = cuda_mgr->allocateDeviceMemAsync(num_bytes, device_id_, cuda_stream_);
+  } catch (const CudaMgr_Namespace::CudaErrorException& error) {
+    // Surface pool exhaustion as OutOfMemory, matching the contract of the
+    // DataMgr slab allocation this replaced, so the existing
+    // catch(OutOfMemory) CPU-fallback paths keep working.
+    if (error.getStatus() == CUDA_ERROR_OUT_OF_MEMORY) {
+      throw OutOfMemory(num_bytes);
+    }
+    throw;
+  }
+  // Make the allocation valid on every stream, not just cuda_stream_: pool
+  // allocs are stream-ordered, and the executor's streams are
+  // CU_STREAM_NON_BLOCKING so there is no implicit default-stream ordering.
+  // This keeps the same universal-validity contract the synchronous VMM
+  // allocation provided.
+  const auto stream_sync_status = cuStreamSynchronize(cuda_stream_);
+  if (stream_sync_status == CUDA_ERROR_OUT_OF_MEMORY) {
+    // A stream-ordered pool alloc can also surface OOM at the sync point.
+    throw OutOfMemory(num_bytes);
+  }
+  CHECK_EQ(stream_sync_status, CUDA_SUCCESS);
+  owned_device_ptrs_.push_back(device_ptr);
+  return device_ptr;
+#else
   owned_buffers_.emplace_back(
       CudaAllocator::allocGpuAbstractBuffer(data_mgr_, num_bytes, device_id_));
   return owned_buffers_.back()->getMemoryPtr();
+#endif
 }
 
 void CudaAllocator::free(Data_Namespace::AbstractBuffer* ab) const {
@@ -231,13 +273,14 @@ void CudaAllocator::waitForReadyEvent(
 }
 
 void CudaAllocator::rollbackAllocationsTo(const size_t checkpoint) noexcept {
-  if (checkpoint > owned_buffers_.size()) {
+  const size_t allocation_count = owned_buffers_.size() + owned_device_ptrs_.size();
+  if (checkpoint > allocation_count) {
     LOG(ERROR) << "Invalid CUDA allocator rollback checkpoint: checkpoint=" << checkpoint
-               << " allocation_count=" << owned_buffers_.size()
+               << " allocation_count=" << allocation_count
                << " device=" << device_id_;
     return;
   }
-  if (checkpoint == owned_buffers_.size()) {
+  if (checkpoint == allocation_count) {
     return;
   }
 
@@ -255,6 +298,25 @@ void CudaAllocator::rollbackAllocationsTo(const size_t checkpoint) noexcept {
     // Keeping the allocations pinned is safer than making pages reusable while failed
     // asynchronous reducer work may still reference them.
     LOG(ERROR) << "Could not synchronize CUDA allocator before rollback: device="
+               << device_id_ << " error=" << error.what();
+    return;
+  }
+#endif
+
+#ifdef HAVE_CUDA
+  // Free pool scratch allocated past the checkpoint in reverse order. The
+  // stream was synchronized above, so the stream-ordered frees cannot race
+  // with in-flight work that references them.
+  try {
+    const auto cuda_mgr = data_mgr_->getCudaMgr();
+    while (owned_device_ptrs_.size() + owned_buffers_.size() > checkpoint &&
+           !owned_device_ptrs_.empty()) {
+      auto* device_ptr = owned_device_ptrs_.back();
+      cuda_mgr->freeDeviceMemAsync(device_ptr, device_id_, cuda_stream_);
+      owned_device_ptrs_.pop_back();
+    }
+  } catch (const std::exception& error) {
+    LOG(ERROR) << "Could not release CUDA pool allocation during rollback: device="
                << device_id_ << " error=" << error.what();
     return;
   }

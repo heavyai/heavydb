@@ -15,5 +15,6 @@ typedef void* CUfunction;
 typedef int CUjit_option;
 typedef int CUlinkState;
 typedef unsigned long long CUdeviceptr;
+typedef void* CUmemoryPool;
 
 #endif  // NOCUDA_H

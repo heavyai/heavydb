@@ -44,6 +44,7 @@ CudaMgr::CudaMgr(const int num_gpus, const int start_gpu)
   fillDeviceProperties();
   initDeviceGroup();
   createDeviceContexts();
+  createDeviceMemoryPools();
 
   CUcontext original_context{nullptr};
   checkError(cuCtxGetCurrent(&original_context));
@@ -121,6 +122,12 @@ CudaMgr::~CudaMgr() {
     device_memory_allocation_map_ = nullptr;
 
     for (int d = 0; d < device_count_; ++d) {
+      // Pending stream-ordered pool frees are finalized by the
+      // synchronizeDevices() above; destroying the pool releases any
+      // memory it still retains.
+      if (device_memory_pools_[d]) {
+        checkError(cuMemPoolDestroy(device_memory_pools_[d]));
+      }
       checkError(cuCtxDestroy(device_contexts_[d]));
     }
   } catch (const CudaErrorException& e) {
@@ -309,6 +316,32 @@ bool CudaMgr::copyHostToDeviceFromPinnedProducer(
 int CudaMgr::getDeviceNumFromDevicePtr(CUdeviceptr cu_device_ptr,
                                        const size_t allocated_mem_bytes) {
   std::lock_guard<std::mutex> device_lock(device_mutex_);
+  if (!getDeviceMemoryAllocationMap().containsAllocation(cu_device_ptr,
+                                                         allocated_mem_bytes)) {
+    // Pool-allocated scratch memory (cuMemAllocFromPoolAsync) is not tracked
+    // in the allocation map; ask the driver for the owning device ordinal and
+    // convert back to the start_gpu_-relative device numbering. A current
+    // context is required for the query; save and restore the caller's
+    // context so this does not leave the thread pinned to device 0.
+    CUcontext original_context{nullptr};
+    checkError(cuCtxGetCurrent(&original_context));
+    ScopeGuard restore_context = [original_context] {
+      const auto status = cuCtxSetCurrent(original_context);
+      if (status != CUDA_SUCCESS && status != CUDA_ERROR_DEINITIALIZED) {
+        LOG(ERROR) << "Failed to restore CUDA context after device-pointer query: "
+                   << error_message(status);
+      }
+    };
+    setContext(0);
+    unsigned int device_ordinal = 0;
+    checkError(cuPointerGetAttribute(&device_ordinal,
+                                     CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL,
+                                     cu_device_ptr));
+    int const device_num = static_cast<int>(device_ordinal) - start_gpu_;
+    CHECK_GE(device_num, 0);
+    CHECK_LT(device_num, device_count_);
+    return device_num;
+  }
   auto const [allocation_base, allocation] =
       getDeviceMemoryAllocationMap().getAllocation(cu_device_ptr);
   CHECK_GE(cu_device_ptr, allocation_base);
@@ -1282,6 +1315,50 @@ void CudaMgr::freeDeviceMem(int8_t* device_ptr) {
             << ", size: " << allocation.size << ", device id: " << allocation.device_num
             << ", slab? " << allocation.is_slab;
   }
+}
+
+void CudaMgr::createDeviceMemoryPools() {
+  device_memory_pools_.resize(device_count_, nullptr);
+  for (int d = 0; d < device_count_; ++d) {
+    setContext(d);
+    CUmemPoolProps pool_props{};
+    pool_props.allocType = CU_MEM_ALLOCATION_TYPE_PINNED;
+    pool_props.handleTypes = CU_MEM_HANDLE_TYPE_NONE;
+    pool_props.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    pool_props.location.id = d + start_gpu_;
+    checkError(cuMemPoolCreate(&device_memory_pools_[d], &pool_props));
+    // Let the pool retain freed memory for reuse across queries instead of
+    // releasing it to the device at every stream sync point.
+    cuuint64_t release_threshold = std::numeric_limits<cuuint64_t>::max();
+    checkError(cuMemPoolSetAttribute(device_memory_pools_[d],
+                                     CU_MEMPOOL_ATTR_RELEASE_THRESHOLD,
+                                     &release_threshold));
+  }
+}
+
+int8_t* CudaMgr::allocateDeviceMemAsync(const size_t num_bytes,
+                                        const int device_num,
+                                        CUstream cuda_stream) {
+  if (log_memory_activity_) {
+    VLOG(1) << "Allocate GPU memory (mempool): requested: " << num_bytes
+            << " bytes, device id: " << device_num;
+  }
+  setContext(device_num);
+  CUdeviceptr device_ptr{};
+  checkError(cuMemAllocFromPoolAsync(
+      &device_ptr, num_bytes, device_memory_pools_[device_num], cuda_stream));
+  return reinterpret_cast<int8_t*>(device_ptr);
+}
+
+void CudaMgr::freeDeviceMemAsync(int8_t* device_ptr,
+                                 const int device_num,
+                                 CUstream cuda_stream) {
+  if (log_memory_activity_) {
+    VLOG(1) << "Deallocate GPU memory (mempool): address: "
+            << static_cast<void*>(device_ptr);
+  }
+  setContext(device_num);
+  checkError(cuMemFreeAsync(reinterpret_cast<CUdeviceptr>(device_ptr), cuda_stream));
 }
 
 void CudaMgr::zeroDeviceMem(int8_t* device_ptr,
