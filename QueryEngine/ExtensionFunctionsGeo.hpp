@@ -375,6 +375,70 @@ DEVICE ALWAYS_INLINE int exact_sign_ad_minus_cd(const double a, const double b,
   return (v > 0.0) - (v < 0.0);
 }
 
+// Error term of an exact difference: s = fl(a - b) satisfies
+// a - b == s + err exactly (Shewchuk TwoDiff).
+DEVICE ALWAYS_INLINE double two_diff_err(const double a, const double b,
+                                         const double s) {
+  const double bvirt = a - s;
+  const double avirt = s + bvirt;
+  const double bround = bvirt - b;
+  const double around = a - avirt;
+  return around + bround;
+}
+
+// Insert b into nonoverlapping expansion e (ascending magnitude). Every
+// emitted component is disjoint in significance, so the leading component's
+// sign is the expansion's sign.
+DEVICE ALWAYS_INLINE int expansion_grow(double* e, const int n, const double b) {
+  double q = b;
+  int m = 0;
+  for (int i = 0; i < n; i++) {
+    const double qn = e[i] + q;
+    const double lo = two_sum_err(e[i], q, qn);
+    if (lo != 0.0) {
+      e[m++] = lo;
+    }
+    q = qn;
+  }
+  if (q != 0.0) {
+    e[m++] = q;
+  }
+  return m;
+}
+
+// Exact sign of (a1-a2)*(b1-b2) - (c1-c2)*(d1-d2) on double inputs.
+// exact_sign_ad_minus_cd is exact only GIVEN its operands — the coordinate
+// differences are themselves rounded, which loses the sign whenever the
+// true determinant is ~1ulp of the operands (measured on decimal-grid edge
+// cases: exactly-collinear points classified I/O instead of boundary).
+// Here each difference is expanded hi+lo via TwoDiff and every product
+// hi+lo via TwoProdFMA; all 16 limbs fold into a nonoverlapping expansion
+// whose head sign is exact for any double inputs.
+DEVICE ALWAYS_INLINE int cross_sign_exact8(const double a1, const double a2,
+                                           const double b1, const double b2,
+                                           const double c1, const double c2,
+                                           const double d1, const double d2) {
+  const double ad = a1 - a2, ae = two_diff_err(a1, a2, ad);
+  const double bd = b1 - b2, be = two_diff_err(b1, b2, bd);
+  const double cd = c1 - c2, ce = two_diff_err(c1, c2, cd);
+  const double dd = d1 - d2, de = two_diff_err(d1, d2, dd);
+  const double prod[8][3] = {{ad, bd, 1.0}, {ae, bd, 1.0},
+                             {ad, be, 1.0}, {ae, be, 1.0},
+                             {cd, dd, -1.0}, {ce, dd, -1.0},
+                             {cd, de, -1.0}, {ce, de, -1.0}};
+  double e[32];
+  int n = 0;
+  for (const auto& t : prod) {
+    const double p = t[0] * t[1];
+    n = expansion_grow(e, n, t[2] * p);
+    const double pe = fma(t[0], t[1], -p);
+    if (pe != 0.0) {
+      n = expansion_grow(e, n, t[2] * pe);
+    }
+  }
+  return n == 0 ? 0 : (e[n - 1] > 0.0 ? 1 : -1);
+}
+
 // Sign of a*b - c*d, exact for compressed (integer) inputs: operands are
 // int32-valued coordinates so products fit int64 without rounding.
 template <typename T>
@@ -409,8 +473,12 @@ DEVICE ALWAYS_INLINE bool point_on_segment_exact(const T px, const T py,
   }
   const T dx = px - e0x;
   const T dy = py - e0y;
-  if (orientation_sign_exact(ex, dy, dx, ey) != 0) {
-    return false;  // ex*dy - dx*ey != 0 -> strictly off the line
+  if constexpr (std::is_floating_point<T>::value) {
+    if (cross_sign_exact8(e1x, e0x, py, e0y, px, e0x, e1y, e0y) != 0) {
+      return false;  // ex*dy - dx*ey != 0 -> strictly off the line
+    }
+  } else if (orientation_sign_exact(ex, dy, dx, ey) != 0) {
+    return false;
   }
   const T dot = dx * ex + dy * ey;
   return dot >= T(0) && dot <= m2;
@@ -423,7 +491,7 @@ orientation(double px, double py, double qx, double qy, double rx, double ry) {
   if (tol_zero(val)) {
     // Inside the tolerance band: recover the exact sign (Phase 4.1) rather
     // than snapping to colinear — a point 1e-9 off the line is strictly off.
-    sgn = exact_sign_ad_minus_cd(qy - py, rx - qx, qx - px, ry - qy);
+    sgn = cross_sign_exact8(qy, py, rx, qx, qx, px, ry, qy);
   } else {
     sgn = (val > 0.0) - (val < 0.0);
   }
@@ -790,7 +858,9 @@ DEVICE ALWAYS_INLINE bool point_in_polygon_winding_number(const int8_t* poly,
         // tri.hyp_eps_in/out on the slanted edge.
         const int is_left_sgn =
             tol_zero_template(is_left_val, epsilon)
-                ? orientation_sign_exact(ex, py - e0y, px - e0x, ey)
+                ? (std::is_floating_point<T>::value
+                       ? cross_sign_exact8(e1x, e0x, py, e0y, px, e0x, e1y, e0y)
+                       : orientation_sign_exact(ex, py - e0y, px - e0x, ey))
                 : (is_left_val > T(0) ? 1 : (is_left_val < T(0) ? -1 : 0));
         DEBUG_STMT(printf("Left val %f sgn %d\n",
                           (double)is_left_val,
@@ -811,7 +881,9 @@ DEVICE ALWAYS_INLINE bool point_in_polygon_winding_number(const int8_t* poly,
       // Same filter-then-escalate pattern as the upward branch.
       const int is_left_sgn =
           tol_zero_template(is_left_val, epsilon)
-              ? orientation_sign_exact(ex, py - e0y, px - e0x, ey)
+              ? (std::is_floating_point<T>::value
+                     ? cross_sign_exact8(e1x, e0x, py, e0y, px, e0x, e1y, e0y)
+                     : orientation_sign_exact(ex, py - e0y, px - e0x, ey))
               : (is_left_val > T(0) ? 1 : (is_left_val < T(0) ? -1 : 0));
       DEBUG_STMT(printf("Left val %f sgn %d\n",
                         (double)is_left_val,
