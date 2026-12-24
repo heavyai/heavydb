@@ -4580,7 +4580,45 @@ bool ST_Contains_Polygon_LineString(int8_t* poly_coords,
 // so holed poly1 could never contain anything. The current test:
 // covers(poly2.exterior-ring in poly1's closure, endpoint+midpoint per
 // segment + no proper crossing) AND no hole-ring vertex/midpoint of
-// poly1 strictly inside interior(poly2).
+// poly1 strictly inside interior(poly2) AND no strictly-interior point
+// of a hole ring inside poly2.
+
+// A point strictly inside a simple ring: centroid of the first
+// vertex-neighbor triangle the winding test reports strictly inside.
+// Every simple polygon has an ear, so non-degenerate rings always yield
+// one; zero-area rings return false.
+DEVICE ALWAYS_INLINE bool ring_interior_probe(const int8_t* ring,
+                                              const int64_t ring_num_coords,
+                                              const int32_t ic,
+                                              const int32_t isr,
+                                              const int32_t osr,
+                                              Point2D* probe) {
+  int32_t ring_sizes = static_cast<int32_t>(ring_num_coords / 2);
+  const int64_t nv = ring_num_coords / 2;
+  for (int64_t v = 0; v < nv; v++) {
+    Point2D a = get_point(ring, ((v + nv - 1) % nv) * 2, ic, isr, osr);
+    Point2D b = get_point(ring, v * 2, ic, isr, osr);
+    Point2D c = get_point(ring, ((v + 1) % nv) * 2, ic, isr, osr);
+    const double px = (a.x + b.x + c.x) / 3.0;
+    const double py = (a.y + b.y + c.y) / 3.0;
+    if (point_in_polygon_impl<double, EdgeBehavior::kExcludePointOnEdge>(
+            ring,
+            ring_num_coords * compression_unit_size(ic),
+            &ring_sizes,
+            1,
+            px,
+            py,
+            ic,
+            isr,
+            osr)) {
+      probe->x = px;
+      probe->y = py;
+      return true;
+    }
+  }
+  return false;
+}
+
 EXTENSION_NOINLINE
 bool ST_Contains_Polygon_Polygon(int8_t* poly1_coords,
                                  int64_t poly1_coords_size,
@@ -4607,8 +4645,8 @@ bool ST_Contains_Polygon_Polygon(int8_t* poly1_coords,
   }
 
   // poly2's exterior ring must lie in poly1's closure. For a valid polygon
-  // operand this implies interior containment — no strict-interior hit is
-  // required (an identical or boundary-sharing polygon is contained).
+  // operand this implies interior containment unless the ring coincides
+  // with a hole boundary — handled by the hole-interior probe below.
   const int64_t poly2_exterior_ring_num_coords =
       poly2_num_rings > 0 ? 2 * poly2_ring_sizes[0]
                           : poly2_coords_size / compression_unit_size(ic2);
@@ -4662,6 +4700,28 @@ bool ST_Contains_Polygon_Polygon(int8_t* poly1_coords,
           return false;
         }
         h1 = h2;
+      }
+      // Boundary-coincident intrusion: interior(poly2) can cover a whole
+      // hole while boundary(poly2) stays in closure(poly1) only by running
+      // along the hole ring — every hole vertex and edge midpoint then sits
+      // ON boundary(poly2), invisible to the strict-interior checks above.
+      // interior(poly2) ∩ hole ≠ ∅ forces the entire hole into
+      // interior(poly2), so one strictly-interior probe point of the hole
+      // ring detects it.
+      Point2D probe;
+      if (ring_interior_probe(hole_ring, hole_num_coords, ic1, isr1, osr,
+                              &probe) &&
+          point_in_polygon_impl<double, EdgeBehavior::kIncludePointOnEdge>(
+              poly2_coords,
+              poly2_coords_size,
+              poly2_ring_sizes,
+              poly2_num_rings,
+              probe.x,
+              probe.y,
+              ic2,
+              isr2,
+              osr)) {
+        return false;
       }
       hole_ring += hole_num_coords * compression_unit_size(ic1);
     }
