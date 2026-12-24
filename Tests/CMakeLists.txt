@@ -54,6 +54,8 @@ add_executable(WideDecimalSumStateTest WideDecimalSumStateTest.cpp)
 target_link_libraries(WideDecimalSumStateTest gtest ${CMAKE_THREAD_LIBS_INIT})
 add_test(WideDecimalSumStateTest WideDecimalSumStateTest ${TEST_ARGS})
 list(APPEND SANITY_TEST_PROGRAMS WideDecimalSumStateTest)
+
+include(Unit/UnitTests.cmake)
 # Keep unavailable public-S3 fixture tests named normally in source, but omit
 # them from CTest sanity runs until the fixture access issue is resolved.
 string(CONCAT IMPORT_EXPORT_UNAVAILABLE_S3_FILTER
@@ -93,6 +95,14 @@ endif()
 if(${HEAVYAI_PARTITION} EQUAL 0 OR ${HEAVYAI_PARTITION} EQUAL 1)  # Partition 1
 list(LENGTH SANITY_TEST_PROGRAMS _P1_START_P)
 list(LENGTH SANITY_TESTS _P1_START_T)
+
+##########
+
+########## Unit tests (see Unit/README.md). Fast, no DB; label "unit".
+
+##########
+
+add_unit_test(DateTimeUtilsTest SOURCES Unit/Shared/DateTimeUtilsTest.cpp LIBS Shared)
 
 ##########
 
@@ -346,11 +356,6 @@ add_test(DataRecyclerTest DataRecyclerTest ${TEST_ARGS})
 list(APPEND SANITY_TEST_PROGRAMS DataRecyclerTest)
 
 ##########
-
-add_executable(DateTimeUtilsTest Shared/DateTimeUtilsTest.cpp)
-target_link_libraries(DateTimeUtilsTest gtest Logger Shared ${LLVM_LINKER_FLAGS})
-add_test(DateTimeUtilsTest DateTimeUtilsTest ${TEST_ARGS})
-list(APPEND SANITY_TEST_PROGRAMS DateTimeUtilsTest)
 
 add_executable(WideDecimalTest Shared/WideDecimalTest.cpp
                                ${CMAKE_SOURCE_DIR}/QueryEngine/WideDecimalAverage.cpp)
@@ -1116,7 +1121,13 @@ add_custom_target(init_test_dir
     USES_TERMINAL)
 
 if (ENABLE_INIT_DIR)
-  foreach(PROGRAM ${SANITY_TEST_PROGRAMS} ${SANITY_TEST_BUILD_TARGETS} ${INSANITY_TEST_PROGRAMS})
+  set(_INIT_DIR_PROGRAMS ${SANITY_TEST_PROGRAMS} ${SANITY_TEST_BUILD_TARGETS} ${INSANITY_TEST_PROGRAMS})
+  # Unit tests need no initialized data dir. init_test_dir runs initheavy, i.e. it
+  # builds the whole product, which is what unit tests exist to avoid.
+  if(UNIT_TESTS)
+    list(REMOVE_ITEM _INIT_DIR_PROGRAMS ${UNIT_TESTS})
+  endif()
+  foreach(PROGRAM ${_INIT_DIR_PROGRAMS})
     add_dependencies(${PROGRAM} init_test_dir)
   endforeach()
 endif()
@@ -1132,6 +1143,17 @@ foreach(_n RANGE 1 ${HEAVYAI_MAX_PARTITION})
     set_property(TEST ${PARTITION_${_n}_TEST_PROGRAMS} APPEND PROPERTY LABELS "_partition${_n}_")
   endif()
 endforeach()
+
+# Unit tests (registered with add_unit_test): `ctest -L unit` runs just these.
+# Appended after the assignment above because set_tests_properties replaces labels.
+if(UNIT_TESTS)
+  set_property(TEST ${UNIT_TESTS} APPEND PROPERTY LABELS "unit")
+  add_custom_target(unit_tests_build_only DEPENDS ${UNIT_TESTS})
+  add_custom_target(unit_tests
+      COMMAND ${CMAKE_CTEST_COMMAND} --output-on-failure --label-regex "unit"
+      DEPENDS ${UNIT_TESTS}
+      USES_TERMINAL)
+endif()
 
 add_custom_target(sanity_tests_build_only DEPENDS init_test_dir ${SANITY_TEST_BUILD_TARGETS})
 

@@ -5,7 +5,6 @@
 
 #include "Shared/DateConverters.h"
 #include "Shared/DateTimeParser.h"
-#include "Tests/TestHelpers.h"
 
 #include <gtest/gtest.h>
 #include <string>
@@ -87,17 +86,4 @@ TEST(TIMESTAMPS, OverflowUnderflow) {
     ASSERT_NO_THROW(dateTimeParse<kTIMESTAMP>(value, 6));
     ASSERT_NO_THROW(dateTimeParse<kTIMESTAMP>(value, 9));
   }
-}
-
-int main(int argc, char** argv) {
-  TestHelpers::init_logger_stderr_only(argc, argv);
-  testing::InitGoogleTest(&argc, argv);
-
-  int err{0};
-  try {
-    err = RUN_ALL_TESTS();
-  } catch (const std::exception& e) {
-    LOG(ERROR) << e.what();
-  }
-  return err;
 }
