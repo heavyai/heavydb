@@ -66,6 +66,71 @@ TEST(WideDecimalAvg, MergeCountsRowsNotPartials) {
   EXPECT_EQ(47u, out[5]);
 }
 
+TEST(WideDecimalSum, GroupedNarrowAddsToExistingWidePartial) {
+  // A prior wide row contributed 2^192. Borrow and carry through three limbs
+  // in each direction, then check cancellation, a present zero and a NULL.
+  for (const bool avg : {false, true}) {
+    std::array<uint64_t, 6> slots{0, 0, 0, 1, 1, 47};
+    auto add = [&](int64_t coeff, bool valid) {
+      const auto update = avg ? agg_grouped_decimal_avg_i64 : agg_grouped_decimal_sum_i64;
+      auto* d = slots.data();
+      update(d, d + 1, d + 2, d + 3, d + 4, uint64_t(coeff), valid, 32);
+    };
+    add(-1, true);
+    const std::array<uint64_t, 6> borrowed{
+        UINT64_MAX, UINT64_MAX, UINT64_MAX, 0, avg ? 2u : 1u, 47};
+    EXPECT_EQ(borrowed, slots);
+    add(1, true);
+    add(-9, true);
+    add(9, true);
+    add(0, true);
+    add(57, false);
+    const std::array<uint64_t, 6> restored{0, 0, 0, 1, avg ? 6u : 1u, 47};
+    EXPECT_EQ(restored, slots);
+  }
+}
+
+TEST(WideDecimalSum, GroupedNarrowAndWideUpdatesShareOneDestination) {
+  constexpr unsigned repeats = 513;
+  for (const bool avg : {false, true}) {
+    // Start at 2^128 - 3. Every pair of workers adds +1 using narrow
+    // inputs (-1, 2) and +1 using wide inputs (2^128, 1 - 2^128).
+    std::array<uint64_t, 6> slots{UINT64_MAX - 2, UINT64_MAX, 0, 0, 1, 47};
+    const auto narrow = avg ? agg_grouped_decimal_avg_i64 : agg_grouped_decimal_sum_i64;
+    const auto wide = avg ? merge_wide_decimal_avg_shared : merge_wide_decimal_sum_shared;
+    std::array<std::thread, 4> workers;
+    std::atomic<unsigned> ready{0};
+    for (unsigned i = 0; i < workers.size(); ++i) {
+      workers[i] = std::thread([&, odd = i % 2] {
+        auto* d = slots.data();
+        ++ready;
+        while (ready != workers.size()) {
+          std::this_thread::yield();
+        }
+        for (unsigned j = 0; j < repeats; ++j) {
+          narrow(d, d + 1, d + 2, d + 3, d + 4, odd ? 2 : UINT64_MAX, 1, 32);
+          wide(d,
+               d + 1,
+               d + 2,
+               d + 3,
+               d + 4,
+               odd,
+               0,
+               odd ? UINT64_MAX : 1,
+               odd ? UINT64_MAX : 0,
+               1);
+        }
+      });
+    }
+    for (auto& worker : workers) {
+      worker.join();
+    }
+    const std::array<uint64_t, 6> expected{
+        4 * repeats - 3, 0, 1, 0, avg ? 8 * repeats + 1 : 1, 47};
+    EXPECT_EQ(expected, slots);
+  }
+}
+
 TEST(WideDecimalAvg, SharedUpdatesPreserveCarriesAndWeights) {
   constexpr size_t writers = 4, updates = 257;
   std::array<std::array<uint64_t, 3>, 5> cols{};
