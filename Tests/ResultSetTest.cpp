@@ -1547,6 +1547,33 @@ TEST(ColumnarResults, DenseScalarTableFunctionAliasesMatchingArena) {
   }
 }
 
+TEST(Sort, OffsetWithoutLimitKeepsTheSortedSuffix) {
+  auto qr = QR::get();
+  qr->runDDLStatement("CREATE TABLE sorted_suffix (id INT NOT NULL);");
+  ScopeGuard cleanup = [qr] { qr->runDDLStatement("DROP TABLE sorted_suffix;"); };
+  qr->runSQL("INSERT INTO sorted_suffix VALUES (5),(4),(6),(3),(1),(2);",
+             ExecutorDeviceType::CPU);
+  for (const auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    const auto check = [&](const std::string& order, const std::vector<int64_t>& ids) {
+      SCOPED_TRACE(order);
+      const auto rows = qr->runSQL("SELECT id FROM sorted_suffix " + order + ";", dt);
+      ASSERT_EQ(ids.size(), rows->rowCount());
+      for (const auto id : ids) {
+        const auto row = rows->getNextRow(false, false);
+        ASSERT_EQ(1u, row.size());
+        EXPECT_EQ(id, TestHelpers::v<int64_t>(row.front()));
+      }
+      EXPECT_TRUE(rows->getNextRow(false, false).empty());
+    };
+    check("ORDER BY id OFFSET 2", {3, 4, 5, 6});
+    check("ORDER BY id DESC OFFSET 5", {1});
+    check("GROUP BY id ORDER BY id DESC OFFSET 2", {4, 3, 2, 1});
+    check("ORDER BY id OFFSET 6", {});
+    check("ORDER BY id LIMIT 2 OFFSET 2", {3, 4});
+  }
+}
+
 TEST(ColumnarResults, SelectedColumnAfterSortedLimitOffset) {
   const auto direct = g_enable_direct_columnarization;
   ScopeGuard restore = [&] { g_enable_direct_columnarization = direct; };
