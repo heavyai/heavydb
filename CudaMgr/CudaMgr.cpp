@@ -260,7 +260,7 @@ void CudaMgr::copyHostToDeviceDirect(int8_t* device_ptr,
     // copy also runs at full DMA bandwidth (pageable sources get internally
     // staged by the driver anyway), and the block is released back to the
     // pool once its recorded event completes on the stream.
-    auto* block = acquireStagingBlock(num_bytes);
+    auto* block = acquireStagingBlock(num_bytes, device_num);
     memcpy(block->ptr, host_ptr, num_bytes);
     checkError(cuMemcpyHtoDAsync(reinterpret_cast<CUdeviceptr>(device_ptr),
                                block->ptr,
@@ -1204,9 +1204,27 @@ void CudaMgr::fillDeviceProperties() {
   min_num_mps_for_all_devices = computeMinNumMPsForAllDevices();
 }
 
-CudaMgr::StagingBlock* CudaMgr::acquireStagingBlock(const size_t num_bytes) {
+CudaMgr::StagingBlock* CudaMgr::acquireStagingBlock(const size_t num_bytes,
+                                                    const int device_num) {
   std::lock_guard<std::mutex> lock(staging_mutex_);
+  const auto target_ctx = device_contexts_[device_num];
   reclaimCompletedStaging();
+  // cuEventRecord fails with CUDA_ERROR_INVALID_HANDLE when the event and the
+  // stream belong to different contexts, so a pooled block migrating to
+  // another device gets its event re-created under the target context.
+  auto ensure_event_ctx = [target_ctx](StagingBlock* block) {
+    if (block->ctx == target_ctx) {
+      return;
+    }
+    checkError(cuCtxPushCurrent(target_ctx));
+    if (block->event) {
+      checkError(cuEventDestroy(block->event));
+    }
+    checkError(cuEventCreate(&block->event, CU_EVENT_DISABLE_TIMING));
+    CUcontext popped = nullptr;
+    checkError(cuCtxPopCurrent(&popped));
+    block->ctx = target_ctx;
+  };
   // smallest free block that fits
   auto it = staging_free_.lower_bound(num_bytes);
   if (it != staging_free_.end()) {
@@ -1215,12 +1233,13 @@ CudaMgr::StagingBlock* CudaMgr::acquireStagingBlock(const size_t num_bytes) {
     if (it->second.empty()) {
       staging_free_.erase(it);
     }
+    ensure_event_ctx(block);
     return block;
   }
-  auto* block = new StagingBlock{nullptr, num_bytes, nullptr};
+  auto* block = new StagingBlock{nullptr, num_bytes, nullptr, nullptr};
   checkError(
       cuMemHostAlloc(reinterpret_cast<void**>(&block->ptr), num_bytes, CU_MEMHOSTALLOC_PORTABLE));
-  checkError(cuEventCreate(&block->event, CU_EVENT_DISABLE_TIMING));
+  ensure_event_ctx(block);
   return block;
 }
 
@@ -1231,8 +1250,18 @@ void CudaMgr::queueStagingBlock(StagingBlock* block) {
 
 void CudaMgr::reclaimCompletedStaging() {
   for (auto it = staging_pending_.begin(); it != staging_pending_.end();) {
-    if (cuEventQuery((*it)->event) == CUDA_SUCCESS) {
-      staging_free_[(*it)->size].push_back(*it);
+    auto* block = *it;
+    // Query under the event's owning context — the calling thread's current
+    // context may be a different device. A block whose context is already
+    // gone stays pending until teardown frees it.
+    bool completed = false;
+    if (block->ctx && cuCtxPushCurrent(block->ctx) == CUDA_SUCCESS) {
+      completed = (cuEventQuery(block->event) == CUDA_SUCCESS);
+      CUcontext popped = nullptr;
+      cuCtxPopCurrent(&popped);
+    }
+    if (completed) {
+      staging_free_[block->size].push_back(block);
       it = staging_pending_.erase(it);
     } else {
       ++it;
@@ -1243,7 +1272,14 @@ void CudaMgr::reclaimCompletedStaging() {
 void CudaMgr::freeAllStagingBlocks() {
   std::lock_guard<std::mutex> lock(staging_mutex_);
   auto free_block = [](StagingBlock* block) {
-    cuEventDestroy(block->event);
+    // Best effort: the owning context may already be torn down, in which case
+    // the event dies with it and only the host allocation still needs free.
+    if (block->event && block->ctx &&
+        cuCtxPushCurrent(block->ctx) == CUDA_SUCCESS) {
+      cuEventDestroy(block->event);
+      CUcontext popped = nullptr;
+      cuCtxPopCurrent(&popped);
+    }
     cuMemFreeHost(block->ptr);
     delete block;
   };

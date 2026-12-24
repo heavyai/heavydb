@@ -394,8 +394,12 @@ class CudaMgr {
     int8_t* ptr;
     size_t size;
     CUevent event;
+    // cuEventRecord requires the event and the target stream to belong to the
+    // same context, so ctx tracks which device's context owns `event` — a
+    // pooled block migrating to another device gets its event re-created.
+    CUcontext ctx;
   };
-  StagingBlock* acquireStagingBlock(const size_t num_bytes);
+  StagingBlock* acquireStagingBlock(const size_t num_bytes, const int device_num);
   void queueStagingBlock(StagingBlock* block);
   void reclaimCompletedStaging();
   void freeAllStagingBlocks();
