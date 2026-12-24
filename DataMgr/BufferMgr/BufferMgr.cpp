@@ -102,22 +102,26 @@ void BufferMgr::reinit() {
 void BufferMgr::clear() {
   clearChunks();
   // Segments detached by deleteBuffersWithPrefix are not in the chunk index, so
-  // their buffers are not freed by clearChunks. Callers hold slab_mutex_.
+  // their buffers are not freed by clearChunks. Pinned ones keep their buffer
+  // for their pin holders, matching the pending-delete sweep in clearSlabs;
+  // deleting a pinned buffer would free memory out from under an in-flight
+  // user. Callers hold slab_mutex_.
+  auto free_unpinned_pending_delete_buffer = [](BufferSeg& seg) {
+    auto* buffer = seg.getBuffer();
+    if (seg.pending_delete && buffer && buffer->getPinCount() < 1) {
+      delete buffer;
+      seg.setBuffer(nullptr);
+    }
+  };
   for (auto& segment_list : slab_segments_) {
     for (auto& seg : segment_list) {
-      if (seg.pending_delete && seg.getBuffer()) {
-        delete seg.getBuffer();
-        seg.setBuffer(nullptr);
-      }
+      free_unpinned_pending_delete_buffer(seg);
     }
   }
   {
     std::lock_guard<std::mutex> unsized_segs_lock(unsized_segs_mutex_);
     for (auto& seg : unsized_segs_) {
-      if (seg.pending_delete && seg.getBuffer()) {
-        delete seg.getBuffer();
-        seg.setBuffer(nullptr);
-      }
+      free_unpinned_pending_delete_buffer(seg);
     }
   }
   clearSlabContainers();
@@ -733,11 +737,23 @@ void BufferMgr::deleteBuffersWithPrefix(const ChunkKey& key_prefix, const bool) 
 
   for (const auto& chunk_key : chunk_keys_to_delete) {
     std::lock_guard<std::mutex> chunk_lock(getChunkMutex(chunk_key));
+    // Resolve and flag the segment under slab_mutex_ (chunk -> slab is the
+    // established order; getBuffer/fetchBuffer/putBuffer take slab_mutex_
+    // while holding their chunk lock). Segment free and reuse via
+    // removeSegment/findFreeBufferInSlab/evict run under slab_mutex_ without
+    // the chunk lock, so without it a resolved iterator can name a segment
+    // node that is freed and reused for a different chunk before the
+    // pending_delete write lands.
+    std::unique_lock<std::shared_mutex> slab_lock(slab_mutex_);
     auto buffer_it = getChunkSegment(chunk_key);
     if (buffer_it.has_value()) {
       auto buffer = buffer_it.value()->getBuffer();
       CHECK(buffer) << show_chunk(chunk_key);
       if (buffer->getPinCount() == 0) {
+        // deleteBufferUnlocked acquires slab_mutex_ itself and shared_mutex is
+        // not recursive; the chunk lock still serializes against other
+        // key-based deletes.
+        slab_lock.unlock();
         deleteBufferUnlocked(chunk_key);
       } else {
         // Keep the buffer alive for its current user, but remove its chunk key so a

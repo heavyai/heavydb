@@ -101,6 +101,8 @@ struct BufferSeg {
   // prefix delete while the buffer was still pinned: the segment (and its buffer)
   // stays alive for the current pin holder but must never be re-indexed or used to
   // resolve the key, which may already belong to a newer generation.
+  // Guarded by BufferMgr::slab_mutex_: all reads and writes happen while the
+  // slab lock is held so the flag is serialized with segment free/reuse.
   bool pending_delete;
 
  private:
