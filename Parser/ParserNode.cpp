@@ -4612,7 +4612,7 @@ void InsertIntoTableAsSelectStmt::populateData(QueryStateProxy query_state_proxy
             }
           } else {
             for (idx = start; idx < end; ++idx) {
-              single_threaded_value_converter(idx, end, num_cols, stop_convert);
+              single_threaded_value_converter(idx, block_end, num_cols, stop_convert);
               if (stop_convert) {
                 break;
               }
