@@ -612,6 +612,10 @@ FileInfo* CachingFileMgr::evictMetadataPages() {
   while (!file_info) {
     auto key_to_evict = evict_chunk_or_fail(table_evict_alg_);
     auto [db_id, tb_id] = get_table_prefix(key_to_evict);
+    // Chunks that stay cached (pin-busy) or stay alive holding pages (detached
+    // while pinned) leave the table partially resident: its key must go back
+    // on the eviction queue and its serialized wrapper must be kept.
+    bool table_has_survivors = false;
     {
       const auto keys = getKeysForTable(db_id, tb_id);
       for (const auto& key : keys) {
@@ -626,12 +630,14 @@ FileInfo* CachingFileMgr::evictMetadataPages() {
         // place; the rest of the table still evicts.
         auto pin_lock = buf->tryLockPinMutex();
         if (!pin_lock.owns_lock()) {
+          table_has_survivors = true;
           continue;
         }
         if (buf->getPinCount() > 0) {
           // Buffer in use: detach still drops the index entry, but its pages are
           // reclaimed asynchronously at unPin and cannot back this eviction.
           deleteBufferUnlocked(chunk_it);
+          table_has_survivors = true;
           continue;
         }
         if (!file_info) {
@@ -660,8 +666,15 @@ FileInfo* CachingFileMgr::evictMetadataPages() {
       table_evict_alg_.touchChunk(key_to_evict);
       continue;
     }
-    // Serialized datawrappers require metadata to be in the cache.
-    deleteWrapperFile(db_id, tb_id);
+    if (table_has_survivors) {
+      // Surviving chunks still hold live page mappings described by the
+      // table's serialized wrapper; requeue the key so they remain reachable
+      // by future evictions and keep the wrapper file.
+      table_evict_alg_.touchChunk(key_to_evict);
+    } else {
+      // Serialized datawrappers require metadata to be in the cache.
+      deleteWrapperFile(db_id, tb_id);
+    }
   }
   CHECK(file_info) << "FileInfo with freed page not found";
   return file_info;
