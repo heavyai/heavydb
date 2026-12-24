@@ -104,6 +104,7 @@ set(query_engine_source_files
   RelAlgExecutor.cpp
   RelAlgTranslator.cpp
   RelAlgTranslatorGeo.cpp
+  S2Covering.cpp
   RelAlgOptimizer.cpp
   ResultSet.cpp
   ResultSetBuilder.cpp
@@ -265,6 +266,7 @@ if(ENABLE_SYSTEM_TFS)
   list(APPEND query_engine_source_files ${CMAKE_CURRENT_SOURCE_DIR}/TableFunctions/SystemFunctions/Shared/TableFunctionsStats.cpp)
   list(APPEND query_engine_source_files ${CMAKE_CURRENT_SOURCE_DIR}/TableFunctions/SystemFunctions/Shared/NullRowsRemoval.cpp)
   list(APPEND TABLE_FUNCTION_HEADERS ${CMAKE_CURRENT_SOURCE_DIR}/TableFunctions/SystemFunctions/GeoRasterTableFunctions.hpp)
+  list(APPEND TABLE_FUNCTION_HEADERS ${CMAKE_CURRENT_SOURCE_DIR}/TableFunctions/SystemFunctions/GeoSetOpsTableFunctions.hpp)
   list(APPEND TABLE_FUNCTION_HEADERS ${CMAKE_CURRENT_SOURCE_DIR}/TableFunctions/SystemFunctions/Graph/GraphTableFunctions.hpp)
   list(APPEND TABLE_FUNCTION_HEADERS ${CMAKE_CURRENT_SOURCE_DIR}/TableFunctions/SystemFunctions/SessionizeTableFunctions.hpp)
   list(APPEND TABLE_FUNCTION_HEADERS ${CMAKE_CURRENT_SOURCE_DIR}/TableFunctions/SystemFunctions/SimilarityTableFunctions.hpp)
