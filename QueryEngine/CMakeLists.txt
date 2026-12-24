@@ -364,7 +364,7 @@ if(ENABLE_OMNIVERSE_CONNECTOR)
 endif()
 
 add_custom_command(
-  DEPENDS RuntimeFunctions.h RuntimeFunctions.cpp GeoOpsRuntime.cpp DecodersImpl.h JoinHashTable/Runtime/JoinHashTableQueryRuntime.cpp ${CMAKE_SOURCE_DIR}/Utils/StringLike.cpp GroupByRuntime.cpp TopKRuntime.cpp ${CMAKE_SOURCE_DIR}/Geospatial/Utm.h ${SHARED_SQL_TYPES_H_AND_DEPS}
+  DEPENDS RuntimeFunctions.h RuntimeFunctions.cpp GeoFlatBufferRuntime.cpp GeoOpsRuntime.cpp DecodersImpl.h JoinHashTable/Runtime/JoinHashTableQueryRuntime.cpp ${CMAKE_SOURCE_DIR}/Utils/StringLike.cpp GroupByRuntime.cpp TopKRuntime.cpp ${CMAKE_SOURCE_DIR}/Geospatial/Utm.h ${SHARED_SQL_TYPES_H_AND_DEPS}
           WideDecimalCast.h WideDecimalSumRuntime.h WideDecimalSumState.h ${CMAKE_SOURCE_DIR}/Shared/WideDecimal.h
           WideDecimalExtremaRuntime.h WideDecimalExtremaState.h
   OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/RuntimeFunctions.bc
