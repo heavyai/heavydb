@@ -1089,6 +1089,45 @@ DEVICE ALWAYS_INLINE bool polygon_rings_properly_crossed_by_line(
   return false;
 }
 
+// Reports whether the open interior of segment a->b reaches the polygon's
+// interior. Probes dyadic interior fractions (1/2, then 1/4,3/4, then
+// eighths, sixteenths): a segment that grazes the boundary at isolated
+// sample points — e.g. transit through a reflex vertex at its midpoint —
+// still finds strictly-interior points on either side, while a segment
+// running along the boundary returns false at every probe. Called only
+// when vertex/midpoint probes found no strict-interior hit.
+DEVICE ALWAYS_INLINE bool segment_reaches_interior(
+    const int8_t* poly_coords,
+    const int64_t poly_coords_size,
+    const int32_t* poly_ring_sizes,
+    const int64_t poly_num_rings,
+    const double ax,
+    const double ay,
+    const double bx,
+    const double by,
+    const int32_t ic1,
+    const int32_t isr1,
+    const int32_t osr) {
+  for (int64_t d = 2; d <= 16; d *= 2) {
+    for (int64_t k = 1; k < d; k += 2) {
+      const double t = static_cast<double>(k) / static_cast<double>(d);
+      if (point_in_polygon_impl<double, EdgeBehavior::kExcludePointOnEdge>(
+              poly_coords,
+              poly_coords_size,
+              poly_ring_sizes,
+              poly_num_rings,
+              ax + t * (bx - ax),
+              ay + t * (by - ay),
+              ic1,
+              isr1,
+              osr)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 // The curve lies in the polygon's closure: every vertex is inside or on the
 // boundary (holes-aware), and no segment properly crosses a ring edge.
 // interior_hit reports whether the curve also reaches the strict interior —
@@ -1167,16 +1206,17 @@ bool polygon_covers_linestring(const int8_t* poly_coords,
               osr)) {
         return false;
       }
-      if (!hit && point_in_polygon_impl<double, EdgeBehavior::kExcludePointOnEdge>(
-                      poly_coords,
-                      poly_coords_size,
-                      poly_ring_sizes,
-                      poly_num_rings,
-                      mx,
-                      my,
-                      ic1,
-                      isr1,
-                      osr)) {
+      if (!hit && segment_reaches_interior(poly_coords,
+                                           poly_coords_size,
+                                           poly_ring_sizes,
+                                           poly_num_rings,
+                                           l1.x,
+                                           l1.y,
+                                           l2.x,
+                                           l2.y,
+                                           ic1,
+                                           isr1,
+                                           osr)) {
         hit = true;
       }
     }
@@ -2524,7 +2564,7 @@ DEVICE ALWAYS_INLINE double distance_point_polygon(int8_t* p,
   auto exterior_ring_coords_size = exterior_ring_num_coords * compression_unit_size(ic2);
 
   Point2D pt = get_point(p, 0, ic1, isr1, osr);
-  if (!polygon_contains_point(
+  if (!point_in_polygon_winding_number<double, EdgeBehavior::kIncludePointOnEdge>(
           poly, exterior_ring_num_coords, pt.x, pt.y, ic2, isr2, osr)) {
     // Outside the exterior ring
     return ST_Distance_Point_ClosedLineString(
@@ -2538,7 +2578,7 @@ DEVICE ALWAYS_INLINE double distance_point_polygon(int8_t* p,
     auto interior_ring_num_coords = poly_ring_sizes[r] * 2;
     auto interior_ring_coords_size =
         interior_ring_num_coords * compression_unit_size(ic2);
-    if (polygon_contains_point(
+    if (point_in_polygon_winding_number<double, EdgeBehavior::kIncludePointOnEdge>(
             poly, interior_ring_num_coords, pt.x, pt.y, ic2, isr2, osr)) {
       // Inside an interior ring
       return ST_Distance_Point_ClosedLineString(p,
