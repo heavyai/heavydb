@@ -506,10 +506,13 @@ extern "C" RUNTIME_EXPORT bool Geos_Wkb_Wkb_RelatePattern(
     int8_t* pattern,
     bool* result) {
 #ifndef __CUDACC__
+  // NULL in -> NULL out: a null geo arg or a null pattern yields a null
+  // predicate row rather than an error.
   if (is_null_geo_input(
           arg1_type, arg1_coords, arg1_coords_size, arg1_ic) ||
       is_null_geo_input(
-          arg2_type, arg2_coords, arg2_coords_size, arg2_ic)) {
+          arg2_type, arg2_coords, arg2_coords_size, arg2_ic) ||
+      !pattern) {
     set_null_geo_predicate_result(result);
     return true;
   }
@@ -552,7 +555,7 @@ extern "C" RUNTIME_EXPORT bool Geos_Wkb_Wkb_RelatePattern(
   }
   auto* g1 = GEOSGeomFromWKB_buf_r(context, wkb1_ptr.get(), wkb1_size);
   auto* g2 = GEOSGeomFromWKB_buf_r(context, wkb2_ptr.get(), wkb2_size);
-  if (g1 && g2 && pattern) {
+  if (g1 && g2) {
     const char match =
         GEOSRelatePattern_r(context, g1, g2, reinterpret_cast<const char*>(pattern));
     if (match == 0 || match == 1) {
