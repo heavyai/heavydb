@@ -59,6 +59,7 @@ class RankedBitmapJoinHashTable : public HashJoin {
     int64_t lower_bound{0};
     bool has_upper_bound{false};
     bool upper_bound_inclusive{false};
+    bool preserve_integer_min{false};
     int64_t upper_bound{0};
   };
 
