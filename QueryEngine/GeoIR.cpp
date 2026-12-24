@@ -29,6 +29,24 @@ ArrayLoadCodegen CodeGenerator::codegenGeoArrayLoadAndNullcheck(llvm::Value* byt
   const bool is_nullable = !ti.get_notnull();
   CHECK(ti.get_type() == kPOINT);  // TODO: lift this
 
+  if (ti.usesFlatBuffer()) {
+    // Flatbuffer-encoded point (e.g. table function output): slot 0 coords
+    auto fb_arr_buf = cgen_state->emitExternalCall(
+        "flatbuffer_geo_buff",
+        llvm::Type::getInt8PtrTy(cgen_state->context_),
+        {key.first, key.second, cgen_state->llInt(int64_t(0))});
+    llvm::Value* fb_is_null{nullptr};
+    if (is_nullable) {
+      fb_is_null = cgen_state->emitExternalCall(
+          "flatbuffer_geo_is_null",
+          llvm::Type::getInt1Ty(cgen_state->context_),
+          {key.first, key.second});
+    }
+    ArrayLoadCodegen arr_load{fb_arr_buf, nullptr, fb_is_null};
+    cgen_state->array_load_cache_.insert(std::make_pair(key, arr_load));
+    return arr_load;
+  }
+
   auto pt_arr_buf =
       cgen_state->emitExternalCall("array_buff",
                                    llvm::Type::getInt8PtrTy(cgen_state->context_),
@@ -48,6 +66,15 @@ std::vector<llvm::Value*> CodeGenerator::codegenGeoColumnVar(
     const Analyzer::GeoColumnVar* geo_col_var,
     const bool fetch_columns,
     const CompilationOptions& co) {
+  const auto& ti = geo_col_var->get_type_info();
+  if (ti.usesFlatBuffer()) {
+    // flatbuffer-backed geo operand (e.g. table function output): the whole
+    // geometry lives in a single column stream — emit it directly rather
+    // than generating physical column vars which don't exist for this column
+    const auto col_var = Analyzer::ColumnVar(
+        ti, geo_col_var->getColumnKey(), geo_col_var->get_rte_idx());
+    return codegen(&col_var, fetch_columns, co);
+  }
   auto generate_column_lvs = [this, geo_col_var, &co](const int column_id) {
     auto column_key = geo_col_var->getColumnKey();
     column_key.column_id = column_id;
@@ -62,7 +89,6 @@ std::vector<llvm::Value*> CodeGenerator::codegenGeoColumnVar(
     return lv_vec;
   };
 
-  const auto& ti = geo_col_var->get_type_info();
   switch (ti.get_type()) {
     case kPOINT:
     case kLINESTRING:
@@ -160,10 +186,10 @@ std::vector<llvm::Value*> CodeGenerator::codegenGeoOperator(
   std::vector<llvm::Value*> load_lvs;
   std::vector<llvm::Value*> pos_lvs;
   for (size_t i = 0; i < op_codegen->size(); i++) {
-    auto intermediate_lvs =
-        codegen(op_codegen->getOperand(i), /*fetch_columns=*/true, co);
+    const auto operand = op_codegen->getOperand(i);
+    auto intermediate_lvs = codegen(operand, /*fetch_columns=*/true, co);
     load_lvs.insert(load_lvs.end(), intermediate_lvs.begin(), intermediate_lvs.end());
-    pos_lvs.push_back(posArg(op_codegen->getOperand(i)));
+    pos_lvs.push_back(posArg(operand));
   }
 
   auto [arg_lvs, null_lv] = op_codegen->codegenLoads(load_lvs, pos_lvs, cgen_state_);
@@ -238,7 +264,17 @@ std::vector<llvm::Value*> CodeGenerator::codegenGeoUOper(
     return codegenGeosPredicateCall(func, argument_list, co);
   }
 
-  if (geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kCONVEXHULL) {
+  if (geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kCONVEXHULL ||
+      geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kBOUNDARY ||
+      geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kPOINTONSURFACE ||
+      geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kENVELOPE ||
+      geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kEXTERIORRING ||
+      geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kMAKEVALID ||
+      geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kUNARYUNION ||
+      geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kLINEMERGE ||
+      geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kPOLYGONIZE ||
+      geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kCOLLECTIONEXTRACT ||
+      geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kREVERSE) {
     func += "_double"s;  // Use same interface as ST_ConcaveHull, with a dummy double
 
     // Insert that dummy double arg
@@ -247,8 +283,12 @@ std::vector<llvm::Value*> CodeGenerator::codegenGeoUOper(
     auto result_srid = cgen_state_->llInt(geo_expr->get_type_info().get_output_srid());
 
     static constexpr bool kNeedsGeos = true;
-    return codegenGeoConstructorCall(
-        func, kMULTIPOLYGON, kNeedsGeos, argument_list, result_srid, co);
+    return codegenGeoConstructorCall(func,
+                                     geo_expr->get_type_info().get_type(),
+                                     kNeedsGeos,
+                                     argument_list,
+                                     result_srid,
+                                     co);
   }
 
   throw std::runtime_error("Unsupported unary geo operation.");
@@ -271,6 +311,29 @@ std::vector<llvm::Value*> CodeGenerator::codegenGeoBinOper(
   // Basic set of arguments is currently common to all Geos_* func invocations:
   // op kind, type of the first geo arg0, geo arg0 components
   std::string func = "Geos_Wkb"s;
+  if (geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kMAKEENVELOPE) {
+    // Scalar-args ctor (ST_MakeEnvelope runtime bounds): args0 carries the
+    // four doubles — no geo (ptr,size) marshalling. Geos_4d's ABI is
+    // (op, x1,y1,x2,y2, srid_in, result slots..., result_srid, declared).
+    func = "Geos_4d"s;
+    argument_list.insert(
+        argument_list.begin(),
+        cgen_state_->llInt(static_cast<int>(geo_expr->getOp())));
+    argument_list.insert(
+        argument_list.end(),
+        cgen_state_->llInt(geo_expr->get_type_info().get_input_srid()));
+    auto result_srid =
+        cgen_state_->llInt(geo_expr->get_type_info().get_output_srid());
+    // needs_geos=true even though Geos_4d calls no GEOS API: the flag gates
+    // linking GeosRuntime.bc (where Geos_4d and fromWkb live) into the query
+    // module — with false the extern is an unresolved symbol at JIT.
+    return codegenGeoConstructorCall(func,
+                                     geo_expr->get_type_info().get_type(),
+                                     /* needs_geos = */ true,
+                                     argument_list,
+                                     result_srid,
+                                     co);
+  }
   if (geo_expr->getTypeInfo0().transforms() || geo_expr->get_type_info().transforms()) {
     // If there is a transform on the argument and/or on the result of the operation,
     // verify that the argument's output srid is equal to result's input srid
@@ -306,15 +369,45 @@ std::vector<llvm::Value*> CodeGenerator::codegenGeoBinOper(
       argument_list.end(),
       cgen_state_->llInt(static_cast<int>(geo_expr->getTypeInfo0().get_output_srid())));
 
-  auto arg1_list = codegenGeoArgs(geo_expr->getArgs1(), co);
+  // ST_Relate carries its DE-9IM pattern as a trailing string-literal
+  // constant in args1 — peel it off before geo codegen (codegenGeoArgs
+  // cannot handle string exprs) and re-append it below as an embedded
+  // global string constant.
+  std::vector<std::shared_ptr<Analyzer::Expr>> args1_geo = geo_expr->getArgs1();
+  std::string relate_pattern;
+  if (geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kRELATE) {
+    CHECK_GE(args1_geo.size(), size_t(1));
+    const auto pattern_const =
+        dynamic_cast<const Analyzer::Constant*>(args1_geo.back().get());
+    CHECK(pattern_const) << "ST_Relate pattern must be a string literal";
+    CHECK(pattern_const->get_constval().stringval);
+    relate_pattern = *pattern_const->get_constval().stringval;
+    args1_geo.pop_back();
+  }
+  auto arg1_list = codegenGeoArgs(args1_geo, co);
 
+  const bool is_binary_scalar =
+      geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kLINELOCATEPOINT;
+  const bool is_binary_predicate =
+      geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kEQUALS ||
+      geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kTOUCHES ||
+      geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kCROSSES ||
+      geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kOVERLAPS ||
+      geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kCOVERS ||
+      geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kCOVEREDBY ||
+      geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kRELATE;
   if (geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kDIFFERENCE ||
       geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kINTERSECTION ||
       geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kUNION ||
-      geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kEQUALS) {
+      geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kSYMDIFFERENCE ||
+      geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kCOLLECT ||
+      is_binary_predicate || is_binary_scalar) {
     func += "_Wkb"s;
-    if (geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kEQUALS) {
+    if (is_binary_predicate) {
       func += "_Predicate"s;
+    }
+    if (is_binary_scalar) {
+      func += "_Scalar"s;
     }
     // Prepend arg1 geo SQLType
     arg1_list.insert(
@@ -336,9 +429,29 @@ std::vector<llvm::Value*> CodeGenerator::codegenGeoBinOper(
     // Append geo expr output srid
     arg1_list.insert(arg1_list.end(),
                      cgen_state_->llInt(geo_expr->getTypeInfo1().get_output_srid()));
-  } else if (geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kBUFFER) {
+  } else if (geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kBUFFER ||
+             geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kINTERIORRINGN ||
+             geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kSIMPLIFY ||
+             geo_expr->getOp() ==
+                 Geospatial::GeoBase::GeoOp::kSIMPLIFYPRESERVETOPOLOGY ||
+             geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kROTATE ||
+             geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kSNAPTOGRID ||
+             geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kEXPAND ||
+             geo_expr->getOp() ==
+                 Geospatial::GeoBase::GeoOp::kLINEINTERPOLATEPOINT ||
+             geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kGEOMETRYN ||
+             geo_expr->getOp() ==
+                 Geospatial::GeoBase::GeoOp::kCOLLECTIONEXTRACT) {
     // Extra argument in this case is double
     func += "_double"s;
+  } else if (geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kTRANSLATE ||
+             geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kSCALE) {
+    // Two double scalar args, packed into args1 by the translator — they
+    // codegen as consecutive doubles matching the runtime ABI.
+    func += "_double_double"s;
+  } else if (geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kAFFINE) {
+    // Six double matrix params (a,b,c,d,e,f), packed into args1.
+    func += "_affine"s;
   } else if (geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kCONCAVEHULL) {
 #if (GEOS_VERSION_MAJOR > 3) || (GEOS_VERSION_MAJOR == 3 && GEOS_VERSION_MINOR >= 11)
     // Extra argument in this case is double
@@ -353,16 +466,34 @@ std::vector<llvm::Value*> CodeGenerator::codegenGeoBinOper(
   // Append arg1 to the list
   argument_list.insert(argument_list.end(), arg1_list.begin(), arg1_list.end());
 
-  // Deal with binary geo predicates
-  if (geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kEQUALS) {
+  if (geo_expr->getOp() == Geospatial::GeoBase::GeoOp::kRELATE) {
+    // Dedicated runtime entry carrying the pattern cstring before the
+    // result pointer (the suffix chain would give Geos_Wkb_Wkb_Predicate,
+    // whose ABI has no pattern slot).
+    func = "Geos_Wkb_Wkb_RelatePattern"s;
+    argument_list.emplace_back(cgen_state_->addStringConstant(relate_pattern));
     return codegenGeosPredicateCall(func, argument_list, co);
+  }
+
+  // Deal with binary geo predicates
+  if (is_binary_predicate) {
+    return codegenGeosPredicateCall(func, argument_list, co);
+  }
+
+  // geo x geo -> scalar ops (ST_LineLocatePoint fraction)
+  if (is_binary_scalar) {
+    return codegenGeosScalarCall(func, argument_list, co);
   }
 
   auto result_srid = cgen_state_->llInt(geo_expr->get_type_info().get_output_srid());
 
   static constexpr bool kNeedsGeos = true;
-  return codegenGeoConstructorCall(
-      func, kMULTIPOLYGON, kNeedsGeos, argument_list, result_srid, co);
+  return codegenGeoConstructorCall(func,
+                                   geo_expr->get_type_info().get_type(),
+                                   kNeedsGeos,
+                                   argument_list,
+                                   result_srid,
+                                   co);
 }
 
 std::vector<llvm::Value*> CodeGenerator::codegenGeoH3Oper(
@@ -411,6 +542,48 @@ std::vector<llvm::Value*> CodeGenerator::codegenGeoArgs(
       continue;
     }
     if (arg_ti.is_geometry()) {
+      if (arg_ti.usesFlatBuffer() && dynamic_cast<const Analyzer::ColumnVar*>(arg)) {
+        // (Restricted to real column operands: geo expressions derived from a
+        // flatbuffer-backed column may carry the flag on their type info but
+        // are not blob-backed.)
+        // Flatbuffer-encoded geo operand: emit (ptr, size) pairs per component
+        // slot, matching the shape produced for physical array columns below
+        CHECK_EQ(arg_lvs.size(), size_t(1));
+        const auto fb_lv = arg_lvs.front();
+        const auto pos_lv = posArg(arg);
+        const auto num_slots = arg_ti.get_physical_coord_cols();
+        for (int64_t i = 0; i < num_slots; i++) {
+          auto ptr_lv = cgen_state_->emitExternalCall(
+              "flatbuffer_geo_buff",
+              llvm::Type::getInt8PtrTy(cgen_state_->context_),
+              {fb_lv, pos_lv, cgen_state_->llInt(i)});
+          if (i > 0) {
+            ptr_lv = cgen_state_->ir_builder_.CreatePointerCast(
+                ptr_lv, llvm::Type::getInt32PtrTy(cgen_state_->context_));
+          }
+          argument_list.emplace_back(ptr_lv);
+          const auto len_lv = cgen_state_->emitExternalCall(
+              "flatbuffer_geo_size",
+              get_int_type(32, cgen_state_->context_),
+              {fb_lv,
+               pos_lv,
+               cgen_state_->llInt(i),
+               cgen_state_->llInt(log2_bytes(i == 0 ? 1 : 4))});
+          argument_list.emplace_back(cgen_state_->ir_builder_.CreateZExt(
+              len_lv, get_int_type(64, cgen_state_->context_)));
+        }
+        // Bounds callers (e.g. Geos_ predicate kernels requesting with_bounds)
+        // get a null bounds pair: the impls guard on `if (bounds)` and fall
+        // back to a coordinate scan.
+        const auto geo_col_var = dynamic_cast<const Analyzer::GeoColumnVar*>(arg);
+        if (geo_col_var && geo_col_var->withBounds() && arg_ti.has_bounds()) {
+          argument_list.emplace_back(llvm::ConstantPointerNull::get(
+              llvm::Type::getDoublePtrTy(cgen_state_->context_)));
+          argument_list.emplace_back(
+              cgen_state_->llInt(static_cast<int64_t>(0)));
+        }
+        continue;
+      }
       argument_list.insert(argument_list.end(), arg_lvs.begin(), arg_lvs.end());
       continue;
     }
@@ -509,6 +682,42 @@ std::vector<llvm::Value*> CodeGenerator::codegenGeosPredicateCall(
   return {res};
 }
 
+// geo x geo -> double scalar ops (ST_LineLocatePoint): same status
+// protocol as the predicate call but the result slot is a double.
+std::vector<llvm::Value*> CodeGenerator::codegenGeosScalarCall(
+    const std::string& func,
+    std::vector<llvm::Value*> argument_list,
+    const CompilationOptions& co) {
+  AUTOMATIC_IR_METADATA(cgen_state_);
+  auto result = cgen_state_->ir_builder_.CreateAlloca(
+      llvm::Type::getDoubleTy(cgen_state_->context_), nullptr, "scalar_result");
+  argument_list.emplace_back(result);
+
+  // Generate call to GEOS wrapper
+  cgen_state_->needs_geos_ = true;
+  auto status_lv = cgen_state_->emitExternalCall(
+      func, llvm::Type::getInt1Ty(cgen_state_->context_), argument_list);
+  // Need to check the status and throw an error if this call has failed.
+  llvm::BasicBlock* geos_scalar_ok_bb{nullptr};
+  llvm::BasicBlock* geos_scalar_fail_bb{nullptr};
+  geos_scalar_ok_bb = llvm::BasicBlock::Create(
+      cgen_state_->context_, "geos_scalar_ok_bb", cgen_state_->current_func_);
+  geos_scalar_fail_bb = llvm::BasicBlock::Create(
+      cgen_state_->context_, "geos_scalar_fail_bb", cgen_state_->current_func_);
+  if (!status_lv) {
+    status_lv = cgen_state_->llBool(false);
+  }
+  cgen_state_->ir_builder_.CreateCondBr(
+      status_lv, geos_scalar_ok_bb, geos_scalar_fail_bb);
+  cgen_state_->ir_builder_.SetInsertPoint(geos_scalar_fail_bb);
+  cgen_state_->ir_builder_.CreateRet(cgen_state_->llInt(int32_t(ErrorCode::GEOS_OR_H3)));
+  cgen_state_->needs_error_check_ = true;
+  cgen_state_->ir_builder_.SetInsertPoint(geos_scalar_ok_bb);
+  auto res = cgen_state_->ir_builder_.CreateLoad(
+      result->getType()->getPointerElementType(), result);
+  return {res};
+}
+
 std::vector<llvm::Value*> CodeGenerator::codegenGeoConstructorCall(
     const std::string& func,
     const SQLTypes output_type,
@@ -524,6 +733,15 @@ std::vector<llvm::Value*> CodeGenerator::codegenGeoConstructorCall(
       (output_type == kPOLYGON || output_type == kMULTILINESTRING ||
        output_type == kMULTIPOLYGON);
   const bool need_poly_rings = (output_type == kMULTIPOLYGON);
+
+  // ABI vs return-shape decoupling: the Geos_* runtime functions carry a
+  // fixed C ABI with both meta output slots regardless of the declared
+  // output type — the runtime fills them per the actual WKB result type.
+  // Allocation/passing/loading/registration must therefore always cover
+  // all three slots for Geos_ funcs, while the lv subset returned
+  // downstream stays keyed off the declared output type.
+  const bool abi_meta1 = need_ring_sizes || func.rfind("Geos_", 0) == 0;
+  const bool abi_meta2 = need_poly_rings || func.rfind("Geos_", 0) == 0;
 
   // Create output buffer pointers, append pointers to output args to
   auto i8_type = get_int_type(8, cgen_state_->context_);
@@ -543,12 +761,12 @@ std::vector<llvm::Value*> CodeGenerator::codegenGeoConstructorCall(
   llvm::AllocaInst* result_ring_sizes_size{};
   llvm::AllocaInst* result_poly_rings{};
   llvm::AllocaInst* result_poly_rings_size{};
-  if (need_ring_sizes) {
+  if (abi_meta1) {
     result_ring_sizes =
         cgen_state_->ir_builder_.CreateAlloca(pi32_type, nullptr, "result_ring_sizes");
     result_ring_sizes_size = cgen_state_->ir_builder_.CreateAlloca(
         i64_type, nullptr, "result_ring_sizes_size");
-    if (need_poly_rings) {
+    if (abi_meta2) {
       result_poly_rings =
           cgen_state_->ir_builder_.CreateAlloca(pi32_type, nullptr, "result_poly_rings");
       result_poly_rings_size = cgen_state_->ir_builder_.CreateAlloca(
@@ -560,16 +778,22 @@ std::vector<llvm::Value*> CodeGenerator::codegenGeoConstructorCall(
   argument_list.emplace_back(result_coords);
   argument_list.emplace_back(result_coords_size);
 
-  if (need_ring_sizes) {
+  if (abi_meta1) {
     argument_list.emplace_back(result_ring_sizes);
     argument_list.emplace_back(result_ring_sizes_size);
-    if (need_poly_rings) {
+    if (abi_meta2) {
       argument_list.emplace_back(result_poly_rings);
       argument_list.emplace_back(result_poly_rings_size);
     }
   }
   if (result_srid) {
     argument_list.emplace_back(result_srid);
+  }
+  if (func.rfind("Geos_", 0) == 0) {
+    // Geos_* wrappers carry a trailing declared-output-type arg so fromWkb
+    // can emit honest columns for non-polygon declared outputs (e.g.
+    // POINT-declared member accessors) instead of the polygon stand-in.
+    argument_list.emplace_back(cgen_state_->llInt(static_cast<int>(output_type)));
   }
 
   // Generate call to GEOS or H3 wrapper
@@ -606,13 +830,13 @@ std::vector<llvm::Value*> CodeGenerator::codegenGeoConstructorCall(
   llvm::LoadInst* buf2s{};
   llvm::LoadInst* buf3{};
   llvm::LoadInst* buf3s{};
-  if (need_ring_sizes) {
+  if (abi_meta1) {
     buf2 = cgen_state_->ir_builder_.CreateLoad(
         result_ring_sizes->getType()->getPointerElementType(), result_ring_sizes);
     buf2s = cgen_state_->ir_builder_.CreateLoad(
         result_ring_sizes_size->getType()->getPointerElementType(),
         result_ring_sizes_size);
-    if (need_poly_rings) {
+    if (abi_meta2) {
       buf3 = cgen_state_->ir_builder_.CreateLoad(
           result_poly_rings->getType()->getPointerElementType(), result_poly_rings);
       buf3s = cgen_state_->ir_builder_.CreateLoad(
@@ -628,13 +852,13 @@ std::vector<llvm::Value*> CodeGenerator::codegenGeoConstructorCall(
       {cgen_state_->llInt(reinterpret_cast<int64_t>(executor())),
        cgen_state_->ir_builder_.CreatePointerCast(buf1, pi8_type)});
 
-  if (need_ring_sizes) {
+  if (abi_meta1) {
     cgen_state_->emitExternalCall(
         "register_buffer_with_executor_rsm",
         llvm::Type::getVoidTy(cgen_state_->context_),
         {cgen_state_->llInt(reinterpret_cast<int64_t>(executor())),
          cgen_state_->ir_builder_.CreatePointerCast(buf2, pi8_type)});
-    if (need_poly_rings) {
+    if (abi_meta2) {
       cgen_state_->emitExternalCall(
           "register_buffer_with_executor_rsm",
           llvm::Type::getVoidTy(cgen_state_->context_),

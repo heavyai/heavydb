@@ -2163,7 +2163,17 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateFunction(
     CHECK_EQ(rex_function->size(), size_t(1));
     return translateUnaryGeoFunction(rex_function);
   }
-  if (func_resolve(rex_function->getName(), "ST_ConvexHull"sv)) {
+  if (func_resolve(rex_function->getName(),
+                   "ST_ConvexHull"sv,
+                   "ST_Boundary"sv,
+                   "ST_PointOnSurface"sv,
+                   "ST_Envelope"sv,
+                   "ST_ExteriorRing"sv,
+                   "ST_MakeValid"sv,
+                   "ST_UnaryUnion"sv,
+                   "ST_LineMerge"sv,
+                   "ST_Polygonize"sv,
+                   "ST_Reverse"sv)) {
     CHECK_EQ(rex_function->size(), size_t(1));
     SQLTypeInfo ti;
     return translateUnaryGeoConstructor(rex_function, ti, false);
@@ -2178,6 +2188,8 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateFunction(
   if (func_resolve(rex_function->getName(),
                    "ST_Distance"sv,
                    "ST_MaxDistance"sv,
+                   "ST_Azimuth"sv,
+                   "ST_LineLocatePoint"sv,
                    "ST_Intersects"sv,
                    "ST_Disjoint"sv,
                    "ST_Contains"sv,
@@ -2207,11 +2219,17 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateFunction(
     // Var args; currently no check.  Possible fix-me -- can array have 0 elements?
     return translateArrayFunction(rex_function);
   }
-  if (func_resolve(rex_function->getName(),
-                   "ST_GeomFromText"sv,
-                   "ST_GeogFromText"sv,
+  if (is_wkt_geo_ctor(rex_function->getName()) ||
+      func_resolve(rex_function->getName(),
+                   "ST_GeomFromWKB"sv,
+                   "ST_GeomFromGeoJSON"sv,
+                   "ST_MakeEnvelope"sv,
+                   "ST_MakePoint"sv,
+                   "ST_MakeLine"sv,
                    "ST_Centroid"sv,
                    "ST_SetSRID"sv,
+                   "ST_Force2D"sv,
+                   "ST_Multi"sv,
                    "ST_Point"sv,  // TODO: where should this and below live?
                    "ST_PointN"sv,
                    "ST_StartPoint"sv,
@@ -2229,13 +2247,45 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateFunction(
                    "ST_Intersection"sv,
                    "ST_Difference"sv,
                    "ST_Union"sv,
+                   "ST_Collect"sv,
+                   "ST_SymDifference"sv,
                    "ST_Buffer"sv,
-                   "ST_ConcaveHull"sv)) {
+                   "ST_ConcaveHull"sv,
+                   "ST_InteriorRingN"sv,
+                   "ST_Simplify"sv,
+                   "ST_SimplifyPreserveTopology"sv,
+                   "ST_Rotate"sv,
+                   "ST_SnapToGrid"sv,
+                   "ST_Expand"sv,
+                   "ST_LineInterpolatePoint"sv,
+                   "ST_GeometryN"sv)) {
     CHECK_EQ(rex_function->size(), size_t(2));
     SQLTypeInfo ti;
     return translateBinaryGeoConstructor(rex_function, ti, false);
   }
-  if (func_resolve(rex_function->getName(), "ST_IsEmpty"sv, "ST_IsValid"sv)) {
+  if (rex_function->getName() == "ST_CollectionExtract"sv) {
+    CHECK(size_t(1) == rex_function->size() || size_t(2) == rex_function->size());
+    SQLTypeInfo ti;
+    if (rex_function->size() == size_t(1)) {
+      return translateUnaryGeoConstructor(rex_function, ti, false);
+    }
+    return translateBinaryGeoConstructor(rex_function, ti, false);
+  }
+  if (func_resolve(rex_function->getName(), "ST_Translate"sv, "ST_Scale"sv)) {
+    CHECK_EQ(rex_function->size(), size_t(3));
+    SQLTypeInfo ti;
+    return translateBinaryGeoConstructor(rex_function, ti, false);
+  }
+  if (func_resolve(rex_function->getName(), "ST_Affine"sv)) {
+    CHECK_EQ(rex_function->size(), size_t(7));
+    SQLTypeInfo ti;
+    return translateBinaryGeoConstructor(rex_function, ti, false);
+  }
+  if (func_resolve(rex_function->getName(),
+                   "ST_IsEmpty"sv,
+                   "ST_IsValid"sv,
+                   "ST_IsSimple"sv,
+                   "ST_IsRing"sv)) {
     CHECK_EQ(rex_function->size(), size_t(1));
     SQLTypeInfo ti;
     return translateUnaryGeoPredicate(rex_function, ti, false);
@@ -2246,6 +2296,21 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateFunction(
     if (auto distance_check = translateBinaryGeoFunction(rex_function)) {
       return distance_check;
     }
+    SQLTypeInfo ti;
+    return translateBinaryGeoPredicate(rex_function, ti, false);
+  }
+  if (func_resolve(rex_function->getName(),
+                   "ST_Touches"sv,
+                   "ST_Crosses"sv,
+                   "ST_Overlaps"sv,
+                   "ST_Covers"sv,
+                   "ST_CoveredBy"sv)) {
+    CHECK_EQ(rex_function->size(), size_t(2));
+    SQLTypeInfo ti;
+    return translateBinaryGeoPredicate(rex_function, ti, false);
+  }
+  if (func_resolve(rex_function->getName(), "ST_Relate"sv)) {
+    CHECK_EQ(rex_function->size(), size_t(3));
     SQLTypeInfo ti;
     return translateBinaryGeoPredicate(rex_function, ti, false);
   }
