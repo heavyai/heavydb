@@ -38,8 +38,12 @@ The packed contract is a single contiguous buffer riding the existing
 `{int8_t* flatbuffer_, int64_t num_rows_}` TF cursor ABI: 80-byte header
 (magic, family, depth, row/coord counts, offset/validity/empties section
 sizes) then `f64 coords | i32 offsets | validity | empties` (+ `counts`
-in A02 for scalar-geo readers). Layout is documented in
-`CuGeoPackedColumn.h`. `CUGEO_PACKED_VERIFY=1` does a byte-exact
+in A02 for scalar-geo readers). Layout is documented and codified in
+`CuGeoPackedColumn.h` (named header-field offsets pinned to the header
+size by `static_assert`); `geoarrow_adopt` bounds-checks every declared
+section against the recorded container size plus the prefix-sum
+invariants, so a truncated or layout-skewed blob throws instead of
+misdecoding. `CUGEO_PACKED_VERIFY=1` does a byte-exact
 pack/adopt round-trip check; `CUGEO_PACKED_COLUMNS=0` force-off;
 `CUGEO_INPUT_FORMAT=wkb` selects the legacy path end-to-end.
 
