@@ -646,6 +646,124 @@ std::vector<node_t> traverse_join_cost_graph(
 
 }  // namespace
 
+std::vector<const Analyzer::ColumnVar*> resident_probe_build_keys(
+    const std::vector<size_t>& order,
+    const JoinQualsPerNestingLevel& levels,
+    const std::vector<InputTableInfo>& inputs) {
+  if (order.size() < 2 || order.size() != inputs.size() ||
+      levels.size() + 1 != order.size()) {
+    return {};
+  }
+  std::vector<size_t> rank(order.size(), order.size());
+  for (size_t pos = 0; pos < order.size(); ++pos) {
+    const auto idx = order[pos];
+    if (idx >= inputs.size() || rank[idx] != order.size() ||
+        (pos == 1 ? inputs[idx].table_key.table_id >= 0
+                  : inputs[idx].table_key.table_id <= 0)) {
+      return {};
+    }
+    rank[idx] = pos < 2 ? 1 - pos : pos;
+  }
+
+  // Distinct aliases of the same table share the column-fetch policy.
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    for (size_t j = 0; j < i; ++j) {
+      if (inputs[i].table_key == inputs[j].table_key) {
+        return {};
+      }
+    }
+  }
+  std::vector<const Analyzer::ColumnVar*> keys(levels.size());
+  for (const auto& level : levels) {
+    if (level.type != JoinType::INNER || level.quals.size() != 1 ||
+        level.query_hint.isAnyQueryHintDelivered()) {
+      return {};
+    }
+    const auto eq = dynamic_cast<const Analyzer::BinOper*>(level.quals.front().get());
+    if (!eq || eq->get_optype() != kEQ || eq->get_qualifier() != kONE) {
+      return {};
+    }
+    const auto lhs = dynamic_cast<const Analyzer::ColumnVar*>(eq->get_left_operand());
+    const auto rhs = dynamic_cast<const Analyzer::ColumnVar*>(eq->get_right_operand());
+    if (!lhs || !rhs || dynamic_cast<const Analyzer::Var*>(lhs) ||
+        dynamic_cast<const Analyzer::Var*>(rhs) || !lhs->get_type_info().is_integer() ||
+        lhs->get_type_info().get_type() != rhs->get_type_info().get_type()) {
+      return {};
+    }
+    const auto l = static_cast<size_t>(lhs->get_rte_idx());
+    const auto r = static_cast<size_t>(rhs->get_rte_idx());
+    if (l >= inputs.size() || r >= inputs.size() || l == r ||
+        lhs->getTableKey() != inputs[l].table_key ||
+        rhs->getTableKey() != inputs[r].table_key) {
+      return {};
+    }
+    // Exactly one edge must attach each build input to an earlier input.
+    auto& key = keys[std::max(rank[l], rank[r]) - 1];
+    if (key) {
+      return {};
+    }
+    key = rank[l] > rank[r] ? lhs : rhs;
+  }
+  return keys;
+}
+
+bool resident_probe_fits(const ResidentProbeCost& cost,
+                         const size_t devices,
+                         const size_t max_allocation,
+                         const size_t available_bytes,
+                         const size_t max_cached_item,
+                         size_t cache_bytes) {
+  if (devices <= 2 || !cost.rows || !cost.width || cost.builds.empty() ||
+      cost.rows > cost.builds.front().rows ||
+      available_bytes == std::numeric_limits<size_t>::max()) {
+    return false;
+  }
+
+  // Budget a quarter of reclaimable memory on the smallest device. The
+  // single probe fragment and its entire projection may land on one GPU.
+  size_t budget = available_bytes / 4;
+  const auto charge = [&](size_t rows, size_t width) {
+    if (!rows || !width || width > budget / rows) {
+      return false;
+    }
+    budget -= rows * width;
+    return true;
+  };
+  if (cost.projection_width > max_allocation / cost.rows ||
+      !charge(cost.rows, cost.width) || !charge(cost.rows, cost.projection_width)) {
+    return false;
+  }
+
+  // For dense unique keys, allow a row id and a word for bitmap and ranks.
+  // A one-row table still needs one word each for bitmap, rank and payload.
+  constexpr size_t hash_width = 2 * sizeof(uint32_t);
+  for (const auto& [rows, width, lo, hi] : cost.builds) {
+    if (!rows || !width ||
+        rows > static_cast<size_t>(std::numeric_limits<int32_t>::max()) || hi < lo ||
+        static_cast<uint64_t>(hi) - static_cast<uint64_t>(lo) != rows - 1 ||
+        rows > max_allocation / hash_width) {
+      return false;
+    }
+    const auto hash_bytes = std::max(rows * hash_width, 3 * sizeof(uint32_t));
+    // Reserve a second copy of referenced columns for temporary buffers.
+    if (hash_bytes > std::min({max_allocation, max_cached_item, cache_bytes}) ||
+        !charge(1, hash_bytes) || width > budget / rows / 2) {
+      return false;
+    }
+    budget -= rows * width * 2;
+    cache_bytes -= hash_bytes;
+  }
+
+  // Compare input and estimated hash footprints for one execution. The normal
+  // order builds the aggregate on each driver GPU. The alternative builds the
+  // physical input only on the device holding the aggregate.
+  const auto& build = cost.builds.front();
+  const double replicated =
+      double(cost.rows) * (double(cost.width) + hash_width) * devices;
+  const double local = double(build.rows) * (double(build.width) + hash_width);
+  return replicated > local;
+}
+
 std::vector<node_t> get_node_input_permutation(
     const JoinQualsPerNestingLevel& left_deep_join_quals,
     const std::vector<InputTableInfo>& table_infos,

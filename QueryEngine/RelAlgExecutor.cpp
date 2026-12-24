@@ -5,14 +5,17 @@
 
 #include "QueryEngine/RelAlgExecutor.h"
 #include "Catalog/TableConstraints.h"
+#include "DataMgr/FileMgr/FileBuffer.h"
 #include "DataMgr/ForeignStorage/ForeignStorageException.h"
 #include "DataMgr/ForeignStorage/FsiChunkUtils.h"
+#include "DataMgr/PersistentStorageMgr/PersistentStorageMgr.h"
 #include "Fragmenter/InsertDataLoader.h"
 #include "Parser/ParserNode.h"
 #include "QueryEngine/CalciteDeserializerUtils.h"
 #include "QueryEngine/CardinalityEstimator.h"
 #include "QueryEngine/ColumnFetcher.h"
 #include "QueryEngine/CountDistinctRange.h"
+#include "QueryEngine/DataRecycler/DataRecycler.h"
 #include "QueryEngine/EquiJoinCondition.h"
 #include "QueryEngine/ErrorHandling.h"
 #include "QueryEngine/ExpressionRewrite.h"
@@ -74,6 +77,7 @@ extern size_t g_default_max_groups_buffer_entry_guess;
 extern bool g_enable_system_tables;
 extern bool g_enable_result_reduction_pipeline;
 extern bool g_enable_ranked_bitmap_hashjoin;
+bool g_enable_gpu_resident_probe{false};
 extern bool g_enable_deferred_lazy_fetch;
 
 namespace {
@@ -4913,7 +4917,8 @@ RelAlgExecutor::WorkUnit RelAlgExecutor::createSortInputWorkUnit(
           max_groups_buffer_entry_guess,
           std::move(source_work_unit.query_rewriter),
           source_work_unit.input_permutation,
-          source_work_unit.left_deep_join_input_sizes};
+          source_work_unit.left_deep_join_input_sizes,
+          source_work_unit.resident_probe_device};
 }
 
 namespace {
@@ -6274,6 +6279,39 @@ ExecutionResult RelAlgExecutor::executeWorkUnit(
   auto timer = DEBUG_TIMER(__func__);
   auto query_exec_time_begin = timer_start();
 
+  // A single probe fragment has only one consumer. Build the inner tables on
+  // its GPU, and restore the original selection and fragment maps on every exit.
+  std::set<int> saved_devices;
+  std::optional<InputTableInfoCache> saved_inputs;
+  ScopeGuard restore_devices = [&] {
+    if (saved_inputs) {
+      std::lock_guard<std::mutex> lock(executor_->last_selected_device_id_mutex_);
+      executor_->device_ids_to_use_.swap(saved_devices);
+      executor_->input_table_info_cache_ = std::move(*saved_inputs);
+    }
+  };
+  if (work_unit.resident_probe_device && co_in.device_type == ExecutorDeviceType::GPU) {
+    const int device = *work_unit.resident_probe_device;
+    const auto inputs = get_table_infos(work_unit.exe_unit, executor_);
+    std::set<int> owner{device};
+    InputTableInfoCache mapped(executor_);
+    for (const auto& input : inputs) {
+      if (input.table_key.table_id > 0) {
+        auto copy = input.info.copyTableInfo();
+        for (auto& fragment : copy.fragments) {
+          fragment.deviceIds[Data_Namespace::GPU_LEVEL] = device;
+        }
+        mapped.updateTableInfo(input.table_key, std::move(copy), owner);
+      }
+    }
+    std::lock_guard<std::mutex> lock(executor_->last_selected_device_id_mutex_);
+    CHECK(executor_->device_ids_to_use_.count(device));
+    saved_inputs.emplace(std::move(executor_->input_table_info_cache_));
+    executor_->input_table_info_cache_ = std::move(mapped);
+    executor_->device_ids_to_use_.swap(saved_devices);
+    executor_->device_ids_to_use_.swap(owner);
+    VLOG(1) << "Resident aggregate probe executing on GPU " << device;
+  }
   const auto query_infos = get_table_infos(work_unit.exe_unit, executor_);
   check_none_encoded_string_cast_tuple_limit(query_infos, work_unit.exe_unit);
 
@@ -7591,6 +7629,162 @@ void apply_hash_table_query_hint_to_join_level(const RelAlgDag* query_dag,
   }
 }
 
+std::optional<int> resident_probe_device(
+    const std::vector<size_t>& order,
+    const JoinQualsPerNestingLevel& levels,
+    const std::vector<InputTableInfo>& inputs,
+    const std::list<std::shared_ptr<const InputColDescriptor>>& columns,
+    const size_t projection_columns,
+    const Executor* executor) {
+  // Physical inner columns are read through segmented GPU descriptors.
+  // Without deferred lazy fetch, projected columns can instead require a
+  // fresh all-fragment merge on every execution.
+  if (!g_enable_result_reduction_pipeline || !g_enable_deferred_lazy_fetch ||
+      !g_enable_ranked_bitmap_hashjoin || !g_trust_unenforced_table_constraints ||
+      !g_enable_data_recycler || !g_use_hashtable_cache || order.size() < 2 ||
+      order[1] >= inputs.size() || inputs[order[1]].table_key.table_id >= 0 ||
+      !executor->isDevicesToUseInitialized()) {
+    return std::nullopt;
+  }
+  const auto& info = inputs[order[1]].info;
+  const auto result = info.fragments.empty() ? nullptr : info.fragments.front().resultSet;
+  if (!result || result->getDeviceType() != ExecutorDeviceType::GPU) {
+    return std::nullopt;
+  }
+  const auto& selected = executor->getAvailableDevicesToProcessQuery();
+  const auto devices = selected.size();
+  std::vector<ResultSet::DeviceColumnarFragmentInfo> fragments;
+  const auto type = result->getQueryDescriptionType();
+  if (devices <= 2 || info.fragments.size() != 1 ||
+      !std::all_of(
+          selected.begin(), selected.end(), DataRecyclerUtil::supportsGpuOrdinal) ||
+      (type != QueryDescriptionType::GroupByPerfectHash &&
+       type != QueryDescriptionType::GroupByBaselineHash) ||
+      !result->getDeviceColumnarFragmentInfo(fragments) || fragments.size() != 1 ||
+      !selected.count(fragments.front().device_id) ||
+      fragments.front().entry_count != info.getNumTuples()) {
+    return std::nullopt;
+  }
+  // Only count devices with actual outer fragments in the normal order.
+  std::set<int> drivers;
+  if (order.front() >= inputs.size()) {
+    return std::nullopt;
+  }
+  for (const auto& fragment : inputs[order.front()].info.fragments) {
+    if (!fragment.isEmptyPhysicalFragment() &&
+        fragment.deviceIds.size() > Data_Namespace::GPU_LEVEL) {
+      drivers.insert(fragment.deviceIds[Data_Namespace::GPU_LEVEL]);
+    }
+  }
+  if (drivers != selected) {
+    return std::nullopt;
+  }
+  const auto keys = resident_probe_build_keys(order, levels, inputs);
+  if (keys.empty()) {
+    return std::nullopt;
+  }
+  std::vector<size_t> widths(inputs.size(), 0);
+  for (const auto& col : columns) {
+    const auto level = static_cast<size_t>(col->getScanDesc().getNestLevel());
+    if (level >= inputs.size()) {
+      return std::nullopt;
+    }
+    if (level == order[1]) {
+      const auto idx = static_cast<size_t>(col->getColId());
+      if (idx >= result->colCount()) {
+        return std::nullopt;
+      }
+      const auto size = get_logical_type_info(result->getColType(idx)).get_size();
+      if (size <= 0 || size > 8) {
+        return std::nullopt;
+      }
+      widths[level] += size;
+      continue;
+    }
+    const auto cd = Catalog_Namespace::get_metadata_for_column(col->getColumnKey());
+    if (!cd || cd->isVirtualCol || cd->isGeoPhyCol || cd->columnType.is_varlen() ||
+        cd->columnType.is_array() || cd->columnType.is_geometry() ||
+        cd->columnType.usesFlatBuffer() || cd->columnType.get_size() <= 0 ||
+        cd->columnType.get_size() > 8) {
+      return std::nullopt;
+    }
+    widths[level] += cd->columnType.get_size();
+  }
+
+  ResidentProbeCost cost{info.getNumTuples(),
+                         widths[order[1]],
+                         (projection_columns + 1) * sizeof(int64_t),
+                         {}};
+  for (const auto key : keys) {
+    const auto table_key = key->getTableKey();
+    const auto td = Catalog_Namespace::get_metadata_for_table(table_key, false);
+    if (!td || td->nShards || td->shard >= 0 || td->isTemporaryTable() || td->isView ||
+        td->is_system_table || !td->storageType.empty() ||
+        !base_columns_contain_unique_key({key})) {
+      return std::nullopt;
+    }
+    const auto catalog =
+        Catalog_Namespace::SysCatalog::instance().getCatalog(table_key.db_id);
+    if (!catalog || catalog->getDeletedColumnIfRowsDeleted(td)) {
+      return std::nullopt;
+    }
+    const auto range = getExpressionRange(key, inputs, executor);
+    if (range.getType() != ExpressionRangeType::Integer) {
+      return std::nullopt;
+    }
+    const auto idx = key->get_rte_idx();
+    cost.builds.push_back({inputs[idx].info.getNumTuplesUpperBound(),
+                           widths[idx],
+                           range.getIntMin(),
+                           range.getIntMax()});
+  }
+  // Ordinary output buffers must fit one slab. A bump allocation can have
+  // a tighter limit. Keep the conservative cap on each hash in either case.
+  const auto slab_size = executor->maxGpuSlabSize();
+  const bool use_resident = resident_probe_fits(
+      cost,
+      devices,
+      g_enable_bump_allocator ? std::min(g_max_memory_allocation_size, slab_size)
+                              : slab_size,
+      min_available_gpu_buffer_memory_bytes(executor),
+      std::min(g_max_memory_allocation_size, g_max_cacheable_hashtable_size_bytes),
+      g_hashtable_cache_total_bytes);
+  // Only the former probe changes to a build. Its join key is segmented,
+  // but DeferredLazyFetchChunk merges a multi-fragment payload column on
+  // every execution if even one source cannot serve compressed frames.
+  const auto& build_fragments = inputs[order.front()].info.fragments;
+  if (use_resident && build_fragments.size() > 1) {
+    auto* storage = executor->getDataMgr()->getPersistentStorageMgr();
+    for (const auto& col : columns) {
+      if (col->getScanDesc().getNestLevel() != keys.front()->get_rte_idx() ||
+          col->getColId() == keys.front()->getColumnKey().column_id) {
+        continue;
+      }
+      for (const auto& frag : build_fragments) {
+        if (frag.isEmptyPhysicalFragment()) {
+          continue;
+        }
+        const ChunkKey chunk{keys.front()->getTableKey().db_id,
+                             frag.physicalTableId,
+                             col->getColId(),
+                             frag.fragmentId};
+        if (!storage->isBufferOnDevice(chunk)) {
+          return std::nullopt;
+        }
+        const auto* file = dynamic_cast<const File_Namespace::FileBuffer*>(
+            storage->getBufferIfNativeStorage(chunk, 0));
+        if (!file || !file->isStorageCompressed()) {
+          return std::nullopt;
+        }
+      }
+    }
+  }
+  VLOG(1) << "Resident aggregate probe: selected=" << use_resident
+          << " devices=" << devices << " probe=" << cost.rows << "x" << cost.width
+          << " build=" << cost.builds.front().rows << "x" << cost.builds.front().width;
+  return use_resident ? std::optional<int>(fragments.front().device_id) : std::nullopt;
+}
+
 template <class RA>
 std::vector<size_t> do_table_reordering(
     std::vector<InputDescriptor>& input_descs,
@@ -7599,14 +7793,26 @@ std::vector<size_t> do_table_reordering(
     std::unordered_map<const RelAlgNode*, int>& input_to_nest_level,
     const RA* node,
     const std::vector<InputTableInfo>& query_infos,
-    const Executor* executor) {
+    const Executor* executor,
+    std::optional<int>* probe_device = nullptr) {
   if (node->isUpdateViaSelect() || node->isDeleteViaSelect()) {
     // Do not reorder tables for UPDATE and DELETE queries, since the outer table always
     // has to be the physical table.
     return {};
   }
-  const auto input_permutation =
+  auto input_permutation =
       get_node_input_permutation(left_deep_join_quals, query_infos, executor);
+  if (probe_device) {
+    *probe_device = resident_probe_device(input_permutation,
+                                          left_deep_join_quals,
+                                          query_infos,
+                                          input_col_descs,
+                                          node->size(),
+                                          executor);
+    if (*probe_device) {
+      std::swap(input_permutation[0], input_permutation[1]);
+    }
+  }
   input_to_nest_level = get_input_nest_levels(node, input_permutation);
   std::tie(input_descs, input_col_descs, std::ignore) =
       get_input_desc(node, input_to_nest_level, input_permutation);
@@ -8279,6 +8485,7 @@ RelAlgExecutor::WorkUnit RelAlgExecutor::createProjectWorkUnit(
   JoinQualsPerNestingLevel left_deep_join_quals;
   const auto join_types = left_deep_join ? left_deep_join_types(left_deep_join)
                                          : std::vector<JoinType>{get_join_type(project)};
+  std::optional<int> probe_device;
   std::vector<size_t> input_permutation;
   std::vector<size_t> left_deep_join_input_sizes;
   std::optional<unsigned> left_deep_tree_id;
@@ -8289,13 +8496,20 @@ RelAlgExecutor::WorkUnit RelAlgExecutor::createProjectWorkUnit(
         left_deep_join, input_descs, input_to_nest_level, eo.just_explain);
     if (eo.table_reordering && only_inner_joins(join_types) &&
         !has_pinned_join_levels(query_dag_.get(), left_deep_join)) {
+      const bool consider_probe =
+          g_enable_gpu_resident_probe && g_enable_experimental_query_rewrites &&
+          !eo.just_explain && !eo.just_validate && !eo.find_push_down_candidates &&
+          project->isSimple() && has_valid_query_plan_dag(project) &&
+          !get_query_hint_for_work_unit(query_dag_.get(), project)
+               .isAnyQueryHintDelivered();
       input_permutation = do_table_reordering(input_descs,
                                               input_col_descs,
                                               left_deep_join_quals,
                                               input_to_nest_level,
                                               project,
                                               query_infos,
-                                              executor_);
+                                              executor_,
+                                              consider_probe ? &probe_device : nullptr);
       query_infos = get_table_infos(input_descs, executor_);
       input_to_nest_level = get_input_nest_levels(project, input_permutation);
       std::tie(input_descs, input_col_descs, std::ignore) =
@@ -8382,7 +8596,8 @@ RelAlgExecutor::WorkUnit RelAlgExecutor::createProjectWorkUnit(
           g_default_max_groups_buffer_entry_guess,
           std::move(query_rewriter),
           input_permutation,
-          left_deep_join_input_sizes};
+          left_deep_join_input_sizes,
+          probe_device};
 }
 
 namespace {

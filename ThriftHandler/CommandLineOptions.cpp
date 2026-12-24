@@ -113,6 +113,7 @@ extern bool g_enable_gpu_dynamic_smem;
 extern bool g_enable_smem_keyed_group_by;
 extern bool g_enable_bitmap_hashjoin;
 extern bool g_enable_ranked_bitmap_hashjoin;
+extern bool g_enable_gpu_resident_probe;
 
 extern bool g_force_exact_count_for_approx_count_distinct;
 
@@ -459,6 +460,13 @@ void CommandLineOptions::fillOptions() {
                          ->default_value(g_enable_ranked_bitmap_hashjoin)
                          ->implicit_value(true),
                      "Enable ranked bitmap hash tables for eligible GPU inner joins.");
+  desc.add_options()(
+      "enable-gpu-resident-probe",
+      po::value<bool>(&g_enable_gpu_resident_probe)
+          ->default_value(g_enable_gpu_resident_probe)
+          ->implicit_value(true),
+      "Allow experimental inner joins to probe on the GPU holding a compact "
+      "aggregate when a local physical build costs less than replication.");
   desc.add_options()("enable-hash-join-layout-fallback",
                      po::value<bool>(&g_enable_hash_join_layout_fallback)
                          ->default_value(g_enable_hash_join_layout_fallback)
@@ -2586,6 +2594,7 @@ void CommandLineOptions::validate() {
             << "enable-result-reduction-pipeline=" << g_enable_result_reduction_pipeline
             << " enable-bitmap-hashjoin=" << g_enable_bitmap_hashjoin
             << " enable-ranked-bitmap-hashjoin=" << g_enable_ranked_bitmap_hashjoin
+            << " enable-gpu-resident-probe=" << g_enable_gpu_resident_probe
             << " enable-deferred-lazy-fetch=" << g_enable_deferred_lazy_fetch
             << " enable-gpu-input-cpu-buffer-bypass="
             << g_enable_gpu_input_cpu_buffer_bypass;

@@ -308,6 +308,7 @@ class RelAlgExecutor : private StorageIOFacility {
     std::unique_ptr<QueryRewriter> query_rewriter;
     const std::vector<size_t> input_permutation;
     const std::vector<size_t> left_deep_join_input_sizes;
+    std::optional<int> resident_probe_device{};
   };
 
   struct TableFunctionWorkUnit {
