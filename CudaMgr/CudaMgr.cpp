@@ -21,6 +21,7 @@ bool g_enable_gpu_dynamic_smem{true};
 std::string g_peer_copy_mode_name{"legacy"};
 int g_peer_copy_mode{CudaMgr_Namespace::kPeerCopyModeLegacy};
 size_t g_peer_copy_staging_buffer_size{256 * 1024 * 1024};
+size_t g_peer_copy_landing_buffer_size{0};
 
 namespace CudaMgr_Namespace {
 
@@ -43,6 +44,7 @@ CudaMgr::CudaMgr(const int num_gpus, const int start_gpu)
   // Fill device properties and initialize group/contexts
   fillDeviceProperties();
   initDeviceGroup();
+  configurePeerLandingBuffers();
   createDeviceContexts();
 
   CUcontext original_context{nullptr};
@@ -762,31 +764,162 @@ void CudaMgr::ensurePeerCopyStagingBuffers(PeerCopyStagingBuffers& staging_buffe
   staging_buffers.size = required_size;
 }
 
-void CudaMgr::releasePeerCopyStagingBuffers() {
-  std::vector<std::pair<int8_t*, int>> buffers_to_free;
-  {
-    std::lock_guard<std::mutex> map_lock(device_mutex_);
-    for (auto& entry : peer_copy_staging_buffers_) {
-      auto& staging_buffers = entry.second;
-      CHECK(staging_buffers);
-      if (staging_buffers->src_buffer) {
-        buffers_to_free.emplace_back(staging_buffers->src_buffer,
-                                     staging_buffers->src_device_num);
-        staging_buffers->src_buffer = nullptr;
-      }
-      if (staging_buffers->dest_buffer) {
-        buffers_to_free.emplace_back(staging_buffers->dest_buffer,
-                                     staging_buffers->dest_device_num);
-        staging_buffers->dest_buffer = nullptr;
-      }
-      staging_buffers->size = 0;
-    }
-    peer_copy_staging_buffers_.clear();
+void CudaMgr::configurePeerLandingBuffers() {
+  if (g_peer_copy_mode != kPeerCopyModeDirect || !g_peer_copy_landing_buffer_size ||
+      device_count_ < 2) {
+    return;
   }
 
-  for (auto const& [buffer, device_num] : buffers_to_free) {
-    freePeerCopyableDeviceMem(buffer, device_num);
+  std::vector<int> host_nodes(device_count_, -1);
+#if defined(__linux__) && CUDA_VERSION >= 12090
+  for (int d = 0; d < device_count_; ++d) {
+    int node{-1};
+    if (cuDeviceGetAttribute(&node,
+                             CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID,
+                             device_properties_[d].device) == CUDA_SUCCESS) {
+      host_nodes[d] = node;
+    }
   }
+#endif
+  for (int dst = 0; dst < device_count_; ++dst) {
+    for (int src = 0; src < device_count_; ++src) {
+      if (dst == src || !canAccessPeer(dst, src) || !canAccessPeer(src, dst)) {
+        continue;
+      }
+      // Native peer atomics are a link capability hint, not a requirement
+      // for DMA. Allow local PCIe copies without enabling remote kernel loads.
+      const bool local = host_nodes[dst] >= 0 && host_nodes[dst] == host_nodes[src];
+      if (local || canAccessPeerMemoryFromKernel(src, dst)) {
+        getPeerCopyStagingBuffers(src, dst).landing_capacity =
+            g_peer_copy_landing_buffer_size;
+      }
+    }
+  }
+}
+
+size_t CudaMgr::peerLandingReservedBytes(const int device_num) const {
+  const auto granularity = device_properties_.at(device_num).allocationGranularity;
+  size_t reserved{0};
+  std::lock_guard<std::mutex> lock(device_mutex_);
+  for (const auto& entry : peer_copy_staging_buffers_) {
+    const auto& pair = *entry.second;
+    if (pair.dest_device_num == device_num && pair.landing_capacity) {
+      const auto bytes = computePaddedBufferSize(pair.landing_capacity, granularity);
+      if (reserved > std::numeric_limits<size_t>::max() - bytes) {
+        throw std::overflow_error("Peer landing buffer reservation overflow");
+      }
+      reserved += bytes;
+    }
+  }
+  return reserved;
+}
+
+void CudaMgr::releasePeerCopyStagingBuffers() {
+  decltype(peer_copy_staging_buffers_) buffers;
+  {
+    std::lock_guard<std::mutex> lock(device_mutex_);
+    buffers.swap(peer_copy_staging_buffers_);
+  }
+  for (auto& entry : buffers) {
+    auto& pair = *entry.second;
+    if (pair.src_buffer) {
+      freePeerCopyableDeviceMem(pair.src_buffer, pair.src_device_num);
+    }
+    if (pair.dest_buffer) {
+      freePeerCopyableDeviceMem(pair.dest_buffer, pair.dest_device_num);
+    }
+    if (pair.landing_buffer) {
+      setContext(pair.dest_device_num);
+      checkError(cuEventSynchronize(pair.landing_drained));
+      checkError(cuEventDestroy(pair.landing_drained));
+      freeDeviceMem(pair.landing_buffer);
+    }
+  }
+}
+
+bool CudaMgr::tryPeerLanding(int8_t* dest_ptr,
+                             const int8_t* src_ptr,
+                             size_t num_bytes,
+                             int dest_device_num,
+                             int src_device_num,
+                             CUstream stream) {
+  auto& pair = getPeerCopyStagingBuffers(src_device_num, dest_device_num);
+  if (!pair.landing_capacity) {
+    return false;
+  }
+  // The local copy and completion event must run in the destination context.
+  // A plain peer copy can also use a stream owned by the source.
+  CUcontext stream_context{};
+  if (cuStreamGetCtx(stream, &stream_context) != CUDA_SUCCESS ||
+      stream_context != device_contexts_[dest_device_num]) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(pair.mutex);
+  if (pair.landing_disabled) {
+    return false;
+  }
+  const auto capacity = computePaddedBufferSize(
+      pair.landing_capacity, device_properties_[dest_device_num].allocationGranularity);
+  if (!pair.landing_buffer) {
+    try {
+      pair.landing_buffer =
+          allocateDeviceMem(capacity, dest_device_num, /*is_slab=*/false);
+      CUmemAccessDesc access{};
+      access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+      access.location.id = device_properties_[src_device_num].device;
+      access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+      checkError(cuMemSetAccess(
+          reinterpret_cast<CUdeviceptr>(pair.landing_buffer), capacity, &access, 1));
+      checkError(cuEventCreate(&pair.landing_drained, CU_EVENT_DISABLE_TIMING));
+    } catch (const CudaErrorException& e) {
+      if (pair.landing_buffer) {
+        auto* buffer = pair.landing_buffer;
+        pair.landing_buffer = nullptr;
+        freeDeviceMem(buffer);
+      }
+      pair.landing_disabled = true;
+      LOG(WARNING) << "Peer landing unavailable for GPU " << src_device_num << " -> "
+                   << dest_device_num << "; using CUDA peer copy: " << e.what();
+      return false;
+    }
+    LOG(INFO) << "Peer landing buffer: source GPU " << src_device_num
+              << ", destination GPU " << dest_device_num << ", bytes " << capacity;
+  } else {
+    // The mutex orders submissions, not completion. Wait for the preceding
+    // stream's local copy to finish reading this pair's buffer before reuse.
+    const auto status = cuStreamWaitEvent(stream, pair.landing_drained, 0);
+    if (status != CUDA_SUCCESS) {
+      pair.landing_disabled = true;
+      LOG(WARNING) << "Peer landing wait failed for GPU " << src_device_num << " -> "
+                   << dest_device_num
+                   << "; using CUDA peer copy: " << error_message(status);
+      return false;
+    }
+  }
+
+  const auto landing = reinterpret_cast<CUdeviceptr>(pair.landing_buffer);
+  try {
+    for (size_t offset = 0; offset < num_bytes;) {
+      const auto bytes = std::min(num_bytes - offset, capacity);
+      checkError(cuMemcpyPeerAsync(landing,
+                                   device_contexts_[dest_device_num],
+                                   reinterpret_cast<CUdeviceptr>(src_ptr + offset),
+                                   device_contexts_[src_device_num],
+                                   bytes,
+                                   stream));
+      checkError(cuMemcpyDtoDAsync(
+          reinterpret_cast<CUdeviceptr>(dest_ptr + offset), landing, bytes, stream));
+      offset += bytes;
+    }
+    checkError(cuEventRecord(pair.landing_drained, stream));
+  } catch (...) {
+    // A partial enqueue may still reference the caller's buffers. Never
+    // replay the copy or reuse the landing buffer without a completion event.
+    pair.landing_disabled = true;
+    checkError(cuStreamSynchronize(stream));
+    throw;
+  }
+  return true;
 }
 
 void CudaMgr::copyPeerToPeer(int8_t* dest_ptr,
@@ -809,34 +942,33 @@ void CudaMgr::copyPeerToPeer(int8_t* dest_ptr,
         dest_ptr, src_ptr, num_bytes, src_device_num, cuda_stream, synchronize);
   } else {
     setContext(dest_device_num);
+    CUstream local_stream{};
     if (!cuda_stream) {
       // A stream in the destination context does not wait for the source producer.
       synchronizeDevice(src_device_num);
-      CUstream local_stream{};
       checkError(cuStreamCreate(&local_stream, CU_STREAM_DEFAULT));
-      ScopeGuard destroy_stream = [&] {
+      cuda_stream = local_stream;
+    }
+    ScopeGuard destroy_stream = [&] {
+      if (local_stream) {
         const auto status = cuStreamDestroy(local_stream);
         if (status != CUDA_SUCCESS && status != CUDA_ERROR_DEINITIALIZED) {
           LOG(ERROR) << "Failed to destroy peer copy stream: " << error_message(status);
         }
-      };
-      checkError(cuMemcpyPeerAsync(reinterpret_cast<CUdeviceptr>(dest_ptr),
-                                   device_contexts_[dest_device_num],
-                                   reinterpret_cast<CUdeviceptr>(src_ptr),
-                                   device_contexts_[src_device_num],
-                                   num_bytes,
-                                   local_stream));
-      checkError(cuStreamSynchronize(local_stream));
-    } else {
+      }
+    };
+    if (g_peer_copy_mode != kPeerCopyModeDirect || !g_peer_copy_landing_buffer_size ||
+        !tryPeerLanding(
+            dest_ptr, src_ptr, num_bytes, dest_device_num, src_device_num, cuda_stream)) {
       checkError(cuMemcpyPeerAsync(reinterpret_cast<CUdeviceptr>(dest_ptr),
                                    device_contexts_[dest_device_num],
                                    reinterpret_cast<CUdeviceptr>(src_ptr),
                                    device_contexts_[src_device_num],
                                    num_bytes,
                                    cuda_stream));
-      if (synchronize) {
-        checkError(cuStreamSynchronize(cuda_stream));
-      }
+    }
+    if (local_stream || synchronize) {
+      checkError(cuStreamSynchronize(cuda_stream));
     }
   }
 }
