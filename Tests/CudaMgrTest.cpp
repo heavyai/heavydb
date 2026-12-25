@@ -30,6 +30,7 @@ struct TransferSettings {
   const bool lazy = g_enable_lazy_jump_buffer_allocation;
   const int mode = g_peer_copy_mode;
   const size_t staging = g_peer_copy_staging_buffer_size;
+  const size_t landing = g_peer_copy_landing_buffer_size;
   ~TransferSettings() {
     g_jump_buffer_size = size;
     g_jump_buffer_min_h2d_transfer_threshold = h2d;
@@ -38,6 +39,7 @@ struct TransferSettings {
     g_enable_lazy_jump_buffer_allocation = lazy;
     g_peer_copy_mode = mode;
     g_peer_copy_staging_buffer_size = staging;
+    g_peer_copy_landing_buffer_size = landing;
   }
 };
 }  // namespace
@@ -167,6 +169,7 @@ TEST(DeviceTransferTest, DeviceToDeviceCopy) {
 TEST(DeviceTransferTest, LegacyCopyIsTheDefault) {
   EXPECT_EQ(g_peer_copy_mode, CudaMgr_Namespace::kPeerCopyModeLegacy);
   EXPECT_EQ(g_peer_copy_mode_name, "legacy");
+  EXPECT_EQ(g_peer_copy_landing_buffer_size, size_t(0));
 }
 
 TEST(DeviceTransferTest, PeerCopyableDeviceToDeviceCopy) {
@@ -233,7 +236,133 @@ std::vector<int8_t> make_pattern(const size_t num_bytes) {
   fill_pattern(pattern.data(), num_bytes, 0);
   return pattern;
 }
+
+class LandingTestMgr : public CudaMgr_Namespace::CudaMgr {
+ public:
+  LandingTestMgr() : CudaMgr(2) {}
+
+  int8_t* allocateDeviceMem(size_t bytes, int device, bool slab) override {
+    if (!slab) {
+      ++attempts;
+      if (fail_allocation) {
+        throw CudaMgr_Namespace::CudaErrorException(CUDA_ERROR_OUT_OF_MEMORY);
+      }
+    }
+    return CudaMgr::allocateDeviceMem(bytes, device, slab);
+  }
+
+  bool fail_allocation{false};
+  int attempts{0};
+};
 }  // namespace
+
+TEST(DeviceTransferTest, LandingBufferReuseAndAllocationFallback) {
+  TransferSettings settings;
+  g_jump_buffer_size = 0;
+  g_peer_copy_mode = CudaMgr_Namespace::kPeerCopyModeDirect;
+  constexpr size_t requested = 64 * 1024 + 3;
+  g_peer_copy_landing_buffer_size = requested;
+  LandingTestMgr mgr;
+  if (mgr.getDeviceCount() < 2) {
+    GTEST_SKIP() << "Requires at least two GPUs";
+  }
+  const bool peers = mgr.canAccessPeer(0, 1) && mgr.canAccessPeer(1, 0);
+  bool local = false;
+#if defined(__linux__) && CUDA_VERSION >= 12090
+  int node0{-1}, node1{-1};
+  local = cuDeviceGetAttribute(&node0,
+                               CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID,
+                               mgr.getDeviceProperties(0)->device) == CUDA_SUCCESS &&
+          cuDeviceGetAttribute(&node1,
+                               CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID,
+                               mgr.getDeviceProperties(1)->device) == CUDA_SUCCESS &&
+          node0 >= 0 && node0 == node1;
+#endif
+  for (int dst : {0, 1}) {
+    const bool eligible =
+        peers && (local || mgr.canAccessPeerMemoryFromKernel(1 - dst, dst));
+    const auto granularity = mgr.getDeviceProperties(dst)->allocationGranularity;
+    ASSERT_EQ(mgr.peerLandingReservedBytes(dst),
+              eligible ? mgr.computePaddedBufferSize(requested, granularity) : 0u);
+  }
+  if (!mgr.peerLandingReservedBytes(1) || !mgr.peerLandingReservedBytes(0)) {
+    return;
+  }
+  EXPECT_TRUE(mgr.getDeviceMemoryAllocationMap().mapEmpty());
+  const auto bytes = 3 * mgr.peerLandingReservedBytes(1) + 7;
+  const auto input = make_pattern(2 * bytes + 2);
+  std::vector<int8_t> output(input.size());
+  for (int dst : {1, 0}) {
+    const int src = 1 - dst;
+    auto* from = mgr.allocateDeviceMem(input.size(), src, true);
+    ScopeGuard free_src = [&] { mgr.freeDeviceMem(from); };
+    auto* to = mgr.allocateDeviceMem(output.size(), dst, true);
+    ScopeGuard free_dst = [&] { mgr.freeDeviceMem(to); };
+    mgr.copyHostToDevice(from, input.data(), input.size(), src, "source");
+    mgr.synchronizeDevice(src);
+    if (dst == 1) {
+      mgr.copyPeerToPeer(to,
+                         from,
+                         input.size(),
+                         dst,
+                         src,
+                         "source stream",
+                         mgr.getDeviceTransferStream(src));
+      mgr.copyDeviceToHost(output.data(), to, output.size(), dst, "readback");
+      EXPECT_EQ(input, output);
+      EXPECT_EQ(mgr.attempts, 0);
+    }
+    mgr.setContext(dst);
+    const auto stream = mgr.getDeviceTransferStream(dst);
+    CUstream other{};
+    ASSERT_EQ(cuStreamCreate(&other, CU_STREAM_NON_BLOCKING), CUDA_SUCCESS);
+    ScopeGuard destroy = [&] { EXPECT_EQ(cuStreamDestroy(other), CUDA_SUCCESS); };
+
+    // The first direction reuses one buffer across streams and entry points.
+    // The reverse direction must fall back once and stay on the CUDA path.
+    mgr.fail_allocation = dst == 0;
+    const int before = mgr.attempts;
+    mgr.zeroDeviceMem(to, output.size(), dst);
+    mgr.synchronizeDevice(dst);
+    for (int i = 0; i < 8; ++i) {
+      mgr.copyDeviceToDevice(to + 1, from + 1, bytes, dst, src, "first", stream, false);
+      mgr.copyPeerToPeer(
+          to + 1 + bytes, from + 1 + bytes, bytes, dst, src, "second", other, false);
+    }
+    mgr.synchronizeStream(other);
+    mgr.synchronizeStream(stream);
+    mgr.copyDeviceToHost(output.data(), to, output.size(), dst, "readback");
+    EXPECT_EQ(output.front(), 0);
+    EXPECT_EQ(output.back(), 0);
+    EXPECT_TRUE(std::equal(input.begin() + 1, input.end() - 1, output.begin() + 1));
+    mgr.copyDeviceToDevice(to, from, input.size(), dst, src, "streamless");
+    mgr.copyDeviceToHost(output.data(), to, output.size(), dst, "readback");
+    EXPECT_EQ(input, output);
+    EXPECT_EQ(mgr.attempts, before + 1);
+
+    const auto expect_private = [&](const int8_t* ptr, int peer) {
+      CUmemLocation loc{CU_MEM_LOCATION_TYPE_DEVICE,
+                        mgr.getDeviceProperties(peer)->device};
+      unsigned long long access{};
+      ASSERT_EQ(cuMemGetAccess(&access, &loc, reinterpret_cast<CUdeviceptr>(ptr)),
+                CUDA_SUCCESS);
+      EXPECT_EQ(access, static_cast<unsigned long long>(CU_MEM_ACCESS_FLAGS_PROT_NONE));
+    };
+    expect_private(from, dst);
+    expect_private(to, src);
+  }
+  // The successful direction must not have silently fallen back to CUDA.
+  const auto& allocations = mgr.getDeviceMemoryAllocationMap().getMap();
+  ASSERT_EQ(allocations.size(), size_t(1));
+  const auto& [ptr, allocation] = *allocations.begin();
+  EXPECT_FALSE(allocation.is_slab);
+  EXPECT_EQ(allocation.device_num, 1);
+  EXPECT_EQ(allocation.size, mgr.peerLandingReservedBytes(1));
+  CUmemLocation source{CU_MEM_LOCATION_TYPE_DEVICE, mgr.getDeviceProperties(0)->device};
+  unsigned long long access{};
+  ASSERT_EQ(cuMemGetAccess(&access, &source, ptr), CUDA_SUCCESS);
+  EXPECT_EQ(access, static_cast<unsigned long long>(CU_MEM_ACCESS_FLAGS_PROT_READWRITE));
+}
 
 class PeerCopyModeTest : public testing::TestWithParam<int> {
  protected:

@@ -42,6 +42,7 @@ namespace {
 // Do NOT use this pointer for anything else.
 static DataMgr* g_data_mgr_ptr = nullptr;
 static bool at_exit_called = false;
+size_t align_page_size(size_t page_size, size_t alignment);
 }  // namespace
 
 void DataMgr::atExitHandler() {
@@ -65,6 +66,28 @@ DataMgr::DataMgr(const std::string& dataDir,
     , dataDir_{dataDir}
     , hasGpus_{false}
     , reservedGpuMem_{reservedGpuMem} {
+  // Reject invalid reservations before registering this instance with atexit
+  // or allocating any of the buffer managers.
+  if (cudaMgr_ && g_peer_copy_landing_buffer_size) {
+    const auto page_size =
+        align_page_size(system_parameters.buffer_page_size, alignof(int64_t));
+    const auto pool = system_parameters.gpu_buffer_mem_bytes;
+    for (int gpu = 0; gpu < cudaMgr_->getDeviceCount(); ++gpu) {
+      const auto landing = cudaMgr_->peerLandingReservedBytes(gpu);
+      if (!landing) {
+        continue;
+      }
+      const auto total = cudaMgr_->getDeviceProperties(gpu)->globalMem;
+      if (reservedGpuMem_ >= total || landing >= total - reservedGpuMem_ ||
+          (pool && pool < page_size) ||
+          (pool ? pool : page_size) > total - reservedGpuMem_ - landing) {
+        throw std::runtime_error("Insufficient memory for peer landing buffers on GPU " +
+                                 std::to_string(gpu));
+      }
+      LOG(INFO) << "Peer landing buffers reserved on GPU " << gpu << ": " << landing
+                << " bytes";
+    }
+  }
   if (useGpus) {
     if (cudaMgr_) {
       hasGpus_ = true;
@@ -288,10 +311,11 @@ void DataMgr::populateMgrs(const SystemParameters& system_parameters,
     auto num_gpus = cudaMgr_->getDeviceCount();
     const auto gpu_page_size = align_page_size(page_size, alignof(int64_t));
     for (int gpu_num = 0; gpu_num < num_gpus; ++gpu_num) {
-      auto gpu_max_mem_size =
-          system_parameters.gpu_buffer_mem_bytes != 0
-              ? system_parameters.gpu_buffer_mem_bytes
-              : (cudaMgr_->getDeviceProperties(gpu_num)->globalMem) - (reservedGpuMem_);
+      auto gpu_max_mem_size = system_parameters.gpu_buffer_mem_bytes != 0
+                                  ? system_parameters.gpu_buffer_mem_bytes
+                                  : cudaMgr_->getDeviceProperties(gpu_num)->globalMem -
+                                        reservedGpuMem_ -
+                                        cudaMgr_->peerLandingReservedBytes(gpu_num);
       gpu_max_mem_size = (gpu_max_mem_size / gpu_page_size) * gpu_page_size;
       auto min_gpu_slab_size = get_slab_size(
           system_parameters.min_gpu_slab_size, gpu_max_mem_size, gpu_page_size);

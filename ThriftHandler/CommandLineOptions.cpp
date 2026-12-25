@@ -1424,6 +1424,14 @@ void CommandLineOptions::fillDeveloperOptions() {
       "peer-copy-mode=staged. Cross-GPU device-to-device copies are chunked at "
       "this size; 0 falls back to host-staged copies.");
   desc.add_options()(
+      "peer-copy-landing-buffer-size",
+      po::value<size_t>(&g_peer_copy_landing_buffer_size)
+          ->default_value(g_peer_copy_landing_buffer_size),
+      "Direct mode only: bytes per eligible ordered GPU pair for a dedicated "
+      "destination buffer. Uses links with native peer atomics or a shared host "
+      "NUMA node. Each buffer is rounded up to device allocation granularity. "
+      "0 disables landing buffers.");
+  desc.add_options()(
       "enable-temporary-resultset-peer-access",
       po::value<bool>(&g_enable_temporary_resultset_peer_access)
           ->default_value(g_enable_temporary_resultset_peer_access)
@@ -2576,6 +2584,13 @@ void CommandLineOptions::validate() {
   }
   LOG(INFO) << "Peer-copy staging buffer size is set to "
             << g_peer_copy_staging_buffer_size;
+  if (g_peer_copy_landing_buffer_size &&
+      g_peer_copy_mode != CudaMgr_Namespace::kPeerCopyModeDirect) {
+    throw std::runtime_error(
+        "peer-copy-landing-buffer-size requires peer-copy-mode=direct");
+  }
+  LOG(INFO) << "Peer-copy landing buffer size is set to "
+            << g_peer_copy_landing_buffer_size;
   LOG(INFO) << "Temporary ResultSet peer access is set to "
             << g_enable_temporary_resultset_peer_access;
   LOG(INFO) << "Temporary ResultSet payload peer access is set to "

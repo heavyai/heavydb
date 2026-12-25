@@ -10,6 +10,7 @@ bool g_enable_gpu_dynamic_smem{true};
 std::string g_peer_copy_mode_name{"legacy"};
 int g_peer_copy_mode{CudaMgr_Namespace::kPeerCopyModeLegacy};
 size_t g_peer_copy_staging_buffer_size{256 * 1024 * 1024};
+size_t g_peer_copy_landing_buffer_size{0};
 
 // Stub global variable definitions for when CUDA is disabled.
 size_t g_jump_buffer_size{0};
@@ -28,6 +29,10 @@ CudaMgr::CudaMgr(const int, const int) : device_count_(-1), start_gpu_(-1) {
 }
 
 CudaMgr::~CudaMgr() {}
+
+size_t CudaMgr::peerLandingReservedBytes(int) const {
+  return 0;
+}
 
 size_t CudaMgr::computePaddedBufferSize(size_t buf_size, size_t granularity) const {
   CHECK(false);

@@ -86,6 +86,7 @@ class CudaMgr {
   int getDeviceCount() const { return device_count_; }
   int getStartGpu() const { return start_gpu_; }
   bool canAccessPeer(const int dest_device_num, const int src_device_num) const;
+  size_t peerLandingReservedBytes(int device_num) const;
   const heavyai::DeviceGroup& getDeviceGroup() const { return device_group_; }
   size_t computePaddedBufferSize(size_t buf_size, size_t granularity) const;
   size_t getGranularity(const int device_num) const;
@@ -362,7 +363,19 @@ class CudaMgr {
     int dest_device_num{-1};
     int8_t* src_buffer{nullptr};
     int8_t* dest_buffer{nullptr};
+    // Direct mode only. Capacity is fixed at startup; storage is lazy.
+    size_t landing_capacity{0};
+    int8_t* landing_buffer{nullptr};
+    CUevent landing_drained{nullptr};
+    bool landing_disabled{false};
   };
+  void configurePeerLandingBuffers();
+  bool tryPeerLanding(int8_t* dest_ptr,
+                      const int8_t* src_ptr,
+                      size_t num_bytes,
+                      int dest_device_num,
+                      int src_device_num,
+                      CUstream stream);
   PeerCopyStagingBuffers& getPeerCopyStagingBuffers(const int src_device_num,
                                                     const int dest_device_num);
   void ensurePeerCopyStagingBuffers(PeerCopyStagingBuffers& staging_buffers,
@@ -396,3 +409,4 @@ extern std::string get_cuda_libdevice_dir(void);
 extern std::string g_peer_copy_mode_name;
 extern int g_peer_copy_mode;
 extern size_t g_peer_copy_staging_buffer_size;
+extern size_t g_peer_copy_landing_buffer_size;
