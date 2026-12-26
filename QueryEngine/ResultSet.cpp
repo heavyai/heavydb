@@ -356,6 +356,7 @@ bool DeferredLazyFetchChunk::materializeRowsLocked(const int64_t* local_row_indi
   }
 
   size_t row_width = 0;
+  size_t frame_count = 0;
   std::vector<File_Namespace::FileBuffer*> file_buffers;
   file_buffers.reserve(sources_.size());
   for (auto& source : sources_) {
@@ -381,6 +382,7 @@ bool DeferredLazyFetchChunk::materializeRowsLocked(const int64_t* local_row_indi
     const auto& compressed_frame_sizes = file_buffer->storageCompressedFrameSizes();
     CHECK_GT(frame_size, size_t(0));
     CHECK(!compressed_frame_sizes.empty());
+    frame_count += compressed_frame_sizes.size();
     if (source.materialized_frames.empty()) {
       source.sparse_frame_size = frame_size;
       source.materialized_frames.assign(compressed_frame_sizes.size(), false);
@@ -395,6 +397,15 @@ bool DeferredLazyFetchChunk::materializeRowsLocked(const int64_t* local_row_indi
   CHECK_EQ(num_bytes_ / row_width, num_elements_);
 
   std::vector<std::vector<size_t>> required_frames(sources_.size());
+  // Dense selections can name each frame thousands of times. Bound the scratch
+  // space by the number of selected rows and keep sparse lookups list-only.
+  std::vector<std::vector<bool>> seen;
+  if (frame_count <= row_count) {
+    seen.reserve(sources_.size());
+    for (const auto& source : sources_) {
+      seen.emplace_back(source.materialized_frames.size(), false);
+    }
+  }
   for (size_t row_idx = 0; row_idx < row_count; ++row_idx) {
     CHECK_GE(local_row_indices[row_idx], int64_t(0));
     const auto local_row_idx = static_cast<size_t>(local_row_indices[row_idx]);
@@ -417,6 +428,12 @@ bool DeferredLazyFetchChunk::materializeRowsLocked(const int64_t* local_row_indi
     const auto last_frame_idx = (byte_end - 1) / source_it->sparse_frame_size;
     CHECK_LT(last_frame_idx, source_it->materialized_frames.size());
     for (size_t frame_idx = first_frame_idx; frame_idx <= last_frame_idx; ++frame_idx) {
+      if (!seen.empty()) {
+        if (seen[source_idx][frame_idx]) {
+          continue;
+        }
+        seen[source_idx][frame_idx] = true;
+      }
       required_frames[source_idx].push_back(frame_idx);
     }
   }
