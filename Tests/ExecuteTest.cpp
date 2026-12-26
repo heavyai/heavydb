@@ -15662,6 +15662,27 @@ TEST_F(Select, SelectedDeferredPayloadRowsUseAvailableDecompressionPath) {
   QR::get()->clearGpuMemory();
   QR::get()->clearCpuMemory();
   const auto payload_num_bytes = source_buffer->size();
+  ASSERT_FALSE(data_mgr.isBufferOnDevice(payload_key, MemoryLevel::CPU_LEVEL, 0));
+  ASSERT_EQ(source_buffer->storageCompressedFrameSizes().size(), size_t(4));
+  {
+    DeferredLazyFetchChunk partial(
+        *payload_column, &data_mgr, payload_key, payload_num_bytes, row_count);
+    const int8_t* payload{nullptr};
+    // More requests than frames, but only the first and last frames are needed.
+    partial.materializeRows({24576, 1, 32767, 2, 1, 3}, payload);
+    ASSERT_NE(payload, nullptr);
+    const auto* values = reinterpret_cast<const int64_t*>(payload);
+    EXPECT_EQ(values[1], int64_t(10));
+    EXPECT_EQ(values[32767], int64_t(327670));
+    partial.materializeRows({8193, 8193, 1, 24576}, payload);
+    EXPECT_EQ(values[8193], int64_t(81930));
+    EXPECT_EQ(values[24576], int64_t(245760));
+    // Finish through the list-only path with fewer requests than frames.
+    partial.materializeRows({16385, 16384, 16385}, payload);
+    EXPECT_EQ(values[16384], int64_t(163840));
+    EXPECT_EQ(values[16385], int64_t(163850));
+  }
+  EXPECT_FALSE(data_mgr.isBufferOnDevice(payload_key, MemoryLevel::CPU_LEVEL, 0));
   {
     DeferredLazyFetchChunk complete_frame_selection(
         *payload_column, &data_mgr, payload_key, payload_num_bytes, row_count);
