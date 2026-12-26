@@ -995,6 +995,9 @@ ChunkMetadataMap synthesize_metadata(const ResultSet* rows) {
 
   // Parallelize the processing using TBB if parallel algorithms are enabled.
   if (result_set::use_parallel_algorithms(*rows)) {
+    // This fallback reads host rows. Resolve deferred storage before workers
+    // compete for the first read and before taking the scan bound.
+    rows->materializeDeviceColumnarCpuStorageIfNeeded();
     const size_t entry_count = rows->entryCount();
     tbb::parallel_for(
         tbb::blocked_range<size_t>(0, entry_count),

@@ -54,12 +54,14 @@
 #include <thrift/transport/TBufferTransports.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <future>
 #include <map>
 #include <queue>
 #include <random>
 #include <set>
+#include <thread>
 
 #ifndef BASE_PATH
 #define BASE_PATH "./tmp"
@@ -2926,6 +2928,11 @@ TEST(DeviceRowwiseFragments, PerfectHashBinsAreNotLogicalRows) {
     std::vector<ResultSet::DeviceColumnarBufferFragment> columns;
     ASSERT_EQ(result.getDeviceColumnarBufferFragments(0, sizeof(int64_t), columns),
               compact);
+    // A host column probe cannot use row-wise bins. Materializing the compact
+    // view here would shrink the physical entry count before a CPU row is read.
+    std::vector<ResultSet::ColumnarBufferFragment> host_columns(1);
+    EXPECT_FALSE(result.getColumnarBufferFragments(0, sizeof(int64_t), host_columns));
+    EXPECT_TRUE(host_columns.empty());
     EXPECT_EQ(result.rowCount(), occupied.size());
     EXPECT_EQ(result.entryCount(), bins.size());
     for (int read = 0; read < 2; ++read) {
@@ -2979,6 +2986,96 @@ TEST(DeviceRowwiseFragments, PerfectHashBinsAreNotLogicalRows) {
       EXPECT_EQ(v<int64_t>(row.front()), value);
     }
     EXPECT_TRUE(combined.getNextRow(false, false).empty());
+  }
+}
+
+TEST(DeviceRowwiseFragments, PrepareHostRowsBeforeParallelScans) {
+  if (!QR::get()->gpusPresent()) {
+    GTEST_SKIP() << "GPU not available";
+  }
+  ScopeGuard restore = [saved = g_enable_direct_columnarization] {
+    g_enable_direct_columnarization = saved;
+  };
+
+  struct TrackingAllocator : CudaAllocator {
+    using CudaAllocator::CudaAllocator;
+    const std::thread::id caller{std::this_thread::get_id()};
+    mutable std::atomic<size_t> downloads{0};
+
+    void copyFromDevice(void* dst,
+                        const void* src,
+                        size_t bytes,
+                        std::optional<std::string_view> tag) const override {
+      EXPECT_EQ(caller, std::this_thread::get_id());
+      ++downloads;
+      CudaAllocator::copyFromDevice(dst, src, bytes, tag);
+    }
+  };
+
+  constexpr size_t entries = 32768;
+  const auto desc = make_dense_baseline_append_test_descriptor(entries);
+  ASSERT_EQ(desc.getRowSize(), 2 * sizeof(int64_t));
+  std::vector<int64_t> data(2 * entries);
+  for (size_t i = 0; i < entries; ++i) {
+    data[2 * i] = data[2 * i + 1] = i + 1;
+  }
+  auto& mgr = Catalog_Namespace::SysCatalog::instance().getDataMgr();
+  auto allocator = std::make_shared<TrackingAllocator>(&mgr, 0, nullptr);
+  const auto bytes = data.size() * sizeof(int64_t);
+  auto* device_rows = allocator->alloc(bytes);
+  allocator->copyToDevice(device_rows, data.data(), bytes, "Deferred baseline rows");
+
+  // Either scan can be the first CPU consumer of a deferred grouped result.
+  for (const auto& [metadata_first, direct] :
+       {std::pair{false, true}, std::pair{false, false}, std::pair{true, true}}) {
+    SCOPED_TRACE(metadata_first);
+    SCOPED_TRACE(direct);
+    g_enable_direct_columnarization = direct;
+    auto owner = std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(),
+                                                     Executor::UNITARY_EXECUTOR_ID);
+    ResultSet result(make_dense_baseline_append_test_targets(),
+                     {},
+                     {},
+                     {},
+                     {},
+                     {},
+                     ExecutorDeviceType::GPU,
+                     0,
+                     -1,
+                     desc,
+                     owner,
+                     0,
+                     0);
+    result.allocateStorage({0});
+    result.markBaselineHashDenseForReduction(entries);
+    result.setCudaAllocator(allocator);
+    result.addDeviceRowwiseBufferFragment(0, device_rows, entries);
+    result.markDeviceColumnarCpuStorageInvalid();
+    ASSERT_TRUE(result_set::use_parallel_algorithms(result));
+    allocator->downloads = 0;
+    std::vector<size_t> counts{1};
+    EXPECT_FALSE(result.getColumnarFragmentRowCounts(counts));
+    EXPECT_TRUE(counts.empty());
+    EXPECT_EQ(allocator->downloads.load(), 0u);
+
+    if (metadata_first) {
+      const auto metadata = synthesize_metadata(&result);
+      const auto& col = *metadata.at(0);
+      EXPECT_EQ(extract_min_stat_int_type(col.chunkStats, col.sqlType), 1);
+      EXPECT_EQ(extract_max_stat_int_type(col.chunkStats, col.sqlType),
+                static_cast<int64_t>(entries));
+      EXPECT_EQ(allocator->downloads.load(), 1u);
+    }
+    ColumnarResults converted(
+        owner, result, 1, {result.getColType(0)}, Executor::UNITARY_EXECUTOR_ID, 0, true);
+    ASSERT_EQ(converted.isDirectColumnarConversionPossible(), direct);
+    ASSERT_TRUE(converted.isParallelConversion());
+    ASSERT_EQ(converted.size(), entries);
+    const auto* keys = reinterpret_cast<const int64_t*>(converted.getColumnBuffers()[0]);
+    for (size_t i = 0; i < entries; ++i) {
+      ASSERT_EQ(keys[i], static_cast<int64_t>(i + 1));
+    }
+    EXPECT_EQ(allocator->downloads.load(), 1u);
   }
 }
 
