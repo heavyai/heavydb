@@ -16354,6 +16354,44 @@ TEST_F(Select, PipelinedGpuReductionRejectsVarlenAggregateOutput) {
       run_multiple_agg(makeUnsupportedVarlenReducerTargetQuery(table_name), dt)));
 }
 
+TEST_F(Select, PipelinedGpuFilteredGroupKeysStayWithTheirValues) {
+  SKIP_WITH_TEMP_TABLES();
+  constexpr auto dt = ExecutorDeviceType::GPU;
+  SKIP_NO_GPU_P(dt);
+  const std::string table_name{"gpu_filtered_group_keys"};
+  const auto drop = "DROP TABLE IF EXISTS " + table_name + ";";
+  run_ddl_statement(drop);
+  ScopeGuard cleanup = [&] {
+    if (!g_keep_test_data) {
+      run_ddl_statement(drop);
+    }
+  };
+  run_ddl_statement("CREATE TABLE " + table_name +
+                    " (k BIGINT, v BIGINT) WITH (FRAGMENT_SIZE=5);");
+  run_multiple_agg("INSERT INTO " + table_name +
+                       " VALUES (-1, 2), (5000000001, 5), (3, NULL), (4, 1), (NULL, 5), "
+                       "(-1, 5), (5000000001, 3), (3, NULL), (4, -2), (NULL, 4);",
+                   ExecutorDeviceType::CPU);
+  BaselineBoundaryAppendTestMode test_mode;
+  const auto grouped = "SELECT k, SUM(v) AS total FROM " + table_name + " GROUP BY k";
+  const auto groups = run_multiple_agg(grouped + ";", dt);
+  ASSERT_TRUE(groups);
+  ASSERT_EQ(groups->getQueryDescriptionType(), QueryDescriptionType::GroupByBaselineHash);
+  // A scalar threshold keeps the filter on the consumer. Distinct totals
+  // expose key/value swaps when reading the reduced column.
+  const auto rows = run_multiple_agg(grouped + " HAVING SUM(v) > (SELECT MAX(v) FROM " +
+                                         table_name + ") ORDER BY total DESC;",
+                                     dt);
+  ASSERT_TRUE(rows);
+  // With multiple GPUs the reducer may publish on a different device
+  // than the consumer, in which case the lazy path is still allowed.
+  if (!hasAtLeastGpuDeviceCount(2)) {
+    EXPECT_FALSE(rows->areAnyColumnsLazyFetched());
+  }
+  ASSERT_NO_FATAL_FAILURE(assertInt64RowsEqual(
+      rows, {{inline_int_null_value<int64_t>(), 9}, {5000000001, 8}, {-1, 7}}));
+}
+
 TEST_F(Select, PipelinedGpuReductionPreservesNullSafeAggregateFilter) {
   SKIP_WITH_TEMP_TABLES();
   constexpr auto dt = ExecutorDeviceType::GPU;

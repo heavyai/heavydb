@@ -6225,6 +6225,45 @@ RelAlgExecutionUnit decide_approx_count_distinct_implementation(
   return ra_exe_unit;
 }
 
+// Eagerly reading a local group key in the filter avoids fetching the whole
+// column to the host. Don't trade that download for a peer copy or a gather.
+bool can_project_local_group_columns(const RelAlgExecutionUnit& unit,
+                                     const std::vector<InputTableInfo>& inputs,
+                                     const Executor* executor) {
+  if (!is_projection(unit) || (unit.quals.empty() && unit.simple_quals.empty()) ||
+      unit.input_descs.size() != 1 || inputs.size() != 1 ||
+      inputs.front().info.fragments.size() != 1 ||
+      unit.input_descs.front().getSourceType() != InputSourceType::RESULT ||
+      !executor->isDevicesToUseInitialized()) {
+    return false;
+  }
+  const auto& devices = executor->getAvailableDevicesToProcessQuery();
+  const auto& fragment = inputs.front().info.fragments.front();
+  const auto* rows = fragment.resultSet;
+  if (devices.size() != 1 || !rows ||
+      fragment.deviceIds.size() <= static_cast<size_t>(Data_Namespace::GPU_LEVEL) ||
+      fragment.deviceIds[Data_Namespace::GPU_LEVEL] != *devices.begin() ||
+      rows->getQueryDescriptionType() != QueryDescriptionType::GroupByBaselineHash) {
+    return false;
+  }
+  std::vector<ResultSet::DeviceColumnarBufferFragment> buffers;
+  for (const auto* expr : unit.target_exprs) {
+    const auto* col = dynamic_cast<const Analyzer::ColumnVar*>(expr);
+    if (!col || !col->get_type_info().is_number()) {
+      return false;
+    }
+    const auto idx = static_cast<size_t>(col->getColumnKey().column_id);
+    const auto width = get_logical_type_info(col->get_type_info()).get_size();
+    if (idx >= rows->colCount() || width <= 0 ||
+        (!rows->getTargetInfos()[idx].is_agg && !col->get_type_info().is_integer()) ||
+        !rows->getDeviceColumnarBufferFragments(idx, width, buffers) ||
+        buffers.size() != 1 || buffers.front().device_id != *devices.begin()) {
+      return false;
+    }
+  }
+  return !unit.target_exprs.empty();
+}
+
 inline bool can_use_bump_allocator(const RelAlgExecutionUnit& ra_exe_unit,
                                    const CompilationOptions& co,
                                    const ExecutionOptions& eo) {
@@ -6281,8 +6320,10 @@ ExecutionResult RelAlgExecutor::executeWorkUnit(
   auto eo = eo_in;
   if (g_enable_result_reduction_pipeline && co.allow_lazy_fetch &&
       work_unit.exe_unit.input_descs.size() == size_t(1) &&
-      execution_unit_requires_materialized_temporary_result_columns(work_unit.exe_unit,
-                                                                    temporary_tables_)) {
+      (execution_unit_requires_materialized_temporary_result_columns(work_unit.exe_unit,
+                                                                     temporary_tables_) ||
+       (co.device_type == ExecutorDeviceType::GPU &&
+        can_project_local_group_columns(work_unit.exe_unit, query_infos, executor_)))) {
     co.allow_lazy_fetch = false;
   }
   ColumnCacheMap step_column_cache;
