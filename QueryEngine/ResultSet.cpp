@@ -5788,10 +5788,14 @@ bool ResultSet::getColumnarBufferFragments(
     size_t column_idx,
     size_t elem_size,
     std::vector<ColumnarBufferFragment>& fragments) const {
-  materializeDeviceColumnarCpuStorageIfNeeded();
   fragments.clear();
+  // A failed columnar probe must not download deferred row-wise GPU results.
+  if (!query_mem_desc_.didOutputColumnar()) {
+    return false;
+  }
+  materializeDeviceColumnarCpuStorageIfNeeded();
   if (!storage_ || elem_size == 0 || column_idx >= targets_.size() || isTruncated() ||
-      !permutation_.empty() || !query_mem_desc_.didOutputColumnar()) {
+      !permutation_.empty()) {
     return false;
   }
   const auto query_type = query_mem_desc_.getQueryDescriptionType();

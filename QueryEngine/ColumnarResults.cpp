@@ -246,6 +246,17 @@ bool can_use_direct_columnar_conversion(const ResultSet& rows,
   return true;
 }
 
+size_t prepare_columnar_row_capacity(const ResultSet& rows, const bool direct) {
+  const auto query_type = rows.getQueryDescriptionType();
+  if (query_type == QueryDescriptionType::GroupByPerfectHash ||
+      query_type == QueryDescriptionType::GroupByBaselineHash) {
+    // Both compaction and iteration read host rows. Resolve deferred storage before
+    // sizing buffers or starting workers, since materialization can change entryCount().
+    rows.materializeDeviceColumnarCpuStorageIfNeeded();
+  }
+  return direct ? rows.entryCount() : rows.rowCount();
+}
+
 void copy_dense_columnar_buffer(const ResultSet& rows,
                                 const size_t col_idx,
                                 const SQLTypeInfo& target_type,
@@ -457,7 +468,7 @@ ColumnarResults::ColumnarResults(std::shared_ptr<RowSetMemoryOwner> row_set_mem_
     : column_buffers_(num_columns)
     , direct_columnar_conversion_(
           can_use_direct_columnar_conversion(rows, target_types, row_set_mem_owner.get()))
-    , num_rows_(direct_columnar_conversion_ ? rows.entryCount() : rows.rowCount())
+    , num_rows_(prepare_columnar_row_capacity(rows, direct_columnar_conversion_))
     , target_types_(target_types)
     , parallel_conversion_(is_parallel_execution_enforced ||
                            result_set::use_parallel_algorithms(rows))
