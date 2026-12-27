@@ -82,6 +82,31 @@ baseline_hash_join_idx_64(const int8_t* hash_buff,
                           const int8_t* key,
                           const size_t key_bytes,
                           const size_t entry_count) {
+#ifdef __CUDA_ARCH__
+  // The one-to-one layout stores (key0, key1, row id) in aligned words.
+  // The probe key itself is only byte-addressable. Keep the original hash
+  // and probe sequence, but avoid variable-length comparisons and division
+  // on collisions.
+  if (key_bytes == 2 * sizeof(int64_t) && entry_count && entry_count <= UINT32_MAX) {
+    int64_t words[2];
+    memcpy(words, key, sizeof(words));
+    const uint32_t count = static_cast<uint32_t>(entry_count);
+    const uint32_t start = MurmurHash1(key, sizeof(words), 0) % count;
+    uint32_t slot = start;
+    do {
+      const auto* row = reinterpret_cast<const int64_t*>(hash_buff) + size_t(slot) * 3;
+      if (row[0] == words[0] && row[1] == words[1]) {
+        if (row[2] != kNoMatch) {
+          return row[2];
+        }
+      } else if (row[0] == SUFFIX(get_invalid_key) < int64_t > ()) {
+        return kNotPresent;
+      }
+      slot = slot + 1 == count ? 0 : slot + 1;
+    } while (slot != start);
+    return kNoMatch;
+  }
+#endif
   return baseline_hash_join_idx_impl<int64_t>(hash_buff, key, key_bytes, entry_count);
 }
 

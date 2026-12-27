@@ -79,6 +79,7 @@ extern size_t g_max_memory_allocation_size;
 extern size_t g_parallel_top_min;
 extern size_t g_parallel_top_max;
 extern size_t g_watchdog_baseline_sort_max;
+extern unsigned g_trivial_loop_join_threshold;
 
 bool skip_tests(const ExecutorDeviceType device_type) {
 #ifdef HAVE_CUDA
@@ -453,6 +454,45 @@ TEST(HashJoinSizing, SparseResultOccupancyIsNotSlotCapacity) {
                          Executor::UNITARY_EXECUTOR_ID,
                          0);
     EXPECT_EQ(2u, cols.size());
+  }
+}
+
+TEST(CompositeProbe, FullWidthPairEquality) {
+  auto* qr = QR::get();
+  ScopeGuard restore = [retry = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry,
+                        threshold = g_trivial_loop_join_threshold,
+                        cache = g_use_query_resultset_cache] {
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step;
+    g_trivial_loop_join_threshold = threshold;
+    g_use_query_resultset_cache = cache;
+  };
+  g_trivial_loop_join_threshold = 0;
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = g_use_query_resultset_cache = false;
+  qr->runDDLStatement("CREATE TABLE pair_probe(k BIGINT, v BIGINT);");
+  ScopeGuard drop_probe = [qr] { qr->runDDLStatement("DROP TABLE pair_probe;"); };
+  qr->runDDLStatement("CREATE TABLE pair_build(k BIGINT, v BIGINT, weight INT);");
+  ScopeGuard drop_build = [qr] { qr->runDDLStatement("DROP TABLE pair_build;"); };
+  qr->runSQL("INSERT INTO pair_build VALUES (1,2,1), (4294967297,2,10), "
+             "(1,4294967298,100), (-7,-9,1000);",
+             ExecutorDeviceType::CPU);
+  qr->runSQL("INSERT INTO pair_probe VALUES (1,2), (4294967297,2), (1,4294967298), "
+             "(-7,-9), (4294967297,4294967298), (-7,2), (1,-9), (NULL,2), (1,NULL);",
+             ExecutorDeviceType::CPU);
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    if (skip_tests(dt)) {
+      continue;
+    }
+    auto rows = qr->runSQL("SELECT COUNT(*), SUM(b.weight) FROM pair_probe p "
+                           "JOIN pair_build b ON p.k=b.k AND p.v=b.v;",
+                           dt,
+                           /*hoist_literals=*/true,
+                           /*allow_loop_joins=*/false);
+    const auto row = rows->getNextRow(false, false);
+    ASSERT_EQ(row.size(), 2u);
+    EXPECT_EQ(v<int64_t>(row[0]), 4);
+    EXPECT_EQ(v<int64_t>(row[1]), 1111);
   }
 }
 
