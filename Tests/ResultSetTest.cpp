@@ -8318,6 +8318,64 @@ TEST(WideDecimalResult, SortFinalizedCoefficientsAndFollowingKey) {
   }
 }
 
+TEST(PhysicalSortSlots, NumericPermutationKeepsPayloadAcrossFragments) {
+  auto* qr = QR::get();
+  ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline,
+                        min_rows = g_parallel_top_min,
+                        cache = g_use_query_resultset_cache,
+                        retry = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry] {
+    g_enable_result_reduction_pipeline = pipeline;
+    g_parallel_top_min = min_rows;
+    g_use_query_resultset_cache = cache;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step;
+  };
+  g_enable_result_reduction_pipeline = true;
+  g_parallel_top_min = 1;
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = g_use_query_resultset_cache = false;
+  qr->runDDLStatement("DROP TABLE IF EXISTS sort_pair;");
+  qr->runDDLStatement(
+      "CREATE TABLE sort_pair(id INT, d DECIMAL(15,2)) WITH (FRAGMENT_SIZE=2);");
+  ScopeGuard drop = [qr] { qr->runDDLStatement("DROP TABLE sort_pair;"); };
+  qr->runSQL(
+      "INSERT INTO sort_pair VALUES (1,12.45),(2,NULL),(3,-4.56),"
+      "(4,1.22),(5,0),(6,-0.01),(7,12.46);",
+      ExecutorDeviceType::CPU);
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    if (skip_tests(dt)) {
+      continue;
+    }
+    const auto check = [&](const std::string& suffix,
+                           const std::vector<int64_t>& expected) {
+      const auto rows = qr->runSQL("SELECT id,d FROM sort_pair " + suffix, dt);
+      for (const auto id : expected) {
+        const auto row = rows->getNextRow(false, false);
+        ASSERT_EQ(row.size(), 2u);
+        EXPECT_EQ(v<int64_t>(row[0]), id);
+      }
+      EXPECT_TRUE(rows->getNextRow(false, false).empty());
+    };
+    check("WHERE id<>2 ORDER BY d DESC;", {7, 1, 4, 5, 6, 3});
+    check("WHERE id<>2 ORDER BY d;", {3, 6, 5, 4, 1, 7});
+    check("ORDER BY d NULLS FIRST;", {2, 3, 6, 5, 4, 1, 7});
+    check("ORDER BY d DESC NULLS LAST;", {7, 1, 4, 5, 6, 3, 2});
+    const auto ties = qr->runSQL(
+        "SELECT id, CAST(id % 3 - 1 AS SMALLINT) AS k FROM sort_pair ORDER BY k;", dt);
+    std::vector<int64_t> ids;
+    for (int64_t key : {-1, -1, 0, 0, 0, 1, 1}) {
+      const auto row = ties->getNextRow(false, false);
+      ASSERT_EQ(row.size(), 2u);
+      ids.push_back(v<int64_t>(row[0]));
+      EXPECT_EQ(v<int64_t>(row[1]), key);
+      EXPECT_EQ(ids.back() % 3 - 1, key);
+    }
+    EXPECT_TRUE(ties->getNextRow(false, false).empty());
+    std::sort(ids.begin(), ids.end());
+    EXPECT_EQ(ids, (std::vector<int64_t>{1, 2, 3, 4, 5, 6, 7}));
+  }
+}
+
 TEST(PhysicalSortSlots, FullDecimalAndAverageInBothSortModes) {
   auto* qr = QR::get();
   const ScopeGuard restore = [saved = g_enable_result_reduction_pipeline,

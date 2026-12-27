@@ -1359,7 +1359,8 @@ class ResultSet {
 
   bool sortWithMaterializedNumericKey(
       const std::list<Analyzer::OrderEntry>& order_entries,
-      PermutationView permutation) const;
+      PermutationView permutation,
+      const Executor* executor) const;
 
   void baselineSort(const std::list<Analyzer::OrderEntry>& order_entries,
                     const size_t top_n,
