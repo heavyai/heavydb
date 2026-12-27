@@ -113,6 +113,8 @@ class ResultSetStorage {
 
   const QueryMemoryDescriptor& getQueryMemDesc() const { return query_mem_desc_; }
 
+  const std::vector<TargetInfo>& getTargetInfos() const { return targets_; }
+
   size_t getEntryCount() const { return query_mem_desc_.getEntryCount(); }
 
   template <class KeyType>

@@ -897,15 +897,67 @@ void ColumnarResults::materializeAllColumnsThroughIteration(const ResultSet& row
     const auto row_offsets =
         select_output_rows(row_indices, rows.drop_first_, rows.getLimit(), num_rows_);
 
+    // Projection slots contain the untranslated integer or dictionary ID.
+    // Validate every appended layout before bypassing TargetValue construction.
+    const auto compatible = [&](const auto& storage) {
+      const auto& d = storage->getQueryMemDesc();
+      if (d.getQueryDescriptionType() != QueryDescriptionType::Projection ||
+          d.didOutputColumnar() || d.getSlotCount() != num_columns ||
+          d.getColCount() != num_columns ||
+          storage->getTargetInfos().size() != num_columns) {
+        return false;
+      }
+      for (size_t col = 0; col < num_columns; ++col) {
+        const auto& type = target_types_[col];
+        const auto& target = storage->getTargetInfos()[col];
+        const auto& slots = d.getColSlotContext().getSlotsForCol(col);
+        if (target.is_agg || target.sql_type != type || slots.size() != 1 ||
+            slots.front() != col || d.getPaddedSlotWidthBytes(col) != 8 ||
+            d.getTranslatedGroupbyNullForTarget(col) || type.usesFlatBuffer() ||
+            (col < d.targetGroupbyIndicesSize() && d.getTargetGroupbyIndex(col) >= 0) ||
+            !((type.get_type() == kBIGINT && type.get_compression() == kENCODING_NONE) ||
+              (type.is_dict_encoded_string() && type.get_size() == 4))) {
+          return false;
+        }
+      }
+      return true;
+    };
+    const bool copy_slots =
+        rows.permutation_.empty() && !rows.areAnyColumnsLazyFetched() &&
+        !rows.isTruncated() && !rows.hasDeferredLazyFetchChunks() &&
+        rows.getTargetInfos().size() == num_columns && rows.storage_ &&
+        compatible(rows.storage_) &&
+        std::all_of(
+            rows.appended_storage_.begin(), rows.appended_storage_.end(), compatible);
+    VLOG(1) << "Copy fixed projection slots: " << copy_slots << " rows: " << num_rows_;
     std::vector<threading::future<void>> conversion_threads;
     conversion_threads.reserve(intervals.size());
     const auto do_work =
-        [num_columns, &rows, &row_indices, &row_offsets, &write_mutex, this](
+        [num_columns, &rows, &row_indices, &row_offsets, &write_mutex, copy_slots, this](
             const size_t interval_idx) {
           auto cur_row_idx = row_offsets[interval_idx];
           for (const auto i : row_indices[interval_idx]) {
             if (g_enable_non_kernel_time_query_interrupt) {
               checkInterruption(i);
+            }
+            if (copy_slots) {
+              CHECK_LT(cur_row_idx, row_offsets[interval_idx + 1]);
+              const auto ref = rows.findStorage(i);
+              const auto& d = ref.storage_ptr->getQueryMemDesc();
+              const auto* data = ref.storage_ptr->getUnderlyingBuffer() +
+                                 ref.fixedup_entry_idx * d.getRowSize();
+              for (size_t col = 0; col < num_columns; ++col) {
+                int64_t value;
+                std::memcpy(&value, data + d.getColOffInBytes(col), sizeof(value));
+                if (target_types_[col].is_dict_encoded_string()) {
+                  reinterpret_cast<int32_t*>(column_buffers_[col])[cur_row_idx] =
+                      static_cast<int32_t>(value);
+                } else {
+                  reinterpret_cast<int64_t*>(column_buffers_[col])[cur_row_idx] = value;
+                }
+              }
+              ++cur_row_idx;
+              continue;
             }
             const auto crt_row = rows.getRowAtNoTranslations(i);
             CHECK(!crt_row.empty());
