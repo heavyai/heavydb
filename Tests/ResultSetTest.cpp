@@ -1547,6 +1547,52 @@ TEST(ColumnarResults, DenseScalarTableFunctionAliasesMatchingArena) {
   }
 }
 
+TEST(ColumnarResults, SparseAppendedFixedProjectionKeepsOrderAndIdWidth) {
+  const auto executor_id = Executor::UNITARY_EXECUTOR_ID;
+  auto owner = std::make_shared<RowSetMemoryOwner>(65536, executor_id);
+  SQLTypeInfo number(kBIGINT, false);
+  SQLTypeInfo text(kTEXT, false);
+  text.set_compression(kENCODING_DICT);
+  text.setStringDictKey({-1, 7});
+  text.set_comp_param(7);
+  text.set_size(4);
+  const std::vector<TargetInfo> targets{
+      {false, kMIN, number, SQLTypeInfo(kNULLT), false, false},
+      {false, kMIN, text, SQLTypeInfo(kNULLT), false, false}};
+  QueryMemoryDescriptor desc(QueryDescriptionType::Projection, 0, 0, false, {8});
+  desc.setEntryCount(3);
+  desc.setAvailableCpuThreads(2);
+  desc.addColSlotInfo({{8, 8}});
+  desc.addColSlotInfo({{4, 8}});
+  const std::array<int64_t, 4> values{INT64_MIN, 7, -23, INT64_MAX};
+  const std::array<int32_t, 4> ids{42, INT32_MIN, -2, 5};
+  const auto make_rows = [&](size_t first) {
+    auto rows =
+        std::make_shared<ResultSet>(targets, ExecutorDeviceType::CPU, desc, owner, 0, 0);
+    auto* data = rows->allocateStorage()->getUnderlyingBuffer();
+    for (size_t i = 0; i < 2; ++i) {
+      auto* row = data + i * desc.getRowSize();
+      write_int(row, first + i, 8);
+      write_int(row + desc.getColOffInBytes(0), values[first + i], 8);
+      write_int(row + desc.getColOffInBytes(1), uint32_t(ids[first + i]), 8);
+    }
+    write_int(data + 2 * desc.getRowSize(), EMPTY_KEY_64, 8);
+    return rows;
+  };
+  auto rows = make_rows(0);
+  auto more = make_rows(2);
+  rows->append(*more);
+  rows->setCachedRowCount(4);
+  ASSERT_EQ(6u, rows->entryCount());
+  ColumnarResults cols(owner, *rows, 2, {number, text}, executor_id, 0, true);
+  ASSERT_TRUE(cols.isParallelConversion());
+  ASSERT_EQ(4u, cols.size());
+  for (size_t i = 0; i < cols.size(); ++i) {
+    EXPECT_EQ(values[i], reinterpret_cast<int64_t*>(cols.getColumnBuffers()[0])[i]);
+    EXPECT_EQ(ids[i], reinterpret_cast<int32_t*>(cols.getColumnBuffers()[1])[i]);
+  }
+}
+
 TEST(ColumnarResults, SelectedColumnAfterSortedLimitOffset) {
   const auto direct = g_enable_direct_columnarization;
   ScopeGuard restore = [&] { g_enable_direct_columnarization = direct; };
@@ -2312,6 +2358,62 @@ TEST(LazyFetch, DeferredPhysicalCoverageAfterTopN) {
   const auto row = rows.getRowAtNoTranslations(0);
   ASSERT_EQ(2u, row.size());
   EXPECT_EQ(int64_t{73}, v<int64_t>(row[1]));
+}
+
+TEST(LazyFetch, TopNSecondaryDictionaryTies) {
+  auto* qr = QR::get();
+  ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline,
+                        deferred = g_enable_deferred_lazy_fetch,
+                        cache = g_use_query_resultset_cache,
+                        retry = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry] {
+    g_enable_result_reduction_pipeline = pipeline;
+    g_enable_deferred_lazy_fetch = deferred;
+    g_use_query_resultset_cache = cache;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step;
+  };
+  g_enable_result_reduction_pipeline = g_enable_deferred_lazy_fetch = true;
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = g_use_query_resultset_cache = false;
+  qr->runDDLStatement("DROP TABLE IF EXISTS top_keys;");
+  qr->runDDLStatement(
+      "CREATE TABLE top_keys (id BIGINT, price DECIMAL(12,2), "
+      "name TEXT ENCODING DICT(32), payload INT) WITH (FRAGMENT_SIZE=2);");
+  ScopeGuard drop = [qr] { qr->runDDLStatement("DROP TABLE top_keys;"); };
+  qr->runSQL(
+      "INSERT INTO top_keys VALUES (1,9,'z',10),(2,9,'c',20),(3,NULL,'a',30),"
+      "(4,9,'a',40),(5,10,'b',50),(6,9,NULL,60),(7,9,'b',70);",
+      ExecutorDeviceType::CPU);
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    if (skip_tests(dt)) {
+      continue;
+    }
+    const auto check = [&](const std::string& order, const std::vector<int>& ids) {
+      const std::vector<std::string> names{"", "z", "c", "a", "a", "b", "", "b"};
+      const auto rows = qr->runSQL(
+          "SELECT id, price, name, payload FROM top_keys WHERE id>0 ORDER BY " + order,
+          dt);
+      for (int id : ids) {
+        const auto row = rows->getNextRow(true, false);
+        ASSERT_EQ(row.size(), 4u);
+        EXPECT_EQ(v<int64_t>(row[0]), id);
+        EXPECT_EQ(v<int64_t>(row[1]),
+                  id == 3 ? inline_int_null_value<int64_t>() : (id == 5 ? 1000 : 900));
+        const auto name = v<NullableString>(row[2]);
+        if (id == 6) {
+          const auto null_ptr = boost::get<void*>(&name);
+          EXPECT_TRUE(null_ptr && !*null_ptr);
+        } else {
+          EXPECT_EQ(boost::get<std::string>(name), names[id]);
+        }
+        EXPECT_EQ(v<int64_t>(row[3]), 10 * id);
+      }
+      EXPECT_TRUE(rows->getNextRow(true, false).empty());
+    };
+    check("price DESC NULLS LAST, name ASC NULLS LAST LIMIT 3 OFFSET 1;", {4, 7, 2});
+    check("price DESC NULLS LAST, name ASC NULLS LAST LIMIT 3 OFFSET 4;", {1, 6, 3});
+    check("name ASC NULLS LAST, id LIMIT 2;", {3, 4});
+  }
 }
 
 TEST(LazyFetch, SortedTemporaryJoinAcrossFragments) {

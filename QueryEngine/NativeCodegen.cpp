@@ -116,6 +116,7 @@ size_t g_gpu_cubin_cache_max_size_in_bytes = size_t{1} << 30;
 extern bool g_enable_gpu_aggregate_payload_host_mapping;
 extern bool g_enable_gpu_selected_dense_aggregate_payload_fetch;
 extern bool g_enable_result_reduction_pipeline;
+extern bool g_enable_deferred_lazy_fetch;
 
 #ifdef ENABLE_GEOS
 
@@ -3812,6 +3813,31 @@ Executor::compileWorkUnit(const std::vector<InputTableInfo>& query_infos,
                                                deleted_cols_map,
                                                &ra_exe_unit);  // locks compilation_mutex
   addTransientStringLiterals(ra_exe_unit, row_set_mem_owner);
+
+  // Top-K must examine the leading sort key for every candidate. Fetch
+  // fixed-width sort keys in the projection, leaving payload columns lazy.
+  const auto& sort_info = ra_exe_unit.sort_info;
+  if (g_enable_result_reduction_pipeline && g_enable_deferred_lazy_fetch &&
+      co.device_type == ExecutorDeviceType::GPU && plan_state_->allow_lazy_fetch_ &&
+      sort_info.limit && sort_info.order_entries.size() > 1 &&
+      ra_exe_unit.groupby_exprs.size() == 1 && !ra_exe_unit.groupby_exprs.front()) {
+    for (const auto& order : sort_info.order_entries) {
+      if (order.tle_no < 1 ||
+          static_cast<size_t>(order.tle_no) > ra_exe_unit.target_exprs.size()) {
+        continue;
+      }
+      const auto* col = dynamic_cast<const Analyzer::ColumnVar*>(
+          ra_exe_unit.target_exprs.at(order.tle_no - 1));
+      if (col && col->getColumnKey().table_id > 0 &&
+          col->get_type_info().get_size() <= 8 &&
+          (col->get_type_info().is_integer() || col->get_type_info().is_decimal() ||
+           col->get_type_info().is_dict_encoded_string()) &&
+          plan_state_->isLazyFetchColumn(col)) {
+        VLOG(1) << "Fetch projection sort column " << order.tle_no;
+        plan_state_->addColumnToFetch(col->getColumnKey());
+      }
+    }
+  }
 
   GroupByAndAggregate group_by_and_aggregate(
       this,
