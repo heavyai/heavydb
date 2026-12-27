@@ -275,7 +275,15 @@ public class HeavyDBPlanner extends PlannerImpl {
             ? experimentalOrStandard(() -> {
               Set<RelNode> pinned = Collections.newSetFromMap(new IdentityHashMap<>());
               if (collectPinnedPaths(rootNode, pinned)) return standard.get();
-              if (pinned.isEmpty()) return experimental.apply(rootNode);
+              if (pinned.isEmpty()) {
+                final boolean allowSharing = !foundView && filterPushDownInfo.isEmpty()
+                        && (restrictions == null || restrictions.isEmpty());
+                if (allowSharing) {
+                  RelNode shared = com.mapd.calcite.rel.rules.HeavyDBSharedExtremaRule.apply(rootNode);
+                  if (shared != rootNode) return shared;
+                }
+                return experimental.apply(rootNode);
+              }
               // Optimize independent siblings, then run only ordinary rules across the
               // pinned boundary. Native execution cannot undo an earlier Calcite swap.
               RelNode separated = optimizeUnpinned(rootNode, pinned, experimental);

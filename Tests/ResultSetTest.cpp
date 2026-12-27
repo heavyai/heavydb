@@ -35,6 +35,7 @@
 #include "QueryEngine/QueryMemoryInitializer.h"
 #include "QueryEngine/QueryPlanDagExtractor.h"
 #include "QueryEngine/QueryTemplateGenerator.h"
+#include "QueryEngine/RelAlgOptimizer.h"
 #include "QueryEngine/ResultSet.h"
 #include "QueryEngine/ResultSetReductionHelpers.h"
 #include "QueryEngine/ResultSetReductionJIT.h"
@@ -689,6 +690,84 @@ TEST(SparseArrowDictionary, DistinctArrayElements) {
       EXPECT_EQ(proxy->getIdOfString(strings[i]), ids[i]);
     }
   }
+}
+
+TEST(SharedExtrema, TrustedKeysPreserveTiesAndUntrustedDuplicates) {
+  auto* qr = QR::get();
+  ScopeGuard restore = [rewrites = g_enable_experimental_query_rewrites,
+                        trust = g_trust_unenforced_table_constraints,
+                        cache = g_use_query_resultset_cache,
+                        retry = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry] {
+    g_enable_experimental_query_rewrites = rewrites;
+    g_trust_unenforced_table_constraints = trust;
+    g_use_query_resultset_cache = cache;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step;
+  };
+  g_enable_experimental_query_rewrites = true;
+  g_trust_unenforced_table_constraints = false;
+  g_use_query_resultset_cache = g_allow_cpu_retry = g_allow_query_step_cpu_retry = false;
+  const auto drop = [qr] {
+    for (const auto* t : {"ex_offer", "ex_item", "ex_seller", "ex_city", "ex_zone"}) {
+      qr->runDDLStatement(std::string("DROP TABLE IF EXISTS ") + t + ";");
+    }
+  };
+  drop();
+  ScopeGuard cleanup = drop;
+  qr->runDDLStatement(
+      "CREATE TABLE ex_zone(zk BIGINT NOT NULL, region TEXT, PRIMARY KEY(zk));");
+  qr->runDDLStatement("CREATE TABLE ex_city(ck BIGINT NOT NULL, name TEXT, "
+                      "z BIGINT NOT NULL, PRIMARY KEY(ck));");
+  qr->runDDLStatement("CREATE TABLE ex_seller(sk BIGINT NOT NULL, name TEXT, "
+                      "c BIGINT NOT NULL, PRIMARY KEY(sk));");
+  qr->runDDLStatement("CREATE TABLE ex_offer(dk BIGINT NOT NULL, sellerkey BIGINT "
+                      "NOT NULL, cost DECIMAL(15,2), PRIMARY KEY(dk,sellerkey));");
+  qr->runDDLStatement("CREATE TABLE ex_item(ik BIGINT NOT NULL, keep_item INT, "
+                      "label TEXT, PRIMARY KEY(ik));");
+  const auto cpu = ExecutorDeviceType::CPU;
+  qr->runSQL("INSERT INTO ex_zone VALUES (1,'A'),(2,'B');", cpu);
+  qr->runSQL("INSERT INTO ex_city VALUES (11,'C',1),(12,'D',2);", cpu);
+  qr->runSQL("INSERT INTO ex_seller VALUES (21,'M',11),(22,'N',11),(23,'O',12);", cpu);
+  qr->runSQL("INSERT INTO ex_item VALUES (1,1,'One'),(2,1,'Two'),(3,0,'Three');", cpu);
+  qr->runSQL("INSERT INTO ex_offer VALUES (1,21,3.00),(1,22,3.00),(1,23,1.00),"
+             "(2,21,NULL),(2,22,NULL),(3,21,4.00);",
+             cpu);
+  const std::string sql =
+      "SELECT ik,label,ex_seller.name,ex_city.name "
+      "FROM ex_item,ex_seller,ex_offer,ex_city,ex_zone WHERE ik=dk AND sk=sellerkey "
+      "AND c=ck AND z=zk AND keep_item=1 AND region='A' AND cost=(SELECT MIN(cost) "
+      "FROM ex_offer,ex_seller,ex_city,ex_zone WHERE ik=dk AND sk=sellerkey "
+      "AND c=ck AND z=zk AND region='A') ORDER BY ik,ex_seller.name LIMIT 100;";
+  const auto check = [&](bool trust, const std::vector<std::string>& sellers) {
+    g_trust_unenforced_table_constraints = trust;
+    auto plan = qr->getCalcitePlan(sql, false, false, false)->getNextRow(true, false);
+    ASSERT_EQ(plan.size(), 1u);
+    const auto text = boost::get<std::string>(v<NullableString>(plan[0]));
+    EXPECT_EQ(text.find("LogicalAggregate(group=[{0, 1, 2, 3}])") != std::string::npos,
+              trust)
+        << text;
+    for (auto dt : {cpu, ExecutorDeviceType::GPU}) {
+      if (skip_tests(dt)) {
+        continue;
+      }
+      auto rows = qr->runSQL(sql, dt);
+      for (const auto& seller : sellers) {
+        const auto row = rows->getNextRow(true, false);
+        ASSERT_EQ(row.size(), 4u);
+        EXPECT_EQ(v<int64_t>(row[0]), 1);
+        EXPECT_EQ(boost::get<std::string>(v<NullableString>(row[1])), "One");
+        EXPECT_EQ(boost::get<std::string>(v<NullableString>(row[2])), seller);
+        EXPECT_EQ(boost::get<std::string>(v<NullableString>(row[3])), "C");
+      }
+      EXPECT_TRUE(rows->getNextRow(true, false).empty());
+    }
+  };
+  check(true, {"M", "N"});
+  check(false, {"M", "N"});
+  // Violating an unenforced key must not silently eliminate a detail row.
+  qr->runSQL("INSERT INTO ex_offer VALUES (1,21,3.00);", cpu);
+  check(false, {"M", "M", "N"});
 }
 
 TEST(SortedInputCache, IdentityIncludesLogicalOrderAndSlice) {
