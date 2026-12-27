@@ -630,6 +630,58 @@ TEST(Sort, EmptyDictionaryEncodingsTieBeforeSecondaryKey) {
   }
 }
 
+TEST(CompositeProbe, DateRangePreservesNullAndJoinSemantics) {
+  auto* qr = QR::get();
+  ScopeGuard restore = [retry = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry,
+                        cache = g_use_query_resultset_cache] {
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step;
+    g_use_query_resultset_cache = cache;
+  };
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = g_use_query_resultset_cache = false;
+  qr->runDDLStatement(
+      "CREATE TABLE probe_dates(a BIGINT,b BIGINT,d DATE ENCODING DAYS(32));");
+  qr->runDDLStatement("CREATE TABLE build_dates(a BIGINT,b BIGINT,v INT);");
+  ScopeGuard drop = [qr] {
+    qr->runDDLStatement("DROP TABLE probe_dates;");
+    qr->runDDLStatement("DROP TABLE build_dates;");
+  };
+  qr->runSQL(
+      "INSERT INTO probe_dates VALUES (1,1,'1993-12-31'),(1,1,'1994-01-01'),"
+      "(1,2,'1994-12-31'),(1,1,'1995-01-01'),(1,1,NULL),(2,2,'1994-05-01');",
+      ExecutorDeviceType::CPU);
+  qr->runSQL("INSERT INTO build_dates VALUES (1,1,7),(1,2,11);", ExecutorDeviceType::CPU);
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    if (skip_tests(dt)) {
+      continue;
+    }
+    for (const bool outer : {false, true}) {
+      const auto rows =
+          qr->runSQL(std::string("SELECT COUNT(*),SUM(y.v) FROM probe_dates x ") +
+                         (outer ? "LEFT" : "INNER") +
+                         " JOIN build_dates y ON x.a=y.a AND x.b=y.b "
+                         "AND x.d>=DATE '1994-01-01' AND x.d<DATE '1995-01-01';",
+                     dt);
+      const auto row = rows->getNextRow(false, false);
+      ASSERT_EQ(row.size(), 2u);
+      EXPECT_EQ(v<int64_t>(row[0]), outer ? 6 : 2);
+      EXPECT_EQ(v<int64_t>(row[1]), 18);
+    }
+    // Same physical column, opposite range table index. Filtering x instead
+    // of y also yields six matches, but loses the NULL on the unfiltered side.
+    const auto self_join = qr->runSQL(
+        "SELECT COUNT(*),COUNT(x.d) FROM probe_dates x JOIN probe_dates y "
+        "ON x.a=y.a AND x.b=y.b AND y.d>=DATE '1994-01-01' "
+        "AND y.d<DATE '1995-01-01';",
+        dt);
+    const auto self_row = self_join->getNextRow(false, false);
+    ASSERT_EQ(self_row.size(), 2u);
+    EXPECT_EQ(v<int64_t>(self_row[0]), 6);
+    EXPECT_EQ(v<int64_t>(self_row[1]), 5);
+  }
+}
+
 TEST(SparseArrowDictionary, StoredEmptyTextSurvivesBothDictionaryBuilders) {
   auto qr = QR::get();
   qr->runDDLStatement(

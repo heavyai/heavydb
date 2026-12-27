@@ -296,9 +296,14 @@ std::string StringDictionaryProxy::getStringUnlocked(const int32_t string_id) co
 std::vector<std::string> StringDictionaryProxy::getStrings(
     const std::vector<int32_t>& string_ids) const {
   std::shared_lock<std::shared_mutex> read_lock(rw_mutex_);
+  // Lock once per batch instead of contending on a shared lock per ID.
+  std::shared_lock<std::shared_mutex> stored_lock;
+  if (string_dict_) {
+    stored_lock = std::shared_lock<std::shared_mutex>(string_dict_->rw_mutex_);
+  }
   const auto decode = [this](const int32_t id) -> std::string {
     if (id >= 0) {
-      return string_dict_->getString(id);
+      return string_dict_->getStringUnlocked(id);
     }
     if (id == inline_int_null_value<int32_t>()) {
       return {};
@@ -317,12 +322,15 @@ std::vector<std::string> StringDictionaryProxy::getStrings(
   }
 
   std::vector<std::string> strings(string_ids.size());
-  tbb::parallel_for(tbb::blocked_range<size_t>(0, string_ids.size()),
-                    [&](const tbb::blocked_range<size_t>& range) {
-                      for (size_t i = range.begin(); i != range.end(); ++i) {
-                        strings[i] = decode(string_ids[i]);
-                      }
-                    });
+  // Do not let the lock owner run unrelated work that reenters a dictionary.
+  tbb::this_task_arena::isolate([&] {
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, string_ids.size()),
+                      [&](const tbb::blocked_range<size_t>& range) {
+                        for (size_t i = range.begin(); i != range.end(); ++i) {
+                          strings[i] = decode(string_ids[i]);
+                        }
+                      });
+  });
   return strings;
 }
 
