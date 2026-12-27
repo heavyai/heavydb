@@ -791,7 +791,12 @@ void ResultSet::materializeDeferredLazyFetchColumnsForRows(
         }
       };
 
-  if (materializes_all_rows && entry_count >= auto_parallel_row_count_threshold) {
+  // Without OFFSET/LIMIT there is no serial skip counter. For an output
+  // selection, gather the permuted rows but never mark physical storage full.
+  const bool select_output_rows =
+      row_selection == DeferredLazyFetchRowSelection::OutputRows;
+  if ((materializes_all_rows || (select_output_rows && !isTruncated())) &&
+      entry_count >= auto_parallel_row_count_threshold) {
     const auto worker_count = std::max<size_t>(
         1, std::min({entry_count, static_cast<size_t>(cpu_threads()), size_t(32)}));
     std::vector<std::vector<DeferredChunkLocation>> worker_locations(worker_count);
@@ -802,7 +807,10 @@ void ResultSet::materializeDeferredLazyFetchColumnsForRows(
         std::unordered_map<const DeferredLazyFetchChunk*, size_t> location_indices;
         for (auto logical_entry_idx = interval.begin; logical_entry_idx < interval.end;
              ++logical_entry_idx) {
-          const auto storage_lookup_result = findStorage(logical_entry_idx);
+          const auto entry_idx = select_output_rows && !permutation_.empty()
+                                     ? permutation_[logical_entry_idx]
+                                     : logical_entry_idx;
+          const auto storage_lookup_result = findStorage(entry_idx);
           const auto* storage = storage_lookup_result.storage_ptr;
           CHECK(storage);
           if (!storage->isEmptyEntry(storage_lookup_result.fixedup_entry_idx)) {
@@ -832,8 +840,6 @@ void ResultSet::materializeDeferredLazyFetchColumnsForRows(
       }
     }
   } else {
-    const auto select_output_rows =
-        row_selection == DeferredLazyFetchRowSelection::OutputRows;
     auto rows_to_skip = select_output_rows ? drop_first_ : size_t(0);
     auto rows_to_materialize = select_output_rows && keep_first_
                                    ? keep_first_
@@ -4548,11 +4554,7 @@ ResultSet::getUniqueStringsForDictEncodedTargetCols(
   std::vector<UniqueStringsForDictEncodedTargetCol> unique_strings;
   unique_strings.reserve(col_indices.size());
   const bool pipeline = g_enable_result_reduction_pipeline;
-  const auto decode = [&](const size_t i, const auto& ids) {
-    std::vector<int32_t> unique_ids(ids.begin(), ids.end());
-    if (pipeline) {
-      std::sort(unique_ids.begin(), unique_ids.end());
-    }
+  const auto decode = [&](const size_t i, std::vector<int32_t> unique_ids) {
     auto* proxy = getStringDictionaryProxy(col_types[i].getStringDictKey());
     CHECK(proxy);
     auto strings = proxy->getStrings(unique_ids);
@@ -4570,7 +4572,7 @@ ResultSet::getUniqueStringsForDictEncodedTargetCols(
           collect_value(ids, row[col], null_values[i]);
         }
       }
-      decode(i, ids);
+      decode(i, {ids.begin(), ids.end()});
       targets_to_skip[col] = true;
     }
     return unique_strings;
@@ -4632,6 +4634,19 @@ ResultSet::getUniqueStringsForDictEncodedTargetCols(
 
   for (size_t selected_col_idx = 0; selected_col_idx < col_indices.size();
        ++selected_col_idx) {
+    // Sorting is already required for deterministic dictionary IDs. For
+    // scalar columns there can be at most one ID per row across all segments.
+    if (use_parallel_collection && !col_types[selected_col_idx].is_array()) {
+      std::vector<int32_t> ids;
+      for (auto& segment : string_id_segments) {
+        const auto& part = segment[selected_col_idx];
+        ids.insert(ids.end(), part.begin(), part.end());
+      }
+      tbb::parallel_sort(ids.begin(), ids.end());
+      ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+      decode(selected_col_idx, std::move(ids));
+      continue;
+    }
     SegmentIds combined;
     for (auto& segment : string_id_segments) {
       auto ids = std::move(segment[selected_col_idx]);
@@ -4641,7 +4656,9 @@ ResultSet::getUniqueStringsForDictEncodedTargetCols(
         combined.insert(ids.begin(), ids.end());
       }
     }
-    decode(selected_col_idx, combined);
+    std::vector<int32_t> ids(combined.begin(), combined.end());
+    std::sort(ids.begin(), ids.end());
+    decode(selected_col_idx, std::move(ids));
   }
   return unique_strings;
 }

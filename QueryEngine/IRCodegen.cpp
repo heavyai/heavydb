@@ -1325,6 +1325,62 @@ JoinLoop::HoistedFiltersCallback Executor::buildHoistLeftHandSideFiltersCb(
   }
 
   const auto& current_level_join_conditions = ra_exe_unit.join_quals[level_idx];
+  // A date predicate on the probe alone can reject a row before the
+  // composite hash lookup. Keep the original ON predicate as well. Do not
+  // infer the probe side by table ID (self-joins share the same table).
+  if (level_idx == 0 && co.device_type == ExecutorDeviceType::GPU &&
+      current_level_join_conditions.type == JoinType::INNER &&
+      ra_exe_unit.join_quals.size() == 1) {
+    const auto& quals = current_level_join_conditions.quals;
+    const auto* eq = quals.empty()
+                         ? nullptr
+                         : dynamic_cast<const Analyzer::BinOper*>(quals.front().get());
+    if (eq && eq->get_optype() == kEQ &&
+        dynamic_cast<const Analyzer::ExpressionTuple*>(eq->get_left_operand())) {
+      std::list<std::shared_ptr<Analyzer::Expr>> dates;
+      for (const auto& qual : quals) {
+        const auto* cmp = dynamic_cast<const Analyzer::BinOper*>(qual.get());
+        if (!cmp || (cmp->get_optype() != kGE && cmp->get_optype() != kLT) ||
+            !dynamic_cast<const Analyzer::Constant*>(cmp->get_right_operand()) ||
+            cmp->get_right_operand()->get_type_info().get_type() != kDATE) {
+          continue;
+        }
+        const auto* lhs = cmp->get_left_operand();
+        const auto* cast = dynamic_cast<const Analyzer::UOper*>(lhs);
+        if (cast && cast->get_optype() == kCAST &&
+            cast->get_type_info().get_type() == kDATE) {
+          lhs = cast->get_operand();
+        }
+        const auto* column = dynamic_cast<const Analyzer::ColumnVar*>(lhs);
+        if (column && column->get_rte_idx() == 0 &&
+            column->get_type_info().get_type() == kDATE) {
+          dates.push_back(qual);
+        }
+      }
+      if (!dates.empty()) {
+        return [this, dates, co](llvm::BasicBlock* next,
+                                 llvm::BasicBlock* exit,
+                                 const std::string&,
+                                 llvm::Function* fn,
+                                 CgenState* state) {
+          AUTOMATIC_IR_METADATA(state);
+          auto& builder = state->ir_builder_;
+          auto* filter = llvm::BasicBlock::Create(
+              builder.getContext(), "probe_date_range", fn, next);
+          builder.SetInsertPoint(filter);
+          CodeGenerator gen(this);
+          llvm::Value* valid = state->llBool(true);
+          for (const auto& date : dates) {
+            VLOG(1) << "Probe date range before composite lookup";
+            valid = builder.CreateAnd(
+                valid, gen.toBool(gen.codegen(date.get(), true, co).front()));
+          }
+          builder.CreateCondBr(valid, next, exit);
+          return filter;
+        };
+      }
+    }
+  }
   if (level_idx == 0 && current_level_join_conditions.type == JoinType::LEFT) {
     const auto& condition = current_level_join_conditions.quals.front();
     const auto bin_oper = dynamic_cast<const Analyzer::BinOper*>(condition.get());
