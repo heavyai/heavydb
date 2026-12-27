@@ -268,9 +268,15 @@ public class HeavyDBPlanner extends PlannerImpl {
     final Supplier<RelNode> standard = () -> optimizeBeforePolicy(rootNode,
             viewOptimizationEnabled, foundView, false, bigintCount, windowFunctions,
             unionEnabled, nullDivByZero);
-    final Function<RelNode, RelNode> experimental = node -> optimizeBeforePolicy(node,
-            viewOptimizationEnabled, foundView, true, bigintCount, windowFunctions, unionEnabled,
-            nullDivByZero);
+    final Function<RelNode, RelNode> experimental = node -> {
+      final boolean shareKeys = node == rootNode && !foundView
+              && filterPushDownInfo.isEmpty() && (restrictions == null || restrictions.isEmpty());
+      RelNode optimized = optimizeBeforePolicy(node, viewOptimizationEnabled, foundView,
+              true, bigintCount, windowFunctions, unionEnabled, nullDivByZero);
+      return shareKeys
+              ? optimized.accept(new com.mapd.calcite.rel.rules.HeavyDBSharedKeysetRule())
+              : optimized;
+    };
     final RelNode optimizedPlanRoot = enableExperimentalQueryRewrites
             ? experimentalOrStandard(() -> {
               Set<RelNode> pinned = Collections.newSetFromMap(new IdentityHashMap<>());
