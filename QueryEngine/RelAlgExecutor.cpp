@@ -4830,9 +4830,9 @@ ExecutionResult RelAlgExecutor::executeSort(const RelSort* sort,
         !use_speculative_top_n_sort) {
       const size_t top_n = limit_val + offset;
       ResultSetPtr winners;
-      if (query_dag_ && sort == &query_dag_->getRootNode() &&
-          co.device_type == ExecutorDeviceType::GPU && !offset && top_n && !render_info &&
-          !eo.just_validate && !sort->isEmptyResult()) {
+      if (co.device_type == ExecutorDeviceType::GPU && !offset && top_n && !render_info &&
+          !eo.just_validate && !sort->isEmptyResult() &&
+          sort == terminal_node(query_dag_.get())) {
         winners = rows_to_sort->tryDenseSumTopK(order_entries, top_n, executor_);
       }
       if (winners) {

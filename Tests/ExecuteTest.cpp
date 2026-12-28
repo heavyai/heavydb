@@ -76,6 +76,7 @@ extern bool g_allow_cpu_retry;
 extern bool g_allow_query_step_cpu_retry;
 extern bool g_enable_dynamic_watchdog;
 extern bool g_enable_result_reduction_pipeline;
+extern bool g_enable_dense_sum_top_k;
 extern int g_peer_copy_mode;
 extern bool g_enable_watchdog;
 extern bool g_skip_intermediate_count;
@@ -13815,6 +13816,21 @@ TEST_F(Select, ScalarSubqueryWithString) {
       validate_query(query, dt);
       EXPECT_NO_THROW(c(query, dt));
     }
+  }
+}
+
+TEST_F(Select, DenseSumTopKSkipsScalarSubquerySort) {
+  ScopeGuard restore = [enabled = g_enable_dense_sum_top_k,
+                        pipeline = g_enable_result_reduction_pipeline] {
+    g_enable_dense_sum_top_k = enabled;
+    g_enable_result_reduction_pipeline = pipeline;
+  };
+  g_enable_dense_sum_top_k = g_enable_result_reduction_pipeline = true;
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    c("SELECT COUNT(*) FROM test WHERE x < "
+      "(SELECT SUM(x) FROM test GROUP BY y ORDER BY SUM(x) DESC LIMIT 1);",
+      dt);
   }
 }
 
