@@ -1863,8 +1863,13 @@ TEST_F(StringDictionaryProxyTest, SortShortStoredIdsRespectsVisibleGeneration) {
     auto ids = original;
     EXPECT_FALSE(reader.trySortShortStoredIds(ids));
     EXPECT_EQ(original, ids);
+    EXPECT_FALSE(reader.trySortShortStoredPermutation(ids));
+    EXPECT_EQ(original, ids);
   }
   std::vector<int32_t> ids{z, aa, fits, a, aa};
+  auto permutation = ids;
+  ASSERT_TRUE(reader.trySortShortStoredPermutation(permutation));
+  EXPECT_EQ((std::vector<int32_t>{3, 1, 4, 2, 0}), permutation);
   ASSERT_TRUE(reader.trySortShortStoredIds(ids));
   EXPECT_EQ((std::vector<int32_t>{a, aa, aa, fits, z}), ids);
   EXPECT_FALSE(reader.isSortedPermutationCacheComplete());

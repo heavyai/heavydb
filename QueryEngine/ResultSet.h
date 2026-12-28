@@ -1363,7 +1363,8 @@ class ResultSet {
 
   bool sortWithMaterializedDictionaryKey(
       const std::list<Analyzer::OrderEntry>& order_entries,
-      PermutationView permutation) const;
+      PermutationView permutation,
+      bool direct_indices = false) const;
 
   void baselineSort(const std::list<Analyzer::OrderEntry>& order_entries,
                     const size_t top_n,
@@ -1496,6 +1497,7 @@ class ResultSet {
 
   friend class ResultSetManager;
   friend class Sort_StoredDictionaryKeysAcrossAppendedProjections_Test;
+  friend class Sort_DirectDictionaryPermutation_Test;
   friend class ResultSetRowIterator;
   friend class ColumnarResults;
 };

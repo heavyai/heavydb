@@ -62,6 +62,7 @@ size_t g_parallel_top_max = 20e6;            // In effect only with g_enable_wat
 size_t g_watchdog_baseline_sort_max = 10e6;  // In effect only with g_enable_watchdog.
 size_t g_streaming_topn_max = 100e3;
 bool g_enable_materialized_dictionary_sort{false};
+bool g_enable_direct_dictionary_sort{false};
 constexpr int64_t uninitialized_cached_row_count{-1};
 constexpr size_t auto_parallel_row_count_threshold{20000UL};
 constexpr size_t local_dictionary_sort_max_result_rows{100000UL};
@@ -3103,16 +3104,20 @@ void ResultSet::sort(const std::list<Analyzer::OrderEntry>& order_entries,
             MaterializedSortBuffersBase::TopNDictionarySortContext{pv.size(), top_n};
       }
     }
-    initMaterializedSortBuffers(order_entries,
-                                false,
-                                g_enable_result_reduction_pipeline
-                                    ? std::optional<size_t>(pv.size())
-                                    : std::nullopt,
-                                top_n_dictionary_sort_context);
-    if (!(g_enable_materialized_dictionary_sort && !is_top_n_sort &&
-          sortWithMaterializedDictionaryKey(order_entries, pv))) {
-      pv = topPermutation(
-          pv, top_n, createComparator(order_entries, pv, executor, false).get());
+    const bool materialize_key = g_enable_materialized_dictionary_sort && !is_top_n_sort;
+    if (!(g_enable_direct_dictionary_sort && materialize_key &&
+          g_enable_result_reduction_pipeline && g_enable_stringdict_parallel_sort &&
+          sortWithMaterializedDictionaryKey(order_entries, pv, true))) {
+      initMaterializedSortBuffers(order_entries,
+                                  false,
+                                  g_enable_result_reduction_pipeline
+                                      ? std::optional<size_t>(pv.size())
+                                      : std::nullopt,
+                                  top_n_dictionary_sort_context);
+      if (!(materialize_key && sortWithMaterializedDictionaryKey(order_entries, pv))) {
+        pv = topPermutation(
+            pv, top_n, createComparator(order_entries, pv, executor, false).get());
+      }
     }
     if (pv.size() < permutation_.size()) {
       permutation_.resize(pv.size());
@@ -3394,9 +3399,14 @@ bool ResultSet::hasWideDecimalColumn(const size_t target_idx) const {
                       }));
 }
 
+namespace {
+bool should_extend_local_dictionary_sort(size_t, size_t, bool);
+}
+
 bool ResultSet::sortWithMaterializedDictionaryKey(
     const std::list<Analyzer::OrderEntry>& order_entries,
-    PermutationView permutation) const {
+    PermutationView permutation,
+    bool direct_indices) const {
   if (order_entries.size() != 1 ||
       permutation.size() < auto_parallel_row_count_threshold ||
       query_mem_desc_.getQueryDescriptionType() != QueryDescriptionType::Projection) {
@@ -3420,14 +3430,23 @@ bool ResultSet::sortWithMaterializedDictionaryKey(
   };
   if (!compatible(storage_) ||
       !std::all_of(appended_storage_.begin(), appended_storage_.end(), compatible) ||
-      !materialized_sort_buffers_) {
+      (!direct_indices && !materialized_sort_buffers_)) {
     return false;
   }
-  const auto& ranks = materialized_sort_buffers_->getDictionaryEncodedSortPermutations();
-  if (ranks.size() != 1) {
+  if (!direct_indices &&
+      materialized_sort_buffers_->getDictionaryEncodedSortPermutations().size() != 1) {
     return false;
   }
-  const auto visible = getStringDictionaryProxy(dict)->storageEntryCount();
+  const auto* proxy = getStringDictionaryProxy(dict);
+  if (direct_indices &&
+      (permutation.size() <= local_dictionary_sort_max_result_rows ||
+       permutation.size() > INT32_MAX ||
+       !should_extend_local_dictionary_sort(permutation.size(),
+                                            proxy->entryCount(),
+                                            proxy->isSortedPermutationCacheComplete()))) {
+    return false;
+  }
+  const auto visible = proxy->storageEntryCount();
   struct SortKey {
     PermutationIdx row;
     int32_t id;
@@ -3471,6 +3490,27 @@ bool ResultSet::sortWithMaterializedDictionaryKey(
             : extract(RowWiseTargetAccessor(this, order_entries)))) {
     return false;
   }
+  if (direct_indices) {
+    // Publish the permutation only after every key passes validation.
+    std::vector<int32_t> ids;
+    try {
+      ids.resize(count);
+      for (size_t i = 0; i < count; ++i) {
+        ids[i] = keys[i].id;
+      }
+      if (!proxy->trySortShortStoredPermutation(ids)) {
+        return false;
+      }
+    } catch (const std::bad_alloc&) {
+      return false;
+    }
+    for (size_t i = 0; i < count; ++i) {
+      permutation[i] = keys[ids[order.is_desc ? count - i - 1 : i]].row;
+    }
+    VLOG(1) << "Direct dictionary permutation: " << count;
+    return true;
+  }
+  const auto& ranks = materialized_sort_buffers_->getDictionaryEncodedSortPermutations();
   tbb::parallel_sort(
       keys.get(), keys.get() + count, [&](const auto& lhs, const auto& rhs) {
         return lhs.id != rhs.id &&

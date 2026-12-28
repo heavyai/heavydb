@@ -50,6 +50,7 @@
 #include "Tests/TestHelpers.h"
 
 #include <gtest/gtest.h>
+#include <numeric>
 #include <thrift/protocol/TBinaryProtocol.h>
 #include <thrift/transport/TBufferTransports.h>
 #include <algorithm>
@@ -73,6 +74,7 @@ extern bool g_allow_cpu_retry;
 extern bool g_allow_query_step_cpu_retry;
 extern bool g_enable_result_reduction_pipeline;
 extern bool g_enable_materialized_dictionary_sort;
+extern bool g_enable_direct_dictionary_sort;
 extern bool g_enable_deferred_lazy_fetch;
 extern bool g_enable_temporary_resultset_payload_peer_access;
 extern bool g_enable_partitioned_baseline_gpu_reduction;
@@ -755,6 +757,88 @@ TEST(Sort, StoredDictionaryKeysAcrossAppendedProjections) {
     other.set_comp_param(8);
     other.setStringDictKey({-1, 8});
     declines(other, alpha);
+  }
+}
+
+TEST(Sort, DirectDictionaryPermutation) {
+  ScopeGuard restore = [direct = g_enable_direct_dictionary_sort,
+                        materialize = g_enable_materialized_dictionary_sort,
+                        pipeline = g_enable_result_reduction_pipeline,
+                        parallel = g_enable_stringdict_parallel_sort] {
+    g_enable_direct_dictionary_sort = direct;
+    g_enable_materialized_dictionary_sort = materialize;
+    g_enable_result_reduction_pipeline = pipeline;
+    g_enable_stringdict_parallel_sort = parallel;
+  };
+  g_enable_materialized_dictionary_sort = true;
+  g_enable_result_reduction_pipeline = true;
+  g_enable_stringdict_parallel_sort = true;
+  auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+  auto owner = std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(),
+                                                   Executor::UNITARY_EXECUTOR_ID);
+  const shared::StringDictKey key{-1, 7};
+  auto dict = std::make_shared<StringDictionary>(key, "", true, false);
+  const auto z = dict->getOrAdd("z");
+  const auto a = dict->getOrAdd("a");
+  const auto wide = dict->getOrAdd(std::string(64, 'x'));
+  // Exercise the production local-sort cost gate, without a test-only override.
+  constexpr size_t n = 100001;
+  for (size_t i = 0; i < 26 * n; ++i) {
+    dict->getOrAdd(std::to_string(i));
+  }
+  owner->addStringDict(dict, key, dict->storageEntryCount());
+  SQLTypeInfo text(kTEXT, false);
+  text.set_compression(kENCODING_DICT);
+  text.set_comp_param(key.dict_id);
+  text.setStringDictKey(key);
+  text.set_size(4);
+  const TargetInfo target{false, kMIN, text, SQLTypeInfo(kNULLT), false, false};
+  QueryMemoryDescriptor desc(QueryDescriptionType::Projection, 0, 0, false, {8});
+  desc.setEntryCount(n);
+  desc.addColSlotInfo({{4, 8}});
+  for (const bool desc_order : {false, true}) {
+    const std::list<Analyzer::OrderEntry> order{{1, desc_order, false}};
+    for (const auto last : {z, wide, NULL_INT}) {
+      const auto id = [&](size_t i) { return i == n - 1 ? last : i % 2 ? a : z; };
+      std::vector<int32_t> reference;
+      for (const bool direct : {false, true}) {
+        g_enable_direct_dictionary_sort = direct;
+        ResultSet rows({target}, ExecutorDeviceType::CPU, desc, owner, 0, 0);
+        auto* buffer = rows.allocateStorage({0})->getUnderlyingBuffer();
+        for (size_t i = 0; i < n; ++i) {
+          auto* row = buffer + i * desc.getRowSize();
+          write_int(row, i, 8);
+          write_int(row + desc.getColOffInBytes(0), id(i), 8);
+        }
+        if (direct) {
+          Permutation perm(n);
+          std::iota(perm.begin(), perm.end(), 0);
+          const auto before = perm;
+          ASSERT_EQ(last == z,
+                    rows.sortWithMaterializedDictionaryKey(
+                        order, PermutationView(perm.data(), n), true));
+          if (last != z) {
+            EXPECT_TRUE(perm == before);
+          } else {
+            EXPECT_EQ(id(perm.front()), desc_order ? z : a);
+          }
+        }
+        rows.sort(order, 0, ExecutorDeviceType::CPU, executor.get());
+        const auto& perm = rows.getPermutationBuffer();
+        ASSERT_EQ(n, perm.size());
+        std::vector<bool> seen(n);
+        for (size_t i = 0; i < n; ++i) {
+          ASSERT_LT(perm[i], n);
+          ASSERT_FALSE(seen[perm[i]]);
+          seen[perm[i]] = true;
+          if (direct) {
+            ASSERT_EQ(reference[i], id(perm[i]));
+          } else {
+            reference.push_back(id(perm[i]));
+          }
+        }
+      }
+    }
   }
 }
 

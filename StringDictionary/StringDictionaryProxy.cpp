@@ -863,6 +863,19 @@ SortedStringPermutation StringDictionaryProxy::getSortedPermutation(
 }
 
 bool StringDictionaryProxy::trySortShortStoredIds(std::vector<int32_t>& ids) const {
+  return trySortShortStoredIds(ids, false);
+}
+
+bool StringDictionaryProxy::trySortShortStoredPermutation(
+    std::vector<int32_t>& ids) const {
+  return trySortShortStoredIds(ids, true);
+}
+
+bool StringDictionaryProxy::trySortShortStoredIds(std::vector<int32_t>& ids,
+                                                  bool indices) const {
+  if (indices && ids.size() > INT32_MAX) {
+    return false;
+  }
   // Keep each inline key within the scratch space of one std::string.
   struct Key {
     char bytes[sizeof(std::string) - sizeof(int32_t)]{};
@@ -887,7 +900,7 @@ bool StringDictionaryProxy::trySortShortStoredIds(std::vector<int32_t>& ids) con
         return;
       }
       value.copy(key.bytes, value.size());
-      key.id = id;
+      key.id = indices ? static_cast<int32_t>(i) : id;
     }
   };
   tbb::parallel_for(tbb::blocked_range<size_t>(0, ids.size(), 1024), gather, context);
@@ -895,7 +908,8 @@ bool StringDictionaryProxy::trySortShortStoredIds(std::vector<int32_t>& ids) con
     return false;
   }
   tbb::parallel_sort(keys.begin(), keys.end(), [](const Key& a, const Key& b) {
-    return std::memcmp(a.bytes, b.bytes, sizeof(a.bytes)) < 0;
+    const auto cmp = std::memcmp(a.bytes, b.bytes, sizeof(a.bytes));
+    return cmp ? cmp < 0 : a.id < b.id;
   });
   for (size_t i = 0; i < ids.size(); ++i) {
     ids[i] = keys[i].id;
