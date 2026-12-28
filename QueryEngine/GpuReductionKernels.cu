@@ -840,7 +840,12 @@ __global__ void count_non_empty_baseline_hash_rows_kernel(const int8_t* groups_b
       ++local_count;
     }
   }
-  if (local_count) {
+  // Include inactive rows as zero; every lane participates in the reduction.
+  static_assert(compact_block_size % 32 == 0);
+  for (int offset = warpSize / 2; offset; offset /= 2) {
+    local_count += __shfl_down_sync(0xffffffffu, local_count, offset);
+  }
+  if (threadIdx.x % warpSize == 0 && local_count) {
     atomicAdd(reinterpret_cast<unsigned long long*>(row_count),
               static_cast<unsigned long long>(local_count));
   }

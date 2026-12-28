@@ -1498,6 +1498,57 @@ TEST(GpuResultReductionRuntime, BaselineHashRejectsPublicationSentinelKeys) {
   EXPECT_FALSE(rejects_key(sizeof(int64_t)));
 }
 
+TEST(GpuResultReductionRuntime, BaselineCountIncludesPartialWarpsAndBlocks) {
+  constexpr size_t capacity = 513;
+  constexpr size_t row_size = 24;
+  std::vector<int8_t> rows(row_size * capacity, 42);
+  RuntimeDeviceBuffer device_rows(rows.size());
+  RuntimeDeviceBuffer counter(sizeof(uint64_t));
+  for (const size_t width : {4, 8}) {
+    for (const size_t live_lanes : {0, 1, 17, 31, 32}) {
+      std::vector<size_t> counts(capacity + 1);
+      for (size_t i = 0; i < capacity; ++i) {
+        // For sparse warps the lane publishing the total has no row of its own.
+        const bool present = (i % 32) >= 32 - live_lanes;
+        auto row = rows.data() + i * row_size;
+        if (width == sizeof(int32_t)) {
+          write_i32(row, 0, present ? -7 : EMPTY_KEY_32);
+        } else {
+          write_i64(row, 0, present ? -7 : EMPTY_KEY_64);
+        }
+        counts[i + 1] = counts[i] + present;
+      }
+      device_rows.copyFromHost(rows);
+      for (const size_t n : {0, 1, 31, 32, 33, 255, 256, 257, 513}) {
+        EXPECT_EQ(counts[n],
+                  count_non_empty_baseline_hash_rows_on_device(
+                      device_rows.ptr(),
+                      n,
+                      row_size,
+                      width,
+                      reinterpret_cast<uint64_t*>(counter.ptr())))
+            << "entries=" << n << " width=" << width << " live lanes=" << live_lanes;
+      }
+    }
+  }
+}
+
+TEST(GpuResultReductionRuntime, BaselineCountIncludesGridStrideTail) {
+  // One more warp than the maximum grid, with a partial last warp.
+  constexpr size_t n = 65535 * 256 + 31;
+  std::vector<int8_t> rows(n * sizeof(int64_t), 0);
+  RuntimeDeviceBuffer device_rows(rows.size());
+  RuntimeDeviceBuffer counter(sizeof(uint64_t));
+  device_rows.copyFromHost(rows);
+  EXPECT_EQ(n,
+            count_non_empty_baseline_hash_rows_on_device(
+                device_rows.ptr(),
+                n,
+                sizeof(int64_t),
+                sizeof(int64_t),
+                reinterpret_cast<uint64_t*>(counter.ptr())));
+}
+
 TEST(GpuResultReductionRuntime, BaselineHashPublishesRowsUnderContention) {
   constexpr size_t row_size = 2 * sizeof(int64_t);
   constexpr size_t source_entry_count = 64;
