@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <set>
 #include <vector>
 
 class Executor;
@@ -16,6 +17,11 @@ struct InputTableInfo;
 struct RelAlgExecutionUnit;
 
 namespace fragment_dispatch {
+
+// Changes only consumer device IDs, and only for a complete local projection.
+[[nodiscard]] bool place_group_projection_on_owners(const RelAlgExecutionUnit& unit,
+                                                    std::vector<InputTableInfo>& inputs,
+                                                    const std::set<int>& devices);
 
 void check_work_unit_watchdog(const RelAlgExecutionUnit& unit,
                               const std::vector<InputTableInfo>& inputs,

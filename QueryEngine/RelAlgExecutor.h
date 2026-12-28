@@ -360,10 +360,12 @@ class RelAlgExecutor : private StorageIOFacility {
 
   bool hasDeletedRowInQuery(std::vector<InputTableInfo> const&) const;
 
-  std::optional<size_t> getFilteredCountAll(const RelAlgExecutionUnit& ra_exe_unit,
-                                            const bool is_agg,
-                                            const CompilationOptions& co,
-                                            const ExecutionOptions& eo);
+  std::optional<size_t> getFilteredCountAll(
+      const RelAlgExecutionUnit& ra_exe_unit,
+      const std::vector<InputTableInfo>& input_tables_info,
+      const bool is_agg,
+      const CompilationOptions& co,
+      const ExecutionOptions& eo);
 
   FilterSelectivity getFilterSelectivity(
       const std::vector<std::shared_ptr<Analyzer::Expr>>& filter_expressions,
@@ -378,6 +380,8 @@ class RelAlgExecutor : private StorageIOFacility {
   bool isRowidLookup(const WorkUnit& work_unit);
 
   ExecutionResult handleOutOfMemoryRetry(const RelAlgExecutor::WorkUnit& work_unit,
+                                         const std::vector<InputTableInfo>& table_infos,
+                                         const bool allow_lazy_fetch_on_cpu,
                                          ColumnCacheMap& column_cache,
                                          const std::vector<TargetMetaInfo>& targets_meta,
                                          const bool is_agg,
