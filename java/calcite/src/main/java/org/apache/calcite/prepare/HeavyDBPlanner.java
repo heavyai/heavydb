@@ -385,7 +385,9 @@ public class HeavyDBPlanner extends PlannerImpl {
     if (ENABLE_SCALABLE_DECIMAL_OPS) {
       firstOptPhaseProgram.addRuleInstance(HeavyDBDecimalProductDistinctRule.INSTANCE);
     }
-    firstOptPhaseProgram.addRuleInstance(CoreRules.AGGREGATE_MERGE)
+    firstOptPhaseProgram.addRuleInstance(new com.mapd.calcite.parser.STExtentRule())
+            .addRuleInstance(new com.mapd.calcite.parser.STExtentBareRule())
+            .addRuleInstance(CoreRules.AGGREGATE_MERGE)
             .addRuleInstance(
                     new OuterJoinOptViaNullRejectionRule(RelFactories.LOGICAL_BUILDER));
     if (enableExperimentalQueryRewrites) {

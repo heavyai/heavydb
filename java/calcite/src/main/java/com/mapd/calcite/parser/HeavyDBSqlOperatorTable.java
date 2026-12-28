@@ -152,6 +152,16 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
     listOpTab.add(op);
   }
 
+  private static RelDataType geometryReturnType(SqlOperatorBinding opBinding) {
+    final RelDataTypeFactory typeFactory = opBinding.getTypeFactory();
+    boolean nullable = false;
+    for (int i = 0; i < opBinding.getOperandCount(); i++) {
+      nullable |= opBinding.getOperandType(i).isNullable();
+    }
+    return typeFactory.createTypeWithNullability(
+            typeFactory.createSqlType(SqlTypeName.GEOMETRY), nullable);
+  }
+
   public void addUDF(final Map<String, ExtensionFunction> extSigs) {
     // Don't use anonymous inner classes. They can't be instantiated
     // using reflection when we are deserializing from JSON.
@@ -226,8 +236,26 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
     addOperator(new ST_DFullyWithin());
     addOperator(new ST_Distance());
     addOperator(new ST_MaxDistance());
+    addOperator(new ST_Azimuth());
+    addOperator(new ST_LineLocatePoint());
     addOperator(new ST_GeogFromText());
     addOperator(new ST_GeomFromText());
+    addOperator(new WKTGeoConstructorFunction("ST_GeometryFromText"));
+    addOperator(new WKTGeoConstructorFunction("ST_GeographyFromText"));
+    addOperator(new WKTGeoConstructorFunction("ST_PointFromText"));
+    addOperator(new WKTGeoConstructorFunction("ST_LineFromText"));
+    addOperator(new WKTGeoConstructorFunction("ST_LineStringFromText"));
+    addOperator(new WKTGeoConstructorFunction("ST_PolygonFromText"));
+    addOperator(new WKTGeoConstructorFunction("ST_MPointFromText"));
+    addOperator(new WKTGeoConstructorFunction("ST_MLineFromText"));
+    addOperator(new WKTGeoConstructorFunction("ST_MultiLineStringFromText"));
+    addOperator(new WKTGeoConstructorFunction("ST_MPolyFromText"));
+    addOperator(new WKTGeoConstructorFunction("ST_MultiPolygonFromText"));
+    addOperator(new WKTGeoConstructorFunction("ST_GeomCollFromText"));
+    addOperator(new WKTGeoConstructorFunction("ST_GeometryCollectionFromText"));
+    addOperator(new WKTGeoConstructorFunction("ST_WKTToSQL"));
+    addOperator(new ST_GeomFromWKB());
+    addOperator(new ST_GeomFromGeoJSON());
     addOperator(new ST_Transform());
     addOperator(new ST_X());
     addOperator(new ST_Y());
@@ -247,12 +275,32 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
     addOperator(new ST_SRID());
     addOperator(new ST_SetSRID());
     addOperator(new ST_Point());
+    addOperator(new ST_MakePoint());
+    addOperator(new ST_MakeLine());
+    addOperator(new ST_MakeEnvelope());
     addOperator(new ST_Centroid());
     addOperator(new ST_Buffer());
     addOperator(new ST_ConcaveHull());
     addOperator(new ST_ConvexHull());
+    addOperator(new GeoUnaryConstructorFunction("ST_MakeValid"));
+    addOperator(new GeoUnaryConstructorFunction("ST_UnaryUnion"));
+    addOperator(new GeoUnaryConstructorFunction("ST_LineMerge"));
+    addOperator(new GeoUnaryConstructorFunction("ST_Polygonize"));
+    addOperator(new GeoUnaryConstructorFunction("ST_Reverse"));
+    addOperator(new GeoUnaryConstructorFunction("ST_Force2D"));
+    addOperator(new GeoUnaryConstructorFunction("ST_Multi"));
+    addOperator(new GeoBinaryConstructorFunction("ST_LineInterpolatePoint",
+            true));
+    addOperator(new GeoBinaryConstructorFunction("ST_GeometryN", true));
+    // ST_CollectionExtract overloads: 1-arg defaults to polygon extract,
+    // 2-arg takes the explicit member-type scalar.
+    addOperator(new GeoUnaryConstructorFunction("ST_CollectionExtract"));
+    addOperator(new GeoBinaryConstructorFunction("ST_CollectionExtract",
+            true));
     addOperator(new ST_Intersection());
     addOperator(new ST_Union());
+    addOperator(new ST_Collect());
+    addOperator(new ST_Extent());
     addOperator(new ST_Difference());
     addOperator(new CastToGeography());
     addOperator(new EncodeText());
@@ -2668,6 +2716,63 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
     }
   }
 
+  static class ST_Azimuth extends SqlFunction {
+    ST_Azimuth() {
+      super("ST_Azimuth",
+              SqlKind.OTHER_FUNCTION,
+              null,
+              null,
+              OperandTypes.family(signature()),
+              SqlFunctionCategory.SYSTEM);
+    }
+
+    @Override
+    public RelDataType inferReturnType(SqlOperatorBinding opBinding) {
+      assert opBinding.getOperandCount() == 2;
+      final RelDataTypeFactory typeFactory = opBinding.getTypeFactory();
+      // Coincident points yield NULL even when both inputs are NOT NULL.
+      return typeFactory.createTypeWithNullability(
+              typeFactory.createSqlType(SqlTypeName.DOUBLE), true);
+    }
+
+    private static java.util.List<SqlTypeFamily> signature() {
+      java.util.List<SqlTypeFamily> st_azimuth_sig =
+              new java.util.ArrayList<SqlTypeFamily>();
+      st_azimuth_sig.add(SqlTypeFamily.ANY);
+      st_azimuth_sig.add(SqlTypeFamily.ANY);
+      return st_azimuth_sig;
+    }
+  }
+
+  static class ST_LineLocatePoint extends SqlFunction {
+    ST_LineLocatePoint() {
+      super("ST_LineLocatePoint",
+              SqlKind.OTHER_FUNCTION,
+              null,
+              null,
+              OperandTypes.family(signature()),
+              SqlFunctionCategory.SYSTEM);
+    }
+
+    @Override
+    public RelDataType inferReturnType(SqlOperatorBinding opBinding) {
+      assert opBinding.getOperandCount() == 2;
+      final RelDataTypeFactory typeFactory = opBinding.getTypeFactory();
+      return typeFactory.createTypeWithNullability(
+              typeFactory.createSqlType(SqlTypeName.DOUBLE),
+              opBinding.getOperandType(0).isNullable()
+                      || opBinding.getOperandType(1).isNullable());
+    }
+
+    private static java.util.List<SqlTypeFamily> signature() {
+      java.util.List<SqlTypeFamily> st_llp_sig =
+              new java.util.ArrayList<SqlTypeFamily>();
+      st_llp_sig.add(SqlTypeFamily.ANY);
+      st_llp_sig.add(SqlTypeFamily.ANY);
+      return st_llp_sig;
+    }
+  }
+
   static class ST_MaxDistance extends SqlFunction {
     ST_MaxDistance() {
       super("ST_MaxDistance",
@@ -2710,9 +2815,8 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
 
     @Override
     public RelDataType inferReturnType(SqlOperatorBinding opBinding) {
-      assert opBinding.getOperandCount() == 1;
-      final RelDataTypeFactory typeFactory = opBinding.getTypeFactory();
-      return typeFactory.createSqlType(SqlTypeName.INTEGER);
+      assert opBinding.getOperandCount() >= 1 && opBinding.getOperandCount() <= 2;
+      return geometryReturnType(opBinding);
     }
   }
 
@@ -2729,9 +2833,67 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
 
     @Override
     public RelDataType inferReturnType(SqlOperatorBinding opBinding) {
-      assert opBinding.getOperandCount() == 1;
-      final RelDataTypeFactory typeFactory = opBinding.getTypeFactory();
-      return typeFactory.createSqlType(SqlTypeName.INTEGER);
+      assert opBinding.getOperandCount() >= 1 && opBinding.getOperandCount() <= 2;
+      return geometryReturnType(opBinding);
+    }
+  }
+
+  // PostGIS WKT-constructor aliases: ST_GeometryFromText, the MySQL-style
+  // per-type ctors (ST_PointFromText et al.), and ST_WKTToSQL all share the
+  // ST_GeomFromText signature (wkt [, srid]) and geometry return type. The
+  // geog spelling (ST_GeographyFromText) takes the same registration; its
+  // GEOGRAPHY subtype is set downstream by name in the translator.
+  static class WKTGeoConstructorFunction extends SqlFunction {
+    WKTGeoConstructorFunction(String name) {
+      super(name,
+              SqlKind.OTHER_FUNCTION,
+              null,
+              null,
+              OperandTypes.or(OperandTypes.family(SqlTypeFamily.ANY),
+                      OperandTypes.family(SqlTypeFamily.ANY, SqlTypeFamily.INTEGER)),
+              SqlFunctionCategory.SYSTEM);
+    }
+
+    @Override
+    public RelDataType inferReturnType(SqlOperatorBinding opBinding) {
+      assert opBinding.getOperandCount() >= 1 && opBinding.getOperandCount() <= 2;
+      return geometryReturnType(opBinding);
+    }
+  }
+
+  static class ST_GeomFromWKB extends SqlFunction {
+    ST_GeomFromWKB() {
+      super("ST_GeomFromWKB",
+              SqlKind.OTHER_FUNCTION,
+              null,
+              null,
+              OperandTypes.or(OperandTypes.family(SqlTypeFamily.ANY),
+                      OperandTypes.family(SqlTypeFamily.ANY, SqlTypeFamily.INTEGER)),
+              SqlFunctionCategory.SYSTEM);
+    }
+
+    @Override
+    public RelDataType inferReturnType(SqlOperatorBinding opBinding) {
+      assert opBinding.getOperandCount() >= 1 && opBinding.getOperandCount() <= 2;
+      return geometryReturnType(opBinding);
+    }
+  }
+
+  static class ST_GeomFromGeoJSON extends SqlFunction {
+    ST_GeomFromGeoJSON() {
+      super("ST_GeomFromGeoJSON",
+              SqlKind.OTHER_FUNCTION,
+              null,
+              null,
+              OperandTypes.or(OperandTypes.family(SqlTypeFamily.ANY),
+                      OperandTypes.family(SqlTypeFamily.ANY, SqlTypeFamily.INTEGER)),
+              SqlFunctionCategory.SYSTEM);
+    }
+
+    @Override
+    public RelDataType inferReturnType(SqlOperatorBinding opBinding) {
+      assert opBinding.getOperandCount() >= 1 && opBinding.getOperandCount() <= 2;
+      return geometryReturnType(opBinding);
     }
   }
 
@@ -2747,7 +2909,7 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
 
     @Override
     public RelDataType inferReturnType(SqlOperatorBinding opBinding) {
-      assert opBinding.getOperandCount() == 1;
+      assert opBinding.getOperandCount() == 2;
       final RelDataTypeFactory typeFactory = opBinding.getTypeFactory();
       return typeFactory.createTypeWithNullability(
               typeFactory.createSqlType(SqlTypeName.INTEGER),
@@ -2887,7 +3049,7 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
 
     @Override
     public RelDataType inferReturnType(SqlOperatorBinding opBinding) {
-      assert opBinding.getOperandCount() == 1;
+      assert opBinding.getOperandCount() == 2;
       final RelDataTypeFactory typeFactory = opBinding.getTypeFactory();
       return typeFactory.createTypeWithNullability(
               typeFactory.createSqlType(SqlTypeName.INTEGER),
@@ -3087,7 +3249,7 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
 
     @Override
     public RelDataType inferReturnType(SqlOperatorBinding opBinding) {
-      assert opBinding.getOperandCount() == 1;
+      assert opBinding.getOperandCount() == 2;
       final RelDataTypeFactory typeFactory = opBinding.getTypeFactory();
       return typeFactory.createTypeWithNullability(
               typeFactory.createSqlType(SqlTypeName.INTEGER),
@@ -3110,6 +3272,72 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
       assert opBinding.getOperandCount() == 2;
       final RelDataTypeFactory typeFactory = opBinding.getTypeFactory();
       return typeFactory.createSqlType(SqlTypeName.INTEGER);
+    }
+  }
+
+  static class ST_MakePoint extends SqlFunction {
+    ST_MakePoint() {
+      super("ST_MakePoint",
+              SqlKind.OTHER_FUNCTION,
+              null,
+              null,
+              OperandTypes.family(SqlTypeFamily.NUMERIC, SqlTypeFamily.NUMERIC),
+              SqlFunctionCategory.SYSTEM);
+    }
+
+    @Override
+    public RelDataType inferReturnType(SqlOperatorBinding opBinding) {
+      assert opBinding.getOperandCount() == 2;
+      final RelDataTypeFactory typeFactory = opBinding.getTypeFactory();
+      return typeFactory.createSqlType(SqlTypeName.GEOMETRY);
+    }
+  }
+
+  static class ST_MakeLine extends SqlFunction {
+    ST_MakeLine() {
+      super("ST_MakeLine",
+              SqlKind.OTHER_FUNCTION,
+              null,
+              null,
+              OperandTypes.family(SqlTypeFamily.ANY, SqlTypeFamily.ANY),
+              SqlFunctionCategory.SYSTEM);
+    }
+
+    @Override
+    public RelDataType inferReturnType(SqlOperatorBinding opBinding) {
+      assert opBinding.getOperandCount() == 2;
+      final RelDataTypeFactory typeFactory = opBinding.getTypeFactory();
+      return typeFactory.createSqlType(SqlTypeName.GEOMETRY);
+    }
+  }
+
+  static class ST_MakeEnvelope extends SqlFunction {
+    ST_MakeEnvelope() {
+      super("ST_MakeEnvelope",
+              SqlKind.OTHER_FUNCTION,
+              null,
+              null,
+              OperandTypes.or(
+                  OperandTypes.family(SqlTypeFamily.NUMERIC,
+                                      SqlTypeFamily.NUMERIC,
+                                      SqlTypeFamily.NUMERIC,
+                                      SqlTypeFamily.NUMERIC),
+                  OperandTypes.family(SqlTypeFamily.NUMERIC,
+                                      SqlTypeFamily.NUMERIC,
+                                      SqlTypeFamily.NUMERIC,
+                                      SqlTypeFamily.NUMERIC,
+                                      SqlTypeFamily.INTEGER)),
+              SqlFunctionCategory.SYSTEM);
+    }
+
+    @Override
+    public RelDataType inferReturnType(SqlOperatorBinding opBinding) {
+      assert opBinding.getOperandCount() == 4 || opBinding.getOperandCount() == 5;
+      final RelDataTypeFactory typeFactory = opBinding.getTypeFactory();
+      // Nullable: a NULL bound (e.g. from an all-null aggregate group) yields
+      // a NULL envelope.
+      return typeFactory.createTypeWithNullability(
+              typeFactory.createSqlType(SqlTypeName.GEOMETRY), true);
     }
   }
 
@@ -3190,6 +3418,66 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
     }
   }
 
+  // Generic unary geo->geo constructor delegated to the Geos_Wkb runtime
+  // path (ST_MakeValid, ST_UnaryUnion, ST_LineMerge, ST_Polygonize).
+  static class GeoUnaryConstructorFunction extends SqlFunction {
+    GeoUnaryConstructorFunction(String name) {
+      super(name,
+              SqlKind.OTHER_FUNCTION,
+              null,
+              null,
+              OperandTypes.family(signature()),
+              SqlFunctionCategory.SYSTEM);
+    }
+
+    @Override
+    public RelDataType inferReturnType(SqlOperatorBinding opBinding) {
+      assert opBinding.getOperandCount() == 1;
+      final RelDataTypeFactory typeFactory = opBinding.getTypeFactory();
+      return typeFactory.createSqlType(SqlTypeName.GEOMETRY);
+    }
+
+    private static java.util.List<SqlTypeFamily> signature() {
+      java.util.List<SqlTypeFamily> sig = new java.util.ArrayList<SqlTypeFamily>();
+      sig.add(SqlTypeFamily.ANY);
+      return sig;
+    }
+  }
+
+  // Generic binary geo->geo constructor: (geo, geo) when numericTrailingArg
+  // is false (ST_Snap), (geo, numeric) when true (ST_LineInterpolatePoint).
+  static class GeoBinaryConstructorFunction extends SqlFunction {
+    GeoBinaryConstructorFunction(String name, boolean numericTrailingArg) {
+      super(name,
+              SqlKind.OTHER_FUNCTION,
+              null,
+              null,
+              OperandTypes.family(numericTrailingArg ? sigGeoNum() : sigGeoGeo()),
+              SqlFunctionCategory.SYSTEM);
+    }
+
+    @Override
+    public RelDataType inferReturnType(SqlOperatorBinding opBinding) {
+      assert opBinding.getOperandCount() == 2;
+      final RelDataTypeFactory typeFactory = opBinding.getTypeFactory();
+      return typeFactory.createSqlType(SqlTypeName.GEOMETRY);
+    }
+
+    private static java.util.List<SqlTypeFamily> sigGeoGeo() {
+      java.util.List<SqlTypeFamily> sig = new java.util.ArrayList<SqlTypeFamily>();
+      sig.add(SqlTypeFamily.ANY);
+      sig.add(SqlTypeFamily.ANY);
+      return sig;
+    }
+
+    private static java.util.List<SqlTypeFamily> sigGeoNum() {
+      java.util.List<SqlTypeFamily> sig = new java.util.ArrayList<SqlTypeFamily>();
+      sig.add(SqlTypeFamily.ANY);
+      sig.add(SqlTypeFamily.NUMERIC);
+      return sig;
+    }
+  }
+
   static class ST_ConvexHull extends SqlFunction {
     ST_ConvexHull() {
       super("ST_ConvexHull",
@@ -3264,6 +3552,35 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
       st_union_sig.add(SqlTypeFamily.ANY);
       st_union_sig.add(SqlTypeFamily.ANY);
       return st_union_sig;
+    }
+  }
+
+  // Pairwise ST_Collect(a, b): same-family geometries -> flat MULTI*.
+  // (The aggregate form cannot ride the grouped-aggregate machinery —
+  // variable-length state; tf_geo_collect is the aggregate analogue.)
+  static class ST_Collect extends SqlFunction {
+    ST_Collect() {
+      super("ST_Collect",
+              SqlKind.OTHER_FUNCTION,
+              null,
+              null,
+              OperandTypes.family(signature()),
+              SqlFunctionCategory.SYSTEM);
+    }
+
+    @Override
+    public RelDataType inferReturnType(SqlOperatorBinding opBinding) {
+      assert opBinding.getOperandCount() == 2;
+      final RelDataTypeFactory typeFactory = opBinding.getTypeFactory();
+      return typeFactory.createSqlType(SqlTypeName.GEOMETRY);
+    }
+
+    private static java.util.List<SqlTypeFamily> signature() {
+      java.util.List<SqlTypeFamily> st_collect_sig =
+              new java.util.ArrayList<SqlTypeFamily>();
+      st_collect_sig.add(SqlTypeFamily.ANY);
+      st_collect_sig.add(SqlTypeFamily.ANY);
+      return st_collect_sig;
     }
   }
 
@@ -3493,6 +3810,32 @@ public class HeavyDBSqlOperatorTable extends ChainedSqlOperatorTable {
     @Override
     public RelDataType inferReturnType(SqlOperatorBinding opBinding) {
       return opBinding.getOperandType(0);
+    }
+  }
+
+  // ST_Extent parses as an aggregate (PostGIS contract); STExtentRule
+  // rewrites it into MIN/MAX of row bounds + ST_MakeEnvelope before
+  // translation — the grouped-aggregate buffer cannot carry geo results.
+  public static class ST_Extent extends SqlAggFunction {
+    public ST_Extent() {
+      super("ST_Extent",
+              null,
+              SqlKind.OTHER_FUNCTION,
+              null,
+              null,
+              OperandTypes.family(SqlTypeFamily.ANY),
+              SqlFunctionCategory.SYSTEM,
+              false,
+              false,
+              Optionality.FORBIDDEN);
+    }
+
+    @Override
+    public RelDataType inferReturnType(SqlOperatorBinding opBinding) {
+      assert opBinding.getOperandCount() == 1;
+      final RelDataTypeFactory typeFactory = opBinding.getTypeFactory();
+      return typeFactory.createTypeWithNullability(
+              typeFactory.createSqlType(SqlTypeName.GEOMETRY), true);
     }
   }
 
