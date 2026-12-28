@@ -521,6 +521,124 @@ void order_translation_locks(const shared::StringDictKey& source_dict_key,
   }
 }
 
+// Only deterministic byte operations with a complete, value-owned key.
+// Keep chains, locale-dependent operations and string literals query-local.
+namespace {
+using Transform = std::tuple<SqlStringOpKind, int64_t, std::optional<int64_t>>;
+
+std::optional<Transform> reusable_transform(const StringOps_Namespace::StringOps& ops) {
+  if (ops.size() != 1) {
+    return std::nullopt;
+  }
+  const auto& op = ops.getStringOps().front()->getOpInfo();
+  const auto kind = op.getOpKind();
+  if (kind == SqlStringOpKind::REVERSE && op.numLiterals() == 0) {
+    return Transform{kind, 0, std::nullopt};
+  }
+  if (kind == SqlStringOpKind::SUBSTRING && !op.hasNullLiteralArg() &&
+      !op.hasVarStringLiteral() && op.intLiteralArgAtIdxExists(1)) {
+    if (op.numLiterals() == 1) {
+      return Transform{kind, op.getIntLiteral(1), std::nullopt};
+    }
+    if (op.numLiterals() == 2 && op.intLiteralArgAtIdxExists(2)) {
+      return Transform{kind, op.getIntLiteral(1), op.getIntLiteral(2)};
+    }
+  }
+  return std::nullopt;
+}
+}  // namespace
+
+// The first map has only persisted inputs. A second request can also see
+// the first map's outputs as inputs, at negative IDs.
+struct StringDictionary::SelfTranslation {
+  Transform transform;
+  std::vector<std::string> outputs;
+  std::shared_ptr<const StringDictionaryProxy::IdMap> stored;
+  std::shared_ptr<const StringDictionaryProxy::IdMap> expanded;
+};
+
+std::shared_ptr<const StringDictionaryProxy::IdMap>
+StringDictionaryProxy::getOrBuildSelfTranslation(
+    const StringOps_Namespace::StringOps& string_ops) {
+  std::unique_lock<std::shared_mutex> lock(rw_mutex_);
+  const auto build = [&] {
+    return std::make_shared<const IdMap>(
+        buildUnionTranslationMapToOtherProxyUnlocked(this, string_ops));
+  };
+  const auto transform = reusable_transform(string_ops);
+  const auto max_cache_bytes = g_self_translation_cache_bytes;
+  if (!transform || !g_enable_fast_string_op_translation || !max_cache_bytes ||
+      generation_ <= 0) {
+    return build();
+  }
+  using Entry = StringDictionary::SelfTranslation;
+  const auto generation = static_cast<size_t>(generation_);
+  const auto previous = string_dict_->getSelfTranslation(generation);
+  const auto hit = previous && previous->transform == *transform &&
+                           previous->stored->domainEnd() == generation_
+                       ? previous
+                       : nullptr;
+
+  const auto initial = transientEntryCountUnlocked();
+  if (initial == 0 && hit) {
+    for (const auto& output : hit->outputs) {
+      getOrAddTransientUnlocked(output);
+    }
+    return hit->stored;
+  }
+  if (initial != 0) {
+    // Equal counts alone cannot identify query-local IDs. Require the exact
+    // ordered outputs of the stored-only translation, with no other literals.
+    if (!hit || initial != hit->outputs.size() ||
+        !std::equal(
+            hit->outputs.begin(),
+            hit->outputs.end(),
+            transient_string_vec_.begin(),
+            [](const auto& value, const auto* local) { return value == *local; })) {
+      return build();
+    }
+    if (hit->expanded) {
+      return hit->expanded;
+    }
+  }
+
+  auto map = build();
+  // A single slot for the process, including both maps and replay data.
+  constexpr size_t max_outputs = 1024;
+  constexpr size_t max_output_bytes = 1 << 20;
+  const auto count = transientEntryCountUnlocked();
+  if (map->size() > max_cache_bytes / sizeof(int32_t) || count > max_outputs ||
+      (initial != 0 && initial != count)) {
+    return map;
+  }
+  auto entry = std::make_shared<Entry>();
+  entry->transform = *transform;
+  entry->stored = hit ? hit->stored : map;
+  if (hit) {
+    entry->expanded = map;
+  }
+  size_t output_bytes = 0;
+  entry->outputs.reserve(count);
+  for (const auto* output : transient_string_vec_) {
+    output_bytes += output->size();
+    if (output_bytes > max_output_bytes) {
+      return map;
+    }
+    entry->outputs.push_back(*output);
+  }
+  lock.unlock();
+  const auto map_bytes = [](const auto& m) {
+    return m ? sizeof(IdMap) + sizeof(int32_t) * m->getVectorMap().capacity() : 0UL;
+  };
+  const auto bytes = sizeof(Entry) + sizeof(std::string) * entry->outputs.capacity() +
+                     output_bytes + map_bytes(entry->stored) + map_bytes(entry->expanded);
+  if (bytes <= max_cache_bytes) {
+    StringDictionary::publishSelfTranslation(
+        string_dict_, generation, previous, std::move(entry), bytes);
+  }
+  return map;
+}
+
 StringDictionaryProxy::IdMap StringDictionaryProxy::buildUnionTranslationMapToOtherProxy(
     StringDictionaryProxy* dest_proxy,
     const StringOps_Namespace::StringOps& string_ops) const {
@@ -534,6 +652,13 @@ StringDictionaryProxy::IdMap StringDictionaryProxy::buildUnionTranslationMapToOt
   order_translation_locks(
       source_dict_id, dest_dict_id, source_proxy_read_lock, dest_proxy_write_lock);
 
+  return buildUnionTranslationMapToOtherProxyUnlocked(dest_proxy, string_ops);
+}
+
+StringDictionaryProxy::IdMap
+StringDictionaryProxy::buildUnionTranslationMapToOtherProxyUnlocked(
+    StringDictionaryProxy* dest_proxy,
+    const StringOps_Namespace::StringOps& string_ops) const {
   const bool has_string_ops = string_ops.size();
   const bool use_fast_translation = g_enable_fast_string_op_translation && has_string_ops;
   if (use_fast_translation && g_enable_lazy_string_dictionary_hash_recovery &&

@@ -240,6 +240,7 @@ bool g_enable_stringdict_mremap_growth{false};
 bool g_enable_stringdict_parallel{false};
 bool g_enable_stringdict_parallel_sort{false};
 bool g_enable_fast_string_op_translation{false};
+size_t g_self_translation_cache_bytes{size_t{2} << 30};
 bool g_enable_lazy_string_dictionary_hash_recovery{false};
 constexpr int32_t StringDictionary::INVALID_STR_ID;
 constexpr size_t StringDictionary::MAX_STRLEN;
@@ -2319,7 +2320,68 @@ void* StringDictionary::addMemoryCapacity(void* addr,
   return new_addr;
 }
 
+namespace {
+// The dictionary owns the entry. This weak handle enforces one slot across
+// the process without keeping a dropped dictionary or its maps alive.
+std::mutex self_translation_mutex;
+std::weak_ptr<StringDictionary> self_translation_owner;
+}  // namespace
+
+std::shared_ptr<const StringDictionary::SelfTranslation>
+StringDictionary::getSelfTranslation(size_t generation) const {
+  std::shared_lock<std::shared_mutex> read_lock(rw_mutex_);
+  if (str_count_ != generation) {
+    return nullptr;
+  }
+  std::lock_guard<std::mutex> lock(self_translation_mutex);
+  return self_translation_;
+}
+
+void StringDictionary::publishSelfTranslation(
+    const std::shared_ptr<StringDictionary>& dict,
+    size_t generation,
+    const std::shared_ptr<const SelfTranslation>& expected,
+    std::shared_ptr<const SelfTranslation> entry,
+    size_t bytes) {
+  std::shared_ptr<const SelfTranslation> retired;
+  std::shared_ptr<StringDictionary> previous;
+  std::shared_lock<std::shared_mutex> read_lock(dict->rw_mutex_);
+  if (dict->str_count_ != generation) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(self_translation_mutex);
+  if (dict->self_translation_ != expected) {
+    return;
+  }
+  previous = self_translation_owner.lock();
+  if (previous) {
+    retired = std::move(previous->self_translation_);
+    previous->self_translation_size_ = 0;
+  }
+  self_translation_owner = dict;
+  dict->self_translation_ = std::move(entry);
+  dict->self_translation_size_ = bytes;
+}
+
+void StringDictionary::clearSelfTranslationCache() {
+  std::shared_ptr<const SelfTranslation> retired;
+  std::shared_ptr<StringDictionary> previous;
+  std::lock_guard<std::mutex> lock(self_translation_mutex);
+  previous = self_translation_owner.lock();
+  if (previous) {
+    retired = std::move(previous->self_translation_);
+    previous->self_translation_size_ = 0;
+  }
+  self_translation_owner.reset();
+}
+
 void StringDictionary::invalidateInvertedIndex() noexcept {
+  if (self_translation_size_ != 0) {
+    std::shared_ptr<const SelfTranslation> retired;
+    std::lock_guard<std::mutex> lock(self_translation_mutex);
+    retired = std::move(self_translation_);
+    self_translation_size_ = 0;
+  }
   if (!like_i32_cache_.empty()) {
     decltype(like_i32_cache_)().swap(like_i32_cache_);
   }
@@ -2811,7 +2873,7 @@ size_t StringDictionary::computeCacheSize() const {
                           hash_cache_.size() * sizeof(string_dict_hash_t) +
                           sorted_cache_.size() * sizeof(int32_t) + like_cache_size_ +
                           regex_cache_size_ + equal_cache_size_ + compare_cache_size_ +
-                          strings_cache_size_;
+                          strings_cache_size_ + self_translation_size_.load();
   if (g_enable_lazy_string_dictionary_hash_recovery) {
     std::lock_guard<std::mutex> scan_cache_lock(scan_lookup_cache_mutex_);
     return cache_size + scan_lookup_cache_size_;

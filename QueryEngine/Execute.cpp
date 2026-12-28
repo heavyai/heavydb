@@ -734,6 +734,15 @@ const StringDictionaryProxy::IdMap* RowSetMemoryOwner::getOrAddStringProxyTransl
       }
     }
     const auto map_key = key.str();
+    if (source_proxy == dest_proxy && g_enable_fast_string_op_translation &&
+        g_self_translation_cache_bytes) {
+      auto it = self_translations_.lower_bound(map_key);
+      if (it == self_translations_.end() || it->first != map_key) {
+        it = self_translations_.emplace_hint(
+            it, map_key, source_proxy->getOrBuildSelfTranslation(string_op_infos));
+      }
+      return it->second.get();
+    }
     auto it = str_proxy_union_translation_maps_owned_.lower_bound(map_key);
     if (it == str_proxy_union_translation_maps_owned_.end() || it->first != map_key) {
       it = str_proxy_union_translation_maps_owned_.emplace_hint(
