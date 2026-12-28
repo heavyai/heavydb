@@ -29,6 +29,7 @@ extern bool g_enable_stringdict_mremap_growth;
 extern bool g_enable_stringdict_parallel;
 extern bool g_enable_stringdict_parallel_sort;
 extern bool g_enable_fast_string_op_translation;
+extern size_t g_self_translation_cache_bytes;
 extern bool g_enable_lazy_string_dictionary_hash_recovery;
 
 namespace StringOps_Namespace {
@@ -273,6 +274,7 @@ class StringDictionary {
   static constexpr size_t MAX_STRCOUNT = (1U << 31) - 1;
 
   size_t computeCacheSize() const;
+  static void clearSelfTranslationCache();
 
   std::vector<std::string> getStringsForRange(
       int32_t start_id,
@@ -425,6 +427,16 @@ class StringDictionary {
   size_t payload_file_size_;
   size_t payload_file_off_;
   mutable std::shared_mutex rw_mutex_;
+  struct SelfTranslation;
+  std::shared_ptr<const SelfTranslation> self_translation_;
+  std::atomic<size_t> self_translation_size_{0};
+  std::shared_ptr<const SelfTranslation> getSelfTranslation(size_t generation) const;
+  static void publishSelfTranslation(
+      const std::shared_ptr<StringDictionary>& dict,
+      size_t generation,
+      const std::shared_ptr<const SelfTranslation>& expected,
+      std::shared_ptr<const SelfTranslation> entry,
+      size_t bytes);
   using LikeCacheKey = std::tuple<std::string, bool, bool, char, size_t>;
   mutable std::map<LikeCacheKey, std::shared_ptr<const std::vector<int32_t>>>
       like_i32_cache_;
