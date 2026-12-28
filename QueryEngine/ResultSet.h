@@ -1361,6 +1361,10 @@ class ResultSet {
       const std::list<Analyzer::OrderEntry>& order_entries,
       PermutationView permutation) const;
 
+  bool sortWithMaterializedDictionaryKey(
+      const std::list<Analyzer::OrderEntry>& order_entries,
+      PermutationView permutation) const;
+
   void baselineSort(const std::list<Analyzer::OrderEntry>& order_entries,
                     const size_t top_n,
                     const ExecutorDeviceType device_type,
@@ -1491,6 +1495,7 @@ class ResultSet {
   std::optional<bool> can_use_speculative_top_n_sort;
 
   friend class ResultSetManager;
+  friend class Sort_StoredDictionaryKeysAcrossAppendedProjections_Test;
   friend class ResultSetRowIterator;
   friend class ColumnarResults;
 };
