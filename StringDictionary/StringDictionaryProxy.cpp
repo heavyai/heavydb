@@ -19,10 +19,12 @@
 #include <tbb/concurrent_unordered_set.h>
 #include <tbb/parallel_for.h>
 #include <tbb/parallel_reduce.h>
+#include <tbb/parallel_sort.h>
 #include <tbb/task_arena.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cstring>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -858,6 +860,47 @@ SortedStringPermutation StringDictionaryProxy::getSortedPermutation(
       extract_and_sort_transient_map(transient_str_to_int_);
   return string_dict_->getSortedPermutation(transient_strings_to_ids,
                                             should_sort_descending);
+}
+
+bool StringDictionaryProxy::trySortShortStoredIds(std::vector<int32_t>& ids) const {
+  // Keep each inline key within the scratch space of one std::string.
+  struct Key {
+    char bytes[sizeof(std::string) - sizeof(int32_t)]{};
+    int32_t id{StringDictionary::INVALID_STR_ID};
+  };
+  std::vector<Key> keys(ids.size());
+  tbb::task_group_context context(tbb::task_group_context::isolated);
+  const auto gather = [&](const tbb::blocked_range<size_t>& range) {
+    // Copy while the mapping is stable. No dictionary pointers escape the lock.
+    std::shared_lock<std::shared_mutex> lock(string_dict_->rw_mutex_);
+    const auto visible = storageEntryCount();
+    for (size_t i = range.begin(); i < range.end(); ++i) {
+      const auto id = ids[i];
+      if (id < 0 || static_cast<size_t>(id) >= visible) {
+        return;
+      }
+      const auto value = string_dict_->getStringViewUnlocked(id);
+      auto& key = keys[i];
+      // With no embedded zero, padding compares like the end of a string.
+      if (value.size() > sizeof(key.bytes) ||
+          value.find('\0') != std::string_view::npos) {
+        return;
+      }
+      value.copy(key.bytes, value.size());
+      key.id = id;
+    }
+  };
+  tbb::parallel_for(tbb::blocked_range<size_t>(0, ids.size(), 1024), gather, context);
+  if (std::any_of(keys.begin(), keys.end(), [](const Key& k) { return k.id < 0; })) {
+    return false;
+  }
+  tbb::parallel_sort(keys.begin(), keys.end(), [](const Key& a, const Key& b) {
+    return std::memcmp(a.bytes, b.bytes, sizeof(a.bytes)) < 0;
+  });
+  for (size_t i = 0; i < ids.size(); ++i) {
+    ids[i] = keys[i].id;
+  }
+  return true;
 }
 
 bool StringDictionaryProxy::isSortedPermutationCacheComplete() const {
