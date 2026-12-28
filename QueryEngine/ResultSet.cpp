@@ -3196,12 +3196,19 @@ void ResultSet::parallelTop(const std::list<Analyzer::OrderEntry>& order_entries
                             const Executor* executor) {
   const auto workers =
       std::max(size_t{1}, std::min(static_cast<size_t>(cpu_threads()), entry_count));
-  const auto nthreads = g_enable_result_reduction_pipeline
-                            ? std::min(workers, parallel_top_max_worker_count)
-                            : workers;
+  const bool pipeline = g_enable_result_reduction_pipeline;
+  const auto nthreads =
+      pipeline ? std::min(workers, parallel_top_max_worker_count) : workers;
 
-  // Split permutation_ into nthreads subranges and initialize them
-  permutation_.resize(entry_count);
+  // Merge reads only the filled prefix of each partition. Give workers the
+  // first touch of their slices instead of zero-filling all slots up front.
+  std::unique_ptr<PermutationIdx[]> scratch;
+  if (pipeline) {
+    scratch.reset(new PermutationIdx[entry_count]);
+  } else {
+    permutation_.resize(entry_count);
+  }
+  auto* const indices = scratch ? scratch.get() : permutation_.data();
   std::vector<PermutationView> permutation_views(nthreads);
 
   // First, initialize all permutation views. We need these initialized so that
@@ -3210,14 +3217,14 @@ void ResultSet::parallelTop(const std::list<Analyzer::OrderEntry>& order_entries
 
   {
     threading::task_group init_threads;
-    for (auto interval :
-         makeIntervals<PermutationIdx>(0, permutation_.size(), nthreads)) {
+    for (auto interval : makeIntervals<PermutationIdx>(0, entry_count, nthreads)) {
       init_threads.run([this,
+                        indices,
                         &permutation_views,
                         interval,
                         parent_thread_local_ids = logger::thread_local_ids()] {
         logger::LocalIdsScopeGuard lisg = parent_thread_local_ids.setNewThreadId();
-        PermutationView pv(permutation_.data() + interval.begin, 0, interval.size());
+        PermutationView pv(indices + interval.begin, 0, interval.size());
         permutation_views[interval.index] =
             initPermutationBuffer(pv, interval.begin, interval.end);
       });
@@ -3227,7 +3234,7 @@ void ResultSet::parallelTop(const std::list<Analyzer::OrderEntry>& order_entries
 
   std::optional<MaterializedSortBuffersBase::TopNDictionarySortContext>
       top_n_dictionary_sort_context;
-  if (g_enable_result_reduction_pipeline) {
+  if (pipeline) {
     const auto candidate_count = std::accumulate(
         permutation_views.begin(),
         permutation_views.end(),
@@ -3266,7 +3273,7 @@ void ResultSet::parallelTop(const std::list<Analyzer::OrderEntry>& order_entries
     top_sort_threads.wait();
   }
 
-  if (!g_enable_result_reduction_pipeline) {
+  if (!pipeline) {
     // Compact local winners, then run the ordinary global Top-N. Sparse
     // partitions can overlap their destination while moving to the left.
     size_t count = 0;
@@ -3291,7 +3298,7 @@ void ResultSet::parallelTop(const std::list<Analyzer::OrderEntry>& order_entries
       permutation_views.end(),
       size_t{0},
       [](const size_t count, const auto& view) { return count + view.size(); });
-  PermutationView pv(permutation_.data(), permutation_.size());
+  PermutationView pv(indices, 0, entry_count);
   const auto comparator = createComparator(order_entries, pv, executor, false);
   // Each view is already sorted. Merge its head instead of sorting up to
   // nthreads * top_n candidates again; final selection is O(top_n * log(nthreads)).
@@ -4329,6 +4336,62 @@ PermutationView ResultSet::topPermutation(PermutationView permutation,
   }
 }
 
+namespace {
+// When all five words are adjacent, resolve common comparisons directly from
+// the row. The normal comparator handles NULLs, ties and wider coefficients.
+struct PackedSumKey {
+  const int8_t* base;
+  size_t stride;
+
+  std::optional<int64_t> operator()(PermutationIdx i) const {
+    int64_t words[5];
+    std::memcpy(words, base + size_t(i) * stride, sizeof(words));
+    if (words[4] != 1) {
+      return std::nullopt;
+    }
+    const int64_t sign = words[0] < 0 ? -1 : 0;
+    if (words[1] != sign || words[2] != sign || words[3] != sign) {
+      return std::nullopt;
+    }
+    return words[0];
+  }
+};
+
+std::optional<PackedSumKey> packed_sum_key(const QueryMemoryDescriptor& desc,
+                                           const TargetInfo& target,
+                                           const size_t col,
+                                           const int8_t* buffer) {
+  // Every signed 64-bit coefficient fits an unchanged scale at 19+ digits.
+  const auto& ti = target.sql_type;
+  if (target.wide_decimal_layout != WideDecimalLayout::Sum256 ||
+      desc.didOutputColumnar() || !ti.is_decimal() || ti.get_precision() < 19 ||
+      ti.get_precision() > 38 || ti.get_scale() < 0 ||
+      ti.get_scale() > ti.get_precision() ||
+      (target.wide_decimal_source_scale != -1 &&
+       target.wide_decimal_source_scale != ti.get_scale())) {
+    return std::nullopt;
+  }
+  const auto& slots = desc.getColSlotContext().getSlotsForCol(col);
+  const auto stride = get_row_bytes(desc);
+  if (stride != desc.getRowSize() || slots.size() != 5 ||
+      slots.front() >= desc.getSlotCount()) {
+    return std::nullopt;
+  }
+  const auto offset = desc.getColOffInBytes(slots.front());
+  if (offset > stride || stride - offset < slots.size() * sizeof(int64_t)) {
+    return std::nullopt;
+  }
+  for (size_t k = 0; k < slots.size(); ++k) {
+    if (slots[k] != slots.front() + k || slots[k] >= desc.getSlotCount() ||
+        desc.getPaddedSlotWidthBytes(slots[k]) != sizeof(int64_t) ||
+        desc.getColOffInBytes(slots[k]) != offset + k * sizeof(int64_t)) {
+      return std::nullopt;
+    }
+  }
+  return PackedSumKey{buffer + offset, stride};
+}
+}  // namespace
+
 // Partial sort permutation into top(least by compare) top_n elements.
 // If permutation.size() <= top_n then sort entire permutation by compare.
 // Return PermutationView with new size() = min(top_n, permutation.size()).
@@ -4342,6 +4405,27 @@ PermutationView ResultSet::topPermutationImpl(
   auto compare_op = [rsc](PermutationIdx a, PermutationIdx b) { return (*rsc)(a, b); };
   bool const top_k_sort = top_n < permutation.size();
   if (top_k_sort) {
+    const auto* rs = rsc->result_set_;
+    if (g_enable_result_reduction_pipeline && rs->appended_storage_.empty() &&
+        rs->storage_ && !rsc->order_entries_.empty()) {
+      const auto& first = rsc->order_entries_.front();
+      const auto& storage = *rs->storage_;
+      const auto col = first.tle_no - 1;
+      if (const auto key = packed_sum_key(
+              storage.query_mem_desc_, storage.targets_.at(col), col, storage.buff_)) {
+        std::partial_sort(permutation.begin(),
+                          permutation.begin() + top_n,
+                          permutation.end(),
+                          [&](PermutationIdx a, PermutationIdx b) {
+                            const auto l = (*key)(a);
+                            const auto r = (*key)(b);
+                            return l && r && *l != *r ? (*l < *r) != first.is_desc
+                                                      : compare_op(a, b);
+                          });
+        permutation.resize(top_n);
+        return permutation;
+      }
+    }
     std::partial_sort(
         permutation.begin(), permutation.begin() + top_n, permutation.end(), compare_op);
     permutation.resize(top_n);
