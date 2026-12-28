@@ -707,6 +707,86 @@ TEST_F(StringDictionaryProxyTest, LazySelfSubstringUnionHandlesAbsentSourceLengt
   EXPECT_LT(dictionary->computeCacheSize() - deferred_cache_size, size_t{16 * 1024});
 }
 
+TEST_F(StringDictionaryProxyTest, PackedTranslationsRequireExactMapAndGeneration) {
+  ScopeGuard restore = [fast = g_enable_fast_string_op_translation,
+                        bytes = g_self_translation_cache_bytes] {
+    g_enable_fast_string_op_translation = fast;
+    g_self_translation_cache_bytes = bytes;
+    StringDictionary::clearSelfTranslationCache();
+  };
+  g_enable_fast_string_op_translation = true;
+  g_self_translation_cache_bytes = 1 << 20;
+  const DictRef key(1, 101);
+  const StringOps_Namespace::StringOps reverse({StringOps_Namespace::StringOpInfo(
+      SqlStringOpKind::REVERSE, SQLTypeInfo(kTEXT), {})});
+  auto dict = std::make_shared<StringDictionary>(key, "", true, false);
+  dict->getOrAdd("abc");
+  dict->getOrAdd("xx");
+  StringDictionaryProxy local(dict, key, 2);
+  auto stored = local.getOrBuildSelfTranslation(reverse);
+  auto packed = local.packedSelfTranslation(stored.get());
+  ASSERT_TRUE(packed);
+  const auto zero = -stored->domainStart();
+  EXPECT_EQ((*stored)[0], packed[zero]);
+  EXPECT_EQ(1, packed[zero + 1]);
+  auto expanded = local.getOrBuildSelfTranslation(reverse);
+  auto extra = local.packedSelfTranslation(expanded.get());
+  ASSERT_TRUE(extra);
+  EXPECT_EQ(packed, local.packedSelfTranslation(stored.get()));
+  for (size_t i = 0; i < expanded->size(); ++i) {
+    EXPECT_EQ(expanded->data()[i], extra[i] == INT8_MIN ? INT32_MIN : int32_t(extra[i]));
+  }
+  dict->getOrAdd("new");
+  EXPECT_FALSE(local.packedSelfTranslation(stored.get()));
+  EXPECT_EQ((*stored)[0], packed[zero]);
+  // A stored ID of 128 does not fit, even with no transient values.
+  auto large = std::make_shared<StringDictionary>(key, "", true, false);
+  for (int i = 0; i <= 128; ++i) {
+    large->getOrAdd(std::string(i + 1, 'x'));
+  }
+  StringDictionaryProxy other(large, key, 129);
+  auto wide = other.getOrBuildSelfTranslation(reverse);
+  ASSERT_EQ(128, (*wide)[128]);
+  EXPECT_FALSE(other.packedSelfTranslation(wide.get()));
+  EXPECT_FALSE(other.packedSelfTranslation(stored.get()));
+}
+
+TEST_F(StringDictionaryProxyTest, PackedTranslationDistinguishesNullFromTransient) {
+  ScopeGuard restore = [fast = g_enable_fast_string_op_translation,
+                        bytes = g_self_translation_cache_bytes] {
+    g_enable_fast_string_op_translation = fast;
+    g_self_translation_cache_bytes = bytes;
+    StringDictionary::clearSelfTranslationCache();
+  };
+  g_enable_fast_string_op_translation = true;
+  g_self_translation_cache_bytes = 1 << 20;
+  const DictRef key(1, 102);
+  auto dict = std::make_shared<StringDictionary>(key, "", true, false);
+  dict->getOrAdd("abcXY");
+  dict->getOrAdd("abc");
+  dict->getOrAdd("abcZZ");
+  dict->getOrAdd("XY");
+  StringDictionaryProxy proxy(dict, key, 4);
+  Datum start;
+  start.bigintval = 4;
+  Datum length;
+  length.bigintval = 2;
+  const StringOps_Namespace::StringOps substring({StringOps_Namespace::StringOpInfo(
+      SqlStringOpKind::SUBSTRING,
+      SQLTypeInfo(kTEXT),
+      {{1, {kBIGINT, start}}, {2, {kBIGINT, length}}})});
+  const auto map = proxy.getOrBuildSelfTranslation(substring);
+  const auto packed = proxy.packedSelfTranslation(map.get());
+  ASSERT_TRUE(packed);
+  const auto zero = -map->domainStart();
+  EXPECT_EQ(3, packed[zero]);
+  ASSERT_EQ(INT32_MIN, (*map)[1]);
+  EXPECT_EQ(INT8_MIN, packed[zero + 1]);
+  ASSERT_LT((*map)[2], StringDictionary::INVALID_STR_ID);
+  EXPECT_NE(INT8_MIN, packed[zero + 2]);
+  EXPECT_EQ((*map)[2], packed[zero + 2]);
+}
+
 TEST_F(StringDictionaryProxyTest, SelfTranslationsPublishAndRetireOneDictionary) {
   ScopeGuard restore = [fast = g_enable_fast_string_op_translation,
                         bytes = g_self_translation_cache_bytes] {

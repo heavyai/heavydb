@@ -92,6 +92,7 @@ class StringDictionaryTranslationMgr {
   Executor* executor_;
   Data_Namespace::DataMgr* data_mgr_;
   const bool dest_type_is_string_;
+  bool packed_ids_{false};
   const StringDictionaryProxy::IdMap* host_translation_map_{nullptr};
   const StringDictionaryProxy::TranslationMap<Datum>* host_numeric_translation_map_{
       nullptr};

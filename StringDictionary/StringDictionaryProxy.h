@@ -170,6 +170,7 @@ class StringDictionaryProxy {
       const StringOps_Namespace::StringOps& string_ops) const;
 
   // Caller checks pipeline and source eligibility before requesting reuse.
+  std::shared_ptr<const int8_t[]> packedSelfTranslation(const IdMap* map) const;
   std::shared_ptr<const IdMap> getOrBuildSelfTranslation(
       const StringOps_Namespace::StringOps& string_ops);
 

@@ -79,6 +79,7 @@ extern std::string g_gpu_cubin_cache_path;
 extern size_t g_gpu_cubin_cache_max_size_in_bytes;
 extern unsigned int g_cuda_jit_max_parallel_threads;
 extern bool g_enable_parallel_dictionary_uploads;
+extern bool g_enable_packed_dictionary_uploads;
 extern bool g_use_cpu_mem_pool_for_output_buffers;
 extern bool g_use_cpu_mem_pool_size_for_max_cpu_slab_size;
 extern bool g_verbose_lock_logging;
@@ -988,6 +989,12 @@ void CommandLineOptions::fillOptions() {
       "Upload query-local dictionary translation maps to multiple GPUs concurrently "
       "at or above jump-buffer-min-h2d-transfer-threshold. Requires the result "
       "reduction pipeline.");
+  desc.add_options()(
+      "enable-packed-dictionary-uploads",
+      po::value<bool>(&g_enable_packed_dictionary_uploads)
+          ->default_value(g_enable_packed_dictionary_uploads)
+          ->implicit_value(true),
+      "Pack eligible cached GPU dictionary translations into signed bytes.");
   desc.add_options()(
       "enable-fast-string-op-translation",
       po::value<bool>(&g_enable_fast_string_op_translation)

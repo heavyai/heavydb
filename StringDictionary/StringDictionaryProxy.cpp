@@ -555,7 +555,90 @@ struct StringDictionary::SelfTranslation {
   std::vector<std::string> outputs;
   std::shared_ptr<const StringDictionaryProxy::IdMap> stored;
   std::shared_ptr<const StringDictionaryProxy::IdMap> expanded;
+  struct Narrow {
+    bool checked{false};
+    std::shared_ptr<const int8_t[]> data;
+  };
+  Narrow narrow_stored;
+  Narrow narrow_expanded;
+  size_t bytes{0};
 };
+
+namespace {
+std::shared_ptr<const int8_t[]> narrow_translation(
+    const StringDictionaryProxy::IdMap& map) {
+  std::shared_ptr<int8_t[]> out(new int8_t[map.size()]);
+  const auto* ids = map.data();
+  auto* packed = out.get();
+  std::atomic<bool> invalid{false};
+  tbb::task_group_context context(tbb::task_group_context::isolated);
+  tbb::parallel_for(
+      tbb::blocked_range<size_t>(0, map.size(), 65536),
+      [&](const auto& r) {
+        unsigned bad = 0;
+        for (size_t i = r.begin(); i < r.end(); ++i) {
+          const int32_t x = ids[i];
+          if (x == INT32_MIN) {
+            packed[i] = INT8_MIN;
+          } else if (x > INT8_MIN && x <= INT8_MAX) {
+            packed[i] = static_cast<int8_t>(x);
+          } else {
+            bad = 1;
+          }
+        }
+        if (bad) {
+          invalid.store(true, std::memory_order_relaxed);
+        }
+      },
+      context);
+  if (invalid.load() || context.is_group_execution_cancelled()) {
+    return {};
+  }
+  return out;
+}
+}  // namespace
+
+std::shared_ptr<const int8_t[]> StringDictionaryProxy::packedSelfTranslation(
+    const IdMap* map) const {
+  std::shared_lock<std::shared_mutex> lock(rw_mutex_);
+  if (!map || !map->size() || map->size() > INT32_MAX || generation_ <= 0) {
+    return {};
+  }
+  const auto generation = static_cast<size_t>(generation_);
+  auto entry = string_dict_->getSelfTranslation(generation);
+  lock.unlock();
+  if (!entry) {
+    return {};
+  }
+  const bool expanded = entry->expanded.get() == map;
+  if (!expanded && entry->stored.get() != map) {
+    return {};
+  }
+  const auto& prior = expanded ? entry->narrow_expanded : entry->narrow_stored;
+  if (prior.checked) {
+    return prior.data;
+  }
+  const auto cap = g_self_translation_cache_bytes;
+  if (entry->bytes > cap || map->size() > cap - entry->bytes) {
+    return {};
+  }
+  try {
+    // Publish an immutable snapshot only against the entry we examined. A
+    // concurrent replacement does not change the caller's query-owned map.
+    auto next = std::make_shared<StringDictionary::SelfTranslation>(*entry);
+    auto& packed = expanded ? next->narrow_expanded : next->narrow_stored;
+    packed.data = narrow_translation(*map);
+    packed.checked = true;
+    if (packed.data) {
+      next->bytes += map->size();
+    }
+    StringDictionary::publishSelfTranslation(
+        string_dict_, generation, entry, next, next->bytes);
+    return packed.data;
+  } catch (const std::bad_alloc&) {
+    return {};
+  }
+}
 
 std::shared_ptr<const StringDictionaryProxy::IdMap>
 StringDictionaryProxy::getOrBuildSelfTranslation(
@@ -630,9 +713,17 @@ StringDictionaryProxy::getOrBuildSelfTranslation(
   const auto map_bytes = [](const auto& m) {
     return m ? sizeof(IdMap) + sizeof(int32_t) * m->getVectorMap().capacity() : 0UL;
   };
-  const auto bytes = sizeof(Entry) + sizeof(std::string) * entry->outputs.capacity() +
-                     output_bytes + map_bytes(entry->stored) + map_bytes(entry->expanded);
+  auto bytes = sizeof(Entry) + sizeof(std::string) * entry->outputs.capacity() +
+               output_bytes + map_bytes(entry->stored) + map_bytes(entry->expanded);
+  if (hit && hit->narrow_stored.checked && bytes <= max_cache_bytes &&
+      entry->stored->size() <= max_cache_bytes - bytes) {
+    entry->narrow_stored = hit->narrow_stored;
+    if (entry->narrow_stored.data) {
+      bytes += entry->stored->size();
+    }
+  }
   if (bytes <= max_cache_bytes) {
+    entry->bytes = bytes;
     StringDictionary::publishSelfTranslation(
         string_dict_, generation, previous, std::move(entry), bytes);
   }

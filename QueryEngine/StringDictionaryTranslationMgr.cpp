@@ -35,6 +35,7 @@
 extern bool g_enable_result_reduction_pipeline;
 extern size_t g_jump_buffer_min_h2d_transfer_threshold;
 bool g_enable_parallel_dictionary_uploads{false};
+bool g_enable_packed_dictionary_uploads{false};
 
 bool one_or_more_string_ops_is_null(
     const std::vector<StringOps_Namespace::StringOpInfo>& string_op_infos) {
@@ -171,10 +172,28 @@ void StringDictionaryTranslationMgr::buildTranslationMap() {
 void StringDictionaryTranslationMgr::createKernelBuffers() {
 #ifdef HAVE_CUDA
   if (memory_level_ == Data_Namespace::GPU_LEVEL) {
-    const size_t translation_map_size_bytes = mapSize();
+    size_t translation_map_size_bytes = mapSize();
     const auto row_set_mem_owner =
         g_enable_result_reduction_pipeline ? executor_->getRowSetMemoryOwner() : nullptr;
     const auto* host_data = data();
+    std::shared_ptr<const int8_t[]> packed;
+    if (g_enable_packed_dictionary_uploads && g_enable_parallel_dictionary_uploads &&
+        row_set_mem_owner && dest_type_is_string_ && source_string_dict_key_.db_id > 0 &&
+        source_string_dict_key_ == dest_string_dict_key_ &&
+        output_ti_.get_logical_size() == sizeof(int32_t) && !string_op_infos_.empty() &&
+        device_ids_.size() > 1 && host_translation_map_ &&
+        host_translation_map_->size() >= g_jump_buffer_min_h2d_transfer_threshold) {
+      auto* proxy = executor_->getStringDictionaryProxy(source_string_dict_key_, true);
+      packed = proxy->packedSelfTranslation(host_translation_map_);
+    }
+    // Preserve the immutable map's identity for device reuse. The owner also
+    // keys on byte count, so the full-width and packed layouts cannot alias.
+    packed_ids_ = bool(packed);
+    const auto* payload = packed ? packed.get() : host_data;
+    if (packed) {
+      translation_map_size_bytes = host_translation_map_->size();
+      VLOG(1) << "Packed dictionary bytes=" << translation_map_size_bytes;
+    }
     if (g_enable_parallel_dictionary_uploads && row_set_mem_owner &&
         device_ids_.size() > 1 && translation_map_size_bytes &&
         translation_map_size_bytes >= g_jump_buffer_min_h2d_transfer_threshold) {
@@ -189,7 +208,7 @@ void StringDictionaryTranslationMgr::createKernelBuffers() {
           [&, data_mgr = data_mgr_](int id) {
             return upload_translation_buffer(data_mgr,
                                              std::as_const(streams).at(id),
-                                             host_data,
+                                             payload,
                                              translation_map_size_bytes,
                                              id,
                                              "Dictionary translation buffer");
@@ -200,7 +219,7 @@ void StringDictionaryTranslationMgr::createKernelBuffers() {
       auto upload = [&] {
         return upload_translation_buffer(data_mgr_,
                                          cuda_stream,
-                                         host_data,
+                                         payload,
                                          translation_map_size_bytes,
                                          device_id,
                                          "Dictionary translation buffer");
@@ -418,11 +437,25 @@ llvm::Value* StringDictionaryTranslationMgr::codegen(
                                         64)});
     }
     llvm::Value* transient_offset_lv = cgen_state_ptr->llInt(minSourceStringId());
-    ret = cgen_state_ptr->emitCall(
-        "map_string_dict_id",
-        {input_str_id_lv,
-         cgen_state_ptr->castToTypeIn(translation_map_handle_lvs.front(), 64),
-         transient_offset_lv});
+    if (packed_ids_) {
+      // Match map_string_dict_id's domain, including negative transient IDs.
+      // INT8_MIN is reserved for the SQL NULL sentinel, never a valid ID.
+      auto& ir = cgen_state_ptr->ir_builder_;
+      auto* index = ir.CreateSub(input_str_id_lv, transient_offset_lv);
+      auto* base = ir.CreateIntToPtr(
+          cgen_state_ptr->castToTypeIn(translation_map_handle_lvs.front(), 64),
+          ir.getInt8PtrTy());
+      auto* cell = ir.CreateGEP(ir.getInt8Ty(), base, index);
+      auto* value = ir.CreateSExt(ir.CreateLoad(ir.getInt8Ty(), cell), ir.getInt32Ty());
+      ret = ir.CreateSelect(
+          ir.CreateICmpEQ(value, ir.getInt32(INT8_MIN)), ir.getInt32(INT32_MIN), value);
+    } else {
+      ret = cgen_state_ptr->emitCall(
+          "map_string_dict_id",
+          {input_str_id_lv,
+           cgen_state_ptr->castToTypeIn(translation_map_handle_lvs.front(), 64),
+           transient_offset_lv});
+    }
   } else {
     std::string fn_call = "map_string_to_datum_";
     const auto sql_type = output_ti_.get_type();
