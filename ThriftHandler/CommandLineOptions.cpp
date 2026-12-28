@@ -113,6 +113,7 @@ extern bool g_enable_gpu_dynamic_smem;
 extern bool g_enable_smem_keyed_group_by;
 extern bool g_enable_bitmap_hashjoin;
 extern bool g_enable_ranked_bitmap_hashjoin;
+extern size_t g_gpu_sparse_ranked_bitmap_max_bytes;
 
 extern bool g_force_exact_count_for_approx_count_distinct;
 
@@ -459,6 +460,11 @@ void CommandLineOptions::fillOptions() {
                          ->default_value(g_enable_ranked_bitmap_hashjoin)
                          ->implicit_value(true),
                      "Enable ranked bitmap hash tables for eligible GPU inner joins.");
+  desc.add_options()("gpu-sparse-ranked-bitmap-max-bytes",
+                     po::value<size_t>(&g_gpu_sparse_ranked_bitmap_max_bytes)
+                         ->default_value(g_gpu_sparse_ranked_bitmap_max_bytes),
+                     "Per-device table byte limit for probe-heavy ranked GPU joins "
+                     "larger than baseline (0 disables the exception).");
   desc.add_options()("enable-hash-join-layout-fallback",
                      po::value<bool>(&g_enable_hash_join_layout_fallback)
                          ->default_value(g_enable_hash_join_layout_fallback)
