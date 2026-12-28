@@ -82,11 +82,16 @@ class StartEndPoint : public Codegen {
     }
     CHECK_GT(elem_size_bytes, 0);
     const bool is_end_point = getName() == "ST_EndPoint";
-    const auto num_elements_lv =
-        builder.CreateSDiv(args.back(), cgen_state->llInt(elem_size_bytes));
+    // args.back() is the coord byte size: i32 for on-disk/literal streams
+    // but i64 for computed-geometry results — emit constants in its type or
+    // the sdiv/sub operands mismatch and module verification aborts.
+    const auto size_ty = args.back()->getType();
+    const auto num_elements_lv = builder.CreateSDiv(
+        args.back(), llvm::ConstantInt::get(size_ty, elem_size_bytes));
     const auto index_lv =
-        is_end_point ? builder.CreateSub(num_elements_lv, cgen_state->llInt(int32_t(2)))
-                     : cgen_state->llInt(int32_t(0));
+        is_end_point
+            ? builder.CreateSub(num_elements_lv, llvm::ConstantInt::get(size_ty, 2))
+            : llvm::ConstantInt::get(size_ty, 0);
     auto array_offset_lv = builder.CreateGEP(
         array_buff_cast->getType()->getScalarType()->getPointerElementType(),
         array_buff_cast,

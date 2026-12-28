@@ -62,7 +62,12 @@ class PointN : public Codegen {
       geo_size_lv = cgen_state->emitExternalCall(
           size_fn_name, get_int_type(32, cgen_state->context_), array_sz_args);
     } else {
-      geo_size_lv = arg_lvs[1];
+      // Computed-geometry operands carry an i64 byte size; array_size on
+      // the column path returns i32. Normalize to i32 so the downstream
+      // index math (all i32 constants) verifies — NULL_INT is preserved
+      // under truncation (it is INT32_MIN in both widths).
+      geo_size_lv = cgen_state->ir_builder_.CreateZExtOrTrunc(
+          arg_lvs[1], get_int_type(32, cgen_state->context_));
     }
     CHECK(geo_size_lv);
     return geo_size_lv;

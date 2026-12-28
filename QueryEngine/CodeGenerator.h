@@ -308,9 +308,18 @@ class CodeGenerator {
   std::vector<llvm::Value*> codegenGeoH3Oper(const Analyzer::GeoH3Oper*,
                                              const CompilationOptions&);
 
+  std::vector<llvm::Value*> codegenGeosScalarCall(const std::string&,
+                                                std::vector<llvm::Value*>,
+                                                const CompilationOptions&);
   std::vector<llvm::Value*> codegenGeosPredicateCall(const std::string&,
                                                      std::vector<llvm::Value*>,
                                                      const CompilationOptions&);
+
+  std::vector<llvm::Value*> codegenGeosPredicateCallChecked(
+      const std::string&,
+      std::vector<llvm::Value*>,
+      const std::vector<std::pair<llvm::Value*, SQLTypeInfo>>& operand_checks,
+      const CompilationOptions&);
 
   std::vector<llvm::Value*> codegenGeoConstructorCall(const std::string&,
                                                       const SQLTypes output_type,
