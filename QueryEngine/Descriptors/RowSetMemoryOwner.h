@@ -10,9 +10,12 @@
 #include <deque>
 #include <exception>
 #include <functional>
+#include <future>
 #include <list>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -379,6 +382,32 @@ class RowSetMemoryOwner final : public SimpleAllocator, boost::noncopyable {
                .first;
     }
     return it->second.get();
+  }
+
+  template <typename Upload>
+  void prefetchStringProxyTranslationDeviceBuffers(const int8_t* host_data,
+                                                   const std::set<int>& device_ids,
+                                                   const size_t num_bytes,
+                                                   Upload upload) {
+    // Keep the same single-writer guarantee as the serial lookup. Workers only
+    // use the immutable host map and device resources; they must not call this owner.
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    using Buffers = decltype(str_proxy_translation_device_buffers_owned_);
+    std::map<Buffers::key_type, std::future<Buffers::mapped_type>> pending;
+    for (const int device_id : device_ids) {
+      const auto key =
+          std::make_tuple(reinterpret_cast<uintptr_t>(host_data), device_id, num_bytes);
+      if (!str_proxy_translation_device_buffers_owned_.count(key)) {
+        pending.emplace(key, std::async(std::launch::async, upload, device_id));
+      }
+    }
+    // Publish only a complete batch. On error the remaining async futures join
+    // before the lock is released, and the original cache stays intact.
+    Buffers ready;
+    for (auto& [key, buffer] : pending) {
+      ready.emplace(key, buffer.get());
+    }
+    str_proxy_translation_device_buffers_owned_.merge(ready);
   }
 
   Data_Namespace::AbstractBuffer* getOrAddStringProxyTranslationDeviceBuffer(

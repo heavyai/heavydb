@@ -29,8 +29,12 @@
 #endif  // HAVE_TBB
 
 #include <algorithm>
+#include <map>
+#include <utility>
 
 extern bool g_enable_result_reduction_pipeline;
+extern size_t g_jump_buffer_min_h2d_transfer_threshold;
+bool g_enable_parallel_dictionary_uploads{false};
 
 bool one_or_more_string_ops_is_null(
     const std::vector<StringOps_Namespace::StringOpInfo>& string_op_infos) {
@@ -171,6 +175,26 @@ void StringDictionaryTranslationMgr::createKernelBuffers() {
     const auto row_set_mem_owner =
         g_enable_result_reduction_pipeline ? executor_->getRowSetMemoryOwner() : nullptr;
     const auto* host_data = data();
+    if (g_enable_parallel_dictionary_uploads && row_set_mem_owner &&
+        device_ids_.size() > 1 && translation_map_size_bytes &&
+        translation_map_size_bytes >= g_jump_buffer_min_h2d_transfer_threshold) {
+      std::map<int, CUstream> streams;
+      for (const int id : device_ids_) {
+        streams.emplace(id, executor_->getCudaStream(id));
+      }
+      row_set_mem_owner->prefetchStringProxyTranslationDeviceBuffers(
+          host_data,
+          device_ids_,
+          translation_map_size_bytes,
+          [&, data_mgr = data_mgr_](int id) {
+            return upload_translation_buffer(data_mgr,
+                                             std::as_const(streams).at(id),
+                                             host_data,
+                                             translation_map_size_bytes,
+                                             id,
+                                             "Dictionary translation buffer");
+          });
+    }
     for (auto device_id : device_ids_) {
       auto cuda_stream = executor_->getCudaStream(device_id);
       auto upload = [&] {
