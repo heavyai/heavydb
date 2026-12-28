@@ -216,6 +216,10 @@ class StringDictionaryProxy {
                                   const std::string& comp_operator) const;
 
   bool isSortedPermutationCacheComplete() const;
+  // Leave ids unchanged if any value cannot be sorted as an inline key.
+  bool trySortShortStoredIds(std::vector<int32_t>& ids) const;
+  // Replace IDs with the positions that would sort them, or leave them intact.
+  bool trySortShortStoredPermutation(std::vector<int32_t>& ids) const;
   SortedStringPermutation getSortedPermutation(const bool should_sort_descending);
 
   std::vector<int32_t> getRegexpLike(const std::string& pattern, const char escape) const;
@@ -268,6 +272,7 @@ class StringDictionaryProxy {
   IdMap transientUnion(StringDictionaryProxy const&);
 
  private:
+  bool trySortShortStoredIds(std::vector<int32_t>& ids, bool indices) const;
   std::string getStringUnlocked(const int32_t string_id) const;
   size_t transientEntryCountUnlocked() const;
   size_t entryCountUnlocked() const;

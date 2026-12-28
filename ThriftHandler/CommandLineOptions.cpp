@@ -46,6 +46,8 @@ using namespace std::string_literals;
 bool g_enable_thrift_logs{false};
 
 extern bool g_use_table_device_offset;
+extern bool g_enable_materialized_dictionary_sort;
+extern bool g_enable_direct_dictionary_sort;
 extern float g_fraction_code_cache_to_evict;
 extern bool g_cache_string_hash;
 extern bool g_enable_query_like_cache;
@@ -454,6 +456,12 @@ void CommandLineOptions::fillOptions() {
           ->default_value(g_enable_bitmap_hashjoin)
           ->implicit_value(true),
       "Enable exact bitmap membership hash tables for SEMI and ANTI joins.");
+  desc.add_options()(
+      "enable-direct-dictionary-sort",
+      po::value<bool>(&g_enable_direct_dictionary_sort)
+          ->default_value(g_enable_direct_dictionary_sort)
+          ->implicit_value(true),
+      "Try sorting eligible dictionary projections by inline stored keys.");
   desc.add_options()("enable-ranked-bitmap-hashjoin",
                      po::value<bool>(&g_enable_ranked_bitmap_hashjoin)
                          ->default_value(g_enable_ranked_bitmap_hashjoin)
@@ -1009,6 +1017,12 @@ void CommandLineOptions::fillOptions() {
                          ->default_value(g_enable_stringdict_parallel_sort)
                          ->implicit_value(true),
                      "Allow StringDictionary to parallelize sorted-cache construction");
+  desc.add_options()(
+      "enable-materialized-dictionary-sort",
+      po::value<bool>(&g_enable_materialized_dictionary_sort)
+          ->default_value(false)
+          ->implicit_value(true),
+      "Materialize stored dictionary IDs for large single-key projection sorts.");
   desc.add_options()(
       "enable-lazy-string-dictionary-hash-recovery",
       po::value<bool>(&g_enable_lazy_string_dictionary_hash_recovery)
