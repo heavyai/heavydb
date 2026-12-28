@@ -16,6 +16,10 @@
 #include "DataMgr/FileMgr/FileBuffer.h"
 #include "DataMgr/ForeignStorage/PassThroughBuffer.h"
 #include "DataMgr/PersistentStorageMgr/PersistentStorageMgr.h"
+#ifdef HAVE_CUDA
+#include "DenseSumTopK.h"
+#endif
+#include "ErrorHandling.h"
 #include "Execute.h"
 #include "GpuInitGroups.h"
 #include "GpuMemUtils.h"
@@ -55,6 +59,7 @@
 
 #include <sys/mman.h>
 
+bool g_enable_dense_sum_top_k{false};
 size_t g_parallel_top_min = 100e3;
 size_t g_parallel_top_max = 20e6;            // In effect only with g_enable_watchdog.
 size_t g_watchdog_baseline_sort_max = 10e6;  // In effect only with g_enable_watchdog.
@@ -4391,6 +4396,146 @@ std::optional<PackedSumKey> packed_sum_key(const QueryMemoryDescriptor& desc,
   return PackedSumKey{buffer + offset, stride};
 }
 }  // namespace
+
+ResultSetPtr ResultSet::tryDenseSumTopK(
+    const std::list<Analyzer::OrderEntry>& order_entries,
+    size_t limit,
+    Executor* executor) const {
+#ifdef HAVE_CUDA
+  if (!g_enable_dense_sum_top_k || !g_enable_result_reduction_pipeline || !executor ||
+      !limit || limit > dense_sum_top_k::max_limit || order_entries.empty() ||
+      !order_entries.front().is_desc || !storage_ || !isBaselineHashDenseForReduction() ||
+      !appended_storage_.empty() || !device_columnar_fragments_.empty() ||
+      device_rowwise_fragments_.size() != 1 || isCached() || areAnyColumnsLazyFetched() ||
+      isEntryFilterApplied() || device_columnar_cpu_storage_valid_.load()) {
+    return nullptr;
+  }
+  const auto n = entryCount();
+  const auto watchdog_limit =
+      n > g_parallel_top_min ? g_parallel_top_max : g_watchdog_baseline_sort_max;
+  if (n < 1000000 || n > INT_MAX || cached_row_count_.load() != int64_t(n) ||
+      (g_enable_watchdog && n > watchdog_limit) ||
+      storage_->targets_.size() != targets_.size()) {
+    return nullptr;
+  }
+  const auto col = size_t(order_entries.front().tle_no) - 1;
+  if (col >= targets_.size()) {
+    return nullptr;
+  }
+  for (size_t i = 0; i < targets_.size(); ++i) {
+    const auto& t = storage_->targets_[i];
+    if (t.sql_type != targets_[i].sql_type ||
+        t.wide_decimal_layout != targets_[i].wide_decimal_layout ||
+        t.wide_decimal_source_scale != targets_[i].wide_decimal_source_scale ||
+        (i == col ? !t.is_agg || t.agg_kind != kSUM || t.is_distinct
+                  : t.is_agg || !(t.sql_type.is_integer() || t.sql_type.is_time()))) {
+      return nullptr;
+    }
+  }
+  const auto check_interrupt = [&] {
+    if (executor->checkNonKernelTimeInterrupted()) {
+      throw QueryExecutionError(ErrorCode::INTERRUPTED);
+    }
+  };
+  try {
+    std::vector<DeviceRowwiseBufferFragment> fragments;
+    if (!getDeviceRowwiseBufferFragments(fragments)) {
+      return nullptr;
+    }
+    const auto& part = fragments.front();
+    const auto key =
+        packed_sum_key(query_mem_desc_, storage_->targets_[col], col, part.buffer);
+    if (!key || !key->stride || key->stride % 8 ||
+        key->stride > dense_sum_top_k::max_stride_words * 8 ||
+        reinterpret_cast<uintptr_t>(part.buffer) % 8 || (key->base - part.buffer) % 8) {
+      return nullptr;
+    }
+    const size_t pos = (key->base - part.buffer) / 8;
+    const size_t candidates = dense_sum_top_k::candidate_count(n, limit);
+    const size_t bytes = sizeof(int64_t) + candidates * key->stride;
+    if (bytes > 64 * 1024 * 1024) {
+      return nullptr;
+    }
+    check_interrupt();
+    std::vector<int64_t> buf(bytes / 8);
+    {
+      auto* mgr = executor->getDataMgr();
+      auto ctx = mgr->getCudaMgr()->getDeviceContexts().at(part.device_id);
+      CudaMgr_Namespace::check_error(cuCtxPushCurrent(ctx));
+      ScopeGuard pop = [] {
+        CUcontext ctx;
+        cuCtxPopCurrent(&ctx);
+      };
+      auto stream = part.owner->getCudaStream();
+      CudaAllocator scratch(mgr, part.device_id, stream);
+      scratch.waitForReadyEvent(part.ready_event);
+      auto* tmp = scratch.alloc(bytes);
+      // A launch or copy error can leave earlier writes queued. Drain them
+      // before the allocator returns the scratch buffer to the pool.
+      bool pending = true;
+      ScopeGuard drain = [&] {
+        if (pending) {
+          (void)cuStreamSynchronize(stream);
+        }
+      };
+      const auto status = dense_sum_top_k::shortlist(
+          part.buffer, n, limit, key->stride / 8, pos, tmp, stream);
+      if (status) {
+        throw std::runtime_error("GPU dense sum shortlist failed: " +
+                                 std::to_string(status));
+      }
+      scratch.copyFromDevice(buf.data(), tmp, bytes, "Dense sum shortlist");
+      CudaMgr_Namespace::check_error(cuStreamSynchronize(stream));
+      pending = false;
+    }
+    check_interrupt();
+    if (buf.front()) {
+      return nullptr;
+    }
+    // No discarded row can rank above the global (limit + 1)th score.
+    // Require a strict prefix through that boundary so secondary keys cannot
+    // affect selection or ordering. A tie anywhere in it uses the usual sort.
+    std::vector<const int64_t*> rows;
+    rows.reserve(candidates);
+    for (size_t i = 0; i < candidates; ++i) {
+      rows.push_back(buf.data() + 1 + i * (key->stride / 8));
+    }
+    std::partial_sort(
+        rows.begin(), rows.begin() + limit + 1, rows.end(), [pos](auto a, auto b) {
+          return a[pos] > b[pos];
+        });
+    for (size_t i = 0; i < limit; ++i) {
+      if (rows[i][pos] == rows[i + 1][pos]) {
+        return nullptr;
+      }
+    }
+    auto desc = query_mem_desc_;
+    desc.setEntryCount(limit);
+    auto result = std::make_shared<ResultSet>(targets_,
+                                              ExecutorDeviceType::CPU,
+                                              desc,
+                                              row_set_mem_owner_,
+                                              block_size_,
+                                              grid_size_);
+    auto* output = const_cast<ResultSetStorage*>(
+        result->allocateStorage(storage_->target_init_vals_));
+    for (size_t i = 0; i < limit; ++i) {
+      std::memcpy(output->buff_ + i * key->stride, rows[i], key->stride);
+    }
+    result->markBaselineHashDenseForReduction(limit);
+    result->timings_ = timings_;
+    result->setTargetMetaInfo(target_meta_info_);
+    result->input_table_keys_ = input_table_keys_;
+    VLOG(1) << "Dense sum winners: " << limit << " bytes=" << bytes;
+    return result;
+  } catch (const OutOfMemory&) {
+    return nullptr;
+  } catch (const std::bad_alloc&) {
+    return nullptr;
+  }
+#endif
+  return nullptr;
+}
 
 // Partial sort permutation into top(least by compare) top_n elements.
 // If permutation.size() <= top_n then sort entire permutation by compare.

@@ -2873,6 +2873,98 @@ TEST(DeviceColumnarFragments, MetadataUsesOwningContextAndRestoresCaller) {
   }
 }
 
+extern bool g_enable_dense_sum_top_k;
+TEST(DeviceRowwiseFragments, DenseSumTopKPreservesSourceAndRejectsAmbiguity) {
+  if (!QR::get()->gpusPresent()) {
+    GTEST_SKIP() << "GPU not available";
+  }
+  ScopeGuard restore = [enabled = g_enable_dense_sum_top_k,
+                        pipeline = g_enable_result_reduction_pipeline] {
+    g_enable_dense_sum_top_k = enabled;
+    g_enable_result_reduction_pipeline = pipeline;
+  };
+  g_enable_dense_sum_top_k = g_enable_result_reduction_pipeline = true;
+  auto& mgr = Catalog_Namespace::SysCatalog::instance().getDataMgr();
+  mgr.getCudaMgr()->setContext(0);
+  auto alloc = std::make_shared<CudaAllocator>(
+      &mgr, 0, mgr.getCudaMgr()->getDeviceTransferStream(0));
+  auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+  auto owner = std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(),
+                                                   Executor::UNITARY_EXECUTOR_ID);
+  const SQLTypeInfo decimal(kDECIMAL, 38, 2, false);
+  const TargetInfo id{
+      false, kMIN, SQLTypeInfo(kBIGINT), SQLTypeInfo(kNULLT), false, false};
+  const TargetInfo sum{
+      true, kSUM, decimal, decimal, true, false, false, WideDecimalLayout::Sum256, 2};
+  // One row in the final tile; its score is the highest.
+  constexpr size_t n = 489 * 2048 + 1;
+  QueryMemoryDescriptor desc(QueryDescriptionType::GroupByBaselineHash, 0, 0, false, {8});
+  desc.addColSlotInfo({{8, 8}});
+  desc.addColSlotInfo(std::vector<std::tuple<int8_t, int8_t>>(5, {8, 8}));
+  desc.setAllTargetGroupbyIndices({0, -1});
+  desc.setEntryCount(n);
+  const size_t stride = desc.getRowSize() / 8;
+  const size_t key = desc.getColOffInBytes(1) / 8;
+  std::vector<int64_t> input(n * stride);
+  for (size_t i = 0; i < n; ++i) {
+    auto* row = &input[i * stride];
+    row[0] = row[desc.getColOffInBytes(0) / 8] = i + 1;
+    row[key] = int64_t(i) - int64_t(n);
+    row[key + 1] = row[key + 2] = row[key + 3] = -1;
+    row[key + 4] = 1;
+  }
+  const auto bytes = n * desc.getRowSize();
+  auto* gpu = alloc->alloc(bytes);
+  alloc->copyToDevice(gpu, input.data(), bytes, "Dense sum input");
+  ResultSet rows(
+      {id, sum}, {}, {}, {}, {}, {}, ExecutorDeviceType::GPU, 0, -1, desc, owner, 0, 0);
+  rows.allocateStorage(std::vector<int64_t>(6));
+  rows.setCudaAllocator(alloc);
+  rows.markBaselineHashDenseForReduction(n);
+  rows.addDeviceRowwiseBufferFragment(0, gpu, n);
+  rows.markDeviceColumnarCpuStorageInvalid();
+  const std::list<Analyzer::OrderEntry> order{{2, true, false}, {1, false, false}};
+  const auto top = [&] { return rows.tryDenseSumTopK(order, 3, executor.get()); };
+  ASSERT_FALSE(rows.tryDenseSumTopK(order, 17, executor.get()));
+  EXPECT_FALSE(rows.tryDenseSumTopK({{2, false, false}}, 3, executor.get()));
+  auto winners = top();
+  ASSERT_TRUE(winners);
+  ASSERT_EQ(3u, winners->rowCount());
+  for (size_t i = 0; i < 3; ++i) {
+    const auto row = winners->getNextRow(false, false);
+    ASSERT_EQ(2u, row.size());
+    EXPECT_EQ(int64_t(n - i), v<int64_t>(row[0]));
+    const auto& exact = boost::get<result_set::FinalizedDecimalTarget>(row[1]);
+    ASSERT_TRUE(exact.coefficient);
+    EXPECT_EQ(2, exact.scale);
+    EXPECT_EQ(UINT64_MAX - i, exact.coefficient->words[0]);
+    EXPECT_EQ(UINT64_MAX, exact.coefficient->words[1]);
+  }
+  // A tie below the largest supported prefix cannot change the winners.
+  alloc->copyToDevice(gpu + 8 * key, &input[stride + key], 8, "Tie below cutoff");
+  auto largest = rows.tryDenseSumTopK(order, 16, executor.get());
+  ASSERT_TRUE(largest);
+  EXPECT_EQ(16u, largest->rowCount());
+  alloc->copyToDevice(gpu + 8 * key, &input[key], 8, "Restore dense sum");
+  // One source row at a time invalidates the fast path. Never patch
+  // the host storage or remove its device fragments on fallback.
+  auto change = [&](size_t word, int64_t value) {
+    alloc->copyToDevice(gpu + 8 * word, &value, 8, "Dense sum exception");
+    EXPECT_FALSE(top());
+    alloc->copyToDevice(gpu + 8 * word, &input[word], 8, "Restore dense sum");
+  };
+  change(key, -3);
+  change(key, -1);
+  change(key + 4, 0);
+  change(key + 2, 0);
+  change(key, INT64_MIN);
+  ASSERT_TRUE(top());
+  EXPECT_EQ(n, rows.rowCount());
+  std::vector<int64_t> copy(input.size());
+  alloc->copyFromDevice(copy.data(), gpu, bytes, "Original dense sums");
+  EXPECT_TRUE(copy == input);
+}
+
 TEST(DeviceRowwiseFragments, PerfectHashBinsAreNotLogicalRows) {
   if (!QR::get()->gpusPresent()) {
     GTEST_SKIP() << "GPU not available";

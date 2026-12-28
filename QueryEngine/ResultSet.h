@@ -348,6 +348,10 @@ class ResultSet {
                                                 Executor* executor,
                                                 bool columnar) const;
 
+  ResultSetPtr tryDenseSumTopK(const std::list<Analyzer::OrderEntry>& order_entries,
+                               size_t limit,
+                               Executor* executor) const;
+
   void sort(const std::list<Analyzer::OrderEntry>& order_entries,
             size_t top_n,
             const ExecutorDeviceType device_type,
