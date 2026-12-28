@@ -1084,6 +1084,11 @@ OGRGeometry* GeoTypesFactory::createOGRGeometry(
   } else if (wkt_or_wkb_hex[0] == '0') {  // all WKB hex strings start with a 0
     auto const wkb = hex_string_to_binary_vector(wkt_or_wkb_hex);
     err = GeoBase::createFromWkbView(&geom, {wkb.data(), wkb.size()});
+  } else if (wkt_or_wkb_hex[0] == '{') {  // GeoJSON geometry object
+    geom = OGRGeometryFactory::createFromGeoJson(wkt_or_wkb_hex.c_str());
+    if (!geom) {
+      err = OGRERR_CORRUPT_DATA;
+    }
   } else {
     err = GeoBase::createFromWktString(wkt_or_wkb_hex, &geom);
   }
