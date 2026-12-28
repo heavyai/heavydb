@@ -193,6 +193,7 @@ set(query_engine_cuda_source_files
   TopKSort.cu
   InPlaceSortImpl.cu
   ResultSetSortImpl.cu
+  DenseSumTopK.cu
   GpuInitGroups.cu
   GpuReductionKernels.cu
   WindowGpu.cu

@@ -2873,6 +2873,98 @@ TEST(DeviceColumnarFragments, MetadataUsesOwningContextAndRestoresCaller) {
   }
 }
 
+extern bool g_enable_dense_sum_top_k;
+TEST(DeviceRowwiseFragments, DenseSumTopKPreservesSourceAndRejectsAmbiguity) {
+  if (!QR::get()->gpusPresent()) {
+    GTEST_SKIP() << "GPU not available";
+  }
+  ScopeGuard restore = [enabled = g_enable_dense_sum_top_k,
+                        pipeline = g_enable_result_reduction_pipeline] {
+    g_enable_dense_sum_top_k = enabled;
+    g_enable_result_reduction_pipeline = pipeline;
+  };
+  g_enable_dense_sum_top_k = g_enable_result_reduction_pipeline = true;
+  auto& mgr = Catalog_Namespace::SysCatalog::instance().getDataMgr();
+  mgr.getCudaMgr()->setContext(0);
+  auto alloc = std::make_shared<CudaAllocator>(
+      &mgr, 0, mgr.getCudaMgr()->getDeviceTransferStream(0));
+  auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+  auto owner = std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(),
+                                                   Executor::UNITARY_EXECUTOR_ID);
+  const SQLTypeInfo decimal(kDECIMAL, 38, 2, false);
+  const TargetInfo id{
+      false, kMIN, SQLTypeInfo(kBIGINT), SQLTypeInfo(kNULLT), false, false};
+  const TargetInfo sum{
+      true, kSUM, decimal, decimal, true, false, false, WideDecimalLayout::Sum256, 2};
+  // One row in the final tile; its score is the highest.
+  constexpr size_t n = 489 * 2048 + 1;
+  QueryMemoryDescriptor desc(QueryDescriptionType::GroupByBaselineHash, 0, 0, false, {8});
+  desc.addColSlotInfo({{8, 8}});
+  desc.addColSlotInfo(std::vector<std::tuple<int8_t, int8_t>>(5, {8, 8}));
+  desc.setAllTargetGroupbyIndices({0, -1});
+  desc.setEntryCount(n);
+  const size_t stride = desc.getRowSize() / 8;
+  const size_t key = desc.getColOffInBytes(1) / 8;
+  std::vector<int64_t> input(n * stride);
+  for (size_t i = 0; i < n; ++i) {
+    auto* row = &input[i * stride];
+    row[0] = row[desc.getColOffInBytes(0) / 8] = i + 1;
+    row[key] = int64_t(i) - int64_t(n);
+    row[key + 1] = row[key + 2] = row[key + 3] = -1;
+    row[key + 4] = 1;
+  }
+  const auto bytes = n * desc.getRowSize();
+  auto* gpu = alloc->alloc(bytes);
+  alloc->copyToDevice(gpu, input.data(), bytes, "Dense sum input");
+  ResultSet rows(
+      {id, sum}, {}, {}, {}, {}, {}, ExecutorDeviceType::GPU, 0, -1, desc, owner, 0, 0);
+  rows.allocateStorage(std::vector<int64_t>(6));
+  rows.setCudaAllocator(alloc);
+  rows.markBaselineHashDenseForReduction(n);
+  rows.addDeviceRowwiseBufferFragment(0, gpu, n);
+  rows.markDeviceColumnarCpuStorageInvalid();
+  const std::list<Analyzer::OrderEntry> order{{2, true, false}, {1, false, false}};
+  const auto top = [&] { return rows.tryDenseSumTopK(order, 3, executor.get()); };
+  ASSERT_FALSE(rows.tryDenseSumTopK(order, 17, executor.get()));
+  EXPECT_FALSE(rows.tryDenseSumTopK({{2, false, false}}, 3, executor.get()));
+  auto winners = top();
+  ASSERT_TRUE(winners);
+  ASSERT_EQ(3u, winners->rowCount());
+  for (size_t i = 0; i < 3; ++i) {
+    const auto row = winners->getNextRow(false, false);
+    ASSERT_EQ(2u, row.size());
+    EXPECT_EQ(int64_t(n - i), v<int64_t>(row[0]));
+    const auto& exact = boost::get<result_set::FinalizedDecimalTarget>(row[1]);
+    ASSERT_TRUE(exact.coefficient);
+    EXPECT_EQ(2, exact.scale);
+    EXPECT_EQ(UINT64_MAX - i, exact.coefficient->words[0]);
+    EXPECT_EQ(UINT64_MAX, exact.coefficient->words[1]);
+  }
+  // A tie below the largest supported prefix cannot change the winners.
+  alloc->copyToDevice(gpu + 8 * key, &input[stride + key], 8, "Tie below cutoff");
+  auto largest = rows.tryDenseSumTopK(order, 16, executor.get());
+  ASSERT_TRUE(largest);
+  EXPECT_EQ(16u, largest->rowCount());
+  alloc->copyToDevice(gpu + 8 * key, &input[key], 8, "Restore dense sum");
+  // One source row at a time invalidates the fast path. Never patch
+  // the host storage or remove its device fragments on fallback.
+  auto change = [&](size_t word, int64_t value) {
+    alloc->copyToDevice(gpu + 8 * word, &value, 8, "Dense sum exception");
+    EXPECT_FALSE(top());
+    alloc->copyToDevice(gpu + 8 * word, &input[word], 8, "Restore dense sum");
+  };
+  change(key, -3);
+  change(key, -1);
+  change(key + 4, 0);
+  change(key + 2, 0);
+  change(key, INT64_MIN);
+  ASSERT_TRUE(top());
+  EXPECT_EQ(n, rows.rowCount());
+  std::vector<int64_t> copy(input.size());
+  alloc->copyFromDevice(copy.data(), gpu, bytes, "Original dense sums");
+  EXPECT_TRUE(copy == input);
+}
+
 TEST(DeviceRowwiseFragments, PerfectHashBinsAreNotLogicalRows) {
   if (!QR::get()->gpusPresent()) {
     GTEST_SKIP() << "GPU not available";
@@ -8220,6 +8312,120 @@ TEST(WideDecimalResult, ExactAndLegacyIteration) {
     ASSERT_EQ(3u, nulls.size());
     EXPECT_FALSE(boost::get<result_set::FinalizedDecimalTarget>(nulls[0]).coefficient);
     EXPECT_EQ(NULL_DOUBLE, v<double>(loopback.getRowAt(3, true)[1]));
+  }
+}
+
+TEST(WideDecimalResult, TopNWithSignedSumsAndWiderNeighbours) {
+  const auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+  auto owner = std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(),
+                                                   Executor::UNITARY_EXECUTOR_ID);
+  ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline,
+                        minimum = g_parallel_top_min,
+                        workers = g_cpu_threads_override] {
+    g_enable_result_reduction_pipeline = pipeline;
+    g_parallel_top_min = minimum;
+    g_cpu_threads_override = workers;
+  };
+  const SQLTypeInfo decimal(kDECIMAL, 38, 2, false);
+  const TargetInfo id{
+      false, kMIN, SQLTypeInfo(kBIGINT), SQLTypeInfo(kNULLT), false, false};
+  const TargetInfo sum{
+      true, kSUM, decimal, decimal, true, false, false, WideDecimalLayout::Sum256, 2};
+  QueryMemoryDescriptor desc(QueryDescriptionType::Projection, 0, 0, false, {8});
+  desc.addColSlotInfo({{8, 8}});
+  desc.addColSlotInfo(std::vector<std::tuple<int8_t, int8_t>>(5, {8, 8}));
+  desc.setEntryCount(4096);
+  for (const bool pipeline : {false, true}) {
+    g_enable_result_reduction_pipeline = pipeline;
+    for (const auto workers : {1u, 3u, 65u}) {
+      g_cpu_threads_override = workers;
+      g_parallel_top_min = workers == 1 ? 8192 : 0;
+      for (const bool desc_order : {false, true}) {
+        ResultSet rows({id, sum}, ExecutorDeviceType::CPU, desc, owner, 0, 0);
+        auto* buf = rows.allocateStorage(std::vector<int64_t>(6))->getUnderlyingBuffer();
+        for (int64_t i = 0; i < 4096; ++i) {
+          auto* row = buf + i * desc.getRowSize();
+          // Empty middle ranges with a tied endpoint in each outer range.
+          if (i >= 1024 && i < 3072) {
+            write_int(row, EMPTY_KEY_64, 8);
+            continue;
+          }
+          write_int(row, i, 8);
+          const auto put = [&](size_t slot, int64_t val) {
+            write_int(row + desc.getColOffInBytes(slot), val, 8);
+          };
+          // +/- 2^64, the signed endpoints (both tied) and one NULL.
+          const auto j = i >= 4092 ? i - 4092 : i;
+          const int64_t lo = !j ? 0 : j == 1 ? INT64_MAX : j == 2 ? INT64_MIN : i - 2048;
+          put(0, i);
+          put(1, lo);
+          const int64_t sign = (i == 4092 || lo < 0) ? -1 : 0;
+          put(2, i == 0 ? 1 : sign);
+          put(3, sign);
+          put(4, sign);
+          put(5, i != 3);
+        }
+        rows.sort({{2, desc_order, !desc_order}, {1, false, false}},
+                  4,
+                  ExecutorDeviceType::CPU,
+                  executor.get());
+        std::vector<int64_t> ids;
+        for (int i = 0; i < 4; ++i) {
+          const auto row = rows.getNextRow(false, false);
+          ASSERT_EQ(2u, row.size());
+          ids.push_back(v<int64_t>(row[0]));
+        }
+        EXPECT_EQ(desc_order ? (std::vector<int64_t>{0, 1, 4093, 4095})
+                             : (std::vector<int64_t>{3, 4092, 2, 4094}),
+                  ids);
+        EXPECT_TRUE(rows.getNextRow(false, false).empty());
+      }
+    }
+  }
+}
+
+TEST(WideDecimalResult, TopNUsesSecondaryKeyAfterRescaling) {
+  const auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+  auto owner = std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(),
+                                                   Executor::UNITARY_EXECUTOR_ID);
+  ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline,
+                        minimum = g_parallel_top_min] {
+    g_enable_result_reduction_pipeline = pipeline;
+    g_parallel_top_min = minimum;
+  };
+  g_parallel_top_min = std::numeric_limits<size_t>::max();
+  const SQLTypeInfo decimal(kDECIMAL, 38, 0, false);
+  const TargetInfo sum{
+      true, kSUM, decimal, decimal, true, false, false, WideDecimalLayout::Sum256, 1};
+  const TargetInfo id{
+      false, kMIN, SQLTypeInfo(kBIGINT), SQLTypeInfo(kNULLT), false, false};
+  QueryMemoryDescriptor desc(QueryDescriptionType::Projection, 0, 0, false, {8});
+  desc.addColSlotInfo(std::vector<std::tuple<int8_t, int8_t>>(5, {8, 8}));
+  desc.addColSlotInfo({{8, 8}});
+  desc.setEntryCount(2);
+  for (const bool pipeline : {false, true}) {
+    g_enable_result_reduction_pipeline = pipeline;
+    ResultSet rows({sum, id}, ExecutorDeviceType::CPU, desc, owner, 0, 0);
+    auto* buf = rows.allocateStorage(std::vector<int64_t>(6))->getUnderlyingBuffer();
+    // Both 1.1 and 1.4 finalize to 1. Raw descending order would pick id 20.
+    for (int64_t i = 0; i < 2; ++i) {
+      auto* row = buf + i * desc.getRowSize();
+      write_int(row, i, 8);
+      write_int(row + desc.getColOffInBytes(0), i ? 14 : 11, 8);
+      for (size_t limb = 1; limb < 4; ++limb) {
+        write_int(row + desc.getColOffInBytes(limb), 0, 8);
+      }
+      write_int(row + desc.getColOffInBytes(4), 1, 8);
+      write_int(row + desc.getColOffInBytes(5), i ? 20 : 10, 8);
+    }
+    rows.sort({{1, true, false}, {2, false, false}},
+              1,
+              ExecutorDeviceType::CPU,
+              executor.get());
+    const auto row = rows.getNextRow(false, false);
+    ASSERT_EQ(2u, row.size());
+    EXPECT_EQ(10, v<int64_t>(row[1]));
+    EXPECT_TRUE(rows.getNextRow(false, false).empty());
   }
 }
 

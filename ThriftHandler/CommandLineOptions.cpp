@@ -59,6 +59,7 @@ extern bool g_enable_foreign_table_scheduled_refresh;
 extern size_t g_approx_quantile_buffer;
 extern size_t g_approx_quantile_centroids;
 extern size_t g_parallel_top_min;
+extern bool g_enable_dense_sum_top_k;
 extern size_t g_parallel_top_max;
 extern size_t g_watchdog_baseline_sort_max;
 extern size_t g_streaming_topn_max;
@@ -1790,6 +1791,11 @@ void CommandLineOptions::fillDeveloperOptions() {
                          ->default_value(g_enable_auto_metadata_update)
                          ->implicit_value(true),
                      "Enable automatic metadata update.");
+  desc.add_options()("enable-dense-sum-top-k",
+                     po::value<bool>(&g_enable_dense_sum_top_k)
+                         ->default_value(g_enable_dense_sum_top_k)
+                         ->implicit_value(true),
+                     "Shortlist small descending limits on dense GPU decimal sums.");
   desc.add_options()(
       "parallel-top-min",
       po::value<size_t>(&g_parallel_top_min)->default_value(g_parallel_top_min),

@@ -4829,7 +4829,17 @@ ExecutionResult RelAlgExecutor::executeSort(const RelSort* sort,
     if (sort->collationCount() != 0 && !rows_to_sort->definitelyHasNoRows() &&
         !use_speculative_top_n_sort) {
       const size_t top_n = limit_val + offset;
-      rows_to_sort->sort(order_entries, top_n, co.device_type, executor_);
+      ResultSetPtr winners;
+      if (co.device_type == ExecutorDeviceType::GPU && !offset && top_n && !render_info &&
+          !eo.just_validate && !sort->isEmptyResult() &&
+          sort == terminal_node(query_dag_.get())) {
+        winners = rows_to_sort->tryDenseSumTopK(order_entries, top_n, executor_);
+      }
+      if (winners) {
+        rows_to_sort = std::move(winners);
+      } else {
+        rows_to_sort->sort(order_entries, top_n, co.device_type, executor_);
+      }
     }
     if (limit || offset) {
       rows_to_sort->dropFirstN(offset);

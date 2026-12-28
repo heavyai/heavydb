@@ -16,6 +16,10 @@
 #include "DataMgr/FileMgr/FileBuffer.h"
 #include "DataMgr/ForeignStorage/PassThroughBuffer.h"
 #include "DataMgr/PersistentStorageMgr/PersistentStorageMgr.h"
+#ifdef HAVE_CUDA
+#include "DenseSumTopK.h"
+#endif
+#include "ErrorHandling.h"
 #include "Execute.h"
 #include "GpuInitGroups.h"
 #include "GpuMemUtils.h"
@@ -55,6 +59,7 @@
 
 #include <sys/mman.h>
 
+bool g_enable_dense_sum_top_k{false};
 size_t g_parallel_top_min = 100e3;
 size_t g_parallel_top_max = 20e6;            // In effect only with g_enable_watchdog.
 size_t g_watchdog_baseline_sort_max = 10e6;  // In effect only with g_enable_watchdog.
@@ -3196,12 +3201,19 @@ void ResultSet::parallelTop(const std::list<Analyzer::OrderEntry>& order_entries
                             const Executor* executor) {
   const auto workers =
       std::max(size_t{1}, std::min(static_cast<size_t>(cpu_threads()), entry_count));
-  const auto nthreads = g_enable_result_reduction_pipeline
-                            ? std::min(workers, parallel_top_max_worker_count)
-                            : workers;
+  const bool pipeline = g_enable_result_reduction_pipeline;
+  const auto nthreads =
+      pipeline ? std::min(workers, parallel_top_max_worker_count) : workers;
 
-  // Split permutation_ into nthreads subranges and initialize them
-  permutation_.resize(entry_count);
+  // Merge reads only the filled prefix of each partition. Give workers the
+  // first touch of their slices instead of zero-filling all slots up front.
+  std::unique_ptr<PermutationIdx[]> scratch;
+  if (pipeline) {
+    scratch.reset(new PermutationIdx[entry_count]);
+  } else {
+    permutation_.resize(entry_count);
+  }
+  auto* const indices = scratch ? scratch.get() : permutation_.data();
   std::vector<PermutationView> permutation_views(nthreads);
 
   // First, initialize all permutation views. We need these initialized so that
@@ -3210,14 +3222,14 @@ void ResultSet::parallelTop(const std::list<Analyzer::OrderEntry>& order_entries
 
   {
     threading::task_group init_threads;
-    for (auto interval :
-         makeIntervals<PermutationIdx>(0, permutation_.size(), nthreads)) {
+    for (auto interval : makeIntervals<PermutationIdx>(0, entry_count, nthreads)) {
       init_threads.run([this,
+                        indices,
                         &permutation_views,
                         interval,
                         parent_thread_local_ids = logger::thread_local_ids()] {
         logger::LocalIdsScopeGuard lisg = parent_thread_local_ids.setNewThreadId();
-        PermutationView pv(permutation_.data() + interval.begin, 0, interval.size());
+        PermutationView pv(indices + interval.begin, 0, interval.size());
         permutation_views[interval.index] =
             initPermutationBuffer(pv, interval.begin, interval.end);
       });
@@ -3227,7 +3239,7 @@ void ResultSet::parallelTop(const std::list<Analyzer::OrderEntry>& order_entries
 
   std::optional<MaterializedSortBuffersBase::TopNDictionarySortContext>
       top_n_dictionary_sort_context;
-  if (g_enable_result_reduction_pipeline) {
+  if (pipeline) {
     const auto candidate_count = std::accumulate(
         permutation_views.begin(),
         permutation_views.end(),
@@ -3266,7 +3278,7 @@ void ResultSet::parallelTop(const std::list<Analyzer::OrderEntry>& order_entries
     top_sort_threads.wait();
   }
 
-  if (!g_enable_result_reduction_pipeline) {
+  if (!pipeline) {
     // Compact local winners, then run the ordinary global Top-N. Sparse
     // partitions can overlap their destination while moving to the left.
     size_t count = 0;
@@ -3291,7 +3303,7 @@ void ResultSet::parallelTop(const std::list<Analyzer::OrderEntry>& order_entries
       permutation_views.end(),
       size_t{0},
       [](const size_t count, const auto& view) { return count + view.size(); });
-  PermutationView pv(permutation_.data(), permutation_.size());
+  PermutationView pv(indices, 0, entry_count);
   const auto comparator = createComparator(order_entries, pv, executor, false);
   // Each view is already sorted. Merge its head instead of sorting up to
   // nthreads * top_n candidates again; final selection is O(top_n * log(nthreads)).
@@ -4329,6 +4341,202 @@ PermutationView ResultSet::topPermutation(PermutationView permutation,
   }
 }
 
+namespace {
+// When all five words are adjacent, resolve common comparisons directly from
+// the row. The normal comparator handles NULLs, ties and wider coefficients.
+struct PackedSumKey {
+  const int8_t* base;
+  size_t stride;
+
+  std::optional<int64_t> operator()(PermutationIdx i) const {
+    int64_t words[5];
+    std::memcpy(words, base + size_t(i) * stride, sizeof(words));
+    if (words[4] != 1) {
+      return std::nullopt;
+    }
+    const int64_t sign = words[0] < 0 ? -1 : 0;
+    if (words[1] != sign || words[2] != sign || words[3] != sign) {
+      return std::nullopt;
+    }
+    return words[0];
+  }
+};
+
+std::optional<PackedSumKey> packed_sum_key(const QueryMemoryDescriptor& desc,
+                                           const TargetInfo& target,
+                                           const size_t col,
+                                           const int8_t* buffer) {
+  // Every signed 64-bit coefficient fits an unchanged scale at 19+ digits.
+  const auto& ti = target.sql_type;
+  if (target.wide_decimal_layout != WideDecimalLayout::Sum256 ||
+      desc.didOutputColumnar() || !ti.is_decimal() || ti.get_precision() < 19 ||
+      ti.get_precision() > 38 || ti.get_scale() < 0 ||
+      ti.get_scale() > ti.get_precision() ||
+      (target.wide_decimal_source_scale != -1 &&
+       target.wide_decimal_source_scale != ti.get_scale())) {
+    return std::nullopt;
+  }
+  const auto& slots = desc.getColSlotContext().getSlotsForCol(col);
+  const auto stride = get_row_bytes(desc);
+  if (stride != desc.getRowSize() || slots.size() != 5 ||
+      slots.front() >= desc.getSlotCount()) {
+    return std::nullopt;
+  }
+  const auto offset = desc.getColOffInBytes(slots.front());
+  if (offset > stride || stride - offset < slots.size() * sizeof(int64_t)) {
+    return std::nullopt;
+  }
+  for (size_t k = 0; k < slots.size(); ++k) {
+    if (slots[k] != slots.front() + k || slots[k] >= desc.getSlotCount() ||
+        desc.getPaddedSlotWidthBytes(slots[k]) != sizeof(int64_t) ||
+        desc.getColOffInBytes(slots[k]) != offset + k * sizeof(int64_t)) {
+      return std::nullopt;
+    }
+  }
+  return PackedSumKey{buffer + offset, stride};
+}
+}  // namespace
+
+ResultSetPtr ResultSet::tryDenseSumTopK(
+    const std::list<Analyzer::OrderEntry>& order_entries,
+    size_t limit,
+    Executor* executor) const {
+#ifdef HAVE_CUDA
+  if (!g_enable_dense_sum_top_k || !g_enable_result_reduction_pipeline || !executor ||
+      !limit || limit > dense_sum_top_k::max_limit || order_entries.empty() ||
+      !order_entries.front().is_desc || !storage_ || !isBaselineHashDenseForReduction() ||
+      !appended_storage_.empty() || !device_columnar_fragments_.empty() ||
+      device_rowwise_fragments_.size() != 1 || isCached() || areAnyColumnsLazyFetched() ||
+      isEntryFilterApplied() || device_columnar_cpu_storage_valid_.load()) {
+    return nullptr;
+  }
+  const auto n = entryCount();
+  const auto watchdog_limit =
+      n > g_parallel_top_min ? g_parallel_top_max : g_watchdog_baseline_sort_max;
+  if (n < 1000000 || n > INT_MAX || cached_row_count_.load() != int64_t(n) ||
+      (g_enable_watchdog && n > watchdog_limit) ||
+      storage_->targets_.size() != targets_.size()) {
+    return nullptr;
+  }
+  const auto col = size_t(order_entries.front().tle_no) - 1;
+  if (col >= targets_.size()) {
+    return nullptr;
+  }
+  for (size_t i = 0; i < targets_.size(); ++i) {
+    const auto& t = storage_->targets_[i];
+    if (t.sql_type != targets_[i].sql_type ||
+        t.wide_decimal_layout != targets_[i].wide_decimal_layout ||
+        t.wide_decimal_source_scale != targets_[i].wide_decimal_source_scale ||
+        (i == col ? !t.is_agg || t.agg_kind != kSUM || t.is_distinct
+                  : t.is_agg || !(t.sql_type.is_integer() || t.sql_type.is_time()))) {
+      return nullptr;
+    }
+  }
+  const auto check_interrupt = [&] {
+    if (executor->checkNonKernelTimeInterrupted()) {
+      throw QueryExecutionError(ErrorCode::INTERRUPTED);
+    }
+  };
+  try {
+    std::vector<DeviceRowwiseBufferFragment> fragments;
+    if (!getDeviceRowwiseBufferFragments(fragments)) {
+      return nullptr;
+    }
+    const auto& part = fragments.front();
+    const auto key =
+        packed_sum_key(query_mem_desc_, storage_->targets_[col], col, part.buffer);
+    if (!key || !key->stride || key->stride % 8 ||
+        key->stride > dense_sum_top_k::max_stride_words * 8 ||
+        reinterpret_cast<uintptr_t>(part.buffer) % 8 || (key->base - part.buffer) % 8) {
+      return nullptr;
+    }
+    const size_t pos = (key->base - part.buffer) / 8;
+    const size_t candidates = dense_sum_top_k::candidate_count(n, limit);
+    const size_t bytes = sizeof(int64_t) + candidates * key->stride;
+    if (bytes > 64 * 1024 * 1024) {
+      return nullptr;
+    }
+    check_interrupt();
+    std::vector<int64_t> buf(bytes / 8);
+    {
+      auto* mgr = executor->getDataMgr();
+      auto ctx = mgr->getCudaMgr()->getDeviceContexts().at(part.device_id);
+      CudaMgr_Namespace::check_error(cuCtxPushCurrent(ctx));
+      ScopeGuard pop = [] {
+        CUcontext ctx;
+        cuCtxPopCurrent(&ctx);
+      };
+      auto stream = part.owner->getCudaStream();
+      CudaAllocator scratch(mgr, part.device_id, stream);
+      scratch.waitForReadyEvent(part.ready_event);
+      auto* tmp = scratch.alloc(bytes);
+      // A launch or copy error can leave earlier writes queued. Drain them
+      // before the allocator returns the scratch buffer to the pool.
+      bool pending = true;
+      ScopeGuard drain = [&] {
+        if (pending) {
+          (void)cuStreamSynchronize(stream);
+        }
+      };
+      const auto status = dense_sum_top_k::shortlist(
+          part.buffer, n, limit, key->stride / 8, pos, tmp, stream);
+      if (status) {
+        throw std::runtime_error("GPU dense sum shortlist failed: " +
+                                 std::to_string(status));
+      }
+      scratch.copyFromDevice(buf.data(), tmp, bytes, "Dense sum shortlist");
+      CudaMgr_Namespace::check_error(cuStreamSynchronize(stream));
+      pending = false;
+    }
+    check_interrupt();
+    if (buf.front()) {
+      return nullptr;
+    }
+    // No discarded row can rank above the global (limit + 1)th score.
+    // Require a strict prefix through that boundary so secondary keys cannot
+    // affect selection or ordering. A tie anywhere in it uses the usual sort.
+    std::vector<const int64_t*> rows;
+    rows.reserve(candidates);
+    for (size_t i = 0; i < candidates; ++i) {
+      rows.push_back(buf.data() + 1 + i * (key->stride / 8));
+    }
+    std::partial_sort(
+        rows.begin(), rows.begin() + limit + 1, rows.end(), [pos](auto a, auto b) {
+          return a[pos] > b[pos];
+        });
+    for (size_t i = 0; i < limit; ++i) {
+      if (rows[i][pos] == rows[i + 1][pos]) {
+        return nullptr;
+      }
+    }
+    auto desc = query_mem_desc_;
+    desc.setEntryCount(limit);
+    auto result = std::make_shared<ResultSet>(targets_,
+                                              ExecutorDeviceType::CPU,
+                                              desc,
+                                              row_set_mem_owner_,
+                                              block_size_,
+                                              grid_size_);
+    auto* output = const_cast<ResultSetStorage*>(
+        result->allocateStorage(storage_->target_init_vals_));
+    for (size_t i = 0; i < limit; ++i) {
+      std::memcpy(output->buff_ + i * key->stride, rows[i], key->stride);
+    }
+    result->markBaselineHashDenseForReduction(limit);
+    result->timings_ = timings_;
+    result->setTargetMetaInfo(target_meta_info_);
+    result->input_table_keys_ = input_table_keys_;
+    VLOG(1) << "Dense sum winners: " << limit << " bytes=" << bytes;
+    return result;
+  } catch (const OutOfMemory&) {
+    return nullptr;
+  } catch (const std::bad_alloc&) {
+    return nullptr;
+  }
+#endif
+  return nullptr;
+}
+
 // Partial sort permutation into top(least by compare) top_n elements.
 // If permutation.size() <= top_n then sort entire permutation by compare.
 // Return PermutationView with new size() = min(top_n, permutation.size()).
@@ -4342,6 +4550,27 @@ PermutationView ResultSet::topPermutationImpl(
   auto compare_op = [rsc](PermutationIdx a, PermutationIdx b) { return (*rsc)(a, b); };
   bool const top_k_sort = top_n < permutation.size();
   if (top_k_sort) {
+    const auto* rs = rsc->result_set_;
+    if (g_enable_result_reduction_pipeline && rs->appended_storage_.empty() &&
+        rs->storage_ && !rsc->order_entries_.empty()) {
+      const auto& first = rsc->order_entries_.front();
+      const auto& storage = *rs->storage_;
+      const auto col = first.tle_no - 1;
+      if (const auto key = packed_sum_key(
+              storage.query_mem_desc_, storage.targets_.at(col), col, storage.buff_)) {
+        std::partial_sort(permutation.begin(),
+                          permutation.begin() + top_n,
+                          permutation.end(),
+                          [&](PermutationIdx a, PermutationIdx b) {
+                            const auto l = (*key)(a);
+                            const auto r = (*key)(b);
+                            return l && r && *l != *r ? (*l < *r) != first.is_desc
+                                                      : compare_op(a, b);
+                          });
+        permutation.resize(top_n);
+        return permutation;
+      }
+    }
     std::partial_sort(
         permutation.begin(), permutation.begin() + top_n, permutation.end(), compare_op);
     permutation.resize(top_n);

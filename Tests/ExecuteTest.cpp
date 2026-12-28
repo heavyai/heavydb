@@ -76,6 +76,7 @@ extern bool g_allow_cpu_retry;
 extern bool g_allow_query_step_cpu_retry;
 extern bool g_enable_dynamic_watchdog;
 extern bool g_enable_result_reduction_pipeline;
+extern bool g_enable_dense_sum_top_k;
 extern int g_peer_copy_mode;
 extern bool g_enable_watchdog;
 extern bool g_skip_intermediate_count;
@@ -12899,8 +12900,10 @@ TEST_F(Select, SparseAggregateSortMaterialization) {
   g_sqlite_comparator.query(insert);
 
   ScopeGuard restore_flags = [top_min = g_parallel_top_min,
+                              pipeline = g_enable_result_reduction_pipeline,
                               columnar_output = g_enable_columnar_output] {
     g_parallel_top_min = top_min;
+    g_enable_result_reduction_pipeline = pipeline;
     g_enable_columnar_output = columnar_output;
   };
   const std::vector<std::pair<std::string, std::string>> aggregates{
@@ -12913,15 +12916,21 @@ TEST_F(Select, SparseAggregateSortMaterialization) {
     SKIP_NO_GPU();
     for (const bool columnar_output : {false, true}) {
       g_enable_columnar_output = columnar_output;
-      for (const auto top_min : {size_t{0}, std::numeric_limits<size_t>::max()}) {
+      for (const auto& [top_min, pipeline] :
+           {std::pair{size_t{0}, false},
+            std::pair{size_t{0}, true},
+            std::pair{std::numeric_limits<size_t>::max(), false},
+            std::pair{std::numeric_limits<size_t>::max(), true}}) {
         g_parallel_top_min = top_min;
+        g_enable_result_reduction_pipeline = pipeline;
         for (const std::string filter : {"", " WHERE k <> 0"}) {
           for (const std::string limit : {"", " LIMIT 2"}) {
             for (const auto& [aggregate, reference] : aggregates) {
               SCOPED_TRACE(::testing::Message()
                            << "device=" << dt << " columnar=" << columnar_output
-                           << " top_min=" << top_min << " aggregate=" << aggregate
-                           << " filter=" << filter << " limit=" << limit);
+                           << " pipeline=" << pipeline << " top_min=" << top_min
+                           << " aggregate=" << aggregate << " filter=" << filter
+                           << " limit=" << limit);
               const auto suffix = " AS a FROM " + table_name + filter +
                                   " GROUP BY k ORDER BY a DESC, k ASC" + limit + ";";
               c("SELECT k, " + aggregate + suffix, "SELECT k, " + reference + suffix, dt);
@@ -13807,6 +13816,21 @@ TEST_F(Select, ScalarSubqueryWithString) {
       validate_query(query, dt);
       EXPECT_NO_THROW(c(query, dt));
     }
+  }
+}
+
+TEST_F(Select, DenseSumTopKSkipsScalarSubquerySort) {
+  ScopeGuard restore = [enabled = g_enable_dense_sum_top_k,
+                        pipeline = g_enable_result_reduction_pipeline] {
+    g_enable_dense_sum_top_k = enabled;
+    g_enable_result_reduction_pipeline = pipeline;
+  };
+  g_enable_dense_sum_top_k = g_enable_result_reduction_pipeline = true;
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    c("SELECT COUNT(*) FROM test WHERE x < "
+      "(SELECT SUM(x) FROM test GROUP BY y ORDER BY SUM(x) DESC LIMIT 1);",
+      dt);
   }
 }
 
