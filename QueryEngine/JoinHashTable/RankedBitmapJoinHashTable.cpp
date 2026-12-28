@@ -42,6 +42,8 @@
 #include "Shared/InlineNullValues.h"
 #include "StringDictionary/StringDictionary.h"
 
+size_t g_gpu_sparse_ranked_bitmap_max_bytes{0};
+
 std::unique_ptr<HashtableRecycler> RankedBitmapJoinHashTable::hash_table_cache_ =
     std::make_unique<HashtableRecycler>(CacheItemType::RANKED_BITMAP_HT,
                                         DataRecyclerUtil::MAX_GPU_CACHE_DEVICE_COUNT);
@@ -333,15 +335,41 @@ size_t checked_ranked_bitmap_bytes(const size_t bit_count, const size_t payload_
   return static_cast<size_t>(total_bytes);
 }
 
+// Duplicate keys can add a count and offset per distinct key. Reserve space
+// for both unless uniqueness is required and checked by the payload-free path.
+constexpr size_t sparse_ranked_bitmap_budget(const size_t cap,
+                                             const size_t probe_rows,
+                                             const size_t devices,
+                                             const size_t payload_rows) {
+  if (!devices) {
+    return 0;
+  }
+  const auto limit = std::min(cap, probe_rows / devices);
+  constexpr size_t extra = 2 * sizeof(uint32_t);
+  return payload_rows <= limit / extra ? limit - payload_rows * extra : 0;
+}
+
+static_assert(sparse_ranked_bitmap_budget(64, 160, 2, 2) == 48);
+static_assert(sparse_ranked_bitmap_budget(64, 96, 2, 2) == 32);
+static_assert(sparse_ranked_bitmap_budget(64, 96, 2, SIZE_MAX) == 0);
+static_assert(sparse_ranked_bitmap_budget(0, 96, 2, 0) == 0);
+static_assert(sparse_ranked_bitmap_budget(64, 96, 0, 1) == 0);
+
 void check_ranked_bitmap_size(const size_t table_bytes,
                               const size_t tuple_count,
-                              const size_t key_width) {
+                              const size_t key_width,
+                              const size_t sparse_budget) {
   const size_t baseline_entry_width = 2 * key_width;
   const auto baseline_size_estimate =
       tuple_count > std::numeric_limits<size_t>::max() / (2 * baseline_entry_width)
           ? std::numeric_limits<size_t>::max()
           : 2 * tuple_count * baseline_entry_width;
   if (table_bytes >= baseline_size_estimate) {
+    if (tuple_count && table_bytes <= sparse_budget) {
+      VLOG(1) << "Sparse ranked bitmap: bytes=" << table_bytes
+              << " budget=" << sparse_budget << " rows=" << tuple_count;
+      return;
+    }
     std::ostringstream oss;
     oss << "Ranked bitmap join table is not smaller than baseline (# ranked bytes: "
         << table_bytes << ", estimated baseline bytes: " << baseline_size_estimate
@@ -1412,7 +1440,27 @@ std::shared_ptr<RankedBitmapJoinHashTable> RankedBitmapJoinHashTable::getInstanc
     throw JoinHashTableTooBig(table_bytes, query_hint.max_join_hash_table_size);
   }
   const auto key_width = std::max<size_t>(sizeof(int32_t), ti.get_logical_size());
-  check_ranked_bitmap_size(table_bytes, tuple_count, key_width);
+  // A large stored probe can amortize a replicated bitmap even when the
+  // temporary build is sparse. Charge at most one byte per input row across
+  // all devices. This is a layout heuristic, not a cardinality assumption.
+  size_t sparse_budget = 0;
+  if (g_gpu_sparse_ranked_bitmap_max_bytes && memory_level == Data_Namespace::GPU_LEVEL &&
+      !device_ids.empty() &&
+      !query_hint.isHintRegistered(QueryHint::kMaxJoinHashTableSize) &&
+      inner_col->getTableKey().table_id < 0 && outer_col->getTableKey().table_id > 0) {
+    const auto probe =
+        std::find_if(query_infos.begin(), query_infos.end(), [&](const auto& info) {
+          return info.table_key == outer_col->getTableKey();
+        });
+    if (probe != query_infos.end()) {
+      sparse_budget =
+          sparse_ranked_bitmap_budget(g_gpu_sparse_ranked_bitmap_max_bytes,
+                                      get_hash_join_table_num_tuples(probe->info),
+                                      device_ids.size(),
+                                      payload_free_unique_probe ? 0 : tuple_count);
+    }
+  }
+  check_ranked_bitmap_size(table_bytes, tuple_count, key_width, sparse_budget);
   std::vector<std::shared_ptr<Analyzer::Expr>> pushed_down_build_quals;
   auto build_side_filter =
       payload_free_unique_probe
