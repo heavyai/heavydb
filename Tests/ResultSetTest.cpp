@@ -27,6 +27,7 @@
 #include "QueryEngine/ErrorHandling.h"
 #include "QueryEngine/Execute.h"
 #include "QueryEngine/ExpressionRange.h"
+#include "QueryEngine/FragmentDispatchPolicy.h"
 #include "QueryEngine/FromTableReordering.h"
 #include "QueryEngine/GpuSharedMemoryUtils.h"
 #include "QueryEngine/InputMetadata.h"
@@ -3071,6 +3072,110 @@ TEST(DeviceRowwiseFragments, HiddenPerfectKeysSurvivePositionalSumMerge) {
       }
       EXPECT_TRUE(merged->getNextRow(false, false).empty());
     }
+  }
+}
+
+TEST(DeviceColumnarFragments, FilteredGroupProjectionFollowsCompleteOwnerPermutation) {
+  auto& data_mgr = Catalog_Namespace::SysCatalog::instance().getDataMgr();
+  const auto mgr = data_mgr.getCudaMgr();
+  if (!mgr || mgr->getDeviceCount() < 2) {
+    GTEST_SKIP() << "Requires two GPUs";
+  }
+  CUcontext original{};
+  ASSERT_EQ(CUDA_SUCCESS, cuCtxGetCurrent(&original));
+  ScopeGuard restore = [original] { cuCtxSetCurrent(original); };
+  auto owner = std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(),
+                                                   Executor::UNITARY_EXECUTOR_ID);
+  const auto make_group = [&](int device, size_t count) {
+    mgr->setContext(device);
+    auto rows =
+        std::make_unique<ResultSet>(make_dense_baseline_append_test_targets(),
+                                    std::vector<ColumnLazyFetchInfo>{},
+                                    std::vector<std::vector<const int8_t*>>{},
+                                    ColumnBufferLayouts{},
+                                    std::vector<std::vector<int64_t>>{},
+                                    std::vector<int64_t>{},
+                                    ExecutorDeviceType::GPU,
+                                    device,
+                                    -1,
+                                    make_dense_baseline_append_test_descriptor(count),
+                                    owner,
+                                    0,
+                                    0);
+    rows->allocateStorage({0});
+    rows->markBaselineHashDenseForReduction(count);
+    auto allocator = std::make_shared<CudaAllocator>(&data_mgr, device, nullptr);
+    rows->setCudaAllocator(allocator);
+    rows->addDeviceColumnarBufferFragment(
+        0, device, allocator->alloc(count * sizeof(int64_t)), count);
+    rows->markDeviceColumnarFragmentsCoverLogicalRows();
+    return rows;
+  };
+  auto result = make_group(1, 1);
+  auto second = make_group(0, 2);
+  auto mutex = std::make_shared<std::mutex>();
+  std::vector<InputTableInfo> inputs{{{0, -1}, {}}};
+  auto& fragments = inputs.front().info.fragments;
+  constexpr size_t gpu = Data_Namespace::GPU_LEVEL;
+  for (int i : {0, 1}) {
+    auto& f = fragments.emplace_back();
+    f.fragmentId = i;
+    f.resultSet = result.get();
+    f.resultSetMutex = mutex;
+    f.deviceIds = {0, 0, i};
+    f.setPhysicalNumTuples(i + 1);
+  }
+  auto key = std::make_shared<Analyzer::ColumnVar>(
+      result->getColType(0), shared::ColumnKey{0, -1, 0}, 0);
+  auto qual = std::make_shared<Analyzer::BinOper>(kBOOLEAN, kEQ, kONE, key, key);
+  RelAlgExecutionUnit unit{{InputDescriptor(0, -1, 0)},
+                           {},
+                           {},
+                           {qual},
+                           {},
+                           {nullptr},
+                           {key.get()},
+                           nullptr,
+                           {},
+                           0,
+                           {}};
+  const auto place = [&](std::set<int> devices) {
+    return fragment_dispatch::place_group_projection_on_owners(unit, inputs, devices);
+  };
+  EXPECT_FALSE(place({0, 1}));
+  result->append(*second);
+  EXPECT_FALSE(place({0}));
+  EXPECT_FALSE(place({0, 1, 2}));
+  EXPECT_FALSE(place({0, 2}));
+  fragments[1].setPhysicalNumTuples(1);
+  EXPECT_FALSE(place({0, 1}));
+  fragments[1].setPhysicalNumTuples(2);
+  unit.target_exprs.push_back(qual.get());
+  EXPECT_FALSE(place({0, 1}));
+  unit.target_exprs.pop_back();
+  unit.quals.clear();
+  EXPECT_FALSE(place({0, 1}));
+  unit.quals.push_back(qual);
+  Analyzer::ColumnVar wrong_table(result->getColType(0), shared::ColumnKey{0, -2, 0}, 0);
+  Analyzer::ColumnVar wrong_input(result->getColType(0), shared::ColumnKey{0, -1, 0}, 1);
+  Analyzer::ColumnVar wrong_width(SQLTypeInfo(kINT), shared::ColumnKey{0, -1, 0}, 0);
+  for (auto* invalid : {&wrong_table, &wrong_input, &wrong_width}) {
+    unit.target_exprs.front() = invalid;
+    EXPECT_FALSE(place({0, 1}));
+  }
+  unit.target_exprs.front() = key.get();
+  EXPECT_EQ(0, fragments[0].deviceIds[gpu]);
+  EXPECT_EQ(1, fragments[1].deviceIds[gpu]);
+  ASSERT_TRUE(place({0, 1}));
+  auto nullable_type = result->getColType(0);
+  nullable_type.set_notnull(false);
+  Analyzer::ColumnVar nullable_key(nullable_type, shared::ColumnKey{0, -1, 0}, 0);
+  unit.target_exprs.front() = &nullable_key;
+  EXPECT_TRUE(place({0, 1}));
+  for (int i : {0, 1}) {
+    EXPECT_EQ(i, fragments[i].fragmentId);
+    EXPECT_EQ(1 - i, fragments[i].deviceIds[gpu]);
+    EXPECT_EQ(size_t(i + 1), fragments[i].getNumTuples());
   }
 }
 

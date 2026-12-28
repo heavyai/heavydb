@@ -5963,6 +5963,78 @@ std::optional<size_t> projection_fragment_output_bound_for_preflight_bypass(
 
 }  // namespace
 
+bool fragment_dispatch::place_group_projection_on_owners(
+    const RelAlgExecutionUnit& unit,
+    std::vector<InputTableInfo>& inputs,
+    const std::set<int>& devices) {
+  if (devices.size() < 2 || !is_projection(unit) || unit.union_all ||
+      !unit.join_quals.empty() || (unit.quals.empty() && unit.simple_quals.empty()) ||
+      unit.input_descs.size() != 1 || inputs.size() != 1 || unit.target_exprs.empty() ||
+      unit.input_descs.front().getSourceType() != InputSourceType::RESULT) {
+    return false;
+  }
+  auto& fragments = inputs.front().info.fragments;
+  if (fragments.size() != devices.size()) {
+    return false;
+  }
+  const auto* rows = fragments.front().resultSet;
+  std::vector<ResultSet::DeviceColumnarFragmentInfo> owners;
+  if (!rows ||
+      rows->getQueryDescriptionType() != QueryDescriptionType::GroupByBaselineHash ||
+      !rows->getDeviceColumnarFragmentInfo(owners) || owners.size() != fragments.size()) {
+    return false;
+  }
+
+  // Preserve fragment IDs, offsets and the selected GPU set. A repeated owner
+  // would change the number of fragments dispatched to a device.
+  constexpr size_t gpu = Data_Namespace::GPU_LEVEL;
+  auto remaining = devices;
+  for (size_t i = 0; i < fragments.size(); ++i) {
+    const auto& fragment = fragments[i];
+    if (fragment.fragmentId != static_cast<int>(i) || fragment.resultSet != rows ||
+        fragment.deviceIds.size() <= gpu || !owners[i].entry_count ||
+        fragment.getNumTuples() != owners[i].entry_count || owners[i].device_id < 0 ||
+        !remaining.erase(owners[i].device_id)) {
+      return false;
+    }
+  }
+
+  // Do not assume multi-slot or distinct aggregate states are scalar values.
+  // Qualifiers can read resident columns that are not projected.
+  for (const auto& target : rows->getTargetInfos()) {
+    if (target.is_agg ? (target.is_distinct || target.agg_kind != kSUM ||
+                         !target.sql_type.is_number())
+                      : !target.sql_type.is_integer()) {
+      return false;
+    }
+  }
+  for (const auto* expr : unit.target_exprs) {
+    const auto* col = dynamic_cast<const Analyzer::ColumnVar*>(expr);
+    if (!col || col->get_rte_idx() != 0 ||
+        col->getTableKey() != inputs.front().table_key ||
+        !col->get_type_info().is_number()) {
+      return false;
+    }
+    const auto idx = static_cast<size_t>(col->getColumnKey().column_id);
+    if (idx >= rows->colCount()) {
+      return false;
+    }
+    auto source = get_logical_type_info(rows->getColType(idx));
+    const auto target = get_logical_type_info(col->get_type_info());
+    // A non-null group SUM can feed a nullable projection, not vice versa.
+    if (!target.get_notnull()) {
+      source.set_notnull(false);
+    }
+    if (source != target || source.get_size() != target.get_size()) {
+      return false;
+    }
+  }
+  for (size_t i = 0; i < fragments.size(); ++i) {
+    fragments[i].deviceIds[gpu] = owners[i].device_id;
+  }
+  return true;
+}
+
 std::optional<size_t> fragment_dispatch::exact_per_device_projection_output_bound(
     const RelAlgExecutionUnit& ra_exe_unit,
     const std::vector<InputTableInfo>& table_infos) {
@@ -6326,7 +6398,18 @@ ExecutionResult RelAlgExecutor::executeWorkUnit(
 
   const auto body = work_unit.body;
   CHECK(body);
-  const auto table_infos = get_table_infos(work_unit.exe_unit, executor_);
+  auto table_infos = get_table_infos(work_unit.exe_unit, executor_);
+  const bool allow_lazy_fetch_on_cpu = co.allow_lazy_fetch;
+  if (g_enable_result_reduction_pipeline && co.device_type == ExecutorDeviceType::GPU &&
+      executor_->isDevicesToUseInitialized() &&
+      fragment_dispatch::place_group_projection_on_owners(
+          work_unit.exe_unit,
+          table_infos,
+          executor_->getAvailableDevicesToProcessQuery())) {
+    co.allow_lazy_fetch = false;
+    VLOG(1) << "Local group projection: fragments="
+            << table_infos.front().info.fragments.size();
+  }
 
   auto ra_exe_unit =
       decide_approx_count_distinct_implementation(work_unit.exe_unit,
@@ -6438,7 +6521,8 @@ ExecutionResult RelAlgExecutor::executeWorkUnit(
       } else if (eo.executor_type == ::ExecutorType::Extern) {
         ra_exe_unit.scan_limit = 0;
       } else if (!eo.just_explain) {
-        const auto filter_count_all = getFilteredCountAll(ra_exe_unit, true, co, eo);
+        const auto filter_count_all =
+            getFilteredCountAll(ra_exe_unit, table_infos, true, co, eo);
         if (filter_count_all) {
           ra_exe_unit.scan_limit = std::max(*filter_count_all, size_t(1));
           if (use_exact_projection_output_bound) {
@@ -6576,6 +6660,8 @@ ExecutionResult RelAlgExecutor::executeWorkUnit(
       }
       return handleOutOfMemoryRetry(
           {local_ra_exe_unit, work_unit.body, local_groups_buffer_entry_guess},
+          table_infos,
+          allow_lazy_fetch_on_cpu,
           column_cache,
           targets_meta,
           is_agg,
@@ -6911,10 +6997,10 @@ std::string get_table_name_from_table_key(shared::TableKey const& table_key) {
 
 std::optional<size_t> RelAlgExecutor::getFilteredCountAll(
     const RelAlgExecutionUnit& ra_exe_unit,
+    const std::vector<InputTableInfo>& input_tables_info,
     const bool is_agg,
     const CompilationOptions& co,
     const ExecutionOptions& eo) {
-  auto const input_tables_info = get_table_infos(ra_exe_unit, executor_);
   // A single unfiltered scan fits its input bound. A product need not fit its
   // largest input, even when filtered-count caching is disabled.
   if (is_projection(ra_exe_unit) && ra_exe_unit.input_descs.size() == size_t(1) &&
@@ -7044,6 +7130,8 @@ bool RelAlgExecutor::isRowidLookup(const WorkUnit& work_unit) {
 
 ExecutionResult RelAlgExecutor::handleOutOfMemoryRetry(
     const RelAlgExecutor::WorkUnit& work_unit,
+    const std::vector<InputTableInfo>& table_infos,
+    const bool allow_lazy_fetch_on_cpu,
     ColumnCacheMap& column_cache,
     const std::vector<TargetMetaInfo>& targets_meta,
     const bool is_agg,
@@ -7067,7 +7155,6 @@ ExecutionResult RelAlgExecutor::handleOutOfMemoryRetry(
                                                             executor_->gridSize()),
                                 {}};
 
-  const auto table_infos = get_table_infos(ra_exe_unit_in, executor_);
   auto max_groups_buffer_entry_guess = work_unit.max_groups_buffer_entry_guess;
   auto eo_no_multifrag = eo;
   eo_no_multifrag.setNoExplainExecutionOptions(true);
@@ -7206,7 +7293,8 @@ ExecutionResult RelAlgExecutor::handleOutOfMemoryRetry(
     render_info->forceNonInSitu();
   }
 
-  const auto co_cpu = CompilationOptions::makeCpuOnly(co);
+  auto co_cpu = CompilationOptions::makeCpuOnly(co);
+  co_cpu.allow_lazy_fetch = allow_lazy_fetch_on_cpu;
   if (e.getErrorCode() < 0) {
     // Only reset the group buffer entry guess if we ran out of slots, which
     // suggests a highly pathological input which prevented a good estimation of distinct
