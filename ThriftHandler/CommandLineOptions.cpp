@@ -78,6 +78,8 @@ extern size_t g_gpu_code_cache_max_size_in_bytes;
 extern std::string g_gpu_cubin_cache_path;
 extern size_t g_gpu_cubin_cache_max_size_in_bytes;
 extern unsigned int g_cuda_jit_max_parallel_threads;
+extern bool g_enable_parallel_dictionary_uploads;
+extern bool g_enable_packed_dictionary_uploads;
 extern bool g_use_cpu_mem_pool_for_output_buffers;
 extern bool g_use_cpu_mem_pool_size_for_max_cpu_slab_size;
 extern bool g_verbose_lock_logging;
@@ -980,11 +982,39 @@ void CommandLineOptions::fillOptions() {
                      po::value<int>(&system_parameters.master_port),
                      "Port number master node is listening on when running read-only HA");
   desc.add_options()(
+      "enable-parallel-dictionary-uploads",
+      po::value<bool>(&g_enable_parallel_dictionary_uploads)
+          ->default_value(false)
+          ->implicit_value(true),
+      "Upload query-local dictionary translation maps to multiple GPUs concurrently "
+      "at or above jump-buffer-min-h2d-transfer-threshold. Requires the result "
+      "reduction pipeline.");
+  desc.add_options()(
+      "enable-packed-dictionary-uploads",
+      po::value<bool>(&g_enable_packed_dictionary_uploads)
+          ->default_value(g_enable_packed_dictionary_uploads)
+          ->implicit_value(true),
+      "Pack eligible cached GPU dictionary translations into signed bytes.");
+  desc.add_options()(
       "enable-fast-string-op-translation",
       po::value<bool>(&g_enable_fast_string_op_translation)
           ->default_value(false)
           ->implicit_value(true),
       "Use deduplicated string-operation translation and tight output ID ranges.");
+  desc.add_options()(
+      "self-translation-cache-bytes",
+      po::value<int64_t>()
+          ->default_value(g_self_translation_cache_bytes)
+          ->notifier([](int64_t bytes) {
+            if (bytes < 0) {
+              throw po::error("self-translation-cache-bytes must be nonnegative");
+            }
+            g_self_translation_cache_bytes = static_cast<size_t>(bytes);
+          }),
+      "Maximum retained host bytes outside the buffer pool for one dictionary "
+      "self-translation with fast string-op translation and the result reduction "
+      "pipeline. Evicted on dictionary growth, replacement or full cache clear. "
+      "Zero disables cross-query reuse.");
   desc.add_options()(
       "enable-query-like-cache",
       po::value<bool>(&g_enable_query_like_cache)

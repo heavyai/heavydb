@@ -14375,7 +14375,7 @@ class ResultReductionPipelineTestMode {
 };
 
 TEST_F(Select, TransientStringTranslationCacheTracksDictionaryGeneration) {
-  constexpr auto dt = ExecutorDeviceType::CPU;
+  constexpr auto cpu = ExecutorDeviceType::CPU;
   const std::string table_name{"string_translation_cache_generation_test"};
   run_ddl_statement("DROP TABLE IF EXISTS " + table_name + ";");
   run_ddl_statement("CREATE TABLE " + table_name +
@@ -14388,11 +14388,12 @@ TEST_F(Select, TransientStringTranslationCacheTracksDictionaryGeneration) {
 
   run_multiple_agg(
       "INSERT INTO " + table_name + " VALUES (1, 'alpha'), (2, 'alpine'), (3, 'beta');",
-      dt);
+      cpu);
   const auto query = "SELECT SUBSTRING(value, 1, 2) AS prefix, COUNT(*) FROM " +
                      table_name + " GROUP BY prefix ORDER BY prefix;";
   const auto assert_rows =
-      [&](const std::vector<std::pair<std::string, int64_t>>& expected) {
+      [&](const ExecutorDeviceType dt,
+          const std::vector<std::pair<std::string, int64_t>>& expected) {
         const auto rows = run_multiple_agg(query, dt);
         ASSERT_TRUE(rows);
         ASSERT_EQ(rows->rowCount(), expected.size());
@@ -14408,18 +14409,31 @@ TEST_F(Select, TransientStringTranslationCacheTracksDictionaryGeneration) {
         }
       };
 
-  ScopeGuard restore_pipeline = [original = g_enable_result_reduction_pipeline] {
-    g_enable_result_reduction_pipeline = original;
+  ScopeGuard restore_pipeline = [pipeline = g_enable_result_reduction_pipeline,
+                                 fast = g_enable_fast_string_op_translation,
+                                 reuse = g_use_query_resultset_cache,
+                                 retry = g_allow_cpu_retry,
+                                 step = g_allow_query_step_cpu_retry] {
+    g_enable_result_reduction_pipeline = pipeline;
+    g_enable_fast_string_op_translation = fast;
+    g_use_query_resultset_cache = reuse;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step;
   };
-  g_enable_result_reduction_pipeline = false;
-  ASSERT_NO_FATAL_FAILURE(assert_rows({{"al", 2}, {"be", 1}}));
-
-  g_enable_result_reduction_pipeline = true;
-  ASSERT_NO_FATAL_FAILURE(assert_rows({{"al", 2}, {"be", 1}}));
-  ASSERT_NO_FATAL_FAILURE(assert_rows({{"al", 2}, {"be", 1}}));
-
-  run_multiple_agg("INSERT INTO " + table_name + " VALUES (4, 'gamma');", dt);
-  ASSERT_NO_FATAL_FAILURE(assert_rows({{"al", 2}, {"be", 1}, {"ga", 1}}));
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = g_use_query_resultset_cache = false;
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    for (bool fast : {false, true}) {
+      g_enable_fast_string_op_translation = fast;
+      for (bool pipeline : {false, true}) {
+        g_enable_result_reduction_pipeline = pipeline;
+        ASSERT_NO_FATAL_FAILURE(assert_rows(dt, {{"al", 2}, {"be", 1}}));
+      }
+    }
+    ASSERT_NO_FATAL_FAILURE(assert_rows(dt, {{"al", 2}, {"be", 1}}));
+  }
+  run_multiple_agg("INSERT INTO " + table_name + " VALUES (4, 'gamma'), (5, 'al');", cpu);
+  ASSERT_NO_FATAL_FAILURE(assert_rows(cpu, {{"al", 3}, {"be", 1}, {"ga", 1}}));
 }
 
 class BitmapHashJoinTestMode {
@@ -22667,6 +22681,105 @@ TEST(UnionTranslationOwner, ReusesOnlyTheCurrentSourceDomain) {
   first.reset();
   check(independent, second, alpha, "al");
   check(second_extended, second, zeta, "ze");
+}
+
+TEST(UnionTranslationOwner, SelfSubstringReusesOnlyMatchingDomains) {
+  constexpr auto cpu = ExecutorDeviceType::CPU;
+  ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline,
+                        fast = g_enable_fast_string_op_translation] {
+    g_enable_result_reduction_pipeline = pipeline;
+    g_enable_fast_string_op_translation = fast;
+    run_ddl_statement("DROP TABLE IF EXISTS self_map_source;");
+  };
+  run_ddl_statement("DROP TABLE IF EXISTS self_map_source;");
+  run_ddl_statement("CREATE TABLE self_map_source (s TEXT ENCODING DICT(32));");
+  run_multiple_agg("INSERT INTO self_map_source VALUES ('alpha'),('beta');", cpu);
+  const auto cat = QR::get()->getCatalog();
+  const auto td = cat->getMetadataForTable("self_map_source");
+  ASSERT_TRUE(td);
+  const auto cd = cat->getMetadataForColumn(td->tableId, "s");
+  ASSERT_TRUE(cd);
+  const shared::StringDictKey src{cat->getDatabaseId(), cd->columnType.get_comp_param()};
+  const auto exec = QR::get()->getExecutor();
+  const auto owner = [&](const int generation = 2) {
+    auto result = std::make_shared<RowSetMemoryOwner>(65536, 0);
+    result->getStringDictionaryGenerations().setGeneration(src, generation);
+    return result;
+  };
+  const auto map = [&](const auto& query, int64_t from = 1, int64_t len = 2) {
+    Datum start{}, length{};
+    start.bigintval = from;
+    length.bigintval = len;
+    return exec->getStringProxyTranslationMap(
+        src,
+        src,
+        RowSetMemoryOwner::StringTranslationType::SOURCE_UNION,
+        {StringOps_Namespace::StringOpInfo(
+            SqlStringOpKind::SUBSTRING,
+            SQLTypeInfo(kTEXT),
+            {{1, {kBIGINT, start}}, {2, {kBIGINT, length}}})},
+        query,
+        true);
+  };
+  auto first = owner();
+  auto first_proxy = exec->getStringDictionaryProxy(src, first, true);
+  const auto alpha = first_proxy->getIdOfString("alpha");
+  const auto beta = first_proxy->getIdOfString("beta");
+  ASSERT_GE(alpha, 0);
+  ASSERT_GE(beta, 0);
+  g_enable_result_reduction_pipeline = g_enable_fast_string_op_translation = true;
+  const auto stored = map(first);
+  const auto expanded = map(first);
+  ASSERT_EQ(0u, stored->numTransients());
+  ASSERT_EQ(2u, expanded->numTransients());
+  const auto al = (*stored)[alpha];
+  const auto be = (*stored)[beta];
+  ASSERT_EQ("al", first_proxy->getString(al));
+  ASSERT_EQ("be", first_proxy->getString(be));
+
+  auto second = owner();
+  const auto replayed = map(second);
+  const auto replayed_expanded = map(second);
+  EXPECT_EQ(stored, replayed);
+  EXPECT_EQ(expanded, replayed_expanded);
+  EXPECT_EQ("al", second->getStringDictProxy(src)->getString((*replayed)[alpha]));
+  EXPECT_EQ("be", second->getStringDictProxy(src)->getString((*replayed)[beta]));
+  // Equal transient counts, but the two IDs mean the opposite things.
+  auto reversed = owner();
+  auto proxy = exec->getStringDictionaryProxy(src, reversed, true);
+  const auto ids =
+      proxy->getOrAddTransientBulk(al > be ? std::vector<std::string>{"be", "al"}
+                                           : std::vector<std::string>{"al", "be"});
+  ASSERT_EQ(2u, ids.size());
+  const auto other = map(reversed);
+  EXPECT_NE(expanded, other);
+  EXPECT_EQ(be, (*other)[alpha]);
+  EXPECT_EQ(al, (*other)[beta]);
+  EXPECT_EQ("al", proxy->getString((*other)[alpha]));
+  for (auto [fast, pipeline] : {std::pair{false, true}, std::pair{true, false}}) {
+    g_enable_fast_string_op_translation = fast;
+    g_enable_result_reduction_pipeline = pipeline;
+    auto separate = owner();
+    EXPECT_NE(stored, map(separate));
+  }
+  g_enable_result_reduction_pipeline = g_enable_fast_string_op_translation = true;
+  auto middle = owner();
+  const auto shifted = map(middle, 2, 2);
+  EXPECT_EQ("lp", middle->getStringDictProxy(src)->getString((*shifted)[alpha]));
+  auto longer = owner();
+  const auto wider = map(longer, 2, 3);
+  EXPECT_EQ("lph", longer->getStringDictProxy(src)->getString((*wider)[alpha]));
+  // A new stored value supersedes the spelling previously assigned to a transient.
+  run_multiple_agg("INSERT INTO self_map_source VALUES ('lph');", cpu);
+  auto later = owner(3);
+  const auto current = map(later, 2, 3);
+  EXPECT_EQ(3, current->domainEnd());
+  EXPECT_GE((*current)[alpha], 0);
+  EXPECT_LT((*wider)[alpha], 0);
+  first.reset();
+  EXPECT_EQ((*replayed)[alpha], (*replayed_expanded)[alpha]);
+  EXPECT_EQ("al",
+            second->getStringDictProxy(src)->getString((*replayed_expanded)[alpha]));
 }
 
 TEST_F(Select, UnionTranslationLiterals) {
