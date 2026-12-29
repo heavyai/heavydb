@@ -8543,6 +8543,77 @@ TEST(PhysicalSortSlots, ColumnarFloatAfterText) {
 }
 
 #ifdef HAVE_CUDA
+TEST(PhysicalSortSlots, MultiFragmentProjectionRadix) {
+  const auto gpu = ExecutorDeviceType::GPU;
+  if (skip_tests(gpu)) {
+    GTEST_SKIP() << "Requires a GPU";
+  }
+  auto* qr = QR::get();
+  ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline,
+                        min_rows = g_parallel_top_min,
+                        columnar = g_enable_columnar_output,
+                        cache = g_use_query_resultset_cache,
+                        retry = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry] {
+    g_enable_result_reduction_pipeline = pipeline;
+    g_parallel_top_min = min_rows;
+    g_enable_columnar_output = columnar;
+    g_use_query_resultset_cache = cache;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step;
+  };
+  g_enable_result_reduction_pipeline = true;
+  g_parallel_top_min = 1;
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = g_use_query_resultset_cache = false;
+  qr->runDDLStatement("DROP TABLE IF EXISTS dense_order;");
+  qr->runDDLStatement(
+      "CREATE TABLE dense_order(id INT, k BIGINT) WITH (FRAGMENT_SIZE=2);");
+  ScopeGuard drop = [qr] { qr->runDDLStatement("DROP TABLE dense_order;"); };
+  qr->runSQL(
+      "INSERT INTO dense_order VALUES (1,5000000000),(2,NULL),(3,-5000000000),"
+      "(4,0),(5,5000000000),(6,7),(7,-5),(8,-1);",
+      ExecutorDeviceType::CPU);
+  const auto check = [&](const std::string& filter,
+                         const std::vector<int64_t>& expected,
+                         const bool multifrag = true,
+                         const bool lazy = false) {
+    auto eo = QR::defaultExecutionOptionsForRunSQL();
+    eo.allow_multifrag = multifrag;
+    const std::string columns = lazy ? "id, k" : "id+0, k+0";
+    const auto rows = qr->runSQL("SELECT " + columns + " FROM dense_order " + filter,
+                                 CompilationOptions::defaults(gpu),
+                                 eo);
+    if (!multifrag && !g_enable_columnar_output && !expected.empty()) {
+      EXPECT_EQ(rows->entryCount(), expected.size());
+    }
+    std::vector<int64_t> ids;
+    std::set<int64_t> seen;
+    for (size_t i = 0; i < expected.size(); ++i) {
+      const auto row = rows->getNextRow(false, false);
+      ASSERT_EQ(2u, row.size());
+      const auto id = v<int64_t>(row[0]);
+      EXPECT_TRUE(seen.insert(id).second);
+      // The two equal keys may occur in either order, but neither may be duplicated.
+      ids.push_back(id == 5 ? 1 : id);
+    }
+    EXPECT_TRUE(rows->getNextRow(false, false).empty());
+    EXPECT_EQ(expected, ids);
+  };
+  g_enable_columnar_output = false;
+  for (bool multifrag : {true, false}) {
+    check("WHERE id<>2 ORDER BY 2 DESC;", {1, 1, 6, 4, 8, 7, 3}, multifrag);
+    check("WHERE id<>2 ORDER BY 2;", {3, 7, 8, 4, 6, 1, 1}, multifrag);
+    check("WHERE id=3 OR id=6 ORDER BY 2 DESC;", {6, 3}, multifrag);
+    check("WHERE id>100 ORDER BY 2;", {}, multifrag);
+  }
+  check("ORDER BY 2 NULLS FIRST;", {2, 3, 7, 8, 4, 6, 1, 1});
+  check("ORDER BY 2 DESC NULLS LAST;", {1, 1, 6, 4, 8, 7, 3, 2});
+  check("WHERE id<>2 ORDER BY 2 DESC LIMIT 2 OFFSET 1;", {1, 6});
+  check("WHERE id<>2 ORDER BY 2;", {3, 7, 8, 4, 6, 1, 1}, true, true);
+  g_enable_columnar_output = true;
+  check("WHERE id<>2 ORDER BY 2 DESC;", {1, 1, 6, 4, 8, 7, 3});
+}
+
 TEST(PhysicalSortSlots, InplaceGpuAfterAvg) {
   if (skip_tests(ExecutorDeviceType::GPU)) {
     GTEST_SKIP() << "Requires a GPU";

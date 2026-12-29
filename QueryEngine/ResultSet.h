@@ -1351,6 +1351,10 @@ class ResultSet {
                                         PermutationIdx const begin,
                                         PermutationIdx const end) const;
   PermutationView parallelInitPermutationBuffer(size_t entry_count);
+#ifdef HAVE_CUDA
+  bool trySortDeviceProjection(const std::list<Analyzer::OrderEntry>& order_entries,
+                               const Executor* executor);
+#endif
 
   void parallelTop(const std::list<Analyzer::OrderEntry>& order_entries,
                    const size_t top_n,
