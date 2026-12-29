@@ -4297,7 +4297,8 @@ Executor::compileWorkUnit(const std::vector<InputTableInfo>& query_infos,
           cgen_state_->getLiterals(),
           output_columnar,
           llvm_ir,
-          std::move(gpu_smem_context)},
+          std::move(gpu_smem_context),
+          group_by_and_aggregate.concurrentSumSites()},
       std::move(query_mem_desc));
 }
 

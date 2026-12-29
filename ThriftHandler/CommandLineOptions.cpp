@@ -1543,6 +1543,13 @@ void CommandLineOptions::fillDeveloperOptions() {
       "Enable parallel processing of a single data fragment on CPU. This can improve CPU "
       "load balance and decrease reduction overhead.");
   desc.add_options()(
+      "enable-gpu-concurrent-sum",
+      po::value<bool>(&g_enable_gpu_concurrent_sum)
+          ->default_value(g_enable_gpu_concurrent_sum)
+          ->implicit_value(true),
+      "Compute an eligible scalar decimal SUM alongside a grouped GPU SUM over "
+      "the same joined rows. Unsupported subqueries execute separately.");
+  desc.add_options()(
       "enable-result-reduction-pipeline",
       po::value<bool>(&g_enable_result_reduction_pipeline)
           ->default_value(g_enable_result_reduction_pipeline)
@@ -2584,6 +2591,7 @@ void CommandLineOptions::validate() {
             << g_enable_partitioned_baseline_gpu_reduction;
   LOG(INFO) << "Query acceleration: " << std::boolalpha
             << "enable-result-reduction-pipeline=" << g_enable_result_reduction_pipeline
+            << " enable-gpu-concurrent-sum=" << g_enable_gpu_concurrent_sum
             << " enable-bitmap-hashjoin=" << g_enable_bitmap_hashjoin
             << " enable-ranked-bitmap-hashjoin=" << g_enable_ranked_bitmap_hashjoin
             << " enable-deferred-lazy-fetch=" << g_enable_deferred_lazy_fetch

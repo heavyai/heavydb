@@ -6,6 +6,7 @@
 #include "RelAlgTranslator.h"
 #include "Analyzer/Analyzer.h"
 #include "CalciteDeserializerUtils.h"
+#include "ConcurrentSum.h"
 #include "DateTimePlusRewrite.h"
 #include "DateTimeTranslator.h"
 #include "DecimalProductKey.h"
@@ -575,6 +576,9 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateScalarSubquery(
   }
   CHECK(rex_subquery);
   auto result = rex_subquery->getExecutionResult();
+  if (!result) {
+    throw concurrent_sum::RetrySeparateSum{};
+  }
   auto row_set = result->getRows();
   const size_t row_count = row_set->rowCount();
   if (row_count > size_t(1)) {
@@ -863,7 +867,9 @@ std::shared_ptr<Analyzer::Expr> RelAlgTranslator::translateInOper(
   CHECK(rex_subquery);
   auto ti = lhs->get_type_info();
   auto result = rex_subquery->getExecutionResult();
-  CHECK(result);
+  if (!result) {
+    throw concurrent_sum::RetrySeparateSum{};
+  }
   auto& row_set = result->getRows();
   CHECK_EQ(size_t(1), row_set->colCount());
   const auto& rhs_ti = row_set->getColType(0);

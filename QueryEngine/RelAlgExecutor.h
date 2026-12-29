@@ -455,6 +455,11 @@ class RelAlgExecutor : private StorageIOFacility {
 
   void setupCaching(const RelAlgNode* ra);
 
+  struct DeferredScalar;
+  std::shared_ptr<DeferredScalar> deferred_scalar_;
+  bool resolveDeferredScalar(const ExecutionResult&, const ExecutionOptions&);
+  void resetSequenceState();
+
   Executor* executor_;
   std::unique_ptr<RelAlgDag> query_dag_;
   std::shared_ptr<const query_state::QueryState> query_state_;

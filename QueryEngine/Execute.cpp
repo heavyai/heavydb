@@ -4,6 +4,7 @@
  */
 
 #include "QueryEngine/Execute.h"
+#include "ConcurrentSumMatch.h"
 
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
 #include <boost/filesystem/operations.hpp>
@@ -91,6 +92,7 @@ size_t g_watchdog_in_clause_max_num_input_rows{5000000};
 size_t g_in_clause_num_elem_skip_bitmap{100};
 bool g_enable_cpu_sub_tasks{false};
 bool g_enable_result_reduction_pipeline{false};
+bool g_enable_gpu_concurrent_sum{false};
 bool g_enable_partitioned_baseline_gpu_reduction{false};
 size_t g_cpu_sub_task_size{500'000};
 bool g_enable_filter_function{true};
@@ -5712,6 +5714,10 @@ ResultSetPtr Executor::executeWorkUnitImpl(
 
   int8_t crt_min_byte_width{MAX_BYTE_WIDTH_SUPPORTED};
   do {
+    if (ra_exe_unit.concurrent_sum) {
+      // Never accept a previous attempt's totals after a retry or a CPU step.
+      ra_exe_unit.concurrent_sum->begin({});
+    }
     SharedKernelContext shared_context(query_infos);
     ColumnFetcher column_fetcher(this, column_cache, result_set_column_cache);
     const auto previous_iteration_result_set_column_cache =
@@ -5803,6 +5809,7 @@ ResultSetPtr Executor::executeWorkUnitImpl(
       }
     }
     std::shared_ptr<AsyncResultSetReducer> async_result_reducer;
+    std::shared_ptr<const concurrent_sum::Signature> compiled_sum;
     if (!eo.just_validate) {
       auto const available_cpus = static_cast<size_t>(cpu_threads());
       try {
@@ -5817,6 +5824,24 @@ ResultSetPtr Executor::executeWorkUnitImpl(
                                      *query_mem_desc_owned,
                                      render_info);
         if (!kernels.empty()) {
+          if (ra_exe_unit.concurrent_sum && !eo.estimate_output_cardinality &&
+              device_type == ExecutorDeviceType::GPU &&
+              std::all_of(kernels.begin(), kernels.end(), [&](const auto& kernel) {
+                return kernel->canContributeConcurrentSum() &&
+                       &kernel->ra_exe_unit_ == &ra_exe_unit;
+              })) {
+            // Match the final work unit passed to compile(), not the original
+            // planner target before executor rewrites and device selection.
+            if (const auto* agg = concurrent_sum::sum(ra_exe_unit, true)) {
+              compiled_sum =
+                  std::make_shared<concurrent_sum::Signature>(ra_exe_unit, *agg);
+              std::vector<int> devices;
+              for (const auto& kernel : kernels) {
+                devices.push_back(kernel->get_chosen_device_id());
+              }
+              ra_exe_unit.concurrent_sum->begin(devices);
+            }
+          }
           configure_deferred_sparse_baseline_filter_before_copy(ra_exe_unit,
                                                                 query_infos,
                                                                 *query_mem_desc_owned,
@@ -5939,6 +5964,12 @@ ResultSetPtr Executor::executeWorkUnitImpl(
             result.first->moveToBegin();
           }
         }
+        const auto complete = [&](ResultSetPtr output) {
+          if (compiled_sum) {
+            ra_exe_unit.concurrent_sum->finish(output, std::move(compiled_sum));
+          }
+          return output;
+        };
         if (async_result_reducer) {
           int64_t async_reduction_compilation_queue_time{0};
           auto reduced_results =
@@ -5946,14 +5977,14 @@ ResultSetPtr Executor::executeWorkUnitImpl(
           if (reduced_results) {
             reduced_results->addCompilationQueueTime(
                 async_reduction_compilation_queue_time);
-            return reduced_results;
+            return complete(std::move(reduced_results));
           }
         }
-        return collectAllDeviceResults(shared_context,
-                                       ra_exe_unit,
-                                       *query_mem_desc_owned,
-                                       query_comp_desc_owned->getDeviceType(),
-                                       row_set_mem_owner);
+        return complete(collectAllDeviceResults(shared_context,
+                                                ra_exe_unit,
+                                                *query_mem_desc_owned,
+                                                query_comp_desc_owned->getDeviceType(),
+                                                row_set_mem_owner));
       } catch (ReductionRanOutOfSlots&) {
         throw QueryExecutionError(ErrorCode::OUT_OF_SLOTS);
       } catch (OverflowOrUnderflow&) {

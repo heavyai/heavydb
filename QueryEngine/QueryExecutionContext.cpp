@@ -5,6 +5,7 @@
 
 #include "QueryExecutionContext.h"
 #include "AggregateUtils.h"
+#include "ConcurrentSum.h"
 #include "Descriptors/QueryMemoryDescriptor.h"
 #include "DeviceKernel.h"
 #include "Execute.h"
@@ -261,6 +262,9 @@ std::vector<int64_t*> QueryExecutionContext::launchGpuCode(
   const size_t shared_memory_size =
       compilation_result.gpu_smem_context.getSharedMemorySize();
   bool is_group_by{query_mem_desc_.isGroupBy()};
+  if (compilation_result.concurrent_sum_sites && !is_group_by) {
+    throw std::logic_error("Concurrent SUM requires a grouped CUDA kernel");
+  }
   std::vector<int64_t*> out_vec;
   uint32_t num_fragments = col_buffers.size();
   std::vector<int32_t> error_codes(grid_size_x * block_size_x);
@@ -356,6 +360,16 @@ std::vector<int64_t*> QueryExecutionContext::launchGpuCode(
     kernel_params_log.ptrs[int(KP::GROUPBY_BUF)] = gpu_group_by_buffers.ptrs;
     kernel_params_log.values[int(KP::GROUPBY_BUF)] =
         KernelParamsLog::NamedSize{"EntryCount", gpu_group_by_buffers.entry_count};
+    const auto& partial = ra_exe_unit.concurrent_sum;
+    std::vector<int64_t> scratch;
+    if (compilation_result.concurrent_sum_sites) {
+      scratch.resize(ConcurrentSum::slots);
+      const auto bytes = scratch.size() * sizeof(int64_t);
+      auto* p = device_allocator_->alloc(bytes);
+      device_allocator_->copyToDevice(
+          p, scratch.data(), bytes, "Fused partial initialization");
+      kernel_params[int(KP::TOTAL_MATCHED)] = p;
+    }
     std::vector<void*> param_ptrs;
     for (auto& param : kernel_params) {
       param_ptrs.push_back(&param);
@@ -408,6 +422,13 @@ std::vector<int64_t*> QueryExecutionContext::launchGpuCode(
       return {};
     }
 
+    if (partial && compilation_result.concurrent_sum_sites == 1 && !*error_code) {
+      device_allocator_->copyFromDevice(scratch.data(),
+                                        kernel_params[int(KP::TOTAL_MATCHED)],
+                                        scratch.size() * sizeof(int64_t),
+                                        "Fused partials");
+      partial->merge(device_id, scratch.data());
+    }
     if (!render_allocator) {
       if (query_mem_desc_.useStreamingTopN()) {
         query_buffers_->applyStreamingTopNOffsetGpu(data_mgr,

@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "QueryEngine/ConcurrentSum.h"
 #include "QueryRunner/QueryRunner.h"
 #include "Shared/ScalableDecimalOps.h"
 #include "Shared/scope.h"
@@ -10,6 +11,7 @@
 #include <gtest/gtest.h>
 #include <rapidjson/document.h>
 #include <array>
+#include <future>
 #include <set>
 #include <type_traits>
 
@@ -21,6 +23,7 @@ extern bool g_allow_cpu_retry;
 extern bool g_allow_query_step_cpu_retry;
 extern bool g_use_query_resultset_cache;
 extern bool g_enable_result_reduction_pipeline;
+extern bool g_enable_gpu_concurrent_sum;
 
 namespace {
 using QR = QueryRunner::QueryRunner;
@@ -114,6 +117,126 @@ class DecimalProduct : public ::testing::TestWithParam<ExecutorDeviceType> {
   const bool step_retry_ = g_allow_query_step_cpu_retry;
   const bool recycle_ = g_use_query_resultset_cache;
 };
+
+TEST(ConcurrentSum, RequiresOneSuccessfulContributionPerDevice) {
+  ConcurrentSum sum;
+  std::vector<int64_t> scratch(ConcurrentSum::slots);
+  sum.begin({2, 5});
+  scratch[1] = 125;
+  scratch[1 + ConcurrentSum::stripes] = 2;
+  auto worker = std::async(std::launch::async, [&] { sum.merge(5, scratch.data()); });
+  sum.merge(2, scratch.data());
+  worker.get();
+  const auto result = sum.result();
+  ASSERT_TRUE(result);
+  EXPECT_EQ(250, result->value);
+  EXPECT_EQ(4, result->rows);
+  sum.merge(2, scratch.data());
+  EXPECT_FALSE(sum.result());
+
+  sum.begin({2, 5});
+  sum.merge(2, scratch.data());
+  EXPECT_FALSE(sum.result());
+  sum.begin({5});
+  sum.merge(5, scratch.data());
+  const auto retried = sum.result();
+  ASSERT_TRUE(retried);
+  EXPECT_EQ(125, retried->value);
+  sum.begin({});
+  EXPECT_FALSE(sum.result());
+  sum.begin({2, 2});
+  sum.merge(2, scratch.data());
+  EXPECT_FALSE(sum.result());
+  sum.begin({2, 5});
+  sum.merge(2, scratch.data());
+  sum.merge(1, scratch.data());
+  sum.merge(5, scratch.data());
+  EXPECT_FALSE(sum.result());
+}
+
+TEST(ConcurrentSum, RejectsEmptyInvalidAndUnboundedPartials) {
+  ConcurrentSum sum;
+  std::vector<int64_t> scratch(ConcurrentSum::slots);
+  const auto rejected = [&] {
+    sum.begin({0});
+    sum.merge(0, scratch.data());
+    EXPECT_FALSE(sum.result());
+  };
+  rejected();
+  scratch[1 + ConcurrentSum::stripes] = 1;
+  scratch[1] = ConcurrentSum::bound + 1;
+  rejected();
+  scratch[1] = -1;
+  rejected();
+  scratch[1] = 20;
+  scratch[ConcurrentSum::rejected] = 1;
+  rejected();
+  scratch[ConcurrentSum::rejected] = 0;
+  scratch[2 + ConcurrentSum::stripes] = INT64_MAX / ConcurrentSum::bound;
+  rejected();
+}
+
+TEST_P(DecimalProduct, ScalarAndGroupedSumKeepTheComparisonScale) {
+  const auto pipeline = g_enable_result_reduction_pipeline;
+  ScopeGuard restore_pipeline = [pipeline] {
+    g_enable_result_reduction_pipeline = pipeline;
+  };
+  g_enable_result_reduction_pipeline = true;
+  const auto drop = [&] {
+    ddl("DROP TABLE IF EXISTS sum_categories;");
+    ddl("DROP TABLE IF EXISTS sum_items;");
+  };
+  drop();
+  ScopeGuard cleanup = [&, saved = g_enable_gpu_concurrent_sum] {
+    g_enable_gpu_concurrent_sum = saved;
+    drop();
+  };
+  ddl("CREATE TABLE sum_categories (k INT NOT NULL, name TEXT NOT NULL ENCODING "
+      "DICT(32));");
+  ddl("CREATE TABLE sum_items (id BIGINT NOT NULL, cat INT NOT NULL);");
+  ddl("CREATE TABLE decimal_product_review (g BIGINT NOT NULL, item BIGINT NOT NULL, "
+      "qty INT NOT NULL, price DECIMAL(15,2) NOT NULL) WITH (fragment_size=2);");
+  QR::get()->runSQL("INSERT INTO sum_categories VALUES (1,'A'),(2,'B');",
+                    ExecutorDeviceType::CPU);
+  QR::get()->runSQL("INSERT INTO sum_items VALUES (1,1),(2,2);", ExecutorDeviceType::CPU);
+  insert(
+      "(1,1,2,12.50),(100000003,2,1,60.00),(200000005,1,5,24.00),(200000005,1,1,5.00)");
+  const std::string source =
+      " FROM decimal_product_review, sum_items, sum_categories "
+      "WHERE item = id AND cat = k AND name = ";
+  const auto run = [&](const std::string& multiplier,
+                       const std::string& category,
+                       const bool eligible = true) {
+    const auto before = concurrent_sum::substitutions.load();
+    auto result = query("SELECT g, SUM(price * qty) AS amount" + source +
+                        "'A' GROUP BY g HAVING SUM(price * qty) > "
+                        "(SELECT SUM(price * qty) * " +
+                        multiplier + source + category + ") ORDER BY amount DESC;");
+    const bool expected =
+        eligible && g_enable_gpu_concurrent_sum && GetParam() == ExecutorDeviceType::GPU;
+    EXPECT_EQ(before + expected, concurrent_sum::substitutions.load());
+    std::vector<int64_t> values;
+    for (;;) {
+      const auto row = result->getNextRow(false, false);
+      if (row.empty()) {
+        break;
+      }
+      values.push_back(v<int64_t>(row.at(1)));
+    }
+    return values;
+  };
+  for (bool enabled : {false, true}) {
+    g_enable_gpu_concurrent_sum = enabled;
+    // 150 * 0.16666 = 24.999: the normal comparison converts to cents.
+    EXPECT_EQ((std::vector<int64_t>{12500}), run("0.1666600000", "'A'"));
+    EXPECT_EQ((std::vector<int64_t>{12500, 2500}), run("0.1666000000", "'A'"));
+    EXPECT_EQ((std::vector<int64_t>{12500, 2500}), run("0.1666600000", "'B'", false));
+    // A mismatch must not leave a stale scalar or producer on the next query.
+    EXPECT_EQ((std::vector<int64_t>{12500}), run("0.1666600000", "'A'"));
+  }
+  insert("(300000007,1,1,-1.00)");
+  EXPECT_EQ((std::vector<int64_t>{12500, 2500}), run("0.1666600000", "'A'", false));
+}
 
 TEST_P(DecimalProduct, ScalableAverageRejectsUnrepresentedProductPlans) {
   ddl("CREATE TABLE decimal_product_review (g INT, a DECIMAL(8,2), b DECIMAL(8,2));");
