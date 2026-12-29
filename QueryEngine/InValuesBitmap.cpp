@@ -32,6 +32,19 @@ bool g_enable_parallel_in_bitmap_uploads{false};
 
 namespace {
 constexpr size_t bitmap_grain_size = 16 * 1024;
+
+// Schedule by total fan-out bytes. Each copy still makes its own staging decision.
+constexpr bool large_bitmap_upload(size_t bytes, size_t devices, size_t threshold) {
+  return devices > 1 && bytes >= threshold / devices + (threshold % devices != 0);
+}
+static_assert(!large_bitmap_upload(4, 0, 0));
+static_assert(!large_bitmap_upload(4, 1, 0));
+static_assert(large_bitmap_upload(1, 2, 0));
+static_assert(!large_bitmap_upload(3, 3, 10));
+static_assert(large_bitmap_upload(4, 3, 10));
+static_assert(large_bitmap_upload(4, 2, 8));
+static_assert(large_bitmap_upload(SIZE_MAX / 2 + 1, 2, SIZE_MAX));
+
 struct ValueBounds {
   int64_t min{std::numeric_limits<int64_t>::max()};
   int64_t max{std::numeric_limits<int64_t>::min()};
@@ -149,8 +162,9 @@ InValuesBitmap::InValuesBitmap(const std::vector<int64_t>& values,
   if (memory_level_ == Data_Namespace::GPU_LEVEL) {
     const auto& devices = executor->getAvailableDevicesToProcessQuery();
     const bool parallel_upload =
-        g_enable_parallel_in_bitmap_uploads && devices.size() > 1 &&
-        bitmap_sz_bytes >= g_jump_buffer_min_h2d_transfer_threshold;
+        g_enable_parallel_in_bitmap_uploads &&
+        large_bitmap_upload(
+            bitmap_sz_bytes, devices.size(), g_jump_buffer_min_h2d_transfer_threshold);
     // Allocation and map updates stay on the calling thread. Even on an
     // exception, the async futures join before host_bitmap goes out of scope.
     std::vector<std::future<void>> uploads;

@@ -121,6 +121,7 @@ extern bool g_is_test_env;
 extern int g_hll_precision_bits;
 extern int64_t g_bitmap_memory_limit;
 extern bool g_enable_parallel_in_bitmap_uploads;
+extern size_t g_jump_buffer_min_h2d_transfer_threshold;
 extern bool g_force_exact_count_for_approx_count_distinct;
 
 using QR = QueryRunner::QueryRunner;
@@ -16164,9 +16165,11 @@ TEST_F(Select, ParallelInBitmapUploads) {
   }
 
   const ScopeGuard restore = [uploads = g_enable_parallel_in_bitmap_uploads,
+                              threshold = g_jump_buffer_min_h2d_transfer_threshold,
                               retry = g_allow_cpu_retry,
                               step_retry = g_allow_query_step_cpu_retry] {
     g_enable_parallel_in_bitmap_uploads = uploads;
+    g_jump_buffer_min_h2d_transfer_threshold = threshold;
     g_allow_cpu_retry = retry;
     g_allow_query_step_cpu_retry = step_retry;
     run_ddl_statement("DROP TABLE IF EXISTS upload_probe;");
@@ -16192,8 +16195,13 @@ TEST_F(Select, ParallelInBitmapUploads) {
   run_ddl_statement("COPY upload_rhs FROM '" + csv.path() + "' WITH (header='false');");
   const std::vector<int64_t> expected{
       1, 0, 1, 0, 1, inline_int_null_value<int8_t>(), 0, 0};
-  for (bool uploads : {false, true}) {
+  constexpr size_t bytes = 32 * 1024 * 1024;
+  // Exercise both a single threshold-sized copy and the aggregate-only case.
+  for (const auto& [uploads, threshold] :
+       {std::pair{false, bytes}, std::pair{true, bytes}, std::pair{true, 2 * bytes}}) {
     SCOPED_TRACE(uploads);
+    SCOPED_TRACE(threshold);
+    g_jump_buffer_min_h2d_transfer_threshold = threshold;
     g_enable_parallel_in_bitmap_uploads = uploads;
     const auto rows = run_multiple_agg(
         "SELECT x IN (SELECT v FROM upload_rhs) FROM upload_probe ORDER BY id;", dt);

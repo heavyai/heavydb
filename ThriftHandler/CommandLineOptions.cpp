@@ -1766,8 +1766,9 @@ void CommandLineOptions::fillDeveloperOptions() {
       po::value<bool>(&g_enable_parallel_in_bitmap_uploads)
           ->default_value(false)
           ->implicit_value(true),
-      "Upload IN and dictionary pattern bitmaps to multiple GPUs concurrently at "
-      "or above the jump-buffer-min-h2d-transfer-threshold.");
+      "Upload IN and dictionary pattern bitmaps concurrently when the total bytes "
+      "across GPUs reach jump-buffer-min-h2d-transfer-threshold. Staging is still "
+      "decided per transfer.");
   desc.add_options()(
       "bitmap-memory-limit",
       po::value<int64_t>(&g_bitmap_memory_limit)->default_value(g_bitmap_memory_limit),
