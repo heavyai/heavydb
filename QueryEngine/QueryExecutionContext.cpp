@@ -451,13 +451,35 @@ std::vector<int64_t*> QueryExecutionContext::launchGpuCode(
               if (*error_code < 0) {
                 return {};
               }
+            } else if (g_enable_result_reduction_pipeline && !*error_code &&
+                       !ra_exe_unit.sort_info.order_entries.empty() &&
+                       !ra_exe_unit.sort_info.limit && !can_sort_on_gpu &&
+                       ra_exe_unit.target_exprs_union.empty() &&
+                       ra_exe_unit.device_resident_output_column_indices.empty() &&
+                       !query_mem_desc_.hasVarlenOutput() &&
+                       !query_mem_desc_.hasKeylessHash() &&
+                       query_mem_desc_.blocksShareMemory() &&
+                       query_mem_desc_.getEntryCount() <= INT32_MAX) {
+              // Unbounded ORDER BY allocates the global capacity on every GPU.
+              // Non-streaming projections reserve consecutive slots with TOTAL_MATCHED.
+              // Only narrow the copy after execution, never the kernel's scan limit.
+              const auto matched = get_num_allocated_rows_from_gpu(
+                  *device_allocator_, kernel_params[int(KP::TOTAL_MATCHED)], device_id);
+              if (matched < query_mem_desc_.getEntryCount()) {
+                num_allocated_rows = matched;
+                if (!matched) {
+                  query_buffers_->result_sets_.front()->updateStorageEntryCount(0);
+                  return {};
+                }
+              }
             }
             {
               query_buffers_->copyGroupByBuffersFromGpu(
                   *device_allocator_,
                   query_mem_desc_,
-                  ra_exe_unit.use_bump_allocator ? num_allocated_rows
-                                                 : query_mem_desc_.getEntryCount(),
+                  (ra_exe_unit.use_bump_allocator || num_allocated_rows)
+                      ? num_allocated_rows
+                      : query_mem_desc_.getEntryCount(),
                   gpu_group_by_buffers,
                   &ra_exe_unit,
                   block_size_x,
@@ -468,7 +490,6 @@ std::vector<int64_t*> QueryExecutionContext::launchGpuCode(
                   defer_gpu_result_cpu_materialization_);
             }
             if (num_allocated_rows) {
-              CHECK(ra_exe_unit.use_bump_allocator);
               CHECK(!query_buffers_->result_sets_.empty());
               query_buffers_->result_sets_.front()->updateStorageEntryCount(
                   num_allocated_rows);

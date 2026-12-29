@@ -20,6 +20,10 @@
 #include "GpuInitGroups.h"
 #include "GpuMemUtils.h"
 #include "InPlaceSort.h"
+#ifdef HAVE_CUDA
+#include "DataMgr/Allocators/ThrustAllocator.h"
+#include "InPlaceSortImpl.h"
+#endif
 #include "MurmurHash.h"
 #include "OutputBufferInitialization.h"
 #include "QueryEngine/QueryEngine.h"
@@ -3072,6 +3076,14 @@ void ResultSet::sort(const std::list<Analyzer::OrderEntry>& order_entries,
       throw WatchdogException("Sorting the result would be too slow");
     }
     PermutationView pv;
+#ifdef HAVE_CUDA
+    if (g_enable_result_reduction_pipeline && !top_n &&
+        device_type == ExecutorDeviceType::GPU &&
+        sort_entry_count >= g_parallel_top_min &&
+        trySortDeviceProjection(order_entries, executor)) {
+      return;
+    }
+#endif
     if (g_enable_result_reduction_pipeline && !top_n &&
         sort_entry_count > g_parallel_top_min) {
       pv = parallelInitPermutationBuffer(sort_entry_count);
@@ -3083,7 +3095,10 @@ void ResultSet::sort(const std::list<Analyzer::OrderEntry>& order_entries,
     }
     if (top_n == 0) {
       if (g_enable_result_reduction_pipeline &&
-          sortWithMaterializedNumericKey(order_entries, pv)) {
+          sortWithMaterializedNumericKey(
+              order_entries,
+              pv,
+              device_type == ExecutorDeviceType::GPU ? executor : nullptr)) {
         if (pv.size() < permutation_.size()) {
           permutation_.resize(pv.size());
           permutation_.shrink_to_fit();
@@ -3388,9 +3403,138 @@ bool ResultSet::hasWideDecimalColumn(const size_t target_idx) const {
                       }));
 }
 
+#ifdef HAVE_CUDA
+namespace {
+Permutation gpu_radix_permutation(const Executor* executor,
+                                  const std::vector<int64_t>& keys,
+                                  const bool descending) {
+  const int device_id = *executor->getAvailableDevicesToProcessQuery().begin();
+  auto* mgr = executor->getDataMgr();
+  const auto context = mgr->getCudaMgr()->getDeviceContexts().at(device_id);
+  CudaMgr_Namespace::check_error(cuCtxPushCurrent(context));
+  ScopeGuard restore = [] {
+    CUcontext popped{};
+    if (const auto status = cuCtxPopCurrent(&popped); status != CUDA_SUCCESS) {
+      LOG(ERROR) << "Could not restore CUDA context after GPU key sort: " << status;
+    }
+  };
+  const auto stream = getQueryEngineCudaStreamForDevice(device_id);
+  CudaAllocator scratch(mgr, device_id, stream);
+  const size_t bytes = keys.size() * sizeof(int64_t);
+  const size_t idx_bytes = keys.size() * sizeof(int32_t);
+  auto* d_keys = reinterpret_cast<int64_t*>(scratch.alloc(bytes));
+  auto* d_indices = reinterpret_cast<int32_t*>(scratch.alloc(idx_bytes));
+  Permutation pos(keys.size());
+  ThrustAllocator alloc(mgr, device_id);
+  try {
+    scratch.copyToDevice(d_keys, keys.data(), bytes, "radix keys");
+    sort_on_gpu(
+        d_keys, d_indices, keys.size(), descending, sizeof(int64_t), alloc, stream);
+    scratch.copyFromDevice(pos.data(), d_indices, idx_bytes, "radix permutation");
+    CudaMgr_Namespace::check_error(cuStreamSynchronize(stream));
+  } catch (...) {
+    CudaMgr_Namespace::check_error(cuStreamSynchronize(stream));
+    throw;
+  }
+  return pos;
+}
+}  // namespace
+
+bool ResultSet::trySortDeviceProjection(
+    const std::list<Analyzer::OrderEntry>& order_entries,
+    const Executor* executor) {
+  const auto count = entryCount();
+  if (!count || count > INT32_MAX || order_entries.size() != 1 ||
+      query_mem_desc_.getQueryDescriptionType() != QueryDescriptionType::Projection ||
+      isTruncated() || areAnyColumnsLazyFetched() || !executor ||
+      !executor->getDataMgr() || !executor->getDataMgr()->getCudaMgr() ||
+      !executor->isDevicesToUseInitialized() ||
+      executor->getAvailableDevicesToProcessQuery().empty()) {
+    return false;
+  }
+  const auto& order = order_entries.front();
+  const auto col = static_cast<size_t>(order.tle_no) - 1;
+  if (col >= targets_.size() || targets_[col].is_agg || hasWideDecimalColumn(col)) {
+    return false;
+  }
+  const auto& ti = targets_[col].sql_type;
+  if (!(ti.is_integer() || ti.is_decimal()) || ti.get_size() != 8 ||
+      ti.get_compression() != kENCODING_NONE) {
+    return false;
+  }
+  auto timer = DEBUG_TIMER("Dense projection radix permutation");
+  try {
+    std::vector<int64_t> keys(count);
+    const auto null_key = inline_int_null_val(ti);
+    // For dense projections the physical row index is the permutation index.
+    // Check that invariant while gathering keys from each storage in order.
+    size_t base = 0;
+    for (size_t i = 0; i <= appended_storage_.size(); ++i) {
+      const auto* rows = i ? appended_storage_[i - 1].get() : storage_.get();
+      const auto& desc = rows->query_mem_desc_;
+      const auto size = rows->getEntryCount();
+      if (!size) {
+        continue;
+      }
+      if (size > count - base || !rows->buff_ ||
+          rows->targets_.size() != targets_.size() ||
+          rows->targets_[col].sql_type != ti || rows->targets_[col].is_agg ||
+          desc.getQueryDescriptionType() != QueryDescriptionType::Projection ||
+          desc.hasKeylessHash() || desc.didOutputColumnar() || desc.hasVarlenOutput() ||
+          desc.getEffectiveKeyWidth() != 8 || desc.getGroupbyColCount() != 1 ||
+          (desc.targetGroupbyIndicesSize() && desc.getTargetGroupbyIndex(col) >= 0)) {
+        return false;
+      }
+      const auto& slots = desc.getColSlotContext().getSlotsForCol(col);
+      if (slots.size() != 1 || desc.getPaddedSlotWidthBytes(slots.front()) != 8) {
+        return false;
+      }
+      const auto stride = desc.getRowSize();
+      const auto offset = desc.getColOffInBytes(slots.front());
+      if (stride % 8 || offset % 8 || offset < 8 || offset >= stride) {
+        return false;
+      }
+      std::atomic<bool> valid{true};
+      tbb::parallel_for(tbb::blocked_range<size_t>(0, size, 4096),
+                        [&](const tbb::blocked_range<size_t>& range) {
+                          for (size_t j = range.begin(); j < range.end(); ++j) {
+                            const auto* row = rows->buff_ + j * stride;
+                            int64_t id;
+                            std::memcpy(&id, row, sizeof(id));
+                            if (id == EMPTY_KEY_64) {
+                              valid = false;
+                              return;
+                            }
+                            auto& key = keys[base + j];
+                            std::memcpy(&key, row + offset, sizeof(key));
+                            if (key == null_key) {
+                              valid = false;
+                              return;
+                            }
+                          }
+                        });
+      if (!valid) {
+        return false;
+      }
+      base += size;
+    }
+    if (base == count) {
+      permutation_ = gpu_radix_permutation(executor, keys, order.is_desc);
+      return true;
+    }
+  } catch (const OutOfMemory&) {
+    VLOG(1) << "No GPU scratch for dense projection sort";
+  } catch (const std::bad_alloc&) {
+    VLOG(1) << "No scratch for dense projection sort";
+  }
+  return false;
+}
+#endif
+
 bool ResultSet::sortWithMaterializedNumericKey(
     const std::list<Analyzer::OrderEntry>& order_entries,
-    PermutationView permutation) const {
+    PermutationView permutation,
+    const Executor* executor) const {
   if (order_entries.size() != 1 || permutation.empty()) {
     return false;
   }
@@ -3411,6 +3555,63 @@ bool ResultSet::sortWithMaterializedNumericKey(
     return false;
   }
 
+#ifdef HAVE_CUDA
+  // Sort packed signed keys, not the physical rows. The returned indices
+  // reference the compact input, which can span sparse, appended storages.
+  if (executor && executor->getDataMgr() && executor->getDataMgr()->getCudaMgr() &&
+      executor->isDevicesToUseInitialized() &&
+      (entry_ti.is_integer() || entry_ti.is_decimal()) &&
+      !(target_info.is_agg && target_info.agg_kind == kAVG) &&
+      permutation.size() >= g_parallel_top_min &&
+      permutation.size() <= std::numeric_limits<int32_t>::max() &&
+      !executor->getAvailableDevicesToProcessQuery().empty()) {
+    auto timer = DEBUG_TIMER("Radix permutation");
+    std::vector<int64_t> keys(permutation.size());
+    std::atomic<bool> valid{true};
+    const auto fill = [&](const auto& accessor) {
+      tbb::parallel_for(tbb::blocked_range<size_t>(0, permutation.size()),
+                        [&](const tbb::blocked_range<size_t>& range) {
+                          for (size_t i = range.begin(); i != range.end(); ++i) {
+                            const auto lookup = findStorage(permutation[i]);
+                            const auto value =
+                                accessor.getColumnInternal(lookup.storage_ptr->buff_,
+                                                           lookup.fixedup_entry_idx,
+                                                           target_idx,
+                                                           lookup);
+                            if (!value.isInt() || isNull(entry_ti, value, false)) {
+                              valid = false;
+                              return;
+                            }
+                            keys[i] = value.i1;
+                          }
+                        });
+    };
+    if (query_mem_desc_.didOutputColumnar()) {
+      fill(ColumnWiseTargetAccessor(this, order_entries));
+    } else {
+      fill(RowWiseTargetAccessor(this, order_entries));
+    }
+    // Keep NULL placement and pair-valued aggregates on the normal path.
+    if (valid) {
+      try {
+        const auto pos = gpu_radix_permutation(executor, keys, order_entry.is_desc);
+        Permutation sorted(keys.size());
+        tbb::parallel_for(tbb::blocked_range<size_t>(0, pos.size()),
+                          [&](const tbb::blocked_range<size_t>& range) {
+                            for (size_t i = range.begin(); i != range.end(); ++i) {
+                              sorted[i] = permutation[pos[i]];
+                            }
+                          });
+        std::copy(sorted.begin(), sorted.end(), permutation.begin());
+        return true;
+      } catch (const OutOfMemory&) {
+        VLOG(1) << "No GPU scratch for permutation sort, using CPU";
+      } catch (const std::bad_alloc&) {
+        VLOG(1) << "No scratch for permutation sort, using CPU";
+      }
+    }
+  }
+#endif
   std::vector<NumericSortKey> sort_keys(permutation.size());
   const auto extract_key = [&](const auto& buffer_itr, const size_t permutation_pos) {
     const auto entry_idx = permutation[permutation_pos];
