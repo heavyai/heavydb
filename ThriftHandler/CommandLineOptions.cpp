@@ -112,6 +112,7 @@ extern int64_t g_llm_transform_max_num_unique_value;
 extern bool g_enable_gpu_dynamic_smem;
 extern bool g_enable_smem_keyed_group_by;
 extern bool g_enable_bitmap_hashjoin;
+extern bool g_enable_gpu_pair_join_filter;
 extern bool g_enable_ranked_bitmap_hashjoin;
 
 extern bool g_force_exact_count_for_approx_count_distinct;
@@ -470,6 +471,12 @@ void CommandLineOptions::fillOptions() {
           ->default_value(false)
           ->implicit_value(true),
       "Test INNER nested-loop join conditions in the loop instead of the row filter.");
+  desc.add_options()(
+      "enable-gpu-pair-join-filter",
+      po::value<bool>(&g_enable_gpu_pair_join_filter)
+          ->default_value(false)
+          ->implicit_value(true),
+      "Screen misses before large GPU probes of two-word one-to-one hash tables.");
   desc.add_options()("enable-parallel-join-column-fetch",
                      po::value<bool>(&g_enable_parallel_join_column_fetch)
                          ->default_value(false)

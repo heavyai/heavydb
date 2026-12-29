@@ -11,6 +11,9 @@
 #include <string_view>
 
 #include "DataMgr/Allocators/CudaAllocator.h"
+#ifdef HAVE_CUDA
+#include "QueryEngine/JoinHashTable/Runtime/GpuPairJoinFilter.h"
+#endif
 #include "QueryEngine/CodeGenerator.h"
 #include "QueryEngine/ColumnFetcher.h"
 #include "QueryEngine/Execute.h"
@@ -21,6 +24,8 @@
 #include "QueryEngine/JoinHashTable/PerfectJoinHashTable.h"
 #include "QueryEngine/JoinHashTable/Runtime/HashJoinKeyHandlers.h"
 #include "QueryEngine/JoinHashTable/Runtime/JoinHashTableGpuUtils.h"
+
+bool g_enable_gpu_pair_join_filter{false};
 
 namespace {
 // Zero means the ordinary build-column representation suffices.
@@ -360,6 +365,13 @@ void BaselineJoinHashTable::reifyWithLayout(const HashType layout) {
       fragments_per_device;
   std::unordered_map<int, ColumnsForDevice> columns_per_device;
   const auto shard_count = shardCount();
+  gpu_pair_filter_probes_ = 0;
+  if (g_enable_gpu_pair_join_filter && memory_level_ == Data_Namespace::GPU_LEVEL &&
+      layout == HashType::OneToOne && !shard_count && !device_ids_.empty() &&
+      !query_infos_.empty() && query_infos_.front().table_key.table_id > 0) {
+    gpu_pair_filter_probes_ =
+        query_infos_.front().info.getNumTuplesUpperBound() / device_ids_.size();
+  }
   auto entries_per_device =
       get_entries_per_device(total_entries, shard_count, device_ids_, memory_level_);
   const auto effective_memory_level = getEffectiveMemoryLevel(inner_outer_pairs_);
@@ -864,7 +876,7 @@ Data_Namespace::MemoryLevel BaselineJoinHashTable::getEffectiveMemoryLevel(
 void BaselineJoinHashTable::copyCpuHashTableToGpu(
     std::shared_ptr<BaselineHashTable>& cpu_hash_table,
     const int device_id) {
-  BaselineJoinHashTableBuilder builder;
+  BaselineJoinHashTableBuilder builder(gpu_pair_filter_probes_);
 
   builder.allocateDeviceMemory(
       cpu_hash_table->getHashTableEntryInfo(), device_id, executor_, query_hints_);
@@ -1003,7 +1015,7 @@ int BaselineJoinHashTable::initHashTableForDevice(
     }
   } else {
 #ifdef HAVE_CUDA
-    BaselineJoinHashTableBuilder builder;
+    BaselineJoinHashTableBuilder builder(gpu_pair_filter_probes_);
     auto device_allocator = executor_->getCudaAllocator(device_id);
     CHECK(device_allocator);
     auto join_column_types_gpu = transfer_vector_of_flat_objects_to_gpu(
@@ -1052,6 +1064,72 @@ int BaselineJoinHashTable::initHashTableForDevice(
 #define LL_FP(v) executor_->cgen_state_->llFp(v)
 #define ROW_FUNC executor_->cgen_state_->row_func_
 
+#ifdef HAVE_CUDA
+namespace {
+uint32_t build_pair_filters(Executor* executor,
+                            const BaselineJoinHashTable& join,
+                            size_t slots) {
+  const auto& devices = executor->getAvailableDevicesToProcessQuery();
+  // All devices share one generated function. A single failed reservation
+  // must disable filtering everywhere, without reading any uninitialized tail.
+  uint32_t words = 0;
+  for (auto d : devices) {
+    const auto table =
+        std::dynamic_pointer_cast<BaselineHashTable>(join.getHashTableForDevice(d));
+    if (!table || !table->getGpuBuffer() || table->getEntryCount() != slots ||
+        !table->gpuPairFilterWords() || (words && words != table->gpuPairFilterWords())) {
+      return 0;
+    }
+    words = table->gpuPairFilterWords();
+  }
+
+  CUcontext previous;
+  checkCudaErrors(cuCtxGetCurrent(&previous));
+  ScopeGuard restore = [previous] {
+    if (const auto status = cuCtxSetCurrent(previous); status != CUDA_SUCCESS) {
+      LOG(ERROR) << "Could not restore CUDA context: " << CudaErrorLog{status};
+    }
+  };
+  for (auto d : devices) {
+    executor->getDataMgr()->getCudaMgr()->setContext(d);
+    gpu_pair_filter::build(join.getHashTableForDevice(d)->getGpuBuffer(),
+                           slots,
+                           words,
+                           executor->getCudaStream(d));
+  }
+  return words;
+}
+
+llvm::Value* may_match_pair(llvm::IRBuilder<>& b,
+                            llvm::Value* address,
+                            llvm::Value* keys,
+                            uint32_t word_count) {
+  const auto load = [&](int i) {
+    return b.CreateLoad(b.getInt64Ty(), b.CreateGEP(b.getInt64Ty(), keys, b.getInt32(i)));
+  };
+  const auto fold = [&](llvm::Value* value, uint32_t factor) {
+    const auto folded = b.CreateXor(value, b.CreateLShr(value, 32));
+    return b.CreateMul(b.CreateTrunc(folded, b.getInt32Ty()), b.getInt32(factor));
+  };
+  // Match build_pair_filter. A set bit can be a collision, never a hit.
+  const auto first = load(0);
+  const auto hash = b.CreateXor(fold(first, gpu_pair_filter::kFirst),
+                                fold(load(1), gpu_pair_filter::kSecond));
+  const auto offset = b.CreateAnd(b.CreateLShr(hash, gpu_pair_filter::kWordShift),
+                                  b.getInt32(word_count - 1));
+  const auto bit =
+      b.CreateAnd(b.CreateLShr(hash, gpu_pair_filter::kBitShift), b.getInt32(31));
+  const auto mask = b.CreatePointerCast(address, b.getInt32Ty()->getPointerTo());
+  const auto word =
+      b.CreateLoad(b.getInt32Ty(), b.CreateGEP(b.getInt32Ty(), mask, offset));
+  const auto hit = b.CreateAnd(word, b.CreateShl(b.getInt32(1), bit));
+  // The exact lookup compares both words before testing for an empty slot.
+  return b.CreateOr(b.CreateICmpEQ(first, b.getInt64(EMPTY_KEY_64)),
+                    b.CreateICmpNE(hit, b.getInt32(0)));
+}
+}  // namespace
+#endif
+
 llvm::Value* BaselineJoinHashTable::codegenSlot(const CompilationOptions& co,
                                                 const size_t index) {
   AUTOMATIC_IR_METADATA(executor_->cgen_state_.get());
@@ -1064,10 +1142,40 @@ llvm::Value* BaselineJoinHashTable::codegenSlot(const CompilationOptions& co,
       LL_BUILDER.CreatePointerCast(key_buff_lv, llvm::Type::getInt8PtrTy(LL_CONTEXT));
   const auto key_size_lv = LL_INT(getKeyComponentCount() * key_component_width);
   const auto hash_table = getAnyHashTableForDevice();
-  return executor_->cgen_state_->emitExternalCall(
+  llvm::BasicBlock* miss = nullptr;
+  llvm::BasicBlock* done = nullptr;
+#ifdef HAVE_CUDA
+  if (gpu_pair_filter_probes_ && co.device_type == ExecutorDeviceType::GPU &&
+      key_component_width == 8 && getKeyComponentCount() == 2 &&
+      device_ids_ == executor_->getAvailableDevicesToProcessQuery()) {
+    const auto slots = hash_table->getEntryCount();
+    if (const auto words = build_pair_filters(executor_, *this, slots)) {
+      auto& b = LL_BUILDER;
+      auto* address =
+          b.CreateConstGEP1_64(b.getInt8Ty(), hash_ptr, slots * 3 * sizeof(int64_t));
+      auto* maybe = may_match_pair(b, address, key_buff_lv, words);
+      miss = b.GetInsertBlock();
+      auto* probe = llvm::BasicBlock::Create(LL_CONTEXT, "pair_probe", miss->getParent());
+      done = llvm::BasicBlock::Create(LL_CONTEXT, "pair_result", miss->getParent());
+      b.CreateCondBr(maybe, probe, done);
+      b.SetInsertPoint(probe);
+    }
+  }
+#endif
+  auto* slot = executor_->cgen_state_->emitExternalCall(
       "baseline_hash_join_idx_" + std::to_string(key_component_width * 8),
       get_int_type(64, LL_CONTEXT),
       {hash_ptr, key_ptr_lv, key_size_lv, LL_INT(hash_table->getEntryCount())});
+  if (!done) {
+    return slot;
+  }
+  auto* exact = LL_BUILDER.GetInsertBlock();
+  LL_BUILDER.CreateBr(done);
+  LL_BUILDER.SetInsertPoint(done);
+  auto* result = LL_BUILDER.CreatePHI(LL_BUILDER.getInt64Ty(), 2);
+  result->addIncoming(LL_BUILDER.getInt64(-2), miss);  // kNotPresent
+  result->addIncoming(slot, exact);
+  return result;
 }
 
 HashJoinMatchingSet BaselineJoinHashTable::codegenMatchingSet(

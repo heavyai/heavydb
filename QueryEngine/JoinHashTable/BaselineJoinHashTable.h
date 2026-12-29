@@ -261,6 +261,7 @@ class BaselineJoinHashTable : public HashJoin {
   };
   std::vector<QueryLocalDictionaryKey> query_local_dictionary_keys_;
   const std::set<int> device_ids_;
+  size_t gpu_pair_filter_probes_{0};
   RegisteredQueryHint query_hints_;
   mutable bool needs_dict_translation_;
   std::optional<HashType>
