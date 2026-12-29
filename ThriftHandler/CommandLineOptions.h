@@ -267,6 +267,7 @@ extern bool g_enable_interop;
 extern bool g_enable_union;
 extern bool g_enable_cpu_sub_tasks;
 extern bool g_enable_result_reduction_pipeline;
+extern bool g_enable_gpu_concurrent_sum;
 extern bool g_enable_partitioned_baseline_gpu_reduction;
 extern size_t g_cpu_sub_task_size;
 extern unsigned g_cpu_threads_override;

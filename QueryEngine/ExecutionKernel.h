@@ -137,6 +137,11 @@ class ExecutionKernel {
 
   FragmentsList get_fragment_list() const { return frag_list; }
   int32_t get_chosen_device_id() const { return chosen_device_id; }
+  bool canContributeConcurrentSum() const {
+    return chosen_device_type == ExecutorDeviceType::GPU &&
+           kernel_dispatch_mode == ExecutorDispatchMode::MultifragmentKernel &&
+           !frag_list.empty() && query_comp_desc.hasSingleConcurrentSum();
+  }
   const RelAlgExecutionUnit& ra_exe_unit_;
 
  private:

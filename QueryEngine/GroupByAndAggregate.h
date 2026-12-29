@@ -79,7 +79,18 @@ class GroupByAndAggregate {
 
   static size_t shard_count_for_top_groups(const RelAlgExecutionUnit& ra_exe_unit);
 
+  bool claimConcurrentSum(const Analyzer::Expr* target) {
+    if (!ra_exe_unit_.concurrent_sum || ra_exe_unit_.target_exprs.empty() ||
+        ra_exe_unit_.target_exprs.back() != target) {
+      return false;
+    }
+    return ++concurrent_sum_sites_ == 1;
+  }
+
+  size_t concurrentSumSites() const { return concurrent_sum_sites_; }
+
  private:
+  size_t concurrent_sum_sites_{0};
   bool gpuCanHandleOrderEntries(const std::list<Analyzer::OrderEntry>& order_entries);
 
   ApproxQuantileDescriptors initApproxQuantileDescriptors();

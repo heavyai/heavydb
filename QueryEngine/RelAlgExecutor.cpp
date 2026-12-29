@@ -5,6 +5,7 @@
 
 #include "QueryEngine/RelAlgExecutor.h"
 #include "Catalog/TableConstraints.h"
+#include "ConcurrentSumMatch.h"
 #include "DataMgr/ForeignStorage/ForeignStorageException.h"
 #include "DataMgr/ForeignStorage/FsiChunkUtils.h"
 #include "Fragmenter/InsertDataLoader.h"
@@ -73,6 +74,7 @@ extern size_t g_max_memory_allocation_size;
 extern size_t g_default_max_groups_buffer_entry_guess;
 extern bool g_enable_system_tables;
 extern bool g_enable_result_reduction_pipeline;
+extern bool g_enable_gpu_concurrent_sum;
 extern bool g_enable_ranked_bitmap_hashjoin;
 extern bool g_enable_deferred_lazy_fetch;
 
@@ -823,6 +825,132 @@ ExecutionResult RelAlgExecutor::executeRelAlgQuery(const CompilationOptions& co,
   return run_query(co_cpu);
 }
 
+namespace {
+using concurrent_sum::RetrySeparateSum;
+
+// The comparison is translated normally after the scalar has been set.
+// Accept only an exact scale-preserving widening followed by a fixed-point
+// multiplication whose coefficient fits the ordinary one-word layout.
+std::optional<int64_t> project_concurrent_sum(const Analyzer::Expr* target,
+                                              const SQLTypeInfo& type,
+                                              const SQLTypeInfo& source,
+                                              const int64_t total) {
+  const auto* product = dynamic_cast<const Analyzer::BinOper*>(target);
+  if (!product || product->get_optype() != kMULTIPLY ||
+      get_target_info(product, false).wide_decimal_layout != WideDecimalLayout::None ||
+      !type.is_decimal() || type.get_size() != 8 || type.get_scale() <= 0 ||
+      type != product->get_type_info()) {
+    return std::nullopt;
+  }
+  const auto* lhs = product->get_left_operand();
+  if (const auto* cast = dynamic_cast<const Analyzer::UOper*>(lhs);
+      cast && cast->get_optype() == kCAST) {
+    const auto& from = cast->get_operand()->get_type_info();
+    const auto& to = cast->get_type_info();
+    if (from.is_decimal() && to.is_decimal() && from.get_size() == 8 &&
+        to.get_size() == 8 && from.get_scale() == to.get_scale() &&
+        from.get_dimension() <= to.get_dimension()) {
+      lhs = cast->get_operand();
+    }
+  }
+  const auto* factor =
+      dynamic_cast<const Analyzer::Constant*>(product->get_right_operand());
+  if (!dynamic_cast<const Analyzer::ColumnVar*>(lhs) || !factor ||
+      factor->get_is_null() || !factor->get_type_info().is_decimal() ||
+      !lhs->get_type_info().is_decimal() || lhs->get_type_info().get_size() != 8 ||
+      lhs->get_type_info().get_scale() != source.get_scale() ||
+      type.get_scale() != source.get_scale() + factor->get_type_info().get_scale()) {
+    return std::nullopt;
+  }
+  const auto multiplier = factor->get_constval().bigintval;
+  int64_t value;
+  if (multiplier <= 0 || __builtin_mul_overflow(total, multiplier, &value)) {
+    return std::nullopt;
+  }
+  return value;
+}
+}  // namespace
+
+struct RelAlgExecutor::DeferredScalar {
+  std::shared_ptr<RexSubQuery> subquery;
+  std::shared_ptr<ConcurrentSum> partial;
+  std::unique_ptr<RelAlgExecutor> preview;
+  std::optional<WorkUnit> scalar_work;
+};
+
+bool RelAlgExecutor::resolveDeferredScalar(const ExecutionResult& grouped,
+                                           const ExecutionOptions& eo) try {
+  auto deferred = std::move(deferred_scalar_);
+  const auto& partial = deferred->partial;
+  if (!partial || grouped.isFilterPushDownEnabled()) {
+    return false;
+  }
+  const auto signature = partial->signatureFor(grouped.getDataPtr());
+  const auto total = partial->result();
+  if (!signature || !total || !deferred->scalar_work ||
+      !signature->matches(deferred->scalar_work->exe_unit)) {
+    return false;
+  }
+
+  auto& subquery = deferred->subquery;
+  const auto* root = static_cast<const RelProject*>(subquery->getRelAlg());
+  const auto* scalar = static_cast<const RelCompound*>(root->getInput(0));
+  auto& preview = *deferred->preview;
+  const auto* saved_tables = executor_->temporary_tables_;
+  ScopeGuard restore_tables = [&] { executor_->temporary_tables_ = saved_tables; };
+  executor_->temporary_tables_ = &preview.temporary_tables_;
+  const auto literal = [&](const TargetMetaInfo& meta, const int64_t value) {
+    const auto& type = meta.get_type_info();
+    std::vector<RelLogicalValues::RowValues> rows(1);
+    rows[0].push_back(std::make_unique<RexLiteral>(value,
+                                                   kDECIMAL,
+                                                   kDECIMAL,
+                                                   type.get_scale(),
+                                                   type.get_dimension(),
+                                                   type.get_scale(),
+                                                   type.get_dimension()));
+    RelLogicalValues values({meta}, rows);
+    return preview.executeLogicalValues(&values, eo);
+  };
+
+  // Lower exactly the normal projection, including any rewrites. The
+  // one-row input is private to this preview and never runs a query kernel.
+  const auto& sum_meta = scalar->getOutputMetainfo().front();
+  const auto& source = sum_meta.get_type_info();
+  if (!source.is_decimal() || source.get_scale() <= 0 || source.get_size() != 8 ||
+      source.get_scale() != signature->type.get_scale()) {
+    return false;
+  }
+  auto aggregate = literal(sum_meta, total->value);
+  preview.addTemporaryTable(-scalar->getId(), aggregate.getDataPtr(), scalar);
+  const auto projection = preview.createProjectWorkUnit(root, SortInfo(), eo);
+  const auto& targets = projection.exe_unit.target_exprs;
+  const auto& meta = root->getOutputMetainfo();
+  if (targets.size() != 1 || meta.size() != 1 ||
+      meta.front().get_physical_type_info() != meta.front().get_type_info()) {
+    return false;
+  }
+  const auto& type = meta.front().get_type_info();
+  const auto value = project_concurrent_sum(targets.front(), type, source, total->value);
+  if (!value) {
+    return false;
+  }
+  auto result = literal(meta.front(), *value);
+  if (result.getDataPtr()->getColType(0) != type) {
+    return false;
+  }
+  subquery->setExecutionResult(std::make_shared<ExecutionResult>(result));
+  concurrent_sum::substitutions.fetch_add(1, std::memory_order_relaxed);
+  VLOG(1) << "Concurrent scalar SUM used across " << total->launches
+          << " GPU launches for " << total->rows << " rows";
+  return true;
+} catch (const QueryExecutionError&) {
+  throw;
+} catch (const std::runtime_error&) {
+  // A failed preview is not an execution error. Retry the actual plan.
+  return false;
+}
+
 ExecutionResult RelAlgExecutor::executeRelAlgQueryNoRetry(const CompilationOptions& co,
                                                           const ExecutionOptions& eo,
                                                           const bool just_explain_plan,
@@ -976,6 +1104,89 @@ ExecutionResult RelAlgExecutor::executeRelAlgQueryNoRetry(const CompilationOptio
 
   // Dispatch the subqueries first
   const auto global_hints = getGlobalQueryHint();
+  // For one independent grouped producer, try to collect a simultaneous
+  // scalar SUM. The native matcher still has to prove both inputs identical.
+  const auto candidate = [&] {
+    if (!g_enable_gpu_concurrent_sum || !query_dag_ ||
+        eo.executor_type != ExecutorType::Native || render_info ||
+        co.device_type != ExecutorDeviceType::GPU || eo.just_validate ||
+        eo.just_explain || eo.just_calcite_explain ||
+        !eo.outer_fragment_indices.empty() || eo.keep_result ||
+        !ed_seq.getSkippedQueryStepCacheKeys().empty() ||
+        (global_hints && global_hints->isAnyQueryHintDelivered()) || ed_seq.size() != 2 ||
+        getSubqueries().size() != 1) {
+      return false;
+    }
+    const auto* producer =
+        dynamic_cast<const RelCompound*>(ed_seq.getDescriptor(0)->getBody());
+    const auto* root = getSubqueries().front()->getRelAlg();
+    const auto* scalar =
+        root && dynamic_cast<const RelProject*>(root) && root->inputCount() == 1
+            ? dynamic_cast<const RelCompound*>(root->getInput(0))
+            : nullptr;
+    const auto simple_sum = [](const RelCompound* node, size_t groups) {
+      return node && node->getGroupByCount() == groups && node->getAggExprSize() == 1 &&
+             node->getAggExpr(0)->getKind() == kSUM &&
+             !node->getAggExpr(0)->isDistinct() &&
+             node->getAggExpr(0)->getType().is_decimal() && !node->isUpdateViaSelect() &&
+             !node->isDeleteViaSelect() && node->inputCount() == 1 &&
+             dynamic_cast<const RelLeftDeepInnerJoin*>(node->getInput(0));
+    };
+    if (!simple_sum(producer, 1) || producer->size() != 2 || !simple_sum(scalar, 0) ||
+        root->hasContextData() || getParsedQueryHint(root) ||
+        getParsedQueryHint(producer) || getParsedQueryHint(scalar)) {
+      return false;
+    }
+    const auto* project = static_cast<const RelProject*>(root);
+    if (project->size() != 1 || project->isUpdateViaSelect() ||
+        project->isDeleteViaSelect() || scalar->size() != 1) {
+      return false;
+    }
+    const auto* op = dynamic_cast<const RexOperator*>(project->getProjectAt(0));
+    if (!op || typeid(*op) != typeid(RexOperator) || op->getOperator() != kMULTIPLY ||
+        op->size() != 2) {
+      return false;
+    }
+    const auto* ref = dynamic_cast<const RexInput*>(op->getOperand(0));
+    const auto* factor = dynamic_cast<const RexLiteral*>(op->getOperand(1));
+    if (!ref || ref->getSourceNode() != scalar || ref->getIndex() != 0 || !factor ||
+        factor->getType() != kDECIMAL || factor->getTargetType() != kDECIMAL) {
+      return false;
+    }
+    struct Independent final : RelAlgDagNode::Visitor {
+      bool ok{true};
+      bool visitAny(const RelAlgDagNode* n, std::string) override {
+        ok &= dynamic_cast<const RelCompound*>(n) || dynamic_cast<const RelScan*>(n) ||
+              dynamic_cast<const RelLeftDeepInnerJoin*>(n) ||
+              dynamic_cast<const RexInput*>(n) || dynamic_cast<const RexLiteral*>(n) ||
+              dynamic_cast<const RexAgg*>(n) || dynamic_cast<const RexRef*>(n) ||
+              typeid(*n) == typeid(RexOperator);
+        return ok && !dynamic_cast<const RexInput*>(n);
+      }
+    } check;
+    producer->accept(check, "producer");
+    scalar->accept(check, "scalar");
+    return check.ok;
+  }();
+  if (candidate) {
+    ScopeGuard clear_scalar = [this] { deferred_scalar_.reset(); };
+    deferred_scalar_ = std::make_shared<DeferredScalar>();
+    deferred_scalar_->subquery = getSubqueries().front();
+    try {
+      auto result = executeRelAlgSeq(ed_seq, co, eo, nullptr, queue_time_ms);
+      finish_unitary_select();
+      return result;
+    } catch (const RetrySeparateSum&) {
+      // Drop all intermediate results before the ordinary subquery-first
+      // path. Stay in this request's interrupt and resource-management scope.
+      VLOG(1) << "Concurrent scalar SUM restarting in original order";
+      resetSequenceState();
+      target_exprs_owned_.clear();
+      left_deep_join_info_.clear();
+      query_dag_->resetQueryExecutionState();
+      ed_seq = RaExecutionSequence(&ra, executor_, eo.just_validate);
+    }
+  }
   for (auto subquery : getSubqueries()) {
     const auto subquery_ra = subquery->getRelAlg();
     CHECK(subquery_ra);
@@ -1806,6 +2017,19 @@ void RelAlgExecutor::prepareLeafExecution(
   result_set_column_cache_.clear();
 }
 
+void RelAlgExecutor::resetSequenceState() {
+  decltype(temporary_tables_)().swap(temporary_tables_);
+  temporary_table_source_nodes_.clear();
+  temporary_table_source_info_.clear();
+  intra_query_result_cache_.clear();
+  projection_result_cache_.clear();
+  compound_projection_result_cache_.clear();
+  aggregate_prefix_result_cache_.clear();
+  prefiltered_filter_result_cache_.clear();
+  column_cache_.clear();
+  result_set_column_cache_.clear();
+}
+
 ExecutionResult RelAlgExecutor::executeRelAlgSeq(const RaExecutionSequence& seq,
                                                  const CompilationOptions& co,
                                                  const ExecutionOptions& eo,
@@ -1815,16 +2039,7 @@ ExecutionResult RelAlgExecutor::executeRelAlgSeq(const RaExecutionSequence& seq,
   INJECT_TIMER(executeRelAlgSeq);
   auto timer = DEBUG_TIMER(__func__);
   if (!with_existing_temp_tables) {
-    decltype(temporary_tables_)().swap(temporary_tables_);
-    temporary_table_source_nodes_.clear();
-    temporary_table_source_info_.clear();
-    intra_query_result_cache_.clear();
-    projection_result_cache_.clear();
-    compound_projection_result_cache_.clear();
-    aggregate_prefix_result_cache_.clear();
-    prefiltered_filter_result_cache_.clear();
-    column_cache_.clear();
-    result_set_column_cache_.clear();
+    resetSequenceState();
   }
   ScopeGuard clear_result_set_column_cache = [this] { result_set_column_cache_.clear(); };
   decltype(target_exprs_owned_)().swap(target_exprs_owned_);
@@ -1928,6 +2143,10 @@ ExecutionResult RelAlgExecutor::executeRelAlgSeq(const RaExecutionSequence& seq,
                         (i == num_steps) ? render_info : nullptr,
                         queue_time_ms,
                         SortInfo());
+    }
+    if (i == 0 && deferred_scalar_ &&
+        !resolveDeferredScalar(seq.getDescriptor(i)->getResult(), eo)) {
+      throw RetrySeparateSum{};
     }
   }
 
@@ -2676,15 +2895,21 @@ void RelAlgExecutor::executeRelAlgStep(const RaExecutionSequence& seq,
     } else if (compound->isUpdateViaSelect()) {
       executeUpdate(compound, co_copied, eo_copied, queue_time_ms);
     } else {
+      // Do not translate a downstream predicate until its scalar is available.
       const auto [next_filter_node, entry_filter] =
-          compound->isAggregate()
+          compound->isAggregate() && !deferred_scalar_
               ? make_next_filter_for_aggregate(compound)
               : std::pair<const RelAlgNode*, std::optional<ResultSetEntryFilter>>{
                     nullptr, std::nullopt};
       const auto defer_gpu_host_storage =
           downstream_node_can_consume_device_resident_result(compound);
+      // The structural check above only visits input edges and node kinds.
+      // Keep both producer columns (key and SUM) without looking through
+      // the consumer's unresolved expressions to prune either one.
       const auto device_resident_output_columns =
-          downstream_device_resident_output_columns(compound);
+          deferred_scalar_ ? (defer_gpu_host_storage ? std::vector<size_t>{0, 1}
+                                                     : std::vector<size_t>{})
+                           : downstream_device_resident_output_columns(compound);
       auto compound_result = executeCompound(compound,
                                              co_copied,
                                              eo_copied,
@@ -3544,6 +3769,38 @@ ExecutionResult RelAlgExecutor::executeCompound(
     const SortInfo& root_sort_info) {
   auto timer = DEBUG_TIMER(__func__);
   auto work_unit = createCompoundWorkUnit(compound, root_sort_info, eo);
+  if (deferred_scalar_) {
+    const auto* agg = concurrent_sum::sum(work_unit.exe_unit, true);
+    if (co.device_type != ExecutorDeviceType::GPU || !agg) {
+      throw RetrySeparateSum{};
+    }
+    // Rule out differing inputs before launching the grouped join. Keep
+    // the translated scalar unit alive for the post-compilation check.
+    auto& deferred = *deferred_scalar_;
+    deferred.preview =
+        std::make_unique<RelAlgExecutor>(executor_, query_state_, gfx_context_);
+    auto& preview = *deferred.preview;
+    preview.now_ = now_;
+    const auto* root = deferred.subquery->getRelAlg();
+    const auto* scalar = static_cast<const RelCompound*>(root->getInput(0));
+    try {
+      const auto* saved_tables = executor_->temporary_tables_;
+      ScopeGuard restore_tables = [&] { executor_->temporary_tables_ = saved_tables; };
+      executor_->temporary_tables_ = &preview.temporary_tables_;
+      deferred.scalar_work.emplace(
+          preview.createCompoundWorkUnit(scalar, SortInfo(), eo));
+    } catch (const QueryExecutionError&) {
+      throw;
+    } catch (const std::runtime_error&) {
+      throw RetrySeparateSum{};
+    }
+    if (!concurrent_sum::Signature(work_unit.exe_unit, *agg)
+             .matches(deferred.scalar_work->exe_unit)) {
+      throw RetrySeparateSum{};
+    }
+    deferred_scalar_->partial = std::make_shared<ConcurrentSum>();
+    work_unit.exe_unit.concurrent_sum = deferred_scalar_->partial;
+  }
   work_unit.exe_unit.defer_sparse_baseline_append_compaction =
       deferred_sparse_baseline_filter != nullptr;
   work_unit.exe_unit.defer_gpu_baseline_hash_host_storage_before_copy =

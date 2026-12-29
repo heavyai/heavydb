@@ -25,6 +25,9 @@ struct CompilationResult {
   bool output_columnar;
   std::string llvm_ir;
   GpuSharedMemoryContext gpu_smem_context;
+  // Any emitted hook needs extended TOTAL_MATCHED storage. Only a single
+  // site can certify that each accepted row contributes exactly once.
+  size_t concurrent_sum_sites{0};
 };
 
 inline std::ostream& operator<<(std::ostream& os, CompilationResult const& cr) {
@@ -58,6 +61,9 @@ class QueryCompilationDescriptor {
       Executor* executor);
 
   auto getCompilationResult() const { return compilation_result_; }
+  bool hasSingleConcurrentSum() const {
+    return compilation_result_.concurrent_sum_sites == 1;
+  }
 
   std::string getIR() const {
     switch (compilation_device_type_) {

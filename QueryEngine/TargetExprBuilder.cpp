@@ -10,6 +10,7 @@
  */
 
 #include "TargetExprBuilder.h"
+#include "ConcurrentSum.h"
 #include "WideDecimalAggregate.h"
 
 #include "CodeGenerator.h"
@@ -681,6 +682,36 @@ void TargetExprCodegen::codegenAggregate(
           agg_fname += "_shared";
         }
         auto agg_fname_call_ret_lv = group_by_and_agg->emitCall(agg_fname, agg_args);
+        if (is_group_by && target_info.agg_kind == kSUM &&
+            co.device_type == ExecutorDeviceType::GPU &&
+            target_info.wide_decimal_layout == WideDecimalLayout::None &&
+            agg_fn_names.size() == 1 && agg_chosen_bytes == sizeof(int64_t) &&
+            query_mem_desc.getPaddedSlotWidthBytes(slot_index) == sizeof(int64_t) &&
+            agg_args.size() >= 2 && agg_args[1]->getType()->isIntegerTy(64) &&
+            group_by_and_agg->claimConcurrentSum(target_expr)) {
+          // Sum the original row coefficients independently, not the grouped totals.
+          auto* ptr =
+              executor->castToIntPtrTyIn(get_arg_by_name(ROW_FUNC, "total_matched"), 64);
+          auto* pos = get_arg_by_name(ROW_FUNC, "pos");
+          auto& builder = LL_BUILDER;
+          auto* stripe =
+              builder.CreateAnd(pos, LL_INT(int64_t(ConcurrentSum::stripes - 1)));
+          auto slot = [&](int64_t start) {
+            return builder.CreateGEP(
+                builder.getInt64Ty(), ptr, builder.CreateAdd(stripe, LL_INT(start)));
+          };
+          auto* v = agg_args[1];
+          auto* valid = builder.CreateICmpULE(v, LL_INT(ConcurrentSum::bound));
+          auto* count = builder.CreateSelect(
+              valid,
+              slot(1 + ConcurrentSum::stripes),
+              builder.CreateGEP(
+                  builder.getInt64Ty(), ptr, LL_INT(ConcurrentSum::rejected)));
+          group_by_and_agg->emitCall(
+              "agg_sum_shared",
+              {slot(1), builder.CreateSelect(valid, v, LL_INT(int64_t(0)))});
+          group_by_and_agg->emitCall("agg_sum_shared", {count, LL_INT(int64_t(1))});
+        }
 
         if (agg_fname.find("checked") != std::string::npos) {
           group_by_and_agg->checkErrorCode(agg_fname_call_ret_lv);
