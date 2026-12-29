@@ -13359,6 +13359,183 @@ TEST_F(Select, FilteredCountCacheUsesCapturedScanExtent) {
   EXPECT_FALSE(exec->getCachedFilteredCount(*redistributed_key).first);
 }
 
+TEST_F(Select, JoinProjectionCountsAreEstimatesOnly) {
+  SKIP_WITH_TEMP_TABLES();
+  const auto exec = QR::get()->getExecutor();
+  ScopeGuard restore = [filtered = g_enable_filtered_count_cache,
+                        pipeline = g_enable_result_reduction_pipeline,
+                        reuse = g_use_query_resultset_cache,
+                        automatic = g_allow_auto_resultset_caching,
+                        bump = g_enable_bump_allocator,
+                        retry = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry] {
+    g_enable_filtered_count_cache = filtered;
+    g_enable_result_reduction_pipeline = pipeline;
+    g_use_query_resultset_cache = reuse;
+    g_allow_auto_resultset_caching = automatic;
+    g_enable_bump_allocator = bump;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step;
+    Executor::clearCardinalityCache();
+    run_ddl_statement("DROP TABLE IF EXISTS probe_count_left;");
+    run_ddl_statement("DROP TABLE IF EXISTS probe_count_right;");
+  };
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = false;
+  g_enable_bump_allocator = g_use_query_resultset_cache = g_allow_auto_resultset_caching =
+      false;
+  constexpr auto cpu = ExecutorDeviceType::CPU;
+  run_ddl_statement("DROP TABLE IF EXISTS probe_count_left;");
+  run_ddl_statement("DROP TABLE IF EXISTS probe_count_right;");
+  run_ddl_statement(
+      "CREATE TABLE probe_count_left (k INT, x INT) WITH (fragment_size=2);");
+  run_ddl_statement("CREATE TABLE probe_count_right (k INT);");
+  run_multiple_agg("INSERT INTO probe_count_left VALUES (1,10),(1,11),(2,12),(NULL,13);",
+                   cpu);
+  run_multiple_agg("INSERT INTO probe_count_right VALUES (2),(3),(NULL);", cpu);
+  for (auto dt : {cpu, ExecutorDeviceType::GPU}) {
+    SKIP_NO_GPU();
+    const auto check = [&](const std::vector<int64_t>& expected) {
+      const auto rows = run_multiple_agg(
+          "SELECT a.x FROM probe_count_left a JOIN probe_count_right b ON a.k=b.k;", dt);
+      std::vector<int64_t> values;
+      while (true) {
+        const auto row = rows->getNextRow(false, false);
+        if (row.empty()) {
+          break;
+        }
+        ASSERT_EQ(size_t(1), row.size());
+        values.push_back(v<int64_t>(row.front()));
+      }
+      std::sort(values.begin(), values.end());
+      EXPECT_EQ(expected, values);
+    };
+    for (const bool pipeline : {false, true}) {
+      for (const bool filtered : {false, true}) {
+        g_enable_result_reduction_pipeline = pipeline;
+        g_enable_filtered_count_cache = filtered;
+        Executor::clearCardinalityCache();
+        check({12});
+        check({12});
+        EXPECT_EQ(size_t(pipeline && filtered && dt == ExecutorDeviceType::GPU),
+                  exec->getNumCachedFilteredCounts());
+      }
+    }
+    run_multiple_agg("UPDATE probe_count_right SET k=1 WHERE k IS NOT NULL;", cpu);
+    check({10, 10, 11, 11});
+    const auto before = join_projection_test::validated.load();
+    if (dt == ExecutorDeviceType::GPU) {
+      ScopeGuard reset = [] { join_projection_test::override_estimate = 0; };
+      for (const size_t estimate : {1, 3, 5}) {
+        join_projection_test::override_estimate = estimate;
+        check({10, 10, 11, 11});
+        EXPECT_EQ(size_t(0), join_projection_test::override_estimate.load());
+        EXPECT_EQ(before, join_projection_test::validated.load());
+      }
+    }
+    check({10, 10, 11, 11});
+    EXPECT_EQ(before + size_t(dt == ExecutorDeviceType::GPU),
+              join_projection_test::validated.load());
+    run_multiple_agg("UPDATE probe_count_right SET k=4 WHERE k IS NOT NULL;", cpu);
+    check({});
+    const auto before_empty = join_projection_test::validated.load();
+    check({});
+    EXPECT_EQ(before_empty + size_t(dt == ExecutorDeviceType::GPU),
+              join_projection_test::validated.load());
+    run_multiple_agg("DELETE FROM probe_count_right;", cpu);
+    run_multiple_agg("INSERT INTO probe_count_right VALUES (2),(3),(NULL);", cpu);
+  }
+}
+
+TEST_F(Select, JoinProjectionDictionaryEquality) {
+  SKIP_WITH_TEMP_TABLES();
+  constexpr auto gpu = ExecutorDeviceType::GPU;
+  SKIP_NO_GPU_P(gpu);
+  constexpr auto cpu = ExecutorDeviceType::CPU;
+  const ScopeGuard restore = [filtered = g_enable_filtered_count_cache,
+                              pipeline = g_enable_result_reduction_pipeline,
+                              reuse = g_use_query_resultset_cache,
+                              automatic = g_allow_auto_resultset_caching,
+                              bump = g_enable_bump_allocator,
+                              retry = g_allow_cpu_retry,
+                              step = g_allow_query_step_cpu_retry] {
+    join_projection_test::override_estimate = 0;
+    g_enable_filtered_count_cache = filtered;
+    g_enable_result_reduction_pipeline = pipeline;
+    g_use_query_resultset_cache = reuse;
+    g_allow_auto_resultset_caching = automatic;
+    g_enable_bump_allocator = bump;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step;
+    Executor::clearCardinalityCache();
+    run_ddl_statement("DROP TABLE IF EXISTS dict_count_l;");
+    run_ddl_statement("DROP TABLE IF EXISTS dict_count_r;");
+  };
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = false;
+  g_enable_bump_allocator = g_use_query_resultset_cache = g_allow_auto_resultset_caching =
+      false;
+  g_enable_filtered_count_cache = g_enable_result_reduction_pipeline = true;
+  Executor::clearCardinalityCache();
+  run_ddl_statement("DROP TABLE IF EXISTS dict_count_l;");
+  run_ddl_statement("DROP TABLE IF EXISTS dict_count_r;");
+  run_ddl_statement("CREATE TABLE dict_count_l (k INT, x INT) WITH (fragment_size=2);");
+  run_ddl_statement("CREATE TABLE dict_count_r (k INT, tag TEXT ENCODING DICT(32));");
+  run_multiple_agg(
+      "INSERT INTO dict_count_l VALUES (1,10),(2,20),(3,30),(1,11),"
+      "(2,21),(4,40),(NULL,50);",
+      cpu);
+  run_multiple_agg("INSERT INTO dict_count_r VALUES (1,'red'),(2,'blue'),(3,NULL);", cpu);
+  const auto check = [&](const std::vector<int64_t>& expected,
+                         const std::string& predicate = "r.tag='red'") {
+    auto rows = run_multiple_agg(
+        "SELECT l.x FROM dict_count_l l JOIN dict_count_r r ON l.k=r.k WHERE " +
+            predicate + " ORDER BY l.x;",
+        gpu);
+    ASSERT_EQ(expected.size(), rows->rowCount());
+    for (const auto value : expected) {
+      const auto row = rows->getNextRow(false, false);
+      ASSERT_EQ(size_t(1), row.size());
+      EXPECT_EQ(value, v<int64_t>(row.front()));
+    }
+  };
+  check({10, 11});
+  const auto before = join_projection_test::validated.load();
+  for (const size_t estimate : {1, 3}) {
+    join_projection_test::override_estimate = estimate;
+    check({10, 11});
+    EXPECT_EQ(size_t(0), join_projection_test::override_estimate.load());
+    EXPECT_EQ(before, join_projection_test::validated.load());
+  }
+  check({10, 11});
+  EXPECT_EQ(before + 1, join_projection_test::validated.load());
+
+  // DML can invalidate the estimate. Check the first result either way, then
+  // force a trial with the old count and require the new rows.
+  run_multiple_agg("UPDATE dict_count_r SET tag='blue' WHERE k=1;", cpu);
+  run_multiple_agg("UPDATE dict_count_r SET tag='red' WHERE k=2;", cpu);
+  check({20, 21});
+  const auto updated = join_projection_test::validated.load();
+  join_projection_test::override_estimate = 2;
+  check({20, 21});
+  EXPECT_EQ(size_t(0), join_projection_test::override_estimate.load());
+  EXPECT_EQ(updated + 1, join_projection_test::validated.load());
+
+  Executor::clearCardinalityCache();
+  const auto exec = QR::get()->getExecutor();
+  check({}, "r.tag='green'");
+  check({}, "r.tag='green'");
+  check({}, "r.tag=''");
+  EXPECT_EQ(size_t(0), exec->getNumCachedFilteredCounts());
+
+  // Now the same literal has a stored ID. The NULL key on the left must
+  // still not match.
+  run_multiple_agg("INSERT INTO dict_count_r VALUES (4,'green'),(NULL,'green');", cpu);
+  check({40}, "r.tag='green'");
+  const auto stored = join_projection_test::validated.load();
+  check({40}, "r.tag='green'");
+  EXPECT_EQ(stored + 1, join_projection_test::validated.load());
+  check({40}, "'green'=r.tag");
+}
+
 TEST_F(Select, FilteredCountCachePolicy) {
   SKIP_WITH_TEMP_TABLES();
   constexpr auto cpu = ExecutorDeviceType::CPU;

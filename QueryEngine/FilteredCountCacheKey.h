@@ -5,7 +5,15 @@
 
 #pragma once
 
+#include <atomic>
+
 #include "QueryEngine/Execute.h"
+
+// QueryRunner dispatches work on a worker thread. Only used in the test environment.
+namespace join_projection_test {
+inline std::atomic<size_t> override_estimate{0};
+inline std::atomic<size_t> validated{0};
+}  // namespace join_projection_test
 
 std::optional<CardinalityCacheKey> make_filtered_count_cache_key(
     const RelAlgExecutionUnit& unit,
