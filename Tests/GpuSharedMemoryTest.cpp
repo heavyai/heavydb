@@ -1455,6 +1455,92 @@ TEST(GpuResultReductionRuntime, NullableFloatingSumsPreserveNullSemantics) {
   verify_rows(perfect_destination, source_entry_count);
 }
 
+TEST(GpuResultReductionRuntime, BaselineHashCopiesAllBytesAfterFirstKey) {
+  for (const size_t width : {4, 8}) {
+    for (const size_t row_size : {8, 16, 24, 40, 72}) {
+      SCOPED_TRACE(::testing::Message() << "width=" << width << " size=" << row_size);
+      // With one four-byte key and no slots, exercise a row aligned to
+      // four but not eight bytes. Guard both ends of the copy.
+      std::vector<int8_t> source(row_size + 2 * width, 0);
+      std::vector<int8_t> destination(source.size(), -1);
+      for (size_t i = 0; i < row_size; ++i) {
+        source[width + i] = static_cast<int8_t>(i + 1);
+      }
+      if (width == sizeof(int32_t)) {
+        write_i32(destination.data(), width, EMPTY_KEY_32);
+      } else {
+        write_i64(destination.data(), width, EMPTY_KEY_64);
+      }
+      RuntimeDeviceBuffer src(source.size());
+      RuntimeDeviceBuffer dst(destination.size());
+      RuntimeDeviceBuffer error(sizeof(int));
+      src.copyFromHost(source);
+      dst.copyFromHost(destination);
+      ASSERT_TRUE(
+          reduce_baseline_hash_rows_on_device(dst.ptr() + width,
+                                              1,
+                                              src.ptr() + width,
+                                              1,
+                                              row_size,
+                                              width,
+                                              1,
+                                              nullptr,
+                                              0,
+                                              reinterpret_cast<int*>(error.ptr())));
+      auto expected = destination;
+      std::memcpy(expected.data() + width, source.data() + width, row_size);
+      dst.copyToHost(destination);
+      EXPECT_EQ(expected, destination);
+    }
+  }
+}
+
+TEST(GpuResultReductionRuntime, BaselineHashPublishesCompositeInt32Keys) {
+  constexpr size_t row_size = 16;
+  constexpr size_t group_count = 32;
+  constexpr size_t source_count = group_count * 128;
+  constexpr size_t destination_count = 40;
+  const std::vector<DeviceBaselineHashReductionSlot> slots{
+      DeviceBaselineHashReductionSlot{
+          8, 0, sizeof(int64_t), DeviceBaselineHashReductionSlot::Sum, false, false}};
+  std::vector<int8_t> destination(row_size * destination_count, -1);
+  for (size_t i = 0; i < destination_count; ++i) {
+    write_i32(destination.data() + i * row_size, 0, EMPTY_KEY_32);
+  }
+
+  // Exercise the zero first key (also used by the polling CAS). Adjacent
+  // lanes compete for each group, and the sum needs both four-byte words.
+  std::vector<int8_t> source(row_size * source_count);
+  std::map<int32_t, int64_t> expected;
+  for (size_t i = 0; i < source_count; ++i) {
+    auto* row = source.data() + i * row_size;
+    const auto key = static_cast<int32_t>((i / 8) % group_count);
+    const auto value = (int64_t{1} << 32) + key + 1;
+    write_i32(row, 0, 0);
+    write_i32(row, 4, key);
+    write_i64(row, 8, value);
+    expected[key] += value;
+  }
+  ASSERT_NO_FATAL_FAILURE(run_baseline_hash_reduction(destination,
+                                                      destination_count,
+                                                      source,
+                                                      source_count,
+                                                      row_size,
+                                                      sizeof(int32_t),
+                                                      2,
+                                                      slots));
+  std::map<int32_t, int64_t> actual;
+  for (size_t i = 0; i < destination_count; ++i) {
+    const auto* row = destination.data() + i * row_size;
+    const auto first_key = read_i32(row, 0);
+    if (first_key != EMPTY_KEY_32) {
+      ASSERT_EQ(0, first_key);
+      ASSERT_TRUE(actual.emplace(read_i32(row, 4), read_i64(row, 8)).second);
+    }
+  }
+  EXPECT_EQ(expected, actual);
+}
+
 TEST(GpuResultReductionRuntime, BaselineHashRejectsPublicationSentinelKeys) {
   constexpr size_t row_size = sizeof(int64_t);
   constexpr size_t destination_entry_count = 4;

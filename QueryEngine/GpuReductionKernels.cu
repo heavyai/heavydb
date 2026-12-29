@@ -18,6 +18,7 @@
 #include <thrust/transform_reduce.h>
 #include <algorithm>
 #include <cfloat>
+#include <cstring>
 #include <limits>
 
 #define checkCudaErrors(err) CHECK_EQ(err, cudaSuccess)
@@ -376,12 +377,14 @@ __device__ void reduce_baseline_hash_fp_sum_slot(
     const DeviceBaselineHashReductionSlot& slot) {
   auto dest = reinterpret_cast<FpType*>(destination_row + slot.offset);
   const auto source_value = *reinterpret_cast<const FpType*>(source_row + slot.offset);
-  const auto source_bits = *reinterpret_cast<const BitsType*>(&source_value);
+  static_assert(sizeof(FpType) == sizeof(BitsType));
   const auto init_bits = static_cast<BitsType>(slot.init_val);
   if (!slot.skip_null_val) {
     atomic_add_value(dest, source_value);
     return;
   }
+  BitsType source_bits;
+  memcpy(&source_bits, &source_value, sizeof(source_bits));
   if (source_bits == init_bits) {
     return;
   }
@@ -392,10 +395,12 @@ __device__ void reduce_baseline_hash_fp_sum_slot(
     if (old_bits == init_bits) {
       new_value = source_value;
     } else {
-      const auto old_value = *reinterpret_cast<const FpType*>(&old_bits);
+      FpType old_value;
+      memcpy(&old_value, &old_bits, sizeof(old_value));
       new_value = old_value + source_value;
     }
-    const auto new_bits = *reinterpret_cast<const BitsType*>(&new_value);
+    BitsType new_bits;
+    memcpy(&new_bits, &new_value, sizeof(new_bits));
     const auto observed = atomic_cas_value(dest_bits, old_bits, new_bits);
     if (observed == old_bits) {
       return;
@@ -551,12 +556,18 @@ __device__ void copy_row(int8_t* destination_row,
   }
 }
 
+template <typename KeyType>
 __device__ void copy_baseline_hash_row_after_pending_key(int8_t* destination_row,
                                                          const int8_t* source_row,
-                                                         const size_t row_size,
-                                                         const size_t key_width) {
-  for (size_t byte_idx = key_width; byte_idx < row_size; ++byte_idx) {
-    destination_row[byte_idx] = source_row[byte_idx];
+                                                         const size_t row_size) {
+  // KeyType matches key_width (4 or 8), and both launchers require row_size
+  // to be a multiple of 8. Copy the mixed-width payload at the alignment of
+  // the first key without overwriting its pending marker.
+  constexpr size_t width = sizeof(KeyType);
+  for (size_t offset = width; offset < row_size; offset += width) {
+    memcpy(__builtin_assume_aligned(destination_row + offset, width),
+           __builtin_assume_aligned(source_row + offset, width),
+           width);
   }
 }
 
@@ -647,8 +658,8 @@ __device__ bool insert_or_reduce_baseline_hash_row(
     auto destination_key = reinterpret_cast<KeyType*>(destination_row);
     auto old_key = atomic_cas_value(destination_key, empty_key, write_pending);
     if (old_key == empty_key) {
-      copy_baseline_hash_row_after_pending_key(
-          destination_row, source_row, row_size, key_width);
+      copy_baseline_hash_row_after_pending_key<KeyType>(
+          destination_row, source_row, row_size);
       publish_atomic_value(destination_key, source_key);
       return true;
     }
@@ -662,11 +673,21 @@ __device__ bool insert_or_reduce_baseline_hash_row(
       old_key = atomic_load_value(destination_key);
 #endif
     }
-    if (old_key == source_key &&
-        baseline_keys_match(destination_row, source_row, key_width, key_count)) {
-      reduce_baseline_hash_slots(destination_row, source_row, slots, slot_count);
-      return true;
+    if (old_key != source_key) {
+      continue;
     }
+    // Pair the atomic observation of the published key with the writer's
+    // fence in publish_atomic_value before reading any keys or slots. The
+    // first key is atomic, so compare only the remaining keys non-atomically.
+    __threadfence();
+    if (key_count > 1 && !baseline_keys_match(destination_row + key_width,
+                                              source_row + key_width,
+                                              key_width,
+                                              key_count - 1)) {
+      continue;
+    }
+    reduce_baseline_hash_slots(destination_row, source_row, slots, slot_count);
+    return true;
   }
   return false;
 }
