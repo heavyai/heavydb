@@ -53,6 +53,7 @@ MULTI_GPU_EXECUTE_TESTS = (
     "Select.DeferredGpuMultiStorageAggregateConsumerMaterializesColumns",
     "Select.PipelinedGpuReductionMergesKeylessPerfectHashAggregates",
     "Select.PipelinedGpuReductionPreservesBaselineHashAverageSlots",
+    "Select.ParallelInBitmapUploads",
     "Select.PipelinedGpuReductionMergesLargePerfectHashInputsAsPeerTree",
     "Select.PipelinedGpuReductionMergesNonKeylessPerfectHashGroupKeys",
     "Select.PayloadFreeRankedBitmapAllreducePreservesGlobalMembership",
