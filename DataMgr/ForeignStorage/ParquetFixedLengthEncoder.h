@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include <cmath>
+
 #include "ParquetInPlaceEncoder.h"
 
 namespace foreign_storage {
@@ -46,6 +48,19 @@ class ParquetFixedLengthEncoder : public TypedParquetInPlaceEncoder<V, T, NullTy
                      int8_t* omnisci_data_bytes) override {
     const auto& parquet_data_value = reinterpret_cast<const T*>(parquet_data_bytes)[0];
     auto& omnisci_data_value = reinterpret_cast<V*>(omnisci_data_bytes)[0];
+    // NaN is the standard missing-value representation in the parquet/arrow
+    // ecosystem. HeavyDB represents floating-point nulls with an inline
+    // sentinel, so map NaN to that sentinel instead of storing a raw NaN
+    // (which no IS NULL / null-aware operator would recognize). For
+    // non-nullable columns the row is rejected during validation, so this
+    // conversion only ever persists for nullable columns. +/-inf are
+    // untouched: they are finite-range overflow concerns, not missing data.
+    if constexpr (std::is_floating_point<T>::value && std::is_floating_point<V>::value) {
+      if (std::isnan(parquet_data_value)) {
+        omnisci_data_value = get_null_value<NullType>();
+        return;
+      }
+    }
     omnisci_data_value = parquet_data_value;
   }
 
@@ -61,7 +76,12 @@ class ParquetFixedLengthEncoder : public TypedParquetInPlaceEncoder<V, T, NullTy
     validateIntegralOrFloatingPointValue(parquet_data_value, column_type);
   }
 
-  bool encodingIsIdentityForSameTypes() const override { return true; }
+  bool encodingIsIdentityForSameTypes() const override {
+    // Floating-point encoding is not a pure identity: NaN values must be
+    // remapped to the inline null sentinel (see encodeAndCopy), so the bulk
+    // memcpy fast path must not skip per-element encoding for fp types.
+    return !std::is_floating_point<V>::value;
+  }
 
  private:
   template <
@@ -79,6 +99,17 @@ class ParquetFixedLengthEncoder : public TypedParquetInPlaceEncoder<V, T, NullTy
   void validateIntegralOrFloatingPointValue(const T& value,
                                             const SQLTypeInfo& column_type) const {
     if (column_type.is_fp()) {
+      // NaN is the parquet/arrow ecosystem's missing-value representation for
+      // floating-point data. In a nullable column it is imported as null
+      // (remapped to the inline null sentinel during encoding), so it is not
+      // a validation failure. In a NOT NULL column there is no legal
+      // representation for it, so it falls through to the bounds validator,
+      // which rejects it (NaN fails all ordering comparisons). Note that
+      // NaN can never be "in bounds" anyway, so skipping validation here is
+      // the only behavioral change.
+      if (!column_type.get_notnull() && std::isnan(value)) {
+        return;
+      }
       FloatPointValidator<T>::validateValue(value, column_type);
     } else {
       UNREACHABLE();

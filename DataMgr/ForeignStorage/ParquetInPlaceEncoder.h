@@ -331,7 +331,15 @@ class TypedParquetInPlaceEncoder : public ParquetInPlaceEncoder {
       validateNullCount(group_metadata->schema()->Column(parquet_column_index)->name(),
                         null_count,
                         column_type);
-      metadata->chunkStats.has_nulls = null_count > 0;
+      // Parquet statistics never count NaN, but NaN values in fp columns are
+      // remapped to the inline null sentinel during encoding (see
+      // ParquetFixedLengthEncoder). A nullable fp column can therefore
+      // contain nulls the statistics cannot see — report has_nulls
+      // conservatively so null-aware codegen paths stay enabled.
+      const auto& scalar_type =
+          column_type.is_array() ? column_type.get_elem_type() : column_type;
+      metadata->chunkStats.has_nulls =
+          null_count > 0 || (scalar_type.is_fp() && !column_type.get_notnull());
     }
 
     // update sizing
