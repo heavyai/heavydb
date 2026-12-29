@@ -6047,8 +6047,38 @@ bool repeatable_join_operand(const Analyzer::Expr* expr) {
          dynamic_cast<const Analyzer::ColumnVar*>(expr);
 }
 
+// A stored dictionary column compared to an encoded literal is repeatable within
+// the statement. Only the allocation estimate is reused across statements: the
+// predicate runs against the current dictionary even on a successful trial.
+bool repeatable_dictionary_equality(const Analyzer::BinOper& cmp, Executor* executor) {
+  const auto col = dynamic_cast<const Analyzer::ColumnVar*>(cmp.get_left_operand());
+  const auto cast = dynamic_cast<const Analyzer::UOper*>(cmp.get_right_operand());
+  if (!col || col->getColumnKey().table_id <= 0 ||
+      !col->get_type_info().is_dict_encoded_string() || !cast ||
+      cast->get_optype() != kCAST || !cast->get_type_info().is_dict_encoded_string()) {
+    return false;
+  }
+  const auto& key = col->get_type_info().getStringDictKey();
+  const auto literal = dynamic_cast<const Analyzer::Constant*>(cast->get_operand());
+  if (key.db_id != col->getColumnKey().db_id || key.dict_id <= 0 ||
+      key != cast->get_type_info().getStringDictKey() || !literal ||
+      !literal->get_type_info().is_none_encoded_string() || literal->get_is_null()) {
+    return false;
+  }
+  const auto str = literal->get_constval().stringval;
+  if (!str || str->empty()) {
+    return false;
+  }
+  // The cache key includes the literal. Do not create entries for arbitrary
+  // misses or transient IDs. Lookup only; never add to the dictionary here.
+  const auto proxy = executor->getStringDictionaryProxy(key, true);
+  const auto generation = proxy->getGeneration();
+  return generation > 0 && proxy->getIdOfString(*str) >= 0;
+}
+
 bool can_try_join_projection(const RelAlgExecutionUnit& unit,
-                             const ExecutionOptions& eo) {
+                             const ExecutionOptions& eo,
+                             Executor* executor) {
   // Streaming Top-N can cut rows inside the kernel. Only multi-key ORDER BY
   // defers LIMIT to executeSort; reject pre-truncated scans and OFFSET too.
   const auto& sort = unit.sort_info;
@@ -6064,6 +6094,7 @@ bool can_try_join_projection(const RelAlgExecutionUnit& unit,
   // An INNER level excludes the kernel-per-fragment SEMI/ANTI scan-limit
   // rewrite. The other retry uses per-device counts, cleared for this trial.
   bool has_inner = false;
+  bool has_dictionary_filter = false;
   for (const auto& join : unit.join_quals) {
     has_inner |= join.type == JoinType::INNER;
     if ((join.type != JoinType::INNER && join.type != JoinType::SEMI) ||
@@ -6072,8 +6103,16 @@ bool can_try_join_projection(const RelAlgExecutionUnit& unit,
     }
     for (const auto& qual : join.quals) {
       const auto cmp = dynamic_cast<const Analyzer::BinOper*>(qual.get());
-      if (!cmp || cmp->get_optype() != kEQ || cmp->get_qualifier() != kONE ||
-          !repeatable_join_operand(cmp->get_left_operand()) ||
+      if (!cmp || cmp->get_optype() != kEQ || cmp->get_qualifier() != kONE) {
+        return false;
+      }
+      // Keep admission to one stored literal per projection, not combinations
+      // of literals across multiple dictionaries.
+      if (!has_dictionary_filter && repeatable_dictionary_equality(*cmp, executor)) {
+        has_dictionary_filter = true;
+        continue;
+      }
+      if (!repeatable_join_operand(cmp->get_left_operand()) ||
           !repeatable_join_operand(cmp->get_right_operand())) {
         return false;
       }
@@ -6508,7 +6547,7 @@ ExecutionResult RelAlgExecutor::executeWorkUnit(
         size_t guess = 0;
         if (g_enable_filtered_count_cache && g_enable_result_reduction_pipeline &&
             co.device_type == ExecutorDeviceType::GPU && !render_info &&
-            eo.allow_multifrag && can_try_join_projection(ra_exe_unit, eo)) {
+            eo.allow_multifrag && can_try_join_projection(ra_exe_unit, eo, executor_)) {
           guess_key.emplace(
               ra_exe_unit,
               "join-projection|" +
