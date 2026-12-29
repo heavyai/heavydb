@@ -7,6 +7,10 @@
 
 #include "DataMgr/AbstractBuffer.h"
 #include "DataMgr/Allocators/CudaAllocator.h"
+#ifdef HAVE_CUDA
+#include "DataMgr/BufferMgr/BufferMgr.h"
+#include "QueryEngine/JoinHashTable/Runtime/GpuPairJoinFilter.h"
+#endif
 #include "QueryEngine/JoinHashTable/HashJoin.h"
 #include "QueryEngine/JoinHashTable/HashTable.h"
 
@@ -61,7 +65,8 @@ class BaselineHashTable : public HashTable {
                     BaselineHashTableEntryInfo hash_table_entry_info,
                     size_t max_slab_size,
                     Data_Namespace::DataMgr* data_mgr = nullptr,
-                    const int device_id = -1)
+                    const int device_id = -1,
+                    const size_t gpu_pair_filter_probes = 0)
       : memory_level_(memory_level)
       , hash_table_entry_info_(hash_table_entry_info)
       , data_mgr_(data_mgr)
@@ -70,8 +75,29 @@ class BaselineHashTable : public HashTable {
     if (memory_level_ == Data_Namespace::GPU_LEVEL) {
 #ifdef HAVE_CUDA
       CHECK(data_mgr_);
-      gpu_hash_table_buff_ =
-          CudaAllocator::allocGpuAbstractBuffer(data_mgr_, hash_table_size, device_id_);
+      // Keep the filter with its table, outside the logical rows copied from CPU.
+      // The probe can address it from the table argument without pointer literals.
+      if (gpu_pair_filter_probes && getLayout() == HashType::OneToOne &&
+          hash_table_entry_info.getNumJoinKeys() == 2 &&
+          hash_table_entry_info.getJoinKeysSize() == sizeof(int64_t)) {
+        const auto words =
+            gpu_pair_filter::word_count(getEntryCount(), gpu_pair_filter_probes);
+        const size_t bytes = words * sizeof(uint32_t);
+        if (words && hash_table_size <= max_slab_size &&
+            bytes <= max_slab_size - hash_table_size) {
+          try {
+            gpu_hash_table_buff_ = CudaAllocator::allocGpuAbstractBuffer(
+                data_mgr_, hash_table_size + bytes, device_id_);
+            gpu_pair_filter_words_ = words;
+          } catch (const OutOfMemory&) {
+            VLOG(1) << "Insufficient space for optional GPU pair filter";
+          }
+        }
+      }
+      if (!gpu_hash_table_buff_) {
+        gpu_hash_table_buff_ =
+            CudaAllocator::allocGpuAbstractBuffer(data_mgr_, hash_table_size, device_id_);
+      }
 #else
       UNREACHABLE();
 #endif
@@ -102,6 +128,10 @@ class BaselineHashTable : public HashTable {
 
   int8_t* getGpuBuffer() const override {
     return gpu_hash_table_buff_ ? gpu_hash_table_buff_->getMemoryPtr() : nullptr;
+  }
+
+  uint32_t gpuPairFilterWords() const {
+    return gpu_pair_filter_words_;
   }
 
   size_t getHashTableBufferSize(const ExecutorDeviceType device_type) const override {
@@ -152,6 +182,7 @@ class BaselineHashTable : public HashTable {
  private:
   int32_t* cpu_hash_table_buff_{nullptr};
   Data_Namespace::AbstractBuffer* gpu_hash_table_buff_{nullptr};
+  uint32_t gpu_pair_filter_words_{0};
 
   MemoryLevel memory_level_;
   BaselineHashTableEntryInfo hash_table_entry_info_;

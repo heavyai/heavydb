@@ -262,6 +262,9 @@ void fill_one_to_many_baseline_hash_table_on_device(int32_t* buff,
 class BaselineJoinHashTableBuilder {
  public:
   BaselineJoinHashTableBuilder() = default;
+  explicit BaselineJoinHashTableBuilder(size_t gpu_pair_filter_probes)
+      : gpu_pair_filter_probes_(gpu_pair_filter_probes) {}
+
   template <class KEY_HANDLER>
   int initHashTableOnCpu(KEY_HANDLER* key_handler,
                          const CompositeKeyInfo& composite_key_info,
@@ -512,11 +515,15 @@ class BaselineJoinHashTableBuilder {
       throw JoinHashTableTooBig(hash_table_size, executor->maxGpuSlabSize());
     }
 
-    hash_table_ = std::make_unique<BaselineHashTable>(MemoryLevel::GPU_LEVEL,
-                                                      hash_table_entry_info,
-                                                      executor->maxGpuSlabSize(),
-                                                      executor->getDataMgr(),
-                                                      device_id);
+    hash_table_ = std::make_unique<BaselineHashTable>(
+        MemoryLevel::GPU_LEVEL,
+        hash_table_entry_info,
+        executor->maxGpuSlabSize(),
+        executor->getDataMgr(),
+        device_id,
+        query_hint.isHintRegistered(QueryHint::kMaxJoinHashTableSize)
+            ? 0
+            : gpu_pair_filter_probes_);
 #else
     UNREACHABLE();
 #endif
@@ -694,5 +701,6 @@ class BaselineJoinHashTableBuilder {
 
  private:
   std::unique_ptr<BaselineHashTable> hash_table_;
+  size_t gpu_pair_filter_probes_{0};
   HashType layout_;
 };

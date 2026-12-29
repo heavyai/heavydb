@@ -51,6 +51,7 @@ using QR = QueryRunner::QueryRunner;
 
 extern bool g_allow_cpu_retry;
 extern bool g_allow_query_step_cpu_retry;
+extern bool g_enable_gpu_pair_join_filter;
 extern bool g_enable_result_reduction_pipeline;
 extern bool g_from_table_reordering;
 extern unsigned g_trivial_loop_join_threshold;
@@ -263,6 +264,57 @@ TEST_F(Build, RankedPayloadReservesTheEmptyRowId) {
 }
 
 #ifdef HAVE_CUDA
+TEST_F(Build, GpuPairFilterLayoutAndContents) {
+  if (!QR::get()->gpusPresent()) {
+    GTEST_SKIP() << "No GPU available";
+  }
+  auto executor = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID);
+  if (!executor->isDevicesToUseInitialized()) {
+    executor->mockDeviceIdSelectionLogicToOnlyUseSingleDevice();
+  }
+  executor->initializeCudaAllocator();
+  auto allocator = executor->getCudaAllocator(0);
+  constexpr size_t probes = 1u << 20;
+  constexpr size_t slots = 8;
+  const BaselineHashTableEntryInfo info(slots, 4, 4, 2, 8, HashType::OneToOne);
+  const auto bytes = info.computeHashTableSize();
+  EXPECT_EQ(0u, gpu_pair_filter::word_count(0, probes));
+  EXPECT_EQ(0u, gpu_pair_filter::word_count(slots, probes - 1));
+  EXPECT_EQ(0u, gpu_pair_filter::word_count(probes / 32 + 1, probes));
+  EXPECT_EQ(0u, gpu_pair_filter::word_count((1u << 22) + 1, UINT64_MAX));
+  EXPECT_EQ(gpu_pair_filter::kMaxWords,
+            gpu_pair_filter::word_count(1u << 22, UINT64_MAX));
+  BaselineHashTable no_room(
+      MemoryLevel::GPU_LEVEL, info, bytes, executor->getDataMgr(), 0, probes);
+  EXPECT_EQ(0u, no_room.gpuPairFilterWords());
+  BaselineHashTable table(MemoryLevel::GPU_LEVEL,
+                          info,
+                          executor->maxGpuSlabSize(),
+                          executor->getDataMgr(),
+                          0,
+                          probes);
+  ASSERT_EQ(4u, table.gpuPairFilterWords());
+  EXPECT_EQ(bytes, table.getHashTableBufferSize(ExecutorDeviceType::GPU));
+  std::vector<int64_t> rows(slots * 3, std::numeric_limits<int64_t>::max());
+  std::array<uint32_t, 4> expected{};
+  for (int64_t i = 0; i < 4; ++i) {
+    const uint64_t a = rows[3 * i] = i - 2;
+    const uint64_t b = rows[3 * i + 1] = (i + 1) << 34;
+    rows[3 * i + 2] = i;
+    const uint32_t hash = uint32_t(a ^ (a >> 32)) * gpu_pair_filter::kFirst ^
+                          uint32_t(b ^ (b >> 32)) * gpu_pair_filter::kSecond;
+    expected[(hash >> 13) % 4] |= 1u << ((hash >> 8) % 32);
+  }
+  auto* data = table.getGpuBuffer();
+  allocator->copyToDevice(data, rows.data(), bytes, "test pair keys");
+  allocator->setDeviceMem(data + bytes, 0xff, sizeof(expected));
+  gpu_pair_filter::build(
+      data, slots, table.gpuPairFilterWords(), allocator->getCudaStream());
+  std::array<uint32_t, 4> actual{};
+  allocator->copyFromDevice(actual.data(), data + bytes, sizeof(actual), "pair filter");
+  EXPECT_EQ(expected, actual);
+}
+
 TEST_F(Build, EmptyGpuBaselineTableInitializesAllocatedSlots) {
   if (!QR::get()->gpusPresent()) {
     GTEST_SKIP() << "No GPU available";
@@ -1476,6 +1528,76 @@ TEST(JoinColumnFetch, PhysicalAndGroupedBuilds) {
     }
   }
 }
+
+#ifdef HAVE_CUDA
+TEST_F(MultiFragmentTest, GpuPairFilterPreservesExactJoin) {
+  const auto qr = QR::get();
+  if (!qr->gpusPresent()) {
+    GTEST_SKIP() << "No GPU available";
+  }
+  ScopeGuard restore = [filter = g_enable_gpu_pair_join_filter,
+                        reorder = g_from_table_reordering,
+                        threshold = g_trivial_loop_join_threshold,
+                        retry = g_allow_cpu_retry,
+                        step_retry = g_allow_query_step_cpu_retry] {
+    g_enable_gpu_pair_join_filter = filter;
+    g_from_table_reordering = reorder;
+    g_trivial_loop_join_threshold = threshold;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step_retry;
+  };
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = false;
+  g_from_table_reordering = false;
+  g_trivial_loop_join_threshold = 1;
+  auto drop = [&] {
+    qr->runDDLStatement("DROP TABLE IF EXISTS pair_probe;");
+    qr->runDDLStatement("DROP TABLE IF EXISTS pair_build;");
+  };
+  drop();
+  ScopeGuard cleanup = drop;
+  qr->runDDLStatement(
+      "CREATE TABLE pair_probe(x BIGINT,y BIGINT) WITH (fragment_size=524288);");
+  qr->runDDLStatement("CREATE TABLE pair_build(x BIGINT,y BIGINT,v INT);");
+  const int64_t copies =
+      (1 << 17) * qr->getCatalog()->getDataMgr().getCudaMgr()->getDeviceCount();
+  TempFile csv;
+  for (int64_t i = 0; i < copies; ++i) {
+    // The second and third pairs hash exactly like (123,11) after folding.
+    csv << "123,11\n4294967418,11\n123,4294967306\n-1,0\n-4294967297,0\n"
+           "0,-1\nNULL,1\n2,NULL\n";
+  }
+  csv.close();
+  qr->runDDLStatement("COPY pair_probe FROM '" + csv.path() +
+                      "' WITH (header='false', nulls='NULL');");
+  qr->runSQL(
+      "INSERT INTO pair_build VALUES (123,11,12),(-1,0,34),(0,-1,56),"
+      "(null,1,78),(2,null,90),(-4294967297,0,13);",
+      ExecutorDeviceType::CPU);
+  const auto check = [&](bool left, int64_t matches, int64_t sum) {
+    const auto dt = ExecutorDeviceType::GPU;
+    for (bool enabled : {false, true}) {
+      g_enable_gpu_pair_join_filter = enabled;
+      SCOPED_TRACE(enabled);
+      const auto rows = qr->runSQL(
+          std::string("SELECT COUNT(*), COUNT(b.v), SUM(b.v) FROM pair_probe p ") +
+              (left ? "LEFT" : "INNER") + " JOIN pair_build b ON p.x=b.x AND p.y=b.y;",
+          dt,
+          true,
+          false);
+      ASSERT_EQ(dt, rows->getDeviceType());
+      const auto row = rows->getNextRow(true, false);
+      ASSERT_EQ(3u, row.size());
+      EXPECT_EQ(copies * (left ? 8 : matches), v<int64_t>(row[0]));
+      EXPECT_EQ(copies * matches, v<int64_t>(row[1]));
+      EXPECT_EQ(copies * sum, v<int64_t>(row[2]));
+    }
+  };
+  check(false, 4, 115);
+  check(true, 4, 115);
+  qr->runSQL("INSERT INTO pair_build VALUES (123,11,18);", ExecutorDeviceType::CPU);
+  check(false, 5, 133);
+}
+#endif
 
 TEST_F(Other, Regression) {
   sql(R"(

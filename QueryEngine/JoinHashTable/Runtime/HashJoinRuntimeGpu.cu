@@ -4,12 +4,52 @@
  */
 
 #include "HashJoinRuntime.cpp"
+#include "GpuPairJoinFilter.h"
 
 #include <cuda.h>
+#include <stdexcept>
 #include <thrust/device_ptr.h>
 #include <thrust/scan.h>
 
 #define checkCudaErrors(err) CHECK_EQ(err, cudaSuccess)
+
+namespace gpu_pair_filter {
+namespace {
+__global__ void build_pair_filter(const int64_t* rows,
+                                  uint32_t slots,
+                                  uint32_t* words,
+                                  uint32_t word_mask) {
+  const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= slots || rows[3 * i] == SUFFIX(get_invalid_key)<int64_t>()) {
+    return;
+  }
+  // One-to-one rows contain two normalized keys followed by the row id.
+  const auto a = static_cast<uint64_t>(rows[3 * i]);
+  const auto b = static_cast<uint64_t>(rows[3 * i + 1]);
+  const auto hash = (uint32_t(a ^ (a >> 32)) * kFirst) ^
+                    (uint32_t(b ^ (b >> 32)) * kSecond);
+  atomicOr(&words[(hash >> kWordShift) & word_mask],
+           1u << ((hash >> kBitShift) & 31));
+}
+}  // namespace
+
+void build(int8_t* table, uint32_t slots, uint32_t count, CUstream stream) {
+  auto* words = reinterpret_cast<uint32_t*>(table + slots * 3 * sizeof(int64_t));
+  auto err = cudaMemsetAsync(words, 0, count * sizeof(uint32_t), stream);
+  if (err == cudaSuccess) {
+    build_pair_filter<<<(slots + 255) / 256, 256, 0, stream>>>(
+        reinterpret_cast<const int64_t*>(table), slots, words, count - 1);
+    err = cudaGetLastError();
+    const auto completed = cudaStreamSynchronize(stream);
+    if (err == cudaSuccess) {
+      err = completed;
+    }
+  }
+  if (err != cudaSuccess) {
+    throw std::runtime_error(cudaGetErrorString(err));
+  }
+}
+}  // namespace gpu_pair_filter
 
 template <typename F, typename... ARGS>
 void cuda_kernel_launch_wrapper(F func, CUstream cuda_stream, ARGS&&... args) {
