@@ -43,6 +43,8 @@
 #include "Shared/InlineNullValues.h"
 #include "StringDictionary/StringDictionary.h"
 
+extern bool g_enable_ranked_bitmap_date_filter;
+
 std::unique_ptr<HashtableRecycler> RankedBitmapJoinHashTable::hash_table_cache_ =
     std::make_unique<HashtableRecycler>(CacheItemType::RANKED_BITMAP_HT,
                                         DataRecyclerUtil::MAX_GPU_CACHE_DEVICE_COUNT);
@@ -1584,10 +1586,32 @@ std::shared_ptr<RankedBitmapJoinHashTable> RankedBitmapJoinHashTable::getInstanc
       !cache_key_info.key.empty() &&
       std::all_of(
           device_ids.begin(), device_ids.end(), DataRecyclerUtil::supportsGpuOrdinal);
-  const auto global_cache_key = can_use_global_gpu_cache
-                                    ? hash_ranked_bitmap_cache_key(cache_key_info.key)
-                                    : EMPTY_HASHED_PLAN_DAG_KEY;
+  std::optional<HashtableCacheMetaInfo> cache_meta;
+  auto global_cache_key = EMPTY_HASHED_PLAN_DAG_KEY;
   if (can_use_global_gpu_cache) {
+    const auto table = inner_col->getTableKey();
+    const auto& filter = join_hash_table->build_side_filter_;
+    if (g_enable_ranked_bitmap_date_filter && table.table_id > 0 &&
+        (!filter || filter->column->get_type_info().is_date_in_days())) {
+      // One slot per build table and device. The query-local cache still
+      // uses the full key including bounds.
+      const auto slot = hash_ranked_bitmap_cache_key(
+          "ranked-date-slot:v1|" + std::to_string(table.db_id) + ":" +
+          std::to_string(table.table_id));
+      if (filter) {
+        global_cache_key = slot;
+        cache_meta.emplace().ranked_date_key = cache_key_info.key;
+      } else {
+        // An unfiltered lookup supersedes the optional date-specific index.
+        for (const auto device_id : device_ids) {
+          hash_table_cache_->discardRankedDateSlot(
+              slot, gpu_cache_device_identifier(device_id));
+        }
+      }
+    }
+    if (!cache_meta) {
+      global_cache_key = hash_ranked_bitmap_cache_key(cache_key_info.key);
+    }
     bool found_all_devices = true;
     std::map<int, std::shared_ptr<HashTable>> cached_hash_tables;
     HashType cached_hash_type = HashType::OneToOne;
@@ -1595,11 +1619,16 @@ std::shared_ptr<RankedBitmapJoinHashTable> RankedBitmapJoinHashTable::getInstanc
       auto cached_hash_table =
           hash_table_cache_->getItemFromCache(global_cache_key,
                                               CacheItemType::RANKED_BITMAP_HT,
-                                              gpu_cache_device_identifier(device_id));
+                                              gpu_cache_device_identifier(device_id),
+                                              cache_meta);
       auto ranked_hash_table =
           std::dynamic_pointer_cast<RankedBitmapHashTable>(cached_hash_table);
       if (!ranked_hash_table) {
         found_all_devices = false;
+        if (cache_meta) {
+          // Drop stale ranges on the other devices before starting the build.
+          continue;
+        }
         break;
       }
       cached_hash_type = ranked_hash_table->getLayout();
@@ -1624,7 +1653,8 @@ std::shared_ptr<RankedBitmapJoinHashTable> RankedBitmapJoinHashTable::getInstanc
           CacheItemType::RANKED_BITMAP_HT,
           gpu_cache_device_identifier(device_id),
           hash_table->getHashTableBufferSize(ExecutorDeviceType::GPU),
-          0);
+          0,
+          cache_meta);
     }
   }
   if (!cache_key_info.key.empty() && row_set_mem_owner) {

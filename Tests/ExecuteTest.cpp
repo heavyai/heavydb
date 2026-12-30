@@ -56,6 +56,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <future>
 #include <map>
 #include <numeric>
 #include <random>
@@ -88,6 +89,7 @@ extern unsigned g_trivial_loop_join_threshold;
 extern bool g_enable_bbox_intersect_hashjoin;
 extern bool g_enable_bitmap_hashjoin;
 extern bool g_enable_ranked_bitmap_hashjoin;
+extern bool g_enable_ranked_bitmap_date_filter;
 extern bool g_enable_partitioned_baseline_gpu_reduction;
 extern double g_gpu_mem_limit_percent;
 extern size_t g_parallel_top_min;
@@ -18183,6 +18185,193 @@ TEST_F(Select, RankedBitmapDisjunctionKeepsResidualAndSeparatesBounds) {
     check(disjunction, {{1, 1}, {1, 1}, {2, 2}, {3, 3}, {6, 1}});
     EXPECT_EQ(entries(), unfiltered);
   }
+}
+
+TEST_F(Select, RankedBitmapDateSlotIsolation) {
+  // Exercise the recycler with CPU-owned tables, including in non-CUDA builds.
+  constexpr auto cpu = ExecutorDeviceType::CPU;
+  constexpr auto type = CacheItemType::RANKED_BITMAP_HT;
+  auto a = std::make_shared<RankedBitmapHashTable>(cpu, 32, 32, 4096);
+  auto b = std::make_shared<RankedBitmapHashTable>(cpu, 32, 32, 4096);
+  const auto bytes = a->getHashTableBufferSize(cpu);
+  HashtableRecycler cache(type, 1);
+  cache.setTotalCacheSize(type, bytes);
+  HashtableCacheMetaInfo first, second;
+  first.ranked_date_key = "first";
+  second.ranked_date_key = "second";
+  cache.putItemToCache(123, a, type, 1, bytes, 0);
+  cache.putItemToCache(456, b, type, 1, bytes, 0, second);
+  EXPECT_FALSE(cache.getItemFromCache(456, type, 1, second));
+  EXPECT_FALSE(cache.getItemFromCache(123, type, 1, first));
+  cache.discardRankedDateSlot(123, 1);
+  EXPECT_EQ(cache.getItemFromCache(123, type, 1), a);
+  cache.clearCache();
+
+  // Concurrent fills may miss or lose admission, never return the other range.
+  const auto access = [&](int offset) {
+    for (int i = 0; i < 200; ++i) {
+      const bool use_first = (i + offset) % 2 == 0;
+      const auto& meta = use_first ? first : second;
+      const auto& expected = use_first ? a : b;
+      if (const auto hit = cache.getItemFromCache(123, type, 1, meta)) {
+        if (hit != expected) {
+          return false;
+        }
+      } else {
+        cache.putItemToCache(123, expected, type, 1, bytes, 0, meta);
+      }
+    }
+    return true;
+  };
+  auto other = std::async(std::launch::async, access, 1);
+  EXPECT_TRUE(access(0));
+  EXPECT_TRUE(other.get());
+  EXPECT_EQ(cache.getCurrentCacheSizeForDevice(type, 1), bytes);
+  cache.discardRankedDateSlot(123, 1);
+  EXPECT_EQ(cache.getCurrentCacheSizeForDevice(type, 1), 0u);
+}
+
+TEST_F(Select, RankedBitmapDateBoundsSeparateBuilds) {
+  SKIP_WITH_TEMP_TABLES();
+  constexpr auto gpu = ExecutorDeviceType::GPU;
+  constexpr auto cpu = ExecutorDeviceType::CPU;
+  SKIP_NO_GPU_P(gpu);
+  RankedBitmapHashJoinTestMode ranked;
+  ExperimentalConstraintTrustTestMode trust(false, true);
+  ScopeGuard restore = [date = g_enable_ranked_bitmap_date_filter,
+                        retry = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry,
+                        results = g_use_query_resultset_cache] {
+    g_enable_ranked_bitmap_date_filter = date;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step;
+    g_use_query_resultset_cache = results;
+  };
+  g_allow_cpu_retry = g_allow_query_step_cpu_retry = g_use_query_resultset_cache = false;
+  const auto drop = [] {
+    run_ddl_statement("DROP TABLE IF EXISTS rb_date_outer;");
+    run_ddl_statement("DROP TABLE IF EXISTS rb_date_inner;");
+  };
+  drop();
+  ScopeGuard cleanup = drop;
+  run_ddl_statement("CREATE TABLE rb_date_outer(k INT NOT NULL, id INT);");
+  run_ddl_statement(
+      "CREATE TABLE rb_date_inner(k INT NOT NULL, d DATE ENCODING DAYS(32), "
+      "s DATE ENCODING DAYS(16), v INT, PRIMARY KEY(k)) WITH (fragment_size=2);");
+  run_multiple_agg(
+      "INSERT INTO rb_date_outer VALUES "
+      "(1,11),(2,21),(2,22),(3,31),(4,41),(5,51),(6,61),(7,71);",
+      cpu);
+  run_multiple_agg(
+      "INSERT INTO rb_date_inner VALUES "
+      "(1,'1969-12-30','1970-01-01',1),(2,'1969-12-31','1969-12-30',2),"
+      "(3,'1970-01-01','1969-12-31',3),(4,NULL,NULL,4),"
+      "(5,'1970-01-02','1970-01-02',5);",
+      cpu);
+  const auto check = [&](const std::string& predicate,
+                         const std::vector<std::vector<int64_t>>& expected) {
+    SCOPED_TRACE(predicate);
+    assertInt64RowSetEqual(
+        run_multiple_agg("SELECT p.id,b.v FROM rb_date_outer p JOIN rb_date_inner b "
+                         "ON p.k=b.k WHERE " +
+                             predicate + ";",
+                         gpu),
+        expected);
+  };
+  const auto entries = [] {
+    return QR::get()->getNumberOfCachedItem(QueryRunner::CacheItemStatus::CLEAN_ONLY,
+                                            CacheItemType::RANKED_BITMAP_HT);
+  };
+  const std::string range = "b.d>=DATE '1969-12-31' AND b.d<DATE '1970-01-02'";
+  ASSERT_EQ(entries(), 0u);
+  g_enable_ranked_bitmap_date_filter = false;
+  check(range, {{21, 2}, {22, 2}, {31, 3}});
+  const auto count = entries();
+  ASSERT_GT(count, 0u);
+  g_enable_ranked_bitmap_date_filter = true;
+  check("b.d>=DATE '1969-01-01' AND b.d<DATE '1971-01-01'",
+        {{11, 1}, {21, 2}, {22, 2}, {31, 3}, {51, 5}});
+  EXPECT_EQ(entries(), 2 * count);
+  check(range, {{21, 2}, {22, 2}, {31, 3}});
+  EXPECT_EQ(entries(), 2 * count);
+  auto* cache = RankedBitmapJoinHashTable::getHashTableCache();
+  constexpr auto type = CacheItemType::RANKED_BITMAP_HT;
+  const auto date_table = [cache]() -> std::shared_ptr<HashTable> {
+    for (int device = 1; device <= DataRecyclerUtil::MAX_GPU_CACHE_DEVICE_COUNT;
+         ++device) {
+      std::set<QueryPlanHash> visited;
+      while (true) {
+        const auto [key, table, meta] =
+            cache->getCachedHashtableWithoutCacheKey(visited, type, device);
+        if (!table) {
+          break;
+        }
+        if (meta && !meta->ranked_date_key.empty()) {
+          return table;
+        }
+        visited.insert(key);
+      }
+    }
+    return nullptr;
+  };
+  auto held = date_table();
+  ASSERT_TRUE(held);
+  check(range, {{21, 2}, {22, 2}, {31, 3}});
+  EXPECT_EQ(held, date_table());
+  std::weak_ptr<HashTable> old = held;
+  check("b.d>=DATE '1970-01-01' AND b.d<DATE '1970-01-02'", {{31, 3}});
+  EXPECT_EQ(entries(), 2 * count);
+  EXPECT_NE(held, date_table());
+  // Another owner must remain safe across replacement, then release.
+  EXPECT_FALSE(old.expired());
+  held.reset();
+  EXPECT_TRUE(old.expired());
+  check("b.d>=DATE '1969-12-31' AND b.d<DATE '1970-01-01'", {{21, 2}, {22, 2}});
+  EXPECT_EQ(entries(), 2 * count);
+  check("b.s>=DATE '1969-12-31' AND b.s<DATE '1970-01-02'", {{11, 1}, {31, 3}});
+  EXPECT_EQ(entries(), 2 * count);
+  check(range, {{21, 2}, {22, 2}, {31, 3}});
+  EXPECT_EQ(entries(), 2 * count);
+  old = date_table();
+  ASSERT_FALSE(old.expired());
+  check("b.d>=DATE '1970-01-01'", {{31, 3}, {51, 5}});
+  EXPECT_TRUE(old.expired());
+  check("b.d<DATE '1970-01-01'", {{11, 1}, {21, 2}, {22, 2}});
+  EXPECT_EQ(entries(), count);
+  check("b.d>=DATE '1970-01-01' AND " + range, {{31, 3}});
+  check(range + " AND b.d>=DATE '1970-01-01'", {{31, 3}});
+  assertInt64RowSetEqual(
+      run_multiple_agg("SELECT p.id,b.v,c.v FROM rb_date_outer p "
+                       "JOIN rb_date_inner b ON p.k=b.k "
+                       "JOIN rb_date_inner c ON p.k=c.k WHERE " +
+                           range +
+                           " AND c.d>=DATE '1970-01-01' AND c.d<DATE '1970-01-03';",
+                       gpu),
+      {{31, 3, 3}});
+  check("b.d>DATE '1969-12-31' AND b.d<=DATE '1970-01-02'", {{31, 3}, {51, 5}});
+  check(range + " AND b.s<DATE '1969-12-31'", {{21, 2}, {22, 2}});
+  check(range + " AND b.v>2", {{31, 3}});
+  check("(" + range + ") OR p.id=41", {{21, 2}, {22, 2}, {31, 3}, {41, 4}});
+  check("b.d>=DATE '1970-01-02' AND b.d<DATE '1969-12-31'", {});
+  check(range, {{21, 2}, {22, 2}, {31, 3}});
+  run_multiple_agg("UPDATE rb_date_inner SET d=DATE '1970-01-01' WHERE k=1;", cpu);
+  EXPECT_EQ(entries(), 0u);
+  check(range, {{11, 1}, {21, 2}, {22, 2}, {31, 3}});
+  old = date_table();
+  ASSERT_FALSE(old.expired());
+  QR::get()->clearGpuMemory();
+  EXPECT_TRUE(old.expired());
+  EXPECT_EQ(QR::get()->getNumberOfCachedItem(QueryRunner::CacheItemStatus::ALL, type),
+            0u);
+  run_multiple_agg("UPDATE rb_date_inner SET d=DATE '1901-12-13' WHERE k=1;", cpu);
+  check("b.d>=DATE '1901-12-13' AND b.d<DATE '1901-12-14'", {{11, 1}});
+  run_multiple_agg("UPDATE rb_date_inner SET d=DATE '1969-12-30' WHERE k=1;", cpu);
+  ExperimentalConstraintTrustTestMode untrusted(false, false);
+  run_multiple_agg("INSERT INTO rb_date_inner VALUES (2,'1970-01-01',NULL,9);", cpu);
+  RankedBitmapJoinHashTable::invalidateCache();
+  check(range, {{21, 2}, {22, 2}, {21, 9}, {22, 9}, {31, 3}});
+  check("b.d>=DATE '1970-01-01' AND b.d<DATE '1970-01-02'", {{21, 9}, {22, 9}, {31, 3}});
+  EXPECT_EQ(entries(), count);
 }
 
 TEST_F(Select, RankedBitmapJoinPreservesDuplicateAndFilteredBuildRows) {
