@@ -37,10 +37,13 @@
 #include "QueryEngine/JoinHashTable/Runtime/HashJoinRuntime.h"
 #include "QueryEngine/QueryEngine.h"
 #include "QueryEngine/QueryPlanDagCache.h"
+#include "QueryEngine/RelAlgOptimizer.h"
 #include "QueryEngine/RuntimeFunctions.h"
 #include "QueryEngine/enums.h"
 #include "Shared/InlineNullValues.h"
 #include "StringDictionary/StringDictionary.h"
+
+extern bool g_enable_ranked_bitmap_date_filter;
 
 std::unique_ptr<HashtableRecycler> RankedBitmapJoinHashTable::hash_table_cache_ =
     std::make_unique<HashtableRecycler>(CacheItemType::RANKED_BITMAP_HT,
@@ -433,6 +436,46 @@ bool same_build_side_filter_column(const Analyzer::ColumnVar& lhs,
          lhs.get_type_info() == rhs.get_type_info();
 }
 
+// A necessary condition can prune the build, but cannot replace the residual OR.
+std::optional<BuildSideFilterCandidate> implied_upper_bound(
+    const std::shared_ptr<Analyzer::Expr>& expr,
+    const Analyzer::ColumnVar* inner_col,
+    const unsigned depth = 0) {
+  const auto op = dynamic_cast<const Analyzer::BinOper*>(expr.get());
+  // Give up on deeply nested expressions rather than growing the planner stack.
+  if (!op || op->get_qualifier() != kONE || depth >= 64) {
+    return std::nullopt;
+  }
+  if (op->get_optype() == kAND || op->get_optype() == kOR) {
+    auto left = implied_upper_bound(op->get_own_left_operand(), inner_col, depth + 1);
+    if (op->get_optype() == kAND) {
+      return left
+                 ? left
+                 : implied_upper_bound(op->get_own_right_operand(), inner_col, depth + 1);
+    }
+    if (!left) {
+      return std::nullopt;
+    }
+    auto right = implied_upper_bound(op->get_own_right_operand(), inner_col, depth + 1);
+    if (!right || !same_build_side_filter_column(*left->column, *right->column)) {
+      return std::nullopt;
+    }
+    return left->value >= right->value ? left : right;
+  }
+  if (op->get_optype() != kLE && op->get_optype() != kGE) {
+    return std::nullopt;
+  }
+  auto bound = build_side_filter_candidate(expr, inner_col);
+  if (!bound || bound->op != kLE || !bound->column->get_type_info().is_integer() ||
+      bound->column->get_type_info().get_compression() != kENCODING_NONE ||
+      dynamic_cast<const Analyzer::Var*>(bound->column.get()) ||
+      op->get_left_operand()->get_type_info().get_type() !=
+          op->get_right_operand()->get_type_info().get_type()) {
+    return std::nullopt;
+  }
+  return bound;
+}
+
 bool update_lower_bound(RankedBitmapJoinHashTable::BuildSideFilter& filter,
                         const int64_t value,
                         const bool inclusive) {
@@ -513,6 +556,32 @@ build_ranked_bitmap_build_side_filter(
     filter = std::move(updated_filter);
     pushed_down_build_quals.push_back(candidate->qual);
   }
+  if (!filter && g_enable_experimental_query_rewrites &&
+      inner_col->getTableKey().table_id > 0) {
+    for (const auto& qual : build_side_quals) {
+      const auto op = dynamic_cast<const Analyzer::BinOper*>(qual.get());
+      if (!op || op->get_optype() != kOR) {
+        continue;
+      }
+      if (auto bound = implied_upper_bound(qual, inner_col)) {
+        // Filtered payloads require unique keys. Leave one-to-many builds
+        // alone instead of repeatedly failing and falling back to another layout.
+        if (!base_columns_contain_unique_key({inner_col})) {
+          break;
+        }
+        const auto cd = get_column_descriptor_maybe(bound->column->getColumnKey());
+        if (!cd || cd->isVirtualCol || cd->isGeoPhyCol ||
+            bound->value == std::numeric_limits<int64_t>::max()) {
+          continue;
+        }
+        // Do not mark the OR as pushed down: the probe must still check every arm.
+        filter = RankedBitmapJoinHashTable::BuildSideFilter{bound->column};
+        update_upper_bound(*filter, bound->value, true);
+        filter->preserve_integer_min = cd->columnType.get_notnull();
+        break;
+      }
+    }
+  }
   return filter;
 }
 
@@ -532,6 +601,9 @@ std::string ranked_bitmap_filter_cache_key(
       << ",upper_enabled:" << build_side_filter->has_upper_bound
       << ",upper_inclusive:" << build_side_filter->upper_bound_inclusive
       << ",upper:" << build_side_filter->upper_bound;
+  if (build_side_filter->preserve_integer_min) {
+    oss << ",preserve_integer_min";
+  }
   return oss.str();
 }
 
@@ -1514,10 +1586,32 @@ std::shared_ptr<RankedBitmapJoinHashTable> RankedBitmapJoinHashTable::getInstanc
       !cache_key_info.key.empty() &&
       std::all_of(
           device_ids.begin(), device_ids.end(), DataRecyclerUtil::supportsGpuOrdinal);
-  const auto global_cache_key = can_use_global_gpu_cache
-                                    ? hash_ranked_bitmap_cache_key(cache_key_info.key)
-                                    : EMPTY_HASHED_PLAN_DAG_KEY;
+  std::optional<HashtableCacheMetaInfo> cache_meta;
+  auto global_cache_key = EMPTY_HASHED_PLAN_DAG_KEY;
   if (can_use_global_gpu_cache) {
+    const auto table = inner_col->getTableKey();
+    const auto& filter = join_hash_table->build_side_filter_;
+    if (g_enable_ranked_bitmap_date_filter && table.table_id > 0 &&
+        (!filter || filter->column->get_type_info().is_date_in_days())) {
+      // One slot per build table and device. The query-local cache still
+      // uses the full key including bounds.
+      const auto slot = hash_ranked_bitmap_cache_key(
+          "ranked-date-slot:v1|" + std::to_string(table.db_id) + ":" +
+          std::to_string(table.table_id));
+      if (filter) {
+        global_cache_key = slot;
+        cache_meta.emplace().ranked_date_key = cache_key_info.key;
+      } else {
+        // An unfiltered lookup supersedes the optional date-specific index.
+        for (const auto device_id : device_ids) {
+          hash_table_cache_->discardRankedDateSlot(
+              slot, gpu_cache_device_identifier(device_id));
+        }
+      }
+    }
+    if (!cache_meta) {
+      global_cache_key = hash_ranked_bitmap_cache_key(cache_key_info.key);
+    }
     bool found_all_devices = true;
     std::map<int, std::shared_ptr<HashTable>> cached_hash_tables;
     HashType cached_hash_type = HashType::OneToOne;
@@ -1525,11 +1619,16 @@ std::shared_ptr<RankedBitmapJoinHashTable> RankedBitmapJoinHashTable::getInstanc
       auto cached_hash_table =
           hash_table_cache_->getItemFromCache(global_cache_key,
                                               CacheItemType::RANKED_BITMAP_HT,
-                                              gpu_cache_device_identifier(device_id));
+                                              gpu_cache_device_identifier(device_id),
+                                              cache_meta);
       auto ranked_hash_table =
           std::dynamic_pointer_cast<RankedBitmapHashTable>(cached_hash_table);
       if (!ranked_hash_table) {
         found_all_devices = false;
+        if (cache_meta) {
+          // Drop stale ranges on the other devices before starting the build.
+          continue;
+        }
         break;
       }
       cached_hash_type = ranked_hash_table->getLayout();
@@ -1554,7 +1653,8 @@ std::shared_ptr<RankedBitmapJoinHashTable> RankedBitmapJoinHashTable::getInstanc
           CacheItemType::RANKED_BITMAP_HT,
           gpu_cache_device_identifier(device_id),
           hash_table->getHashTableBufferSize(ExecutorDeviceType::GPU),
-          0);
+          0,
+          cache_meta);
     }
   }
   if (!cache_key_info.key.empty() && row_set_mem_owner) {
@@ -1808,12 +1908,17 @@ void RankedBitmapJoinHashTable::reifyForDevice(
                                          preserve_result_set_fragment_offsets,
                                          physical_rowid_offsets);
     const auto& filter_ti = build_side_filter_->column->get_type_info();
+    // NOT NULL integers can use the storage null sentinel as data. For an
+    // inferred bound, choose a sentinel already excluded by the upper bound.
+    const auto null_value = build_side_filter_->preserve_integer_min
+                                ? std::numeric_limits<int64_t>::max()
+                                : inline_fixed_encoding_null_val(filter_ti);
     return JoinColumnFilter{true,
                             filter_column,
                             JoinColumnTypeInfo{static_cast<size_t>(filter_ti.get_size()),
                                                0,
                                                0,
-                                               inline_fixed_encoding_null_val(filter_ti),
+                                               null_value,
                                                false,
                                                0,
                                                get_join_column_type_kind(filter_ti)},

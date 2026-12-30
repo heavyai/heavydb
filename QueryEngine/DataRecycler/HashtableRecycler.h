@@ -20,6 +20,9 @@ struct BoundingBoxIntersectMetaInfo {
 struct HashtableCacheMetaInfo {
   std::optional<BoundingBoxIntersectMetaInfo> bbox_intersect_meta_info;
   std::optional<RegisteredQueryHint> registered_query_hint;
+  // A replaceable ranked slot is indexed by build table, not by range.
+  // Only its complete semantic key identifies a reusable table.
+  std::string ranked_date_key;
 
   HashtableCacheMetaInfo()
       : bbox_intersect_meta_info(std::nullopt), registered_query_hint(std::nullopt){};
@@ -71,6 +74,8 @@ class HashtableRecycler
   void initCache() override {}
 
   void clearCache() override;
+
+  void discardRankedDateSlot(QueryPlanHash key, DeviceIdentifier device_identifier);
 
   void markCachedItemAsDirty(size_t table_key,
                              std::unordered_set<QueryPlanHash>& key_set,

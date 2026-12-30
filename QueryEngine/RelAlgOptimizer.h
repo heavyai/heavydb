@@ -11,12 +11,19 @@
 #include <unordered_set>
 #include <vector>
 
+namespace Analyzer {
+class ColumnVar;
+}
+
 class RelAlgNode;
 class RexScalar;
 class RexSubQuery;
 
 extern bool g_enable_experimental_query_rewrites;
 extern bool g_trust_unenforced_table_constraints;
+
+bool base_columns_contain_unique_key(
+    const std::vector<const Analyzer::ColumnVar*>& columns);
 
 void project_logical_dictionary_join_keys(
     std::vector<std::shared_ptr<RelAlgNode>>& nodes);

@@ -20,6 +20,7 @@
 #include "QueryEngine/RangeTableIndexVisitor.h"
 
 #include <algorithm>
+#include <array>
 #include <boost/algorithm/string/predicate.hpp>
 #include <limits>
 #include <optional>
@@ -28,6 +29,7 @@
 
 extern bool g_enable_left_join_filter_hoisting;
 extern bool g_enable_ranked_bitmap_hashjoin;
+bool g_enable_ranked_bitmap_date_filter{false};
 
 namespace {
 
@@ -417,6 +419,83 @@ bool build_side_rowid_is_unreferenced(
     }
   }
   return true;
+}
+
+// The ranked bitmap's SmallDate iterator decodes DAYS to seconds, just
+// like the storage cast. Track the original predicate so only a bound
+// accepted by the actual hash table can be omitted from the probe.
+struct RankedDateBound {
+  const Analyzer::Expr* original{};
+  std::shared_ptr<Analyzer::Expr> decoded;
+};
+
+std::array<RankedDateBound, 2> ranked_date_range(const JoinCondition& join,
+                                                 const Analyzer::BinOper& key,
+                                                 const int inner_rte) {
+  if (join.type != JoinType::INNER || key.get_optype() != kEQ) {
+    return {};
+  }
+  auto* inner = dynamic_cast<const Analyzer::ColumnVar*>(key.get_right_operand());
+  auto* outer = dynamic_cast<const Analyzer::ColumnVar*>(key.get_left_operand());
+  if (!inner || !outer) {
+    return {};
+  }
+  if (outer->get_rte_idx() == inner_rte) {
+    std::swap(outer, inner);
+  }
+  if (inner->get_rte_idx() != inner_rte || outer->get_rte_idx() >= inner_rte ||
+      inner->getTableKey().table_id <= 0) {
+    return {};
+  }
+  std::array<RankedDateBound, 2> bounds{};
+  const Analyzer::ColumnVar* date = nullptr;
+  for (const auto& qual : join.quals) {
+    const auto* cmp = dynamic_cast<const Analyzer::BinOper*>(qual.get());
+    if (!cmp || cmp->get_qualifier() != kONE) {
+      continue;
+    }
+    const auto op = cmp->get_optype();
+    const bool lower = op == kGE || op == kGT;
+    if (!lower && op != kLT && op != kLE) {
+      continue;
+    }
+    const auto* cast = dynamic_cast<const Analyzer::UOper*>(cmp->get_left_operand());
+    const auto* bound = dynamic_cast<const Analyzer::Constant*>(cmp->get_right_operand());
+    if (!cast || cast->get_optype() != kCAST || !cast->get_type_info().is_date() ||
+        cast->get_type_info().get_compression() != kENCODING_NONE || !bound ||
+        bound->get_is_null() || !bound->get_type_info().is_date() ||
+        bound->get_type_info().get_compression() != kENCODING_NONE) {
+      continue;
+    }
+    const auto* col = dynamic_cast<const Analyzer::ColumnVar*>(cast->get_operand());
+    if (!col || dynamic_cast<const Analyzer::Var*>(col) ||
+        col->get_rte_idx() != inner_rte || col->getTableKey() != inner->getTableKey() ||
+        !col->get_type_info().is_date_in_days() ||
+        (date && col->getColumnKey() != date->getColumnKey())) {
+      continue;
+    }
+    const auto* cd = get_column_descriptor_maybe(col->getColumnKey());
+    if (!cd || cd->isVirtualCol || cd->isSystemCol ||
+        cd->columnType != col->get_type_info()) {
+      continue;
+    }
+    date = col;
+    bounds[lower ? 0 : 1] = {
+        cmp,
+        std::make_shared<Analyzer::BinOper>(cmp->get_type_info(),
+                                            false,
+                                            op,
+                                            kONE,
+                                            cast->get_own_operand(),
+                                            cmp->get_own_right_operand())};
+  }
+  // Don't build date-specific tables for one-sided ranges. The filtered
+  // payload layout also needs a unique inner key.
+  if (!bounds[0].original || !bounds[1].original ||
+      !base_columns_contain_unique_key({inner})) {
+    return {};
+  }
+  return bounds;
 }
 
 bool can_use_payload_free_unique_probe(
@@ -1505,6 +1584,7 @@ std::shared_ptr<HashJoin> Executor::buildCurrentLevelHashTable(
   std::shared_ptr<Analyzer::Expr> selected_hash_qual;
   bool has_equijoin_qual = false;
   std::list<std::shared_ptr<Analyzer::Expr>> build_side_quals;
+  std::array<RankedDateBound, 2> date_bounds{};
   bool has_pushed_down_build_quals = false;
   const auto memory_level = co.device_type == ExecutorDeviceType::GPU
                                 ? MemoryLevel::GPU_LEVEL
@@ -1560,6 +1640,21 @@ std::shared_ptr<HashJoin> Executor::buildCurrentLevelHashTable(
       build_side_quals.insert(
           build_side_quals.end(), ra_exe_unit.quals.begin(), ra_exe_unit.quals.end());
     }
+    const auto* ranked_quals = &build_side_quals;
+    std::list<std::shared_ptr<Analyzer::Expr>> with_dates;
+    date_bounds = {};
+    if (try_ranked && !payload_free_unique_probe && g_enable_ranked_bitmap_date_filter &&
+        !is_fallback_candidate && co.device_type == ExecutorDeviceType::GPU) {
+      date_bounds = ranked_date_range(
+          current_level_join_conditions, *qual_bin_oper, static_cast<int>(level_idx + 1));
+      if (date_bounds.front().original) {
+        with_dates = build_side_quals;
+        for (const auto& bound : date_bounds) {
+          with_dates.push_back(bound.decoded);
+        }
+        ranked_quals = &with_dates;
+      }
+    }
     auto hash_table_or_error =
         buildHashTableForQualifier(qual_bin_oper,
                                    query_infos,
@@ -1570,7 +1665,7 @@ std::shared_ptr<HashJoin> Executor::buildCurrentLevelHashTable(
                                    ra_exe_unit.hash_table_build_plan_dag,
                                    query_hint,
                                    ra_exe_unit.table_id_to_node_map,
-                                   build_side_quals,
+                                   *ranked_quals,
                                    payload_free_unique_probe);
     if (hash_table_or_error.hash_table) {
       current_level_hash_table = hash_table_or_error.hash_table;
@@ -1649,6 +1744,15 @@ std::shared_ptr<HashJoin> Executor::buildCurrentLevelHashTable(
     }
     if (has_pushed_down_build_quals &&
         current_level_hash_table->isBuildSideQualifierPushedDown(join_qual.get())) {
+      continue;
+    }
+    if (has_pushed_down_build_quals &&
+        std::any_of(date_bounds.begin(), date_bounds.end(), [&](const auto& bound) {
+          return bound.original == join_qual.get() &&
+                 current_level_hash_table->isBuildSideQualifierPushedDown(
+                     bound.decoded.get());
+        })) {
+      VLOG(1) << "Ranked bitmap applied DATE bound: " << join_qual->toString();
       continue;
     }
     // Only an INNER nested loop with a match callback has already evaluated

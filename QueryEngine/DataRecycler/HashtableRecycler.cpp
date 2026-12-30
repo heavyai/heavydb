@@ -5,8 +5,26 @@
 
 #include "HashtableRecycler.h"
 
+#include <string_view>
+
 extern bool g_is_test_env;
 extern bool g_enable_result_reduction_pipeline;
+
+namespace {
+std::string_view ranked_date_key(const std::optional<HashtableCacheMetaInfo>& meta) {
+  return meta ? std::string_view(meta->ranked_date_key) : std::string_view{};
+}
+}  // namespace
+
+void HashtableRecycler::discardRankedDateSlot(QueryPlanHash key,
+                                              DeviceIdentifier device_identifier) {
+  std::lock_guard<std::mutex> lock(getCacheLock());
+  const auto* item =
+      getCachedItem(key, RANKED_BITMAP_HT, device_identifier, lock, std::nullopt);
+  if (item && !ranked_date_key(item->meta_info).empty()) {
+    removeItemFromCache(key, RANKED_BITMAP_HT, device_identifier, lock);
+  }
+}
 
 bool HashtableRecycler::hasItemInCache(
     QueryPlanHash key,
@@ -18,7 +36,9 @@ bool HashtableRecycler::hasItemInCache(
       key == EMPTY_HASHED_PLAN_DAG_KEY) {
     return false;
   }
-  return bool(getCachedItem(key, item_type, device_identifier, lock, meta_info));
+  const auto* item = getCachedItem(key, item_type, device_identifier, lock, meta_info);
+  return item && (item_type != RANKED_BITMAP_HT ||
+                  ranked_date_key(item->meta_info) == ranked_date_key(meta_info));
 }
 
 std::shared_ptr<HashTable> HashtableRecycler::getItemFromCache(
@@ -36,6 +56,16 @@ std::shared_ptr<HashTable> HashtableRecycler::getItemFromCache(
     return nullptr;
   } else if (cached_item->isDirty()) {
     removeItemFromCache(key, item_type, device_identifier, lock, cached_item->meta_info);
+    return nullptr;
+  }
+  if (item_type == RANKED_BITMAP_HT &&
+      ranked_date_key(cached_item->meta_info) != ranked_date_key(meta_info)) {
+    // Release the old range before allocating its replacement. In-flight
+    // queries still own their references. Never evict a non-date collision.
+    if (!ranked_date_key(cached_item->meta_info).empty() &&
+        !ranked_date_key(meta_info).empty()) {
+      removeItemFromCache(key, item_type, device_identifier, lock);
+    }
     return nullptr;
   }
   cached_item->item_metric->incRefCount();
@@ -136,6 +166,10 @@ void HashtableRecycler::putItemToCache(QueryPlanHash key,
       LOG(INFO) << "Caching hash table fails: hash table is too large";
       return;
     } else if (cache_status == CacheAvailability::AVAILABLE_AFTER_CLEANUP) {
+      // A date-specific table must not displace reusable unfiltered tables.
+      if (item_type == RANKED_BITMAP_HT && !ranked_date_key(meta_info).empty()) {
+        return;
+      }
       // we need to clean up some cached hashtables to make a room to insert this
       // hashtable here we try to cache the new one anyway since we don't know the
       // importance of this hashtable yet and if it is not that frequently reused it is
