@@ -3976,21 +3976,23 @@ Executor::compileWorkUnit(const std::vector<InputTableInfo>& query_infos,
   const bool selected_dense_payload =
       can_use_gpu_selected_dense_aggregate_payload_fetch(ra_exe_unit, co);
   const bool use_selected_rowids = !is_group_by && selected_dense_payload;
-  auto [query_func, row_func_call] = is_group_by
-                                         ? query_group_by_template(cgen_state_->module_,
-                                                                   co.hoist_literals,
-                                                                   *query_mem_desc,
-                                                                   co.device_type,
-                                                                   ra_exe_unit.scan_limit,
-                                                                   gpu_smem_context)
-                                         : query_template(cgen_state_->module_,
-                                                          agg_slot_count,
-                                                          co.hoist_literals,
-                                                          !!ra_exe_unit.estimator,
-                                                          use_selected_rowids,
-                                                          gpu_smem_context,
-                                                          allow_scalar_shared_sum,
-                                                          target_infos);
+  auto [query_func, row_func_call] =
+      is_group_by ? query_group_by_template(
+                        cgen_state_->module_,
+                        co.hoist_literals,
+                        *query_mem_desc,
+                        co.device_type,
+                        ra_exe_unit.scan_limit,
+                        gpu_smem_context,
+                        is_gpu && !ra_exe_unit.estimator && ra_exe_unit.join_selection)
+                  : query_template(cgen_state_->module_,
+                                   agg_slot_count,
+                                   co.hoist_literals,
+                                   !!ra_exe_unit.estimator,
+                                   use_selected_rowids,
+                                   gpu_smem_context,
+                                   allow_scalar_shared_sum,
+                                   target_infos);
   bind_pos_placeholders("pos_start", true, query_func, cgen_state_->module_);
   bind_pos_placeholders("group_buff_idx", false, query_func, cgen_state_->module_);
   bind_pos_placeholders("pos_step", false, query_func, cgen_state_->module_);

@@ -49,6 +49,7 @@ extern bool g_use_table_device_offset;
 extern float g_fraction_code_cache_to_evict;
 extern bool g_cache_string_hash;
 extern bool g_enable_query_like_cache;
+extern bool g_enable_gpu_join_selection;
 extern bool g_enable_idp_temporary_users;
 extern bool g_enable_left_join_filter_hoisting;
 extern int64_t g_large_ndv_threshold;
@@ -985,6 +986,12 @@ void CommandLineOptions::fillOptions() {
           ->default_value(false)
           ->implicit_value(true),
       "Use deduplicated string-operation translation and tight output ID ranges.");
+  desc.add_options()(
+      "enable-gpu-join-selection",
+      po::value<bool>(&g_enable_gpu_join_selection)
+          ->default_value(false)
+          ->implicit_value(true),
+      "Use completed GPU key sets to preselect rows for downstream inner joins.");
   desc.add_options()(
       "enable-query-like-cache",
       po::value<bool>(&g_enable_query_like_cache)

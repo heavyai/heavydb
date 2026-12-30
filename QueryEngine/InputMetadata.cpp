@@ -6,6 +6,7 @@
 #include "InputMetadata.h"
 #include "ErrorHandling.h"
 #include "Execute.h"
+#include "GpuJoinSelection.h"
 #ifdef HAVE_CUDA
 #include "DeviceColumnarFragmentStats.h"
 #include "Shared/scope.h"
@@ -920,6 +921,28 @@ ChunkMetadataMap synthesize_metadata(const ResultSet* rows) {
 
   if (auto source_metadata = synthesize_lazy_fetch_source_metadata(rows)) {
     return *source_metadata;
+  }
+
+  // A dense key-only projection has no prepended group keys or empty slots.
+  // Read it directly instead of constructing a TargetValue for each key.
+  const auto& desc = rows->getQueryMemDesc();
+  if (g_enable_gpu_join_selection &&
+      desc.getQueryDescriptionType() == QueryDescriptionType::Projection &&
+      !desc.getGroupbyColCount() && rows->colCount() == 1 &&
+      rows->getDeviceType() == ExecutorDeviceType::CPU &&
+      rows->isPermutationBufferEmpty() && rows->isZeroCopyColumnarConversionPossible(0) &&
+      rows->entryCount() && rows->entryCount() == rows->rowCount()) {
+    const auto& ti = rows->getColType(0);
+    if (ti.get_type() == kBIGINT && ti.get_compression() == kENCODING_NONE &&
+        ti.get_notnull() &&
+        rows->getColumnarBufferSize(0) / sizeof(int64_t) == rows->entryCount()) {
+      const auto* keys = reinterpret_cast<const int64_t*>(rows->getColumnarBuffer(0));
+      const auto n = rows->entryCount();
+      auto encoder = std::unique_ptr<Encoder>(Encoder::Create(nullptr, ti));
+      encoder->updateStats(*std::min_element(keys, keys + n), false);
+      encoder->updateStats(*std::max_element(keys, keys + n), false);
+      return {{0, std::make_shared<ChunkMetadata>(encoder->getMetadata(ti))}};
+    }
   }
 
   // Create a vector of Encoder vectors for each worker.

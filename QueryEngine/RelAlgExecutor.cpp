@@ -8,6 +8,7 @@
 #include "DataMgr/ForeignStorage/ForeignStorageException.h"
 #include "DataMgr/ForeignStorage/FsiChunkUtils.h"
 #include "Fragmenter/InsertDataLoader.h"
+#include "GpuJoinSelection.h"
 #include "Parser/ParserNode.h"
 #include "QueryEngine/CalciteDeserializerUtils.h"
 #include "QueryEngine/CardinalityEstimator.h"
@@ -1813,6 +1814,10 @@ ExecutionResult RelAlgExecutor::executeRelAlgSeq(const RaExecutionSequence& seq,
                                                  const int64_t queue_time_ms,
                                                  const bool with_existing_temp_tables) {
   INJECT_TIMER(executeRelAlgSeq);
+  auto previous_selection = std::move(pending_join_selection_);
+  ScopeGuard restore_selection = [&] {
+    pending_join_selection_ = std::move(previous_selection);
+  };
   auto timer = DEBUG_TIMER(__func__);
   if (!with_existing_temp_tables) {
     decltype(temporary_tables_)().swap(temporary_tables_);
@@ -2676,6 +2681,31 @@ void RelAlgExecutor::executeRelAlgStep(const RaExecutionSequence& seq,
     } else if (compound->isUpdateViaSelect()) {
       executeUpdate(compound, co_copied, eo_copied, queue_time_ms);
     } else {
+#ifdef HAVE_CUDA
+      if (g_enable_gpu_join_selection && !pending_join_selection_ &&
+          materializes_for_later_step &&
+          co_copied.device_type == ExecutorDeviceType::GPU && !eo_copied.just_validate &&
+          !eo_copied.just_explain && !eo_copied.just_calcite_explain &&
+          !eo_copied.with_dynamic_watchdog && eo_copied.allow_local_distinct_planning &&
+          eo_copied.outer_fragment_indices.empty() && !eo_copied.keep_result &&
+          !eo_copied.find_push_down_candidates &&
+          (!query_dag_ || query_dag_->getQueryHints().empty()) &&
+          eo_copied.executor_type == ExecutorType::Native && !render_info &&
+          root_sort_info.order_entries.empty() && !root_sort_info.limit &&
+          !root_sort_info.offset && !seq.hasQueryStepForUnion() &&
+          seq.getSkippedQueryStepCacheKeys().empty()) {
+        if (auto plan = gpu_join_selection::match(seq, compound)) {
+          auto work = createCompoundWorkUnit(compound, root_sort_info, eo_copied);
+          if (auto keys = gpu_join_selection::produce(
+                  *plan, work.exe_unit, executor_, pending_join_selection_)) {
+            exec_desc.setResult({keys, compound->getOutputMetainfo()});
+            addTemporaryTable(
+                -compound->getId(), exec_desc.getResult().getDataPtr(), compound);
+            return;
+          }
+        }
+      }
+#endif
       const auto [next_filter_node, entry_filter] =
           compound->isAggregate()
               ? make_next_filter_for_aggregate(compound)
@@ -3544,6 +3574,12 @@ ExecutionResult RelAlgExecutor::executeCompound(
     const SortInfo& root_sort_info) {
   auto timer = DEBUG_TIMER(__func__);
   auto work_unit = createCompoundWorkUnit(compound, root_sort_info, eo);
+#ifdef HAVE_CUDA
+  if (pending_join_selection_ && co.device_type == ExecutorDeviceType::GPU) {
+    work_unit.exe_unit.join_selection =
+        gpu_join_selection::finish(pending_join_selection_, compound, work_unit.exe_unit);
+  }
+#endif
   work_unit.exe_unit.defer_sparse_baseline_append_compaction =
       deferred_sparse_baseline_filter != nullptr;
   work_unit.exe_unit.defer_gpu_baseline_hash_host_storage_before_copy =
