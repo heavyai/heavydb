@@ -28,6 +28,7 @@ std::tuple<llvm::Function*, llvm::CallInst*> query_group_by_template(
     const QueryMemoryDescriptor& query_mem_desc,
     const ExecutorDeviceType,
     const bool check_scan_limit,
-    const GpuSharedMemoryContext& gpu_smem_context);
+    const GpuSharedMemoryContext& gpu_smem_context,
+    bool use_join_selection = false);
 
 #endif  // QUERYENGINE_QUERYTEMPLATEGENERATOR_H

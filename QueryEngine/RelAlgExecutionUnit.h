@@ -174,6 +174,11 @@ struct JoinCondition {
 
 using JoinQualsPerNestingLevel = std::vector<JoinCondition>;
 
+namespace gpu_join_selection {
+struct Selection;
+struct Pending;
+}
+
 struct RelAlgExecutionUnit {
   std::vector<InputDescriptor> input_descs;
   std::list<std::shared_ptr<const InputColDescriptor>> input_col_descs;
@@ -204,6 +209,7 @@ struct RelAlgExecutionUnit {
   bool defer_gpu_baseline_hash_host_storage_before_copy{false};
   std::vector<int64_t> deferred_sparse_baseline_preserved_keys;
   std::vector<size_t> device_resident_output_column_indices;
+  std::shared_ptr<const gpu_join_selection::Selection> join_selection{};
 
   RelAlgExecutionUnit createNdvExecutionUnit(const int64_t range) const;
   RelAlgExecutionUnit createCountAllExecutionUnit(

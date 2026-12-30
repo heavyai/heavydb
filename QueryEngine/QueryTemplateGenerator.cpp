@@ -610,7 +610,8 @@ std::tuple<llvm::Function*, llvm::CallInst*> query_group_by_template(
     const QueryMemoryDescriptor& query_mem_desc,
     const ExecutorDeviceType device_type,
     const bool check_scan_limit,
-    const GpuSharedMemoryContext& gpu_smem_context) {
+    const GpuSharedMemoryContext& gpu_smem_context,
+    const bool use_join_selection) {
   if (gpu_smem_context.isSharedMemoryUsed()) {
     CHECK(device_type == ExecutorDeviceType::GPU);
   }
@@ -770,7 +771,17 @@ std::tuple<llvm::Function*, llvm::CallInst*> query_group_by_template(
   row_process_params.push_back(old_total_matched_ptr);
   row_process_params.push_back(max_matched_ptr);
   row_process_params.push_back(get_arg_by_name(query_func_ptr, "agg_init_val"));
-  row_process_params.push_back(pos);
+  // Only change the source offset, not the loop counter or warp synchronization.
+  // A rescheduled fragment may lack a selection. Never load through a null pointer.
+  Value* source_pos = pos;
+  if (use_join_selection) {
+    IRBuilder<> b(bb_forbody);
+    auto* ids = get_arg_by_name(query_func_ptr, "selected_rowids");
+    auto* selected = b.CreateIsNotNull(ids);
+    auto* ptr = b.CreateSelect(selected, b.CreateGEP(i64_type, ids, pos), row_count_ptr);
+    source_pos = b.CreateSelect(selected, b.CreateLoad(i64_type, ptr), pos);
+  }
+  row_process_params.push_back(source_pos);
   row_process_params.push_back(get_arg_by_name(query_func_ptr, "frag_row_off_ptr"));
   row_process_params.push_back(get_arg_by_name(query_func_ptr, "frag_id_ptr"));
   row_process_params.push_back(row_count_ptr);

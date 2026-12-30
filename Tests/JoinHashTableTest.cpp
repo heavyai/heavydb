@@ -10,6 +10,10 @@
 #include "QueryEngine/ColumnFetcher.h"
 #include "QueryEngine/DataRecycler/HashtableRecycler.h"
 #include "QueryEngine/Execute.h"
+#include "QueryEngine/GpuJoinSelection.h"
+#ifdef HAVE_CUDA
+#include "QueryEngine/GpuJoinSelectionKernels.h"
+#endif
 #include "QueryEngine/ExtensionFunctionsWhitelist.h"
 #include "QueryEngine/ExternalCacheInvalidators.h"
 #include "QueryEngine/JoinHashTable/BoundingBoxIntersectJoinHashTable.h"
@@ -64,6 +68,150 @@ ExecutorDeviceType g_device_type;
 class Build : public TestHelpers::TbbPrivateServerKiller {};
 class MultiFragmentTest : public TestHelpers::TbbPrivateServerKiller {};
 class Other : public TestHelpers::TbbPrivateServerKiller {};
+
+TEST_F(Build, JoinSelectionKeepsExactInnerJoinAndDateBounds) {
+  const auto qr = QR::get();
+  ScopeGuard restore = [old = g_enable_gpu_join_selection,
+                        pipeline = g_enable_result_reduction_pipeline,
+                        retry = g_allow_cpu_retry,
+                        step = g_allow_query_step_cpu_retry,
+                        reorder = g_from_table_reordering] {
+    g_enable_gpu_join_selection = old;
+    g_enable_result_reduction_pipeline = pipeline;
+    g_allow_cpu_retry = retry;
+    g_allow_query_step_cpu_retry = step;
+    g_from_table_reordering = reorder;
+  };
+  g_from_table_reordering = g_allow_cpu_retry = g_allow_query_step_cpu_retry = false;
+  g_enable_result_reduction_pipeline = true;
+  auto drop = [&] {
+    for (std::string name : {"js_key", "js_map", "js_fact"})
+      qr->runDDLStatement("DROP TABLE IF EXISTS " + name + ";");
+  };
+  drop();
+  ScopeGuard cleanup = drop;
+  qr->runDDLStatement(
+      "CREATE TABLE js_key(k BIGINT NOT NULL, name TEXT ENCODING DICT(32)) WITH "
+      "(fragment_size=4);");
+  qr->runDDLStatement(
+      "CREATE TABLE js_map(k BIGINT NOT NULL, s BIGINT NOT NULL, qty INT);");
+  qr->runDDLStatement(
+      "CREATE TABLE js_fact(k BIGINT NOT NULL,s BIGINT NOT NULL, qty BIGINT, d DATE "
+      "ENCODING DAYS(32)) WITH (fragment_size=4);");
+  auto insert = [&](const std::string& table, const std::string& rows) {
+    qr->runSQL("INSERT INTO " + table + " VALUES " + rows + ";", ExecutorDeviceType::CPU);
+  };
+  insert("js_key",
+         "(-8,'metal'),(12,'mint'),(90,'wood'),(77,NULL),(44,'marble'),(91,'peat'),(92,'"
+         "birch'),(93,'stone')");
+  insert("js_map", "(-8,1,4),(12,2,1),(12,2,5),(90,1,2),(44,3,7),(77,1,0)");
+  insert("js_fact",
+         "(-8,1,3,'2020-01-01'),(12,1,500,'2020-01-01'),(90,1,6,'2020-01-01'),"
+         "(44,3,100,'2021-01-01'),(12,2,11,'2020-12-31'),(12,2,25,NULL),"
+         "(77,1,19,'2020-01-01'),(44,3,8,'2019-12-31')");
+  using Rows = std::multiset<std::pair<int64_t, int64_t>>;
+  for (auto dt : {ExecutorDeviceType::CPU, ExecutorDeviceType::GPU}) {
+    if (dt == ExecutorDeviceType::GPU && !qr->gpusPresent()) {
+      continue;
+    }
+    auto run = [&](const std::string& pattern,
+                   const std::string& date,
+                   bool outer = false) {
+      const auto sql = std::string("SELECT f.k,SUM(f.qty) FROM js_fact f ") +
+                       (outer ? "LEFT " : "") +
+                       "JOIN (SELECT m.k,m.s,MAX(m.qty) AS payload FROM js_map m JOIN "
+                       "(SELECT DISTINCT k FROM js_key WHERE name LIKE '" +
+                       pattern +
+                       "') z ON m.k=z.k "
+                       "GROUP BY m.k,m.s) a ON f.k=a.k AND f.s=a.s "
+                       "WHERE f.d >= DATE '" +
+                       date +
+                       "' AND f.d < DATE '2021-01-01' "
+                       "GROUP BY f.k,f.s,a.payload;";
+      auto rs = qr->runSQL(sql, dt, true, false);
+      Rows rows;
+      for (size_t i = 0; i < rs->rowCount(); ++i) {
+        auto row = rs->getNextRow(true, false);
+        rows.emplace(v<int64_t>(row.at(0)), v<int64_t>(row.at(1)));
+      }
+      return rows;
+    };
+    for (bool enable : {false, true}) {
+      g_enable_gpu_join_selection = enable;
+      // Two candidate offsets in the first fragment exceed the one-slot
+      // budget. Retain both join keys even on the unfiltered retry.
+      EXPECT_EQ((Rows{{-8, 3}, {12, 11}}), run("m%", "2020-01-01"));
+      EXPECT_EQ((Rows{{-8, 3}}), run("me%", "2020-01-01"));
+      EXPECT_EQ((Rows{{90, 6}}), run("w%", "2020-01-01"));
+      EXPECT_EQ((Rows{{12, 11}}), run("m%", "2020-02-01"));
+      EXPECT_TRUE(run("no-match%", "2020-01-01").empty());
+      EXPECT_EQ((Rows{{-8, 3}, {12, 500}, {12, 11}, {77, 19}, {90, 6}}),
+                run("m%", "2020-01-01", true));
+    }
+    if (dt == ExecutorDeviceType::GPU) {
+      // A new matching key must be visible. The duplicate in a different
+      // fragment must not multiply the joined rows.
+      insert("js_key", "(90,'mahogany'),(12,'maple')");
+      for (int i = 0; i < 2; ++i) {
+        EXPECT_EQ((Rows{{-8, 3}, {12, 11}, {90, 6}}), run("m%", "2020-01-01"));
+      }
+    }
+  }
+}
+
+#ifdef HAVE_CUDA
+TEST_F(Build, JoinSelectionCheckedBitmapAndOverflow) {
+  if (!QR::get()->gpusPresent())
+    GTEST_SKIP() << "No GPU available";
+  using namespace gpu_join_selection;
+  auto* dm = Executor::getExecutor(Executor::UNITARY_EXECUTOR_ID)->getDataMgr();
+  dm->getCudaMgr()->setContext(0);
+  CudaAllocator alloc(dm, 0, nullptr);
+  auto upload = [&](const auto& in) {
+    auto* ptr = alloc.alloc(sizeof(in));
+    alloc.copyToDevice(ptr, in.data(), sizeof(in), "join selection test");
+    return ptr;
+  };
+  auto read = [&](auto& out, auto* p) {
+    alloc.copyFromDevice(out.data(), p, sizeof(out), "join selection test");
+  };
+  const std::array<int64_t, 6> keys{-7, -7, 25, -6, -5, 35};
+  const std::array<int32_t, 6> values{0, 0, 31, 1, INT32_MIN, 31};
+  Slice input{reinterpret_cast<int64_t*>(upload(keys)),
+              reinterpret_cast<int32_t*>(upload(values)),
+              6};
+  auto* matched = reinterpret_cast<int64_t*>(upload(std::array<int64_t, 2>{0, 31}));
+  auto* truth = reinterpret_cast<uint32_t*>(upload(std::array<uint32_t, 1>{0}));
+  dictionaryMask(truth, matched, 2, 32, nullptr);
+  auto* bits = reinterpret_cast<uint32_t*>(upload(std::array<uint32_t, 3>{}));
+  distinctKeys(bits, -7, 33, input, truth, 32, nullptr);
+  std::array<uint32_t, 3> marked{};
+  read(marked, bits);
+  EXPECT_EQ((std::array<uint32_t, 3>{1, 1, 1}), marked);
+  auto* buf = reinterpret_cast<uint32_t*>(upload(std::array<uint32_t, 3>{0, 0, 101}));
+  pack(bits, 2, buf, 1, nullptr);
+  read(marked, buf);
+  EXPECT_EQ(2u, marked[0]);
+  EXPECT_EQ(101u, marked[2]);
+  auto* slices = reinterpret_cast<Slice*>(upload(std::array<Slice, 1>{input}));
+  auto* count = reinterpret_cast<uint32_t*>(upload(std::array<uint32_t, 1>{}));
+  auto* offsets = reinterpret_cast<int64_t*>(upload(std::array<int64_t, 2>{-1, 99}));
+  selectRows(slices, 1, bits, uint64_t(-7), 33, 0, 31, 1, count, offsets, nullptr);
+  std::array<int64_t, 2> result{};
+  read(result, offsets);
+  std::array<uint32_t, 1> size{};
+  read(size, count);
+  EXPECT_EQ(2u, size[0]);
+  EXPECT_EQ(0, result[0]);
+  EXPECT_EQ(99, result[1]);
+  auto* merged = reinterpret_cast<uint32_t*>(upload(std::array<uint32_t, 3>{}));
+  auto* positions =
+      reinterpret_cast<uint32_t*>(upload(std::array<uint32_t, 3>{0, 32, 0}));
+  publish(merged, positions, 3, merged + 2, nullptr);
+  read(marked, merged);
+  EXPECT_EQ((std::array<uint32_t, 3>{1, 1, 1}), marked);
+}
+#endif
 
 TEST_F(Build, TemporaryProducerCacheLookupFollowsPipelinePolicy) {
   ScopeGuard restore = [pipeline = g_enable_result_reduction_pipeline] {

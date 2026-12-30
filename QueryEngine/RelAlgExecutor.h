@@ -459,6 +459,7 @@ class RelAlgExecutor : private StorageIOFacility {
   std::unique_ptr<RelAlgDag> query_dag_;
   std::shared_ptr<const query_state::QueryState> query_state_;
   TemporaryTables temporary_tables_;
+  std::shared_ptr<gpu_join_selection::Pending> pending_join_selection_;
   std::unordered_map<int, std::shared_ptr<const RelAlgNode>>
       temporary_table_source_nodes_;
   TemporaryTableSourceInfoMap temporary_table_source_info_;

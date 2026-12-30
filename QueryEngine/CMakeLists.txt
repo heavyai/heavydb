@@ -45,6 +45,7 @@ set(query_engine_source_files
   DeviceKernel.cpp
   EquiJoinCondition.cpp
   Execute.cpp
+  GpuJoinSelection.cpp
   ExecuteUpdate.cpp
   ExecutionKernel.cpp
   ExecutorDeviceType.cpp
@@ -195,6 +196,7 @@ set(query_engine_cuda_source_files
   ResultSetSortImpl.cu
   GpuInitGroups.cu
   GpuReductionKernels.cu
+  GpuJoinSelectionKernels.cu
   WindowGpu.cu
   JoinHashTable/Runtime/HashJoinRuntimeGpu.cu)
 

@@ -4,6 +4,7 @@
  */
 
 #include "QueryEngine/ExecutionKernel.h"
+#include "GpuJoinSelection.h"
 
 #include <algorithm>
 #include <mutex>
@@ -379,6 +380,14 @@ void ExecutionKernel::runImpl(Executor* executor,
     if (fetch_result->fragment_info.num_rows.empty()) {
       return;
     }
+#ifdef HAVE_CUDA
+    if (chosen_device_type == ExecutorDeviceType::GPU &&
+        ra_exe_unit_for_launch.join_selection && !ra_exe_unit_for_launch.estimator &&
+        !ra_exe_unit_for_launch.groupby_exprs.empty()) {
+      gpu_join_selection::bind(
+          *ra_exe_unit_for_launch.join_selection, chosen_device_id, *fetch_result);
+    }
+#endif
     // A per-query GPU time limit uses the module timer. Host reduction checks
     // the CPU deadline only with the global dynamic watchdog enabled.
     if (eo.with_dynamic_watchdog &&
