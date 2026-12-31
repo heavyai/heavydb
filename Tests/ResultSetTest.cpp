@@ -2506,6 +2506,7 @@ TEST(GpuGroupByCopyBack, SparseCompactAndDeferredDestinations) {
     unsigned blocks;
     size_t entries, host_bytes;
     bool pipeline, deferred, small_budget, expect_compact;
+    bool defer_siblings{false};
   };
   for (const auto c :
        {Case{"shared normal",
@@ -2535,8 +2536,17 @@ TEST(GpuGroupByCopyBack, SparseCompactAndDeferredDestinations) {
              false,
              false},
         Case{"retain device union", 2, 4, sizeof(int64_t), true, true, false, true},
-        Case{
-            "promote deferred sparse", 2, 4, sizeof(int64_t), true, true, true, false}}) {
+        Case{"promote deferred sparse", 2, 4, sizeof(int64_t), true, true, true, false},
+        Case{"one host result", 3, 4, sizeof(int64_t), true, true, false, true, true},
+        Case{"restore all blocks",
+             3,
+             4,
+             sizeof(int64_t),
+             true,
+             true,
+             true,
+             false,
+             true}}) {
     SCOPED_TRACE(c.name);
     const size_t stride = c.entries * row_bytes;
     g_enable_result_reduction_pipeline = c.pipeline;
@@ -2588,7 +2598,7 @@ TEST(GpuGroupByCopyBack, SparseCompactAndDeferredDestinations) {
     } alloc(&data_mgr, 0, stream);
     auto owner = std::make_shared<RowSetMemoryOwner>(Executor::getArenaBlockSize(),
                                                      Executor::UNITARY_EXECUTOR_ID);
-    std::vector<std::unique_ptr<ResultSet>> results;
+    std::vector<std::unique_ptr<ResultSet>> results(c.blocks * threads);
     std::vector<int64_t*> destinations(c.blocks * threads);
     std::vector<int64_t> input(c.blocks * c.entries * 2, 0);
     std::map<int64_t, int64_t> expected;
@@ -2603,6 +2613,9 @@ TEST(GpuGroupByCopyBack, SparseCompactAndDeferredDestinations) {
         ASSERT_NE(nullptr, count);
         ++*count;
         ++expected[key];
+      }
+      if (block && c.defer_siblings) {
+        continue;
       }
       auto rs = std::make_unique<ResultSet>(targets,
                                             std::vector<ColumnLazyFetchInfo>{},
@@ -2621,7 +2634,7 @@ TEST(GpuGroupByCopyBack, SparseCompactAndDeferredDestinations) {
       memset(host, 0, c.host_bytes);
       rs->allocateStorage(host, init, nullptr, c.host_bytes);
       destinations[block * threads] = reinterpret_cast<int64_t*>(host);
-      results.push_back(std::move(rs));
+      results[block * threads] = std::move(rs);
     }
     alloc.first = destinations.front();
     alloc.capacity = results.front()->getStorageBufferSizeBytes();
@@ -2657,22 +2670,32 @@ TEST(GpuGroupByCopyBack, SparseCompactAndDeferredDestinations) {
           if (!c.deferred || promoted || bytes != stride) {
             throw std::logic_error("Unexpected sparse host allocation");
           }
-          for (unsigned block = 0; block < c.blocks; ++block) {
-            destinations[block * threads] = reinterpret_cast<int64_t*>(
-                results[block]->replaceDeferredBufferForCopyBack(bytes));
-          }
+          ResultSet::prepareSparseGroupByBuffersForCopyBack(
+              results, destinations, threads, bytes);
           promoted = true;
           alloc.first = destinations.front();
           return alloc.capacity = results.front()->getStorageBufferSizeBytes();
         });
     EXPECT_EQ(c.small_budget, promoted);
     ASSERT_EQ(c.expect_compact, rows.has_value());
+    for (size_t i = 0; i < results.size(); ++i) {
+      if (i % threads) {
+        EXPECT_FALSE(results[i]);
+        EXPECT_EQ(nullptr, destinations[i]);
+      }
+    }
     EXPECT_EQ(!c.expect_compact, sparse_copy);
     ASSERT_EQ(c.expect_compact, compact_device != nullptr);
     if (!c.pipeline) {
       EXPECT_EQ(checkpoint, alloc.allocationCheckpoint());
     }
     if (rows) {
+      if (c.defer_siblings) {
+        for (unsigned block = 1; block < c.blocks; ++block) {
+          EXPECT_FALSE(results[block * threads]);
+          EXPECT_EQ(nullptr, destinations[block * threads]);
+        }
+      }
       ASSERT_EQ(expected.size(), *rows);
       std::vector<int64_t> retained(*rows * 2);
       if (c.deferred) {
@@ -2689,9 +2712,19 @@ TEST(GpuGroupByCopyBack, SparseCompactAndDeferredDestinations) {
       EXPECT_EQ(expected, actual);
     } else {
       for (unsigned block = 0; block < c.blocks; ++block) {
-        ASSERT_GE(results[block]->getStorageBufferSizeBytes(), stride);
+        const auto& result = results[block * threads];
+        ASSERT_TRUE(result);
+        EXPECT_EQ(init, result->getTargetInitVals());
+        EXPECT_EQ(owner, result->getRowSetMemOwner());
+        EXPECT_EQ(threads, result->getBlockSize());
+        EXPECT_EQ(c.blocks, result->getGridSize());
+        EXPECT_EQ(0, result->getDeviceId());
+        EXPECT_EQ(0, result->getThreadIdx());
+        EXPECT_EQ(c.entries, result->getQueryMemDesc().getEntryCount());
+        EXPECT_EQ(row_bytes, result->getQueryMemDesc().getRowSize());
+        ASSERT_GE(result->getStorageBufferSizeBytes(), stride);
         EXPECT_EQ(0,
-                  memcmp(results[block]->getStorage()->getUnderlyingBuffer(),
+                  memcmp(result->getStorage()->getUnderlyingBuffer(),
                          input.data() + block * c.entries * 2,
                          stride));
       }

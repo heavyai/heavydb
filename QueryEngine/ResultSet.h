@@ -369,6 +369,11 @@ class ResultSet {
   const ResultSetStorage* getStorage() const;
   size_t getStorageBufferSizeBytes() const { return storage_buffer_size_bytes_; }
   int8_t* replaceDeferredBufferForCopyBack(size_t required_bytes);
+  static void prepareSparseGroupByBuffersForCopyBack(
+      std::vector<std::unique_ptr<ResultSet>>& results,
+      std::vector<int64_t*>& buffers,
+      size_t block_size,
+      size_t required_bytes);
 
   size_t colCount() const;
 
@@ -881,6 +886,8 @@ class ResultSet {
                             T* output_ptr) const;
 
  private:
+  std::unique_ptr<ResultSet> makeSparseGroupByResultForCopyBack() const;
+
   enum class DeferredLazyFetchRowSelection { AllNonEmptyRows, OutputRows };
 
   void materializeDeferredLazyFetchColumnsForRows(

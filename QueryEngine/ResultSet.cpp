@@ -1150,6 +1150,69 @@ const ResultSetStorage* ResultSet::allocateStorage() const {
   return storage_.get();
 }
 
+void ResultSet::prepareSparseGroupByBuffersForCopyBack(
+    std::vector<std::unique_ptr<ResultSet>>& results,
+    std::vector<int64_t*>& buffers,
+    const size_t block_size,
+    const size_t required_bytes) {
+  CHECK_EQ(results.size(), buffers.size());
+  CHECK_GT(block_size, 0u);
+  CHECK(!results.empty());
+  CHECK(results.front());
+  // Promote the first block before using its new capacity for deferred siblings.
+  // Non-leader slots in a shared block stay null.
+  for (size_t i = 0; i < results.size(); ++i) {
+    if (results[i]) {
+      buffers[i] = reinterpret_cast<int64_t*>(
+          results[i]->replaceDeferredBufferForCopyBack(required_bytes));
+    } else if (i % block_size == 0) {
+      results[i] = results.front()->makeSparseGroupByResultForCopyBack();
+      buffers[i] =
+          reinterpret_cast<int64_t*>(results[i]->getStorage()->getUnderlyingBuffer());
+    }
+  }
+}
+
+std::unique_ptr<ResultSet> ResultSet::makeSparseGroupByResultForCopyBack() const {
+  CHECK(storage_);
+  CHECK(row_set_mem_owner_);
+  const auto required_bytes = storage_buffer_size_bytes_;
+  CHECK_GT(required_bytes, sizeof(int64_t));
+  CHECK(device_type_ == ExecutorDeviceType::GPU);
+  CHECK(query_mem_desc_.getQueryDescriptionType() ==
+        QueryDescriptionType::GroupByBaselineHash);
+  CHECK(!query_mem_desc_.hasVarlenOutput());
+  CHECK(!areAnyColumnsLazyFetched());
+  CHECK(appended_storage_.empty());
+  CHECK_EQ(col_buffers_.size(), size_t(1));
+  CHECK_EQ(col_buffer_layouts_.size(), size_t(1));
+  CHECK_EQ(frag_offsets_.size(), size_t(1));
+  CHECK_EQ(consistent_frag_sizes_.size(), size_t(1));
+  // Match the first block's input layout, not its data or its result state.
+  auto result = std::make_unique<ResultSet>(targets_,
+                                            lazy_fetch_info_,
+                                            col_buffers_.front(),
+                                            col_buffer_layouts_.front(),
+                                            frag_offsets_.front(),
+                                            consistent_frag_sizes_.front(),
+                                            device_type_,
+                                            device_id_,
+                                            thread_idx_,
+                                            query_mem_desc_,
+                                            row_set_mem_owner_,
+                                            block_size_,
+                                            grid_size_);
+  result->cuda_allocator_ = cuda_allocator_;
+  result->cuda_stream_ = cuda_stream_;
+  result->deferred_lazy_fetch_chunks_ = deferred_lazy_fetch_chunks_;
+  result->lazy_fetch_source_metadata_ = lazy_fetch_source_metadata_;
+  result->allocateStorage(row_set_mem_owner_->allocate(required_bytes, thread_idx_),
+                          getTargetInitVals(),
+                          storage_->varlen_output_info_,
+                          required_bytes);
+  return result;
+}
+
 int8_t* ResultSet::replaceDeferredBufferForCopyBack(const size_t required_bytes) {
   CHECK(storage_);
   CHECK(row_set_mem_owner_);

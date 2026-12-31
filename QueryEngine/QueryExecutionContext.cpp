@@ -195,7 +195,9 @@ ResultSetPtr QueryExecutionContext::getRowSet(
   const size_t group_by_output_buffers_size =
       group_by_buffers_size - (query_mem_desc.hasVarlenOutput() ? 1 : 0);
   for (size_t i = 0; i < group_by_output_buffers_size; i += step) {
-    results_per_sm.emplace_back(groupBufferToResults(i), std::vector<size_t>{});
+    auto result = groupBufferToResults(i);
+    CHECK(result);
+    results_per_sm.emplace_back(std::move(result), std::vector<size_t>{});
   }
   CHECK(device_type_ == ExecutorDeviceType::GPU);
   return executor_->reduceMultiDeviceResults(ra_exe_unit,
