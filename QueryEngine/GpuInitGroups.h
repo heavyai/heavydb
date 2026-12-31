@@ -96,6 +96,27 @@ void compact_baseline_hash_rows_on_device(const int8_t* groups_buffer,
                                           const size_t key_width,
                                           CUstream cuda_stream = 0);
 
+// A payload-free row of four 32-bit group keys, published in key order.
+struct DeviceGroupKeyColumns {
+  static constexpr size_t count = 4;
+  struct Column {
+    int8_t* buffer;
+    size_t width;
+    int64_t dict_entry_count;
+    int64_t source_null_val;
+    int64_t normalized_null_val;
+  } columns[count];
+};
+
+// The count includes every live row, even when capacity is insufficient.
+// The caller must verify it before publishing any column.
+void compact_group_key_columns_on_device(const int8_t* groups_buffer,
+                                         DeviceGroupKeyColumns output,
+                                         uint64_t* row_count,
+                                         size_t entry_count,
+                                         size_t capacity,
+                                         CUstream cuda_stream);
+
 void count_baseline_hash_partition_rows_on_device(const int8_t* groups_buffer,
                                                   uint64_t* partition_counts,
                                                   const size_t entry_count,
