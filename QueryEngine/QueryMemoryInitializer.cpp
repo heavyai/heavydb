@@ -675,7 +675,22 @@ QueryMemoryInitializer::QueryMemoryInitializer(
   // Multiple group-by-buffers should only be used on GPU,
   // whereas buffer reuse only is done on CPU
   CHECK(group_buffers_count <= 1 || !query_mem_desc.threadsCanReuseGroupByBuffers());
+  const bool defer_block_results =
+      defer_gpu_baseline_hash_host_storage_ && group_buffers_count > step &&
+      query_mem_desc.getQueryDescriptionType() ==
+          QueryDescriptionType::GroupByBaselineHash &&
+      query_mem_desc.threadsShareMemory() && !query_mem_desc.blocksShareMemory() &&
+      query_mem_desc.lazyInitGroups(device_type) && !query_mem_desc.useStreamingTopN() &&
+      !ra_exe_unit.use_bump_allocator && !ra_exe_unit.union_all && !sort_on_gpu &&
+      group_buffer_size > host_group_buffer_size;
   for (size_t i = 0; i < group_buffers_count; i += step) {
+    // A successful device reduction returns only the first ResultSet. Preserve
+    // the device launch geometry but defer the other wrappers until copy-back.
+    if (i && defer_block_results && !result_sets_.front()->areAnyColumnsLazyFetched()) {
+      group_by_buffers_.resize(group_buffers_count, nullptr);
+      result_sets_.resize(group_buffers_count);
+      break;
+    }
     auto group_by_info =
         alloc_group_by_buffer(host_group_buffer_size,
                               render_allocator_map,
@@ -2245,13 +2260,8 @@ void QueryMemoryInitializer::copyGroupByBuffersFromGpu(
       return host_capacity;
     }
     CHECK(!query_mem_desc.hasVarlenOutput());
-    CHECK_EQ(result_sets_.size(), group_by_buffers_.size());
-    for (size_t i = 0; i < result_sets_.size(); ++i) {
-      if (result_sets_[i]) {
-        group_by_buffers_[i] = reinterpret_cast<int64_t*>(
-            result_sets_[i]->replaceDeferredBufferForCopyBack(required_bytes));
-      }
-    }
+    ResultSet::prepareSparseGroupByBuffersForCopyBack(
+        result_sets_, group_by_buffers_, block_size_x, required_bytes);
     defer_gpu_baseline_hash_host_storage_ = false;
     return result_sets_.front()->getStorageBufferSizeBytes();
   };
