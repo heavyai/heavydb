@@ -17,6 +17,7 @@
 
 #include <cuda_runtime_api.h>
 
+#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -1571,6 +1572,91 @@ TEST(GpuResultReductionRuntime, BaselineHashPublishesRowsUnderContention) {
   for (size_t key = 0; key < source_entry_count; ++key) {
     ASSERT_EQ(static_cast<int64_t>(source_buffer_count),
               sums_by_key.at(static_cast<int64_t>(key)));
+  }
+}
+
+TEST(GpuResultReductionRuntime, CompactGroupKeyColumnsPreservesTuplesAndBounds) {
+  constexpr int32_t entries = 1031;
+  // Split the live data across the first and second grid strides. Block zero
+  // must reuse its scan storage with only seven lanes in the last tile.
+  constexpr size_t grid_stride = 65535 * 256;
+  constexpr size_t tail = 7;
+  constexpr size_t stride = entries + 1;
+  std::vector<int8_t> input(entries * 16);
+  RuntimeDeviceBuffer source((grid_stride + tail) * 16);
+  ASSERT_EQ(CUDA_SUCCESS,
+            cuMemsetD32(reinterpret_cast<CUdeviceptr>(source.ptr()),
+                        EMPTY_KEY_32,
+                        (grid_stride + tail) * 4));
+  RuntimeDeviceBuffer output(stride * 15);
+  RuntimeDeviceBuffer count(sizeof(uint64_t));
+  const auto absent = std::numeric_limits<int64_t>::min();
+  DeviceGroupKeyColumns columns{{{output.ptr(), 8, -1, absent, 0},
+                                 {output.ptr() + 8 * stride, 4, 13, absent, INT32_MIN},
+                                 {output.ptr() + 12 * stride, 2, -1, 17, INT16_MIN},
+                                 {output.ptr() + 14 * stride, 1, -1, 5, INT8_MIN}}};
+  compact_group_key_columns_on_device(
+      source.ptr(), columns, reinterpret_cast<uint64_t*>(count.ptr()), 0, 0, nullptr);
+  std::vector<int8_t> total(sizeof(uint64_t));
+  count.copyToHost(total);
+  ASSERT_EQ(0, read_i64(total.data(), 0));
+  for (const int32_t period : {0, 1, 3}) {
+    size_t expected = 0;
+    for (int32_t i = 0; i < entries; ++i) {
+      auto* row = input.data() + 16 * i;
+      const bool live = period && i % period == 0;
+      expected += live;
+      write_i32(row, 0, live ? i - 500 : EMPTY_KEY_32);
+      write_i32(row, 4, i % 19 - 2);
+      write_i32(row, 8, i % 31);
+      write_i32(row, 12, i % 11);
+    }
+    ASSERT_EQ(
+        cudaSuccess,
+        cudaMemcpy(
+            source.ptr(), input.data(), (entries - tail) * 16, cudaMemcpyHostToDevice));
+    ASSERT_EQ(cudaSuccess,
+              cudaMemcpy(source.ptr() + grid_stride * 16,
+                         input.data() + (entries - tail) * 16,
+                         tail * 16,
+                         cudaMemcpyHostToDevice));
+    for (const auto capacity : {expected, expected / 2, size_t(0)}) {
+      std::vector<int8_t> result(stride * 15, 42);
+      output.copyFromHost(result);
+      compact_group_key_columns_on_device(source.ptr(),
+                                          columns,
+                                          reinterpret_cast<uint64_t*>(count.ptr()),
+                                          grid_stride + tail,
+                                          capacity,
+                                          nullptr);
+      count.copyToHost(total);
+      ASSERT_EQ(static_cast<int64_t>(expected), read_i64(total.data(), 0));
+      output.copyToHost(result);
+      std::vector<bool> seen(entries);
+      for (size_t row = 0; row < capacity; ++row) {
+        const auto i = read_i64(result.data(), row * 8) + 500;
+        ASSERT_GE(i, 0);
+        ASSERT_LT(i, entries);
+        ASSERT_GT(period, 0);
+        ASSERT_EQ(0, i % period);
+        ASSERT_FALSE(seen[i]);
+        seen[i] = true;
+        const auto dict_id = i % 19 - 2;
+        EXPECT_EQ(dict_id < 0 || dict_id >= 13 ? INT32_MIN : dict_id,
+                  read_i32(result.data(), 8 * stride + row * 4));
+        int16_t value;
+        std::memcpy(&value, result.data() + 12 * stride + row * 2, sizeof(value));
+        EXPECT_EQ(i % 31 == 17 ? INT16_MIN : i % 31, value);
+        EXPECT_EQ(i % 11 == 5 ? INT8_MIN : i % 11, result[14 * stride + row]);
+      }
+      size_t offset = 0;
+      for (const auto& col : columns.columns) {
+        EXPECT_TRUE(std::all_of(result.begin() + offset + capacity * col.width,
+                                result.begin() + offset + stride * col.width,
+                                [](int8_t byte) { return byte == 42; }));
+        offset += stride * col.width;
+      }
+    }
   }
 }
 

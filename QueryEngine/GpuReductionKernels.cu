@@ -18,6 +18,7 @@
 #include <thrust/transform_reduce.h>
 #include <algorithm>
 #include <cfloat>
+#include <cub/block/block_scan.cuh>
 #include <limits>
 
 #define checkCudaErrors(err) CHECK_EQ(err, cudaSuccess)
@@ -924,6 +925,55 @@ __global__ void count_baseline_hash_rows_excluding_keys_kernel(
   }
 }
 
+__device__ int64_t normalize_column_value(const int64_t value,
+                                          const int64_t dict_entry_count,
+                                          const int64_t source_null_val,
+                                          const int64_t normalized_null_val) {
+  if ((source_null_val != kNoTranslatedGroupbyNull && value == source_null_val) ||
+      (dict_entry_count >= 0 && (value < 0 || value >= dict_entry_count))) {
+    return normalized_null_val;
+  }
+  return value;
+}
+
+__global__ void compact_group_key_columns_kernel(const int32_t* keys,
+                                                 DeviceGroupKeyColumns output,
+                                                 uint64_t* row_count,
+                                                 const size_t entry_count,
+                                                 const size_t capacity) {
+  using Scan = cub::BlockScan<unsigned, compact_block_size>;
+  __shared__ Scan::TempStorage scratch;
+  __shared__ unsigned long long block_start;
+  // Keep every lane in the scan, including the tail of the final tile.
+  for (size_t base = blockIdx.x * blockDim.x; base < entry_count;
+       base += gridDim.x * blockDim.x) {
+    const size_t i = base + threadIdx.x;
+    const auto offset = i * DeviceGroupKeyColumns::count;
+    const unsigned live = i < entry_count && keys[offset] != EMPTY_KEY_32;
+    unsigned index, count;
+    Scan(scratch).ExclusiveSum(live, index, count);
+    if (!threadIdx.x) {
+      block_start = count ? atomicAdd(reinterpret_cast<unsigned long long*>(row_count),
+                                      static_cast<unsigned long long>(count))
+                          : 0;
+    }
+    __syncthreads();
+    const auto row = block_start + index;
+    if (live && row < capacity) {
+#pragma unroll
+      for (size_t j = 0; j < DeviceGroupKeyColumns::count; ++j) {
+        const auto& col = output.columns[j];
+        const auto value = normalize_column_value(keys[offset + j],
+                                                  col.dict_entry_count,
+                                                  col.source_null_val,
+                                                  col.normalized_null_val);
+        write_device_int(col.buffer + row * col.width, col.width, value);
+      }
+    }
+    __syncthreads();
+  }
+}
+
 __global__ void compact_baseline_hash_rows_kernel(const int8_t* groups_buffer,
                                                   int8_t* compacted_buffer,
                                                   uint64_t* compacted_row_count,
@@ -1214,25 +1264,10 @@ __global__ void extract_fixed_width_column_from_rows_kernel(
         value = *reinterpret_cast<const int64_t*>(source);
         break;
     }
-    if (normalize_source_null && value == source_null_val) {
-      value = normalized_null_val;
-    } else if (normalize_dict_string_null && (value < 0 || value >= dict_entry_count)) {
-      value = normalized_null_val;
-    }
-    switch (output_width) {
-      case sizeof(int8_t):
-        *reinterpret_cast<int8_t*>(dest) = static_cast<int8_t>(value);
-        break;
-      case sizeof(int16_t):
-        *reinterpret_cast<int16_t*>(dest) = static_cast<int16_t>(value);
-        break;
-      case sizeof(int32_t):
-        *reinterpret_cast<int32_t*>(dest) = static_cast<int32_t>(value);
-        break;
-      case sizeof(int64_t):
-        *reinterpret_cast<int64_t*>(dest) = value;
-        break;
-    }
+    write_device_int(dest,
+                     output_width,
+                     normalize_column_value(
+                         value, dict_entry_count, source_null_val, normalized_null_val));
   }
 }
 
@@ -1419,6 +1454,38 @@ void compact_baseline_hash_rows_on_device(const int8_t* groups_buffer,
                                                      entry_count,
                                                      row_size,
                                                      key_width);
+  checkCudaErrors(cudaGetLastError());
+  checkCudaErrors(cudaStreamSynchronize(cuda_stream));
+}
+
+void compact_group_key_columns_on_device(const int8_t* groups_buffer,
+                                         DeviceGroupKeyColumns output,
+                                         uint64_t* row_count,
+                                         const size_t entry_count,
+                                         const size_t capacity,
+                                         CUstream cuda_stream) {
+  CHECK(groups_buffer);
+  CHECK(row_count);
+  CHECK_EQ(reinterpret_cast<uintptr_t>(groups_buffer) % alignof(int32_t), size_t(0));
+  CHECK_LE(entry_count,
+           std::numeric_limits<size_t>::max() /
+               (DeviceGroupKeyColumns::count * sizeof(int32_t)));
+  for (const auto& col : output.columns) {
+    CHECK(col.buffer);
+    CHECK(is_supported_int_width(col.width));
+    CHECK_EQ(reinterpret_cast<uintptr_t>(col.buffer) % col.width, size_t(0));
+    CHECK_LE(capacity, std::numeric_limits<size_t>::max() / col.width);
+  }
+  checkCudaErrors(cudaMemsetAsync(row_count, 0, sizeof(uint64_t), cuda_stream));
+  compact_group_key_columns_kernel<<<compact_grid_size(entry_count),
+                                     compact_block_size,
+                                     0,
+                                     cuda_stream>>>(
+      reinterpret_cast<const int32_t*>(groups_buffer),
+      output,
+      row_count,
+      entry_count,
+      capacity);
   checkCudaErrors(cudaGetLastError());
   checkCudaErrors(cudaStreamSynchronize(cuda_stream));
 }

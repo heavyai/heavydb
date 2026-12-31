@@ -2462,6 +2462,46 @@ std::vector<RowwiseColumnPublishSpec> collect_rowwise_column_publish_specs(
   return specs;
 }
 
+std::optional<DeviceGroupKeyColumns> try_allocate_compact_group_key_columns(
+    const ResultSet& first,
+    const size_t row_count,
+    CudaAllocator& allocator) {
+  const auto& desc = first.getQueryMemDesc();
+  constexpr auto keys = DeviceGroupKeyColumns::count;
+  constexpr size_t width = sizeof(int32_t);
+  if (desc.getQueryDescriptionType() != QueryDescriptionType::GroupByBaselineHash ||
+      desc.didOutputColumnar() || desc.hasKeylessHash() || first.colCount() != keys ||
+      desc.getGroupbyColCount() != keys || desc.getEffectiveKeyWidth() != width ||
+      desc.getRowSize() != keys * width ||
+      !all_output_columns_are_group_keys(desc, keys)) {
+    return std::nullopt;
+  }
+  const auto specs =
+      collect_rowwise_column_publish_specs(first, desc, keys * width, width);
+  if (specs.size() != keys) {
+    return std::nullopt;
+  }
+  DeviceGroupKeyColumns output{};
+  for (size_t i = 0; i < keys; ++i) {
+    const auto& spec = specs[i];
+    if (spec.column_idx != i || spec.source_offset != i * width ||
+        spec.source_width != width ||
+        !is_supported_int_publish_width(spec.output_width) ||
+        !checked_size_multiply(row_count, spec.output_width)) {
+      return std::nullopt;
+    }
+    output.columns[i] = {nullptr,
+                         spec.output_width,
+                         spec.dict_entry_count.value_or(-1),
+                         spec.source_null_val,
+                         spec.normalized_null_val};
+  }
+  for (auto& col : output.columns) {
+    col.buffer = allocator.alloc(row_count * col.width);
+  }
+  return output;
+}
+
 bool can_publish_all_group_by_device_columns_from_rowwise(
     const ResultSet& result_set,
     const QueryMemoryDescriptor& query_mem_desc) {
@@ -3431,16 +3471,32 @@ ResultSetPtr try_reduce_baseline_hash_result_sets_on_gpu(
   if (!compacted_buffer_bytes) {
     return nullptr;
   }
-  auto* compacted_buffer = compacted_buffer_allocator->alloc(*compacted_buffer_bytes);
+  // Keep the payload check independent of the row-fragment retention policy.
+  const auto direct_columns = publish_device_columns && slots->empty()
+                                  ? try_allocate_compact_group_key_columns(
+                                        first, compacted_row_count, *retained_allocator)
+                                  : std::nullopt;
+  auto* compacted_buffer =
+      direct_columns ? nullptr
+                     : compacted_buffer_allocator->alloc(*compacted_buffer_bytes);
   auto* compacted_row_count_device =
       reinterpret_cast<uint64_t*>(transient_allocator_ptr->alloc(sizeof(uint64_t)));
-  compact_baseline_hash_rows_on_device(destination_buffer,
-                                       compacted_buffer,
-                                       compacted_row_count_device,
-                                       *destination_entry_count,
-                                       row_size,
-                                       query_mem_desc.getEffectiveKeyWidth(),
-                                       cuda_stream);
+  if (direct_columns) {
+    compact_group_key_columns_on_device(destination_buffer,
+                                        *direct_columns,
+                                        compacted_row_count_device,
+                                        *destination_entry_count,
+                                        compacted_row_count,
+                                        cuda_stream);
+  } else {
+    compact_baseline_hash_rows_on_device(destination_buffer,
+                                         compacted_buffer,
+                                         compacted_row_count_device,
+                                         *destination_entry_count,
+                                         row_size,
+                                         query_mem_desc.getEffectiveKeyWidth(),
+                                         cuda_stream);
+  }
   uint64_t verified_row_count{0};
   transient_allocator_ptr->copyFromDevice(&verified_row_count,
                                           compacted_row_count_device,
@@ -3490,6 +3546,14 @@ ResultSetPtr try_reduce_baseline_hash_result_sets_on_gpu(
                                                      destination_device_id)) {
       reduced_result->markDeviceColumnarFragmentsCoverLogicalRows();
     }
+  } else if (direct_columns) {
+    for (size_t i = 0; i < DeviceGroupKeyColumns::count; ++i) {
+      reduced_result->addDeviceColumnarBufferFragment(i,
+                                                      destination_device_id,
+                                                      direct_columns->columns[i].buffer,
+                                                      compacted_row_count);
+    }
+    reduced_result->markDeviceColumnarFragmentsCoverLogicalRows();
   } else if (publish_device_columns) {
     const auto published =
         publish_group_by_device_columns_from_rowwise(*reduced_result,
@@ -3507,6 +3571,10 @@ ResultSetPtr try_reduce_baseline_hash_result_sets_on_gpu(
       reduced_result->canDeferDeviceColumnarCpuMaterialization();
   if (deferred_cpu_materialization) {
     reduced_result->markDeviceColumnarCpuStorageInvalid();
+  } else if (direct_columns) {
+    // Decline the reduction without committing the retained allocations.
+    VLOG(1) << "Cannot defer CPU materialization of compact group keys";
+    return nullptr;
   } else {
     compacted_buffer_allocator->copyFromDevice(compact_storage->getUnderlyingBuffer(),
                                                compacted_buffer,
