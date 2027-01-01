@@ -1402,8 +1402,12 @@ std::vector<llvm::Value*> CodeGenerator::codegenFunctionOperCastArgs(
     k: origin_arg_lvs counter, equal to orig_arg_lvs_index[i]
     ij: ext_func_args counter, equal to i + j
     dj: offset when UDF implementation first argument corresponds to return value
+    dm: offset when the implementation takes RowFunctionManager — the
+        generated call's LLVM signature is [buffer_ret?, mgr?, args...],
+        so param indices for the create*StructType lookups must skip it
    */
-  for (size_t i = 0, j = 0, dj = (func_ti.is_buffer() ? 1 : 0);
+  for (size_t i = 0, j = 0, dj = (func_ti.is_buffer() ? 1 : 0),
+             dm = (ext_func_sig->usesManager() ? 1 : 0);
        i < function_oper->getArity();
        ++i) {
     size_t k = orig_arg_lvs_index[i];
@@ -1424,7 +1428,7 @@ std::vector<llvm::Value*> CodeGenerator::codegenFunctionOperCastArgs(
           builder.CreateZExt(len_lv, get_int_type(64, cgen_state_->context_));
       auto padding = ll_int<int8_t>(0, cgen_state_->context_);
       codegenBufferArgs(ext_func_sig->getName(),
-                        ij + dj,
+                        ij + dj + dm,
                         string_buf_arg,
                         string_size_arg,
                         padding,
@@ -1478,7 +1482,7 @@ std::vector<llvm::Value*> CodeGenerator::codegenFunctionOperCastArgs(
                                             {orig_arg_lvs[k], posArg(arg)});
         }
         codegenBufferArgs(ext_func_sig->getName(),
-                          ij + dj,
+                          ij + dj + dm,
                           array_buf_arg,
                           array_size_arg,
                           array_null_arg,
@@ -1558,7 +1562,7 @@ std::vector<llvm::Value*> CodeGenerator::codegenFunctionOperCastArgs(
           if (arg_ti.get_type() == kPOINT) {
             CHECK_EQ(k, ij);
             codegenGeoPointArgs(ext_func_sig->getName(),
-                                ij + dj,
+                                ij + dj + dm,
                                 array_buf_arg,
                                 len_lv,
                                 compression_val,
@@ -1568,7 +1572,7 @@ std::vector<llvm::Value*> CodeGenerator::codegenFunctionOperCastArgs(
           } else if (arg_ti.get_type() == kMULTIPOINT) {
             CHECK_EQ(k, ij);
             codegenGeoMultiPointArgs(ext_func_sig->getName(),
-                                     ij + dj,
+                                     ij + dj + dm,
                                      array_buf_arg,
                                      len_lv,
                                      compression_val,
@@ -1578,7 +1582,7 @@ std::vector<llvm::Value*> CodeGenerator::codegenFunctionOperCastArgs(
           } else {
             CHECK_EQ(k, ij);
             codegenGeoLineStringArgs(ext_func_sig->getName(),
-                                     ij + dj,
+                                     ij + dj + dm,
                                      array_buf_arg,
                                      len_lv,
                                      compression_val,
@@ -1614,7 +1618,7 @@ std::vector<llvm::Value*> CodeGenerator::codegenFunctionOperCastArgs(
                                  /*cast_and_extend=*/false);
             CHECK_EQ(k, ij);
             codegenGeoMultiLineStringArgs(ext_func_sig->getName(),
-                                          ij + dj,
+                                          ij + dj + dm,
                                           multi_linestring_coords,
                                           len_lv,
                                           linestring_sizes,
@@ -1654,7 +1658,7 @@ std::vector<llvm::Value*> CodeGenerator::codegenFunctionOperCastArgs(
                                  /*cast_and_extend=*/false);
             CHECK_EQ(k, ij);
             codegenGeoPolygonArgs(ext_func_sig->getName(),
-                                  ij + dj,
+                                  ij + dj + dm,
                                   array_buf_arg,
                                   len_lv,
                                   ring_size_buff,
@@ -1700,7 +1704,7 @@ std::vector<llvm::Value*> CodeGenerator::codegenFunctionOperCastArgs(
                                  /*cast_and_extend=*/false);
             CHECK_EQ(k, ij);
             codegenGeoMultiPolygonArgs(ext_func_sig->getName(),
-                                       ij + dj,
+                                       ij + dj + dm,
                                        array_buf_arg,
                                        len_lv,
                                        ring_size_buff,
