@@ -50,8 +50,11 @@ uint64_t RenderResultProcessor::processExecuteQueryResults(
         break;
       }
       case RenderQuerySpecialtyType::kMesh2d: {
-        // Unreachable because all mesh2d rendering should be forced non-insitu
-        UNREACHABLE();
+        RUNTIME_EX_ASSERT(
+            raster_mesh_metadata,
+            "RasterMeshMetadata is null, Unable to process Mesh2d query results");
+        num_rows =
+            process_raster_mesh_in_situ(render_info, *raster_mesh_metadata);
         break;
       }
     }

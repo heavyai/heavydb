@@ -590,8 +590,8 @@ bool VulkanPlatform::isDeviceSuitable(const VulkanPhysicalDevice& device,
       break;
     case DeviceType::kCPU:
       // only support mesa-llvmpipe (lavapipe)
-      VLOG(1) << "  CPU rendering unsupported";
-      return false;
+      VLOG(1) << "  Accepting CPU Vulkan device (software rendering)";
+      break;
     case DeviceType::kVirtualGpu:
       VLOG(1) << "  Virtual GPUs unsupported";
       // unknown

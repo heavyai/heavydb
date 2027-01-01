@@ -64,6 +64,7 @@
 #endif
 #include "Shared/ArrowUtil.h"
 #include "Shared/DateTimeParser.h"
+#include "Shared/GridDetection.h"
 #include "Shared/StringTransform.h"
 #include "Shared/SysDefinitions.h"
 #include "Shared/file_path_util.h"
@@ -2419,6 +2420,13 @@ void DBHandler::get_internal_table_details(TTableDetails& _return,
       STDLOG(get_session_ptr(request_info.sessionId()), "table_name", table_name);
   stdlog.appendNameValuePairs("client", getConnectionInfo().toString());
   get_table_details_impl(_return, stdlog, table_name, include_system_columns, false);
+  // Run lazy grid detection but intentionally return the pre-update details:
+  // handing the caller a mutated table description mid-plan has been observed
+  // to break validation of the very query that triggered it (ambiguous-column
+  // errors from Calcite). The persisted descriptor is picked up by the next
+  // details fetch.
+  maybe_update_grid_metainfo(
+      get_session_ptr(request_info.sessionId()), table_name, {});
 }
 
 void DBHandler::get_internal_table_details_for_database(
@@ -2432,6 +2440,196 @@ void DBHandler::get_internal_table_details_for_database(
       STDLOG(get_session_ptr(request_info.sessionId()), "table_name", table_name);
   stdlog.appendNameValuePairs("client", getConnectionInfo().toString());
   get_table_details_impl(_return, stdlog, table_name, true, false, database_name);
+  // Same as above: do not re-fetch after storing a descriptor; mutating the
+  // returned details mid-plan breaks the in-flight query's validation.
+  maybe_update_grid_metainfo(
+      get_session_ptr(request_info.sessionId()), table_name, database_name);
+}
+
+bool DBHandler::maybe_update_grid_metainfo(
+    const std::shared_ptr<Catalog_Namespace::SessionInfo>& session_ptr,
+    const std::string& table_name,
+    const std::string& database_name) {
+  if (!session_ptr) {
+    VLOG(2) << "grid metainfo: no session for '" << table_name << "'";
+    return false;
+  }
+  auto cat = session_ptr->get_catalog_ptr();
+  if (!cat) {
+    VLOG(2) << "grid metainfo: no catalog for '" << table_name << "'";
+    return false;
+  }
+  // Detection samples through the session's own SQL context, so it can only run
+  // against the session's current database.
+  if (!database_name.empty() && database_name != cat->name()) {
+    VLOG(2) << "grid metainfo: database mismatch for '" << table_name << "' ("
+            << database_name << " vs " << cat->name() << ")";
+    return false;
+  }
+
+  std::string key_metainfo;
+  int32_t table_id = -1;
+  {
+    const auto td_with_lock =
+        lockmgr::TableSchemaLockContainer<lockmgr::ReadLock>::acquireTableDescriptor(
+            *cat, table_name, false);
+    const auto td = td_with_lock();
+    if (!td || td->isView || td->isForeignTable()) {
+      VLOG(2) << "grid metainfo: not a plain table '" << table_name << "'";
+      return false;
+    }
+    key_metainfo = td->keyMetainfo;
+    table_id = td->tableId;
+  }
+
+  const auto columns = cat->getAllColumnMetadataForTable(table_id, false, false, true);
+  const ColumnDescriptor* x_col = nullptr;
+  const ColumnDescriptor* y_col = nullptr;
+  for (const auto cd : columns) {
+    const std::string upper = to_upper(cd->columnName);
+    if (!x_col && upper == "RASTER_LON" && cd->columnType.get_type() == kDOUBLE) {
+      x_col = cd;
+    } else if (!y_col && upper == "RASTER_LAT" &&
+               cd->columnType.get_type() == kDOUBLE) {
+      y_col = cd;
+    }
+  }
+  const ColumnDescriptor* time_col = nullptr;
+  static const std::unordered_set<std::string> preferred_time_names{
+      "TIME", "TS", "TIMESTAMP", "DATETIME", "VALID_TIME", "INIT_TIME", "DATE"};
+  for (const auto cd : columns) {
+    if (!cd->columnType.is_time()) {
+      continue;
+    }
+    if (preferred_time_names.count(to_upper(cd->columnName))) {
+      time_col = cd;
+      break;
+    }
+    if (!time_col) {
+      time_col = cd;
+    }
+  }
+  if (!x_col || !y_col) {
+    VLOG(2) << "grid metainfo: no raster_lon/lat pair on '" << table_name << "'";
+    return false;
+  }
+
+  const int32_t table_epoch = cat->getTableEpoch(cat->getDatabaseId(), table_id);
+  if (const auto existing = shared::parseGridMetainfoEntry(key_metainfo)) {
+    if (existing->table_epoch == table_epoch && existing->version >= 1) {
+      VLOG(2) << "grid metainfo: descriptor current for '" << table_name << "'";
+      return false;
+    }
+  }
+
+  const int64_t detection_key =
+      (static_cast<int64_t>(cat->getDatabaseId()) << 32) | table_id;
+  {
+    std::lock_guard<std::mutex> guard(grid_metainfo_detection_mutex_);
+    if (!grid_metainfo_detection_in_progress_.insert(detection_key).second) {
+      return false;
+    }
+  }
+  ScopeGuard remove_detection_key = [&] {
+    std::lock_guard<std::mutex> guard(grid_metainfo_detection_mutex_);
+    grid_metainfo_detection_in_progress_.erase(detection_key);
+  };
+
+  auto quote_identifier = [](const std::string& ident) {
+    std::string out{"\""};
+    for (const char c : ident) {
+      out += c;
+      if (c == '"') {
+        out += '"';
+      }
+    }
+    out += '"';
+    return out;
+  };
+  const std::string qualified_table = quote_identifier(table_name);
+  const std::string x_ident = quote_identifier(x_col->columnName);
+  const std::string y_ident = quote_identifier(y_col->columnName);
+
+  try {
+    constexpr size_t max_sample = 50000;
+    const std::string sample_query = "SELECT " + x_ident + ", " + y_ident + " FROM " +
+                                     qualified_table + " GROUP BY " + x_ident + ", " +
+                                     y_ident + " LIMIT " + std::to_string(max_sample) +
+                                     ";";
+    TQueryResult sample_result;
+    {
+      const auto query_state = create_query_state(session_ptr, sample_query);
+      sql_execute_local(sample_result,
+                        query_state->createQueryStateProxy(),
+                        session_ptr,
+                        sample_query,
+                        false,
+                        "",
+                        -1,
+                        -1,
+                        true);
+    }
+    std::vector<double> xs;
+    std::vector<double> ys;
+    xs.reserve(sample_result.row_set.rows.size());
+    ys.reserve(sample_result.row_set.rows.size());
+    for (const auto& row : sample_result.row_set.rows) {
+      if (row.cols.size() < 2 || row.cols[0].is_null || row.cols[1].is_null) {
+        continue;
+      }
+      xs.push_back(row.cols[0].val.real_val);
+      ys.push_back(row.cols[1].val.real_val);
+    }
+
+    int64_t total_rows = 0;
+    {
+      const std::string count_query =
+          "SELECT COUNT(*) FROM " + qualified_table + ";";
+      TQueryResult count_result;
+      const auto query_state = create_query_state(session_ptr, count_query);
+      sql_execute_local(count_result,
+                        query_state->createQueryStateProxy(),
+                        session_ptr,
+                        count_query,
+                        false,
+                        "",
+                        -1,
+                        -1,
+                        true);
+      if (!count_result.row_set.rows.empty() &&
+          !count_result.row_set.rows.front().cols.empty()) {
+        total_rows = count_result.row_set.rows.front().cols.front().val.int_val;
+      }
+    }
+
+    auto descriptor = shared::detectGrid(xs, ys);
+    descriptor.total_rows = static_cast<size_t>(std::max<int64_t>(total_rows, 0));
+    descriptor.stacking_factor =
+        descriptor.unique_positions
+            ? static_cast<double>(descriptor.total_rows) / descriptor.unique_positions
+            : 1.0;
+    descriptor.x_column = x_col->columnName;
+    descriptor.y_column = y_col->columnName;
+    if (time_col) {
+      descriptor.time_column = time_col->columnName;
+    }
+    descriptor.table_epoch = table_epoch;
+    descriptor.detected_at_epoch_s =
+        std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+    descriptor.version = 1;
+
+    cat->setTableKeyMetainfo(
+        table_id, shared::upsertGridMetainfoEntry(key_metainfo, descriptor));
+    LOG(INFO) << "Stored raster grid descriptor for table '" << table_name
+              << "': shape=" << shared::toString(descriptor.shape)
+              << " unique_positions=" << descriptor.unique_positions
+              << " total_rows=" << descriptor.total_rows;
+    return true;
+  } catch (const std::exception& e) {
+    LOG(WARNING) << "Raster grid detection skipped for table '" << table_name
+                 << "': " << e.what();
+    return false;
+  }
 }
 
 void DBHandler::get_table_details(TTableDetails& _return,
@@ -2443,8 +2641,15 @@ void DBHandler::get_table_details(TTableDetails& _return,
       STDLOG(get_session_ptr(request_info.sessionId()), "table_name", table_name);
   stdlog.appendNameValuePairs("client", getConnectionInfo().toString());
 
-  auto execute_read_lock = legacylockmgr::getExecuteReadLock();
-  get_table_details_impl(_return, stdlog, table_name, false, false);
+  {
+    auto execute_read_lock = legacylockmgr::getExecuteReadLock();
+    get_table_details_impl(_return, stdlog, table_name, false, false);
+  }
+  if (maybe_update_grid_metainfo(
+          get_session_ptr(request_info.sessionId()), table_name, {})) {
+    auto execute_read_lock = legacylockmgr::getExecuteReadLock();
+    get_table_details_impl(_return, stdlog, table_name, false, false);
+  }
 }
 
 void DBHandler::get_table_details_for_database(TTableDetails& _return,
@@ -2457,8 +2662,15 @@ void DBHandler::get_table_details_for_database(TTableDetails& _return,
       STDLOG(get_session_ptr(request_info.sessionId()), "table_name", table_name);
   stdlog.appendNameValuePairs("client", getConnectionInfo().toString());
 
-  auto execute_read_lock = legacylockmgr::getExecuteReadLock();
-  get_table_details_impl(_return, stdlog, table_name, false, false, database_name);
+  {
+    auto execute_read_lock = legacylockmgr::getExecuteReadLock();
+    get_table_details_impl(_return, stdlog, table_name, false, false, database_name);
+  }
+  if (maybe_update_grid_metainfo(
+          get_session_ptr(request_info.sessionId()), table_name, database_name)) {
+    auto execute_read_lock = legacylockmgr::getExecuteReadLock();
+    get_table_details_impl(_return, stdlog, table_name, false, false, database_name);
+  }
 }
 
 namespace {

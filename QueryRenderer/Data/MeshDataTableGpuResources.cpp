@@ -23,8 +23,11 @@ void MeshDataTablePerGpuData::clear() {
   auto& root_per_gpu_data = getRootPerGpuData();
   QueryVertexBufferWkPtr vbo_wk = vbo;
   vbo = nullptr;
-  RENDER_LOG() << "setting vbo inactive - use count: " << vbo_wk.use_count();
-  root_per_gpu_data.getVboBufferPool().setRsrcInactive(vbo_wk);
+  if (vbo_is_pool_owned) {
+    RENDER_LOG() << "setting vbo inactive - use count: " << vbo_wk.use_count();
+    root_per_gpu_data.getVboBufferPool().setRsrcInactive(vbo_wk);
+  }
+  vbo_is_pool_owned = true;
 
   QueryIndexBufferWkPtr ibo_wk = ibo;
   ibo = nullptr;
@@ -34,7 +37,8 @@ void MeshDataTablePerGpuData::clear() {
 
 void MeshDataTableGpuResources::initGpuResourcesFromBuffers(
     const GlobalRenderContext& global_ctx,
-    const std::string& vega_data_table_name) {
+    const std::string& vega_data_table_name,
+    const QueryDataLayoutShPtr& insitu_layout) {
   // TODO(scb): All BaseDataTableGpuResources classes implement nearly identical versions
   // of this function, and should be refactored to remove duplication.
   // See same function in DataTableGpuResources.cpp for notes
@@ -63,6 +67,19 @@ void MeshDataTableGpuResources::initGpuResourcesFromBuffers(
 
           itr->second.vbo = tmp_data_ptrs->vbo.lock();
           itr->second.ibo = tmp_data_ptrs->ibo.lock();
+        } else if (insitu_layout &&
+                   item->getQueryResultBuffer()->getNumUsedBytes(*insitu_layout) > 0) {
+          // In-situ flat mesh2d: the query wrote rows straight into the
+          // shared result buffer — bind it as the instance-rate vbo, no ibo.
+          RENDER_LOG() << "adding in-situ result buffer: " << item->getGpuId();
+          auto [itr, was_inserted] = gpu_data_map_.try_emplace(item->getGpuId(), *item);
+          if (!was_inserted) {
+            itr->second.clear();
+          }
+          CHECK(itr->second.vbo == nullptr);
+          CHECK(itr->second.ibo == nullptr);
+          itr->second.vbo = item->getQueryResultBufferShPtr();
+          itr->second.vbo_is_pool_owned = false;
         } else {
           unused_gpus.push_back(item->getGpuId());
         }

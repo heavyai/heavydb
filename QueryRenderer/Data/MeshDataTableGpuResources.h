@@ -19,6 +19,10 @@ class MeshDataTablePerGpuData : public BasePerGpuData {
  public:
   QueryVertexBufferShPtr vbo;
   QueryIndexBufferShPtr ibo;
+  // False when vbo binds the shared in-situ query result buffer — that
+  // buffer is owned by RootPerGpuData, not the vbo buffer pool, so clear()
+  // must not deactivate it.
+  bool vbo_is_pool_owned = true;
 
   explicit MeshDataTablePerGpuData(RootPerGpuData& root_data,
                                    QueryVertexBufferShPtr in_vbo = nullptr,
@@ -39,8 +43,13 @@ class MeshDataTableGpuResources
       : BaseDataTableGpuResources(), input_format_{input_format} {}
   ~MeshDataTableGpuResources() override = default;
 
-  void initGpuResourcesFromBuffers(const GlobalRenderContext& global_ctx,
-                                   const std::string& vega_data_table_name = "");
+  // When insitu_layout is set and no tmp raster-mesh buffers exist for the
+  // data table, the per-GPU vbo binds the shared in-situ query result buffer
+  // (ibo stays null → the mark draws instanced, one cell quad per row).
+  void initGpuResourcesFromBuffers(
+      const GlobalRenderContext& global_ctx,
+      const std::string& vega_data_table_name = "",
+      const QueryDataLayoutShPtr& insitu_layout = nullptr);
 
  private:
   DataInputFormat input_format_;

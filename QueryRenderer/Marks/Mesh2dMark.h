@@ -44,6 +44,11 @@ class Mesh2dMark : public BaseMark {
   void buildFillPrimitiveAssemblies(MarkPerGpuData& gpu_data) final;
   void updateRenderPropertyGpuResources(const std::vector<GpuId>& add_gpus,
                                         const std::vector<GpuId>& remove_gpus) final;
+
+  // True when the mesh data table holds an in-situ flat raster-mesh result:
+  // the shared query-result buffer is the instance-rate vertex buffer and
+  // each row is expanded to a quad in the vertex shader (no IBO).
+  bool isInstancedDraw() const;
 };
 
 }  // namespace QueryRenderer

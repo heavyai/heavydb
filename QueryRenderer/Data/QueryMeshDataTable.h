@@ -10,6 +10,7 @@
 
 #include "QueryRenderer/Data/Enums/DataFormatType.h"
 #include "QueryRenderer/Data/MeshDataTableGpuResources.h"
+#include "QueryRenderer/Data/Parsers/RasterMeshFormatJson.h"
 #include "QueryRenderer/Utils/RapidJSONUtils.h"
 
 namespace QueryRenderer {
@@ -44,9 +45,13 @@ class SqlQueryMeshDataTableJSON : public BaseDataTable, public BaseQueryDataTabl
 
   // local methods
   const gfx::IndexBuffer* getIndexBuffer(const GpuId gpu_id) const;
+  const RasterMeshFormatJson& getRasterMeshFormat() const {
+    return raster_mesh_format_;
+  }
 
  private:
   DataFormatType mesh_data_format_type_;
+  RasterMeshFormatJson raster_mesh_format_;
   std::unique_ptr<MeshDataTableGpuResources> gpu_resources_;
 
   // from BaseQueryDataTableSQLJSON

@@ -316,6 +316,9 @@ class Catalog final {
 
   int32_t getTableEpoch(const int32_t db_id, const int32_t table_id) const;
   void setTableEpoch(const int db_id, const int table_id, const int new_epoch);
+  // Replaces the key_metainfo JSON on the given (logical) table and its
+  // physical shards, updating both sqlite and the in-memory descriptors.
+  void setTableKeyMetainfo(const int32_t table_id, const std::string& key_metainfo);
   void setMaxRollbackEpochs(const int32_t table_id, const int32_t max_rollback_epochs);
   void setStorageCompression(int32_t table_id, const std::string& codec);
   void setStorageMetadata(int32_t table_id, File_Namespace::TableMetadataPolicy policy);

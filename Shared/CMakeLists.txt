@@ -23,6 +23,7 @@ set(shared_source_files
     DbObjectKeys.cpp
     QuotedIdentifierUtil.cpp
     FullyQualifiedTableName.cpp
+    GridDetection.cpp
     LonLatBoundingBox.cpp
     heavyai_fs.cpp
     heavyai_path.cpp

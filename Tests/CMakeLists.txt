@@ -560,6 +560,15 @@ list(APPEND SANITY_TEST_PROGRAMS GeospatialTest)
 
 ##########
 
+add_executable(GridDetectionTest GridDetectionTest.cpp)
+target_link_libraries(GridDetectionTest gtest Shared Logger Shared)
+add_test(GridDetectionTest GridDetectionTest ${TEST_ARGS})
+list(APPEND SANITY_TEST_PROGRAMS GridDetectionTest)
+
+##########
+
+##########
+
 add_executable(GeoTypesTest Geospatial/GeoTypesTest.cpp)
 target_link_libraries(GeoTypesTest gtest Logger Shared Geospatial ${OPENSSL_LIBRARIES})
 if (NOT USE_ALTERNATE_LINKER STREQUAL "mold")

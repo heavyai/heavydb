@@ -4280,6 +4280,34 @@ void Catalog::validateStorageForRollback(const TableDescriptor* td) const {
   }
 }
 
+void Catalog::setTableKeyMetainfo(const int32_t table_id,
+                                  const std::string& key_metainfo) {
+  cat_write_lock write_lock(this);
+  cat_sqlite_lock sqlite_lock(this);
+  sqliteConnector_.query("BEGIN TRANSACTION");
+  try {
+    auto update = [&](const int32_t update_table_id) {
+      sqliteConnector_.query_with_text_params(
+          "UPDATE mapd_tables SET key_metainfo = ? WHERE tableid = ?",
+          std::vector<std::string>{key_metainfo, std::to_string(update_table_id)});
+      TableDescriptor* mutable_td = getMutableMetadataForTableUnlocked(update_table_id);
+      CHECK(mutable_td);
+      mutable_td->keyMetainfo = key_metainfo;
+    };
+    update(table_id);
+    const auto physical_table_it = logicalToPhysicalTableMapById_.find(table_id);
+    if (physical_table_it != logicalToPhysicalTableMapById_.end()) {
+      for (const auto physical_tb_id : physical_table_it->second) {
+        update(physical_tb_id);
+      }
+    }
+  } catch (std::exception& e) {
+    sqliteConnector_.query("ROLLBACK TRANSACTION");
+    LOG(FATAL) << "Table id " << table_id << " key_metainfo update failed";
+  }
+  sqliteConnector_.query("END TRANSACTION");
+}
+
 void Catalog::setMaxRollbackEpochs(const int32_t table_id,
                                    const int32_t max_rollback_epochs) {
   // Must be called from AlterTableParamStmt or other method that takes executor and
