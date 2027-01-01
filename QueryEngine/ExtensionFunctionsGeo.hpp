@@ -504,8 +504,8 @@ double distance_ring_linestring(int8_t* ring,
           distance_line_line(re1.x, re1.y, re2.x, re2.y, le1.x, le1.y, le2.x, le2.y);
       if ((i == 0 && j == 2) || min_distance > distance) {
         min_distance = distance;
-        if (tol_zero(min_distance)) {
-          return 0.0;
+        if (min_distance == 0.0) {
+          return min_distance;
         }
         if (min_distance <= threshold) {
           return min_distance;
@@ -540,8 +540,8 @@ double distance_ring_ring(int8_t* ring1,
           distance_line_line(e11.x, e11.y, e12.x, e12.y, e21.x, e21.y, e22.x, e22.y);
       if ((i == 0 && j == 0) || min_distance > distance) {
         min_distance = distance;
-        if (tol_zero(min_distance)) {
-          return 0.0;
+        if (min_distance == 0.0) {
+          return min_distance;
         }
         if (min_distance <= threshold) {
           return min_distance;
@@ -2123,8 +2123,7 @@ DEVICE ALWAYS_INLINE double distance_point_multilinestring(int8_t* p,
                                                 threshold);
     if (l == 0 || min_distance > distance) {
       min_distance = distance;
-      if (tol_zero(min_distance)) {
-        min_distance = 0.0;
+      if (min_distance == 0.0) {
         break;
       }
       if (min_distance <= threshold) {
@@ -2263,8 +2262,7 @@ DEVICE ALWAYS_INLINE double distance_point_multipolygon(int8_t* p,
                                              threshold);
     if (poly == 0 || min_distance > distance) {
       min_distance = distance;
-      if (tol_zero(min_distance)) {
-        min_distance = 0.0;
+      if (min_distance == 0.0) {
         break;
       }
       if (min_distance <= threshold) {
@@ -2771,7 +2769,7 @@ double ST_Distance_LineString_LineString(int8_t* l1,
       } else if (dist_squared > ldist_squared) {
         dist_squared = ldist_squared;
       }
-      if (tol_zero(dist_squared, TOLERANCE_DEFAULT_SQUARED)) {
+      if (dist_squared == 0.0) {
         return 0.0;  // Segments touch, short-circuit
       }
       if (dist_squared <= threshold_squared) {
@@ -2816,7 +2814,7 @@ double ST_Distance_LineString_Polygon(int8_t* l,
                                 isr2,
                                 osr,
                                 threshold);
-  if (tol_zero(min_distance)) {
+  if (min_distance == 0.0) {
     // Linestring's first point is inside the poly
     return 0.0;
   }
@@ -2904,8 +2902,7 @@ double ST_Distance_LineString_MultiPolygon(int8_t* l,
                                                      threshold);
     if (poly == 0 || min_distance > distance) {
       min_distance = distance;
-      if (tol_zero(min_distance)) {
-        min_distance = 0.0;
+      if (min_distance == 0.0) {
         break;
       }
       if (min_distance <= threshold) {
@@ -3084,8 +3081,8 @@ double ST_Distance_Polygon_Polygon(int8_t* poly1_coords,
                                          threshold);
       if (min_distance > distance) {
         min_distance = distance;
-        if (tol_zero(min_distance)) {
-          return 0.0;
+        if (min_distance == 0.0) {
+          return min_distance;
         }
         if (min_distance <= threshold) {
           return min_distance;
@@ -3151,8 +3148,7 @@ double ST_Distance_Polygon_MultiPolygon(int8_t* poly1_coords,
                                                   threshold);
     if (poly == 0 || min_distance > distance) {
       min_distance = distance;
-      if (tol_zero(min_distance)) {
-        min_distance = 0.0;
+      if (min_distance == 0.0) {
         break;
       }
       if (min_distance <= threshold) {
@@ -3316,8 +3312,7 @@ double ST_Distance_MultiPolygon_MultiPolygon(int8_t* mpoly1_coords,
                                                        threshold);
     if (poly == 0 || min_distance > distance) {
       min_distance = distance;
-      if (tol_zero(min_distance)) {
-        min_distance = 0.0;
+      if (min_distance == 0.0) {
         break;
       }
       if (min_distance <= threshold) {
