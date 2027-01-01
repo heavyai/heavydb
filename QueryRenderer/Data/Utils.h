@@ -30,6 +30,16 @@ constexpr char kYCoordProp[] = "y";
 constexpr char kLayoutProp[] = "layout";
 constexpr char kFromProp[] = "from";
 
+// "raster_mesh2d" format type
+constexpr char kFlatProp[] = "flat";
+constexpr char kWidthProp[] = "width";
+constexpr char kHeightProp[] = "height";
+// uniform cell pitch in coordinate units — required for the GPU-only
+// instanced draw path (quad edges = center ± pitch/2 in-shader); when
+// absent flat mode falls back to CPU lattice derivation
+constexpr char kCellWidthProp[] = "cell_width";
+constexpr char kCellHeightProp[] = "cell_height";
+
 // cross_section 1d/2d format type
 constexpr char kXYCrossSectionProp[] = "xyCrossSection";
 constexpr char kCrossSectionNumPointsProp[] = "numPoints";

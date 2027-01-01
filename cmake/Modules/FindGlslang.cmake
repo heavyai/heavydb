@@ -58,6 +58,13 @@ find_library(OSDependent_LIBRARY
               ENV LD_LIBRARY_PATH
              PATHS ${LibPaths})
 
+find_library(OGLCompiler_LIBRARY
+             NAMES
+              OGLCompiler
+             HINTS
+              ENV LD_LIBRARY_PATH
+             PATHS ${LibPaths})
+
 find_library(SPIRV_LIBRARY
              NAMES
               SPIRV
@@ -120,6 +127,13 @@ if(Glslang_FOUND AND NOT TARGET glslang::glslang)
     IMPORTED_LOCATION "${OSDependent_LIBRARY}"
   )
 
+  if(OGLCompiler_LIBRARY)
+    add_library(glslang::OGLCompiler UNKNOWN IMPORTED)
+    set_target_properties(glslang::OGLCompiler PROPERTIES
+      IMPORTED_LOCATION "${OGLCompiler_LIBRARY}"
+    )
+  endif()
+
   add_library(glslang::SPIRV UNKNOWN IMPORTED)
   set_target_properties(glslang::SPIRV PROPERTIES
     IMPORTED_LOCATION "${SPIRV_LIBRARY}"
@@ -144,6 +158,7 @@ list(APPEND Glslang_LIBRARIES
   glslang::MachineIndependent
   glslang::GenericCodeGen
   glslang::OSDependent
+  $<TARGET_NAME_IF_EXISTS:glslang::OGLCompiler>
   glslang::SPIRV
   glslang::SPIRV-Tools-opt
   glslang::SPIRV-Tools

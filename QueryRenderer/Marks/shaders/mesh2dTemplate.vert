@@ -57,10 +57,19 @@ inTy projecty(in inTy y) {
 layout(location = 0) flat out uint64_t fRowId;     // the row id in the table
 layout(location = 1) out vec4 fColor;         // the output color of the primitive
 
+// Cell corner offsets for the instanced (in-situ) draw: 6 vertices per
+// cell instance form the cell's two triangles. On the non-instanced path
+// uCellSize is (0,0) so the offset is exactly zero and the expression
+// reduces to the plain projected center.
+const vec2 MESH2D_CORNERS[6] = vec2[6](
+		vec2(-0.5,-0.5), vec2(0.5,-0.5), vec2(0.5,0.5),
+		vec2(-0.5,-0.5), vec2(0.5,0.5), vec2(-0.5,0.5));
+
 void main() {
+	vec2 co = MESH2D_CORNERS[gl_VertexIndex % 6] * uCellSize;
 	gl_Position =
-			vec4(float(getx(projectx(x))) * uViewProjMatrix[0][0] + uViewProjMatrix[2][0],
-						float(gety(projecty(y))) * uViewProjMatrix[1][1] + uViewProjMatrix[2][1],
+			vec4(float(getx(projectx(x + inTx(co.x)))) * uViewProjMatrix[0][0] + uViewProjMatrix[2][0],
+						float(gety(projecty(y + inTy(co.y)))) * uViewProjMatrix[1][1] + uViewProjMatrix[2][1],
 						0.5,
 						1.0);
 

@@ -16,8 +16,14 @@
 #include "QueryRenderer/Data/Enums/DataFormatType.h"
 #include "QueryRenderer/Data/Utils.h"
 #include "QueryRenderer/QueryDataLayout.h"
+#include "Shared/GridDetection.h"
 #include "Shared/measure.h"
 #include "ThriftHandler/DBHandler.h"
+
+#include <cmath>
+#include <cstdio>
+#include <optional>
+
 namespace QueryRenderer {
 
 namespace {
@@ -211,7 +217,8 @@ ExecutionResult execute_validate_prequery(MeshValidateInputState& state,
   } catch (const std::exception& e) {
     THROW_RUNTIME_EX(RapidJSONUtils::createJsonParseError(
         json_loc,
-        "Exception running prequery to validate raster data for query '" +
+        "Exception running prequery '" + query_string +
+            "' to validate raster data for query '" +
             state.original_raster_query_str + "'. " + e.what()));
   }
 }
@@ -252,11 +259,15 @@ std::stringstream create_raster2d_error_stream(const MeshValidateInputState& sta
  * uniform across the domain. This function then checks that the min/max are equal,
  * verifying uniformity.
  */
-uint32_t get_dimension_size_from_query(CreateErrorStreamFunc create_error_stream,
-                                       MeshValidateInputState& state,
-                                       const JSONLocation& json_loc,
-                                       const std::string& dimension_size_query,
-                                       const char dimension_tag) {
+/**
+ * Non-throwing variant of the uniform-dimension check: returns the uniform
+ * group size if every group in the dimension_size_query has the same row
+ * count, or std::nullopt if the dimension is irregular.
+ */
+std::optional<uint32_t> try_uniform_dimension_size(
+    MeshValidateInputState& state,
+    const JSONLocation& json_loc,
+    const std::string& dimension_size_query) {
   auto dimension_size_result =
       execute_validate_prequery(state, json_loc, dimension_size_query).getRows();
   CHECK(dimension_size_result);
@@ -267,10 +278,7 @@ uint32_t get_dimension_size_from_query(CreateErrorStreamFunc create_error_stream
       get_bigint_from_column(getColumnFromRow(*dimension_size_result, 0, 1));
 
   if (min_dimension_size != max_dimension_size) {
-    auto error_ss = create_error_stream(state);
-    error_ss << " is irregular in the " << dimension_tag << " dimension. One row is size "
-             << min_dimension_size << " , another is size " << max_dimension_size << ".";
-    THROW_RUNTIME_EX(error_ss.str());
+    return std::nullopt;
   }
 
   // TODO(croot): should we put limits on the size of the raster that we can process?
@@ -279,12 +287,181 @@ uint32_t get_dimension_size_from_query(CreateErrorStreamFunc create_error_stream
   return static_cast<uint32_t>(min_dimension_size);
 }
 
+/**
+ * Gets a floating-point coordinate value from a TargetValue, or NaN if the
+ * value is NULL or not numeric.
+ */
+double get_coord_from_column(const TargetValue& target_value) {
+  auto const* scalar_value = boost::get<ScalarTargetValue>(&target_value);
+  if (!scalar_value) {
+    return std::numeric_limits<double>::quiet_NaN();
+  }
+  return boost::apply_visitor(
+      [](auto&& val) -> double {
+        using ValType = std::decay_t<decltype(val)>;
+        if constexpr (std::is_same_v<ValType, NullableString>) {
+          return std::numeric_limits<double>::quiet_NaN();
+        } else {
+          return static_cast<double>(val);
+        }
+      },
+      *scalar_value);
+}
+
+/**
+ * Attempts to interpret a non-planar raster query result as a regular lattice
+ * that may be arbitrarily oriented (e.g. a projected grid converted to
+ * lon/lat) and/or masked (cells missing). On success, fills in the lattice
+ * fields of `raster_mesh_metadata` so that process_raster_mesh_non_in_situ can
+ * scatter rows into grid slots and emit triangle indices only for complete
+ * cells. The returned query string is the original query (no ORDER BY is
+ * needed because slot indices are computed per-row at process time).
+ */
+bool try_lattice_raster_mesh2d(MeshValidateInputState& state,
+                               const JSONLocation& coords_loc,
+                               RasterMeshMetadata& raster_mesh_metadata,
+                               const int64_t total_raster_size) {
+  auto const& x_name = raster_mesh_metadata.x_coord_name;
+  auto const& y_name = raster_mesh_metadata.y_coord_name;
+
+  // Sample positions for lattice detection.
+  auto const sample_query = "SELECT /*+ keep_result */ " + x_name + ", " + y_name +
+                            " FROM (" + state.original_raster_query_str + ") LIMIT 50000";
+  auto sample_rows =
+      execute_validate_prequery(state, coords_loc, sample_query).getRows();
+  CHECK(sample_rows);
+  auto const sample_count = sample_rows->rowCount();
+  std::vector<double> xs;
+  std::vector<double> ys;
+  xs.reserve(sample_count);
+  ys.reserve(sample_count);
+  for (size_t row_idx = 0; row_idx < sample_count; ++row_idx) {
+    // getRowAt(row_idx, col_idx) re-iterates from row 0 on every call; the
+    // whole-row overload does a direct storage lookup instead (O(1) vs O(n)).
+    const auto row = sample_rows->getRowAt(row_idx);
+    if (row.size() < 2) {
+      continue;
+    }
+    const double px = get_coord_from_column(row[0]);
+    const double py = get_coord_from_column(row[1]);
+    if (std::isfinite(px) && std::abs(px) < 1e100 && std::isfinite(py) &&
+        std::abs(py) < 1e100) {
+      xs.push_back(px);
+      ys.push_back(py);
+    }
+  }
+  if (xs.size() < 16) {
+    return false;
+  }
+
+  const auto descriptor = shared::detectGrid(xs, ys);
+  VLOG(1) << "raster_mesh2d lattice detection: shape=" << shared::toString(descriptor.shape)
+          << " score=" << descriptor.lattice_score << " coverage=" << descriptor.coverage
+          << " b1=(" << descriptor.basis_b1.x << "," << descriptor.basis_b1.y << ")"
+          << " b2=(" << descriptor.basis_b2.x << "," << descriptor.basis_b2.y << ")";
+  if (descriptor.shape == shared::GridShape::point_cloud ||
+      descriptor.lattice_score < 0.80) {
+    return false;
+  }
+
+  // Invert the lattice basis: (i, j) = B^-1 (p - o). Any lattice point works as
+  // the anchor since index offsets are normalized via the MIN/MAX prequery.
+  const double det = descriptor.basis_b1.x * descriptor.basis_b2.y -
+                     descriptor.basis_b2.x * descriptor.basis_b1.y;
+  if (!std::isfinite(det) || std::abs(det) < 1e-30) {
+    return false;
+  }
+  raster_mesh_metadata.lattice_ox = xs[0];
+  raster_mesh_metadata.lattice_oy = ys[0];
+  raster_mesh_metadata.lattice_ia = descriptor.basis_b2.y / det;
+  raster_mesh_metadata.lattice_ib = -descriptor.basis_b2.x / det;
+  raster_mesh_metadata.lattice_ic = -descriptor.basis_b1.y / det;
+  raster_mesh_metadata.lattice_id = descriptor.basis_b1.x / det;
+
+  // Compute the grid extents across the full query result with the same
+  // rounding that the process step applies.
+  auto const d2s = [](const double v) {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%.17g", v);
+    return std::string(buf);
+  };
+  auto const idx_expr = [&](const double a, const double b) {
+    return "(ROUND((" + x_name + " - " + d2s(raster_mesh_metadata.lattice_ox) + ") * " +
+           d2s(a) + " + (" + y_name + " - " + d2s(raster_mesh_metadata.lattice_oy) +
+           ") * " + d2s(b) + "))";
+  };
+  const std::string i_expr =
+      idx_expr(raster_mesh_metadata.lattice_ia, raster_mesh_metadata.lattice_ib);
+  const std::string j_expr =
+      idx_expr(raster_mesh_metadata.lattice_ic, raster_mesh_metadata.lattice_id);
+  const std::string extents_query =
+      "SELECT /*+ keep_result */ MIN(" + i_expr + "), MAX(" + i_expr + "), MIN(" + j_expr +
+      "), MAX(" + j_expr + ") FROM (" + state.original_raster_query_str + ")";
+  auto extents_rows =
+      execute_validate_prequery(state, coords_loc, extents_query).getRows();
+  CHECK(extents_rows);
+  CHECK_EQ(extents_rows->rowCount(), 1u);
+  const double i_min_d = get_coord_from_column(getColumnFromRow(*extents_rows, 0, 0));
+  const double i_max_d = get_coord_from_column(getColumnFromRow(*extents_rows, 0, 1));
+  const double j_min_d = get_coord_from_column(getColumnFromRow(*extents_rows, 0, 2));
+  const double j_max_d = get_coord_from_column(getColumnFromRow(*extents_rows, 0, 3));
+  if (!std::isfinite(i_min_d) || !std::isfinite(i_max_d) || !std::isfinite(j_min_d) ||
+      !std::isfinite(j_max_d)) {
+    return false;
+  }
+  const int64_t i_min = static_cast<int64_t>(i_min_d);
+  const int64_t i_max = static_cast<int64_t>(i_max_d);
+  const int64_t j_min = static_cast<int64_t>(j_min_d);
+  const int64_t j_max = static_cast<int64_t>(j_max_d);
+
+  const int64_t w = i_max - i_min + 1;
+  const int64_t h = j_max - j_min + 1;
+  constexpr int64_t kMaxLatticeCells = 64ll * 1024 * 1024;
+  // Masked lattices are legitimately sparse (real EDEN runs ~4.4x cells/rows);
+  // the relative bound only needs to reject pathological degenerate lattices.
+  if (w < 2 || h < 2 || w * h > kMaxLatticeCells ||
+      w * h > std::max<int64_t>(16 * total_raster_size, 4096)) {
+    LOG(WARNING) << "raster_mesh2d lattice extents rejected: " << w << "x" << h
+                 << " cells vs " << total_raster_size << " rows";
+    return false;
+  }
+
+  raster_mesh_metadata.lattice_index = true;
+  raster_mesh_metadata.lattice_i_min = i_min;
+  raster_mesh_metadata.lattice_j_min = j_min;
+  raster_mesh_metadata.width = static_cast<uint32_t>(w);
+  raster_mesh_metadata.height = static_cast<uint32_t>(h);
+  return true;
+}
+
 std::pair<RasterMeshMetadata, std::string> validate_raster_mesh2d(
     MeshValidateInputState& state,
     const JSONLocation& format_loc) {
   RasterMeshMetadata raster_mesh_metadata;
   RasterMeshFormatJson::parse(raster_mesh_metadata, format_loc);
   auto const coords_loc = format_loc.getMember(JSONSchema_v1::Data::kCoordsProp);
+
+  const bool dims_declared = raster_mesh_metadata.declared_width > 0 &&
+                             raster_mesh_metadata.declared_height > 0;
+  const bool pitch_declared = raster_mesh_metadata.cell_width > 0.0 &&
+                              raster_mesh_metadata.cell_height > 0.0;
+
+  // flat mode with declared uniform cell pitch is fully self-describing:
+  // the in-situ instanced draw needs no dims, lattice or ordering — skip
+  // all validation prequeries (each would run the whole query again).
+  if (raster_mesh_metadata.flat && pitch_declared) {
+    return {raster_mesh_metadata, state.original_raster_query_str};
+  }
+
+  // flat mode derives the cell lattice from the actual coordinates — any row
+  // subset (bbox-clip, filtered query) is a valid raster, so with no declared
+  // dims to bound-check against, all prequeries can be skipped entirely.
+  if (raster_mesh_metadata.flat && !dims_declared) {
+    return {raster_mesh_metadata,
+            state.original_raster_query_str + " ORDER BY " +
+                raster_mesh_metadata.y_coord_name + ", " +
+                raster_mesh_metadata.x_coord_name + " ASC"};
+  }
 
   auto const count_star_query =
       "SELECT /*+ keep_result */ count(*) as total_count FROM (" +
@@ -308,23 +485,66 @@ std::pair<RasterMeshMetadata, std::string> validate_raster_mesh2d(
   auto& raster_size_x = raster_mesh_metadata.width;
   auto& raster_size_y = raster_mesh_metadata.height;
 
-  if (total_raster_size > 0) {
-    raster_size_x = get_dimension_size_from_query(
-        create_raster2d_error_stream, state, coords_loc, x_dimension_size_query, 'X');
-    raster_size_y = get_dimension_size_from_query(
-        create_raster2d_error_stream, state, coords_loc, y_dimension_size_query, 'Y');
-
-    const uint64_t calculated_total_size = raster_size_x * raster_size_y;
-
-    if (calculated_total_size != static_cast<uint64_t>(total_raster_size)) {
+  // Declared grid dims skip the per-dimension GROUP BY prequeries. In flat
+  // mode a subset (row count <= W*H) is a valid clipped raster; in mesh mode
+  // the full W*H grid is still required.
+  if (dims_declared) {
+    raster_size_x = raster_mesh_metadata.declared_width;
+    raster_size_y = raster_mesh_metadata.declared_height;
+    const uint64_t declared_total =
+        static_cast<uint64_t>(raster_size_x) * raster_size_y;
+    const bool size_ok = raster_mesh_metadata.flat
+                             ? total_raster_size <=
+                                   static_cast<int64_t>(declared_total)
+                             : total_raster_size ==
+                                   static_cast<int64_t>(declared_total);
+    if (total_raster_size > 0 && !size_ok) {
       auto error_ss = create_raster2d_error_stream(state);
-      error_ss
-          << " would not be planar. The resolution of the raster is calculated to be "
-          << raster_size_x << "x" << raster_size_y << " = " << calculated_total_size
-          << ", but there are " << total_raster_size
-          << " total pixels resulting from the query)";
+      error_ss << (raster_mesh_metadata.flat
+                       ? " has more rows than the declared raster resolution "
+                       : " does not match the declared raster resolution of ")
+               << raster_size_x << "x" << raster_size_y << " = " << declared_total
+               << " (actual rows: " << total_raster_size << ")";
       THROW_RUNTIME_EX(error_ss.str());
     }
+    return {raster_mesh_metadata,
+            state.original_raster_query_str + " ORDER BY " +
+                raster_mesh_metadata.y_coord_name + ", " +
+                raster_mesh_metadata.x_coord_name + " ASC"};
+  }
+
+  if (total_raster_size > 0) {
+    // Dense row-major path: both dimensions must be uniform and the product
+    // must match the total row count.
+    const auto uniform_x =
+        try_uniform_dimension_size(state, coords_loc, x_dimension_size_query);
+    const auto uniform_y =
+        try_uniform_dimension_size(state, coords_loc, y_dimension_size_query);
+    if (uniform_x && uniform_y &&
+        static_cast<uint64_t>(*uniform_x) * *uniform_y ==
+            static_cast<uint64_t>(total_raster_size)) {
+      raster_size_x = *uniform_x;
+      raster_size_y = *uniform_y;
+      return {raster_mesh_metadata,
+              state.original_raster_query_str + " ORDER BY " +
+                  raster_mesh_metadata.y_coord_name + ", " +
+                  raster_mesh_metadata.x_coord_name + " ASC"};
+    }
+
+    // Oriented/masked lattice path: grid structure detection + slot indexing.
+    if (try_lattice_raster_mesh2d(
+            state, coords_loc, raster_mesh_metadata, total_raster_size)) {
+      VLOG(1) << "raster_mesh2d using lattice-indexed mesh: "
+              << raster_mesh_metadata.width << "x" << raster_mesh_metadata.height;
+      return {raster_mesh_metadata, state.original_raster_query_str};
+    }
+
+    auto error_ss = create_raster2d_error_stream(state);
+    error_ss
+        << " would not be planar. The result is not a uniform axis-aligned "
+           "grid and no regular lattice structure was detected ("
+        << total_raster_size << " total rows).";
+    THROW_RUNTIME_EX(error_ss.str());
   }
 
   return {raster_mesh_metadata,

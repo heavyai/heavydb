@@ -47,8 +47,10 @@ bool SqlQueryMeshDataTableJSON::hasData() const {
   if (vbo_layout) {
     gpu_resources_->getGpuDataMap().visitData(
         [&](GpuId gpu_id, MeshDataTablePerGpuData& gpu_data) {
+          // In-situ flat mode has no ibo — the vbo (instance-rate row
+          // buffer) alone means drawable data.
           if ((gpu_data.vbo && gpu_data.vbo->numVertices(vbo_layout) > 0) &&
-              (gpu_data.ibo && gpu_data.ibo->numItems())) {
+              (!gpu_data.ibo || gpu_data.ibo->numItems())) {
             found_data = true;
             return false;  // stop visitor
           }
@@ -183,6 +185,7 @@ bool SqlQueryMeshDataTableJSON::updateFromJSONObjInternal(const JSONLocation& js
   switch (mesh_data_format_type_) {
     case DataFormatType::kRasterMesh2d:
       RasterMeshFormatJson::validate(format_loc);
+      RasterMeshFormatJson::parse(raster_mesh_format_, format_loc);
       break;
     case DataFormatType::kCrossSection2d:
       CrossSectionFormatJson::validate(format_loc);
@@ -201,18 +204,34 @@ bool SqlQueryMeshDataTableJSON::queueQuery(const JSONLocation* json_loc,
                                            const heavyai::InSituFlags insitu_flags) {
   RENDER_LOG_SCOPE();
 
-  bool will_query_run =
-      ctx_.getDataTableQueues().addToQueryQueue(shared_from_this(),
-                                                *json_loc,
-                                                std::nullopt,
-                                                heavyai::InSituFlags::kForcedNonInSitu);
+  // Flat raster-mesh queries with declared uniform cell pitch may run
+  // in-situ: each row lands as one cell instance in the GPU-resident
+  // query-result buffer and is expanded to a quad at draw time, so no CPU
+  // lattice/IBO build is needed. Flat mode without declared pitch, lattice
+  // mode, and non-raster-mesh formats keep the forced non-insitu path —
+  // they require CPU-side index construction.
+  auto effective_flags = heavyai::InSituFlags::kForcedNonInSitu;
+  if (mesh_data_format_type_ == DataFormatType::kRasterMesh2d &&
+      raster_mesh_format_.flat && raster_mesh_format_.cell_width > 0.0 &&
+      raster_mesh_format_.cell_height > 0.0) {
+    effective_flags = insitu_flags;
+  }
+
+  bool will_query_run = ctx_.getDataTableQueues().addToQueryQueue(
+      shared_from_this(), *json_loc, std::nullopt, effective_flags);
 
   return will_query_run;
 }
 
 void SqlQueryMeshDataTableJSON::postRunQuery(bool did_query_execute) {
   RENDER_LOG_SCOPE() << "did_query_execute: " << did_query_execute;
-  gpu_resources_->initGpuResourcesFromBuffers(ctx_.getGlobalContext(), name_);
+  // Pass the vbo layout as the in-situ binding hint only when the query
+  // actually ran in-situ — otherwise the shared result buffer must not be
+  // bound (tmp raster-mesh buffers carry the expanded mesh instead).
+  gpu_resources_->initGpuResourcesFromBuffers(
+      ctx_.getGlobalContext(),
+      name_,
+      render_query_result_.isNonInSitu() ? nullptr : buffer_layouts_.vbo_layout);
 }
 
 bool SqlQueryMeshDataTableJSON::update() {

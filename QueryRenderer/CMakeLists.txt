@@ -255,6 +255,12 @@ add_library(QueryRenderer ${QUERY_RENDERER_SOURCES})
 target_include_directories(QueryRenderer PRIVATE ${QUERY_RENDERER_INCLUDE_DIRS} ${GFXDRIVER_INCLUDE_DIRS})
 target_link_libraries(QueryRenderer ${QUERY_RENDERER_LIBS})
 target_compile_definitions(QueryRenderer PRIVATE ${GFXDRIVER_DEFS})
+if(NOT ENABLE_CUDA)
+  # Every QueryRenderer translation unit that touches thrust headers must use
+  # the TBB device system; otherwise thrust defaults to CUDA and pulls in cub.
+  target_compile_definitions(QueryRenderer
+                             PRIVATE THRUST_DEVICE_SYSTEM=THRUST_DEVICE_SYSTEM_TBB)
+endif()
 
 if(HOTLOAD_SHADER_TEMPLATE_FILES)
   message(STATUS "Hotloading of shader template strings enabled")

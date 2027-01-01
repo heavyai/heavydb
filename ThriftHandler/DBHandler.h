@@ -74,6 +74,7 @@
 #include <thread>
 #include <typeinfo>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "gen-cpp/Heavy.h"
 #include "gen-cpp/extension_functions_types.h"
@@ -579,6 +580,12 @@ class DBHandler : public HeavyIf {
 
   std::atomic<size_t> num_imports_in_queue{0};
 
+  // Guards maybe_update_grid_metainfo against reentrancy: the detection sample
+  // query itself routes through Calcite, which calls back into table-details
+  // metadata fetch for the same table. Keys are (db_id << 32) | table_id.
+  std::mutex grid_metainfo_detection_mutex_;
+  std::unordered_set<int64_t> grid_metainfo_detection_in_progress_;
+
   template <typename... ARGS>
   std::shared_ptr<query_state::QueryState> create_query_state(ARGS&&... args) {
     return query_states_.create(std::forward<ARGS>(args)...);
@@ -630,6 +637,13 @@ class DBHandler : public HeavyIf {
                               const bool get_system,
                               const bool get_physical,
                               const std::string& database_name = {});
+  // Lazily computes and persists a raster grid descriptor in
+  // mapd_tables.key_metainfo for tables with raster_lon/raster_lat DOUBLE
+  // columns. Returns true if key_metainfo was updated. Never throws.
+  bool maybe_update_grid_metainfo(
+      const std::shared_ptr<Catalog_Namespace::SessionInfo>& session_ptr,
+      const std::string& table_name,
+      const std::string& database_name);
   void getAllRolesForUserImpl(
       std::shared_ptr<Catalog_Namespace::SessionInfo const> session_ptr,
       std::vector<std::string>& roles,

@@ -5,9 +5,12 @@
 
 #include "QueryRenderer/Marks/Mesh2dMark.h"
 
+#include <array>
+
 #include "GfxDriver/Pipeline/PipelineDescriptor.h"
 #include "GfxDriver/ShaderCompiler/ShaderManager.h"
 #include "QueryRenderer/Data/QueryMeshDataTable.h"
+#include "QueryRenderer/Interop/QueryBuffer.h"
 #include "QueryRenderer/Marks/MarkProjectionShaderPolicy.h"
 #include "QueryRenderer/Marks/RenderPropertyContainer.h"
 #include "QueryRenderer/Marks/Utils.h"
@@ -48,6 +51,16 @@ Mesh2dMark::operator std::string() const {
 
 BaseRenderPropertyConstSet Mesh2dMark::getUsedProps() const {
   return used_props_const_;
+}
+
+bool Mesh2dMark::isInstancedDraw() const {
+  auto const mesh_table = std::dynamic_pointer_cast<SqlQueryMeshDataTableJSON>(data_);
+  if (!mesh_table) {
+    return false;
+  }
+  auto const& mesh_format = mesh_table->getRasterMeshFormat();
+  return mesh_format.flat && mesh_format.cell_width > 0.0 &&
+         mesh_format.cell_height > 0.0 && !mesh_table->isNonInSitu();
 }
 
 void Mesh2dMark::initPropertiesFromJSONObj(const JSONLocation& obj_loc,
@@ -97,6 +110,9 @@ void Mesh2dMark::updateShader() {
   // Build vertex shader uniform render props
   gfx::GlslStructBuilder ubo_struct_builder("MESH2D_VERT_UBO_TYPE");
   ubo_struct_builder.addMember("uViewProjMatrix", gfx::BufferAttrType::kMat3x2f);
+  // uniform cell pitch in coordinate units — only used by the instanced
+  // (in-situ) draw to expand each cell row into a quad around its center
+  ubo_struct_builder.addMember("uCellSize", gfx::BufferAttrType::kVec2f);
 
   addCommonRenderPropUniforms(ubo_struct_builder);
 
@@ -105,6 +121,7 @@ void Mesh2dMark::updateShader() {
   builders[0]->replaceFirstTag("UniformProperties",
                                ubo_struct_builder.createStructString());
   builders[0]->replaceFirstTag("PropertyGetters", get_prop_ss.str());
+
 
   // NOTE: there is no handling of invalid key here as all mesh queries should be run
   // non-insitu, hence no invalid key
@@ -179,6 +196,22 @@ void Mesh2dMark::setUniformAttributes(MarkPerGpuData& per_gpu_data) {
 
   active_material.setUniformAttribute("uViewProjMatrix",
                                       ctx_.getViewProjMatrix().getDataArrayRef());
+
+  // uCellSize drives the in-shader quad expansion; on the non-instanced
+  // (CPU lattice/IBO) path it must be exactly (0,0) so the corner term is
+  // an identity even though gl_VertexIndex % 6 is meaningless there.
+  const std::array<float, 2> zero_cell_size{0.f, 0.f};
+  if (isInstancedDraw()) {
+    auto const mesh_table = std::dynamic_pointer_cast<SqlQueryMeshDataTableJSON>(data_);
+    CHECK(mesh_table);
+    auto const& mesh_format = mesh_table->getRasterMeshFormat();
+    active_material.setUniformAttribute(
+        "uCellSize",
+        std::array<float, 2>{static_cast<float>(mesh_format.cell_width),
+                             static_cast<float>(mesh_format.cell_height)});
+  } else {
+    active_material.setUniformAttribute("uCellSize", zero_cell_size);
+  }
 }
 
 void Mesh2dMark::buildPipelineDescriptors() {
@@ -216,8 +249,9 @@ void Mesh2dMark::buildFillPrimitiveAssemblies(MarkPerGpuData& per_gpu_data) {
 
   auto mesh_table = std::dynamic_pointer_cast<SqlQueryMeshDataTableJSON>(data_);
   CHECK(mesh_table);
+  // Null ibo means the data table holds an in-situ flat raster-mesh result:
+  // the shared query-result buffer, one row per raster cell.
   auto const* ibo = mesh_table->getIndexBuffer(gpu_id);
-  CHECK(ibo);
 
   gfx::PrimitiveAssemblyAttrInfo attr_info;
   int attr_count = 0;
@@ -243,13 +277,33 @@ void Mesh2dMark::buildFillPrimitiveAssemblies(MarkPerGpuData& per_gpu_data) {
   }
 
   per_gpu_data.fill_primitive_assemblies.clear();
-  per_gpu_data.fill_primitive_assemblies.push_back(
-      per_gpu_data.getResourceManager().createPrimitiveAssembly(
-          "Mesh2d",
-          gfx::PrimitiveTopology::kTriangleList,
-          *per_gpu_data.fill_materials[0],
-          attr_info,
-          ibo));
+  if (ibo == nullptr) {
+    // In-situ instanced draw: bind the row buffer at instance rate (every
+    // vbo attr is fetched once per cell) plus a stride-0 vertex-rate
+    // binding that no shader attribute references — vkCmdDraw emits the
+    // 6 quad corners per instance and the shader computes their positions
+    // from the row's center + uCellSize. No index buffer is used.
+    gfx::PrimitiveAssemblyAttrInfo vertex_attr_info;
+    vertex_attr_info.vbo_and_layout = attr_info.vbo_and_layout;
+    per_gpu_data.fill_primitive_assemblies.push_back(
+        per_gpu_data.getResourceManager().createPrimitiveAssembly(
+            "Mesh2d",
+            gfx::PrimitiveTopology::kTriangleList,
+            *per_gpu_data.fill_materials[0],
+            vertex_attr_info,
+            attr_info,
+            1u,      // num_instances_per_attr
+            nullptr  // instanced_ibo
+            ));
+  } else {
+    per_gpu_data.fill_primitive_assemblies.push_back(
+        per_gpu_data.getResourceManager().createPrimitiveAssembly(
+            "Mesh2d",
+            gfx::PrimitiveTopology::kTriangleList,
+            *per_gpu_data.fill_materials[0],
+            attr_info,
+            ibo));
+  }
 }
 
 void Mesh2dMark::updateRenderPropertyGpuResources(const std::vector<GpuId>& add_gpus,
@@ -271,6 +325,43 @@ bool Mesh2dMark::draw(const gfx::DeviceContext& device_ctx,
   per_gpu_data.fill_materials[0]->updateDescriptorSets();
 
   auto& render_pass = selectDrawRenderPass(root_gpu_data, accumulator_index);
+
+  if (primitive_assembly->getIndexBuffer() == nullptr) {
+    // In-situ flat raster-mesh draw: non-indexed instanced draw — 6 quad
+    // corners per cell instance, positions expanded in the vertex shader
+    // from the row's center + uCellSize. Both buffer bindings reference
+    // the shared row buffer; binding 0 (vertex rate) is unreferenced.
+    auto mesh_table = std::dynamic_pointer_cast<SqlQueryMeshDataTableJSON>(data_);
+    CHECK(mesh_table);
+    auto cell_buffer_wk =
+        mesh_table->getAttributeDataBuffer(per_gpu_data.getGpuId(), "x");
+    auto cell_buffer =
+        std::dynamic_pointer_cast<QueryVertexBuffer>(cell_buffer_wk.lock());
+    CHECK(cell_buffer);
+    auto const* vertex_buffer = cell_buffer->unmapForDraw();
+
+    gfx::VertexBufferRefs vertex_buffer_refs;
+    vertex_buffer_refs.emplace_back(*vertex_buffer,
+                                    primitive_assembly->getVertexBufferOffsetBytes());
+    vertex_buffer_refs.emplace_back(*vertex_buffer,
+                                    primitive_assembly->getVertexBufferOffsetBytes());
+
+    root_gpu_data.getCommandList()
+        .pushLabel("Mesh2d draw (in-situ)")
+        .beginRenderPass(render_pass, framebuffer)
+        .drawVertices(*per_gpu_data.graphics_pipelines[0],
+                      vertex_buffer_refs,
+                      6u,  // two-triangle quad corners per cell
+                      0u,  // first_vertex
+                      primitive_assembly->numInstances(),
+                      0u  // start_instance
+                      )
+        .endRenderPass()
+        .popLabel()
+        .flush("Mesh2d draw (in-situ)", gfx::CommandList::SubmitType::kImmediateReturn);
+
+    return true;
+  }
 
   root_gpu_data.getCommandList()
       .pushLabel("Mesh2d draw")

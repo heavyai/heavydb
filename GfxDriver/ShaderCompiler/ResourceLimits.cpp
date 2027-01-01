@@ -36,6 +36,8 @@
 
 #include "GfxDriver/ShaderCompiler/ResourceLimits.h"
 
+#include <glslang/build_info.h>
+
 #include <sstream>
 
 namespace gfx {
@@ -133,6 +135,7 @@ const TBuiltInResource DefaultTBuiltInResource = {
     /* .maxTaskWorkGroupSizeY_NV = */ 1,
     /* .maxTaskWorkGroupSizeZ_NV = */ 1,
     /* .maxMeshViewCountNV = */ 4,
+#if defined(GLSLANG_VERSION_GREATER_THAN) && GLSLANG_VERSION_GREATER_THAN(11, 6, 0)
     /* .maxMeshOutputVerticesEXT = */ 256,
     /* .maxMeshOutputPrimitivesEXT = */ 256,
     /* .maxMeshWorkGroupSizeX_EXT = */ 128,
@@ -142,6 +145,7 @@ const TBuiltInResource DefaultTBuiltInResource = {
     /* .maxTaskWorkGroupSizeY_EXT = */ 128,
     /* .maxTaskWorkGroupSizeZ_EXT = */ 128,
     /* .maxMeshViewCountEXT = */ 4,
+#endif
     /* .maxDualSourceDrawBuffersEXT = */ 1,
 
     /* .limits = */
@@ -276,6 +280,7 @@ std::string GetTBuiltInResourceString(const TBuiltInResource& resource) {
       << "MaxTaskWorkGroupSizeY_NV " << resource.maxTaskWorkGroupSizeY_NV << "\n"
       << "MaxTaskWorkGroupSizeZ_NV " << resource.maxTaskWorkGroupSizeZ_NV << "\n"
       << "MaxMeshViewCountNV " << resource.maxMeshViewCountNV << "\n"
+#if defined(GLSLANG_VERSION_GREATER_THAN) && GLSLANG_VERSION_GREATER_THAN(11, 6, 0)
       << "MaxMeshOutputVerticesEXT " << resource.maxMeshOutputVerticesEXT << "\n"
       << "MaxMeshOutputPrimitivesEXT " << resource.maxMeshOutputPrimitivesEXT << "\n"
       << "MaxMeshWorkGroupSizeX_EXT " << resource.maxMeshWorkGroupSizeX_EXT << "\n"
@@ -285,6 +290,7 @@ std::string GetTBuiltInResourceString(const TBuiltInResource& resource) {
       << "MaxTaskWorkGroupSizeY_EXT " << resource.maxTaskWorkGroupSizeY_EXT << "\n"
       << "MaxTaskWorkGroupSizeZ_EXT " << resource.maxTaskWorkGroupSizeZ_EXT << "\n"
       << "MaxMeshViewCountEXT " << resource.maxMeshViewCountEXT << "\n"
+#endif
       << "MaxDualSourceDrawBuffersEXT " << resource.maxDualSourceDrawBuffersEXT << "\n"
       << "nonInductiveForLoops " << resource.limits.nonInductiveForLoops << "\n"
       << "whileLoops " << resource.limits.whileLoops << "\n"
@@ -510,6 +516,7 @@ void DecodeResourceLimits(TBuiltInResource* resources, char* config) {
       resources->maxTaskWorkGroupSizeZ_NV = value;
     } else if (tokenStr == "MaxMeshViewCountNV") {
       resources->maxMeshViewCountNV = value;
+#if defined(GLSLANG_VERSION_GREATER_THAN) && GLSLANG_VERSION_GREATER_THAN(11, 6, 0)
     } else if (tokenStr == "MaxMeshOutputVerticesEXT") {
       resources->maxMeshOutputVerticesEXT = value;
     } else if (tokenStr == "MaxMeshOutputPrimitivesEXT") {
@@ -528,6 +535,7 @@ void DecodeResourceLimits(TBuiltInResource* resources, char* config) {
       resources->maxTaskWorkGroupSizeZ_EXT = value;
     } else if (tokenStr == "MaxMeshViewCountEXT") {
       resources->maxMeshViewCountEXT = value;
+#endif
     } else if (tokenStr == "MaxDualSourceDrawBuffersEXT") {
       resources->maxDualSourceDrawBuffersEXT = value;
     } else if (tokenStr == "nonInductiveForLoops") {
