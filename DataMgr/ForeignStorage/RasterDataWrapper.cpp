@@ -9,6 +9,8 @@
 #include <gdal_alg.h>
 #include <ogrsf_frmts.h>
 
+#include <future>
+
 #include "Catalog/Catalog.h"
 #include "Catalog/ForeignTable.h"
 #include "Catalog/SysCatalog.h"
@@ -523,7 +525,8 @@ const std::set<std::string_view> RasterDataWrapper::supported_table_options_{
     RASTER_HEIGHT_KEY,
     RASTER_FILTER_BANDS_KEY,
     RASTER_POINT_TRANSFORM_KEY,
-    BOUNDING_BOX_CLIP_KEY};
+    BOUNDING_BOX_CLIP_KEY,
+    THREADS_KEY};
 
 RasterDataWrapper::RasterDataWrapper()
     : db_id_{-1}, foreign_table_{nullptr}, user_mapping_{nullptr} {}
@@ -614,11 +617,18 @@ void RasterDataWrapper::initializeRasterImporter(
                            {}     // metadata column info
     );
 
-    // TODO(Misiu): Single thread for now.
-    // This doesn't import band data, it's loading things like transformation functions
-    // which we will need to generate point data.
-    size_t max_threads{1};
-    raster_importer.import(max_threads, true);
+    // Opens one datasource handle per thread so populateChunkBuffers can run
+    // band-chunk reads in parallel — GDAL handles are not thread-safe, so the
+    // worker's thread_idx selects its own handle. import() clamps this back
+    // to 1 for HDF5-backed drivers only when the count wasn't user-requested.
+    const auto threads_option =
+        foreign_table_
+            ? foreign_table_->getOption(
+                  AbstractFileStorageDataWrapper::THREADS_KEY)
+            : std::nullopt;
+    size_t max_threads =
+        foreign_table_ ? foreign_storage::get_num_threads(*foreign_table_) : 1;
+    raster_importer.import(max_threads, !threads_option.has_value());
   } catch (const std::runtime_error& e) {
     throw ForeignStorageException(e.what());
   }
@@ -1033,8 +1043,12 @@ RasterDataWrapper::getCoordinateCache(int32_t frag_id) {
 void RasterDataWrapper::populateChunkBuffers(const ChunkToBufferMap& required_buffers,
                                              const ChunkToBufferMap& optional_buffers,
                                              AbstractBuffer* delete_buffer) {
-  std::vector<boost::dynamic_bitset<>> row_null_maps;
-
+  // Point-column chunks mutate the shared coordinate caches (getCoords) and
+  // every job lazily inserts into chunk_metadata_map_ via operator[] — run
+  // the point columns serially and pre-create band metadata entries, then
+  // fan the band chunks (the IO-bound RasterIO reads) out across workers
+  // each pinned to their own GDAL dataset handle via thread_idx.
+  std::vector<ChunkKey> band_keys;
   for (const auto& [key, buffer] : required_buffers) {
     if (is_varlen_index_key(key)) {
       // The only index buffers currently supported are for POINT type in the point
@@ -1058,11 +1072,54 @@ void RasterDataWrapper::populateChunkBuffers(const ChunkToBufferMap& required_bu
       }
       importPointChunk(buffer, key, idx_buffer);
     } else {
-      row_null_maps.emplace_back(importBandChunk(buffer, key, delete_buffer));
+      // Pre-create the metadata entry so the workers' operator[] lookups hit
+      // existing keys — concurrent map inserts would be a data race.
+      (void)chunk_metadata_map_[key];
+      band_keys.emplace_back(key);
     }
   }
 
-  if (hasDropIfAllNull()) {
+  // Cap workers at the smallest per-importer handle count — import() clamps
+  // to 1 for HDF5-backed drivers, and thread_idx must index a live handle.
+  size_t num_workers = foreign_table_ ? get_num_threads(*foreign_table_) : 1;
+  for (const auto& importer : importers_) {
+    num_workers = std::min(num_workers, importer->getNumImportThreads());
+  }
+  std::vector<boost::dynamic_bitset<>> row_null_maps(band_keys.size());
+  if (num_workers <= 1 || band_keys.size() <= 1) {
+    for (size_t i = 0; i < band_keys.size(); ++i) {
+      row_null_maps[i] =
+          importBandChunk(required_buffers.at(band_keys[i]), band_keys[i], delete_buffer);
+    }
+  } else {
+    std::vector<std::vector<size_t>> jobs_by_worker(num_workers);
+    for (size_t i = 0; i < band_keys.size(); ++i) {
+      jobs_by_worker[i % num_workers].emplace_back(i);
+    }
+    std::vector<std::future<void>> futures;
+    for (size_t w = 0; w < num_workers; ++w) {
+      if (jobs_by_worker[w].empty()) {
+        continue;
+      }
+      futures.emplace_back(std::async(
+          std::launch::async,
+          [this, &required_buffers, &band_keys, &jobs = jobs_by_worker[w],
+           &row_null_maps, delete_buffer, w] {
+            for (const auto job_idx : jobs) {
+              row_null_maps[job_idx] =
+                  importBandChunk(required_buffers.at(band_keys[job_idx]),
+                                  band_keys[job_idx],
+                                  delete_buffer,
+                                  uint32_t(w));
+            }
+          }));
+    }
+    for (auto& f : futures) {
+      f.get();
+    }
+  }
+
+  if (hasDropIfAllNull() && !row_null_maps.empty()) {
     drop_rows_if_all_null(
         required_buffers, row_null_maps, chunk_metadata_map_, delete_buffer);
   }
@@ -1182,6 +1239,7 @@ void RasterDataWrapper::validateTableOptions(const ForeignTable* foreign_table) 
     throw std::runtime_error{RASTER_WIDTH_KEY + " and " + RASTER_HEIGHT_KEY +
                              " must both be set or unset."};
   }
+  validate_int_option(*foreign_table, THREADS_KEY);
   foreign_table->validateAndGetOptionAsBool(RASTER_DROP_IF_ALL_NULL_KEY);
 }
 
@@ -1202,7 +1260,8 @@ std::set<std::string_view> RasterDataWrapper::getAllTableOptions() const {
 boost::dynamic_bitset<> RasterDataWrapper::importBandChunk(
     AbstractBuffer* buffer,
     const ChunkKey& key,
-    AbstractBuffer* delete_buffer) {
+    AbstractBuffer* delete_buffer,
+    const uint32_t thread_idx) {
   const auto& [db_id, tb_id, col_id, frag_id] = split_key(key);
   const auto& chunk_box = chunk_bounding_boxes_.at(frag_id);
   const auto& cd_type = cds_.at(col_id - 1)->columnType;  // -1 to start at base 0.
@@ -1242,12 +1301,13 @@ boost::dynamic_bitset<> RasterDataWrapper::importBandChunk(
                             int8_t* band_buffer_data) -> bool {
     try {
       raster_importer.getRawPixelsFineGrained(
-          0, band_idx, chunk_box, column_sql_type, band_buffer_data);
+          thread_idx, band_idx, chunk_box, column_sql_type, band_buffer_data);
     } catch (std::runtime_error& e) {
       LOG(ERROR) << "could not get raw pixels: " << e.what();
       if (delete_buffer) {
         // If we fail to read a block, then we set the entire block to empty via the
-        // delete_buffer.
+        // delete_buffer. Guarded — multiple band workers may fail concurrently.
+        std::lock_guard<std::mutex> guard(delete_buffer_mutex_);
         CHECK_EQ(delete_buffer->size(), 0U) << "Delete buffer already populated";
         std::vector<int8_t> data(num_pixels, true);
         delete_buffer->append(data.data(), num_pixels);
@@ -1295,21 +1355,60 @@ boost::dynamic_bitset<> RasterDataWrapper::importBandChunk(
       // G is bits 16-23
       // B is bits 8-15
       // A is bits 0-7 (set to 255 if no alpha)
-      int bitshift = 24;
-      for (auto const& band_idx : cbi.band_indices) {
-        // read one color band
-        FastByteBuffer band_buffer(num_pixels * sizeof(int16_t), false);
-        if (!get_raw_pixels(band_idx, kSMALLINT, band_buffer.data())) {
+      const auto num_bands = cbi.band_indices.size();
+      if (num_bands > 1 &&
+          raster_importer.bandsShareDataSource(cbi.band_indices)) {
+        // One dataset-level RasterIO — pixel-interleaved int16
+        // [p0b0,p0b1,...,p1b0,...]. Lets /vsis3/ coalesce the per-band
+        // ranges into fewer HTTP requests.
+        FastByteBuffer all_bands(num_pixels * num_bands * sizeof(int16_t), false);
+        try {
+          raster_importer.getRawPixelsMultiBand(thread_idx,
+                                                cbi.band_indices,
+                                                chunk_box,
+                                                reinterpret_cast<int16_t*>(
+                                                    all_bands.data()));
+        } catch (std::runtime_error& e) {
+          LOG(ERROR) << "could not get raw pixels: " << e.what();
+          if (delete_buffer) {
+            std::lock_guard<std::mutex> guard(delete_buffer_mutex_);
+            CHECK_EQ(delete_buffer->size(), 0U)
+                << "Delete buffer already populated";
+            std::vector<int8_t> data(num_pixels, true);
+            delete_buffer->append(data.data(), num_pixels);
+            buffer->getEncoder()->setNumElems(num_pixels);
+          } else {
+            throw;
+          }
           return {};
         }
-        // clamp values and OR into the INT buffer
-        // @TODO multi-thread this?
-        auto* band_ptr = reinterpret_cast<int16_t*>(band_buffer.data());
-        for (int i = 0; i < num_pixels; i++) {
-          auto const band_val = std::clamp(static_cast<int>(band_ptr[i]), 0, 255);
-          col_ptr[i] |= (band_val << bitshift);
+        auto const* bands_ptr = reinterpret_cast<int16_t const*>(all_bands.data());
+        for (size_t b = 0; b < num_bands; ++b) {
+          const auto bitshift = 24 - int(b) * 8;
+          for (int i = 0; i < num_pixels; i++) {
+            auto const band_val = std::clamp(
+                static_cast<int>(bands_ptr[size_t(i) * num_bands + b]), 0, 255);
+            col_ptr[i] |= (band_val << bitshift);
+          }
         }
-        bitshift -= 8;
+      } else {
+        int bitshift = 24;
+        for (auto const& band_idx : cbi.band_indices) {
+          // read one color band
+          FastByteBuffer band_buffer(num_pixels * sizeof(int16_t), false);
+          if (!get_raw_pixels(band_idx, kSMALLINT, band_buffer.data())) {
+            return {};
+          }
+          // clamp values and OR into the INT buffer
+          // @TODO multi-thread this?
+          auto* band_ptr = reinterpret_cast<int16_t*>(band_buffer.data());
+          for (int i = 0; i < num_pixels; i++) {
+            auto const band_val =
+                std::clamp(static_cast<int>(band_ptr[i]), 0, 255);
+            col_ptr[i] |= (band_val << bitshift);
+          }
+          bitshift -= 8;
+        }
       }
       // fill alpha as opaque if not provided
       // @TODO multi-thread this?

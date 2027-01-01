@@ -51,8 +51,14 @@ inline std::string get_error_message(const std::string& exception_name,
 std::shared_ptr<Aws::Auth::AWSCredentialsProvider> get_credentials(
     const UserMapping* user_mapping);
 
+// Single factory for S3Client construction — clients carry their own
+// connection pools, so callers should create one and share it across
+// readers rather than constructing a client per file/thread.
+std::shared_ptr<Aws::S3::S3Client> make_s3_client(const ForeignServer* server,
+                                                const UserMapping* user_mapping);
+
 using S3FileInfo = std::pair<std::string, size_t>;
-std::vector<S3FileInfo> list_files_s3(const std::unique_ptr<Aws::S3::S3Client>& s3_client,
+std::vector<S3FileInfo> list_files_s3(const std::shared_ptr<Aws::S3::S3Client>& s3_client,
                                       const std::string& prefix_name,
                                       const std::string& bucket_name,
                                       const shared::FilePathOptions& options);

@@ -42,7 +42,7 @@ class MultiS3Reader : public MultiFileReader {
       const shared::FilePathOptions& file_path_options) const override;
 
   // We've reached the end of the file
-  std::unique_ptr<Aws::S3::S3Client> s3_client_;
+  std::shared_ptr<Aws::S3::S3Client> s3_client_;
   std::vector<size_t> file_sizes_;
   std::string bucket_name_;
 };
@@ -59,6 +59,21 @@ class FileReaderS3 : public SingleFileReader {
                const import_export::CopyParams& copy_params,
                const ForeignServer* foreign_server,
                const UserMapping* user_mapping,
+               const rapidjson::Value& value);
+
+  // Shared-client variants — MultiS3Reader passes its own client down so
+  // every file reader rides one S3Client connection pool instead of each
+  // constructing (and paying the setup of) its own.
+  FileReaderS3(const std::string& obj_key,
+               size_t file_size,
+               const import_export::CopyParams& copy_params,
+               const ForeignServer* server_options,
+               std::shared_ptr<Aws::S3::S3Client> s3_client);
+
+  FileReaderS3(const std::string& obj_key,
+               const import_export::CopyParams& copy_params,
+               const ForeignServer* server_options,
+               std::shared_ptr<Aws::S3::S3Client> s3_client,
                const rapidjson::Value& value);
 
   size_t read(void* buffer, size_t max_size) override;
@@ -89,7 +104,7 @@ class FileReaderS3 : public SingleFileReader {
   size_t file_size_;
   // We've reached the end of the file
   bool scan_finished_;
-  std::unique_ptr<Aws::S3::S3Client> s3_client_;
+  std::shared_ptr<Aws::S3::S3Client> s3_client_;
 
   std::string obj_key_;
   std::string bucket_name_;
