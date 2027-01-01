@@ -3937,6 +3937,319 @@ double ST_MaxDistance_LineString_Point(int8_t* l,
 
 // TODO: add ST_MaxDistance_LineString_LineString (with short-circuit threshold)
 
+// Max distance between two geometries is always realized by a pair of
+// their vertices (each geometry is a piecewise-linear interpolant of its
+// stored coords), so ring/member meta arrays are irrelevant: every stored
+// coord on both operands is a candidate. O(n1*n2); the DWithin/DFullyWithin
+// threshold injection TODOs would add a max-side short-circuit here.
+DEVICE double max_distance_coords(int8_t* c1,
+                                  int64_t c1size,
+                                  int8_t* c2,
+                                  int64_t c2size,
+                                  int32_t ic1,
+                                  int32_t isr1,
+                                  int32_t ic2,
+                                  int32_t isr2,
+                                  int32_t osr) {
+  const auto n1 = c1size / compression_unit_size(ic1);
+  const auto n2 = c2size / compression_unit_size(ic2);
+  double max_dist = 0.0;
+  for (int64_t i = 0; i < n1; i += 2) {
+    Point2D p1 = get_point(c1, i, ic1, isr1, osr);
+    for (int64_t j = 0; j < n2; j += 2) {
+      Point2D p2 = get_point(c2, j, ic2, isr2, osr);
+      const double dist = distance_point_point(p1.x, p1.y, p2.x, p2.y);
+      if (dist > max_dist) {
+        max_dist = dist;
+      }
+    }
+  }
+  return max_dist;
+}
+
+#define ST_MAXDIST_COORDPAIR(fn_name, ...)                                     \
+  EXTENSION_NOINLINE                                                           \
+  double fn_name(__VA_ARGS__) {                                                \
+    return max_distance_coords(c1, c1size, c2, c2size, ic1, isr1, ic2, isr2,   \
+                               osr);                                         \
+  }
+
+ST_MAXDIST_COORDPAIR(ST_MaxDistance_Point_Point,
+                       int8_t* c1, int64_t c1size,
+                       int8_t* c2, int64_t c2size,
+                       int32_t ic1,
+                       int32_t isr1,
+                       int32_t ic2,
+                       int32_t isr2,
+                       int32_t osr)
+ST_MAXDIST_COORDPAIR(ST_MaxDistance_Point_MultiPoint,
+                       int8_t* c1, int64_t c1size,
+                       int8_t* c2, int64_t c2size,
+                       int32_t ic1,
+                       int32_t isr1,
+                       int32_t ic2,
+                       int32_t isr2,
+                       int32_t osr)
+ST_MAXDIST_COORDPAIR(ST_MaxDistance_Point_MultiLineString,
+                       int8_t* c1, int64_t c1size,
+                       int8_t* c2, int64_t c2size, int32_t* m2a, int64_t m2as,
+                       int32_t ic1,
+                       int32_t isr1,
+                       int32_t ic2,
+                       int32_t isr2,
+                       int32_t osr)
+ST_MAXDIST_COORDPAIR(ST_MaxDistance_Point_Polygon,
+                       int8_t* c1, int64_t c1size,
+                       int8_t* c2, int64_t c2size, int32_t* m2a, int64_t m2as,
+                       int32_t ic1,
+                       int32_t isr1,
+                       int32_t ic2,
+                       int32_t isr2,
+                       int32_t osr)
+ST_MAXDIST_COORDPAIR(ST_MaxDistance_Point_MultiPolygon,
+                       int8_t* c1, int64_t c1size,
+                       int8_t* c2, int64_t c2size, int32_t* m2a, int64_t m2as, int32_t* m2b, int64_t m2bs,
+                       int32_t ic1,
+                       int32_t isr1,
+                       int32_t ic2,
+                       int32_t isr2,
+                       int32_t osr)
+ST_MAXDIST_COORDPAIR(ST_MaxDistance_MultiPoint_Point,
+                       int8_t* c1, int64_t c1size,
+                       int8_t* c2, int64_t c2size,
+                       int32_t ic1,
+                       int32_t isr1,
+                       int32_t ic2,
+                       int32_t isr2,
+                       int32_t osr)
+ST_MAXDIST_COORDPAIR(ST_MaxDistance_MultiPoint_MultiPoint,
+                       int8_t* c1, int64_t c1size,
+                       int8_t* c2, int64_t c2size,
+                       int32_t ic1,
+                       int32_t isr1,
+                       int32_t ic2,
+                       int32_t isr2,
+                       int32_t osr)
+ST_MAXDIST_COORDPAIR(ST_MaxDistance_MultiPoint_LineString,
+                       int8_t* c1, int64_t c1size,
+                       int8_t* c2, int64_t c2size,
+                       int32_t ic1,
+                       int32_t isr1,
+                       int32_t ic2,
+                       int32_t isr2,
+                       int32_t osr)
+ST_MAXDIST_COORDPAIR(ST_MaxDistance_MultiPoint_MultiLineString,
+                       int8_t* c1, int64_t c1size,
+                       int8_t* c2, int64_t c2size, int32_t* m2a, int64_t m2as,
+                       int32_t ic1,
+                       int32_t isr1,
+                       int32_t ic2,
+                       int32_t isr2,
+                       int32_t osr)
+ST_MAXDIST_COORDPAIR(ST_MaxDistance_MultiPoint_Polygon,
+                       int8_t* c1, int64_t c1size,
+                       int8_t* c2, int64_t c2size, int32_t* m2a, int64_t m2as,
+                       int32_t ic1,
+                       int32_t isr1,
+                       int32_t ic2,
+                       int32_t isr2,
+                       int32_t osr)
+ST_MAXDIST_COORDPAIR(ST_MaxDistance_MultiPoint_MultiPolygon,
+                       int8_t* c1, int64_t c1size,
+                       int8_t* c2, int64_t c2size, int32_t* m2a, int64_t m2as, int32_t* m2b, int64_t m2bs,
+                       int32_t ic1,
+                       int32_t isr1,
+                       int32_t ic2,
+                       int32_t isr2,
+                       int32_t osr)
+ST_MAXDIST_COORDPAIR(ST_MaxDistance_LineString_MultiPoint,
+                       int8_t* c1, int64_t c1size,
+                       int8_t* c2, int64_t c2size,
+                       int32_t ic1,
+                       int32_t isr1,
+                       int32_t ic2,
+                       int32_t isr2,
+                       int32_t osr)
+ST_MAXDIST_COORDPAIR(ST_MaxDistance_LineString_LineString,
+                       int8_t* c1, int64_t c1size,
+                       int8_t* c2, int64_t c2size,
+                       int32_t ic1,
+                       int32_t isr1,
+                       int32_t ic2,
+                       int32_t isr2,
+                       int32_t osr)
+ST_MAXDIST_COORDPAIR(ST_MaxDistance_LineString_MultiLineString,
+                       int8_t* c1, int64_t c1size,
+                       int8_t* c2, int64_t c2size, int32_t* m2a, int64_t m2as,
+                       int32_t ic1,
+                       int32_t isr1,
+                       int32_t ic2,
+                       int32_t isr2,
+                       int32_t osr)
+ST_MAXDIST_COORDPAIR(ST_MaxDistance_LineString_Polygon,
+                       int8_t* c1, int64_t c1size,
+                       int8_t* c2, int64_t c2size, int32_t* m2a, int64_t m2as,
+                       int32_t ic1,
+                       int32_t isr1,
+                       int32_t ic2,
+                       int32_t isr2,
+                       int32_t osr)
+ST_MAXDIST_COORDPAIR(ST_MaxDistance_LineString_MultiPolygon,
+                       int8_t* c1, int64_t c1size,
+                       int8_t* c2, int64_t c2size, int32_t* m2a, int64_t m2as, int32_t* m2b, int64_t m2bs,
+                       int32_t ic1,
+                       int32_t isr1,
+                       int32_t ic2,
+                       int32_t isr2,
+                       int32_t osr)
+ST_MAXDIST_COORDPAIR(ST_MaxDistance_MultiLineString_Point,
+                       int8_t* c1, int64_t c1size, int32_t* m1a, int64_t m1as,
+                       int8_t* c2, int64_t c2size,
+                       int32_t ic1,
+                       int32_t isr1,
+                       int32_t ic2,
+                       int32_t isr2,
+                       int32_t osr)
+ST_MAXDIST_COORDPAIR(ST_MaxDistance_MultiLineString_MultiPoint,
+                       int8_t* c1, int64_t c1size, int32_t* m1a, int64_t m1as,
+                       int8_t* c2, int64_t c2size,
+                       int32_t ic1,
+                       int32_t isr1,
+                       int32_t ic2,
+                       int32_t isr2,
+                       int32_t osr)
+ST_MAXDIST_COORDPAIR(ST_MaxDistance_MultiLineString_LineString,
+                       int8_t* c1, int64_t c1size, int32_t* m1a, int64_t m1as,
+                       int8_t* c2, int64_t c2size,
+                       int32_t ic1,
+                       int32_t isr1,
+                       int32_t ic2,
+                       int32_t isr2,
+                       int32_t osr)
+ST_MAXDIST_COORDPAIR(ST_MaxDistance_MultiLineString_MultiLineString,
+                       int8_t* c1, int64_t c1size, int32_t* m1a, int64_t m1as,
+                       int8_t* c2, int64_t c2size, int32_t* m2a, int64_t m2as,
+                       int32_t ic1,
+                       int32_t isr1,
+                       int32_t ic2,
+                       int32_t isr2,
+                       int32_t osr)
+ST_MAXDIST_COORDPAIR(ST_MaxDistance_MultiLineString_Polygon,
+                       int8_t* c1, int64_t c1size, int32_t* m1a, int64_t m1as,
+                       int8_t* c2, int64_t c2size, int32_t* m2a, int64_t m2as,
+                       int32_t ic1,
+                       int32_t isr1,
+                       int32_t ic2,
+                       int32_t isr2,
+                       int32_t osr)
+ST_MAXDIST_COORDPAIR(ST_MaxDistance_MultiLineString_MultiPolygon,
+                       int8_t* c1, int64_t c1size, int32_t* m1a, int64_t m1as,
+                       int8_t* c2, int64_t c2size, int32_t* m2a, int64_t m2as, int32_t* m2b, int64_t m2bs,
+                       int32_t ic1,
+                       int32_t isr1,
+                       int32_t ic2,
+                       int32_t isr2,
+                       int32_t osr)
+ST_MAXDIST_COORDPAIR(ST_MaxDistance_Polygon_Point,
+                       int8_t* c1, int64_t c1size, int32_t* m1a, int64_t m1as,
+                       int8_t* c2, int64_t c2size,
+                       int32_t ic1,
+                       int32_t isr1,
+                       int32_t ic2,
+                       int32_t isr2,
+                       int32_t osr)
+ST_MAXDIST_COORDPAIR(ST_MaxDistance_Polygon_MultiPoint,
+                       int8_t* c1, int64_t c1size, int32_t* m1a, int64_t m1as,
+                       int8_t* c2, int64_t c2size,
+                       int32_t ic1,
+                       int32_t isr1,
+                       int32_t ic2,
+                       int32_t isr2,
+                       int32_t osr)
+ST_MAXDIST_COORDPAIR(ST_MaxDistance_Polygon_LineString,
+                       int8_t* c1, int64_t c1size, int32_t* m1a, int64_t m1as,
+                       int8_t* c2, int64_t c2size,
+                       int32_t ic1,
+                       int32_t isr1,
+                       int32_t ic2,
+                       int32_t isr2,
+                       int32_t osr)
+ST_MAXDIST_COORDPAIR(ST_MaxDistance_Polygon_MultiLineString,
+                       int8_t* c1, int64_t c1size, int32_t* m1a, int64_t m1as,
+                       int8_t* c2, int64_t c2size, int32_t* m2a, int64_t m2as,
+                       int32_t ic1,
+                       int32_t isr1,
+                       int32_t ic2,
+                       int32_t isr2,
+                       int32_t osr)
+ST_MAXDIST_COORDPAIR(ST_MaxDistance_Polygon_Polygon,
+                       int8_t* c1, int64_t c1size, int32_t* m1a, int64_t m1as,
+                       int8_t* c2, int64_t c2size, int32_t* m2a, int64_t m2as,
+                       int32_t ic1,
+                       int32_t isr1,
+                       int32_t ic2,
+                       int32_t isr2,
+                       int32_t osr)
+ST_MAXDIST_COORDPAIR(ST_MaxDistance_Polygon_MultiPolygon,
+                       int8_t* c1, int64_t c1size, int32_t* m1a, int64_t m1as,
+                       int8_t* c2, int64_t c2size, int32_t* m2a, int64_t m2as, int32_t* m2b, int64_t m2bs,
+                       int32_t ic1,
+                       int32_t isr1,
+                       int32_t ic2,
+                       int32_t isr2,
+                       int32_t osr)
+ST_MAXDIST_COORDPAIR(ST_MaxDistance_MultiPolygon_Point,
+                       int8_t* c1, int64_t c1size, int32_t* m1a, int64_t m1as, int32_t* m1b, int64_t m1bs,
+                       int8_t* c2, int64_t c2size,
+                       int32_t ic1,
+                       int32_t isr1,
+                       int32_t ic2,
+                       int32_t isr2,
+                       int32_t osr)
+ST_MAXDIST_COORDPAIR(ST_MaxDistance_MultiPolygon_MultiPoint,
+                       int8_t* c1, int64_t c1size, int32_t* m1a, int64_t m1as, int32_t* m1b, int64_t m1bs,
+                       int8_t* c2, int64_t c2size,
+                       int32_t ic1,
+                       int32_t isr1,
+                       int32_t ic2,
+                       int32_t isr2,
+                       int32_t osr)
+ST_MAXDIST_COORDPAIR(ST_MaxDistance_MultiPolygon_LineString,
+                       int8_t* c1, int64_t c1size, int32_t* m1a, int64_t m1as, int32_t* m1b, int64_t m1bs,
+                       int8_t* c2, int64_t c2size,
+                       int32_t ic1,
+                       int32_t isr1,
+                       int32_t ic2,
+                       int32_t isr2,
+                       int32_t osr)
+ST_MAXDIST_COORDPAIR(ST_MaxDistance_MultiPolygon_MultiLineString,
+                       int8_t* c1, int64_t c1size, int32_t* m1a, int64_t m1as, int32_t* m1b, int64_t m1bs,
+                       int8_t* c2, int64_t c2size, int32_t* m2a, int64_t m2as,
+                       int32_t ic1,
+                       int32_t isr1,
+                       int32_t ic2,
+                       int32_t isr2,
+                       int32_t osr)
+ST_MAXDIST_COORDPAIR(ST_MaxDistance_MultiPolygon_Polygon,
+                       int8_t* c1, int64_t c1size, int32_t* m1a, int64_t m1as, int32_t* m1b, int64_t m1bs,
+                       int8_t* c2, int64_t c2size, int32_t* m2a, int64_t m2as,
+                       int32_t ic1,
+                       int32_t isr1,
+                       int32_t ic2,
+                       int32_t isr2,
+                       int32_t osr)
+ST_MAXDIST_COORDPAIR(ST_MaxDistance_MultiPolygon_MultiPolygon,
+                       int8_t* c1, int64_t c1size, int32_t* m1a, int64_t m1as, int32_t* m1b, int64_t m1bs,
+                       int8_t* c2, int64_t c2size, int32_t* m2a, int64_t m2as, int32_t* m2b, int64_t m2bs,
+                       int32_t ic1,
+                       int32_t isr1,
+                       int32_t ic2,
+                       int32_t isr2,
+                       int32_t osr)
+
+#undef ST_MAXDIST_COORDPAIR
+
+
 //
 // ST_Contains
 //
