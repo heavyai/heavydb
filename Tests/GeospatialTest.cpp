@@ -1094,7 +1094,7 @@ TEST_P(GeoSpatialTestTablesFixture, Basics) {
             dt)));
     // Check that geography casts are registered in geo operators
     ASSERT_NEAR(
-        static_cast<double>(157293.74),
+        static_cast<double>(156899.56829),
         v<double>(run_simple_agg(
             R"(SELECT ST_Distance(CastToGeography(gp4326), ST_GeogFromText('POINT(1 1)',4326)) from geospatial_test WHERE id = 0;)",
             dt)),
@@ -2033,7 +2033,7 @@ TEST(GeoSpatial, Math) {
 
     // Geodesic distance between Paris and LA geographic points: ~9105km
     ASSERT_NEAR(
-        static_cast<double>(9105643.0),
+        static_cast<double>(9124665.2732),
         v<double>(run_simple_agg(
             R"(SELECT ST_Distance(ST_GeogFromText('POINT(-118.4079 33.9434)', 4326), ST_GeogFromText('POINT(2.5559 49.0083)', 4326));)",
             dt)),
@@ -2041,7 +2041,7 @@ TEST(GeoSpatial, Math) {
     // Geodesic distance between Paris and LA geometry points cast as geography points:
     // ~9105km
     ASSERT_NEAR(
-        static_cast<double>(9105643.0),
+        static_cast<double>(9124665.2732),
         v<double>(run_simple_agg(
             R"(SELECT ST_Distance(CastToGeography(ST_GeomFromText('POINT(-118.4079 33.9434)', 4326)), cast (ST_GeomFromText('POINT(2.5559 49.0083)', 4326) as geography));)",
             dt)),
@@ -2075,7 +2075,7 @@ TEST(GeoSpatial, Math) {
                 static_cast<double>(0.0001));
     // Geodesic length of a geographic path, in meters
     ASSERT_NEAR(
-        static_cast<double>(617121.626),
+        static_cast<double>(617792.5087),
         v<double>(run_simple_agg(
             R"(SELECT ST_Length(CAST (ST_GeomFromText('LINESTRING(-76.6168198439371 39.9703199555959, -80.5189990254673 40.6493554919257, -82.5189990254673 42.6493554919257)', 4326) as GEOGRAPHY));)",
             dt)),
@@ -2098,7 +2098,7 @@ TEST(GeoSpatial, Math) {
         static_cast<double>(0.0001));
     // Geodesic perimeter of a polygon geography, in meters
     ASSERT_NEAR(
-        static_cast<double>(1193066.02892),
+        static_cast<double>(1194477.3960054),
         v<double>(run_simple_agg(
             R"(SELECT ST_Perimeter(ST_GeogFromText('POLYGON((-76.6168198439371 39.9703199555959, -80.5189990254673 40.6493554919257, -82.5189990254673 42.6493554919257, -76.6168198439371 39.9703199555959))', 4326));)",
             dt)),
@@ -2112,7 +2112,7 @@ TEST(GeoSpatial, Math) {
         static_cast<double>(0.0001));
     // Geodesic perimeter of a polygon geography, in meters
     ASSERT_NEAR(
-        static_cast<double>(1193066.02892 + 1055903.62342 + 907463.55601),
+        static_cast<double>(3162307.7264167),
         v<double>(run_simple_agg(
             R"(SELECT ST_Perimeter(ST_GeogFromText('MULTIPOLYGON(((-76.6168198439371 39.9703199555959, -80.5189990254673 40.6493554919257, -82.5189990254673 42.6493554919257, -76.6168198439371 39.9703199555959)), ((-66.6168198439371 49.9703199555959, -70.5189990254673 50.6493554919257, -72.5189990254673 52.6493554919257, -66.6168198439371 49.9703199555959)), ((-56.6168198439371 59.9703199555959, -60.5189990254673 60.6493554919257, -62.5189990254673 62.6493554919257, -56.6168198439371 59.9703199555959)))', 4326));)",
             dt)),
@@ -2504,9 +2504,9 @@ TEST(GeoSpatial, Math) {
             R"(SELECT ST_X(ST_EndPoint(ST_GeomFromText('LINESTRING(-118.243683 34.052235, -119.229034 34.274647, -119.698189 34.420830, -121.898460 36.603954, -122.446747 37.733795)', 4326)));)",
             dt)),
         static_cast<double>(0.01));
-    ASSERT_NEAR(  // TODO: postgis has this at 557422.59741475
+    ASSERT_NEAR(
         static_cast<double>(
-            557637.3711),  // geodesic distance between first and end points: LA - SF trip
+            557422.59741475),  // geodesic distance between first and end points: LA - SF trip
         v<double>(run_simple_agg(
             R"(SELECT ST_Distance(ST_PointN(ST_GeogFromText('LINESTRING(-118.243683 34.052235, -119.229034 34.274647, -119.698189 34.420830, -121.898460 36.603954, -122.446747 37.733795)', 4326), 1), ST_EndPoint(ST_GeogFromText('LINESTRING(-118.243683 34.052235, -119.229034 34.274647, -119.698189 34.420830, -121.898460 36.603954, -122.446747 37.733795)', 4326)));)",
             dt)),
@@ -2552,7 +2552,7 @@ TEST(GeoSpatial, Math) {
 
     // Geodesic distance between Paris and LA: ~9105km
     ASSERT_NEAR(
-        static_cast<double>(9105643.0),
+        static_cast<double>(9124665.2732),
         v<double>(run_simple_agg(
             R"(SELECT ST_Distance(CastToGeography(ST_SetSRID(ST_GeomFromText('POINT(-118.4079 33.9434)'), 4326)), CastToGeography(ST_SetSRID(ST_GeomFromText('POINT(2.5559 49.0083)'), 4326)));)",
             dt)),

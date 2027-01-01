@@ -1182,12 +1182,12 @@ DEVICE ALWAYS_INLINE double length_linestring(int8_t* l,
   for (int32_t i = 2; i < l_num_coords; i += 2) {
     Point2D l1 = l2;
     l2 = get_point(l, i, ic, isr, osr);
-    double ldist = geodesic ? distance_in_meters(l1.x, l1.y, l2.x, l2.y)
+    double ldist = geodesic ? distance_in_meters_spheroid(l1.x, l1.y, l2.x, l2.y)
                             : distance_point_point(l1.x, l1.y, l2.x, l2.y);
     length += ldist;
   }
   if (check_closed) {
-    double ldist = geodesic ? distance_in_meters(l2.x, l2.y, l0.x, l0.y)
+    double ldist = geodesic ? distance_in_meters_spheroid(l2.x, l2.y, l0.x, l0.y)
                             : distance_point_point(l2.x, l2.y, l0.x, l0.y);
     length += ldist;
   }
@@ -1923,7 +1923,7 @@ double ST_Distance_Point_Point_Geodesic(int8_t* p1,
                                         int32_t osr) {
   Point2D const pt1 = get_point(p1, 0, ic1, 4326, 4326);
   Point2D const pt2 = get_point(p2, 0, ic2, 4326, 4326);
-  return distance_in_meters(pt1.x, pt1.y, pt2.x, pt2.y);
+  return distance_in_meters_spheroid(pt1.x, pt1.y, pt2.x, pt2.y);
 }
 
 EXTENSION_NOINLINE
@@ -1940,7 +1940,7 @@ double ST_Distance_Point_LineString_Geodesic(int8_t* p,
   Point2D const pt = get_point(p, 0, ic1, 4326, 4326);
   const auto lpoints = lsize / (2 * compression_unit_size(ic2));
   Point2D const pl = get_point(l, 2 * (lpoints - 1), ic2, 4326, 4326);
-  return distance_in_meters(pt.x, pt.y, pl.x, pl.y);
+  return distance_in_meters_spheroid(pt.x, pt.y, pl.x, pl.y);
 }
 
 EXTENSION_INLINE

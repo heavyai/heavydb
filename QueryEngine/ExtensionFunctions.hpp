@@ -446,6 +446,75 @@ double distance_in_meters(const double fromlon,
   return 6372797.560856 * (2.0 * asin(sqrt(latitudeH + tmp * lontitudeH)));
 }
 
+/** @brief  WGS84-spheroid distance in meters between two lon/lat positions
+ * (Vincenty inverse), matching PostGIS geography ST_Distance. Falls back to
+ * the spherical haversine distance when Vincenty fails to converge
+ * (near-antipodal inputs).
+ */
+EXTENSION_NOINLINE
+double distance_in_meters_spheroid(const double fromlon,
+                                   const double fromlat,
+                                   const double tolon,
+                                   const double tolat) {
+  const double a = 6378137.0;
+  const double f = 1.0 / 298.257223563;
+  const double b = a * (1.0 - f);
+  const double deg2rad = 0.017453292519943295769236907684886;
+  const double L = (tolon - fromlon) * deg2rad;
+  const double U1 = atan((1.0 - f) * tan(fromlat * deg2rad));
+  const double U2 = atan((1.0 - f) * tan(tolat * deg2rad));
+  const double sin_u1 = sin(U1), cos_u1 = cos(U1);
+  const double sin_u2 = sin(U2), cos_u2 = cos(U2);
+  double lambda = L;
+  double sin_sigma = 0.0, cos_sigma = 0.0, sigma = 0.0;
+  double cos2_alpha = 0.0, cos2sigma_m = 0.0;
+  bool converged = false;
+  for (int i = 0; i < 100; i++) {
+    const double sin_l = sin(lambda), cos_l = cos(lambda);
+    const double t1 = cos_u2 * sin_l;
+    const double t2 = cos_u1 * sin_u2 - sin_u1 * cos_u2 * cos_l;
+    sin_sigma = sqrt(t1 * t1 + t2 * t2);
+    if (sin_sigma == 0.0) {
+      return 0.0;  // coincident points
+    }
+    cos_sigma = sin_u1 * sin_u2 + cos_u1 * cos_u2 * cos_l;
+    sigma = atan2(sin_sigma, cos_sigma);
+    const double sin_alpha = cos_u1 * cos_u2 * sin_l / sin_sigma;
+    cos2_alpha = 1.0 - sin_alpha * sin_alpha;
+    cos2sigma_m =
+        cos2_alpha != 0.0 ? cos_sigma - 2.0 * sin_u1 * sin_u2 / cos2_alpha : 0.0;
+    const double cc =
+        f / 16.0 * cos2_alpha * (4.0 + f * (4.0 - 3.0 * cos2_alpha));
+    const double lambda_prev = lambda;
+    lambda = L + (1.0 - cc) * f * sin_alpha *
+                     (sigma + cc * sin_sigma *
+                                  (cos2sigma_m + cc * cos_sigma *
+                                                     (-1.0 + 2.0 * cos2sigma_m *
+                                                                  cos2sigma_m)));
+    if (fabs(lambda - lambda_prev) < 1e-12) {
+      converged = true;
+      break;
+    }
+  }
+  if (!converged) {
+    // Near-antipodal: Vincenty diverges — fall back to haversine.
+    return distance_in_meters(fromlon, fromlat, tolon, tolat);
+  }
+  const double u2 = cos2_alpha * (a * a - b * b) / (b * b);
+  const double big_a =
+      1.0 + u2 / 16384.0 * (4096.0 + u2 * (-768.0 + u2 * (320.0 - 175.0 * u2)));
+  const double big_b =
+      u2 / 1024.0 * (256.0 + u2 * (-128.0 + u2 * (74.0 - 47.0 * u2)));
+  const double d_sigma =
+      big_b * sin_sigma *
+      (cos2sigma_m +
+       big_b / 4.0 *
+           (cos_sigma * (-1.0 + 2.0 * cos2sigma_m * cos2sigma_m) -
+            big_b / 6.0 * cos2sigma_m * (-3.0 + 4.0 * sin_sigma * sin_sigma) *
+                (-3.0 + 4.0 * cos2sigma_m * cos2sigma_m)));
+  return b * big_a * (sigma - d_sigma);
+}
+
 EXTENSION_NOINLINE
 double distance_in_meters__(const float fromlon,
                             const float fromlat,
