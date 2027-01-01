@@ -161,11 +161,17 @@ class Distance : public Codegen {
                                " currently doesn't accept non-POINT geographies");
     }
 
+    // ST_MaxDistance implements every operand type pair via
+    // max_distance_coords. ST_Distance still lacks MultiLineString x
+    // {LineString,Polygon,MultiPolygon} and MultiPolygon x
+    // MultiLineString runtime functions.
     bool unsupported_args = false;
-    if (first_operand_ti.get_type() == kMULTILINESTRING) {
-      unsupported_args = (second_operand_ti.get_type() != kPOINT);
-    } else if (second_operand_ti.get_type() == kMULTILINESTRING) {
-      unsupported_args = (first_operand_ti.get_type() != kPOINT);
+    if (getName() != "ST_MaxDistance") {
+      if (first_operand_ti.get_type() == kMULTILINESTRING) {
+        unsupported_args = (second_operand_ti.get_type() != kPOINT);
+      } else if (second_operand_ti.get_type() == kMULTILINESTRING) {
+        unsupported_args = (first_operand_ti.get_type() != kPOINT);
+      }
     }
     if (unsupported_args) {
       throw std::runtime_error(getName() +

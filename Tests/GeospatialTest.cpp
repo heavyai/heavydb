@@ -2030,6 +2030,74 @@ TEST(GeoSpatial, Math) {
             R"(SELECT ST_MaxDistance('POINT(1 1)', 'LINESTRING (9 0,18 18,19 19)');)",
             dt)),
         static_cast<double>(0.01));
+    // ST_MaxDistance on the remaining operand-type pairs: max distance is
+    // always realized by a vertex pair
+    ASSERT_NEAR(
+        static_cast<double>(5.0),
+        v<double>(run_simple_agg(
+            R"(SELECT ST_MaxDistance('POINT(0 0)', 'POINT(3 4)');)",
+            dt)),
+        static_cast<double>(0.01));
+    ASSERT_NEAR(
+        static_cast<double>(5.0),
+        v<double>(run_simple_agg(
+            R"(SELECT ST_MaxDistance('MULTIPOINT(0 0, 1 1)', 'POINT(3 4)');)",
+            dt)),
+        static_cast<double>(0.01));
+    ASSERT_NEAR(
+        static_cast<double>(12.7279220),
+        v<double>(run_simple_agg(
+            R"(SELECT ST_MaxDistance('LINESTRING(0 0, 1 1)', 'LINESTRING(3 3, 9 9)');)",
+            dt)),
+        static_cast<double>(0.01));
+    ASSERT_NEAR(
+        static_cast<double>(12.7279220),
+        v<double>(run_simple_agg(
+            R"(SELECT ST_MaxDistance('MULTILINESTRING((0 0, 0.5 0.5),(3 3, 9 9))', 'LINESTRING(0 0, 1 1)');)",
+            dt)),
+        static_cast<double>(0.01));
+    ASSERT_NEAR(
+        static_cast<double>(7.0710678),
+        v<double>(run_simple_agg(
+            R"(SELECT ST_MaxDistance('POINT(0 0)', 'POLYGON((1 1, 5 1, 5 5, 1 5, 1 1))');)",
+            dt)),
+        static_cast<double>(0.01));
+    ASSERT_NEAR(
+        static_cast<double>(12.7279220),
+        v<double>(run_simple_agg(
+            R"(SELECT ST_MaxDistance('POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))', 'POLYGON((3 3, 9 9, 3 9, 3 3))');)",
+            dt)),
+        static_cast<double>(0.01));
+    ASSERT_NEAR(
+        static_cast<double>(12.7279220),
+        v<double>(run_simple_agg(
+            R"(SELECT ST_MaxDistance('MULTIPOLYGON(((3 3, 9 9, 3 9, 3 3)),((5 1, 7 1, 7 3, 5 1)))', 'POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))');)",
+            dt)),
+        static_cast<double>(0.01));
+    ASSERT_NEAR(
+        static_cast<double>(12.7279220),
+        v<double>(run_simple_agg(
+            R"(SELECT ST_MaxDistance('POINT(0 0)', 'MULTIPOLYGON(((3 3, 9 9, 3 9, 3 3)))');)",
+            dt)),
+        static_cast<double>(0.01));
+    ASSERT_NEAR(
+        static_cast<double>(12.7279220),
+        v<double>(run_simple_agg(
+            R"(SELECT ST_MaxDistance('POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))', 'MULTIPOLYGON(((3 3, 9 9, 3 9, 3 3)))');)",
+            dt)),
+        static_cast<double>(0.01));
+    ASSERT_NEAR(
+        static_cast<double>(12.7279220),
+        v<double>(run_simple_agg(
+            R"(SELECT ST_MaxDistance('MULTIPOLYGON(((3 3, 9 9, 3 9, 3 3)))', 'LINESTRING(0 0, 1 1)');)",
+            dt)),
+        static_cast<double>(0.01));
+    ASSERT_NEAR(
+        static_cast<double>(12.7279220),
+        v<double>(run_simple_agg(
+            R"(SELECT ST_MaxDistance('MULTIPOLYGON(((0 0, 1 1, 0 1, 0 0)))', 'MULTIPOLYGON(((3 3, 9 9, 3 9, 3 3)))');)",
+            dt)),
+        static_cast<double>(0.01));
 
     // Geodesic distance between Paris and LA geographic points: ~9105km
     ASSERT_NEAR(
