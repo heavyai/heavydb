@@ -166,6 +166,16 @@ std::string GeoBase::getWktString() const {
   return wkt_str;
 }
 
+std::string GeoBase::getGeoJSONString() const {
+  char* json = geom_->exportToJson();
+  if (!json) {
+    return std::string();
+  }
+  std::string json_str(json);
+  CPLFree(json);
+  return json_str;
+}
+
 OGRErr GeoBase::createFromWkbView(OGRGeometry** geom, WkbView const wkb_view) {
 #if (GDAL_VERSION_MAJOR > 2) || (GDAL_VERSION_MAJOR == 2 && GDAL_VERSION_MINOR >= 3)
   OGRErr ogr_status =
@@ -1084,6 +1094,11 @@ OGRGeometry* GeoTypesFactory::createOGRGeometry(
   } else if (wkt_or_wkb_hex[0] == '0') {  // all WKB hex strings start with a 0
     auto const wkb = hex_string_to_binary_vector(wkt_or_wkb_hex);
     err = GeoBase::createFromWkbView(&geom, {wkb.data(), wkb.size()});
+  } else if (wkt_or_wkb_hex[0] == '{') {  // GeoJSON geometry object
+    geom = OGRGeometryFactory::createFromGeoJson(wkt_or_wkb_hex.c_str());
+    if (!geom) {
+      err = OGRERR_CORRUPT_DATA;
+    }
   } else {
     err = GeoBase::createFromWktString(wkt_or_wkb_hex, &geom);
   }

@@ -636,6 +636,14 @@ std::shared_ptr<CompilationContext> Executor::optimizeAndCodegenCPU(
                                  cgen_state_.get(),
                                  llvm::Linker::Flags::LinkOnlyNeeded);
 
+  // link DGGS module (S2/A5 geometry constructors)
+  if (has_dggs_module()) {
+    CodeGenerator::link_udf_module(get_dggs_module(),
+                                   *llvm_module,
+                                   cgen_state_.get(),
+                                   llvm::Linker::Flags::LinkOnlyNeeded);
+  }
+
   auto execution_engine =
       CodeGenerator::generateNativeCPUCode(query_func, live_funcs, co);
 

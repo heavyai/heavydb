@@ -115,6 +115,17 @@ class DecimalProduct : public ::testing::TestWithParam<ExecutorDeviceType> {
   const bool recycle_ = g_use_query_resultset_cache;
 };
 
+TEST_P(DecimalProduct, LiteralHighPrecisionProductPromotesToDouble) {
+  // DECIMAL(7,1) * DECIMAL(15,14) derives DECIMAL(22,15), which exceeds
+  // int64-backed decimal precision. The operation must promote to DOUBLE
+  // rather than fail with OVERFLOW_OR_UNDERFLOW.
+  const auto result = query("SELECT 111320.0 * 0.82803097849831;");
+  const auto row = result->getNextRow(false, false);
+  ASSERT_EQ(size_t(1), row.size());
+  EXPECT_DOUBLE_EQ(92176.40852643187, v<double>(row[0]));
+  EXPECT_TRUE(result->getNextRow(false, false).empty());
+}
+
 TEST_P(DecimalProduct, ScalableAverageRejectsUnrepresentedProductPlans) {
   ddl("CREATE TABLE decimal_product_review (g INT, a DECIMAL(8,2), b DECIMAL(8,2));");
   insert("(1,2.00,0.25),(2,4.00,0.25)");

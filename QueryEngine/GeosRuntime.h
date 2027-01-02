@@ -33,7 +33,8 @@ extern "C" RUNTIME_EXPORT bool Geos_Wkb_Wkb(int op,
                                             int64_t* result_meta1_size,
                                             int32_t** result_meta2,
                                             int64_t* result_meta2_size,
-                                            int32_t result_srid_out);
+                                            int32_t result_srid_out,
+                                            int32_t declared_type);
 
 extern "C" RUNTIME_EXPORT bool Geos_Wkb_Wkb_Predicate(int op,
                                                       int arg1_type,
@@ -77,7 +78,49 @@ extern "C" RUNTIME_EXPORT bool Geos_Wkb_double(int op,
                                                int64_t* result_meta1_size,
                                                int32_t** result_meta2,
                                                int64_t* result_meta2_size,
-                                               int32_t result_srid_out);
+                                               int32_t result_srid_out,
+                                               int32_t declared_type);
+
+extern "C" RUNTIME_EXPORT bool Geos_Wkb_Wkb_Scalar(int op,
+                                                   int arg1_type,
+                                                   int8_t* arg1_coords,
+                                                   int64_t arg1_coords_size,
+                                                   int32_t* arg1_meta1,
+                                                   int64_t arg1_meta1_size,
+                                                   int32_t* arg1_meta2,
+                                                   int64_t arg1_meta2_size,
+                                                   int32_t arg1_ic,
+                                                   int32_t arg1_srid_in,
+                                                   int32_t arg1_srid_out,
+                                                   int arg2_type,
+                                                   int8_t* arg2_coords,
+                                                   int64_t arg2_coords_size,
+                                                   int32_t* arg2_meta1,
+                                                   int64_t arg2_meta1_size,
+                                                   int32_t* arg2_meta2,
+                                                   int64_t arg2_meta2_size,
+                                                   int32_t arg2_ic,
+                                                   int32_t arg2_srid_in,
+                                                   int32_t arg2_srid_out,
+                                                   double* result);
+
+// Scalar-args -> geo ctor: currently kMAKEENVELOPE (xmin,ymin,xmax,ymax ->
+// polygon envelope). Hand-builds the ring WKB — no GEOS needed.
+extern "C" RUNTIME_EXPORT bool Geos_4d(int32_t op,
+                                       double arg1,
+                                       double arg2,
+                                       double arg3,
+                                       double arg4,
+                                       int32_t arg_srid_in,
+                                       int32_t* result_type,
+                                       int8_t** result_coords,
+                                       int64_t* result_coords_size,
+                                       int32_t** result_meta1,
+                                       int64_t* result_meta1_size,
+                                       int32_t** result_meta2,
+                                       int64_t* result_meta2_size,
+                                       int32_t result_srid_out,
+                                       int32_t declared_type);
 
 extern "C" RUNTIME_EXPORT bool Geos_Wkb(int op,
                                         int arg_type,

@@ -496,6 +496,14 @@ SQLTypeInfo BinOper::analyze_type_info(SQLOps op,
         // Scale should remain the same but dimension could actually go up
         common_type.set_dimension(common_type.get_dimension() + 1);
       }
+      if (common_type.get_dimension() >
+          sql_constants::kMaxRepresentableNumericPrecision) {
+        // The result exceeds what the int64-backed DECIMAL representation
+        // can hold: constant folding and codegen both overflow on the
+        // unencodable type (e.g. 111320.0 * 0.82803097849831 raises
+        // OVERFLOW_OR_UNDERFLOW). Promote the arithmetic to DOUBLE.
+        common_type = SQLTypeInfo(kDOUBLE, common_type.get_notnull());
+      }
     }
     *new_left_type = common_type;
     new_left_type->set_notnull(left_type.get_notnull());
